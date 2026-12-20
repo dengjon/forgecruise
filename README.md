@@ -4,6 +4,10 @@ PlanFerry 是自托管的方案驱动交付平台。工程师共同起草和批�
 
 **0.4 Alpha** 提供 Python 控制面、CLI、TypeScript 三视图、SQLite WAL、内容寻址对象库、Docker 工作区和离线靶场。真实执行器为 Codex CLI 和 Antigravity CLI。外部托管默认断开。开发和契约测试状态见[验收矩阵](docs/acceptance.md)。
 
+## 云端开发
+
+Codex Web 连接仓库后，运行 `bash tools/setup-cloud.sh` 初始化，再执行 `bash tools/verify.sh cloud`。GitHub Actions 在推送、PR 和手动触发时运行含 Docker、PostgreSQL 的完整检查并构建发行物。详见[云环境、PR 审查与发布](docs/cloud.md)。
+
 ## 从源码启动
 
 使用 Python 3.11 或更新版本、Git 和已具备 Docker 权限的普通 Linux 用户。先在独立虚拟环境中安装，以下命令从源码根目录运行。构建依赖和镜像需要软件源，离线部署可预先准备依赖和镜像。

@@ -661,7 +661,10 @@ def create_app(
             data={"reason": req["reason"]},
         ).model_dump(mode="json")
 
-    dist = Path(__file__).resolve().parents[3] / "web" / "dist"
+    module = Path(__file__).resolve()
+    dist = module.parents[1] / "_web"
+    if not dist.is_dir() and module.parents[2].name == "src":
+        dist = module.parents[3] / "web" / "dist"
     if dist.is_dir():
         app.mount("/", StaticFiles(directory=dist, html=True))
     return app
