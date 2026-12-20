@@ -2,8 +2,8 @@ import os
 
 import pytest
 
-from planferry.errors import ValidationError
-from planferry.l1 import run_l1
+from forgecruise.errors import ValidationError
+from forgecruise.l1 import run_l1
 
 
 def test_invalid_policy():
@@ -11,7 +11,7 @@ def test_invalid_policy():
         run_l1(policy="unknown")
 
 
-@pytest.mark.skipif(os.environ.get("PLANFERRY_DOCKER_TEST") != "1", reason="real Docker opt-in")
+@pytest.mark.skipif(os.environ.get("FORGECRUISE_DOCKER_TEST") != "1", reason="real Docker opt-in")
 @pytest.mark.parametrize("policy", ["policy-v1", "policy-v2"])
 def test_l1(policy):
     result = run_l1(policy=policy)

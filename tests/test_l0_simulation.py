@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from planferry.sim.clock import VirtualClock
-from planferry.sim.runner import run_l0_simulation
+from forgecruise.sim.clock import VirtualClock
+from forgecruise.sim.runner import run_l0_simulation
 
 
 def test_virtual_clock_instant_time_advancement() -> None:

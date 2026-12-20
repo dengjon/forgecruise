@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from planferry.engine import PlanFerryEngine
-from planferry.errors import EvidenceInvalidError, LeaseStaleError, ValidationError
-from planferry.models import (
+from forgecruise.engine import ForgeCruiseEngine
+from forgecruise.errors import EvidenceInvalidError, LeaseStaleError, ValidationError
+from forgecruise.models import (
     Actor,
     AttemptState,
     Clause,
@@ -18,23 +18,23 @@ from planferry.models import (
     PlanDraft,
     RunState,
 )
-from planferry.sim.clock import VirtualClock
-from planferry.sim.sim_agent import SimAgent, SimVerifier
-from planferry.sim.sim_vcs import SimVCSProvider
-from planferry.storage.object_store import InMemoryObjectStore
-from planferry.storage.sqlite_repo import SQLiteRepository
+from forgecruise.sim.clock import VirtualClock
+from forgecruise.sim.sim_agent import SimAgent, SimVerifier
+from forgecruise.sim.sim_vcs import SimVCSProvider
+from forgecruise.storage.object_store import InMemoryObjectStore
+from forgecruise.storage.sqlite_repo import SQLiteRepository
 
 
 def _setup(
     *,
     vcs: SimVCSProvider | None = None,
     verifier: SimVerifier | None = None,
-) -> tuple[PlanFerryEngine, SQLiteRepository, VirtualClock, SimVCSProvider]:
+) -> tuple[ForgeCruiseEngine, SQLiteRepository, VirtualClock, SimVCSProvider]:
     clk = VirtualClock()
     repo = SQLiteRepository(":memory:")
     store = InMemoryObjectStore()
     v = vcs or SimVCSProvider()
-    eng = PlanFerryEngine(
+    eng = ForgeCruiseEngine(
         repo=repo,
         object_store=store,
         vcs=v,

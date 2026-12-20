@@ -9,17 +9,17 @@ bash tools/setup-cloud.sh
 bash tools/verify.sh cloud
 ```
 
-默认创建并复用仓库根目录的 `.venv`。新终端运行 `source .venv/bin/activate`。设置 `PYTHON` 可选定解释器，`PLANFERRY_VENV` 可指定独立的虚拟环境。锁文件变更后重新运行初始化。浏览器默认安装 Chromium。系统缺少共享库且环境允许安装时，在初始化前设置 `PLANFERRY_BROWSER=with-deps`。已有兼容浏览器时可设置 `PLANFERRY_BROWSER=skip` 和 `CHROMIUM_PATH`。不具备浏览器运行条件时可单独执行 Python 测试和 `(cd web && npm run build)`，并在任务报告中列明未执行项。
+默认创建并复用仓库根目录的 `.venv`。新终端运行 `source .venv/bin/activate`。设置 `PYTHON` 可选定解释器，`FORGECRUISE_VENV` 可指定独立的虚拟环境。锁文件变更后重新运行初始化。浏览器默认安装 Chromium。系统缺少共享库且环境允许安装时，在初始化前设置 `FORGECRUISE_BROWSER=with-deps`。已有兼容浏览器时可设置 `FORGECRUISE_BROWSER=skip` 和 `CHROMIUM_PATH`。不具备浏览器运行条件时可单独执行 Python 测试和 `(cd web && npm run build)`，并在任务报告中列明未执行项。
 
 云端验证主动取消 Docker 与 PostgreSQL 的测试开关，避免接触已有服务。包含 Ruff、300 次仿真、普通 pytest、类型同步、前端构建和 Chromium 回归。浏览器使用回环测试服务。业务执行器仍然遵守 [Docker 隔离要求](execution.md)。
 
 ## GitHub Actions
 
-推送、PR 和 Actions → Offline checks → Run workflow 均可触发 `verify`。工作流在临时 runner 上创建独立 PostgreSQL 16 服务，使用动态端口，构建 worker，在设置 `PLANFERRY_DOCKER_TEST=1` 的情况下执行完整验证。任何 pytest 跳过项均使完整验证失败。无需配置数据库仓库密钥。本地复现使用专属测试数据库，账户须能创建和删除临时 schema。
+推送、PR 和 Actions → Offline checks → Run workflow 均可触发 `verify`。工作流在临时 runner 上创建独立 PostgreSQL 16 服务，使用动态端口，构建 worker，在设置 `FORGECRUISE_DOCKER_TEST=1` 的情况下执行完整验证。任何 pytest 跳过项均使完整验证失败。无需配置数据库仓库密钥。本地复现使用专属测试数据库，账户须能创建和删除临时 schema。
 
 ```bash
-docker build --target worker -t planferry-worker:local docker
-PLANFERRY_TEST_POSTGRES_DSN="$TEST_DSN" bash tools/verify.sh full
+docker build --target worker -t forgecruise-worker:local docker
+FORGECRUISE_TEST_POSTGRES_DSN="$TEST_DSN" bash tools/verify.sh full
 ```
 
 PR 在只读权限下比较合并候选和目标提交，检查空白问题、疑似凭据及隔离、权限、发布等敏感改动，生成文件注释与检查摘要。Ruff 执行静态安全规则。规则审查不能代替人工签字。需要 Codex 模型审查时，在有权限的 Codex 账号中为该仓库启用自动审查并确认用量策略。仓库中的 AGENTS.md 提供审查重点。
@@ -28,7 +28,7 @@ PR 在只读权限下比较合并候选和目标提交，检查空白问题、�
 
 `.github/master-protection.json` 是供支持该功能的仓库使用的模板。文件本身不会启用 GitHub 设置。管理员应先核对现有规则和检查名称，仅在没有既有规则时按模板配置。已有规则请逐项合并，避免覆盖额外要求。
 
-模板要求 PR、最新基线、成功的 `verify` 检查、解决所有讨论，禁止强推和删除，对管理员生效。单人维护默认不要求其他人批准。加入第二位独立审查者后建议至少一次有效批准。此模板不授予 PlanFerry 自动合入权限。保护功能不可用期间，直接推送无法由 Actions 事前拦截，请通过 PR 检查后再合入。
+模板要求 PR、最新基线、成功的 `verify` 检查、解决所有讨论，禁止强推和删除，对管理员生效。单人维护默认不要求其他人批准。加入第二位独立审查者后建议至少一次有效批准。此模板不授予 ForgeCruise 自动合入权限。保护功能不可用期间，直接推送无法由 Actions 事前拦截，请通过 PR 检查后再合入。
 
 ## 依赖与发行物
 

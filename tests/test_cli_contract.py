@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from planferry.cli import main
+from forgecruise.cli import main
 
 
 def _run_cli(capsys, argv: list[str]) -> tuple[int, dict]:
-    import planferry.cli as cli
+    import forgecruise.cli as cli
 
     cli.test_actor = argv[argv.index("--actor") + 1] if "--actor" in argv else "eng-a"
     code = main(argv)
@@ -53,9 +53,9 @@ def test_cli_full_local_lifecycle_and_exit_codes(
 
     from fastapi.testclient import TestClient
 
-    from planferry.api.app import create_app
-    from planferry.api.auth import enroll
-    from planferry.runtime import build_local_engine
+    from forgecruise.api.app import create_app
+    from forgecruise.api.auth import enroll
+    from forgecruise.runtime import build_local_engine
 
     engine = build_local_engine(state_dir)
     request.addfinalizer(engine.repo.close)
@@ -64,7 +64,7 @@ def test_cli_full_local_lifecycle_and_exit_codes(
         "eng-b": enroll(engine, "eng-b", "eng-b", "engineer"),
     }
     app = create_app(engine)
-    import planferry.cli as cli
+    import forgecruise.cli as cli
 
     def connect(state):
         return TestClient(app, headers={"Authorization": "Bearer " + tokens[cli.test_actor]})
@@ -83,7 +83,7 @@ def test_cli_full_local_lifecycle_and_exit_codes(
     assert rep_data["scenarios_run"] == 1
 
     # 5. plan new -> export -> review comment -> resolve -> freeze
-    export_yaml = str(tmp_path / "repo" / ".planferry" / "plans" / "p1.yaml")
+    export_yaml = str(tmp_path / "repo" / ".forgecruise" / "plans" / "p1.yaml")
     code, plan_data = _run_cli(
         capsys,
         [
@@ -256,3 +256,45 @@ def test_cli_full_local_lifecycle_and_exit_codes(
 
     code, metrics = _run_cli(capsys, ["harness", "metrics", "--state-dir", state_dir, "--json"])
     assert code == 0 and metrics["sample_size"] == 1
+
+
+def test_legacy_instance_retains_database_and_plan_directory(tmp_path, monkeypatch):
+    import pytest
+
+    from forgecruise.errors import InfraError
+    from forgecruise.models import Actor, Clause, PlanDraft
+    from forgecruise.runtime import (
+        build_local_engine,
+        database_path,
+        resolve_state_dir,
+        save_local_config,
+    )
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("FORGECRUISE_STATE_DIR", str(state))
+    assert resolve_state_dir() == state
+    engine = build_local_engine(state, initialize=True)
+    project = engine.create_project(project_id="p", name="Project", repo_path=str(tmp_path))
+    assert project.sync_dir == ".forgecruise/plans"
+    engine.repo.save_project(project.model_copy(update={"sync_dir": ".planferry/plans"}))
+    engine.repo.close()
+    save_local_config(state, {"adapter": "simulation", "project_id": "p"})
+    (state / "forgecruise.db").rename(state / "planferry.db")
+
+    engine = build_local_engine(state)
+    try:
+        actor = Actor(actor_id="alice")
+        draft = PlanDraft(title="test", clauses=[Clause(clause_id="C1", title="test")])
+        engine.create_plan(project_id="p", plan_id="demo", draft=draft, actor=actor)
+        path = tmp_path / ".planferry/plans/demo.yaml"
+        engine.export_git_plan(plan_id="demo", file_path=path)
+        assert path.is_file()
+        revision = engine.create_revision(plan_id="demo", actor=actor)
+        assert {".planferry/", ".forgecruise/"} <= set(revision.protected_paths)
+        assert not (state / "forgecruise.db").exists()
+    finally:
+        engine.repo.close()
+    (state / "forgecruise.db").touch()
+    with pytest.raises(InfraError, match="Both database names"):
+        database_path(state)

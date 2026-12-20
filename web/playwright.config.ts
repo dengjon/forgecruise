@@ -1,7 +1,7 @@
 import { defineConfig } from "@playwright/test";
 import { randomUUID } from "node:crypto";
-process.env.PF_TEST_ALICE ??= randomUUID();
-process.env.PF_TEST_BOB ??= randomUUID();
+process.env.FORGECRUISE_TEST_ALICE ??= randomUUID();
+process.env.FORGECRUISE_TEST_BOB ??= randomUUID();
 const baseURL = "http://127.0.0.1:17937";
 export default defineConfig({
   expect: { timeout: 6000 },

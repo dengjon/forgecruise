@@ -23,7 +23,7 @@
 
 ### 本地单机运行时拓扑
 
-CLI 与轻量 TypeScript 三视图 Web UI 统一通过本机 `127.0.0.1` 访问同一个 Python FastAPI 守护进程（`planferry daemon`），由进程内单写者状态机独占 SQLite 写事务与对象库写入；离线自测与真实交付仅通过切换 M3 / M6 适配器实现，核心领域逻辑零改动。
+CLI 与轻量 TypeScript 三视图 Web UI 统一通过本机 `127.0.0.1` 访问同一个 Python FastAPI 守护进程（`forgecruise daemon`），由进程内单写者状态机独占 SQLite 写事务与对象库写入；离线自测与真实交付仅通过切换 M3 / M6 适配器实现，核心领域逻辑零改动。
 
 ```mermaid
 flowchart LR
@@ -129,7 +129,7 @@ SQLite 开启 `WAL` 模式，控制面唯一调度循环在串行写事务中执
 
 默认本地 Git Worktree 模式下，通过以下 4 条不可绕过的硬契约闭合防篡改边界（Docker 只读根文件系统，独立工作区挂载）：
 
-1. **契约 1 — M1 冻结受保护路径与不可变必测清单**：批准快照显式冻结 `protected_paths`（默认锁定 `tests/`、验收脚本、CI/规则配置与 `.planferry/` 策略文件）与 `verify_commands`。未经批准条款明示授权，开发节点禁止修改任何受保护路径。
+1. **契约 1 — M1 冻结受保护路径与不可变必测清单**：批准快照显式冻结 `protected_paths`（默认锁定 `tests/`、验收脚本、CI/规则配置与 `.forgecruise/` 策略文件）与 `verify_commands`。未经批准条款明示授权，开发节点禁止修改任何受保护路径。
 2. **契约 2 — M2 任务图越权写集硬拒绝**：任务图须为每节点声明 `read_paths`、`write_paths` 与条款映射；M2 验图检测到 `write_paths` 与 `protected_paths` 相交且未获得独立精确路径批准、含 `..` 路径穿越、绝对路径或指向 `.git/` 时直接硬拒绝，不发票据并落盘安全审计事件。
 3. **契约 3 — `.git`/hooks、凭据与运行时隔离**：每次 Attempt 运行于独立本地工作区，所有 Git 调用强制附加 `-c core.hooksPath=/dev/null` 封堵钩子投毒；执行进程置于 Codex sandbox 中并采用环境变量白名单，**彻底剥离 Git 远端 push 凭据、托管 API Token 与管理密钥**；同时分配独立 `TMPDIR`、工具缓存目录与动态端口区间，阻断并发串扰。
 4. **契约 4 — M4 干净验证 Worktree + 控制面直跑测试 + 全新只读独立审查**：M4 严禁复用 M3 开发目录。验证时控制面从批准基线新建**全新干净验证 Worktree**，仅打入通过路径/符号链接/子模块越界校验的允许路径 `git diff` 补丁；核对未授权路径与基线一致，已批准的精确路径改动须额外恢复并运行原冻结测试，再以 `-c core.hooksPath=/dev/null` 由 **Python 控制面直接运行 `verify_commands`** 采集真实退出码与日志（绝不采信 LLM 自述通过）。独立审查另启**全新只读 Codex CLI 会话**（零 M3 历史上下文、强制只读沙箱、仅注入冻结条款与纯净 diff，支持配置独立审查模型）。
@@ -224,24 +224,24 @@ CLI 与三视图共用本地 FastAPI 控制面，全命令支持 `--json` 及**�
 
 ### Git-native 方案同步契约（D7）
 
-方案正文存放在目标仓库 `.planferry/plans/<plan-id>.yaml`（或带 YAML frontmatter 的 `.md`），包含稳定条款 ID、验收样例、依赖声明、冻结 `protected_paths` 与 `verify_commands`。`plan import` 校验结构与摘要后按乐观锁写入 DB 索引，冲突返回退出码 `3` 并打印差异；`plan export` 按规范字段序回写文件，保持 Git diff 干净可读，兼顾本地编辑器/PR 审阅与控制面事务一致性。
+方案正文存放在目标仓库 `.forgecruise/plans/<plan-id>.yaml`（或带 YAML frontmatter 的 `.md`），包含稳定条款 ID、验收样例、依赖声明、冻结 `protected_paths` 与 `verify_commands`。`plan import` 校验结构与摘要后按乐观锁写入 DB 索引，冲突返回退出码 `3` 并打印差异；`plan export` 按规范字段序回写文件，保持 Git diff 干净可读，兼顾本地编辑器/PR 审阅与控制面事务一致性。
 
 ### 完整 CLI 命令面
 
 | 命令 | 核心子命令与职责 | 典型场景与契约要点 |
 | --- | --- | --- |
-| `planferry init` | 初始化项目配置、SQLite 存储、对象库与 `.planferry/` 模板，选定适配器（`local-bare` / `github`） | `--json` 输出项目 ID 与初始化摘要 |
-| `planferry doctor` | 体检 Python/Git/Codex CLI 版本、Worktree hooks 隔离、托管凭据与能力档位 | 异常项返回非零退出码并给出修复建议 |
-| `planferry plan` | `new` / `import` / `export` / `diff` / `show`：Git-native 方案管理与草稿对比 | 终端完成起草、导入导出与差异审查 |
-| `planferry review` | `comment` / `resolve-comment` / `list`：锚定条款版本的评论与阻断标记 | 终端轻量评审与阻断清理 |
-| `planferry approve` | 校验摘要并批准版本（支持 `--supersede <rev>`、双签或显式 Solo 标记） | 原子冻结快照并创建唯一 Run |
-| `planferry run` | `list` / `show` / `logs` / `cancel` / `retry`：观测与控制执行生命周期 | `logs --follow` 消费 SSE 实时日志流 |
-| `planferry status` | 汇总 DAG 态势、Worktree 槽位、五维预算余量与阻塞摘要 | `--watch` 实时刷新，等价流水线态势视图 |
-| `planferry accept` | 展示整项证据摘要、按包摘要签字接受并触发 M6 合入或人工引导 | 强绑定 `--digest`，防误签旧包 |
-| `planferry return` | 指定 `--clause`、`--actual`、`--expected`、`--reason` 按条款退回 | 原子扣减修复轮次并派发新尝试 |
-| `planferry exception` | `list` / `show` / `resolve`：按根因查看并由授权人处置阻塞例外 | 支持增量预算授权与审计落盘 |
-| `planferry harness` | `metrics` / `eval-l1` / `propose` / `report` / `rollback`：指标复算与双层验效 | 首版完整承载 Harness 报告与对照操作 |
-| `planferry sim` | `run` / `replay`：调度 `SimAgent` + `LocalBareGitAdapter` 离线回归与故障注入 | 支持 `--seed` 复现与 L1 CI 门禁 |
+| `forgecruise init` | 初始化项目配置、SQLite 存储、对象库与 `.forgecruise/` 模板，选定适配器（`local-bare` / `github`） | `--json` 输出项目 ID 与初始化摘要 |
+| `forgecruise doctor` | 体检 Python/Git/Codex CLI 版本、Worktree hooks 隔离、托管凭据与能力档位 | 异常项返回非零退出码并给出修复建议 |
+| `forgecruise plan` | `new` / `import` / `export` / `diff` / `show`：Git-native 方案管理与草稿对比 | 终端完成起草、导入导出与差异审查 |
+| `forgecruise review` | `comment` / `resolve-comment` / `list`：锚定条款版本的评论与阻断标记 | 终端轻量评审与阻断清理 |
+| `forgecruise approve` | 校验摘要并批准版本（支持 `--supersede <rev>`、双签或显式 Solo 标记） | 原子冻结快照并创建唯一 Run |
+| `forgecruise run` | `list` / `show` / `logs` / `cancel` / `retry`：观测与控制执行生命周期 | `logs --follow` 消费 SSE 实时日志流 |
+| `forgecruise status` | 汇总 DAG 态势、Worktree 槽位、五维预算余量与阻塞摘要 | `--watch` 实时刷新，等价流水线态势视图 |
+| `forgecruise accept` | 展示整项证据摘要、按包摘要签字接受并触发 M6 合入或人工引导 | 强绑定 `--digest`，防误签旧包 |
+| `forgecruise return` | 指定 `--clause`、`--actual`、`--expected`、`--reason` 按条款退回 | 原子扣减修复轮次并派发新尝试 |
+| `forgecruise exception` | `list` / `show` / `resolve`：按根因查看并由授权人处置阻塞例外 | 支持增量预算授权与审计落盘 |
+| `forgecruise harness` | `metrics` / `eval-l1` / `propose` / `report` / `rollback`：指标复算与双层验效 | 首版完整承载 Harness 报告与对照操作 |
+| `forgecruise sim` | `run` / `replay`：调度 `SimAgent` + `LocalBareGitAdapter` 离线回归与故障注入 | 支持 `--seed` 复现与 L1 CI 门禁 |
 
 ## 适配、恢复与本地运维
 

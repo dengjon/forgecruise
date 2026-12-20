@@ -1,8 +1,8 @@
 import pytest
 
-from planferry.errors import InfraError
-from planferry.execution import antigravity as agy
-from planferry.execution import model_command
+from forgecruise.errors import InfraError
+from forgecruise.execution import antigravity as agy
+from forgecruise.execution import model_command
 
 
 def test_antigravity_isolation_and_denials(monkeypatch):
@@ -16,9 +16,9 @@ def test_antigravity_isolation_and_denials(monkeypatch):
         "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"},
         "Containers": {"proxy": {"IPv4Address": "192.0.2.9/24"}},
     }
-    monkeypatch.setenv("PLANFERRY_AGY_NETWORK", "restricted")
-    monkeypatch.setenv("PLANFERRY_AGY_AUTH_VOLUME", "auth-only")
-    monkeypatch.setenv("PLANFERRY_AGY_PROXY", "http://192.0.2.9:3128")
+    monkeypatch.setenv("FORGECRUISE_AGY_NETWORK", "restricted")
+    monkeypatch.setenv("FORGECRUISE_AGY_AUTH_VOLUME", "auth-only")
+    monkeypatch.setenv("FORGECRUISE_AGY_PROXY", "http://192.0.2.9:3128")
     monkeypatch.setattr(
         agy, "inspect_resource", lambda kind, name, env: network if kind == "network" else volume
     )
@@ -39,6 +39,6 @@ def test_antigravity_isolation_and_denials(monkeypatch):
             ctx.setitem(obj, key, value)
             with pytest.raises(InfraError):
                 agy.configure(["--network=none"], {})
-    monkeypatch.setenv("PLANFERRY_AGY_PROXY", "http://other.invalid")
+    monkeypatch.setenv("FORGECRUISE_AGY_PROXY", "http://other.invalid")
     with pytest.raises(InfraError):
         agy.configuration({})

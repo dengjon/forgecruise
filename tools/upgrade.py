@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path[:0] = [str(root / "src"), str(root / "vendor")]
-import planferry
-if not Path(planferry.__file__).resolve().is_relative_to(root / "src"):
+import forgecruise
+if not Path(forgecruise.__file__).resolve().is_relative_to(root / "src"):
     raise RuntimeError("Candidate import mismatch")
 """
 
@@ -47,7 +47,7 @@ MIGRATE = (
     BOOTSTRAP
     + """
 import sqlite3
-from planferry.storage.migrations import apply_migrations, MIGRATIONS
+from forgecruise.storage.migrations import apply_migrations, MIGRATIONS
 db=sqlite3.connect(sys.argv[2])
 try:
     for _ in range(2):
@@ -60,17 +60,17 @@ finally:
 
 
 def checked(argv, script, deadline):
-    # Do not inherit PLANFERRY_STATE_DIR, even for the immutable baseline.
+    # Do not inherit FORGECRUISE_STATE_DIR, even for the immutable baseline.
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(
             HOME=scratch,
             TMPDIR=scratch,
             PATH=os.defpath,
-            PLANFERRY_DOCKER_TEST="1",
+            FORGECRUISE_DOCKER_TEST="1",
             PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         )
-        if os.environ.get("PLANFERRY_IMAGE"):
-            env["PLANFERRY_IMAGE"] = os.environ["PLANFERRY_IMAGE"]
+        if os.environ.get("FORGECRUISE_IMAGE"):
+            env["FORGECRUISE_IMAGE"] = os.environ["FORGECRUISE_IMAGE"]
         subprocess.run(
             [sys.executable, "-I", "-S", "-B", "-c", script, *argv],
             env=env,
@@ -129,9 +129,9 @@ def verify(candidate, trial):
     if candidate == ROOT or trial.is_relative_to(candidate) or trial.is_relative_to(ROOT):
         raise ValueError("Expected independent candidate and trial state")
     # A daemon's state directory must never be passed in place of the copied database.
-    if {p.name for p in trial.iterdir()} != {"planferry.db", "config.json"}:
+    if {p.name for p in trial.iterdir()} != {"forgecruise.db", "config.json"}:
         raise ValueError("Expected only a trial database and configuration")
-    db = trial / "planferry.db"
+    db = trial / "forgecruise.db"
     if db.is_symlink() or db.stat().st_nlink != 1:
         raise ValueError("Expected independent trial database")
     baseline = inventory(db)

@@ -26,21 +26,21 @@
 python -m pip install -e '.[dev]'
 ruff check .
 ruff format --check .
-planferry sim run --seed 42 --iterations 300 --json
-PLANFERRY_DOCKER_TEST=1 pytest -q
-planferry sim l1 --json
+forgecruise sim run --seed 42 --iterations 300 --json
+FORGECRUISE_DOCKER_TEST=1 pytest -q
+forgecruise sim l1 --json
 (cd web && npm ci && npm run generate && npm test)
 ```
 
-L0 失败报告给出迭代对应的子种子。使用 `planferry sim replay --seed "$SEED" --json` 复现单次事件顺序。L1 需要本地镜像和 Docker，使用独立临时仓库、SQLite WAL 和模拟开发行为，实际执行测试命令。CLI 的 `--json` 输出和 SSE 均适用于自动化。长连接日志按行输出 JSON。
+L0 失败报告给出迭代对应的子种子。使用 `forgecruise sim replay --seed "$SEED" --json` 复现单次事件顺序。L1 需要本地镜像和 Docker，使用独立临时仓库、SQLite WAL 和模拟开发行为，实际执行测试命令。CLI 的 `--json` 输出和 SSE 均适用于自动化。长连接日志按行输出 JSON。
 
 ## 角色与项目
 
-- 实例管理员通过 `member issue` 绑定唯一 Git 身份。成员可在另一个终端用 `PLANFERRY_TOKEN_FILE` 选择自己的凭据。`--actor` 仅核对已认证身份。角色在服务端生效。
+- 实例管理员通过 `member issue` 绑定唯一 Git 身份。成员可在另一个终端用 `FORGECRUISE_TOKEN_FILE` 选择自己的凭据。`--actor` 仅核对已认证身份。角色在服务端生效。
 - 轮换时使用 `member rotate`，指定原身份、角色和新的凭据文件路径。撤销使用 `member revoke`。不得将凭据、工作区状态或对象库放入源码仓库。
 - 管理员只可在初始化时显式启用 Solo，批准还需附 `--solo`。团队默认验收人为批准人，可在冻结前指定其他非作者成员。
 - 受保护文件变更必须在草稿 `approved_paths` 中逐一列明。管理员以 `approve "$REVISION" --grant-paths "$FILE"` 单独授权，再按正常流程批准。原冻结测试始终作为额外基线。
-- 停机并核清预占后可执行 `planferry provider antigravity` 或 `planferry provider codex`。通过预检后新尝试使用新适配器。原尝试记录及证据保留。
+- 停机并核清预占后可执行 `forgecruise provider antigravity` 或 `forgecruise provider codex`。通过预检后新尝试使用新适配器。原尝试记录及证据保留。
 
 ## 实验
 

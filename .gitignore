@@ -24,6 +24,11 @@ htmlcov/
 *.db-shm
 *.sqlite
 *.sqlite3
+.forgecruise-state/
+.forgecruise/state/
+.forgecruise/daemon.token
+
+# Keep legacy instance files out of version control
 .planferry-state/
 .planferry/state/
 .planferry/daemon.token

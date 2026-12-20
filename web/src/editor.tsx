@@ -261,7 +261,7 @@ export function Editor({
               values={
                 d?.[key] ??
                 (key === "protected_paths"
-                  ? ["tests/", ".github/", ".planferry/"]
+                  ? ["tests/", ".github/", ".forgecruise/"]
                   : key === "verify_commands"
                     ? ["pytest"]
                     : [])

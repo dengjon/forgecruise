@@ -1,17 +1,18 @@
 import argparse
+import json
 import zipfile
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from planferry import operations as ops
-from planferry.errors import GateBlockedError, InfraError
-from planferry.models import Candidate, Project, Run, RunState
-from planferry.runtime import exclusive, save_local_config
-from planferry.storage.object_store import LocalObjectStore
-from planferry.storage.sqlite_repo import SQLiteRepository
-from planferry.vcs.common import git
+from forgecruise import operations as ops
+from forgecruise.errors import GateBlockedError, InfraError
+from forgecruise.models import Candidate, Project, Run, RunState
+from forgecruise.runtime import exclusive, save_local_config
+from forgecruise.storage.object_store import LocalObjectStore
+from forgecruise.storage.sqlite_repo import SQLiteRepository
+from forgecruise.vcs.common import git
 
 
 @pytest.fixture
@@ -129,6 +130,24 @@ def test_snapshot_restore(state, tmp_path):
         assert (target / "admin.token").stat().st_mode & 0o777 == 0o600
 
 
+def test_restore_legacy_snapshot(state, tmp_path):
+    source = tmp_path / "backup.zip"
+    ops.backup(state, source)
+    legacy = tmp_path / "legacy.zip"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(legacy, "w") as archive:
+        manifest = json.loads(original.read("manifest.json"))
+        for name in manifest:
+            target = "planferry.db" if name == ops.DATABASE else name
+            archive.writestr(target, original.read(name))
+        manifest["planferry.db"] = manifest.pop(ops.DATABASE)
+        archive.writestr("manifest.json", json.dumps(manifest))
+    target = tmp_path / "restored"
+    with exclusive(target):
+        assert ops.restore(target, legacy, ops.digest(legacy))["project_id"] == "p"
+        assert (target / "forgecruise.db").is_file()
+        assert not (target / "planferry.db").exists()
+
+
 def test_secret_and_unfinished_work_rejected(state, tmp_path):
     path = tmp_path / "x"
     with ops.database(state) as db, db:
@@ -160,7 +179,7 @@ def test_switch_and_rollback(state, tmp_path, success):
     for root in (old, new):
         folder = root / "bin"
         folder.mkdir(parents=True)
-        for name in ("planferry", "verify-upgrade"):
+        for name in ("forgecruise", "verify-upgrade"):
             script = folder / name
             script.write_text("#!/bin/sh\nexit " + ("0" if root == old or success else "1") + "\n")
             script.chmod(0o555)
@@ -176,7 +195,7 @@ def test_switch_and_rollback(state, tmp_path, success):
             with pytest.raises(GateBlockedError, match="check failed"):
                 ops.promote(state, new, ops.release_digest(new))
         assert (state / "active").resolve() == old
-        assert list(state.glob("archive-*/planferry.db"))
+        assert list(state.glob("archive-*/forgecruise.db"))
     finally:
         for root in (old, new):
             root.chmod(0o700)

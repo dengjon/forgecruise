@@ -6,20 +6,20 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from planferry.api.app import create_app
-from planferry.engine import PlanFerryEngine
-from planferry.sim.clock import VirtualClock
-from planferry.sim.sim_agent import SimAgent, SimVerifier
-from planferry.sim.sim_vcs import SimVCSProvider
-from planferry.storage.object_store import InMemoryObjectStore
-from planferry.storage.sqlite_repo import SQLiteRepository
+from forgecruise.api.app import create_app
+from forgecruise.engine import ForgeCruiseEngine
+from forgecruise.sim.clock import VirtualClock
+from forgecruise.sim.sim_agent import SimAgent, SimVerifier
+from forgecruise.sim.sim_vcs import SimVCSProvider
+from forgecruise.storage.object_store import InMemoryObjectStore
+from forgecruise.storage.sqlite_repo import SQLiteRepository
 
 
 def _make_client(tmp_path) -> tuple[TestClient, SQLiteRepository, str]:
     token = "test-secret-token"
     clock = VirtualClock()
     repo = SQLiteRepository(":memory:")
-    engine = PlanFerryEngine(
+    engine = ForgeCruiseEngine(
         repo=repo,
         object_store=InMemoryObjectStore(),
         vcs=SimVCSProvider(),
@@ -27,7 +27,7 @@ def _make_client(tmp_path) -> tuple[TestClient, SQLiteRepository, str]:
         verifier=SimVerifier(),
         clock=clock,
     )
-    from planferry.api.auth import enroll
+    from forgecruise.api.auth import enroll
 
     engine.create_project(project_id="core", name="Core", repo_path=str(tmp_path))
     for actor in ("eng-a", "eng-b"):
@@ -51,8 +51,8 @@ def _headers(
         "Idempotency-Key": uuid.uuid4().hex,
         "If-Match": "*",
         "Authorization": f"Bearer {token}{actor}",
-        "X-PlanFerry-Actor": actor,
-        "X-PlanFerry-Role": role,
+        "X-ForgeCruise-Actor": actor,
+        "X-ForgeCruise-Role": role,
     }
     if idempotency_key:
         h["Idempotency-Key"] = idempotency_key
@@ -119,7 +119,7 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         assert "title" in p_412.json()["details"]["diff"]["fields"]
 
         # Git-native export & import via /v1/plans/{id}/sync
-        yaml_file = tmp_path / ".planferry" / "plans" / "plan-http.yaml"
+        yaml_file = tmp_path / ".forgecruise" / "plans" / "plan-http.yaml"
         exp_res = client.post(
             "/v1/plans/plan-http/sync",
             json={"direction": "export", "path": str(yaml_file)},

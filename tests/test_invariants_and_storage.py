@@ -8,21 +8,21 @@ from pathlib import Path
 
 import pytest
 
-from planferry.errors import (
+from forgecruise.errors import (
     EvidenceInvalidError,
     OptimisticLockError,
     ProtectedPathViolationError,
     ValidationError,
 )
-from planferry.git_native import export_plan_file, import_plan_file
-from planferry.invariants import (
+from forgecruise.git_native import export_plan_file, import_plan_file
+from forgecruise.invariants import (
     check_write_paths_against_protected,
     detect_graph_cycle,
     validate_patch_paths,
     validate_task_graph,
     verify_evidence_quad,
 )
-from planferry.models import (
+from forgecruise.models import (
     Clause,
     EvidenceBundle,
     EvidenceItem,
@@ -34,8 +34,8 @@ from planferry.models import (
     TaskGraph,
     TaskNode,
 )
-from planferry.storage.object_store import InMemoryObjectStore, LocalObjectStore
-from planferry.storage.sqlite_repo import SQLiteRepository
+from forgecruise.storage.object_store import InMemoryObjectStore, LocalObjectStore
+from forgecruise.storage.sqlite_repo import SQLiteRepository
 
 
 def _sample_revision() -> PlanRevision:
@@ -50,7 +50,7 @@ def _sample_revision() -> PlanRevision:
             Clause(clause_id="C1", title="First"),
             Clause(clause_id="C2", title="Second"),
         ],
-        protected_paths=["tests/", ".github/", ".planferry/"],
+        protected_paths=["tests/", ".github/", ".forgecruise/"],
         verify_commands=["pytest"],
     )
     return rev.model_copy(
@@ -62,7 +62,7 @@ def _sample_revision() -> PlanRevision:
 
 
 def test_sqlite_wal_and_foreign_keys_and_migrations(tmp_path: Path) -> None:
-    db_file = tmp_path / "state" / "planferry.db"
+    db_file = tmp_path / "state" / "forgecruise.db"
     repo = SQLiteRepository(db_file)
     try:
         assert repo.journal_mode() == "wal"
@@ -109,14 +109,14 @@ def test_local_object_store_immutability_and_corruption_detection(tmp_path: Path
 
 
 def test_protected_path_and_traversal_hard_rejection() -> None:
-    protected = ["tests/", ".github/", ".planferry/"]
+    protected = ["tests/", ".github/", ".forgecruise/"]
     assert check_write_paths_against_protected(["src/app.py"], protected) == ["src/app.py"]
 
     for bad in [
         "tests/test_core.py",
         "tests",
         ".github/workflows/ci.yml",
-        ".planferry/plans/p1.yaml",
+        ".forgecruise/plans/p1.yaml",
         "../outside.py",
         "/etc/passwd",
         ".git/hooks/pre-commit",
@@ -252,8 +252,8 @@ def test_git_native_yaml_and_markdown_roundtrip_and_412(tmp_path: Path) -> None:
             Plan(plan_id="plan-timeout", project_id="p1", author="eng-a", draft=draft)
         )
 
-        yaml_path = tmp_path / ".planferry" / "plans" / "plan-timeout.yaml"
-        md_path = tmp_path / ".planferry" / "plans" / "plan-timeout.md"
+        yaml_path = tmp_path / ".forgecruise" / "plans" / "plan-timeout.yaml"
+        md_path = tmp_path / ".forgecruise" / "plans" / "plan-timeout.md"
         export_plan_file(plan, yaml_path)
         export_plan_file(plan, md_path)
 

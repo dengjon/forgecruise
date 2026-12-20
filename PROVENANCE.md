@@ -1,6 +1,6 @@
 # Clean-Room Provenance
 
-This repository (`planferry`) is an independent, clean-room implementation of the PlanFerry 0.3 specification.
+ForgeCruise (formerly PlanFerry) is an independent, clean-room implementation of the PlanFerry 0.3 specification.
 
 ## Specification Baseline
 

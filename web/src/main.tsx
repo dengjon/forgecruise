@@ -29,7 +29,7 @@ function Brand() {
       <span>
         <Ship size={23} />
       </span>
-      PlanFerry
+      ForgeCruise
     </div>
   );
 }
@@ -135,7 +135,7 @@ function Workspace({
   }, [api]);
   const [title, , View] = views[view];
   useEffect(() => {
-    document.title = "PlanFerry · " + title;
+    document.title = "ForgeCruise · " + title;
   }, [title]);
   return (
     <Context.Provider value={{ api, actor, project, tick, refresh }}>

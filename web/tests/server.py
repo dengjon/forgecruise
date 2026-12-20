@@ -6,10 +6,10 @@ from tempfile import TemporaryDirectory
 
 import uvicorn
 
-from planferry.api.app import create_app
-from planferry.api.auth import enroll
-from planferry.models import Actor, Clause, PlanDraft
-from planferry.runtime import build_local_engine
+from forgecruise.api.app import create_app
+from forgecruise.api.auth import enroll
+from forgecruise.models import Actor, Clause, PlanDraft
+from forgecruise.runtime import build_local_engine
 
 with TemporaryDirectory() as directory:
     engine = build_local_engine(Path(directory), initialize=True)
@@ -25,7 +25,7 @@ with TemporaryDirectory() as directory:
             actor,
             actor + "@example.invalid",
             role,
-            token=os.environ["PF_TEST_" + actor.upper()],
+            token=os.environ["FORGECRUISE_TEST_" + actor.upper()],
         )
     engine.create_plan(
         project_id="demo",

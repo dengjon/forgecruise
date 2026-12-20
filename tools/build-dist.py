@@ -40,8 +40,8 @@ def build(output: Path, tag: str | None) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
         source = stage / "source"
-        shutil.copytree(ROOT / "src" / "planferry", source / "src" / "planferry", ignore=IGNORE)
-        shutil.copytree(web, source / "src" / "planferry" / "_web")
+        shutil.copytree(ROOT / "src" / "forgecruise", source / "src" / "forgecruise", ignore=IGNORE)
+        shutil.copytree(web, source / "src" / "forgecruise" / "_web")
         for name in ("pyproject.toml", "README.md", "LICENSE"):
             shutil.copyfile(ROOT / name, source / name)
         pip(
@@ -55,8 +55,8 @@ def build(output: Path, tag: str | None) -> None:
         )
         (wheel,) = stage.glob("*.whl")
         with zipfile.ZipFile(wheel) as z:
-            if "planferry/_web/index.html" not in z.namelist() or not any(
-                name.startswith("planferry/_web/assets/") and name.endswith(".js")
+            if "forgecruise/_web/index.html" not in z.namelist() or not any(
+                name.startswith("forgecruise/_web/assets/") and name.endswith(".js")
                 for name in z.namelist()
             ):
                 raise RuntimeError("Web application missing from wheel")
@@ -74,11 +74,11 @@ def build(output: Path, tag: str | None) -> None:
         # The release launcher imports packages directly. pip scripts carry host shebangs.
         if (vendor / "bin").is_dir():
             shutil.rmtree(vendor / "bin")
-        release = stage / f"planferry-{VERSION}-linux-x86_64-py312"
+        release = stage / f"forgecruise-{VERSION}-linux-x86_64-py312"
         package(ROOT, vendor, release)
         try:
             subprocess.run(
-                [release / "bin/planferry", "sim", "run", "--iterations", "5", "--json"],
+                [release / "bin/forgecruise", "sim", "run", "--iterations", "5", "--json"],
                 check=True,
                 cwd=tmp,
             )

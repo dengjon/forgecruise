@@ -1,6 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 async function login(page: Page, token: string) {
   await page.goto("/");
+  await expect(page).toHaveTitle("ForgeCruise · 方案评审");
   await page.getByLabel("个人令牌").fill(token);
   await page.keyboard.press("Enter");
   await expect(page.getByRole("navigation").getByRole("button")).toHaveCount(3);
@@ -29,12 +30,12 @@ test("双人协作、事件续传、并发冲突和绑定证据的整项验收",
       }),
     { times: 1 },
   );
-  await login(page, process.env.PF_TEST_ALICE!);
+  await login(page, process.env.FORGECRUISE_TEST_ALICE!);
   await resumed;
   const other = await browser.newPage({
     viewport: { width: 360, height: 750 },
   });
-  await login(other, process.env.PF_TEST_BOB!);
+  await login(other, process.env.FORGECRUISE_TEST_BOB!);
   const alice = (name: string) =>
     page.getByRole("button", { name, exact: true });
   const bob = (name: string) =>
@@ -79,14 +80,14 @@ test("双人协作、事件续传、并发冲突和绑定证据的整项验收",
   const request = await decision;
   expect(request.headers()["if-match"]).toEqual(request.postDataJSON().digest);
   expect(request.headers()["idempotency-key"]).toBeTruthy();
-  expect(request.headers()["x-planferry-actor"]).toBeUndefined();
+  expect(request.headers()["x-forgecruise-actor"]).toBeUndefined();
   await expect(other.getByRole("dialog")).toHaveCount(0);
   await expect(other.getByText("已接受").first()).toBeVisible();
   await other.close();
 });
 
 test("新建、条款退回、权限限制与管理员增量授权", async ({ page, browser }) => {
-  await login(page, process.env.PF_TEST_ALICE!);
+  await login(page, process.env.FORGECRUISE_TEST_ALICE!);
   const alice = (name: string) =>
     page.getByRole("button", { name, exact: true });
   await alice("新建方案").click();
@@ -105,7 +106,7 @@ test("新建、条款退回、权限限制与管理员增量授权", async ({ pa
   const other = await browser.newPage({
     viewport: { width: 360, height: 750 },
   });
-  await login(other, process.env.PF_TEST_BOB!);
+  await login(other, process.env.FORGECRUISE_TEST_BOB!);
   const bob = (name: string) =>
     other.getByRole("button", { name, exact: true });
   await other.getByRole("button", { name: /重试次数限制/ }).click();

@@ -9,7 +9,7 @@ from pathlib import Path
 
 def package(source: Path, vendor: Path, output: Path):
     inputs = {
-        "src/planferry": source / "src/planferry",
+        "src/forgecruise": source / "src/forgecruise",
         "tests": source / "tests",
         "tools": source / "tools",
         "web/dist": source / "web/dist",

@@ -6,13 +6,13 @@
 
 | 变量 | 取值 |
 | --- | --- |
-| PLANFERRY_VCS_PROJECT | 本机项目 ID |
-| PLANFERRY_VCS_PROVIDER | 与项目一致的 github、gitlab、bitbucket-cloud 或 bitbucket-dc |
-| PLANFERRY_VCS_REPOSITORY | owner/repo，GitLab 可含子组，DC 使用 PROJECT/slug |
-| PLANFERRY_VCS_ORIGIN | 仅 DC，HTTPS 根地址，可含端口 |
-| PLANFERRY_VCS_TOKEN | 兼容 REST Bearer 和 Git HTTPS 的短期令牌 |
-| PLANFERRY_VCS_WRITE | 仅显式设置为 1 才能推送隔离分支、新建变更、评论或执行受保护合入 |
-| PLANFERRY_VCS_WEBHOOK_SECRET | 可选 HMAC-SHA256 密钥。normalize 接受原始 body 字节、signature、event、delivery。未提供公网接收端。 |
+| FORGECRUISE_VCS_PROJECT | 本机项目 ID |
+| FORGECRUISE_VCS_PROVIDER | 与项目一致的 github、gitlab、bitbucket-cloud 或 bitbucket-dc |
+| FORGECRUISE_VCS_REPOSITORY | owner/repo，GitLab 可含子组，DC 使用 PROJECT/slug |
+| FORGECRUISE_VCS_ORIGIN | 仅 DC，HTTPS 根地址，可含端口 |
+| FORGECRUISE_VCS_TOKEN | 兼容 REST Bearer 和 Git HTTPS 的短期令牌 |
+| FORGECRUISE_VCS_WRITE | 仅显式设置为 1 才能推送隔离分支、新建变更、评论或执行受保护合入 |
+| FORGECRUISE_VCS_WEBHOOK_SECRET | 可选 HMAC-SHA256 密钥。normalize 接受原始 body 字节、signature、event、delivery。未提供公网接收端。 |
 
 Git 访问经私有 bare 中转库。读取基线会把提交对象导入源仓库。写入需要候选分支及 PR/MR、评论权限。检查权限应包括分支保护只读、评审、检查与状态读取。禁用管理员和绕过权限。工作进程不应继承这些变量。
 

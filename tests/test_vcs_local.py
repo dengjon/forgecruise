@@ -4,10 +4,10 @@ import json
 import httpx
 import pytest
 
-from planferry.canonical import sha256_bytes
-from planferry.models import Candidate, MergeIntent, MergeTier, Project, Run
-from planferry.ports import VCSProvider
-from planferry.vcs import (
+from forgecruise.canonical import sha256_bytes
+from forgecruise.models import Candidate, MergeIntent, MergeTier, Project, Run
+from forgecruise.ports import VCSProvider
+from forgecruise.vcs import (
     BitbucketCloudAdapter,
     BitbucketDCAdapter,
     GitHubAdapter,
@@ -15,7 +15,7 @@ from planferry.vcs import (
     LocalBareGitAdapter,
     build_vcs,
 )
-from planferry.vcs.common import fetch, git
+from forgecruise.vcs.common import fetch, git
 
 
 @pytest.fixture

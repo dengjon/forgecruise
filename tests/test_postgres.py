@@ -10,9 +10,9 @@ from uuid import uuid4
 
 import pytest
 
-from planferry.errors import IdempotencyConflictError, LeaseStaleError
-from planferry.models import HarnessEvent
-from planferry.storage.postgres import PostgresPrototype
+from forgecruise.errors import IdempotencyConflictError, LeaseStaleError
+from forgecruise.models import HarnessEvent
+from forgecruise.storage.postgres import PostgresPrototype
 
 
 class OfflineContract(PostgresPrototype):
@@ -43,7 +43,7 @@ def connect(request, tmp_path):
 
         yield local
         return
-    dsn = os.getenv("PLANFERRY_TEST_POSTGRES_DSN")
+    dsn = os.getenv("FORGECRUISE_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("PostgreSQL integration needs an isolated test DSN")
     import psycopg

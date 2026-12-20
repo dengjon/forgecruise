@@ -1,8 +1,10 @@
-# PlanFerry
+# ForgeCruise
 
-PlanFerry 是自托管的方案驱动交付平台。工程师共同起草和批准方案，控制面在隔离工作区执行、审查和测试，验收人按冻结条款决定接受或退回。接受后仍需满足托管平台的原生门禁并核对合入结果。
+ForgeCruise 是一个自托管的自主软件工程平台。工程师先定义方案、验收标准和执行边界。方案批准后，ForgeCruise 自动拆分任务，在隔离工作区编写代码、独立审查、构建和测试，并在预算内修复问题。工程师在合入前按条款验收，遇到需要授权或判断的异常时介入。系统检查仓库原生合入条件，并核对最终合入的代码。
 
 **0.4 Alpha** 提供 Python 控制面、CLI、TypeScript 三视图、SQLite WAL、内容寻址对象库、Docker 工作区和离线靶场。真实执行器为 Codex CLI 和 Antigravity CLI。外部托管默认断开。开发和契约测试状态见[验收矩阵](docs/acceptance.md)。
+
+从 PlanFerry 升级的用户请先阅读[更名与迁移说明](docs/operations.md#从-planferry-迁移)。
 
 ## 云端开发
 
@@ -16,29 +18,29 @@ Codex Web 连接仓库后，运行 `bash tools/setup-cloud.sh` 初始化，再�
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'
-planferry sim run --iterations 120 --seed 42 --json
-docker build --target worker -t planferry-worker:local docker
-planferry sim l1 --json
+forgecruise sim run --iterations 120 --seed 42 --json
+docker build --target worker -t forgecruise-worker:local docker
+forgecruise sim l1 --json
 (cd web && npm ci && npm run build)
 ```
 
 选择一个已有提交的测试仓库，将 `REPO` 设为仓库路径，`STATE` 设为仓库外独立、私有的状态目录，`BRANCH` 设为已存在的目标分支。每个实例管理一个项目。
 
 ```sh
-export PLANFERRY_STATE_DIR="$STATE"
-planferry init --repo-path "$REPO" --default-branch "$BRANCH" --project-id demo --admin alice --git-identity alice
-planferry doctor --json
-planferry daemon
+export FORGECRUISE_STATE_DIR="$STATE"
+forgecruise init --repo-path "$REPO" --default-branch "$BRANCH" --project-id demo --admin alice --git-identity alice
+forgecruise doctor --json
+forgecruise daemon
 ```
 
-新终端使用同一实例配置。管理员为第二人签发独立凭据，`PEER_FILE` 应为仓库外尚不存在的私有文件。通过受控方式交付给成员。成员使用自己的 `PLANFERRY_TOKEN_FILE`，无需读取服务端状态目录。
+新终端使用同一实例配置。管理员为第二人签发独立凭据，`PEER_FILE` 应为仓库外尚不存在的私有文件。通过受控方式交付给成员。成员使用自己的 `FORGECRUISE_TOKEN_FILE`，无需读取服务端状态目录。
 
 ```sh
-planferry member issue bob --git-identity bob --output "$PEER_FILE"
-planferry plan new example --title "交付示例" --acceptor bob --target-branch "$BRANCH"
-planferry plan freeze example
-PLANFERRY_TOKEN_FILE="$PEER_FILE" planferry approve example@r1
-planferry status --watch
+forgecruise member issue bob --git-identity bob --output "$PEER_FILE"
+forgecruise plan new example --title "交付示例" --acceptor bob --target-branch "$BRANCH"
+forgecruise plan freeze example
+FORGECRUISE_TOKEN_FILE="$PEER_FILE" forgecruise approve example@r1
+forgecruise status --watch
 ```
 
 默认 `local-bare` 仅更新实例内独立的 Git 仓。默认 `offline` 执行器产生合成变更，验证镜像需包含方案所要求的命令和项目依赖。仅需演示界面时，可在独立新实例初始化时指定 `--adapter simulation`，其模拟远端仅在进程内有效。单人演练须在初始化时指定 `--allow-solo` 并在批准时显式指定 `--solo`。使用 Web 时访问 [本地工作台](http://127.0.0.1:8787/)，使用个人令牌登录。

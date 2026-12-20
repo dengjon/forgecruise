@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from planferry.budget import record_budget_consumption
-from planferry.engine import PlanFerryEngine
-from planferry.errors import (
+from forgecruise.budget import record_budget_consumption
+from forgecruise.engine import ForgeCruiseEngine
+from forgecruise.errors import (
     ForbiddenError,
     OptimisticLockError,
     SelfApprovalError,
     ValidationError,
 )
-from planferry.models import (
+from forgecruise.models import (
     Actor,
     ActorRole,
     BudgetLimits,
@@ -25,11 +25,11 @@ from planferry.models import (
     PlanDraft,
     RunState,
 )
-from planferry.sim.clock import VirtualClock
-from planferry.sim.sim_agent import SimAgent, SimBehavior, SimVerifier
-from planferry.sim.sim_vcs import SimVCSProvider
-from planferry.storage.object_store import InMemoryObjectStore
-from planferry.storage.sqlite_repo import SQLiteRepository
+from forgecruise.sim.clock import VirtualClock
+from forgecruise.sim.sim_agent import SimAgent, SimBehavior, SimVerifier
+from forgecruise.sim.sim_vcs import SimVCSProvider
+from forgecruise.storage.object_store import InMemoryObjectStore
+from forgecruise.storage.sqlite_repo import SQLiteRepository
 
 
 def _build_env(
@@ -38,14 +38,14 @@ def _build_env(
     agent: SimAgent | None = None,
     vcs: SimVCSProvider | None = None,
     clock: VirtualClock | None = None,
-) -> tuple[PlanFerryEngine, SQLiteRepository, VirtualClock, SimVCSProvider, SimAgent]:
+) -> tuple[ForgeCruiseEngine, SQLiteRepository, VirtualClock, SimVCSProvider, SimAgent]:
     clk = clock or VirtualClock()
     repo = SQLiteRepository(db_path)
     store = InMemoryObjectStore()
     v = vcs or SimVCSProvider()
     ag = agent or SimAgent(clock=clk)
     ver = SimVerifier()
-    eng = PlanFerryEngine(repo=repo, object_store=store, vcs=v, agent=ag, verifier=ver, clock=clk)
+    eng = ForgeCruiseEngine(repo=repo, object_store=store, vcs=v, agent=ag, verifier=ver, clock=clk)
     eng.create_project(
         project_id="proj-1",
         name="Core Service",
@@ -267,7 +267,7 @@ def test_t07_five_dimensional_budget_fuses_restart_persistence_and_idempotency(
     # Simulate process restart on same SQLite DB -> repair count MUST NOT reset!
     agent2 = SimAgent(script=[SimBehavior(mode="fail_code_defect")])
     repo2 = SQLiteRepository(db_file)
-    engine2 = PlanFerryEngine(
+    engine2 = ForgeCruiseEngine(
         repo=repo2,
         object_store=InMemoryObjectStore(),
         vcs=vcs,

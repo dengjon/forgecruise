@@ -8,9 +8,14 @@ from threading import Barrier
 
 import pytest
 
-from planferry.errors import EvidenceInvalidError, ForbiddenError, GateBlockedError, ValidationError
-from planferry.harness import change, observe
-from planferry.models import (
+from forgecruise.errors import (
+    EvidenceInvalidError,
+    ForbiddenError,
+    GateBlockedError,
+    ValidationError,
+)
+from forgecruise.harness import change, observe
+from forgecruise.models import (
     Actor,
     ActorRole,
     DecisionAction,
@@ -19,10 +24,10 @@ from planferry.models import (
     PlanDependency,
     RunState,
 )
-from planferry.runtime import build_local_engine, exclusive, save_local_config
-from planferry.sim.sim_agent import SimAgent
-from planferry.storage.migrations import MIGRATION_V1
-from planferry.storage.sqlite_repo import SQLiteRepository
+from forgecruise.runtime import build_local_engine, exclusive, save_local_config
+from forgecruise.sim.sim_agent import SimAgent
+from forgecruise.storage.migrations import MIGRATION_V1
+from forgecruise.storage.sqlite_repo import SQLiteRepository
 from test_state_machine_and_propagation import _draft, _setup
 
 author = Actor(actor_id="owner")
@@ -195,7 +200,7 @@ def test_experiment_governance_and_observation(monkeypatch):
             scenarios={"normal": {"duration_ms": 100 if policy == "policy-v1" else 70}},
         )
 
-    monkeypatch.setattr("planferry.l1.run_l1", outcome)
+    monkeypatch.setattr("forgecruise.l1.run_l1", outcome)
     exp = change(e, proposal.experiment_id, "eval-l1", peer)
     assert exp.state == ExperimentState.L2_OBSERVING
     from collections import Counter
@@ -232,8 +237,8 @@ def test_experiment_governance_and_observation(monkeypatch):
 
 
 def test_provider_handoff_preserves_prior_outputs():
-    from planferry.models import TaskGraph, TaskNode
-    from planferry.sim.sim_agent import SimBehavior
+    from forgecruise.models import TaskGraph, TaskNode
+    from forgecruise.sim.sim_agent import SimBehavior
 
     e, r, _, _ = _setup()
     graph = TaskGraph(

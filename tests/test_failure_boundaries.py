@@ -2,9 +2,9 @@
 
 import pytest
 
-from planferry.errors import EvidenceInvalidError
-from planferry.models import Actor, DecisionAction, RunState
-from planferry.ports import LookupResult
+from forgecruise.errors import EvidenceInvalidError
+from forgecruise.models import Actor, DecisionAction, RunState
+from forgecruise.ports import LookupResult
 from test_state_machine_and_propagation import _draft, _setup
 
 

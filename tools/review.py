@@ -12,11 +12,11 @@ REVIEW = (
     ".github/",
     "docker/",
     "tools/",
-    "src/planferry/execution/",
-    "src/planferry/vcs/",
-    "src/planferry/api/auth.py",
-    "src/planferry/merging.py",
-    "src/planferry/storage/",
+    "src/forgecruise/execution/",
+    "src/forgecruise/vcs/",
+    "src/forgecruise/api/auth.py",
+    "src/forgecruise/merging.py",
+    "src/forgecruise/storage/",
 )
 SECRET = re.compile(
     rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|"

@@ -377,7 +377,7 @@ function ReviewPanel({
                   name="path"
                   required
                   defaultValue={
-                    (project.sync_dir || ".planferry/plans") +
+                    (project.sync_dir || ".forgecruise/plans") +
                     "/" +
                     plan.plan_id +
                     ".yaml"

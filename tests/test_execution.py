@@ -8,22 +8,22 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from planferry.errors import InfraError, ProtectedPathViolationError
-from planferry.execution import build_execution, model_command
-from planferry.execution.docker import Output, command, endpoint, image_id
-from planferry.execution.worktree import git, worktree
-from planferry.models import Attempt, AttemptState, Candidate, Clause, PlanRevision, Project, Run
-from planferry.storage.object_store import InMemoryObjectStore
+from forgecruise.errors import InfraError, ProtectedPathViolationError
+from forgecruise.execution import build_execution, model_command
+from forgecruise.execution.docker import Output, command, endpoint, image_id
+from forgecruise.execution.worktree import git, worktree
+from forgecruise.models import Attempt, AttemptState, Candidate, Clause, PlanRevision, Project, Run
+from forgecruise.storage.object_store import InMemoryObjectStore
 
 docker = pytest.mark.skipif(
-    os.environ.get("PLANFERRY_DOCKER_TEST") != "1",
-    reason="set PLANFERRY_DOCKER_TEST=1 and PLANFERRY_IMAGE to exercise Docker",
+    os.environ.get("FORGECRUISE_DOCKER_TEST") != "1",
+    reason="set FORGECRUISE_DOCKER_TEST=1 and FORGECRUISE_IMAGE to exercise Docker",
 )
 
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
-    monkeypatch.delenv("PLANFERRY_OFFLINE_FILES", raising=False)
+    monkeypatch.delenv("FORGECRUISE_OFFLINE_FILES", raising=False)
     repo = tmp_path / "repository"
     repo.mkdir()
     git(repo, "init", "--initial-branch=main")
@@ -145,7 +145,7 @@ def test_tamper(case, fault):
 
 
 def test_cli_and_relay(monkeypatch, tmp_path):
-    monkeypatch.setenv("PLANFERRY_OPENAI_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("FORGECRUISE_OPENAI_API_KEY", "not-a-real-key")
     assert endpoint("codex", "/v1/responses")[0] == "https://api.openai.com/v1/responses"
     for route in ["//other.invalid", "/v1/responses?host=other.invalid", "/v1/models"]:
         with pytest.raises(InfraError):
@@ -179,7 +179,7 @@ def test_cli_and_relay(monkeypatch, tmp_path):
 def test_unavailable_image_no_fallback(case, monkeypatch):
     agent, _, run, rev = case
     monkeypatch.setattr(
-        "planferry.execution.docker.subprocess.check_output", lambda *a, **kw: b"[]"
+        "forgecruise.execution.docker.subprocess.check_output", lambda *a, **kw: b"[]"
     )
     node = agent.plan(run, rev).nodes[0]
     with pytest.raises(InfraError):
@@ -251,14 +251,14 @@ def test_label_scoped_cleanup(case, monkeypatch):
 
     def listing(args, **kwargs):
         assert "label=" + agent.docker.label in args
-        return ("other\npf-short\npf-" + "a" * 32 + "\n").encode()
+        return ("other\nfc-short\nfc-" + "a" * 32 + "\n").encode()
 
-    monkeypatch.setattr("planferry.execution.preflight.subprocess.check_output", listing)
+    monkeypatch.setattr("forgecruise.execution.preflight.subprocess.check_output", listing)
     monkeypatch.setattr(
-        "planferry.execution.preflight.subprocess.run", lambda args, **kwargs: calls.append(args)
+        "forgecruise.execution.preflight.subprocess.run", lambda args, **kwargs: calls.append(args)
     )
     assert agent.cleanup_orphans() == 1
-    assert calls == [["docker", "rm", "--force", "pf-" + "a" * 32]]
+    assert calls == [["docker", "rm", "--force", "fc-" + "a" * 32]]
 
 
 @docker
@@ -285,7 +285,7 @@ def test_networkless_cli_relay(case, provider, monkeypatch):
 
     import httpx
 
-    monkeypatch.setenv("PLANFERRY_OPENAI_API_KEY", "fixture")
+    monkeypatch.setenv("FORGECRUISE_OPENAI_API_KEY", "fixture")
 
     requests = []
 
@@ -296,7 +296,7 @@ def test_networkless_cli_relay(case, provider, monkeypatch):
 
     monkeypatch.setattr(httpx, "stream", fixture)
     # No administrative network or auth volume in tests. Keep --network=none.
-    monkeypatch.setattr("planferry.execution.docker.configure", lambda args, env: args)
+    monkeypatch.setattr("forgecruise.execution.docker.configure", lambda args, env: args)
     agent, _, run, _ = case
     code = """
 import os,sys,json,urllib.request

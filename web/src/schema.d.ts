@@ -789,7 +789,7 @@ export interface components {
             vcs_adapter: string;
             /**
              * Sync Dir
-             * @default .planferry/plans
+             * @default .forgecruise/plans
              */
             sync_dir: string;
             /**

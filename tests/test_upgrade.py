@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def releases(tmp_path):
     source = tmp_path / "source"
-    app = source / "src/planferry"
+    app = source / "src/forgecruise"
     (app / "storage").mkdir(parents=True)
     (app / "__init__.py").write_text("version=1\n")
     (app / "cli.py").write_text("def main(): print('release-ready')\n")
@@ -33,11 +33,11 @@ def apply_migrations(db):
     tests.mkdir()
     for filename in ("test_l0_simulation.py", "test_l1.py"):
         (tests / filename).write_text("""
-import planferry,os
+import forgecruise,os
 def test_check():
-    assert planferry.version == 2
-    assert os.environ['PLANFERRY_DOCKER_TEST']=='1'
-    assert 'PLANFERRY_STATE_DIR' not in os.environ
+    assert forgecruise.version == 2
+    assert os.environ['FORGECRUISE_DOCKER_TEST']=='1'
+    assert 'FORGECRUISE_STATE_DIR' not in os.environ
 """)
     vendor = tmp_path / "vendor"
     vendor.mkdir()
@@ -61,7 +61,7 @@ def test_check():
     trial = tmp_path / "trial"
     trial.mkdir()
     (trial / "config.json").write_text("{}")
-    with closing(sqlite3.connect(trial / "planferry.db")) as db:
+    with closing(sqlite3.connect(trial / "forgecruise.db")) as db:
         db.executescript("""CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
             INSERT INTO schema_migrations VALUES(1);
             CREATE TABLE existing(name TEXT);
@@ -83,18 +83,18 @@ def test_check():
 def test_packaged_upgrade_hook(releases, failure):
     source, old, candidate, trial, freeze = releases
     if failure == "baseline":
-        (source / "src/planferry/__init__.py").write_text("version=3\n")
+        (source / "src/forgecruise/__init__.py").write_text("version=3\n")
     if failure == "candidate":
         (source / "tests/test_new.py").write_text("def test_new(): assert False\n")
     if failure == "migration":
-        path = source / "src/planferry/storage/migrations.py"
+        path = source / "src/forgecruise/storage/migrations.py"
         path.write_text(
             path.read_text().replace(
                 "db.commit()", 'db.execute("DELETE FROM existing")\n    db.commit()'
             )
         )
     freeze(candidate)
-    assert subprocess.check_output([candidate / "bin/planferry"]).strip() == b"release-ready"
+    assert subprocess.check_output([candidate / "bin/forgecruise"]).strip() == b"release-ready"
     proc = subprocess.run(
         [old / "bin/verify-upgrade", candidate, trial], capture_output=True, text=True, timeout=45
     )
@@ -106,6 +106,6 @@ def test_packaged_upgrade_hook(releases, failure):
             assert "failed" in proc.stdout
         return
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    with closing(sqlite3.connect(trial / "planferry.db")) as db:
+    with closing(sqlite3.connect(trial / "forgecruise.db")) as db:
         assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (2,)
         assert db.execute("SELECT name FROM existing").fetchone() == ("keep",)

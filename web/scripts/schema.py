@@ -6,9 +6,9 @@ from tempfile import TemporaryDirectory
 
 from pydantic.json_schema import models_json_schema
 
-from planferry import models
-from planferry.api.app import create_app
-from planferry.runtime import build_local_engine
+from forgecruise import models
+from forgecruise.api.app import create_app
+from forgecruise.runtime import build_local_engine
 
 with TemporaryDirectory() as directory:
     engine = build_local_engine(Path(directory), initialize=True)

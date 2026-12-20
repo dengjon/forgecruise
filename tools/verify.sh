@@ -2,22 +2,22 @@
 # Runs offline after setup. The full profile intentionally fails on missing services.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source "${PLANFERRY_VENV:-.venv}/bin/activate"
+source "${FORGECRUISE_VENV:-.venv}/bin/activate"
 case "${1:-cloud}" in
   full)
-    : "${PLANFERRY_TEST_POSTGRES_DSN:?Set an isolated test database DSN}"
+    : "${FORGECRUISE_TEST_POSTGRES_DSN:?Set an isolated test database DSN}"
     docker version >/dev/null
-    docker image inspect "${PLANFERRY_IMAGE:-planferry-worker:local}" >/dev/null
-    export PLANFERRY_DOCKER_TEST=1
+    docker image inspect "${FORGECRUISE_IMAGE:-forgecruise-worker:local}" >/dev/null
+    export FORGECRUISE_DOCKER_TEST=1
     ;;
   cloud)
-    unset PLANFERRY_DOCKER_TEST PLANFERRY_TEST_POSTGRES_DSN
+    unset FORGECRUISE_DOCKER_TEST FORGECRUISE_TEST_POSTGRES_DSN
     ;;
   *) echo "Usage: $0 [cloud|full]" >&2; exit 2 ;;
 esac
 ruff check .
 ruff format --check .
-planferry sim run --iterations 300 --seed 42 --json
+forgecruise sim run --iterations 300 --seed 42 --json
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT
 python -m pytest -q --junitxml="$report"
