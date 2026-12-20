@@ -19,7 +19,7 @@ from typing import Any
 
 from planferry.budget import record_budget_consumption
 from planferry.engine import PlanFerryEngine
-from planferry.errors import EvidenceInvalidError, LeaseStaleError
+from planferry.errors import EvidenceInvalidError, LeaseStaleError, StateTransitionError
 from planferry.models import (
     Actor,
     ActorRole,
@@ -225,7 +225,7 @@ def _run_single_seed_iteration(seed: int, rng: random.Random) -> tuple[str, int,
                     action=DecisionAction.ACCEPT,
                     actor=eng_b,
                 )
-            except (EvidenceInvalidError, Exception):
+            except (EvidenceInvalidError, StateTransitionError):
                 rejected = True
             if not rejected:
                 failures.append(f"seed={seed}: Stale bundle after baseline drift was accepted!")
@@ -287,16 +287,31 @@ def _run_single_seed_iteration(seed: int, rng: random.Random) -> tuple[str, int,
                 actor=eng_b,
             )
             assert intent is not None
+            events = ["lookup", "advance", "lookup", "late_write", "lookup"]
             if vcs.next_enqueue_mode == "pending_202":
-                clock.advance(seconds=30)
-                vcs.complete_async_merge(
-                    intent.intent_id, actual_tree_sha=intent.expected_merge_tree_sha
-                )
-
-            # Simulate restart + duplicate/out-of-order reconciliation calls
-            reconcile_calls = rng.randint(2, 5)
-            for _ in range(reconcile_calls):
-                run_after = engine.reconcile_run(run.run_id)
+                events.append("complete")
+            rng.shuffle(events)
+            for action in events:
+                if action == "advance":
+                    clock.advance(seconds=rng.randint(1, 60))
+                elif action == "complete":
+                    vcs.complete_async_merge(
+                        intent.intent_id, actual_tree_sha=intent.expected_merge_tree_sha
+                    )
+                elif action == "late_write":
+                    try:
+                        engine.submit_attempt_writeback(
+                            attempt_id=repo.list_attempts(run.run_id)[0].attempt_id,
+                            lease_epoch=run.lease_epoch,
+                            state=AttemptState.SUCCEEDED,
+                        )
+                    except LeaseStaleError:
+                        checks += 1
+                    else:
+                        failures.append(f"seed={seed}: response overwrote settled attempt")
+                else:
+                    engine.reconcile_run(run.run_id)
+            run_after = engine.reconcile_run(run.run_id)
             checks += 1
             if run_after.state != RunState.MERGED:
                 failures.append(
@@ -393,7 +408,7 @@ def _run_single_seed_iteration(seed: int, rng: random.Random) -> tuple[str, int,
             old_epoch = old_attempt.lease_epoch
 
             # Cancel run (bumps lease_epoch and closes)
-            engine.cancel_run(run.run_id, reason="withdrawn", actor=eng_b)
+            engine.cancel_run(run.run_id, reason="withdrawn", actor=eng_a)
 
             # Delayed worker attempts writeback with stale lease_epoch -> MUST be rejected
             checks += 1
@@ -415,15 +430,19 @@ def _run_single_seed_iteration(seed: int, rng: random.Random) -> tuple[str, int,
     return scenario, checks, failures
 
 
-def run_l0_simulation(*, seed: int = 42, iterations: int = 100) -> L0SimReport:
+def run_l0_simulation(
+    *, seed: int = 42, iterations: int = 100, replay: bool = False
+) -> L0SimReport:
     """Run deterministic L0 multi-iteration simulation & fault injection suite."""
+    if iterations <= 0:
+        raise ValueError("Positive iterations required")
     master_rng = random.Random(seed)
     total_checks = 0
     all_failures: list[str] = []
     breakdown: dict[str, int] = {}
 
     for idx in range(iterations):
-        iter_seed = master_rng.randint(0, 2**31 - 1)
+        iter_seed = seed if replay else master_rng.randint(0, 2**31 - 1)
         iter_rng = random.Random(iter_seed)
         scenario, checks, failures = _run_single_seed_iteration(iter_seed, iter_rng)
         breakdown[scenario] = breakdown.get(scenario, 0) + 1

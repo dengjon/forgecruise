@@ -397,3 +397,6 @@ class SimVCSProvider:
             reason="cancelled",
         )
         return True
+
+    def lookup_publication(self, project, candidate, key):
+        return self._publish_by_key.get(key)

@@ -1,22 +1,53 @@
 # PlanFerry
 
-开源、自托管、可迁移的方案驱动交付平台。团队协同制定并批准方案，Agent 按冻结快照隔离交付，工程师按原条款验收；执行中的方案锁定基线，下一份方案可并行讨论、修订与批准。
+PlanFerry 是自托管的方案驱动交付平台。工程师共同起草和批准方案，控制面在隔离工作区执行、审查和测试，验收人按冻结条款决定接受或退回。接受后仍需满足托管平台的原生门禁并核对合入结果。
 
-**技术基线**　Python 核心模块化单体（FastAPI + Pydantic）+ CLI 一等入口与轻量 TypeScript 严格三视图 Web UI + 本地 Git Worktree 隔离（可选 Docker 增强）+ SQLite (WAL) 默认存储（保留 PostgreSQL 扩展接口）+ 本地内容寻址对象库 + Codex CLI 首个真实执行器 + 一等离线替身（`SimAgent` / `LocalBareGitAdapter`），支持独立仓零外网自验证与 **N-1 驱动 N 受控自举**。
+**0.4 Alpha** 提供 Python 控制面、CLI、TypeScript 三视图、SQLite WAL、内容寻址对象库、Docker 工作区和离线靶场。真实执行器为 Codex CLI 和 Antigravity CLI。外部托管默认断开。开发和契约测试状态见[验收矩阵](docs/acceptance.md)。
 
-**文档状态**　架构与产品评审稿 0.3（`D1–D8` 全部锁定）。当前仓库为工程设计基准，产品代码按 [实施计划](docs/delivery.md#分阶段实施) 的 `S0–S5` 分阶段落地。开源许可：[MIT](LICENSE)。
+## 从源码启动
 
-## 核心文档索引
+使用 Python 3.11 或更新版本、Git 和已具备 Docker 权限的普通 Linux 用户。先在独立虚拟环境中安装，以下命令从源码根目录运行。构建依赖和镜像需要软件源，离线部署可预先准备依赖和镜像。
 
-| 文档 | 核心覆盖范围 |
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev]'
+planferry sim run --iterations 120 --seed 42 --json
+docker build --target worker -t planferry-worker:local docker
+planferry sim l1 --json
+(cd web && npm ci && npm run build)
+```
+
+选择一个已有提交的测试仓库，将 `REPO` 设为仓库路径，`STATE` 设为仓库外独立、私有的状态目录，`BRANCH` 设为已存在的目标分支。每个实例管理一个项目。
+
+```sh
+export PLANFERRY_STATE_DIR="$STATE"
+planferry init --repo-path "$REPO" --default-branch "$BRANCH" --project-id demo --admin alice --git-identity alice
+planferry doctor --json
+planferry daemon
+```
+
+新终端使用同一实例配置。管理员为第二人签发独立凭据，`PEER_FILE` 应为仓库外尚不存在的私有文件。通过受控方式交付给成员。成员使用自己的 `PLANFERRY_TOKEN_FILE`，无需读取服务端状态目录。
+
+```sh
+planferry member issue bob --git-identity bob --output "$PEER_FILE"
+planferry plan new example --title "交付示例" --acceptor bob --target-branch "$BRANCH"
+planferry plan freeze example
+PLANFERRY_TOKEN_FILE="$PEER_FILE" planferry approve example@r1
+planferry status --watch
+```
+
+默认 `local-bare` 仅更新实例内独立的 Git 仓。默认 `offline` 执行器产生合成变更，验证镜像需包含方案所要求的命令和项目依赖。仅需演示界面时，可在独立新实例初始化时指定 `--adapter simulation`，其模拟远端仅在进程内有效。单人演练须在初始化时指定 `--allow-solo` 并在批准时显式指定 `--solo`。使用 Web 时访问 [本地工作台](http://127.0.0.1:8787/)，使用个人令牌登录。
+
+## 使用与设计
+
+| 文档 | 内容 |
 | --- | --- |
-| [产品需求](docs/product.md) | 产品边界、角色权责、CLI 与严格三视图信息架构、`R01–R18` 需求基线、多维预算、Solo/自举模式与双层 Harness 验效 |
-| [技术架构](docs/architecture.md) | 本地单机控制面拓扑、`M1–M8` 职责与接口、实体不变量、执行状态机与原子守卫、Worktree 四条防篡改硬契约、Codex CLI 协议、HTTP/SSE 与 CLI 命令面 |
-| [Git 托管兼容方案](docs/platforms.md) | 第 0 环境本地 Bare 替身、GitHub 首发与四平台能力矩阵、Polling-first、M6 八方法契约、D8 两档合入策略与 `C01–C06` 故障注入 |
-| [追踪矩阵与实施计划](docs/delivery.md) | `R01–R18` 到 `M*`/`T*`/`S*` 完整追踪矩阵、`L0–L2` 分层自测体系、N-1 驱动 N 受控自举规范、`S0–S5` 里程碑与 `D1–D8` 锁定决策 |
+| [执行环境](docs/execution.md) | Docker、离线任务、Codex CLI、Antigravity CLI 与网络边界 |
+| [托管配置](docs/vcs.md) | 本地 Bare、GitHub、GitLab、Bitbucket Cloud 和 Data Center |
+| [Web 工作台](docs/web.md) | 三视图、类型生成、键盘与浏览器回归 |
+| [维护和升级](docs/operations.md) | 备份、留存、恢复、冻结发行、升级与回滚 |
+| [产品需求](docs/product.md) · [技术架构](docs/architecture.md) | 角色、R01–R18、M1–M8 及接口 |
+| [托管兼容](docs/platforms.md) · [实施计划](docs/delivery.md) | D1–D8、C01–C06、S0–S5 和分层验证 |
 
-## 约束约定
-
-- **已定**：已锁定的产品边界、`R01–R18` 验收基线与 `D1–D8` 架构决议。
-- **建议**：默认阈值、实现细节与可配置策略参数。
-- **实测留证**：所有外部托管平台与真实 Agent 集成能力须按 `S2`/`S5` 实测并留存规则快照与凭据范围，设计文档状态不代表已上线。
+[MIT 许可证](LICENSE) · [来源说明](PROVENANCE.md)

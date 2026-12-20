@@ -1,4 +1,4 @@
-"""PlanFerry 0.3 CLI first-class entry point.
+"""PlanFerry 0.4 CLI first-class entry point.
 
 Command surface (docs/architecture.md):
   init / doctor / plan / review / approve / run / status /
@@ -12,23 +12,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from planferry import __version__
-from planferry.errors import ExitCode, NotFoundError, PlanFerryError, ValidationError
-from planferry.git_native import export_plan_file
-from planferry.models import Actor, ActorRole, Clause, DecisionAction, PlanDraft
+from planferry.api.auth import enroll, verifier
+from planferry.errors import (
+    ExitCode,
+    ForbiddenError,
+    InfraError,
+    PlanFerryError,
+    ValidationError,
+)
+from planferry.models import Clause, PlanDraft
 from planferry.runtime import (
     build_local_engine,
+    exclusive,
+    lifespan,
     load_local_config,
     resolve_state_dir,
     save_local_config,
+    save_secret,
 )
 from planferry.sim.runner import run_l0_simulation
 
@@ -44,15 +58,6 @@ def _emit_output(payload: Any, *, as_json: bool) -> None:
                 print(f"{k}: {v}")
     else:
         print(payload)
-
-
-def _actor_from_args(args: argparse.Namespace) -> Actor:
-    role_raw = getattr(args, "role", "engineer") or "engineer"
-    try:
-        role = ActorRole(role_raw)
-    except ValueError as exc:
-        raise ValidationError(f"Unknown actor role: {role_raw!r}") from exc
-    return Actor(actor_id=getattr(args, "actor", "local-engineer") or "local-engineer", role=role)
 
 
 def _check_binary_version(cmd: list[str]) -> tuple[bool, str]:
@@ -73,48 +78,46 @@ def _cmd_init(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     project_id = args.project_id or Path(repo_path).name or "default-project"
     project_name = args.name or project_id
 
-    engine, resolved_state, token = build_local_engine(state_dir)
-    try:
-        actor = _actor_from_args(args)
-        project = engine.repo.get_project(project_id)
-        if project is None:
-            project = engine.create_project(
+    if state_dir.is_relative_to(Path(repo_path)):
+        raise ValidationError("Keep runtime state outside the repository")
+    if not Path(repo_path).is_dir():
+        raise ValidationError("Repository does not exist")
+    if args.adapter not in ("simulation", "local-bare") and args.provider == "offline":
+        raise ValidationError("Synthetic delivery is restricted to offline repositories")
+    if args.adapter == "simulation" and args.provider != "offline":
+        raise ValidationError("Simulation does not use real agents")
+    with exclusive(state_dir):
+        if (state_dir / "config.json").exists() or (state_dir / "planferry.db").exists():
+            raise ValidationError("Instance already exists")
+        engine = build_local_engine(state_dir, initialize=True)
+        try:
+            engine.create_project(
                 project_id=project_id,
                 name=project_name,
                 repo_path=repo_path,
                 vcs_adapter=args.adapter,
                 default_branch=args.default_branch,
-                actor=actor,
+                solo_mode_allowed=args.allow_solo,
             )
-        plans_dir = Path(repo_path) / ".planferry" / "plans"
-        plans_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = save_local_config(
-            resolved_state,
-            {
-                "project_id": project.project_id,
-                "repo_path": repo_path,
-                "vcs_adapter": project.vcs_adapter,
-                "default_branch": project.default_branch,
-                "state_dir": str(resolved_state),
-            },
-        )
-        return (
-            {
+            token = enroll(engine, args.admin, args.git_identity or args.admin, "admin")
+            save_secret(state_dir / "admin.token", token)
+            cfg = dict(
+                project_id=project_id,
+                repo_path=repo_path,
+                adapter=args.adapter,
+                provider=args.provider,
+                default_branch=args.default_branch,
+            )
+            save_local_config(state_dir, cfg)
+            return {
+                **cfg,
                 "initialized": True,
-                "project_id": project.project_id,
-                "vcs_adapter": project.vcs_adapter,
-                "state_dir": str(resolved_state),
-                "db_path": str(resolved_state / "planferry.db"),
-                "object_store": str(resolved_state / "objects"),
-                "plans_dir": str(plans_dir),
-                "config_path": str(cfg_path),
-                "token_configured": bool(token),
+                "state_dir": state_dir,
+                "credential_file": state_dir / "admin.token",
                 "schema_version": engine.repo.schema_version(),
-            },
-            int(ExitCode.SUCCESS),
-        )
-    finally:
-        engine.repo.close()
+            }, 0
+        finally:
+            engine.repo.close()
 
 
 def _cmd_doctor(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -165,374 +168,329 @@ def _cmd_doctor(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         },
     }
     required_ok = py_ok and git_ok and hooks_isolation_ok
+    if cfg and cfg.get("adapter") != "simulation":
+        from planferry.execution import build_execution
+        from planferry.models import Project
+
+        project = Project(
+            project_id=cfg["project_id"], name=cfg["project_id"], repo_path=cfg["repo_path"]
+        )
+        try:
+            checks["docker"] = {
+                "ok": True,
+                **build_execution(project, state_dir, cfg.get("provider", "offline"))[
+                    0
+                ].preflight(),
+            }
+        except (OSError, PlanFerryError) as exc:
+            required_ok = False
+            checks["docker"] = {"ok": False, "advice": str(exc)}
     result = {
         "version": __version__,
         "healthy": required_ok,
-        "merge_tier_default": "local-sim",
+        "adapter": cfg.get("adapter"),
         "checks": checks,
     }
     return result, int(ExitCode.SUCCESS if required_ok else ExitCode.INFRA)
 
 
-def _cmd_plan(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, state_dir, _ = build_local_engine(args.state_dir)
-    try:
-        cfg = load_local_config(state_dir)
-        actor = _actor_from_args(args)
-        sub = args.plan_cmd
+def _connect(state):
+    credential = os.getenv("PLANFERRY_TOKEN")
+    if not credential:
+        file = Path(os.environ.get("PLANFERRY_TOKEN_FILE", state / "admin.token"))
+        if file.stat().st_mode & 0o077:
+            raise ForbiddenError("Credential file must be 0600")
+        credential = file.read_text().strip()
+    port = int(os.getenv("PLANFERRY_PORT", "8787"))
+    return httpx.Client(
+        base_url=f"http://127.0.0.1:{port}",
+        headers={"Authorization": f"Bearer {credential}"},
+        trust_env=False,
+        timeout=900,
+    )
 
-        if sub == "new":
-            project_id = args.project_id or cfg.get("project_id")
-            if not project_id:
-                raise ValidationError("No project initialized; pass --project-id or run init")
-            clauses = [
-                Clause(
-                    clause_id="C1",
-                    title=args.clause_title or "Primary deliverable",
-                    description=args.clause_desc or "Implement specified behavior",
-                    acceptance_criteria=["Deterministic verification commands pass"],
+
+def _cmd_client(args):
+    with _connect(resolve_state_dir(args.state_dir)) as client:
+
+        def fetch(path, body=None, match="*", method=None):
+            headers = {}
+            if body is not None or method:
+                headers = {"Idempotency-Key": uuid.uuid4().hex, "If-Match": str(match)}
+            response = client.request(
+                method or ("POST" if body is not None else "GET"),
+                "/v1/" + path,
+                json=body,
+                headers=headers,
+            )
+            data = response.json()
+            if response.is_error:
+                raise PlanFerryError(
+                    data.get("message", str(data.get("detail", "Invalid request"))),
+                    error_code=data.get("error", "validation_error"),
+                    details=data.get("details", {}),
+                    exit_code=ExitCode(data.get("exit_code", 2)),
                 )
-            ]
-            draft = PlanDraft(
-                title=args.title,
-                summary=args.summary or "",
-                clauses=clauses,
-                target_branch=args.target_branch or "main",
-                designated_acceptor=args.acceptor,
-            )
-            plan = engine.create_plan(
-                project_id=project_id,
-                plan_id=args.plan_id,
-                draft=draft,
-                actor=actor,
-            )
-            if args.export_path:
-                export_plan_file(plan, args.export_path)
-            return plan.model_dump(mode="json"), int(ExitCode.SUCCESS)
+            return data
 
-        if sub == "import":
-            project_id = args.project_id or cfg.get("project_id")
-            if not project_id:
-                raise ValidationError("No project initialized; pass --project-id or run init")
-            plan = engine.import_git_plan(
-                project_id=project_id,
-                file_path=args.file,
-                actor=actor,
-                expected_etag=args.if_match,
-            )
-            return plan.model_dump(mode="json"), int(ExitCode.SUCCESS)
+        identity = fetch("me")
+        if args.actor and args.actor != identity["actor_id"]:
+            raise ForbiddenError("Select the matching credential")
+        project = identity["project_id"]
+        if getattr(args, "project_id", None) not in (project, None):
+            raise ForbiddenError("Wrong project")
+        cmd = args.command
+        if cmd == "member":
+            if args.operation == "list":
+                return fetch("members"), 0
+            if not args.name:
+                raise ValidationError("Member name required")
+            if args.operation == "revoke":
+                return fetch("members/" + args.name, method="DELETE"), 0
+            if not args.output or not args.git_identity:
+                raise ValidationError("--output and --git-identity required")
+            secret = secrets.token_urlsafe(40)
+            save_secret(Path(args.output), secret)
+            return fetch(
+                "members",
+                dict(
+                    actor_id=args.name,
+                    git_identity=args.git_identity,
+                    role=args.member_role,
+                    verifier=verifier(secret),
+                    rotate=args.operation == "rotate",
+                ),
+            ), 0
+        if cmd == "plan":
+            sub = args.plan_cmd
+            if sub == "list":
+                return fetch("plans"), 0
+            if sub == "import":
+                path = "plans/" + Path(args.file).stem
+                from planferry.git_native import import_plan_file
 
-        if sub == "export":
-            plan, written = engine.export_git_plan(plan_id=args.plan_id, file_path=args.file)
-            return {
-                "plan_id": plan.plan_id,
-                "etag": plan.etag,
-                "exported_to": str(written),
-            }, int(ExitCode.SUCCESS)
-
-        if sub == "show":
-            plan = engine.repo.get_plan(args.plan_id)
-            if plan is None:
-                raise NotFoundError(f"Plan {args.plan_id!r} not found")
-            revs = engine.repo.list_revisions(args.plan_id)
-            return {
-                "plan": plan.model_dump(mode="json"),
-                "revisions": [r.model_dump(mode="json") for r in revs],
-            }, int(ExitCode.SUCCESS)
-
-        if sub == "list":
-            project_id = args.project_id or cfg.get("project_id")
-            plans = engine.repo.list_plans(project_id)
-            return {"plans": [p.model_dump(mode="json") for p in plans]}, int(ExitCode.SUCCESS)
-
-        if sub == "diff":
-            plan = engine.repo.get_plan(args.plan_id)
-            if plan is None:
-                raise NotFoundError(f"Plan {args.plan_id!r} not found")
-            revs = engine.repo.list_revisions(args.plan_id)
-            return {
-                "plan_id": plan.plan_id,
-                "draft_digest": plan.draft.content_digest(),
-                "latest_revision_id": revs[-1].revision_id if revs else None,
-                "latest_revision_digest": revs[-1].content_digest if revs else None,
-                "dirty": (revs[-1].content_digest != plan.draft.content_digest()) if revs else True,
-            }, int(ExitCode.SUCCESS)
-
-        if sub == "freeze":
-            rev = engine.create_revision(
-                plan_id=args.plan_id,
-                actor=actor,
-                supersedes_revision_id=args.supersedes,
-            )
-            return rev.model_dump(mode="json"), int(ExitCode.SUCCESS)
-
-        raise ValidationError(f"Unknown plan subcommand: {sub!r}")
-    finally:
-        engine.repo.close()
-
-
-def _cmd_review(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, _, _ = build_local_engine(args.state_dir)
-    try:
-        actor = _actor_from_args(args)
-        sub = args.review_cmd
-        if sub == "comment":
-            comment = engine.add_comment(
-                plan_id=args.plan_id,
-                clause_id=args.clause,
-                body=args.body,
-                blocking=args.blocking,
-                actor=actor,
-            )
-            return comment.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub == "resolve-comment":
-            comment = engine.resolve_comment(comment_id=args.comment_id, actor=actor)
-            return comment.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub == "list":
-            comments = engine.repo.list_comments(args.plan_id)
-            return {"comments": [c.model_dump(mode="json") for c in comments]}, int(
-                ExitCode.SUCCESS
-            )
-        raise ValidationError(f"Unknown review subcommand: {sub!r}")
-    finally:
-        engine.repo.close()
-
-
-def _cmd_approve(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, _, _ = build_local_engine(args.state_dir)
-    try:
-        actor = _actor_from_args(args)
-        rev = engine.repo.get_revision(args.revision_id)
-        if rev is None:
-            # Convenience: if user passed a plan_id without @rN, create a revision first if --freeze
+                return fetch(
+                    path + "/sync",
+                    dict(path=args.file, direction="import", project_id=project),
+                    args.if_match or import_plan_file(args.file)[2] or "*",
+                ), 0
+            path = "plans/" + args.plan_id
+            if sub == "new":
+                draft = PlanDraft(
+                    title=args.title,
+                    summary=args.summary,
+                    clauses=[
+                        Clause(
+                            clause_id="C1",
+                            title=args.clause_title or args.title,
+                            description=args.clause_desc or "",
+                        )
+                    ],
+                    target_branch=args.target_branch,
+                    designated_acceptor=args.acceptor,
+                )
+                plan = fetch(
+                    "plans",
+                    dict(
+                        project_id=project,
+                        plan_id=args.plan_id,
+                        draft=draft.model_dump(mode="json"),
+                    ),
+                )
+                if args.export_path:
+                    fetch(
+                        path + "/sync",
+                        dict(path=args.export_path, direction="export"),
+                        plan["etag"],
+                    )
+                return plan, 0
+            plan = fetch(path)
+            if sub == "export":
+                return fetch(
+                    path + "/sync", dict(path=args.file, direction="export"), plan["etag"]
+                ), 0
+            if sub == "freeze":
+                return fetch(
+                    path + "/revisions", dict(supersedes_revision_id=args.supersedes), plan["etag"]
+                ), 0
+            revs = fetch(path + "/revisions")
+            if sub == "diff":
+                last = revs[-1] if revs else {}
+                return {
+                    k: {"old": last.get(k), "new": v}
+                    for k, v in plan["draft"].items()
+                    if last.get(k) != v
+                }, 0
+            return {"plan": plan, "revisions": revs}, 0
+        if cmd == "review":
+            if args.review_cmd == "resolve-comment":
+                path = "comments/" + args.comment_id
+                return fetch(path + "/resolve", {}, fetch(path)["clause_digest"]), 0
+            path = "plans/" + args.plan_id
+            if args.review_cmd == "list":
+                return fetch(path + "/comments"), 0
+            return fetch(
+                path + "/comments",
+                dict(clause_id=args.clause, blocking=args.blocking, body=args.body),
+                fetch(path)["etag"],
+            ), 0
+        if cmd == "approve":
             if args.freeze:
-                rev = engine.create_revision(
-                    plan_id=args.revision_id,
-                    actor=actor,
-                    supersedes_revision_id=args.supersede,
+                path = "plans/" + args.revision_id
+                rev = fetch(
+                    path + "/revisions",
+                    dict(supersedes_revision_id=args.supersede),
+                    fetch(path)["etag"],
                 )
             else:
-                raise NotFoundError(f"Revision {args.revision_id!r} not found")
-        expected_digest = args.digest or rev.content_digest
-        approval, run, affected = engine.approve_revision(
-            revision_id=rev.revision_id,
-            expected_digest=expected_digest,
-            actor=actor,
-            solo_mode=args.solo,
-            supersedes_revision_id=args.supersede,
-        )
-        return {
-            "approval": approval.model_dump(mode="json"),
-            "run": run.model_dump(mode="json"),
-            "affected_downstream": affected,
-        }, int(ExitCode.SUCCESS)
-    finally:
-        engine.repo.close()
+                rev = fetch("revisions/" + args.revision_id)
+            digest = args.digest or rev["content_digest"]
+            path = "revisions/" + rev["revision_id"]
+            if args.grant_paths:
+                return fetch(path + "/paths", dict(paths=args.grant_paths), digest), 0
+            return fetch(
+                path + "/approve",
+                dict(
+                    expected_digest=digest,
+                    solo_mode=args.solo,
+                    supersedes_revision_id=args.supersede,
+                ),
+                digest,
+            ), 0
+        if cmd == "status":
 
+            def status():
+                runs = fetch("runs")
+                active = [e for e in fetch("exceptions") if e["state"] == "Open"]
+                return dict(
+                    project_id=project,
+                    runs=runs,
+                    run_count=len(runs),
+                    open_exceptions=active,
+                    open_exception_count=len(active),
+                )
 
-def _cmd_run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, state_dir, _ = build_local_engine(args.state_dir)
-    try:
-        cfg = load_local_config(state_dir)
-        actor = _actor_from_args(args)
-        sub = args.run_cmd
-        if sub == "list":
-            runs = engine.repo.list_runs(args.project_id or cfg.get("project_id"))
-            return {"runs": [r.model_dump(mode="json") for r in runs]}, int(ExitCode.SUCCESS)
-        if sub == "show":
-            run = engine.repo.get_run(args.run_id)
-            if run is None:
-                raise NotFoundError(f"Run {args.run_id!r} not found")
-            return {
-                "run": run.model_dump(mode="json"),
-                "attempts": [
-                    a.model_dump(mode="json") for a in engine.repo.list_attempts(run.run_id)
-                ],
-                "bundles": [
-                    b.model_dump(mode="json") for b in engine.repo.list_bundles(run.run_id)
-                ],
-            }, int(ExitCode.SUCCESS)
-        if sub == "logs":
-            events = engine.repo.list_events(after_seq=args.after_seq, aggregate_id=args.run_id)
-            return {
-                "run_id": args.run_id,
-                "events": [e.model_dump(mode="json", by_alias=True) for e in events],
-            }, int(ExitCode.SUCCESS)
-        if sub == "cancel":
-            run = engine.cancel_run(args.run_id, reason=args.reason, actor=actor)
-            return run.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub in ("drive", "retry"):
-            run = engine.drive_run(args.run_id, actor=actor)
-            return run.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub == "reconcile":
-            run = engine.reconcile_run(args.run_id, actor=actor)
-            return run.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        raise ValidationError(f"Unknown run subcommand: {sub!r}")
-    finally:
-        engine.repo.close()
-
-
-def _cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, state_dir, _ = build_local_engine(args.state_dir)
-    try:
-        cfg = load_local_config(state_dir)
-        project_id = args.project_id or cfg.get("project_id")
-        runs = engine.repo.list_runs(project_id)
-        exceptions = engine.repo.list_exceptions(project_id)
-        open_excs = [e for e in exceptions if e.state.value == "Open"]
-        return {
-            "project_id": project_id,
-            "run_count": len(runs),
-            "open_exception_count": len(open_excs),
-            "runs": [
-                {
-                    "run_id": r.run_id,
-                    "plan_id": r.plan_id,
-                    "revision_id": r.revision_id,
-                    "state": r.state.value,
-                    "substate": r.substate,
-                    "solo_mode": r.solo_mode,
-                    "active_bundle_id": r.active_bundle_id,
-                    "budget_usage": r.budget_usage.model_dump(mode="json"),
-                }
-                for r in runs
-            ],
-            "open_exceptions": [e.model_dump(mode="json") for e in open_excs],
-        }, int(ExitCode.SUCCESS)
-    finally:
-        engine.repo.close()
-
-
-def _cmd_accept(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, _, _ = build_local_engine(args.state_dir)
-    try:
-        actor = _actor_from_args(args)
-        bundle = engine.repo.get_bundle(args.bundle_id)
-        if bundle is None:
-            raise NotFoundError(f"Bundle {args.bundle_id!r} not found")
-        decision, run, intent = engine.decide_bundle(
-            bundle_id=args.bundle_id,
-            expected_digest=args.digest,
-            action=DecisionAction.ACCEPT,
-            actor=actor,
-            reason=args.reason or "",
-        )
-        return {
-            "decision": decision.model_dump(mode="json"),
-            "run": run.model_dump(mode="json"),
-            "merge_intent": intent.model_dump(mode="json") if intent else None,
-        }, int(ExitCode.SUCCESS)
-    finally:
-        engine.repo.close()
-
-
-def _cmd_return(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, _, _ = build_local_engine(args.state_dir)
-    try:
-        actor = _actor_from_args(args)
-        decision, run, _ = engine.decide_bundle(
-            bundle_id=args.bundle_id,
-            expected_digest=args.digest,
-            action=DecisionAction.RETURN,
-            actor=actor,
-            clauses=args.clause,
-            actual=args.actual,
-            expected=args.expected,
-            reason=args.reason,
-        )
-        return {
-            "decision": decision.model_dump(mode="json"),
-            "run": run.model_dump(mode="json"),
-        }, int(ExitCode.SUCCESS)
-    finally:
-        engine.repo.close()
-
-
-def _cmd_exception(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, state_dir, _ = build_local_engine(args.state_dir)
-    try:
-        cfg = load_local_config(state_dir)
-        actor = _actor_from_args(args)
-        sub = args.exc_cmd
-        if sub == "list":
-            excs = engine.repo.list_exceptions(args.project_id or cfg.get("project_id"))
-            return {"exceptions": [e.model_dump(mode="json") for e in excs]}, int(ExitCode.SUCCESS)
-        if sub == "show":
-            exc = engine.repo.get_exception(args.exception_id)
-            if exc is None:
-                raise NotFoundError(f"Exception {args.exception_id!r} not found")
-            return exc.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub == "resolve":
-            inc = json.loads(args.budget_increment) if args.budget_increment else None
-            exc, run = engine.resolve_exception(
-                exception_id=args.exception_id,
-                actor=actor,
-                note=args.note,
-                action=args.action,
-                budget_increment=inc,
+            if not args.watch:
+                return status(), 0
+            print(json.dumps(status()), flush=True)
+            with client.stream("GET", "/v1/events?follow=true", timeout=None) as stream:
+                stream.raise_for_status()
+                for line in stream.iter_lines():
+                    if line.startswith("data:"):
+                        print(json.dumps(status()), flush=True)
+            return status(), 0
+        if cmd == "run":
+            sub = args.run_cmd
+            if sub == "list":
+                return fetch("runs"), 0
+            path = "runs/" + args.run_id
+            if sub == "logs":
+                if not args.follow:
+                    return fetch(path + f"/logs?after_seq={args.after_seq}"), 0
+                with client.stream(
+                    "GET",
+                    "/v1/events",
+                    params=dict(follow="true", runId=args.run_id, lastEventId=args.after_seq),
+                    timeout=None,
+                ) as stream:
+                    stream.raise_for_status()
+                    for line in stream.iter_lines():
+                        if line.startswith("data:"):
+                            print(line[5:].strip(), flush=True)
+                return {}, 0
+            info = fetch(path)
+            if sub == "show":
+                return info, 0
+            result = fetch(
+                path + "/" + sub, {"reason": getattr(args, "reason", "")}, info["run"]["version"]
             )
-            return {
-                "exception": exc.model_dump(mode="json"),
-                "run_state": run.state.value,
-            }, int(ExitCode.SUCCESS)
-        raise ValidationError(f"Unknown exception subcommand: {sub!r}")
-    finally:
-        engine.repo.close()
-
-
-def _cmd_harness(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    engine, state_dir, _ = build_local_engine(args.state_dir)
-    try:
-        cfg = load_local_config(state_dir)
-        actor = _actor_from_args(args)
-        sub = args.harness_cmd
-        if sub == "metrics":
-            return engine.compute_harness_metrics(
-                project_id=args.project_id or cfg.get("project_id")
-            ), int(ExitCode.SUCCESS)
-        if sub == "eval-l1":
-            report = run_l0_simulation(seed=args.seed, iterations=args.iterations)
-            return report.to_dict(), int(ExitCode.SUCCESS if report.passed else ExitCode.INFRA)
-        if sub == "propose":
-            project_id = args.project_id or cfg.get("project_id")
-            if not project_id:
-                raise ValidationError("No project initialized; pass --project-id")
-            exp = engine.propose_experiment(
-                project_id=project_id,
-                hypothesis=args.hypothesis,
-                baseline_policy=args.baseline,
-                candidate_policy=args.candidate,
-                stop_condition=args.stop_condition,
-                rollback_policy=args.rollback,
-                actor=actor,
-            )
-            return exp.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        if sub == "report":
-            exp = engine.repo.get_experiment(args.experiment_id)
-            if exp is None:
-                raise NotFoundError(f"Experiment {args.experiment_id!r} not found")
-            return {
-                "experiment": exp.model_dump(mode="json"),
-                "metrics": engine.compute_harness_metrics(project_id=exp.project_id),
-            }, int(ExitCode.SUCCESS)
-        if sub == "rollback":
-            exp = engine.repo.get_experiment(args.experiment_id)
-            if exp is None:
-                raise NotFoundError(f"Experiment {args.experiment_id!r} not found")
-            updated = exp.model_copy(
-                update={"state": "RolledBack", "updated_at": engine.clock.now()}
-            )
-            engine.repo.save_experiment(updated)
-            return updated.model_dump(mode="json"), int(ExitCode.SUCCESS)
-        raise ValidationError(f"Unknown harness subcommand: {sub!r}")
-    finally:
-        engine.repo.close()
+            if result["state"] == "Blocked":
+                return result, 6 if result["substate"] == "budget_exhausted" else 4
+            return result, 0
+        if cmd in ("accept", "return"):
+            body = dict(action=cmd, digest=args.digest, reason=args.reason)
+            if cmd == "return":
+                body.update(clauses=args.clause, actual=args.actual, expected=args.expected)
+            return fetch("bundles/" + args.bundle_id + "/decisions", body, args.digest), 0
+        if cmd == "exception":
+            if args.exc_cmd == "list":
+                return fetch("exceptions"), 0
+            path = "exceptions/" + args.exception_id
+            if args.exc_cmd == "show":
+                return fetch(path), 0
+            return fetch(
+                path + "/resolve",
+                dict(
+                    note=args.note,
+                    action=args.action,
+                    budget_increment=json.loads(args.budget_increment or "null"),
+                ),
+                args.exception_id,
+            ), 0
+        if cmd == "harness":
+            if args.harness_cmd == "metrics":
+                return fetch("harness/metrics"), 0
+            if args.harness_cmd == "propose":
+                return fetch(
+                    "experiments",
+                    dict(
+                        project_id=project,
+                        hypothesis=args.hypothesis,
+                        baseline_policy=args.baseline,
+                        candidate_policy=args.candidate,
+                        stop_condition=args.stop_condition,
+                        rollback_policy=args.rollback,
+                    ),
+                ), 0
+            path = "experiments/" + args.experiment_id
+            if args.harness_cmd == "report":
+                return fetch(path + "/report"), 0
+            return fetch(path + "/" + args.harness_cmd, {"seed": getattr(args, "seed", 42)}), 0
+        raise ValidationError("Unsupported command")
 
 
 def _cmd_sim(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if args.sim_cmd == "l1":
+        from planferry.l1 import run_l1
+
+        report = run_l1(args.seed)
+        return report, 0 if report["passed"] else 5
     iterations = 1 if getattr(args, "sim_cmd", None) == "replay" else args.iterations
-    report = run_l0_simulation(seed=args.seed, iterations=iterations)
+    report = run_l0_simulation(
+        seed=args.seed, iterations=iterations, replay=args.sim_cmd == "replay"
+    )
     return report.to_dict(), int(ExitCode.SUCCESS if report.passed else ExitCode.INFRA)
+
+
+def _cmd_provider(args):
+    state = resolve_state_dir(args.state_dir)
+    with exclusive(state):
+        cfg = load_local_config(state)
+        if not cfg or cfg.get("adapter") == "simulation" or (state / "paused").exists():
+            raise ValidationError("Expected an active non-simulation instance")
+        engine = build_local_engine(state)
+        try:
+            from planferry.execution import build_execution
+
+            if engine.repo.execute("SELECT 1 FROM reservations"):
+                raise InfraError("Reconcile all reservations first")
+            project = engine.repo.get_project(cfg["project_id"])
+            if args.name == "offline" and project.vcs_adapter != "local-bare":
+                raise ForbiddenError("Synthetic delivery requires local-bare")
+            agent, _ = build_execution(project, state, args.name)
+            agent.preflight()
+            cfg["provider"] = args.name
+            save_local_config(state, cfg)
+            engine._emit(
+                event_type="ProviderChanged",
+                actor="operator",
+                aggregate_id=project.project_id,
+                project_id=project.project_id,
+                data={"provider": args.name},
+            )
+            return {"provider": args.name}, 0
+        finally:
+            engine.repo.close()
 
 
 def _cmd_daemon(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -540,18 +498,23 @@ def _cmd_daemon(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     from planferry.api.app import create_app
 
-    engine, state_dir, token = build_local_engine(args.state_dir)
-    app = create_app(engine, auth_token=token)
-    if args.check_only:
-        engine.repo.close()
-        return {
-            "host": args.host,
-            "port": args.port,
-            "state_dir": str(state_dir),
-            "ready": True,
-        }, int(ExitCode.SUCCESS)
-    uvicorn.run(app, host=args.host, port=args.port)
-    return {"stopped": True}, int(ExitCode.SUCCESS)
+    if args.host != "127.0.0.1":
+        raise ValidationError("Only loopback binding is supported")
+    state = resolve_state_dir(args.state_dir)
+    with exclusive(state):
+        engine = build_local_engine(state)
+        try:
+            if not engine.repo.execute("SELECT 1 FROM members WHERE role='admin'"):
+                raise InfraError("No enrolled admin")
+            app = create_app(engine, paused=(state / "paused").exists(), lifespan=lifespan)
+            if args.check_only:
+                return {"ready": True, "state_dir": state}, 0
+            if hasattr(engine.agent, "cleanup_orphans") and not app.state.paused:
+                engine.agent.cleanup_orphans()
+            uvicorn.run(app, host=args.host, port=args.port)
+            return {"stopped": True}, 0
+        finally:
+            engine.repo.close()
 
 
 def _build_common_parent() -> argparse.ArgumentParser:
@@ -561,12 +524,6 @@ def _build_common_parent() -> argparse.ArgumentParser:
         "--state-dir", default=argparse.SUPPRESS, help="Override local state directory"
     )
     common.add_argument("--actor", default=argparse.SUPPRESS, help="Actor ID for audit trail")
-    common.add_argument(
-        "--role",
-        default=argparse.SUPPRESS,
-        choices=["engineer", "admin", "solo"],
-        help="Actor role",
-    )
     return common
 
 
@@ -574,10 +531,10 @@ def build_parser() -> argparse.ArgumentParser:
     common = _build_common_parent()
     parser = argparse.ArgumentParser(
         prog="planferry",
-        description="PlanFerry 0.3 — Plan-driven delivery platform CLI",
+        description="PlanFerry 0.4 — Plan-driven delivery platform CLI",
         parents=[common],
     )
-    parser.set_defaults(json=False, state_dir=None, actor="local-engineer", role="engineer")
+    parser.set_defaults(json=False, state_dir=None, actor=None)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # init
@@ -587,8 +544,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--project-id", default=None)
     p_init.add_argument("--name", default=None)
     p_init.add_argument("--repo-path", default=None)
-    p_init.add_argument("--adapter", default="local-bare", choices=["local-bare", "github"])
+    p_init.add_argument(
+        "--adapter",
+        default="local-bare",
+        choices=["local-bare", "github", "gitlab", "bitbucket-cloud", "bitbucket-dc", "simulation"],
+    )
     p_init.add_argument("--default-branch", default="main")
+    p_init.add_argument("--admin", default="admin")
+    p_init.add_argument("--git-identity")
+    p_init.add_argument(
+        "--provider", choices=["offline", "codex", "antigravity"], default="offline"
+    )
+    p_init.add_argument("--allow-solo", action="store_true")
+    member = subparsers.add_parser("member", parents=[common])
+    member.add_argument("operation", choices=["issue", "rotate", "revoke", "list"])
+    member.add_argument("name", nargs="?")
+    member.add_argument("--git-identity")
+    member.add_argument("--output")
+    member.add_argument("--member-role", choices=["admin", "engineer"], default="engineer")
+    member.set_defaults(handler=_cmd_client)
     p_init.set_defaults(handler=_cmd_init)
 
     # doctor
@@ -631,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pfrz = plan_sub.add_parser("freeze", parents=[common])
     p_pfrz.add_argument("plan_id")
     p_pfrz.add_argument("--supersedes", default=None)
-    p_plan.set_defaults(handler=_cmd_plan)
+    p_plan.set_defaults(handler=_cmd_client)
 
     # review
     p_rev = subparsers.add_parser(
@@ -649,7 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rlist = rev_sub.add_parser("list", parents=[common])
     p_rlist.add_argument("plan_id")
-    p_rev.set_defaults(handler=_cmd_review)
+    p_rev.set_defaults(handler=_cmd_client)
 
     # approve
     p_app = subparsers.add_parser("approve", parents=[common], help="Approve a frozen revision")
@@ -658,7 +632,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--supersede", default=None)
     p_app.add_argument("--solo", action="store_true")
     p_app.add_argument("--freeze", action="store_true")
-    p_app.set_defaults(handler=_cmd_approve)
+    p_app.add_argument("--grant-paths", nargs="+")
+    p_app.set_defaults(handler=_cmd_client)
 
     # run
     p_run = subparsers.add_parser("run", parents=[common], help="Inspect and control runs")
@@ -679,19 +654,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_rret.add_argument("run_id")
     p_rrec = run_sub.add_parser("reconcile", parents=[common])
     p_rrec.add_argument("run_id")
-    p_run.set_defaults(handler=_cmd_run)
+    p_rlog.add_argument("--follow", action="store_true")
+    p_run.set_defaults(handler=_cmd_client)
 
     # status
     p_stat = subparsers.add_parser("status", parents=[common], help="Pipeline status summary")
     p_stat.add_argument("--project-id", default=None)
-    p_stat.set_defaults(handler=_cmd_status)
+    p_stat.add_argument("--watch", action="store_true")
+    p_stat.set_defaults(handler=_cmd_client)
 
     # accept
     p_acc = subparsers.add_parser("accept", parents=[common], help="Accept an evidence bundle")
     p_acc.add_argument("bundle_id")
     p_acc.add_argument("--digest", required=True)
     p_acc.add_argument("--reason", default="")
-    p_acc.set_defaults(handler=_cmd_accept)
+    p_acc.set_defaults(handler=_cmd_client)
 
     # return
     p_ret = subparsers.add_parser("return", parents=[common], help="Return bundle by clause")
@@ -701,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--actual", required=True)
     p_ret.add_argument("--expected", required=True)
     p_ret.add_argument("--reason", required=True)
-    p_ret.set_defaults(handler=_cmd_return)
+    p_ret.set_defaults(handler=_cmd_client)
 
     # exception
     p_exc = subparsers.add_parser("exception", parents=[common], help="Inspect/resolve exceptions")
@@ -715,7 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eres.add_argument("--note", required=True)
     p_eres.add_argument("--action", default="requeue", choices=["requeue", "close"])
     p_eres.add_argument("--budget-increment", default=None)
-    p_exc.set_defaults(handler=_cmd_exception)
+    p_exc.set_defaults(handler=_cmd_client)
 
     # harness
     p_har = subparsers.add_parser("harness", parents=[common], help="Harness metrics & experiments")
@@ -724,7 +701,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hmet.add_argument("--project-id", default=None)
     p_hl1 = har_sub.add_parser("eval-l1", parents=[common])
     p_hl1.add_argument("--seed", type=int, default=42)
-    p_hl1.add_argument("--iterations", type=int, default=50)
+    p_hl1.add_argument("experiment_id")
+    har_sub.add_parser("evaluate", parents=[common]).add_argument("experiment_id")
     p_hprop = har_sub.add_parser("propose", parents=[common])
     p_hprop.add_argument("--project-id", default=None)
     p_hprop.add_argument("--hypothesis", required=True)
@@ -736,7 +714,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hrep.add_argument("experiment_id")
     p_hrb = har_sub.add_parser("rollback", parents=[common])
     p_hrb.add_argument("experiment_id")
-    p_har.set_defaults(handler=_cmd_harness)
+    p_har.set_defaults(handler=_cmd_client)
 
     # sim (supports `planferry sim --seed 42 --json` as well as `sim run` and `sim replay`)
     p_sim = subparsers.add_parser("sim", parents=[common], help="Run L0 deterministic simulation")
@@ -748,6 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--iterations", type=int, default=argparse.SUPPRESS)
     p_srep = sim_sub.add_parser("replay", parents=[common])
     p_srep.add_argument("--seed", type=int, default=argparse.SUPPRESS)
+    sim_sub.add_parser("l1", parents=[common]).add_argument("--seed", type=int, default=42)
     p_sim.set_defaults(handler=_cmd_sim)
 
     # daemon
@@ -759,6 +738,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dae.add_argument("--check-only", action="store_true")
     p_dae.set_defaults(handler=_cmd_daemon)
 
+    from planferry.operations import add_commands
+
+    add_commands(subparsers, common)
+    switch = subparsers.add_parser(
+        "provider", parents=[common], help="Select the agent for pending work while stopped"
+    )
+    switch.add_argument("name", choices=["offline", "codex", "antigravity"])
+    switch.set_defaults(handler=_cmd_provider)
     return parser
 
 
@@ -767,6 +754,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
+        if exc.code and "--json" in (sys.argv if argv is None else argv):
+            _emit_output(ValidationError("Invalid arguments").to_dict(), as_json=True)
         code = exc.code if isinstance(exc.code, int) else 2
         return 0 if code == 0 else int(ExitCode.VALIDATION)
 
@@ -777,6 +766,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except PlanFerryError as exc:
         _emit_output(exc.to_dict(), as_json=bool(args.json))
         return int(exc.exit_code)
+    except (ValueError, KeyError) as exc:
+        _emit_output(ValidationError(str(exc)).to_dict(), as_json=bool(args.json))
+        return 2
     except Exception as exc:
         err = {"error": "unexpected_error", "message": str(exc), "exit_code": int(ExitCode.INFRA)}
         _emit_output(err, as_json=bool(args.json))

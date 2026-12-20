@@ -193,6 +193,23 @@ CREATE TABLE IF NOT EXISTS experiments (
 
 MIGRATIONS: list[tuple[int, str]] = [
     (1, MIGRATION_V1),
+    (
+        2,
+        """
+CREATE UNIQUE INDEX one_decision ON decisions(bundle_id);
+CREATE UNIQUE INDEX one_merge ON merge_intents(bundle_id);
+CREATE TABLE path_grants(revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id),
+ digest TEXT NOT NULL, actor TEXT NOT NULL);
+CREATE TABLE publications(run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+ candidate_id TEXT UNIQUE NOT NULL REFERENCES candidates(candidate_id), staged TEXT NOT NULL);
+CREATE TABLE reservations(attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+ run_id TEXT NOT NULL REFERENCES runs(run_id), tokens INTEGER NOT NULL, wall_ms INTEGER NOT NULL);
+CREATE TABLE pins(run_id TEXT PRIMARY KEY REFERENCES runs(run_id));
+CREATE TABLE gc_objects(digest TEXT PRIMARY KEY, orphaned_at TEXT NOT NULL, deleted_at TEXT);
+CREATE TABLE members(actor_id TEXT PRIMARY KEY, git_identity TEXT UNIQUE NOT NULL,
+ role TEXT NOT NULL, verifier TEXT UNIQUE NOT NULL, issued TEXT NOT NULL);
+""",
+    ),
 ]
 
 
@@ -208,10 +225,12 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
     )
     row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
     current = int(row[0]) if row else 0
+    if current > MIGRATIONS[-1][0]:
+        raise RuntimeError("Database requires a newer PlanFerry")
     for version, sql in MIGRATIONS:
         if version <= current:
             continue
-        conn.executescript(sql)
+        conn.executescript("BEGIN IMMEDIATE;\n" + sql)
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
             (version, datetime.now(UTC).isoformat()),

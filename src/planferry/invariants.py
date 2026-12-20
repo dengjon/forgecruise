@@ -47,7 +47,7 @@ def normalize_repo_path(path: str) -> str:
             f"Root-only path forbidden: {path!r}",
             details={"path": path, "reason": "root_path"},
         )
-    if parts[0] == ".git":
+    if ".git" in parts or any(ord(c) < 32 for c in raw) or path != raw:
         raise ProtectedPathViolationError(
             f"Access to '.git' directory is forbidden: {path!r}",
             details={"path": path, "reason": "git_internal"},
@@ -70,6 +70,7 @@ def check_write_paths_against_protected(
     write_paths: Iterable[str],
     protected_paths: Iterable[str],
     *,
+    approved_paths: Iterable[str] = (),
     symlinks: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Validate write_paths against path rules and frozen protected_paths.
@@ -81,7 +82,7 @@ def check_write_paths_against_protected(
     for raw in write_paths:
         norm = normalize_repo_path(raw)
         for prot in norm_protected:
-            if paths_overlap(norm, prot):
+            if paths_overlap(norm, prot) and norm not in approved_paths:
                 raise ProtectedPathViolationError(
                     f"Write path {norm!r} violates frozen protected path {prot!r}",
                     details={"write_path": norm, "protected_path": prot},
@@ -104,6 +105,7 @@ def validate_patch_paths(
     allowed_write_paths: Iterable[str],
     protected_paths: Iterable[str],
     *,
+    approved_paths: Iterable[str] = (),
     symlinks: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Verify every changed file is within allowed_write_paths and outside protected_paths."""
@@ -112,9 +114,13 @@ def validate_patch_paths(
         changed_paths,
         protected_paths,
         symlinks=symlinks,
+        approved_paths=approved_paths,
     )
     for path in norm_changed:
-        if not any(paths_overlap(path, allowed) for allowed in norm_allowed):
+        if not any(
+            path == allowed or (allowed.endswith("/") and path.startswith(allowed))
+            for allowed in norm_allowed
+        ):
             raise ProtectedPathViolationError(
                 f"Changed path {path!r} is outside node declared write_paths {norm_allowed}",
                 details={"changed_path": path, "allowed_write_paths": norm_allowed},
@@ -214,7 +220,9 @@ def validate_task_graph(graph: TaskGraph, revision: PlanRevision) -> None:
 
         for rpath in node.read_paths:
             normalize_repo_path(rpath)
-        check_write_paths_against_protected(node.write_paths, revision.protected_paths)
+        check_write_paths_against_protected(
+            node.write_paths, revision.protected_paths, approved_paths=revision.approved_paths
+        )
 
     missing_clauses = sorted(revision_clause_ids - covered_clauses)
     if missing_clauses:

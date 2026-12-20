@@ -36,6 +36,7 @@ def _draft_to_ordered_dict(plan: Plan) -> dict[str, Any]:
         "inputs_outputs": list(d.inputs_outputs),
         "risks": list(d.risks),
         "protected_paths": list(d.protected_paths),
+        "approved_paths": d.approved_paths,
         "verify_commands": list(d.verify_commands),
         "dependencies": [dep.model_dump(mode="json") for dep in d.dependencies],
         "budget_limits": d.budget_limits.model_dump(mode="json"),
@@ -125,6 +126,7 @@ def parse_plan_document(
             else BudgetLimits()
         )
         draft = PlanDraft(
+            approved_paths=raw.get("approved_paths", []),
             title=title,
             summary=raw.get("summary", ""),
             non_goals=list(raw.get("non_goals", [])),
@@ -171,3 +173,91 @@ def import_plan_file(path: str | Path) -> tuple[str, str | None, str | None, Pla
     suffix = target.suffix.lower().lstrip(".")
     content = target.read_text(encoding="utf-8")
     return parse_plan_document(content, fmt=suffix)
+
+
+def sync_file(project, path, *, plan=None):
+    """Pin each directory before opening a plan. Never follow links or replace other files."""
+    import os
+    import re
+    import secrets
+    import stat
+
+    target = Path(path)
+    root = Path(project.repo_path).resolve()
+    if not target.is_absolute():
+        target = root / target
+    if (
+        target.parent != root / ".planferry" / "plans"
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}\.(yaml|yml|md)", target.name)
+        or (plan and target.stem != plan.plan_id)
+    ):
+        raise ValidationError("Use .planferry/plans/<plan-id>.yaml or .md")
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        for directory in (".planferry", "plans"):
+            if plan:
+                from contextlib import suppress
+
+                with suppress(FileExistsError):
+                    os.mkdir(directory, 0o755, dir_fd=fd)
+            child = os.open(directory, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        try:
+            info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2**20:
+                raise ValidationError("Expected regular single-link file up to 1 MiB")
+        except FileNotFoundError:
+            if not plan:
+                raise ValidationError("Plan file missing") from None
+        if plan:
+            content = (
+                serialize_plan_markdown(plan)
+                if target.suffix == ".md"
+                else serialize_plan_yaml(plan)
+            )
+            temp = ".plan-" + secrets.token_hex(16)
+            with os.fdopen(
+                os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd),
+                "w",
+                encoding="utf8",
+            ) as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, target.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+            return target
+        with os.fdopen(
+            os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd),
+            "r",
+            encoding="utf8",
+        ) as stream:
+            content = stream.read(2**20 + 1)
+        fmt = target.suffix[1:]
+        try:
+            parsed = parse_plan_document(content, fmt=fmt)
+            meta = _parse_frontmatter(content) if fmt == "md" else yaml.safe_load(content)
+        except yaml.YAMLError as exc:
+            raise ValidationError("Malformed plan YAML") from exc
+        if (
+            meta.get("schema") != 1
+            or meta.get("project_id") != project.project_id
+            or parsed[0] != target.stem
+        ):
+            raise ValidationError("Project, plan or schema mismatch")
+        if fmt == "md":
+            view = Plan(
+                plan_id=target.stem, author="", project_id=project.project_id, draft=parsed[3]
+            )
+            if (
+                content.split("\n---\n", 1)[-1].strip()
+                != serialize_plan_markdown(view).split("\n---\n", 1)[-1].strip()
+            ):
+                raise ValidationError("Markdown body does not match structured clauses")
+        return parsed
+    except (OSError, UnicodeError) as exc:
+        raise ValidationError("Invalid plan location or encoding") from exc
+    finally:
+        os.close(fd)

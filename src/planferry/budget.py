@@ -13,8 +13,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
+from planferry.errors import ValidationError
 from planferry.models import BudgetLimits, BudgetUsage, Run
 from planferry.ports import StateRepository
 
@@ -39,7 +41,11 @@ def compute_cost_delta(tokens: int, limits: BudgetLimits) -> tuple[float, str]:
     """Compute fiat cost delta when a locked unit price is configured."""
     if limits.unit_price_per_1k_tokens is None:
         return 0.0, "unknown"
-    return round((tokens / 1000.0) * limits.unit_price_per_1k_tokens, 6), "known"
+    return float(
+        (Decimal(tokens) * Decimal(str(limits.unit_price_per_1k_tokens)) / 1000).quantize(
+            Decimal("0.000001")
+        )
+    ), "known"
 
 
 def evaluate_budget_limits(
@@ -68,7 +74,7 @@ def evaluate_budget_limits(
                 f"{usage.infra_retries_used}/{limits.max_infra_retries}"
             ),
         )
-    if attempt_wall_ms > limits.max_attempt_wall_ms:
+    if attempt_wall_ms >= limits.max_attempt_wall_ms:
         return BudgetViolation(
             dimension="attempt_wall_ms",
             limit=limits.max_attempt_wall_ms,
@@ -78,7 +84,7 @@ def evaluate_budget_limits(
                 f"{attempt_wall_ms}ms > {limits.max_attempt_wall_ms}ms"
             ),
         )
-    if usage.total_wall_ms > limits.max_total_wall_ms:
+    if usage.total_wall_ms >= limits.max_total_wall_ms:
         return BudgetViolation(
             dimension="total_wall_ms",
             limit=limits.max_total_wall_ms,
@@ -88,7 +94,7 @@ def evaluate_budget_limits(
                 f"{usage.total_wall_ms}ms > {limits.max_total_wall_ms}ms"
             ),
         )
-    if usage.total_tokens > limits.max_tokens:
+    if usage.total_tokens >= limits.max_tokens:
         return BudgetViolation(
             dimension="tokens",
             limit=limits.max_tokens,
@@ -98,7 +104,7 @@ def evaluate_budget_limits(
     if (
         limits.max_cost_amount is not None
         and usage.cost_unit == "known"
-        and usage.total_cost_amount > limits.max_cost_amount
+        and usage.total_cost_amount >= limits.max_cost_amount
     ):
         currency = limits.cost_currency or "USD"
         return BudgetViolation(
@@ -130,6 +136,8 @@ def record_budget_consumption(
     Returns (updated_run, applied_new_entry, violation_or_none).
     Duplicate replays with the same (attempt_id, seq) are no-ops and never double-count.
     """
+    if min(tokens_delta, wall_ms_delta, repair_rounds_delta, infra_retries_delta) < 0:
+        raise ValidationError("Negative usage")
     cost_delta, cost_unit = compute_cost_delta(tokens_delta, run.budget_limits)
     inserted = repo.record_budget_entry(
         run_id=run.run_id,
@@ -166,21 +174,27 @@ def record_budget_consumption(
 
 def apply_budget_increment(limits: BudgetLimits, increment: dict[str, Any]) -> BudgetLimits:
     """Apply authorized incremental budget grant to a Run's BudgetLimits."""
-    updates: dict[str, Any] = {}
-    if "repair_rounds" in increment:
-        updates["max_repair_rounds"] = limits.max_repair_rounds + int(increment["repair_rounds"])
-    if "infra_retries" in increment:
-        updates["max_infra_retries"] = limits.max_infra_retries + int(increment["infra_retries"])
-    if "attempt_wall_ms" in increment:
-        updates["max_attempt_wall_ms"] = limits.max_attempt_wall_ms + int(
-            increment["attempt_wall_ms"]
-        )
-    if "total_wall_ms" in increment:
-        updates["max_total_wall_ms"] = limits.max_total_wall_ms + int(increment["total_wall_ms"])
-    if "tokens" in increment:
-        updates["max_tokens"] = limits.max_tokens + int(increment["tokens"])
-    if "cost_amount" in increment and limits.max_cost_amount is not None:
-        updates["max_cost_amount"] = round(
-            limits.max_cost_amount + float(increment["cost_amount"]), 6
-        )
-    return limits.model_copy(update=updates)
+    import math
+
+    updates = {}
+    for key, value in increment.items():
+        name = f"max_{key}"
+        if (
+            key
+            not in {
+                "repair_rounds",
+                "infra_retries",
+                "attempt_wall_ms",
+                "total_wall_ms",
+                "tokens",
+                "cost_amount",
+            }
+            or getattr(limits, name) is None
+            or type(value) not in (int, float)
+            or value <= 0
+            or not math.isfinite(value)
+            or (key != "cost_amount" and type(value) is not int)
+        ):
+            raise ValidationError("Expected a positive increment for an enabled budget")
+        updates[name] = getattr(limits, name) + value
+    return BudgetLimits.model_validate({**limits.model_dump(), **updates})

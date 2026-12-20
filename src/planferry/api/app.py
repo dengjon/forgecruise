@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from planferry import __version__
-from planferry.api.auth import parse_actor, verify_bearer_token
-from planferry.canonical import sha256_canonical
+from planferry.api.auth import admin, enroll, parse_actor
+from planferry.api.commands import commands
 from planferry.engine import PlanFerryEngine
 from planferry.errors import (
-    IdempotencyConflictError,
+    ForbiddenError,
+    InfraError,
     NotFoundError,
     PlanFerryError,
     ValidationError,
@@ -25,16 +28,6 @@ from planferry.models import (
     DecisionAction,
     PlanDraft,
 )
-
-
-class CreateProjectRequest(BaseModel):
-    project_id: str
-    name: str
-    repo_path: str
-    vcs_adapter: str = "local-bare"
-    default_branch: str = "main"
-    production_branches: list[str] = Field(default_factory=lambda: ["main", "master"])
-    solo_mode_allowed: bool = True
 
 
 class CreatePlanRequest(BaseModel):
@@ -97,69 +90,99 @@ class ProposeExperimentRequest(BaseModel):
     rollback_policy: str
 
 
-def _execute_idempotent(
-    engine: PlanFerryEngine,
-    *,
-    project_id: str,
-    actor: Actor,
-    operation: str,
-    idempotency_key: str | None,
-    payload: Any,
-    status_code: int,
-    handler: Callable[[], dict[str, Any]],
-) -> JSONResponse:
-    if not idempotency_key:
-        body = handler()
-        return JSONResponse(status_code=status_code, content=body)
-
-    req_digest = sha256_canonical(payload)
-    existing = engine.repo.get_idempotency_record(
-        project_id, actor.actor_id, operation, idempotency_key
-    )
-    if existing is not None:
-        stored_digest, stored_status, stored_body = existing
-        if stored_digest != req_digest:
-            raise IdempotencyConflictError(
-                f"Idempotency-Key {idempotency_key!r} reused with different request payload",
-                details={"idempotency_key": idempotency_key, "operation": operation},
-            )
-        return JSONResponse(status_code=stored_status, content=stored_body)
-
-    body = handler()
-    engine.repo.save_idempotency_record(
-        project_id=project_id,
-        actor=actor.actor_id,
-        operation=operation,
-        idempotency_key=idempotency_key,
-        request_digest=req_digest,
-        status_code=status_code,
-        response_body=body,
-        created_at=engine.clock.now(),
-    )
-    return JSONResponse(status_code=status_code, content=body)
-
-
 def create_app(
     engine: PlanFerryEngine,
     *,
-    auth_token: str = "local-dev-token",
+    paused: bool = False,
+    lifespan=None,
 ) -> FastAPI:
     """Create the PlanFerry local FastAPI control plane."""
-    app = FastAPI(title="PlanFerry Control Plane", version=__version__)
+    app = FastAPI(title="PlanFerry Control Plane", version=__version__, lifespan=lifespan)
     app.state.engine = engine
-    app.state.auth_token = auth_token
+    app.state.paused = paused
+    app.router.route_class = commands(engine)
+    require_auth = parse_actor
+
+    @app.exception_handler(OSError)
+    async def infra_error(request, exc):
+        return JSONResponse(
+            status_code=502, content=InfraError("Infrastructure unavailable").to_dict()
+        )
+
+    @app.get("/v1/me")
+    def me(actor: Actor = Depends(parse_actor)):
+        return {
+            **actor.model_dump(mode="json"),
+            "project_id": engine.repo.list_projects()[0].project_id,
+        }
+
+    @app.get("/v1/members")
+    def members(actor: Actor = Depends(admin)):
+        return [
+            dict(row)
+            for row in engine.repo.execute("SELECT actor_id,git_identity,role,issued FROM members")
+        ]
+
+    @app.post("/v1/members")
+    def issue(req: dict, actor: Actor = Depends(admin)):
+        # The client generates the one-time credential. Only its verifier crosses this boundary.
+        import re
+
+        digest = req.get("verifier", "")
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValidationError("Invalid credential verifier")
+        enroll(
+            engine,
+            req.get("actor_id", ""),
+            req.get("git_identity", ""),
+            req.get("role", "engineer"),
+            rotate=req.get("rotate", False),
+            by=actor.actor_id,
+            prehashed=digest,
+        )
+        return {"actor_id": req["actor_id"]}
+
+    @app.delete("/v1/members/{member}")
+    def revoke(member: str, actor: Actor = Depends(admin)):
+        if member == actor.actor_id:
+            raise ForbiddenError("Cannot revoke your own identity")
+        engine.repo.execute(
+            "UPDATE members SET verifier=? WHERE actor_id=?", ("revoked:" + member, member)
+        )
+        engine._emit(
+            event_type="MemberRevoked",
+            project_id=engine.repo.list_projects()[0].project_id,
+            aggregate_id=member,
+            actor=actor.actor_id,
+        )
+        return {"revoked": member}
+
+    @app.post("/v1/revisions/{revision_id}/paths")
+    def paths(revision_id: str, req: dict, actor: Actor = Depends(admin)):
+        return engine.grant_paths(revision_id, req.get("paths"), actor)
+
+    @app.get("/v1/comments/{comment_id}", dependencies=[Depends(require_auth)])
+    def comment(comment_id: str):
+        return engine.repo.get_comment(comment_id)
+
+    @app.get("/v1/revisions/{revision_id}", dependencies=[Depends(require_auth)])
+    def revision(revision_id: str):
+        rev = engine.repo.get_revision(revision_id)
+        if not rev:
+            raise NotFoundError("Missing revision")
+        return rev
+
+    @app.get("/v1/artifacts/{digest}", dependencies=[Depends(require_auth)])
+    def artifact(digest: str):
+        if not any(i.object_digest == digest for b in engine.repo.list_bundles() for i in b.items):
+            raise NotFoundError("Not referenced by a bundle")
+        return PlainTextResponse(
+            engine.object_store.get(digest), headers={"X-Content-Type-Options": "nosniff"}
+        )
 
     @app.exception_handler(PlanFerryError)
     async def handle_planferry_error(_request: Request, exc: PlanFerryError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content=exc.to_dict())
-
-    def require_auth(
-        authorization: str | None = Header(default=None, alias="Authorization"),
-        x_token: str | None = Header(default=None, alias="X-PlanFerry-Token"),
-    ) -> None:
-        verify_bearer_token(auth_token, authorization, x_token)
-
-    # -- Health --
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
@@ -170,32 +193,6 @@ def create_app(
         }
 
     # -- Projects & Capabilities --
-
-    @app.post("/v1/projects", dependencies=[Depends(require_auth)])
-    def create_project(
-        req: CreateProjectRequest,
-        actor: Actor = Depends(parse_actor),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ) -> JSONResponse:
-        return _execute_idempotent(
-            engine,
-            project_id=req.project_id,
-            actor=actor,
-            operation="POST /v1/projects",
-            idempotency_key=idempotency_key,
-            payload=req.model_dump(mode="json"),
-            status_code=201,
-            handler=lambda: engine.create_project(
-                project_id=req.project_id,
-                name=req.name,
-                repo_path=req.repo_path,
-                vcs_adapter=req.vcs_adapter,
-                default_branch=req.default_branch,
-                production_branches=req.production_branches,
-                solo_mode_allowed=req.solo_mode_allowed,
-                actor=actor,
-            ).model_dump(mode="json"),
-        )
 
     @app.get("/v1/projects", dependencies=[Depends(require_auth)])
     def list_projects() -> list[dict[str, Any]]:
@@ -229,21 +226,11 @@ def create_app(
     def create_plan(
         req: CreatePlanRequest,
         actor: Actor = Depends(parse_actor),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
-        return _execute_idempotent(
-            engine,
-            project_id=req.project_id,
-            actor=actor,
-            operation="POST /v1/plans",
-            idempotency_key=idempotency_key,
-            payload=req.model_dump(mode="json"),
+        return JSONResponse(
             status_code=201,
-            handler=lambda: engine.create_plan(
-                project_id=req.project_id,
-                plan_id=req.plan_id,
-                draft=req.draft,
-                actor=actor,
+            content=engine.create_plan(
+                project_id=req.project_id, plan_id=req.plan_id, draft=req.draft, actor=actor
             ).model_dump(mode="json"),
         )
 
@@ -253,26 +240,16 @@ def create_app(
         req: UpdateDraftRequest,
         actor: Actor = Depends(parse_actor),
         if_match: str | None = Header(default=None, alias="If-Match"),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
         if not if_match:
             raise ValidationError("PATCH /v1/plans/{id}/draft requires 'If-Match' header")
         existing = engine.repo.get_plan(plan_id)
         if existing is None:
             raise NotFoundError(f"Plan {plan_id!r} not found")
-        return _execute_idempotent(
-            engine,
-            project_id=existing.project_id,
-            actor=actor,
-            operation=f"PATCH /v1/plans/{plan_id}/draft",
-            idempotency_key=idempotency_key,
-            payload={"if_match": if_match, "draft": req.draft.model_dump(mode="json")},
+        return JSONResponse(
             status_code=200,
-            handler=lambda: engine.update_draft(
-                plan_id=plan_id,
-                draft=req.draft,
-                expected_etag=if_match,
-                actor=actor,
+            content=engine.update_draft(
+                plan_id=plan_id, draft=req.draft, expected_etag=if_match, actor=actor
             ).model_dump(mode="json"),
         )
 
@@ -283,6 +260,8 @@ def create_app(
         actor: Actor = Depends(parse_actor),
         if_match: str | None = Header(default=None, alias="If-Match"),
     ) -> dict[str, Any]:
+        if Path(req.path).stem != plan_id:
+            raise ValidationError("Path does not match plan")
         if req.direction == "export":
             plan, written = engine.export_git_plan(plan_id=plan_id, file_path=req.path)
             return {
@@ -347,21 +326,13 @@ def create_app(
         plan_id: str,
         req: CreateRevisionRequest | None = None,
         actor: Actor = Depends(parse_actor),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
         plan = engine.repo.get_plan(plan_id)
         if plan is None:
             raise NotFoundError(f"Plan {plan_id!r} not found")
-        payload = req.model_dump(mode="json") if req else {}
-        return _execute_idempotent(
-            engine,
-            project_id=plan.project_id,
-            actor=actor,
-            operation=f"POST /v1/plans/{plan_id}/revisions",
-            idempotency_key=idempotency_key,
-            payload=payload,
+        return JSONResponse(
             status_code=201,
-            handler=lambda: engine.create_revision(
+            content=engine.create_revision(
                 plan_id=plan_id,
                 actor=actor,
                 supersedes_revision_id=req.supersedes_revision_id if req else None,
@@ -373,7 +344,6 @@ def create_app(
         revision_id: str,
         req: ApproveRevisionRequest,
         actor: Actor = Depends(parse_actor),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
         rev = engine.repo.get_revision(revision_id)
         if rev is None:
@@ -390,22 +360,14 @@ def create_app(
             return {
                 "revisionId": revision_id,
                 "approvalId": approval.approval_id,
+                "run": run.model_dump(mode="json"),
                 "runId": run.run_id,
                 "state": run.state.value,
                 "solo_mode": approval.solo_mode,
                 "affectedDownstream": affected,
             }
 
-        return _execute_idempotent(
-            engine,
-            project_id=rev.project_id,
-            actor=actor,
-            operation=f"POST /v1/revisions/{revision_id}/approve",
-            idempotency_key=idempotency_key,
-            payload=req.model_dump(mode="json"),
-            status_code=200,
-            handler=_do,
-        )
+        return JSONResponse(status_code=200, content=_do())
 
     # -- Runs & Logs --
 
@@ -423,6 +385,7 @@ def create_app(
         exceptions = engine.repo.list_exceptions(run_id=run_id)
         return {
             "run": run.model_dump(mode="json"),
+            "bundles": [b.model_dump(mode="json") for b in engine.repo.list_bundles(run_id)],
             "task_graph": graph.model_dump(mode="json") if graph else None,
             "attempts": [a.model_dump(mode="json") for a in attempts],
             "exceptions": [e.model_dump(mode="json") for e in exceptions],
@@ -453,6 +416,7 @@ def create_app(
             "attempts": attempts,
         }
 
+    @app.post("/v1/runs/{run_id}/retry", dependencies=[Depends(require_auth)])
     @app.post("/v1/runs/{run_id}/drive", dependencies=[Depends(require_auth)])
     def drive_run(run_id: str, actor: Actor = Depends(parse_actor)) -> dict[str, Any]:
         return engine.drive_run(run_id, actor=actor).model_dump(mode="json")
@@ -492,7 +456,18 @@ def create_app(
         assert project is not None
         caps = engine.vcs.capabilities(project, run.target_branch)
         tier = engine.effective_merge_tier(project, run, caps)
+        intent = next(
+            (i for i in engine.repo.list_merge_intents(run.run_id) if i.bundle_id == bundle_id),
+            None,
+        )
+        candidate = engine.repo.get_candidate(bundle.candidate_id)
+        try:
+            snapshot = engine.vcs.read_snapshot(project, run.target_branch, candidate.pr_ref)
+        except (OSError, InfraError):
+            snapshot = None
         return {
+            "merge_intent": intent.model_dump(mode="json") if intent else None,
+            "remote_snapshot": snapshot.model_dump(mode="json") if snapshot else None,
             "bundle": bundle.model_dump(mode="json"),
             "merge_tier": tier.value,
             "decisions": [d.model_dump(mode="json") for d in engine.repo.list_decisions(bundle_id)],
@@ -503,7 +478,6 @@ def create_app(
         bundle_id: str,
         req: BundleDecisionRequest,
         actor: Actor = Depends(parse_actor),
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> JSONResponse:
         bundle = engine.repo.get_bundle(bundle_id)
         if bundle is None:
@@ -529,22 +503,14 @@ def create_app(
             )
             return {
                 "decisionId": decision.decision_id,
+                "run": updated_run.model_dump(mode="json"),
                 "runId": updated_run.run_id,
                 "state": updated_run.state.value,
                 "remainingRepairs": remaining,
                 "mergeIntent": intent.model_dump(mode="json") if intent else None,
             }
 
-        return _execute_idempotent(
-            engine,
-            project_id=run.project_id,
-            actor=actor,
-            operation=f"POST /v1/bundles/{bundle_id}/decisions",
-            idempotency_key=idempotency_key,
-            payload=req.model_dump(mode="json"),
-            status_code=200,
-            handler=_do,
-        )
+        return JSONResponse(status_code=200, content=_do())
 
     # -- Exceptions --
 
@@ -584,8 +550,10 @@ def create_app(
 
     @app.get("/v1/events", dependencies=[Depends(require_auth)])
     def stream_events(
+        request: Request,
         project: str | None = Query(default=None),
         run_id: str | None = Query(default=None, alias="runId"),
+        follow: bool = False,
         last_event_id_query: int | None = Query(default=None, alias="lastEventId"),
         last_event_id_header: str | None = Header(default=None, alias="Last-Event-ID"),
     ) -> StreamingResponse:
@@ -596,24 +564,41 @@ def create_app(
             after_seq = max(0, last_event_id_query)
 
         def event_generator():
-            latest_seq = engine.repo.latest_event_seq()
+            with engine.repo.transaction():
+                latest_seq = engine.repo.latest_event_seq()
+                runs = [
+                    {"id": r.run_id, "state": r.state, "version": r.version}
+                    for r in engine.repo.list_runs(project)
+                    if not run_id or r.run_id == run_id
+                ]
             snapshot_payload = {
                 "snapshot": True,
+                "runs": runs,
                 "after_seq": after_seq,
                 "latest_seq": latest_seq,
                 "project": project,
                 "runId": run_id,
             }
             yield f"id: {after_seq}\nevent: snapshot\ndata: {json.dumps(snapshot_payload)}\n\n"
-            events = engine.repo.list_events(
-                after_seq=after_seq,
-                project_id=project,
-                aggregate_id=run_id,
-                limit=1000,
-            )
-            for ev in events:
-                payload = ev.model_dump_json(by_alias=True)
-                yield f"id: {ev.seq}\nevent: {ev.type}\ndata: {payload}\n\n"
+            cursor = after_seq
+            while True:
+                events = engine.repo.list_events(
+                    after_seq=cursor, project_id=project, aggregate_id=run_id, limit=1000
+                )
+                for ev in events:
+                    cursor = ev.seq
+                    encoded = ev.model_dump_json(by_alias=True)
+                    yield f"id: {cursor}\nevent: {ev.type}\ndata: {encoded}\n\n"
+                if len(events) == 1000:
+                    continue
+                if not follow:
+                    return
+                time.sleep(1)
+                try:
+                    parse_actor(request)
+                except ForbiddenError:
+                    return
+                yield ": heartbeat\n\n"
 
         return StreamingResponse(
             event_generator(),
@@ -653,4 +638,30 @@ def create_app(
             "metrics": engine.compute_harness_metrics(project_id=exp.project_id),
         }
 
+    @app.post("/v1/experiments/{experiment_id}/{action}")
+    def change_experiment(
+        experiment_id: str, action: str, req: dict, actor: Actor = Depends(parse_actor)
+    ):
+        from planferry.harness import change
+
+        return change(engine, experiment_id, action, actor, req.get("seed", 42)).model_dump(
+            mode="json"
+        )
+
+    @app.post("/v1/runs/{run_id}/regression")
+    def regression(run_id: str, req: dict, actor: Actor = Depends(admin)):
+        run = engine.repo.get_run(run_id)
+        if not run or run.state.value != "Merged" or not req.get("reason", "").strip():
+            raise ValidationError("Merged run and reason required")
+        return engine._emit(
+            event_type="RegressionConfirmed",
+            aggregate_id=run_id,
+            project_id=run.project_id,
+            actor=actor.actor_id,
+            data={"reason": req["reason"]},
+        ).model_dump(mode="json")
+
+    dist = Path(__file__).resolve().parents[3] / "web" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True))
     return app

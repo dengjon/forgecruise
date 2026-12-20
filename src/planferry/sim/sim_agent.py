@@ -52,6 +52,13 @@ class SimAgent:
         self._graph_mode = graph_mode
         self._attempt_logs: dict[str, dict[str, Any]] = {}
 
+    def materialize(self, run, rev, attempts, store, base_sha):
+        from planferry.canonical import sha256_canonical
+
+        data = b"\n".join(store.get(a.patch_digest) for a in attempts)
+        head = sha256_canonical([base_sha, run.run_id, [a.attempt_seq for a in attempts]])[7:47]
+        return data, head, sha256_canonical([base_sha, head])[7:47]
+
     def push_behavior(self, behavior: SimBehavior) -> None:
         self._script.append(behavior)
 

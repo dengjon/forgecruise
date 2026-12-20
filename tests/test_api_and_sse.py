@@ -15,7 +15,7 @@ from planferry.storage.object_store import InMemoryObjectStore
 from planferry.storage.sqlite_repo import SQLiteRepository
 
 
-def _make_client() -> tuple[TestClient, SQLiteRepository, str]:
+def _make_client(tmp_path) -> tuple[TestClient, SQLiteRepository, str]:
     token = "test-secret-token"
     clock = VirtualClock()
     repo = SQLiteRepository(":memory:")
@@ -27,7 +27,12 @@ def _make_client() -> tuple[TestClient, SQLiteRepository, str]:
         verifier=SimVerifier(),
         clock=clock,
     )
-    app = create_app(engine, auth_token=token)
+    from planferry.api.auth import enroll
+
+    engine.create_project(project_id="core", name="Core", repo_path=str(tmp_path))
+    for actor in ("eng-a", "eng-b"):
+        enroll(engine, actor, actor, "engineer", token=token + actor)
+    app = create_app(engine)
     return TestClient(app), repo, token
 
 
@@ -40,8 +45,12 @@ def _headers(
     if_match: str | None = None,
     last_event_id: str | None = None,
 ) -> dict[str, str]:
+    import uuid
+
     h = {
-        "Authorization": f"Bearer {token}",
+        "Idempotency-Key": uuid.uuid4().hex,
+        "If-Match": "*",
+        "Authorization": f"Bearer {token}{actor}",
         "X-PlanFerry-Actor": actor,
         "X-PlanFerry-Role": role,
     }
@@ -55,32 +64,21 @@ def _headers(
 
 
 def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> None:
-    client, repo, token = _make_client()
+    client, repo, token = _make_client(tmp_path)
     try:
         # Healthz open, /v1 requires auth
         assert client.get("/healthz").status_code == 200
         assert client.get("/v1/projects").status_code == 401
 
-        # Create project with Idempotency-Key
-        proj_body = {"project_id": "core", "name": "Core", "repo_path": str(tmp_path)}
-        r1 = client.post(
-            "/v1/projects", json=proj_body, headers=_headers(token, idempotency_key="k1")
+        assert client.get("/v1/me", headers=_headers(token, role="admin")).status_code == 403
+        assert (
+            client.post(
+                "/v1/plans",
+                json={"project_id": "core", "plan_id": "x", "draft": {"title": "x"}},
+                headers={"Authorization": f"Bearer {token}eng-a"},
+            ).status_code
+            == 428
         )
-        assert r1.status_code == 201
-        # Replay same key + same body -> returns exact first response
-        r1_replay = client.post(
-            "/v1/projects", json=proj_body, headers=_headers(token, idempotency_key="k1")
-        )
-        assert r1_replay.status_code == 201
-        assert r1_replay.json() == r1.json()
-        # Same key + different body -> 409 Conflict
-        r1_conflict = client.post(
-            "/v1/projects",
-            json={**proj_body, "name": "Different"},
-            headers=_headers(token, idempotency_key="k1"),
-        )
-        assert r1_conflict.status_code == 409
-
         # Capabilities endpoint
         caps = client.get("/v1/projects/core/capabilities", headers=_headers(token))
         assert caps.status_code == 200
@@ -97,6 +95,12 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         }
         p_res = client.post("/v1/plans", json=plan_payload, headers=_headers(token, actor="eng-a"))
         assert p_res.status_code == 201
+        headers = _headers(token, idempotency_key="k1")
+        payload = {**plan_payload, "plan_id": "second"}
+        first = client.post("/v1/plans", json=payload, headers=headers)
+        assert first.status_code == 201
+        assert client.post("/v1/plans", json=payload, headers=headers).json() == first.json()
+        assert client.post("/v1/plans", json=plan_payload, headers=headers).status_code == 409
         etag_v1 = p_res.json()["etag"]
 
         # Update draft -> v2; stale update -> 412 with diff
@@ -119,13 +123,15 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         exp_res = client.post(
             "/v1/plans/plan-http/sync",
             json={"direction": "export", "path": str(yaml_file)},
-            headers=_headers(token),
+            headers=_headers(token, if_match=p_v2.json()["etag"]),
         )
         assert exp_res.status_code == 200 and yaml_file.exists()
 
         # Freeze revision & approve (eng-b approves eng-a's revision)
         rev_res = client.post(
-            "/v1/plans/plan-http/revisions", json={}, headers=_headers(token, actor="eng-a")
+            "/v1/plans/plan-http/revisions",
+            json={},
+            headers=_headers(token, actor="eng-a", if_match=p_v2.json()["etag"]),
         )
         assert rev_res.status_code == 201
         rev_id = rev_res.json()["revision_id"]
@@ -135,20 +141,20 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         bad_app = client.post(
             f"/v1/revisions/{rev_id}/approve",
             json={"expected_digest": rev_digest},
-            headers=_headers(token, actor="eng-a"),
+            headers=_headers(token, actor="eng-a", if_match=rev_digest),
         )
         assert bad_app.status_code == 403
 
         app_res = client.post(
             f"/v1/revisions/{rev_id}/approve",
             json={"expected_digest": rev_digest},
-            headers=_headers(token, actor="eng-b", idempotency_key="app-1"),
+            headers=_headers(token, actor="eng-b", idempotency_key="app-1", if_match=rev_digest),
         )
         assert app_res.status_code == 200
         run_id = app_res.json()["runId"]
 
         # Drive run -> Ready -> Accept -> Merged
-        drv = client.post(f"/v1/runs/{run_id}/drive", headers=_headers(token))
+        drv = client.post(f"/v1/runs/{run_id}/drive", headers=_headers(token, if_match="1"))
         assert drv.status_code == 200 and drv.json()["state"] == "Ready"
         bundle_id = drv.json()["active_bundle_id"]
         bnd = client.get(f"/v1/bundles/{bundle_id}", headers=_headers(token)).json()["bundle"]
@@ -156,7 +162,9 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         acc = client.post(
             f"/v1/bundles/{bundle_id}/decisions",
             json={"digest": bnd["bundle_digest"], "action": "accept"},
-            headers=_headers(token, actor="eng-b", idempotency_key="dec-1"),
+            headers=_headers(
+                token, actor="eng-b", idempotency_key="dec-1", if_match=bnd["bundle_digest"]
+            ),
         )
         assert acc.status_code == 200
         assert acc.json()["state"] == "Merged"

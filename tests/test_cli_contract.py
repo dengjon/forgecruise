@@ -9,12 +9,17 @@ from planferry.cli import main
 
 
 def _run_cli(capsys, argv: list[str]) -> tuple[int, dict]:
+    import planferry.cli as cli
+
+    cli.test_actor = argv[argv.index("--actor") + 1] if "--actor" in argv else "eng-a"
     code = main(argv)
     out = capsys.readouterr().out
     return code, json.loads(out)
 
 
-def test_cli_full_local_lifecycle_and_exit_codes(tmp_path: Path, capsys) -> None:
+def test_cli_full_local_lifecycle_and_exit_codes(
+    tmp_path: Path, capsys, monkeypatch, request
+) -> None:
     state_dir = str(tmp_path / "state")
     repo_dir = str(tmp_path / "repo")
     Path(repo_dir).mkdir()
@@ -33,6 +38,10 @@ def test_cli_full_local_lifecycle_and_exit_codes(tmp_path: Path, capsys) -> None
             state_dir,
             "--repo-path",
             repo_dir,
+            "--adapter",
+            "simulation",
+            "--admin",
+            "eng-a",
             "--project-id",
             "demo",
             "--json",
@@ -42,6 +51,25 @@ def test_cli_full_local_lifecycle_and_exit_codes(tmp_path: Path, capsys) -> None
     assert init_data["initialized"] is True
     assert init_data["project_id"] == "demo"
 
+    from fastapi.testclient import TestClient
+
+    from planferry.api.app import create_app
+    from planferry.api.auth import enroll
+    from planferry.runtime import build_local_engine
+
+    engine = build_local_engine(state_dir)
+    request.addfinalizer(engine.repo.close)
+    tokens = {
+        "eng-a": (Path(state_dir) / "admin.token").read_text().strip(),
+        "eng-b": enroll(engine, "eng-b", "eng-b", "engineer"),
+    }
+    app = create_app(engine)
+    import planferry.cli as cli
+
+    def connect(state):
+        return TestClient(app, headers={"Authorization": "Bearer " + tokens[cli.test_actor]})
+
+    monkeypatch.setattr(cli, "_connect", connect)
     # 3. sim --seed 42 --iterations 25 --json
     code, sim_data = _run_cli(capsys, ["sim", "--seed", "42", "--iterations", "25", "--json"])
     assert code == 0

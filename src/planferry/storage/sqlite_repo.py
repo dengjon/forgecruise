@@ -91,7 +91,7 @@ class SQLiteRepository:
         self._conn.execute("PRAGMA busy_timeout = 5000")
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = NORMAL")
+            self._conn.execute("PRAGMA synchronous = FULL")
 
     def journal_mode(self) -> str:
         row = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -114,7 +114,7 @@ class SQLiteRepository:
             self._tx_depth += 1
             try:
                 yield
-            except Exception:
+            except BaseException:
                 self._tx_depth -= 1
                 if outermost and self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -295,6 +295,12 @@ class SQLiteRepository:
 
     def save_revision(self, revision: PlanRevision) -> None:
         with self.transaction():
+            existing = self.get_revision(revision.revision_id)
+            if existing and (
+                revision.content_digest != existing.content_digest
+                or revision.compute_content_digest() != existing.compute_content_digest()
+            ):
+                raise OptimisticLockError("Frozen revision changed")
             self._conn.execute(
                 """
                 INSERT INTO revisions(
@@ -636,6 +642,13 @@ class SQLiteRepository:
 
     def save_bundle(self, bundle: EvidenceBundle) -> None:
         with self.transaction():
+            existing = self.get_bundle(bundle.bundle_id)
+            if existing and (
+                existing.compute_digest() != bundle.compute_digest()
+                or existing.seal != bundle.seal
+                or (not existing.valid and bundle.valid)
+            ):
+                raise OptimisticLockError("Sealed evidence cannot change")
             self._conn.execute(
                 """
                 INSERT INTO bundles(
@@ -747,7 +760,7 @@ class SQLiteRepository:
     def list_merge_intents(self, run_id: str) -> list[MergeIntent]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT payload_json FROM merge_intents WHERE run_id = ? ORDER BY updated_at ASC",
+                "SELECT payload_json FROM merge_intents WHERE run_id = ? ORDER BY rowid ASC",
                 (run_id,),
             ).fetchall()
             return [MergeIntent.model_validate_json(r["payload_json"]) for r in rows]
@@ -1006,3 +1019,8 @@ class SQLiteRepository:
                     "SELECT payload_json FROM experiments ORDER BY updated_at ASC"
                 ).fetchall()
             return [ExperimentRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    def execute(self, sql: str, params: tuple = ()) -> list:
+        """Materialize query results while holding the connection lock."""
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()

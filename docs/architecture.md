@@ -1,16 +1,24 @@
-# 技术架构 · 评审稿 0.3
+# 技术架构 · 0.4
 
 [返回索引](../README.md) · [产品需求](product.md) · [兼容方案](platforms.md) · [追踪与实施](delivery.md)
+
+## 0.4 实现约定
+
+- 每个状态目录只管理一个项目。CLI 的日常命令与 Web 共用守护进程。初始化、停机维护和独立靶场不共享活跃写连接。
+- 入口选项为 `--adapter local-bare|github|gitlab|bitbucket-cloud|bitbucket-dc|simulation` 和 `--provider offline|codex|antigravity`。纯仿真仅供演示。Docker 隔离从 S1 开始。真实代理环境参见[执行说明](execution.md)。
+- 所有写请求需提供个人 Bearer、`Idempotency-Key` 和 `If-Match`。创建时版本值为 `*`，草稿及冻结用方案 ETag，批准用版本摘要，裁决用证据包摘要，运行控制用运行版本，缺少必需头返回 428。SSE 使用 `follow=true` 持续订阅，默认有限批量回放。
+- 发布与合入先提交意图，再发请求，再事务性核对回执。发布恢复通过 `lookup_publication` 查询候选分支和变更记录。模型、Git 和网络调用不能持有 SQLite 写事务。签名使用 Ed25519，验收还须核对本实例信任的签发公钥。旧版未经签发的仿真证据不得放行。
+- 详细测试入口和真实验收缺口见[验收矩阵](acceptance.md)。
 
 ## 架构选型与本地单机拓扑
 
 以下选型落实 [D1–D8](delivery.md#决策记录) 全部锁定结论；真实外部适配按 [S2 / S5](delivery.md#分阶段实施) 实测留证。
 
-| 领域 | 0.3 锁定选型 | 取舍与扩展边界 |
+| 领域 | 0.4 锁定选型 | 取舍与扩展边界 |
 | --- | --- | --- |
 | 控制面与双入口 | Python 核心模块化单体（FastAPI + Pydantic）+ CLI 一等入口 + 轻量 TypeScript 严格三视图 Web UI，HTTP + SSE | 单进程单写者事务维护批准、调度与对账，零分布式协调开销；CLI 与 Web 共用 `127.0.0.1` 控制面，杜绝双写。 |
 | 持久化与方案源 | 默认 **SQLite（WAL 模式 + 单写者事务与租约代数校验）+ 本地内容寻址对象库**；方案采用 **Git-native（YAML/Markdown）双向导入导出 + DB 状态索引**（D6、D7） | 零外置数据库门槛，原生支撑离线 L0/L1 自测与单机自举；仓储接口抽象保留 PostgreSQL 团队部署扩展路径。 |
-| 执行面与隔离 | 默认 **本地 Git Worktree**（Codex sandbox + 4 条防篡改硬契约 + 干净验证 worktree）；首个真实 Agent 为 **Codex CLI**；内置一等离线替身 **`SimAgent`**；**Docker 容器隔离**为 P1 可选增强（D2） | 秒级启动、零重型容器前置阻塞；硬防篡改边界与控制面直跑测试兜底可信度，强内核隔离按项目启用 Docker。 |
+| 执行面与隔离 | 本地 Git Worktree 与 Linux Docker，支持 Codex CLI、Antigravity CLI 和离线替身 | 开发、验证、审查分别运行，缺失隔离能力时阻断。L0 采用内存仿真。 |
 | 交付面与托管适配 | 内置第 0 环境 **`LocalBareGitAdapter`**；真实托管 **GitHub 首发**，与 GitLab、Bitbucket Cloud、Bitbucket DC 共用 M6 契约；本地默认 **Polling-first（ETag 条件请求）**，公网部署可选 Webhook（D1、D8） | 无公网回调即可本地闭环；按实测能力分档执行受保护自动合入或受控人工合入+事后树核对，绝不绕过仓库门禁。 |
 
 ### 本地单机运行时拓扑
@@ -22,7 +30,7 @@ flowchart LR
   CLI["CLI 一等入口"] --> API["Python FastAPI 控制面 (127.0.0.1)"]
   WEB["轻量 TS 三视图 Web UI"] --> API
   API --> DB["SQLite WAL + 本地内容寻址对象库"]
-  API --> WT["本地 Git Worktree 隔离区 (可选 Docker)"]
+  API --> WT["本地 Git Worktree 隔离区 (Docker)"]
   WT --> AG["Agent 适配层 (Codex CLI / SimAgent)"]
   API --> GIT["托管适配层 (LocalBareGit / 外部托管适配器)"]
 ```
@@ -53,7 +61,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | M1 | 方案与授权 | 版本差异、条款结构、冲突检测、Git-native 同步与审批 | `saveDraft`、`importGitPlan`、`exportGitPlan`、`approve`、`resolve` | 冻结条款、受保护路径、必测清单与多维预算；默认禁自批，Solo 强制审计标记 |
 | M2 | 调度与预算 | 任务图验图、越权写集拦截、单写者租约、多维配额与失效传播 | `schedule`、`reserve`、`cancel` | 限权任务票据与单调 `lease_epoch`，不授远端写权 |
-| M3 | 隔离执行 | 管理本地 Worktree（可选 Docker），调用 `CodexCLIAdapter` / `SimAgent` | `plan`、`start`、`inspect`、`stop` | 任务图、控制面 `git diff` 提纯补丁与用量；模型输出视作不可信输入 |
+| M3 | 隔离执行 | 管理本地 Worktree（Docker），调用 `CodexCLIAdapter` / `AntigravityCLIAdapter` / `SimAgent` | `plan`、`start`、`inspect`、`stop` | 任务图、控制面 `git diff` 提纯补丁与用量；模型输出视作不可信输入 |
 | M4 | 独立审查与验证 | 新建干净验证 Worktree 直跑必测项，并启全新只读审查会话 | `review`、`verify` | 绑定基线、本地合入树与纯净补丁的签名结果及反例 |
 | M5 | 证据与验收 | 汇总条款证据、生成不可变证据包、处理按条款退回或整项接受 | `assemble`、`decide` | 不可变证据包、退回记录或单次合入授权 |
 | M6 | 合入网关 | 能力探测、推送候选分支/建更新 PR、回写摘要、条件合入与对账 | `capabilities`、`publishCandidate`、`publishSummary`、`normalize`、`readSnapshot`、`enqueue`、`lookup`、`cancel` | 独占远端写凭据；按 D8 分档执行自动合入或人工合入引导+事后树核对 |
@@ -119,12 +127,12 @@ SQLite 开启 `WAL` 模式，控制面唯一调度循环在串行写事务中执
 
 ### 本地 Worktree 防篡改 4 条硬契约（D2）
 
-默认本地 Git Worktree 模式下，通过以下 4 条不可绕过的硬契约闭合防篡改边界（启用 P1 Docker 后端时叠加只读根文件系统与单卷挂载增强）：
+默认本地 Git Worktree 模式下，通过以下 4 条不可绕过的硬契约闭合防篡改边界（Docker 只读根文件系统，独立工作区挂载）：
 
 1. **契约 1 — M1 冻结受保护路径与不可变必测清单**：批准快照显式冻结 `protected_paths`（默认锁定 `tests/`、验收脚本、CI/规则配置与 `.planferry/` 策略文件）与 `verify_commands`。未经批准条款明示授权，开发节点禁止修改任何受保护路径。
-2. **契约 2 — M2 任务图越权写集硬拒绝**：任务图须为每节点声明 `read_paths`、`write_paths` 与条款映射；M2 验图检测到 `write_paths` 与 `protected_paths` 相交、含 `..` 路径穿越、绝对路径或指向 `.git/` 时直接硬拒绝，不发票据并落盘安全审计事件。
+2. **契约 2 — M2 任务图越权写集硬拒绝**：任务图须为每节点声明 `read_paths`、`write_paths` 与条款映射；M2 验图检测到 `write_paths` 与 `protected_paths` 相交且未获得独立精确路径批准、含 `..` 路径穿越、绝对路径或指向 `.git/` 时直接硬拒绝，不发票据并落盘安全审计事件。
 3. **契约 3 — `.git`/hooks、凭据与运行时隔离**：每次 Attempt 运行于独立本地工作区，所有 Git 调用强制附加 `-c core.hooksPath=/dev/null` 封堵钩子投毒；执行进程置于 Codex sandbox 中并采用环境变量白名单，**彻底剥离 Git 远端 push 凭据、托管 API Token 与管理密钥**；同时分配独立 `TMPDIR`、工具缓存目录与动态端口区间，阻断并发串扰。
-4. **契约 4 — M4 干净验证 Worktree + 控制面直跑测试 + 全新只读独立审查**：M4 严禁复用 M3 开发目录。验证时控制面从批准基线新建**全新干净验证 Worktree**，仅打入通过路径/符号链接/子模块越界校验的允许路径 `git diff` 补丁；先核对 `protected_paths` 哈希与基线 100% 一致，再以 `-c core.hooksPath=/dev/null` 由 **Python 控制面直接运行 `verify_commands`** 采集真实退出码与日志（绝不采信 LLM 自述通过）。独立审查另启**全新只读 Codex CLI 会话**（零 M3 历史上下文、强制只读沙箱、仅注入冻结条款与纯净 diff，支持配置独立审查模型）。
+4. **契约 4 — M4 干净验证 Worktree + 控制面直跑测试 + 全新只读独立审查**：M4 严禁复用 M3 开发目录。验证时控制面从批准基线新建**全新干净验证 Worktree**，仅打入通过路径/符号链接/子模块越界校验的允许路径 `git diff` 补丁；核对未授权路径与基线一致，已批准的精确路径改动须额外恢复并运行原冻结测试，再以 `-c core.hooksPath=/dev/null` 由 **Python 控制面直接运行 `verify_commands`** 采集真实退出码与日志（绝不采信 LLM 自述通过）。独立审查另启**全新只读 Codex CLI 会话**（零 M3 历史上下文、强制只读沙箱、仅注入冻结条款与纯净 diff，支持配置独立审查模型）。
 
 ## Codex CLI 执行协议与多维预算计量
 
@@ -174,8 +182,8 @@ M6 对同一目标分支串行派发；审批撤销、规则变动、检查重�
 
 ### 本地认证与服务端防自批
 
-- 控制面默认仅监听 `127.0.0.1`（跨机部署须经反代 TLS），启动生成本地随机守护 Token（写入 `0600` 权限目录），CLI 与本机 Web UI 凭该 Token 鉴权。
-- 每次写操作与签字须声明 `Actor` 身份并附本地凭据（映射远端 Git 身份），由 M1 服务端强制校验防自批；仅显式开启 `solo_mode` 时放行同人操作，并强制落盘 `solo_mode=true`。
+- 控制面仅监听 `127.0.0.1`。初始化时签发管理员个人凭据，后续由管理员为每名成员绑定 Git 身份、授权、轮换或撤销。目录权限为 `0700`，令牌文件为 `0600`。
+- 认证后由服务端解析个人身份与角色。客户端提交的身份和角色不能提升权限。团队互批互验，Solo 逐项目授权并逐版本记录。
 
 ### `/v1` 核心 HTTP 与 SSE 接口
 

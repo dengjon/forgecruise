@@ -185,15 +185,16 @@ class VerifierManifest(BaseModel):
 
 
 class BudgetLimits(BaseModel):
-    max_repair_rounds: int = 2
-    max_infra_retries: int = 1
-    max_attempt_wall_ms: int = 600_000
-    max_total_wall_ms: int = 3_600_000
-    max_tokens: int = 200_000
-    max_cost_amount: float | None = None
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+    max_repair_rounds: int = Field(default=2, ge=0, strict=True)
+    max_infra_retries: int = Field(default=1, ge=0, strict=True)
+    max_attempt_wall_ms: int = Field(default=600_000, ge=1, strict=True)
+    max_total_wall_ms: int = Field(default=3_600_000, ge=1, strict=True)
+    max_tokens: int = Field(default=200_000, ge=1, strict=True)
+    max_cost_amount: float | None = Field(None, ge=0)
     cost_currency: str | None = None
-    unit_price_per_1k_tokens: float | None = None
-    max_concurrent_slots: int = 2
+    unit_price_per_1k_tokens: float | None = Field(None, ge=0)
+    max_concurrent_slots: int = Field(default=2, ge=1, strict=True)
 
 
 class BudgetUsage(BaseModel):
@@ -227,6 +228,7 @@ class ReviewComment(BaseModel):
 
 
 class PlanDraft(BaseModel):
+    approved_paths: list[str] = Field(default_factory=list)
     title: str
     summary: str = ""
     non_goals: list[str] = Field(default_factory=list)
@@ -268,6 +270,7 @@ class Plan(BaseModel):
 
 
 class PlanRevision(BaseModel):
+    approved_paths: list[str] = Field(default_factory=list)
     revision_id: str
     plan_id: str
     project_id: str
@@ -299,6 +302,10 @@ class PlanRevision(BaseModel):
             {
                 "plan_id": self.plan_id,
                 "seq": self.seq,
+                "project": self.project_id,
+                "author": self.author,
+                "approved_paths": sorted(self.approved_paths),
+                "supersedes": self.supersedes_revision_id,
                 "title": self.title,
                 "summary": self.summary,
                 "non_goals": self.non_goals,
@@ -326,6 +333,7 @@ class PlanRevision(BaseModel):
 
 
 class Approval(BaseModel):
+    binding_digest: str = ""
     approval_id: str
     revision_id: str
     plan_id: str
@@ -367,6 +375,8 @@ class TaskGraph(BaseModel):
 
 
 class Run(BaseModel):
+    feedback: list[dict[str, Any]] = Field(default_factory=list)
+    cancel_requested: bool = False
     run_id: str
     project_id: str
     plan_id: str
@@ -375,6 +385,7 @@ class Run(BaseModel):
     state: RunState = RunState.QUEUED
     substate: str = ""
     target_branch: str = "main"
+    approved_baseline_sha: str = ""
     target_baseline_sha: str = ""
     is_production_branch: bool = True
     solo_mode: bool = False
@@ -446,6 +457,7 @@ class EvidenceItem(BaseModel):
 
 
 class EvidenceBundle(BaseModel):
+    seal: str = ""
     bundle_id: str
     run_id: str
     candidate_id: str
@@ -507,6 +519,7 @@ class AcceptanceDecision(BaseModel):
 
 
 class MergeIntent(BaseModel):
+    change_id: str = ""
     intent_id: str
     idempotency_key: str
     run_id: str

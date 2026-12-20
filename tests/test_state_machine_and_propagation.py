@@ -262,7 +262,7 @@ def test_tier_b_guided_manual_merge_tree_verification_and_cancel_waiting_remote(
             actor=b,
         )
         assert accepted.remote_pending is True
-        deferred = eng2.cancel_run(rn.run_id, reason="operator withdraw", actor=b)
+        deferred = eng2.cancel_run(rn.run_id, reason="operator withdraw", actor=a)
         assert deferred.state == RunState.ACCEPTED
         assert deferred.substate == "waiting_remote_verdict"
 

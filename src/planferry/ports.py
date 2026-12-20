@@ -106,6 +106,15 @@ class AgentRunner(Protocol):
         attempt: Attempt,
     ) -> AgentExecutionResult: ...
 
+    def materialize(
+        self,
+        run: Run,
+        rev: PlanRevision,
+        attempts: list[Attempt],
+        store: ArtifactStore,
+        base_sha: str,
+    ) -> tuple[bytes, str, str]: ...
+
     def inspect(self, attempt_id: str) -> dict[str, Any]: ...
 
     def stop(self, attempt_id: str) -> None: ...
@@ -123,6 +132,8 @@ class VerificationResult:
     runtime_fingerprint: dict[str, str] = field(default_factory=dict)
     summary: str = ""
     failure_reason: str | None = None
+    tokens_used: int = 0
+    wall_ms: int = 0
 
 
 @dataclass
@@ -135,6 +146,8 @@ class ReviewResult:
     blocking_findings: list[str] = field(default_factory=list)
     summary: str = ""
     review_log: bytes = b""
+    tokens_used: int = 0
+    wall_ms: int = 0
 
 
 @runtime_checkable
@@ -206,6 +219,10 @@ class VCSProvider(Protocol):
         patch_bytes: bytes,
     ) -> PublishCandidateResult: ...
 
+    def lookup_publication(
+        self, project: Project, candidate: Candidate, key: str
+    ) -> PublishCandidateResult | None: ...
+
     def publish_summary(
         self,
         *,
@@ -252,6 +269,8 @@ class StateRepository(Protocol):
     """M7 persistence contract (implemented by SQLiteRepository, extensible to PostgreSQL)."""
 
     def transaction(self) -> AbstractContextManager[None]: ...
+
+    def execute(self, sql: str, params: tuple = ()) -> list: ...
 
     # Projects
     def save_project(self, project: Project) -> None: ...

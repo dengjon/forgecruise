@@ -1,4 +1,4 @@
-# 追踪矩阵与实施计划 · 评审稿 0.3
+# 追踪矩阵与实施计划 · 0.4
 
 [返回索引](../README.md) · [产品需求](product.md) · [技术架构](architecture.md) · [兼容方案](platforms.md)
 
@@ -24,7 +24,7 @@
 | R13 | M7 M1 | T13 | 断网导出并恢复至空 SQLite 实例，校验版本、关系、证据摘要一致且零密钥，重连前不派发；验证 90 天/最近 N 次 + Pin 留存与 7 天 GC 宽限；损坏包拒绝导入。 | S4 |
 | R14 | M3 M6 M4 | T14 | 第 0 环境 `LocalBareGitAdapter` 与四托管夹具跑通 `C01–C06`（含 `publishCandidate`/`publishSummary` 与 Polling-first ETag 控限流）；GitHub + 真实 Codex CLI 走通全链路；缺能力不自动合入不换平台。 | S2 |
 | R15 | M8 M1 M7 | T15 | 事件重放复算 5 组指标；未批或越权提案被拒；跑通 L1 离线靶场 A/B 准入门禁与 L2 滚动观察/小样本退化自动回滚。 | S4 |
-| R16 | M3 M2 M5 | T16 | 启用可选 Docker 隔离后端并接入第二 Agent 接续排队节点，已完成节点的原供应商、运行时指纹与历史证据摘要不变。 | S5 |
+| R16 | M3 M2 M5 | T16 | 启用Linux Docker 隔离后端并接入Antigravity CLI 接续排队节点，已完成节点的原供应商、运行时指纹与历史证据摘要不变。 | S5 |
 | R17 | M1 M5 M7 | T17 | **CLI 与严格三视图回归**：全 CLI 命令验证 `--json` 与确定性退出码；Git-native YAML/Markdown 双向同步与 DB 索引一致；严格三视图（方案评审、流水线态势含异常抽屉、交付验收单）与 SSE `Last-Event-ID` 断点续传 100% 对齐。 | S3 |
 | R18 | M1 M2 M4 M7 | T18 | **N-1 驱动 N 受控自举回归**：冻结 `v(N-1)` 独立实例在隔离 Worktree 驱动 `v(N)` 变更，验证 `v(N)` 无法修改运行态 `v(N-1)`、跑通锁定 L0+L1 基线与 schema 迁移核验，并演练晋升与一键回滚。 | S4 |
 
@@ -33,11 +33,11 @@
 | 阶段 | 依赖 | 核心交付物 | 验收出口 |
 | --- | --- | --- | --- |
 | S0 | 无 | **Python 内核 + SQLite (WAL) + L0 仿真 + CLI 骨架**：FastAPI 单写者控制面、SQLite/本地对象库、Git-native 方案同步、M1/M2/M7 核心状态机、五维预算、L0 确定性仿真底座（内存库 + 虚拟时钟 + 固定种子乱序 + 故障注入）及 CLI 骨架。 | `T01、T02、T07` 通过；L0 百次随机种子乱序与断电重放无双写、无过期放行。 |
-| S1 | S0 | **Worktree 防篡改 + L1 离线合成靶场闭环**：本地 Worktree 隔离与 4 条防篡改硬契约、`SimAgent`、`LocalBareGitAdapter`、M4 干净验证 Worktree 与只读审查协议、M5 不可变证据包与按条款验收。 | `T03、T04、T05、T06、T08、T09、T11` 通过；全离线秒级跑通 L1 合成靶场 4 类黄金回归场景。 |
+| S1 | S0 | **Worktree 防篡改 + L1 离线合成靶场闭环**：Linux Docker 与本地 Worktree 隔离与 4 条防篡改硬契约、`SimAgent`、`LocalBareGitAdapter`、M4 干净验证 Worktree 与只读审查协议、M5 不可变证据包与按条款验收。 | `T03、T04、T05、T06、T08、T09、T11` 通过；全离线秒级跑通 L1 合成靶场 4 类黄金回归场景。 |
 | S2 | S1 | **真实 Codex CLI + GitHub 集成**：`CodexCLIAdapter`（非交互调用、JSON 事件流、进程组强杀、`git diff` 提补丁、Token/时长计量）、`GitHubAdapter`（`publishCandidate`/`publishSummary`、Polling-first ETag、能力探测与 D8 两档放行）、四平台 `C01–C06` 契约夹具与隔离 GitHub 仓实测。 | `T10a、T10b、T12、T14` 通过；留存严格规则自动合入与一般仓受控人工合入+树核对两组真实闭环证据。 |
 | S3 | S2 | **轻量 TS 严格三视图 Web UI**：接入同一 `localhost` FastAPI 控制面，交付「方案评审」「流水线态势（内嵌异常筛选与抽屉）」「交付验收单」三视图、SSE `Last-Event-ID` 断点续传与实时日志流、键盘与窄屏可用性。 | `T17` 通过；CLI 与严格三视图双入口实时一致，无冗余独立页面。 |
 | S4 | S3 | **N-1 受控自举 + 双层 Harness + 迁移恢复**：N-1 驱动 N 自举与一键回滚、M8 L1 靶场 A/B 对照与 L2 观察/退化熔断、快照导出恢复与 90 天/7 天 GC 留存、90 天密钥轮换提醒与监控告警。 | `T13、T15、T18` 通过；全部 `P0` 用例全绿，达到首版评审放行标准。 |
-| S5 | S4 | **Docker 隔离增强 + 第二 Agent + 多平台实测**：可选 Docker 只读/单卷挂载后端、第二种真实 Agent 接入、GitLab / Bitbucket Cloud / Bitbucket DC 真实集成实测及 PostgreSQL 团队扩展评估。 | `T16` 通过，多平台实测报告完备，既有 `P0` 零回归。 |
+| S5 | S4 | **Docker 隔离增强 + Antigravity CLI + 多平台实测**：隔离预检与镜像管理、Antigravity CLI 接入、GitLab / Bitbucket Cloud / Bitbucket DC 真实集成实测及 PostgreSQL 团队扩展评估。 | `T16` 通过，多平台实测报告完备，既有 `P0` 零回归。 |
 
 ## 分层自测体系（L0 / L1 / L2）
 
@@ -67,12 +67,12 @@ PlanFerry 支持以已冻结稳定版驱动自身仓库迭代，严守运行隔�
 
 ## 决策记录
 
-以下 `D1–D8` 全部锁定，作为 0.3 架构与 `S0–S5` 落地的唯一基准：
+0.4 保留 D1–D8 的编号。D2 将 Linux Docker 隔离提前至 S1，S5 扩展 Antigravity CLI 和镜像管理。实施状态按[验收矩阵](acceptance.md)记录。
 
 | 编号 | 状态 | 锁定结论 | 关键取舍与依据 |
 | --- | --- | --- | --- |
 | D1 | 已锁定 | **GitHub 首发，四平台共契约 + 第 0 环境本地 Bare 替身** | GitHub 先走通真实端到端；GitLab、Bitbucket Cloud、Bitbucket DC 共用 M6 契约并覆盖 `C01–C06`；内置 `LocalBareGitAdapter` 作为第 0 环境一等适配器支撑离线回归。 |
-| D2 | 已锁定 | **Codex CLI + 本地 Git Worktree（四重防篡改）+ 离线替身；Docker 为 P1 可选增强** | 本地 Worktree 配 Codex sandbox、M1 受保护路径冻结、`.git`/hooks 与凭据隔离、干净 M4 验证 Worktree 与控制面直跑测试，兼顾启动速度与防篡改；强内核隔离由 P1 Docker 后端按需开启。 |
+| D2 | 已锁定 | **Codex CLI + 本地 Git Worktree（四重防篡改）+ 离线替身；S1 启用 Docker** | 本地 Worktree 配 Codex sandbox、M1 受保护路径冻结、`.git`/hooks 与凭据隔离、干净 M4 验证 Worktree 与控制面直跑测试，兼顾启动速度与防篡改；真实执行与独立验证在 Docker 内运行。 |
 | D3 | 已锁定 | **默认双签 + 显式 Solo/自举单人模式 + 五维预算硬熔断** | 默认双人互批互验，2 轮修复 + 1 次设施重试；支持带 `solo_mode=true` 标记的单人模式（强制 M4 独立验证且默认禁自动合入生产分支）；预算覆盖轮次、重试、墙钟时长、Token 与可选金额五维硬上限。 |
 | D4 | 已锁定 | **配置化本地留存（90 天 / 最近 N 次 + Pin，7 天 GC 宽限）+ 密钥不入库** | 平衡磁盘成本与审计追溯，对象回收保留摘要与缺失标记；凭据仅走环境变量 / 系统 Keyring / 短期安装 Token，严禁入库或入导出包，内置 90 天轮换提醒。 |
 | D5 | 已锁定 | **Harness 双层验效：L1 离线靶场 A/B 对照 + L2 真实/自举持续观察** | 解除独立仓冷启动无样本死锁：L1 离线对照立即可量化作为准入门槛，L2 常开小样本退化熔断，累积同风险组前后各 ≥10 项与 7 日观察窗口后正式结项。 |

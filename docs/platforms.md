@@ -1,4 +1,4 @@
-# Git 托管兼容方案 · 评审稿 0.3
+# Git 托管兼容方案 · 0.4
 
 [返回索引](../README.md) · [技术架构](architecture.md) · [产品需求](product.md) · [追踪与实施](delivery.md)
 
