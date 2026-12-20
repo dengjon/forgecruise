@@ -23,6 +23,7 @@ from forgecruise.errors import (
     NotFoundError,
     ValidationError,
 )
+from forgecruise.health import health, progress
 from forgecruise.models import (
     Actor,
     DecisionAction,
@@ -187,7 +188,7 @@ def create_app(
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
         return {
-            "status": "ok",
+            **health(engine, paused, lifespan is not None),
             "version": __version__,
             "schema_version": engine.repo.schema_version(),
         }
@@ -373,7 +374,10 @@ def create_app(
 
     @app.get("/v1/runs", dependencies=[Depends(require_auth)])
     def list_runs(project_id: str | None = Query(default=None)) -> list[dict[str, Any]]:
-        return [r.model_dump(mode="json") for r in engine.repo.list_runs(project_id)]
+        return [
+            {**r.model_dump(mode="json"), "progress": progress(r, engine.clock.now())}
+            for r in engine.repo.list_runs(project_id)
+        ]
 
     @app.get("/v1/runs/{run_id}", dependencies=[Depends(require_auth)])
     def get_run(run_id: str) -> dict[str, Any]:
@@ -385,6 +389,7 @@ def create_app(
         exceptions = engine.repo.list_exceptions(run_id=run_id)
         return {
             "run": run.model_dump(mode="json"),
+            "progress": progress(run, engine.clock.now()),
             "bundles": [b.model_dump(mode="json") for b in engine.repo.list_bundles(run_id)],
             "task_graph": graph.model_dump(mode="json") if graph else None,
             "attempts": [a.model_dump(mode="json") for a in attempts],

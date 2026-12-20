@@ -254,12 +254,16 @@ class Lab:
         self.engine.vcs.required_check_pending = True
         try:
             check(
-                self.decide(fresh, "accept") == RunState.CHECKING,
-                "pending remote check did not revoke release",
+                self.decide(fresh, "accept") == RunState.ACCEPTED,
+                "pending remote check lost acceptance",
             )
         finally:
             self.engine.vcs.required_check_pending = False
-        check(self.ready(run_id).bundle_digest != fresh.bundle_digest, "rerun reused old bundle")
+        check(
+            self.engine.reconcile_run(run_id).state == RunState.MERGED
+            and self.repo.get_run(run_id).active_bundle_id == fresh.bundle_id,
+            "CI wait failed to resume accepted bundle",
+        )
         revision = self.repo.get_revision(self.repo.get_run(run_id).revision_id)
         for fault in ("tests/check.py", ".git/hooks/post-checkout", "link", "unlisted"):
             with worktree(self.source, self.agent.state, new) as tree:
@@ -279,7 +283,7 @@ class Lab:
             "etag_conflict": 412,
             "reverified": True,
             "tamper_rejections": 4,
-            "rerun_invalidated": True,
+            "ci_resumed": True,
         }
 
 

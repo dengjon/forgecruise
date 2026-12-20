@@ -26,6 +26,7 @@ export type BundleInfo = {
   remote_snapshot: Schema["VCSSnapshot"] | null;
 };
 export type RunInfo = {
+  progress: { next_action: string; age_seconds: number; stalled: boolean };
   run: Run;
   task_graph: Schema["TaskGraph"] | null;
   attempts: (Schema["Attempt"] & { worktree_path?: string })[];

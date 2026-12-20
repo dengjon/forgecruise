@@ -48,6 +48,22 @@ const labels: Record<string, string> = {
   passed: "已通过",
   failed: "失败",
   pending: "等待中",
+  waiting_ci: "等待必需检查，已保留验收结果",
+  waiting_native_approval: "等待托管平台批准",
+  retry_backoff: "等待自动重试",
+  patch_conflict: "补丁与基线冲突",
+  complete: "已结束",
+  await_acceptance: "等待指定验收人决定",
+  await_manual_merge: "等待人工合入",
+  poll_native_gates: "自动复查合入条件",
+  resolve_exception: "处理阻塞异常",
+  check_dependencies: "自动检查上游依赖",
+  reconcile_remote: "自动核对远端结果",
+  retry_after_backoff: "自动重试",
+  plan: "生成或恢复任务图",
+  execute: "执行开发任务",
+  repair: "修复代码",
+  verify: "验证并独立审查",
 };
 export const label = (state: string) => labels[state] ?? state;
 export const date = (iso: string) =>

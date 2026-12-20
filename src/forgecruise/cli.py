@@ -1,4 +1,4 @@
-"""ForgeCruise 0.4 CLI first-class entry point.
+"""ForgeCruise 0.5 CLI first-class entry point.
 
 Command surface (docs/architecture.md):
   init / doctor / plan / review / approve / run / status /
@@ -473,7 +473,7 @@ def _cmd_provider(args):
         try:
             from forgecruise.execution import build_execution
 
-            if engine.repo.execute("SELECT 1 FROM reservations"):
+            if engine.repo.execute("SELECT 1 FROM outstanding_usage"):
                 raise InfraError("Reconcile all reservations first")
             project = engine.repo.get_project(cfg["project_id"])
             if args.name == "offline" and project.vcs_adapter != "local-bare":
@@ -532,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
     common = _build_common_parent()
     parser = argparse.ArgumentParser(
         prog="forgecruise",
-        description="ForgeCruise 0.4 — Automate software development from design through merge",
+        description="ForgeCruise 0.5 — Automate software development from design through merge",
         parents=[common],
     )
     parser.set_defaults(json=False, state_dir=None, actor=None)

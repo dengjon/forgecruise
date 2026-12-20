@@ -5,7 +5,13 @@ from graphlib import TopologicalSorter
 from threading import BoundedSemaphore
 from uuid import uuid4
 
-from forgecruise.errors import InfraError, LeaseStaleError, ProtectedPathViolationError
+from forgecruise.budget import token_limit
+from forgecruise.errors import (
+    InfraError,
+    LeaseStaleError,
+    PatchConflictError,
+    ProtectedPathViolationError,
+)
 from forgecruise.invariants import normalize_repo_path, paths_overlap, validate_patch_paths
 from forgecruise.models import Attempt, AttemptState, ExceptionRootCause, NodeState, RunState
 from forgecruise.ports import AgentExecutionResult
@@ -41,13 +47,9 @@ class Scheduler:
                 graph = self.repo.get_task_graph(run_id)
                 done = {n.node_id for n in graph.nodes if n.state == NodeState.SUCCEEDED}
                 if len(done) == len(graph.nodes):
-                    ok, waiting = e._dependencies_ready_for_phase(rev, require_all_merged=True)
-                    if not ok:
-                        run = run.model_copy(
-                            update={"substate": "waiting_upstream_merge:" + ",".join(waiting)}
-                        )
-                        self.repo.save_run(run)
-                        return run
+                    wait = e._dependency_wait(run, rev, require_all_merged=True)
+                    if wait:
+                        return wait
                     return e._transition_run(
                         run, RunState.CHECKING, actor=actor, substate="verifying"
                     )
@@ -67,16 +69,7 @@ class Scheduler:
                     raise InfraError("No viable scheduling frontier")
                 limits = run.budget_limits
                 usage = run.budget_usage
-                tokens = limits.max_tokens - usage.total_tokens
-                if limits.unit_price_per_1k_tokens and limits.max_cost_amount is not None:
-                    tokens = min(
-                        tokens,
-                        int(
-                            1000
-                            * (limits.max_cost_amount - usage.total_cost_amount)
-                            / limits.unit_price_per_1k_tokens
-                        ),
-                    )
+                tokens = token_limit(run)
                 wall = limits.max_total_wall_ms - usage.total_wall_ms
                 if min(tokens, wall) < 1:
                     raise InfraError("No reservable budget remains")
@@ -126,6 +119,7 @@ class Scheduler:
                         }
                     )
                 )
+            e.heartbeat = e.clock.now()
             scoped = run.model_copy(
                 update={
                     "budget_limits": limits.model_copy(
@@ -139,6 +133,7 @@ class Scheduler:
 
             def start(node, ticket, scoped=scoped, rev=rev, graph=graph):
                 with self.slots:
+                    result = None
                     if self.repo.get_run(run_id).lease_epoch != ticket.lease_epoch:
                         raise LeaseStaleError("Attempt cancelled")
                     try:
@@ -161,32 +156,39 @@ class Scheduler:
                         if result.succeeded and not result.patch_bytes:
                             raise InfraError("Missing candidate patch")
                         return result, paths, False
-                    except ProtectedPathViolationError as exc:
-                        report = e.agent.inspect(ticket.attempt_id) or {}
+                    except PatchConflictError:
                         return (
                             AgentExecutionResult(
-                                False,
-                                ticket.session_id,
-                                report.get("wall_ms", 0),
-                                report.get("tokens_used", 0),
-                                error=str(exc),
-                            ),
-                            [],
-                            True,
-                        )
-                    except (OSError, InfraError) as exc:
-                        report = e.agent.inspect(ticket.attempt_id) or {}
-                        return (
-                            AgentExecutionResult(
-                                False,
-                                ticket.session_id,
-                                report.get("wall_ms", 0),
-                                report.get("tokens_used", 0),
-                                infra_failure=True,
-                                error=type(exc).__name__,
+                                False, ticket.session_id, 0, 0, error="patch_conflict"
                             ),
                             [],
                             False,
+                        )
+                    except (ProtectedPathViolationError, OSError, InfraError) as exc:
+                        report = {
+                            **(e.agent.inspect(ticket.attempt_id) or {}),
+                            **getattr(exc, "details", {}),
+                        }
+                        rejected = isinstance(exc, ProtectedPathViolationError)
+                        missing = (
+                            str(exc) == "Missing provider usage"
+                            or report.get("error") == "Missing provider usage"
+                        )
+                        return (
+                            AgentExecutionResult(
+                                False,
+                                ticket.session_id,
+                                result.wall_ms if result else report.get("wall_ms", 0),
+                                result.tokens_used if result else report.get("tokens_used", 0),
+                                infra_failure=not rejected,
+                                error="Missing provider usage"
+                                if missing
+                                else str(exc)
+                                if rejected
+                                else type(exc).__name__,
+                            ),
+                            [],
+                            rejected,
                         )
 
             with ThreadPoolExecutor(max_workers=len(wave)) as pool:
@@ -216,6 +218,28 @@ class Scheduler:
                     if rejected:
                         state = AttemptState.REJECTED
                         tamper.append(result.error)
+                    if result.error == "Missing provider usage":
+                        self.repo.execute(
+                            "INSERT INTO reservations VALUES(?,?,?,?)",
+                            (
+                                ticket.attempt_id,
+                                run_id,
+                                max(0, tokens - result.tokens_used),
+                                max(0, wall - result.wall_ms),
+                            ),
+                        )
+                        if not rejected and not violation:
+                            run, _ = e._block_run_with_exception(
+                                run,
+                                root_cause=ExceptionRootCause.INFRA_FAILURE,
+                                scope_key=f"meter:{run_id}",
+                                summary="Provider usage unavailable",
+                                details={},
+                                recovery_condition="Reconcile provider usage",
+                                actor=actor,
+                            )
+                    elif rejected:
+                        pass
                     elif result.timed_out or violation:
                         state = AttemptState.TIMED_OUT
                         if not violation:
@@ -229,21 +253,6 @@ class Scheduler:
                                 actor=actor,
                                 cause=ticket.attempt_id,
                             )
-                    elif result.error == "Missing provider usage":
-                        # Do not repeat a paid attempt until its reservation is resolved.
-                        self.repo.execute(
-                            "INSERT INTO reservations VALUES(?,?,?,?)",
-                            (ticket.attempt_id, run_id, tokens, wall),
-                        )
-                        run, _ = e._block_run_with_exception(
-                            run,
-                            root_cause=ExceptionRootCause.INFRA_FAILURE,
-                            scope_key=f"meter:{run_id}",
-                            summary="Provider usage unavailable",
-                            details={},
-                            recovery_condition="Reconcile provider usage",
-                            actor=actor,
-                        )
                     elif result.infra_failure:
                         run, _ = e._record_and_guard_budget(
                             run,
@@ -312,6 +321,8 @@ class Scheduler:
                     )[0]
                 if run.state == RunState.BLOCKED:
                     return run
+                if any(d["reason"] == "patch_conflict" for d in defects):
+                    return e._repair_conflict(run, actor, run.target_baseline_sha)
                 if defects:
                     run, violation = e._record_and_guard_budget(
                         run,

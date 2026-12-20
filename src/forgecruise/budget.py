@@ -198,3 +198,19 @@ def apply_budget_increment(limits: BudgetLimits, increment: dict[str, Any]) -> B
             raise ValidationError("Expected a positive increment for an enabled budget")
         updates[name] = getattr(limits, name) + value
     return BudgetLimits.model_validate({**limits.model_dump(), **updates})
+
+
+def wall_limit(run: Run) -> int:
+    return min(
+        run.budget_limits.max_attempt_wall_ms,
+        run.budget_limits.max_total_wall_ms - run.budget_usage.total_wall_ms,
+    )
+
+
+def token_limit(run: Run) -> int:
+    limits, usage = run.budget_limits, run.budget_usage
+    available = limits.max_tokens - usage.total_tokens
+    if limits.unit_price_per_1k_tokens and limits.max_cost_amount is not None:
+        amount = limits.max_cost_amount - usage.total_cost_amount
+        available = min(available, int(amount * 1000 / limits.unit_price_per_1k_tokens))
+    return available

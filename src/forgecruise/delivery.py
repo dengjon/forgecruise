@@ -9,6 +9,7 @@ from forgecruise.canonical import sha256_canonical
 from forgecruise.errors import (
     EvidenceInvalidError,
     InfraError,
+    PatchConflictError,
 )
 from forgecruise.models import (
     Actor,
@@ -28,6 +29,28 @@ from forgecruise.state import TERMINAL_STATES, _new_id
 
 
 class Delivery:
+    def _repair_conflict(self, run, actor, base):
+        self._invalidate_run_artifacts(run, "patch_conflict")
+        run, violation = self._record_and_guard_budget(
+            run, attempt_id=_new_id("conflict"), seq=1, actor=actor, repair_rounds_delta=1
+        )
+        if violation:
+            return run
+        feedback = {
+            "reason": "patch_conflict",
+            "base": base,
+            "instruction": "Rebuild on the new base and preserve upstream changes.",
+        }
+        return self._transition_run(
+            run,
+            RunState.REPAIR,
+            actor=actor,
+            substate="patch_conflict",
+            bump_lease=True,
+            updates={"target_baseline_sha": base, "feedback": [*run.feedback, feedback]},
+            event_type="PatchConflict",
+        )
+
     def _checking_phase(self, run_id: str, *, actor_id: str) -> Run:
         run = self.repo.get_run(run_id)
         assert run is not None
@@ -44,9 +67,16 @@ class Delivery:
 
         snapshot = self.vcs.read_snapshot(project, run.target_branch)
         base_sha = snapshot.base_sha
-        combined_patch, head_sha, local_merge_tree_sha = self.agent.materialize(
-            run, rev, attempts, self.object_store, base_sha
-        )
+        try:
+            combined_patch, head_sha, local_merge_tree_sha = self.agent.materialize(
+                run, rev, attempts, self.object_store, base_sha
+            )
+        except PatchConflictError:
+            with self.repo.transaction():
+                current = self.repo.get_run(run_id)
+                if current.version != run.version or current.lease_epoch != run.lease_epoch:
+                    return current
+                return self._repair_conflict(current, actor_id, base_sha)
         if not combined_patch or not head_sha or not local_merge_tree_sha:
             raise EvidenceInvalidError("Missing candidate input")
         patch_digest = self.object_store.put(combined_patch, "text/x-diff")
@@ -64,10 +94,24 @@ class Delivery:
 
         # M4 deterministic verification + fresh read-only independent review
         check_epoch = run.lease_epoch
-        ver_res = self.verifier.verify(run, rev, candidate, combined_patch)
-        rev_res = self.verifier.review(
-            run, rev, candidate, combined_patch, dev_sessions, dev_actors
+        run, ver_res = self._meter_phase(
+            run,
+            "verify",
+            actor_id,
+            lambda current: self.verifier.verify(current, rev, candidate, combined_patch),
         )
+        if ver_res is None:
+            return run
+        run, rev_res = self._meter_phase(
+            run,
+            "review",
+            actor_id,
+            lambda current: self.verifier.review(
+                current, rev, candidate, combined_patch, dev_sessions, dev_actors
+            ),
+        )
+        if rev_res is None:
+            return run
 
         with self.repo.transaction():
             run = self.repo.get_run(run_id)
@@ -78,17 +122,6 @@ class Delivery:
                 or run.remote_pending
             ):
                 return run
-            run, violation = self._record_and_guard_budget(
-                run,
-                attempt_id="verify-" + candidate.candidate_id,
-                seq=1,
-                actor=actor_id,
-                wall_ms_delta=ver_res.wall_ms + rev_res.wall_ms,
-                tokens_delta=ver_res.tokens_used + rev_res.tokens_used,
-            )
-            if violation:
-                return run
-
             # Update baseline if it moved before verification
             if run.target_baseline_sha != base_sha:
                 self._invalidate_run_artifacts(run, "target_baseline_moved")

@@ -1,4 +1,4 @@
-# 追踪矩阵与实施计划 · 0.4
+# 追踪矩阵与实施计划 · 0.5
 
 [返回索引](../README.md) · [产品需求](product.md) · [技术架构](architecture.md) · [兼容方案](platforms.md)
 
@@ -67,7 +67,7 @@ ForgeCruise 支持以已冻结稳定版驱动自身仓库迭代，严守运行�
 
 ## 决策记录
 
-0.4 保留 D1–D8 的编号。D2 将 Linux Docker 隔离提前至 S1，S5 扩展 Antigravity CLI 和镜像管理。实施状态按[验收矩阵](acceptance.md)记录。
+0.5 保留 D1–D8 的编号。D2 将 Linux Docker 隔离提前至 S1，S5 扩展 Antigravity CLI 和镜像管理。实施状态按[验收矩阵](acceptance.md)记录。
 
 | 编号 | 状态 | 锁定结论 | 关键取舍与依据 |
 | --- | --- | --- | --- |

@@ -31,6 +31,7 @@ from forgecruise.models import (
     BudgetUsage,
     ExceptionRootCause,
     ExperimentState,
+    MergeIntentState,
     Plan,
     PlanDraft,
     PlanRevision,
@@ -393,6 +394,18 @@ class Planning:
             return rev
 
     def _invalidate_run_artifacts(self, run: Run, reason: str) -> None:
+        if not run.remote_pending and run.state == RunState.ACCEPTED:
+            for intent in self.repo.list_merge_intents(run.run_id):
+                if intent.state == MergeIntentState.PENDING:
+                    self.repo.save_merge_intent(
+                        intent.model_copy(
+                            update={
+                                "state": MergeIntentState.CANCELLED,
+                                "error": reason,
+                                "updated_at": self.clock.now(),
+                            }
+                        )
+                    )
         for cand in self.repo.list_candidates(run.run_id):
             if cand.valid:
                 self.repo.save_candidate(
@@ -590,8 +603,11 @@ class Planning:
                 raise ValidationError("Freeze the replacement relationship first")
             for dep in rev.dependencies:
                 up = self.repo.get_revision(dep.upstream_revision_id)
+                parent = self.repo.get_run_by_revision(dep.upstream_revision_id)
                 if (
-                    not up
+                    not parent
+                    or parent.state == RunState.CLOSED
+                    or not up
                     or up.status != RevisionStatus.APPROVED
                     or up.contract_digest != dep.contract_digest
                 ):
@@ -620,7 +636,7 @@ class Planning:
                     previous.remote_pending
                     or previous.state in TERMINAL_STATES
                     or self.repo.execute(
-                        "SELECT 1 FROM reservations WHERE run_id=?", (previous.run_id,)
+                        "SELECT 1 FROM outstanding_usage WHERE run_id=?", (previous.run_id,)
                     )
                 ):
                     raise GateBlockedError("Prior revision terminal or awaiting remote verdict")

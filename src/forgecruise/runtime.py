@@ -11,7 +11,7 @@ from pathlib import Path
 
 from forgecruise.engine import ForgeCruiseEngine
 from forgecruise.errors import ForgeCruiseError, InfraError
-from forgecruise.models import ExceptionRootCause, RunState
+from forgecruise.models import ExceptionRootCause, ExceptionState, RunState
 from forgecruise.storage.object_store import LocalObjectStore
 from forgecruise.storage.sqlite_repo import SQLiteRepository
 
@@ -115,10 +115,10 @@ def build_local_engine(state_dir, *, initialize=False):
 def dispatch(engine, stop):
     """Reconcile incomplete effects first. Never replay interrupted attempts implicitly."""
     repo = engine.repo
-    for row in repo.execute("SELECT DISTINCT run_id FROM reservations"):
+    for row in repo.execute("SELECT DISTINCT run_id FROM outstanding_usage"):
         with repo.transaction():
             run = repo.get_run(row[0])
-            if run.state == RunState.RUNNING:
+            if run.state in (RunState.RUNNING, RunState.QUEUED, RunState.REPAIR, RunState.CHECKING):
                 engine._block_run_with_exception(
                     run,
                     root_cause=ExceptionRootCause.INFRA_FAILURE,
@@ -128,10 +128,34 @@ def dispatch(engine, stop):
                     recovery_condition="Reconcile usage before restarting",
                     actor="daemon",
                 )
+    # Older versions could resolve only the first member of a shared exception.
+    for run in repo.list_runs():
+        if run.state != RunState.BLOCKED or run.remote_pending:
+            continue
+        with repo.transaction():
+            current = repo.get_run(run.run_id)
+            if current.state == RunState.BLOCKED and not any(
+                exc.state == ExceptionState.OPEN for exc in repo.list_exceptions(run_id=run.run_id)
+            ):
+                cause = next(
+                    (c for c in ExceptionRootCause if c.value == current.substate),
+                    ExceptionRootCause.INFRA_FAILURE,
+                )
+                engine._block_run_with_exception(
+                    current,
+                    root_cause=cause,
+                    scope_key="orphan:" + run.run_id,
+                    summary="Blocked run has no open exception",
+                    details={},
+                    recovery_condition="Review prior decision before resuming",
+                    actor="daemon",
+                )
     while not stop.is_set():
+        engine.heartbeat = engine.clock.now()
         for run in sorted(repo.list_runs(), key=lambda r: (not r.remote_pending, r.updated_at)):
             if stop.is_set():
                 return
+            engine.heartbeat = engine.clock.now()
             try:
                 if run.remote_pending or run.state == RunState.ACCEPTED:
                     engine.reconcile_run(run.run_id)

@@ -210,6 +210,16 @@ CREATE TABLE members(actor_id TEXT PRIMARY KEY, git_identity TEXT UNIQUE NOT NUL
  role TEXT NOT NULL, verifier TEXT UNIQUE NOT NULL, issued TEXT NOT NULL);
 """,
     ),
+    (
+        3,
+        """
+CREATE TABLE phase_reservations(attempt_id TEXT PRIMARY KEY,
+ run_id TEXT NOT NULL UNIQUE REFERENCES runs(run_id),
+ tokens INTEGER NOT NULL, wall_ms INTEGER NOT NULL);
+CREATE VIEW outstanding_usage AS SELECT * FROM reservations
+ UNION ALL SELECT * FROM phase_reservations;
+""",
+    ),
 ]
 
 

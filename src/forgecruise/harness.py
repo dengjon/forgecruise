@@ -30,6 +30,10 @@ def replay(repo, project):
                     cancelled=False,
                     repairs=0,
                     actions=0,
+                    accepts=0,
+                    returns=0,
+                    resolutions=0,
+                    cancellations=0,
                     tokens=0,
                     wall=0,
                     cost=Counter(),
@@ -43,8 +47,19 @@ def replay(repo, project):
             r = runs[rid]
             if event.type in ("BundleAccepted", "BundleReturned") and not r["decision"]:
                 r["decision"] = event.type
-            if event.type in ("BundleReturned", "ExceptionResolved"):
-                r["actions"] += 1
+            if event.type == "BundleAccepted":
+                r["accepts"] += 1
+            elif event.type == "BundleReturned":
+                r["returns"] += 1
+            elif event.type == "ExceptionResolved":
+                r["resolutions"] += 1
+            elif event.type == "RunCancelDeferred" or (
+                event.type == "RunClosed"
+                and event.data.get("substate") == "cancelled"
+                and not r["cancellations"]
+            ):
+                r["cancellations"] += 1
+            r["actions"] = r["accepts"] + r["returns"] + r["resolutions"] + r["cancellations"]
             if event.type == "UsageRecorded":
                 data = event.data
                 r["tokens"] += data["tokens"]
@@ -77,6 +92,16 @@ def summary(rows, now):
         sample_size=len(done),
         in_progress=sum(not r["end"] for r in rows),
         cancelled=sum(r["cancelled"] for r in rows),
+        human_actions=sum(r["actions"] for r in rows),
+        acceptances=sum(r.get("accepts", 0) for r in rows),
+        repeat_acceptances=sum(max(0, r.get("accepts", 0) - 1) for r in rows),
+        returns=sum(r.get("returns", 0) for r in rows),
+        exception_decisions=sum(r.get("resolutions", 0) for r in rows),
+        cancellation_requests=sum(r.get("cancellations", 0) for r in rows),
+        extra_interventions_avg=sum(r["actions"] - int(bool(r.get("accepts"))) for r in done)
+        / len(done)
+        if done
+        else None,
         human_coordination_avg=sum(r["actions"] for r in done) / len(done) if done else None,
         first_pass_acceptance_rate=first.count("BundleAccepted") / len(first) if first else None,
         cycle_time_ms_median=median(durations) if done else None,

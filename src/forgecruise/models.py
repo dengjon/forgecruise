@@ -379,6 +379,7 @@ class TaskGraph(BaseModel):
 
 class Run(BaseModel):
     feedback: list[dict[str, Any]] = Field(default_factory=list)
+    retry_at: datetime | None = None
     cancel_requested: bool = False
     run_id: str
     project_id: str

@@ -877,6 +877,11 @@ export interface components {
                 [key: string]: unknown;
             }[];
             /**
+             * Retry At
+             * @default null
+             */
+            retry_at: string | null;
+            /**
              * Cancel Requested
              * @default false
              */

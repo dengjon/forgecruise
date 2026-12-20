@@ -37,7 +37,8 @@ forgecruise --state-dir "$DESTINATION" resume --confirm-project "$PROJECT" \
 
 - `forgecruise pin RUN_ID` 保留运行引用的对象。加 `--remove` 取消。已清除对象不能重新 Pin。
 - `forgecruise gc` 保留所有活动运行、待对账运行、Pin、最近 N 次和保留期内的运行。默认 N 为 50，保留期 90 天。共享对象在最后一个保留引用消失后开始计算宽限，至少 7 天后再次执行才删除。数据库保留摘要和删除时间。
-- `forgecruise monitor --json` 检查数据库、管理员、90 天凭据轮换提醒、未解异常、未知合入和未收回的预占及发布记录。有告警时退出码为 5。由部署方在停机维护窗口调用。
+- 在线检查使用 `GET /healthz`。字段与阈值见[运行进度与恢复](unattended.md)。
+- `forgecruise monitor --json` 检查运行停滞、数据库、管理员、90 天凭据轮换提醒、未解异常、未知合入和未收回的预占及发布记录。有告警时退出码为 5。由部署方在停机维护窗口调用。
 
 ## 受控升级
 

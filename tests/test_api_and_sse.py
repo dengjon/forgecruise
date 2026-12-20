@@ -67,7 +67,8 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
     client, repo, token = _make_client(tmp_path)
     try:
         # Healthz open, /v1 requires auth
-        assert client.get("/healthz").status_code == 200
+        health = client.get("/healthz")
+        assert health.status_code == 200 and health.json()["stalled_runs"] == 0
         assert client.get("/v1/projects").status_code == 401
 
         assert client.get("/v1/me", headers=_headers(token, role="admin")).status_code == 403
@@ -153,6 +154,12 @@ def test_auth_idempotency_412_sync_lifecycle_and_sse_resume(tmp_path: Path) -> N
         assert app_res.status_code == 200
         run_id = app_res.json()["runId"]
 
+        detail = client.get(f"/v1/runs/{run_id}", headers=_headers(token)).json()
+        assert detail["progress"]["next_action"] == "plan"
+        assert (
+            client.get("/v1/runs", headers=_headers(token)).json()[0]["progress"]["next_action"]
+            == "plan"
+        )
         # Drive run -> Ready -> Accept -> Merged
         drv = client.post(f"/v1/runs/{run_id}/drive", headers=_headers(token, if_match="1"))
         assert drv.status_code == 200 and drv.json()["state"] == "Ready"

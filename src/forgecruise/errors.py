@@ -127,3 +127,9 @@ class BudgetExhaustedError(ForgeCruiseError):
     http_status = 429
     exit_code = ExitCode.BUDGET
     error_code = "budget_exhausted"
+
+
+class PatchConflictError(ForgeCruiseError):
+    http_status = 409
+    exit_code = ExitCode.CONFLICT
+    error_code = "patch_conflict"

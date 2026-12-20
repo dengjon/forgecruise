@@ -333,3 +333,34 @@ else:
     method, url, kwargs = requests[0]
     assert method == "POST" and url.startswith("https://") and not kwargs["trust_env"]
     assert not kwargs["follow_redirects"] and "fixture" in str(kwargs["headers"])
+
+
+def test_git_conflict_is_distinct_from_invalid_patch(case):
+    from forgecruise.errors import PatchConflictError
+
+    agent, _, run, _ = case
+    repo = agent.repo
+    (repo / "app").write_text("mine")
+    patch = git(repo, "diff", run.target_baseline_sha)
+    (repo / "app").write_text("upstream")
+    git(repo, "commit", "-am", "upstream")
+    after = git(repo, "rev-parse", "HEAD").decode().strip()
+    with worktree(repo, agent.state, after) as tree:
+        with pytest.raises(PatchConflictError):
+            tree.stage(patch)
+        with pytest.raises(ProtectedPathViolationError):
+            tree.stage(b"invalid patch")
+        assert tree.changed(after) == []
+
+
+def test_incomplete_review_retains_paid_usage(case, monkeypatch):
+    agent, verifier, run, rev = case
+    (agent.repo / "app").write_text("pass")
+    cand, patch = candidate(case, git(agent.repo, "diff", run.target_baseline_sha), ["app"])
+    verifier.provider = "codex"
+    output = Output(code=0, tokens_used=123, wall_ms=456, message="invalid JSON")
+    monkeypatch.setattr("forgecruise.execution.image_id", lambda image: "fixture")
+    monkeypatch.setattr(verifier.docker, "run", lambda *args: output)
+    with pytest.raises(InfraError) as error:
+        verifier.review(run, rev, cand, patch, set(), set())
+    assert error.value.details == {"tokens_used": 123, "wall_ms": 456}

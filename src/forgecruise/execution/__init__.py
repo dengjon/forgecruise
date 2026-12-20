@@ -156,6 +156,7 @@ class DockerAgent:
         return result
 
     def plan(self, run: Run, revision: PlanRevision) -> TaskGraph:
+        self.reports.pop(run.run_id + ":plan", None)
         if self.adapter_name == "offline":
             nodes = [
                 TaskNode(
@@ -335,6 +336,7 @@ class DockerVerifier:
                         elapsed=int((time.monotonic() - start) * 1000),
                     )
                     if out.error or out.code in (125, 126, 127):
+                        out.wall_ms = max(out.wall_ms, int((time.monotonic() - start) * 1000))
                         require_success(out)
                     label = cmd if phase == "candidate" else "baseline: " + cmd
                     if label in codes:
@@ -392,29 +394,38 @@ class DockerVerifier:
             out = self.docker.run(
                 run.run_id + ":review", image, tree.root, argv, True, run, provider
             )
-            require_success(out)
-            session = out.session or uuid.uuid4().hex
-            if session in developer_sessions or identity in developer_actors:
-                raise ProtectedPathViolationError("Developer identity or session reused")
-            data = parse_json(out.message if provider else out.log.decode())
-            if (
-                not isinstance(data, dict)
-                or not isinstance(data.get("summary"), str)
-                or not isinstance(data.get("blocking_findings"), list)
-                or not all(isinstance(f, str) for f in data["blocking_findings"])
-            ):
-                raise InfraError("Review missing explicit verdict")
-            findings = data["blocking_findings"]
-            return ReviewResult(
-                not findings,
-                identity,
-                session,
-                findings,
-                data["summary"],
-                canonical_json({"image": image, "review": data, "events": out.events}).encode(),
-                tokens_used=out.tokens_used,
-                wall_ms=out.wall_ms,
-            )
+            try:
+                return self._parse_review(
+                    out, identity, provider, image, developer_sessions, developer_actors
+                )
+            except (InfraError, ProtectedPathViolationError) as exc:
+                exc.details.update(tokens_used=out.tokens_used, wall_ms=out.wall_ms)
+                raise
+
+    def _parse_review(self, out, identity, provider, image, developer_sessions, developer_actors):
+        require_success(out)
+        session = out.session or uuid.uuid4().hex
+        if session in developer_sessions or identity in developer_actors:
+            raise ProtectedPathViolationError("Developer identity or session reused")
+        data = parse_json(out.message if provider else out.log.decode())
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("summary"), str)
+            or not isinstance(data.get("blocking_findings"), list)
+            or not all(isinstance(f, str) for f in data["blocking_findings"])
+        ):
+            raise InfraError("Review missing explicit verdict")
+        findings = data["blocking_findings"]
+        return ReviewResult(
+            not findings,
+            identity,
+            session,
+            findings,
+            data["summary"],
+            canonical_json({"image": image, "review": data, "events": out.events}).encode(),
+            tokens_used=out.tokens_used,
+            wall_ms=out.wall_ms,
+        )
 
 
 def build_execution(

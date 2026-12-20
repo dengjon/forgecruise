@@ -67,7 +67,7 @@ def test_sqlite_wal_and_foreign_keys_and_migrations(tmp_path: Path) -> None:
     try:
         assert repo.journal_mode() == "wal"
         assert repo.foreign_keys_enabled() is True
-        assert repo.schema_version() == 2
+        assert repo.schema_version() == 3
 
         proj = Project(project_id="p1", name="Demo", repo_path=str(tmp_path))
         repo.save_project(proj)
@@ -78,7 +78,7 @@ def test_sqlite_wal_and_foreign_keys_and_migrations(tmp_path: Path) -> None:
     # Re-opening runs migrations idempotently and preserves data
     repo2 = SQLiteRepository(db_file)
     try:
-        assert repo2.schema_version() == 2
+        assert repo2.schema_version() == 3
         assert repo2.get_project("p1") is not None
     finally:
         repo2.close()

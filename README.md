@@ -2,7 +2,9 @@
 
 ForgeCruise 是一个自托管的自主软件工程平台。工程师先定义方案、验收标准和执行边界。方案批准后，ForgeCruise 自动拆分任务，在隔离工作区编写代码、独立审查、构建和测试，并在预算内修复问题。工程师在合入前按条款验收，遇到需要授权或判断的异常时介入。系统检查仓库原生合入条件，并核对最终合入的代码。
 
-**0.4 Alpha** 提供 Python 控制面、CLI、TypeScript 三视图、SQLite WAL、内容寻址对象库、Docker 工作区和离线靶场。真实执行器为 Codex CLI 和 Antigravity CLI。外部托管默认断开。开发和契约测试状态见[验收矩阵](docs/acceptance.md)。
+**0.5 Alpha** 提供 Python 控制面、CLI、TypeScript 三视图、SQLite WAL、内容寻址对象库、Docker 工作区和离线靶场。真实执行器为 Codex CLI 和 Antigravity CLI。外部托管默认断开。开发和契约测试状态见[验收矩阵](docs/acceptance.md)。
+
+**0.5 的无人值守流程**会在验收后等待 CI 和仓库审批，条件满足后自动继续。临时故障在预算内重试，真实 Git 冲突回到修复环节。运行 `forgecruise status --json` 可查看每项任务的下一步和停滞告警。升级前请阅读[恢复、计量与升级说明](docs/unattended.md)。
 
 从 PlanFerry 升级的用户请先阅读[更名与迁移说明](docs/operations.md#从-planferry-迁移)。
 

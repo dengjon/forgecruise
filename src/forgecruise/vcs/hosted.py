@@ -25,7 +25,19 @@ from forgecruise.models import (
 )
 from forgecruise.ports import EnqueueResult, LookupResult, PublishCandidateResult
 
-from .common import AUTO, MANUAL, Sidecar, fetch, fingerprint, git, oid, permits, ref, stage
+from .common import (
+    AUTO,
+    MANUAL,
+    Sidecar,
+    ci_pending,
+    fetch,
+    fingerprint,
+    git,
+    oid,
+    permits,
+    ref,
+    stage,
+)
 
 
 @dataclass
@@ -398,6 +410,10 @@ class HostedAdapter(Sidecar):
         ):
             return EnqueueResult("rejected", reason="No verified protection or publication")
         snap = self.read_snapshot(project, intent.target_branch, intent.change_id)
+        if ci_pending(intent, snap):
+            return EnqueueResult(
+                "rejected", reason="Checks pending before enqueue", deferred_ci=True
+            )
         if (
             not permits(intent, snap, idempotency_key, merge_tier)
             or not snap.raw["rules"]

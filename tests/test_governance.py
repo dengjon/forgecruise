@@ -179,7 +179,7 @@ def test_v1_migrates_without_shared_auth(tmp_path):
     )
     db.close()
     repo = SQLiteRepository(path)
-    assert repo.schema_version() == 2
+    assert repo.schema_version() == 3
     assert repo.execute("SELECT * FROM members") == []
     repo.close()
 

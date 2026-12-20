@@ -74,27 +74,29 @@ class Merging:
     ) -> tuple[bool, str]:
         if snapshot.base_sha != bundle.quad.target_baseline:
             return False, f"target_baseline_drifted:{snapshot.base_sha}"
-        if (
-            not snapshot.mergeable
-            or snapshot.merged
-            or not any(c.required for c in snapshot.checks)
-            or not any(
-                a.state == "approved" and a.commit_sha == snapshot.head_sha
-                for a in snapshot.approvals
-            )
-        ):
-            return False, "incomplete_native_gates"
-        if snapshot.head_sha != bundle.quad.candidate_commit:
-            return False, f"candidate_head_changed:{snapshot.head_sha}"
-        for check in snapshot.checks:
-            if check.required and (
-                check.status != "passed" or check.commit_sha != bundle.quad.candidate_commit
-            ):
-                return False, f"required_check_not_passed:{check.name}:{check.status}"
-        if snapshot.approvals and any(
-            a.state in ("dismissed", "changes_requested") for a in snapshot.approvals
-        ):
+        if snapshot.head_sha != bundle.quad.candidate_commit or snapshot.merged:
+            return False, "candidate_changed"
+        if any(a.state in ("dismissed", "changes_requested") for a in snapshot.approvals):
             return False, "native_approval_revoked"
+        required = [check for check in snapshot.checks if check.required]
+        if any(
+            c.commit_sha != snapshot.head_sha or c.status not in ("pending", "passed")
+            for c in required
+        ):
+            return False, "required_check_failed"
+        rules = snapshot.raw.get("rules") or {}
+        missing = set(rules.get("checks", {})) - {c.name for c in required}
+        if missing or not required or any(c.status == "pending" for c in required):
+            return False, "waiting_ci"
+        approved = {
+            a.reviewer
+            for a in snapshot.approvals
+            if a.state == "approved" and a.commit_sha == snapshot.head_sha
+        }
+        if len(approved) < max(1, rules.get("count", 1)):
+            return False, "waiting_native_approval"
+        if not snapshot.mergeable:
+            return False, "incomplete_native_gates"
         return True, ""
 
     def decide_bundle(
@@ -232,33 +234,7 @@ class Merging:
             if run.version != version or run.state != RunState.READY:
                 raise StateTransitionError("Stale decision")
             bundle = self.repo.get_bundle(bundle_id)
-            graph = self.repo.get_task_graph(run.run_id)
-            required_items = {
-                (c.clause_id, k)
-                for c in rev.clauses
-                for k in ("test", "diff", "review", "merge_tree")
-            }
-            verify_signature(bundle, self.issuer.public)
-            if (
-                not cand.valid
-                or bundle.runtime_fingerprint.get("patch") != cand.patch_digest
-                or bundle.policy_version != run.policy_version
-                or rev.content_digest != rev.compute_content_digest()
-                or rev.status != RevisionStatus.APPROVED
-                or bundle.local_merge_tree_sha != cand.local_merge_tree_sha
-                or graph.compute_digest() != bundle.task_graph_digest
-                or not all(i.passed for i in bundle.items)
-                or {(i.clause_id, i.kind) for i in bundle.items} != required_items
-            ):
-                raise EvidenceInvalidError("Evidence binding incomplete")
-            expected_quad = EvidenceQuad(
-                plan_version=rev.content_digest,
-                candidate_commit=cand.head_sha,
-                target_baseline=live_snapshot.base_sha,
-                verifier_version=bundle.quad.verifier_version,
-            )
-            verify_evidence_quad(bundle, expected_quad, self.object_store)
-
+            self._verify_bound_evidence(run, rev, cand, bundle, live_snapshot)
             now = self.clock.now()
             if action == DecisionAction.RETURN:
                 target_clauses = list(clauses or [])
@@ -396,36 +372,163 @@ class Merging:
             # Tier A: Protected auto-merge
             ok, gate_reason = self._snapshot_allows_auto_merge(live_snapshot, bundle)
             if not ok:
-                self._invalidate_run_artifacts(run, gate_reason)
-                intent = intent.model_copy(
-                    update={"state": MergeIntentState.REJECTED, "error": gate_reason}
-                )
-                self.repo.save_merge_intent(intent)
+                run, intent = self._hold_gate(run, intent, gate_reason)
+                return decision, run, intent
+            run = self._claim_enqueue(run)
+
+        run, intent = self._send_intent(project, run, intent, actor.actor_id)
+        return decision, run, intent
+
+    def _verify_bound_evidence(self, run, rev, cand, bundle, live_snapshot):
+        graph = self.repo.get_task_graph(run.run_id)
+        required_items = {
+            (c.clause_id, k) for c in rev.clauses for k in ("test", "diff", "review", "merge_tree")
+        }
+        verify_signature(bundle, self.issuer.public)
+        if (
+            not bundle.valid
+            or not cand.valid
+            or cand.run_id != run.run_id
+            or bundle.run_id != run.run_id
+            or run.active_candidate_id != cand.candidate_id
+            or bundle.runtime_fingerprint.get("patch") != cand.patch_digest
+            or bundle.policy_version != run.policy_version
+            or rev.content_digest != rev.compute_content_digest()
+            or rev.status != RevisionStatus.APPROVED
+            or bundle.local_merge_tree_sha != cand.local_merge_tree_sha
+            or graph.compute_digest() != bundle.task_graph_digest
+            or not all(i.passed for i in bundle.items)
+            or {(i.clause_id, i.kind) for i in bundle.items} != required_items
+        ):
+            raise EvidenceInvalidError("Evidence binding incomplete")
+        expected_quad = EvidenceQuad(
+            plan_version=rev.content_digest,
+            candidate_commit=cand.head_sha,
+            target_baseline=live_snapshot.base_sha,
+            verifier_version=bundle.quad.verifier_version,
+        )
+        verify_evidence_quad(bundle, expected_quad, self.object_store)
+
+    def _hold_gate(self, run, intent, reason):
+        if reason in ("waiting_ci", "waiting_native_approval"):
+            if run.substate != reason:
                 run = self._transition_run(
                     run,
-                    RunState.CHECKING,
+                    RunState.ACCEPTED,
                     actor="merge-gate",
                     cause=intent.intent_id,
-                    substate=gate_reason,
-                    bump_lease=True,
+                    substate=reason,
+                    event_type="MergeGateWaiting",
                 )
-                return decision, run, intent
+            return run, intent
+        intent = intent.model_copy(
+            update={
+                "state": MergeIntentState.REJECTED,
+                "error": reason,
+                "updated_at": self.clock.now(),
+            }
+        )
+        self.repo.save_merge_intent(intent)
+        self._invalidate_run_artifacts(run, reason)
+        run, _ = self._block_run_with_exception(
+            run,
+            root_cause=ExceptionRootCause.TAMPER_DETECTED
+            if reason == "invalid_evidence"
+            else ExceptionRootCause.SEMANTIC_CONFLICT,
+            scope_key="gate:" + intent.intent_id,
+            summary=reason,
+            details={"intent_id": intent.intent_id},
+            recovery_condition="Review failed native gates or replace invalid evidence",
+            actor="merge-gate",
+        )
+        return run, intent
 
-            # Lock remote_pending before calling VCS enqueue
-            run = run.model_copy(update={"remote_pending": True, "updated_at": self.clock.now()})
-            self.repo.save_run(run)
+    def _claim_enqueue(self, run):
+        return self._transition_run(
+            run,
+            RunState.ACCEPTED,
+            actor="merge-gate",
+            substate="enqueueing",
+            updates={"remote_pending": True},
+            event_type="MergeEnqueueStarted",
+        )
 
+    def _resume_gate(self, project, run, intent):
+        live = self.vcs.read_snapshot(project, run.target_branch, intent.change_id)
+        caps = self.vcs.capabilities(project, run.target_branch)
+        with self.repo.transaction():
+            current = self.repo.get_run(run.run_id)
+            if current.version != run.version or current.remote_pending or current.cancel_requested:
+                return current
+            bundle = self.repo.get_bundle(intent.bundle_id)
+            cand = self.repo.get_candidate(bundle.candidate_id)
+            rev = self.repo.get_revision(run.revision_id)
+            decisions = self.repo.list_decisions(bundle.bundle_id)
+            if (
+                run.active_bundle_id != intent.bundle_id
+                or intent.bundle_digest != bundle.bundle_digest
+                or intent.expected_head_sha != cand.head_sha
+                or intent.expected_base_sha != cand.base_sha
+                or intent.expected_merge_tree_sha != cand.local_merge_tree_sha
+                or intent.target_branch != run.target_branch
+                or live.change_id != cand.pr_ref
+                or intent.change_id != cand.pr_ref
+                or live.target_branch != run.target_branch
+                or live.head_sha != cand.head_sha
+                or live.merged
+                or len(decisions) != 1
+                or decisions[0].action != DecisionAction.ACCEPT
+                or decisions[0].bundle_digest != bundle.bundle_digest
+            ):
+                return self._hold_gate(run, intent, "invalid_evidence")[0]
+            if live.base_sha != intent.expected_base_sha:
+                self.notify_target_moved(
+                    project_id=run.project_id,
+                    target_branch=run.target_branch,
+                    new_base_sha=live.base_sha,
+                )
+                return self.repo.get_run(run.run_id)
+            if (
+                live.remote_merge_tree_sha
+                and live.remote_merge_tree_sha != intent.expected_merge_tree_sha
+            ):
+                return self._hold_gate(run, intent, "invalid_evidence")[0]
+            if self.effective_merge_tier(project, run, caps) != MergeTier.PROTECTED_AUTO_MERGE:
+                return self._hold_gate(run, intent, "protection_changed")[0]
+            ok, reason = self._snapshot_allows_auto_merge(live, bundle)
+            if not ok:
+                return self._hold_gate(run, intent, reason)[0]
+            try:
+                self._verify_bound_evidence(run, rev, cand, bundle, live)
+            except EvidenceInvalidError:
+                return self._hold_gate(run, intent, "invalid_evidence")[0]
+            run = self._claim_enqueue(run)
+        return self._send_intent(project, run, intent, "reconciler")[0]
+
+    def _send_intent(self, project, run, intent, actor_id):
         try:
             enq = self.vcs.enqueue(
-                idempotency_key=idempotency_key,
+                idempotency_key=intent.idempotency_key,
                 project=project,
                 intent=intent,
-                merge_tier=tier,
+                merge_tier=intent.merge_tier,
             )
         except (OSError, InfraError):
             enq = EnqueueResult(status="unknown", reason="remote call failed")
         with self.repo.transaction():
             run = self.repo.get_run(run.run_id)
+            if enq.status == "rejected" and enq.deferred_ci:
+                if run.cancel_requested:
+                    intent, run = self._apply_lookup_result(
+                        run=run,
+                        intent=intent,
+                        lookup=LookupResult(status="not_executed"),
+                        actor=actor_id,
+                    )
+                    return run, intent
+                return self._hold_gate(
+                    run.model_copy(update={"remote_pending": False}), intent, "waiting_ci"
+                )
             intent, run = self._apply_enqueue_result(
                 project=project,
                 run=run,
@@ -435,12 +538,12 @@ class Merging:
                 merge_commit_sha=enq.merge_commit_sha,
                 actual_merge_tree_sha=enq.actual_merge_tree_sha,
                 reason=enq.reason,
-                actor=actor.actor_id,
+                actor=actor_id,
             )
         if enq.status == "confirmed":
             run = self.reconcile_run(run.run_id)
             intent = self.repo.get_merge_intent(intent.intent_id)
-        return decision, run, intent
+        return run, intent
 
     def _apply_enqueue_result(
         self,
@@ -732,6 +835,13 @@ class Merging:
                 MergeIntentState.REJECTED,
             ):
                 return run
+        if (
+            run.state == RunState.ACCEPTED
+            and not run.remote_pending
+            and latest.state == MergeIntentState.PENDING
+            and run.substate in ("waiting_ci", "waiting_native_approval")
+        ):
+            return self._resume_gate(project, run, latest)
         try:
             lookup = self.vcs.lookup(project=project, intent=latest)
         except (OSError, InfraError):
@@ -740,7 +850,7 @@ class Merging:
             run = self.repo.get_run(run_id)
             if run.state in TERMINAL_STATES:
                 return run
-            if lookup.status == "not_executed" or (
+            if lookup.status in ("not_executed", "rejected") or (
                 lookup.status == "merged"
                 and lookup.actual_merge_tree_sha
                 and lookup.merge_commit_sha

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from forgecruise.canonical import canonical_bytes, sha256_bytes
 from forgecruise.errors import GateBlockedError, ValidationError
+from forgecruise.health import progress
 from forgecruise.models import EvidenceBundle, Project, Run, RunState
 from forgecruise.runtime import (
     DATABASE,
@@ -76,7 +77,7 @@ def verify_db(db, drain=True):
         require(
             not db.execute(
                 "SELECT 1 FROM runs WHERE state NOT IN ('Merged','Closed') "
-                "UNION SELECT 1 FROM reservations UNION SELECT 1 FROM publications "
+                "UNION SELECT 1 FROM outstanding_usage UNION SELECT 1 FROM publications "
                 "UNION SELECT 1 FROM merge_intents WHERE state NOT IN "
                 "('Merged','Rejected','Cancelled')"
             ).fetchone(),
@@ -188,11 +189,16 @@ def monitor(state, now):
         for actor, issued in db.execute("SELECT actor_id,issued FROM members ORDER BY actor_id"):
             if now - datetime.fromisoformat(issued) >= timedelta(days=90):
                 alerts.append("rotate:" + actor)
+        for (payload,) in db.execute("SELECT payload_json FROM runs"):
+            run = Run.model_validate_json(payload)
+            if progress(run, now)["stalled"]:
+                alerts.append("stalled:" + run.run_id)
         for table, condition in (
             ("exceptions", "state='Open'"),
             ("merge_intents", "state='Unknown'"),
             ("publications", "1"),
             ("reservations", "1"),
+            ("phase_reservations", "1"),
         ):
             count = db.execute(f"SELECT count(*) FROM {table} WHERE {condition}").fetchone()[0]
             if count:

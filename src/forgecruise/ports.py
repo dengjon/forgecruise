@@ -189,6 +189,8 @@ class EnqueueResult:
     merge_commit_sha: str | None = None
     actual_merge_tree_sha: str | None = None
     reason: str = ""
+    # Adapter preflight only. No remote request or cached final result exists.
+    deferred_ci: bool = False
 
 
 @dataclass

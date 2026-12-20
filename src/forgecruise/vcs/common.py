@@ -126,6 +126,21 @@ def stage(repo: Path, project: Project, run: Run, candidate: Candidate, patch: b
         raise OSError("Candidate parent or tree differs from verified result")
 
 
+def ci_pending(intent: MergeIntent, snapshot: VCSSnapshot) -> bool:
+    """Handle a check restarting between control-plane polling and adapter preflight."""
+    return (
+        snapshot.head_sha == intent.expected_head_sha
+        and snapshot.base_sha == intent.expected_base_sha
+        and not snapshot.merged
+        and snapshot.change_id == intent.change_id
+        and snapshot.target_branch == intent.target_branch
+        and any(
+            c.required and c.status == "pending" and c.commit_sha == snapshot.head_sha
+            for c in snapshot.checks
+        )
+    )
+
+
 def permits(intent: MergeIntent, snapshot: VCSSnapshot, key: str, tier: MergeTier) -> bool:
     checks = [check for check in snapshot.checks if check.required]
     return bool(

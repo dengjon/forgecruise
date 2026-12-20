@@ -19,6 +19,7 @@ from typing import BinaryIO
 
 import httpx
 
+from forgecruise.budget import token_limit, wall_limit
 from forgecruise.errors import BudgetExhaustedError, InfraError
 from forgecruise.models import Run
 
@@ -123,22 +124,6 @@ class Output:
             self.meter(usage["output_tokens"])
         elif kind in ("turn.failed", "error"):
             self.error = "Model returned failure"
-
-
-def wall_limit(run: Run) -> int:
-    return min(
-        run.budget_limits.max_attempt_wall_ms,
-        run.budget_limits.max_total_wall_ms - run.budget_usage.total_wall_ms,
-    )
-
-
-def token_limit(run: Run) -> int:
-    limits, usage = run.budget_limits, run.budget_usage
-    available = limits.max_tokens - usage.total_tokens
-    if limits.unit_price_per_1k_tokens and limits.max_cost_amount is not None:
-        amount = limits.max_cost_amount - usage.total_cost_amount
-        available = min(available, int(amount * 1000 / limits.unit_price_per_1k_tokens))
-    return available
 
 
 def command(
@@ -386,5 +371,5 @@ class Docker:
                 "No agy result: check isolated authentication, sandbox and proxy"
             )
         if provider and not result.tokens_used:
-            result.error = result.error or "Missing provider usage"
+            result.error = "Missing provider usage"
         return result

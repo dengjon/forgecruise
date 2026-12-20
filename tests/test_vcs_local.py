@@ -136,7 +136,12 @@ def test_c02_c03_c04_race(tmp_path, local_case, fault):
         assert vcs.capabilities(project, "main").merge_tier == MergeTier.GUIDED_MANUAL_MERGE
     else:
         setattr(vcs, fault, "other" if fault == "check_issuer" else True)
-    assert vcs.enqueue(**request).status == "rejected"
+    result = vcs.enqueue(**request)
+    assert result.status == "rejected"
+    if fault == "required_check_pending":
+        assert result.deferred_ci
+        vcs.required_check_pending = False
+        assert vcs.enqueue(**request).status == "confirmed"
 
 
 def test_c05_publish_and_cancel(tmp_path, local_case):

@@ -257,6 +257,13 @@ function RunPanel({ info }: { info: RunInfo }) {
         {run.solo_mode ? "单人模式" : "团队模式"}
       </p>
       {run.substate && <p>运行详情 · {label(run.substate)}</p>}
+      {info.progress && (
+        <p className={info.progress.stalled ? "warning" : undefined}>
+          {info.progress.stalled && "进度停滞 · "}
+          下一步 · {label(info.progress.next_action)}
+          {run.retry_at && " · " + date(run.retry_at)}
+        </p>
+      )}
       {run.remote_pending && <div className="warning">等待远端裁决</div>}
       <div className="row">
         {["Queued", "Running", "Checking", "Repair"].includes(run.state) && (

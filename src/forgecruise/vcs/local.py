@@ -18,7 +18,19 @@ from forgecruise.models import (
 )
 from forgecruise.ports import EnqueueResult, LookupResult, PublishCandidateResult
 
-from .common import AUTO, MANUAL, Sidecar, fetch, fingerprint, git, oid, permits, ref, stage
+from .common import (
+    AUTO,
+    MANUAL,
+    Sidecar,
+    ci_pending,
+    fetch,
+    fingerprint,
+    git,
+    oid,
+    permits,
+    ref,
+    stage,
+)
 
 
 class LocalBareGitAdapter(Sidecar):
@@ -233,6 +245,10 @@ class LocalBareGitAdapter(Sidecar):
             if previous:
                 return EnqueueResult(**previous)
             snap = self._snapshot(db, project, intent.target_branch, intent.change_id)
+            if ci_pending(intent, snap):
+                return EnqueueResult(
+                    "rejected", reason="Checks pending before enqueue", deferred_ci=True
+                )
             mode, self.next_enqueue_mode = self.next_enqueue_mode, "confirmed"
             if (
                 not permits(intent, snap, idempotency_key, merge_tier)

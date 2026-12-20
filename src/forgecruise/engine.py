@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+from datetime import timedelta
 from typing import Any
 
 from forgecruise.budget import (
@@ -28,6 +29,7 @@ from forgecruise.invariants import (
     validate_task_graph,
 )
 from forgecruise.merging import Merging
+from forgecruise.metering import Metering
 from forgecruise.models import (
     Actor,
     ActorRole,
@@ -42,7 +44,6 @@ from forgecruise.models import (
     HarnessEvent,
     NodeState,
     PlanDraft,
-    PlanRevision,
     RevisionStatus,
     Run,
     RunState,
@@ -61,7 +62,7 @@ from forgecruise.scheduler import Scheduler
 from forgecruise.state import ALLOWED_TRANSITIONS, TERMINAL_STATES, _new_id
 
 
-class ForgeCruiseEngine(Planning, Delivery, Merging):
+class ForgeCruiseEngine(Planning, Delivery, Merging, Metering):
     def __init__(
         self,
         *,
@@ -82,6 +83,7 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
         self.agent = agent
         self.verifier = verifier
         self.clock: Clock = clock or SystemClock()
+        self.heartbeat = None
 
     def _emit(
         self,
@@ -133,6 +135,7 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
         patch: dict[str, Any] = {
             "state": target,
             "substate": substate,
+            "retry_at": None,
             "version": run.version + 1,
             "updated_at": self.clock.now(),
         }
@@ -142,6 +145,35 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
             patch.update(updates)
         updated = run.model_copy(update=patch)
         self.repo.save_run(updated)
+        if target == RunState.CLOSED:
+            # Shared issues stay actionable until the last affected run has finished.
+            for issue in self.repo.list_exceptions(run_id=run.run_id):
+                if issue.state == ExceptionState.OPEN and all(
+                    self.repo.get_run(rid).state in TERMINAL_STATES
+                    for rid in {issue.run_id, *issue.affected_run_ids}
+                ):
+                    self.repo.save_exception(
+                        issue.model_copy(
+                            update={
+                                "state": ExceptionState.DISMISSED,
+                                "resolved_at": self.clock.now(),
+                                "resolved_by": actor,
+                                "resolution_note": "All affected runs closed",
+                            }
+                        )
+                    )
+            revision = self.repo.get_revision(run.revision_id)
+            if revision.status == RevisionStatus.APPROVED:
+                self._invalidate_run_artifacts(run, "closed")
+                self.repo.save_revision(
+                    revision.model_copy(update={"status": RevisionStatus.WITHDRAWN})
+                )
+                self._propagate_upstream_invalidation(
+                    project_id=run.project_id,
+                    superseded_revision_id=run.revision_id,
+                    new_revision_id="withdrawn",
+                    actor=actor,
+                )
         self._emit(
             event_type=event_type or f"Run{target.value}",
             project_id=updated.project_id,
@@ -212,30 +244,40 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
             )
         return run, stored_exc
 
-    def _dependencies_ready_for_phase(
-        self,
-        revision: PlanRevision,
-        *,
-        require_all_merged: bool,
-    ) -> tuple[bool, list[str]]:
-        waiting: list[str] = []
+    def _dependency_wait(self, run, revision, *, require_all_merged):
+        waiting = []
         for dep in revision.dependencies:
-            up_rev = self.repo.get_revision(dep.upstream_revision_id)
+            upstream = self.repo.get_revision(dep.upstream_revision_id)
+            parent = self.repo.get_run_by_revision(dep.upstream_revision_id)
             if (
-                up_rev is None
-                or up_rev.status != RevisionStatus.APPROVED
-                or dep.contract_digest != up_rev.contract_digest
+                not upstream
+                or upstream.status != RevisionStatus.APPROVED
+                or upstream.contract_digest != dep.contract_digest
+                or not parent
+                or parent.state == RunState.CLOSED
             ):
+                return self._block_run_with_exception(
+                    run,
+                    root_cause=ExceptionRootCause.DEPENDENCY_INVALIDATED,
+                    scope_key="upstream:" + dep.upstream_revision_id,
+                    summary="Upstream can no longer merge",
+                    details={"upstream": dep.upstream_revision_id},
+                    recovery_condition="Rebind to an approved revision",
+                    actor="scheduler",
+                )[0]
+            if (
+                require_all_merged or dep.kind == DependencyKind.MERGE_FIRST
+            ) and parent.state != RunState.MERGED:
                 waiting.append(dep.upstream_revision_id)
-                continue
-            up_run = self.repo.get_run_by_revision(dep.upstream_revision_id)
-            if dep.kind == DependencyKind.MERGE_FIRST or require_all_merged:
-                if up_run is None or up_run.state != RunState.MERGED:
-                    waiting.append(dep.upstream_revision_id)
-            else:
-                if up_rev.status != RevisionStatus.APPROVED:
-                    waiting.append(dep.upstream_revision_id)
-        return len(waiting) == 0, waiting
+        if not waiting:
+            return None
+        prefix = "waiting_upstream_merge:" if require_all_merged else "waiting_upstream:"
+        substate = prefix + ",".join(waiting)
+        if run.substate == substate:
+            return run
+        return self._transition_run(
+            run, run.state, actor="scheduler", substate=substate, event_type="DependencyWaiting"
+        )
 
     def _trip_budget_fuse(
         self,
@@ -268,6 +310,7 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
         infra_retries_delta: int = 0,
         wall_ms_delta: int = 0,
         tokens_delta: int = 0,
+        guard: bool = True,
     ) -> tuple[Run, BudgetViolation | None]:
         updated, applied, violation = record_budget_consumption(
             self.repo,
@@ -300,7 +343,7 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
                     else None,
                 },
             )
-        if violation is not None:
+        if guard and violation is not None and updated.state not in TERMINAL_STATES:
             blocked_run, _ = self._trip_budget_fuse(
                 updated, violation, actor=actor, cause=attempt_id
             )
@@ -337,35 +380,24 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
                 blocked, _ = self._trip_budget_fuse(run, violation, actor=actor_id)
                 return blocked
 
-            ready, waiting = self._dependencies_ready_for_phase(rev, require_all_merged=False)
-            if not ready:
-                updated = run.model_copy(
-                    update={"substate": f"waiting_upstream:{','.join(waiting)}"}
-                )
-                self.repo.save_run(updated)
-                return updated
+            wait = self._dependency_wait(run, rev, require_all_merged=False)
+            if wait:
+                return wait
 
             graph = self.repo.get_task_graph(run.run_id)
             epoch = run.lease_epoch
-        planned = self.agent.plan(run, rev) if graph is None else None
+        if graph is None:
+            run, planned = self._meter_phase(
+                run, "plan", actor_id, lambda current: self.agent.plan(current, rev)
+            )
+            if planned is None:
+                return run
         with self.repo.transaction():
             run = self.repo.get_run(run_id)
             if run.lease_epoch != epoch:
                 raise LeaseStaleError("Stale plan")
             if graph is None:
                 graph = planned
-                usage = self.agent.inspect(run_id + ":plan") or {}
-                if usage.get("tokens_used") or usage.get("wall_ms"):
-                    run, violation = self._record_and_guard_budget(
-                        run,
-                        attempt_id="plan-" + run_id,
-                        seq=epoch,
-                        actor=actor_id,
-                        wall_ms_delta=usage.get("wall_ms", 0),
-                        tokens_delta=usage.get("tokens_used", 0),
-                    )
-                    if violation:
-                        return run
                 try:
                     validate_task_graph(graph, rev)
                 except ProtectedPathViolationError as exc:
@@ -469,7 +501,7 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
     def drive_run(self, run_id: str, *, actor: Actor | None = None, max_cycles: int = 10) -> Run:
         with self.locks.setdefault(run_id, threading.RLock()):
             run = self.repo.get_run(run_id)
-            if run and run.remote_pending:
+            if run and (run.remote_pending or (run.retry_at and self.clock.now() < run.retry_at)):
                 return run
             try:
                 return self._drive(run_id, actor, max_cycles)
@@ -478,11 +510,29 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
                     current = self.repo.get_run(run_id)
                     if not current or current.state in TERMINAL_STATES or current.remote_pending:
                         raise
-                    kind = (
-                        ExceptionRootCause.TAMPER_DETECTED
-                        if isinstance(exc, ProtectedPathViolationError)
-                        else ExceptionRootCause.INFRA_FAILURE
-                    )
+                    if current.state == RunState.BLOCKED:
+                        return current
+                    if isinstance(exc, (InfraError, OSError)):
+                        current, violation = self._record_and_guard_budget(
+                            current,
+                            attempt_id=_new_id("retry"),
+                            seq=1,
+                            actor="scheduler",
+                            infra_retries_delta=1,
+                        )
+                        if violation:
+                            return current
+                        delay = min(60, 2 ** min(current.budget_usage.infra_retries_used, 6))
+                        return self._transition_run(
+                            current,
+                            current.state,
+                            actor="scheduler",
+                            substate="retry_backoff",
+                            updates={"retry_at": self.clock.now() + timedelta(seconds=delay)},
+                            event_type="RetryScheduled",
+                            event_data={"delay_seconds": delay, "error": type(exc).__name__},
+                        )
+                    kind = ExceptionRootCause.TAMPER_DETECTED
                     return self._block_run_with_exception(
                         current,
                         root_cause=kind,
@@ -528,31 +578,18 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
         return final
 
     def cancel_run(self, run_id: str, *, reason: str, actor: Actor) -> Run:
+        running = [
+            a.attempt_id for a in self.repo.list_attempts(run_id) if a.state == AttemptState.RUNNING
+        ]
         result = self._cancel(run_id, reason, actor)
         if result.state == RunState.CLOSED:
             for key in [
                 run_id + ":plan",
                 run_id + ":verify",
                 run_id + ":review",
-                *[
-                    a.attempt_id
-                    for a in self.repo.list_attempts(run_id)
-                    if a.state == AttemptState.RUNNING
-                ],
+                *running,
             ]:
                 self.agent.stop(key)
-            with self.repo.transaction():
-                for a in self.repo.list_attempts(run_id):
-                    if a.state == AttemptState.RUNNING:
-                        self.repo.save_attempt(
-                            a.model_copy(
-                                update={
-                                    "state": AttemptState.CANCELLED,
-                                    "ended_at": self.clock.now(),
-                                }
-                            )
-                        )
-                self.repo.execute("DELETE FROM reservations WHERE run_id=?", (run_id,))
         return result
 
     def _cancel(self, run_id, reason, actor):
@@ -571,7 +608,10 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
                 raise ForbiddenError("Only owner or admin may cancel")
             if not reason.strip():
                 raise ValidationError("Reason required")
-            if run.remote_pending or run.state == RunState.ACCEPTED:
+            if run.remote_pending or (
+                run.state == RunState.ACCEPTED
+                and run.substate not in ("waiting_ci", "waiting_native_approval")
+            ):
                 updated = run.model_copy(
                     update={
                         "substate": "waiting_remote_verdict",
@@ -589,16 +629,8 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
                 )
                 return updated
 
+            run = self._settle_interrupted(run, actor.actor_id, cancel=True)
             self._invalidate_run_artifacts(run, "cancelled")
-            self.repo.save_revision(
-                revision.model_copy(update={"status": RevisionStatus.WITHDRAWN})
-            )
-            self._propagate_upstream_invalidation(
-                project_id=run.project_id,
-                superseded_revision_id=run.revision_id,
-                new_revision_id="withdrawn",
-                actor=actor.actor_id,
-            )
             if run.state != RunState.BLOCKED:
                 run = self._transition_run(
                     run,
@@ -630,61 +662,6 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
             exc = self.repo.get_exception(exception_id)
             if exc is None:
                 raise NotFoundError(f"Exception {exception_id!r} not found")
-            run = self.repo.get_run(exc.run_id)
-            if run is None:
-                raise NotFoundError(f"Run {exc.run_id!r} not found")
-
-            is_authorized = actor.role == ActorRole.ADMIN or (
-                run.solo_mode and actor.role in (ActorRole.SOLO, ActorRole.ADMIN)
-            )
-            if not is_authorized:
-                raise ForbiddenError(
-                    f"Actor {actor.actor_id!r} with role {actor.role.value!r} cannot resolve "
-                    f"exception {exception_id!r}",
-                    details={"actor": actor.actor_id, "role": actor.role.value},
-                )
-            if run.remote_pending:
-                raise GateBlockedError("Remote reconciliation required")
-            if self.repo.execute("SELECT 1 FROM reservations WHERE run_id=?", (run.run_id,)):
-                for reservation in self.repo.execute(
-                    "SELECT * FROM reservations WHERE run_id=?", (run.run_id,)
-                ):
-                    ticket = self.repo.get_attempt(reservation["attempt_id"])
-                    run, charged, _ = record_budget_consumption(
-                        self.repo,
-                        run,
-                        attempt_id=ticket.attempt_id,
-                        seq=1,
-                        recorded_at=self.clock.now(),
-                        wall_ms_delta=reservation["wall_ms"],
-                        tokens_delta=reservation["tokens"],
-                    )
-                    if charged:
-                        self._emit(
-                            event_type="UsageRecorded",
-                            project_id=run.project_id,
-                            aggregate_id=run.run_id,
-                            actor=actor.actor_id,
-                            cause=ticket.attempt_id,
-                            data={
-                                "tokens": reservation["tokens"],
-                                "wall_ms": reservation["wall_ms"],
-                                "repairs": 0,
-                                "retries": 0,
-                                "currency": None,
-                                "cost": None,
-                            },
-                        )
-                    self.repo.save_attempt(
-                        ticket.model_copy(
-                            update={
-                                "state": AttemptState.FAILED,
-                                "error": "Interrupted, reservation charged",
-                                "ended_at": self.clock.now(),
-                            }
-                        )
-                    )
-                self.repo.execute("DELETE FROM reservations WHERE run_id=?", (run.run_id,))
             if action == "requeue" and exc.root_cause in (
                 ExceptionRootCause.MERGE_TREE_MISMATCH,
                 ExceptionRootCause.DEPENDENCY_INVALIDATED,
@@ -708,38 +685,68 @@ class ForgeCruiseEngine(Planning, Delivery, Merging):
             )
             self.repo.save_exception(resolved_exc)
 
-            new_limits = (
-                apply_budget_increment(run.budget_limits, budget_increment)
-                if budget_increment
-                else run.budget_limits
-            )
-
-            if run.state == RunState.BLOCKED:
-                if action == "requeue" and (
-                    evaluate_budget_limits(new_limits, run.budget_usage)
-                    or any(
-                        x.state == ExceptionState.OPEN
-                        for x in self.repo.list_exceptions(run_id=run.run_id)
-                    )
-                ):
-                    raise GateBlockedError("Unresolved conditions or insufficient budget")
-                target = RunState.CLOSED if action == "close" else RunState.QUEUED
-                run = self._transition_run(
-                    run,
-                    target,
-                    actor=actor.actor_id,
-                    cause=exception_id,
-                    substate="exception_resolved",
-                    bump_lease=True,
-                    updates={"budget_limits": new_limits},
-                    event_type="ExceptionResolved",
-                    event_data={
-                        "exception_id": exception_id,
-                        "action": action,
-                        "budget_increment": budget_increment,
-                    },
+            results = {}
+            primary = True
+            for rid in dict.fromkeys([exc.run_id, *exc.affected_run_ids]):
+                before = self.repo.get_run(rid)
+                results[rid] = self._apply_resolution(
+                    exc, before, actor, action, budget_increment, primary
                 )
-            return resolved_exc, run
+                if before.state == RunState.BLOCKED:
+                    primary = False
+            return resolved_exc, results[exc.run_id]
+
+    def _apply_resolution(self, exc, run, actor, action, budget_increment, primary):
+        exception_id = exc.exception_id
+        if run is None or run.project_id != exc.project_id:
+            raise NotFoundError("Affected run not found")
+
+        is_authorized = actor.role == ActorRole.ADMIN or (
+            run.solo_mode and actor.role in (ActorRole.SOLO, ActorRole.ADMIN)
+        )
+        if not is_authorized:
+            raise ForbiddenError(
+                f"Actor {actor.actor_id!r} with role {actor.role.value!r} cannot resolve "
+                f"exception {exception_id!r}",
+                details={"actor": actor.actor_id, "role": actor.role.value},
+            )
+        if run.state in TERMINAL_STATES:
+            return run
+        if run.remote_pending:
+            raise GateBlockedError("Remote reconciliation required")
+        run = self._settle_interrupted(run, actor.actor_id)
+        new_limits = (
+            apply_budget_increment(run.budget_limits, budget_increment)
+            if budget_increment
+            else run.budget_limits
+        )
+
+        if run.state == RunState.BLOCKED:
+            if action == "requeue" and (
+                evaluate_budget_limits(new_limits, run.budget_usage)
+                or any(
+                    x.state == ExceptionState.OPEN
+                    for x in self.repo.list_exceptions(run_id=run.run_id)
+                )
+            ):
+                raise GateBlockedError("Unresolved conditions or insufficient budget")
+            target = RunState.CLOSED if action == "close" else RunState.QUEUED
+            run = self._transition_run(
+                run,
+                target,
+                actor=actor.actor_id,
+                cause=exception_id,
+                substate="exception_resolved",
+                bump_lease=True,
+                updates={"budget_limits": new_limits},
+                event_type="ExceptionResolved" if primary else "ExceptionResolutionApplied",
+                event_data={
+                    "exception_id": exception_id,
+                    "action": action,
+                    "budget_increment": budget_increment,
+                },
+            )
+        return run
 
     def compute_harness_metrics(self, project_id: str | None = None) -> dict[str, Any]:
         from forgecruise.harness import metrics

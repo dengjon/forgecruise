@@ -845,8 +845,11 @@ class SQLiteRepository:
                 clauses.append("project_id = ?")
                 params.append(project_id)
             if run_id is not None:
-                clauses.append("run_id = ?")
-                params.append(run_id)
+                clauses.append(
+                    "(run_id = ? OR EXISTS (SELECT 1 FROM "
+                    "json_each(payload_json,'$.affected_run_ids') WHERE value=?))"
+                )
+                params.extend([run_id, run_id])
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = self._conn.execute(
                 f"SELECT payload_json FROM exceptions {where} ORDER BY created_at ASC",

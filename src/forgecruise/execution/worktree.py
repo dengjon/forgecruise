@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from forgecruise.canonical import sha256_bytes
-from forgecruise.errors import InfraError, ProtectedPathViolationError
+from forgecruise.errors import InfraError, PatchConflictError, ProtectedPathViolationError
 from forgecruise.invariants import normalize_repo_path, paths_overlap
 from forgecruise.models import Candidate, PlanRevision
 
@@ -110,7 +110,19 @@ class Tree:
         try:
             self.git("apply", "--cached", "--whitespace=nowarn", "-", data=patch)
         except InfraError as exc:
-            raise ProtectedPathViolationError("Patch conflicts with locked baseline") from exc
+            error = exc.__cause__
+            if not isinstance(error, subprocess.CalledProcessError):
+                raise
+            if error.returncode == 1 and any(
+                message in error.stderr
+                for message in (
+                    b"patch does not apply",
+                    b"already exists in index",
+                    b"does not exist in index",
+                )
+            ):
+                raise PatchConflictError("Patch conflicts with locked baseline") from exc
+            raise ProtectedPathViolationError("Invalid or unsafe patch") from exc
 
     def checkout(self) -> str:
         # Inspect index before placing a single file on disk. Never check out links.
@@ -172,7 +184,11 @@ class Tree:
     def candidate(self, candidate: Candidate, patch: bytes, rev: PlanRevision) -> list[str]:
         if sha256_bytes(patch) != candidate.patch_digest:
             raise ProtectedPathViolationError("Patch digest mismatch")
-        self.stage(patch)
+        try:
+            self.stage(patch)
+        except PatchConflictError as exc:
+            # This patch was generated on this exact base and must reproduce its tree.
+            raise ProtectedPathViolationError("Candidate cannot reproduce locked tree") from exc
         paths = self.changed(self.base)
         permitted(paths, rev)
         head = sha(candidate.head_sha)
