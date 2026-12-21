@@ -1,0 +1,71 @@
+type Tone = "neutral" | "blue" | "amber" | "emerald" | "rose";
+
+interface StatusBadgeProps {
+  value: string;
+  variant?: "status" | "kind" | "gate" | "severity" | "lesson";
+}
+
+const GATE_LABELS: Record<string, string> = {
+  spec_review_required: "Spec Review Required",
+  path_boundary_violation: "Path Boundary Violation",
+  circuit_breaker_tripped: "Circuit Breaker Tripped",
+  awaiting_pr_approval: "Awaiting PR Approval",
+};
+
+function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone {
+  const key = value.toLowerCase();
+
+  if (variant === "gate") {
+    if (key === "path_boundary_violation" || key === "circuit_breaker_tripped") {
+      return "rose";
+    }
+    return "amber";
+  }
+
+  if (variant === "severity") {
+    if (key === "blocker" || key === "high") return "rose";
+    if (key === "major" || key === "medium") return "amber";
+    return "neutral";
+  }
+
+  if (variant === "lesson") {
+    if (key === "active") return "emerald";
+    if (key === "candidate") return "amber";
+    return "neutral";
+  }
+
+  if (variant === "kind") {
+    if (key === "feat") return "blue";
+    if (key === "fix") return "amber";
+    if (key === "perf") return "emerald";
+    return "neutral";
+  }
+
+  if (["coding", "in_review", "verifying", "merging", "active", "running"].includes(key)) {
+    return "blue";
+  }
+  if (["needs_human", "review_required", "auto_fixing"].includes(key)) {
+    return "amber";
+  }
+  if (["merged", "passed", "ok"].includes(key)) {
+    return "emerald";
+  }
+  if (["failed", "aborted", "blocker"].includes(key)) {
+    return "rose";
+  }
+  return "neutral";
+}
+
+export function StatusBadge({ value, variant = "status" }: StatusBadgeProps) {
+  const tone = resolveTone(value, variant);
+  const label =
+    variant === "gate"
+      ? GATE_LABELS[value] ?? value.replaceAll("_", " ")
+      : value.replaceAll("_", " ");
+
+  return (
+    <span className={`fc-pill fc-pill-${tone} uppercase tracking-wider`}>
+      {label}
+    </span>
+  );
+}
