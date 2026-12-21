@@ -1,0 +1,311 @@
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  GitBranch,
+  GitPullRequest,
+  Search,
+} from "lucide-react";
+import { useMemo, useState } from "react";
+import type { SpecView } from "../api/client";
+import { CopyCommand } from "../components/CopyCommand";
+import { StatusBadge } from "../components/StatusBadge";
+
+interface BoardViewProps {
+  specs: SpecView[];
+  onSelectSpec: (specId: string) => void;
+  onOpenRun: (runId: string) => void;
+}
+
+interface LaneDefinition {
+  id: string;
+  title: string;
+  subtitle: string;
+  statuses: Set<string>;
+}
+
+const LANES: LaneDefinition[] = [
+  {
+    id: "draft",
+    title: "Draft & Gate",
+    subtitle: "Authoring & upfront spec review",
+    statuses: new Set(["draft", "review_required"]),
+  },
+  {
+    id: "ready",
+    title: "Ready",
+    subtitle: "Queued for autonomous dispatch",
+    statuses: new Set(["ready"]),
+  },
+  {
+    id: "active",
+    title: "Active",
+    subtitle: "Isolated worktree execution",
+    statuses: new Set(["active"]),
+  },
+  {
+    id: "needs_human",
+    title: "Needs You",
+    subtitle: "High-leverage human decision",
+    statuses: new Set(["needs_human"]),
+  },
+  {
+    id: "merged",
+    title: "Merged & Closed",
+    subtitle: "Archived contracts",
+    statuses: new Set(["merged", "closed"]),
+  },
+];
+
+export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
+  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [query, setQuery] = useState<string>("");
+
+  const needsYouSpecs = useMemo(
+    () => specs.filter((spec) => spec.active_gate != null),
+    [specs],
+  );
+
+  const filteredSpecs = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return specs.filter((spec) => {
+      if (kindFilter !== "all" && spec.kind !== kindFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        spec.id.toLowerCase().includes(q) ||
+        spec.title.toLowerCase().includes(q) ||
+        spec.target_branch.toLowerCase().includes(q)
+      );
+    });
+  }, [specs, kindFilter, query]);
+
+  return (
+    <div className="space-y-4">
+      {/* High-Signal Needs You Callout Banner */}
+      {needsYouSpecs.length > 0 && (
+        <section
+          aria-label="Needs You gates"
+          className="rounded-lg border border-[var(--fc-amber-border)] bg-[var(--fc-surface)] p-4"
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-[var(--fc-amber)]" />
+              <h2 className="m-0 text-sm font-semibold">
+                Needs You ({needsYouSpecs.length})
+              </h2>
+              <span className="text-xs text-[var(--fc-text-secondary)]">
+                High-leverage gates awaiting explicit CLI or PR action
+              </span>
+            </div>
+          </div>
+
+          <div className="grid gap-2.5 md:grid-cols-2">
+            {needsYouSpecs.map((item) => (
+              <div
+                key={item.id}
+                className="fc-panel flex flex-col justify-between gap-2.5 p-3"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onSelectSpec(item.id)}
+                        className="fc-mono cursor-pointer border-0 bg-transparent p-0 text-xs font-semibold text-[var(--fc-text)] underline-offset-2 hover:underline"
+                      >
+                        {item.id}
+                      </button>
+                      {item.active_gate ? (
+                        <StatusBadge value={item.active_gate} variant="gate" />
+                      ) : null}
+                    </div>
+                    {item.latest_run_id ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenRun(item.latest_run_id!)}
+                        className="fc-btn !px-2 !py-0.5 fc-mono !text-[11px]"
+                      >
+                        {item.latest_run_id}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="text-xs font-medium">{item.title}</div>
+                  {item.gate_reason ? (
+                    <div className="text-xs text-[var(--fc-text-secondary)]">
+                      {item.gate_reason}
+                    </div>
+                  ) : null}
+                </div>
+
+                {item.suggested_cli ? (
+                  <CopyCommand command={item.suggested_cli} compact />
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Filter & Search Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5" role="group" aria-label="Filter by kind">
+          {["all", "feat", "fix", "refactor", "perf"].map((kind) => {
+            const active = kindFilter === kind;
+            return (
+              <button
+                key={kind}
+                type="button"
+                onClick={() => setKindFilter(kind)}
+                className={`fc-btn !px-2.5 !py-1 uppercase !text-[11px] ${
+                  active
+                    ? "!border-[var(--fc-border-strong)] !bg-[var(--fc-surface-muted)] font-semibold"
+                    : "opacity-80"
+                }`}
+              >
+                {kind}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="fc-panel flex items-center gap-2 px-2.5 py-1">
+          <Search className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter specs by ID, title, or branch..."
+            aria-label="Search specs"
+            className="w-56 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
+          />
+        </div>
+      </div>
+
+      {/* 5-Column Spec Flow Lanes */}
+      <div className="grid gap-3 lg:grid-cols-5">
+        {LANES.map((lane) => {
+          const laneSpecs = filteredSpecs.filter((spec) =>
+            lane.statuses.has(spec.status),
+          );
+          return (
+            <section
+              key={lane.id}
+              aria-label={`Lane ${lane.title}`}
+              className="fc-panel flex min-h-[340px] flex-col"
+            >
+              <header className="fc-hairline-b flex items-center justify-between px-3 py-2.5">
+                <div>
+                  <div className="text-xs font-semibold">{lane.title}</div>
+                  <div className="text-[11px] text-[var(--fc-text-muted)]">
+                    {lane.subtitle}
+                  </div>
+                </div>
+                <span className="fc-pill fc-pill-neutral fc-mono">
+                  {laneSpecs.length}
+                </span>
+              </header>
+
+              <div className="flex-1 space-y-2.5 p-2.5">
+                {laneSpecs.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-[var(--fc-text-muted)]">
+                    No specs
+                  </div>
+                ) : (
+                  laneSpecs.map((spec) => (
+                    <article
+                      key={spec.id}
+                      onClick={() => onSelectSpec(spec.id)}
+                      className="fc-panel cursor-pointer space-y-2 p-2.5 transition-colors hover:border-[var(--fc-border-strong)]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="fc-mono text-xs font-semibold">
+                          {spec.id}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <StatusBadge value={spec.kind} variant="kind" />
+                          {spec.latest_run_phase && spec.status === "active" ? (
+                            <StatusBadge value={spec.latest_run_phase} />
+                          ) : (
+                            <StatusBadge value={spec.status} />
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="text-xs font-medium leading-snug">
+                        {spec.title}
+                      </div>
+
+                      {spec.active_gate ? (
+                        <div>
+                          <StatusBadge value={spec.active_gate} variant="gate" />
+                        </div>
+                      ) : null}
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fc-text-muted)]">
+                        <span className="fc-mono inline-flex items-center gap-1">
+                          <GitBranch className="h-3 w-3" />
+                          {spec.target_branch}
+                        </span>
+                        {spec.pr_number ? (
+                          <span className="fc-mono inline-flex items-center gap-1">
+                            <GitPullRequest className="h-3 w-3" />#{spec.pr_number}
+                          </span>
+                        ) : null}
+                        {(spec.autofix_round ?? 0) > 0 ? (
+                          <span className="fc-mono text-[var(--fc-amber)]">
+                            fix r{spec.autofix_round}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {/* Inline Dependency Navigation Pills */}
+                      {((spec.depends_on && spec.depends_on.length > 0) ||
+                        (spec.dependents && spec.dependents.length > 0)) && (
+                        <div className="fc-hairline-t flex flex-wrap gap-1 pt-2">
+                          {spec.depends_on?.map((depId) => (
+                            <button
+                              key={`up-${depId}`}
+                              type="button"
+                              aria-label={`Open upstream dependency ${depId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectSpec(depId);
+                              }}
+                              className="fc-btn !px-1.5 !py-0.5 fc-mono !text-[10px]"
+                              title={`Depends on ${depId}`}
+                            >
+                              <ArrowUpRight className="h-2.5 w-2.5 opacity-70" />
+                              <span>{depId}</span>
+                            </button>
+                          ))}
+                          {spec.dependents?.map((childId) => (
+                            <button
+                              key={`down-${childId}`}
+                              type="button"
+                              aria-label={`Open downstream dependent ${childId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectSpec(childId);
+                              }}
+                              className="fc-btn !px-1.5 !py-0.5 fc-mono !text-[10px]"
+                              title={`Blocks ${childId}`}
+                            >
+                              <ArrowDownRight className="h-2.5 w-2.5 opacity-70" />
+                              <span>{childId}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  ))
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
