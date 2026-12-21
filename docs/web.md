@@ -24,6 +24,23 @@ cd ..
 
 ## 开发与验证
 
+如需快速实时查看前端修改效果或一键构建预览，可在仓库根目录运行内置预览工具 [tools/web_preview.py](../tools/web_preview.py)（需要 Node.js 22 和已安装的 `.venv`）：
+
+```sh
+# 实时热更新模式（默认）：启动临时模拟控制面（8787）+ Vite 开发代理（5173），并预置三视图示例数据
+python tools/web_preview.py
+
+# 构建并预览生产产物：执行 npm run build 生成 web/dist，再由 FastAPI 单端口（8787）托管
+python tools/web_preview.py --mode build
+```
+
+工具仅绑定 `127.0.0.1`，退出时自动清理临时状态目录，并在终端输出 `bob`（管理员/验收人）与 `alice`（工程师/提交人）的个人令牌。常用参数：
+
+- `--seed empty`：启动空白模拟实例，不预置示例数据。
+- `--state-dir /path/to/state`：挂载仓库外已初始化的实例（保留状态、不预置数据）。
+- `--port` / `--api-port`：自定义预览端口和后端 API 端口。
+- `--install` / `--skip-build` / `--poll` / `--open`：缺失依赖时自动 `npm ci`、跳过重复构建、强制轮询监听文件（Linux `inotify` 满时也会自动启用）或就绪后自动打开浏览器。
+
 在已激活的 Python 虚拟环境中切换至 `web/`。后端模型变化后运行 `npm run generate`，检查并保留更新后的 `src/schema.d.ts`。该命令读取 FastAPI OpenAPI 组件，为仅声明字典返回类型的路由补充 Pydantic 响应模型。组合响应由 `src/types.ts` 描述。
 
 ```sh
