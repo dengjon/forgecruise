@@ -163,9 +163,11 @@ def test_zero_workstation_paths_or_secrets_in_tracked_files() -> None:
     )
     home_prefix = "/" + "home" + "/"
 
+    assert not (REPO_ROOT / "draft").exists(), "Temporary draft/ directory must be removed"
+
     for rel_line in proc.stdout.splitlines():
         rel_str = rel_line.strip()
-        if not rel_str or rel_str.startswith("draft/"):
+        if not rel_str:
             continue
         file_path = REPO_ROOT / rel_str
         if not file_path.is_file():
