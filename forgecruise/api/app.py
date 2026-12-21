@@ -15,7 +15,11 @@ from pydantic import BaseModel, ConfigDict
 from forgecruise import __version__
 from forgecruise.config import (
     ProjectConfig,
+    WorkspaceContext,
+    WorkspaceMode,
     load_config,
+    load_workspace_project_context,
+    resolve_workspace,
     runtime_db_path,
     save_config,
     specs_root_path,
@@ -65,31 +69,45 @@ def _format_sse(event: RuntimeEvent) -> str:
 
 
 def create_app(
-    repo_root: Path,
+    repo_root: Path | WorkspaceContext,
     *,
     store: RuntimeStore | None = None,
     web_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Create the strictly read-only ForgeCruise FastAPI application."""
-    config = load_config(repo_root)
-    specs_root = specs_root_path(repo_root, config)
-    spec_store = FilesystemSpecStore(specs_root, repo_root=repo_root)
-    lesson_store = FilesystemLessonStore(specs_root / "lessons")
+    if isinstance(repo_root, WorkspaceContext):
+        ctx = repo_root
+    else:
+        ctx = resolve_workspace(repo_root, explicit_path=True)
+
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
     owns_store = store is None
-    runtime = store if store is not None else RuntimeStore(runtime_db_path(repo_root))
+    runtime = store if store is not None else RuntimeStore(ctx.runtime_db)
+    cli_flag = ctx.cli_project_flag
+
+    def _reload_config() -> ProjectConfig:
+        if ctx.mode == WorkspaceMode.MULTI_PROJECT and ctx.project_id:
+            return load_workspace_project_context(
+                ctx.workspace_root,
+                ctx.project_id,
+                repo_override=None if ctx.is_managed_checkout else ctx.target_repo,
+            ).config
+        return load_config(ctx.control_root)
 
     app = FastAPI(
         title="ForgeCruise Engineering Console API",
         version=__version__,
         description="Read-only telemetry, Spec board, Run timeline, Harness advisor, and SSE.",
     )
-    app.state.repo_root = repo_root
+    app.state.repo_root = ctx.target_repo
+    app.state.workspace_context = ctx
     app.state.runtime_store = runtime
     app.state.owns_store = owns_store
 
     @app.get("/api/health", response_model=HealthResponse, operation_id="getHealth")
     def get_health() -> HealthResponse:
-        cfg = load_config(repo_root)
+        cfg = _reload_config()
         return HealthResponse(
             status="ok",
             version=__version__,
@@ -98,10 +116,10 @@ def create_app(
 
     @app.get("/api/overview", response_model=OverviewResponse, operation_id="getOverview")
     def get_overview() -> OverviewResponse:
-        cfg = load_config(repo_root)
+        cfg = _reload_config()
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        views = runtime.build_spec_views(specs)
+        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
 
         counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
         for view in views:
@@ -113,6 +131,8 @@ def create_app(
 
         return OverviewResponse(
             project_name=cfg.project_name,
+            workspace_mode=ctx.mode.value,
+            repo_url=cfg.repo_url,
             default_branch=cfg.default_branch,
             protected_branches=cfg.protected_branches,
             protected_paths=cfg.protected_paths,
@@ -131,13 +151,13 @@ def create_app(
     def list_specs() -> list[SpecView]:
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        return runtime.build_spec_views(specs)
+        return runtime.build_spec_views(specs, cli_project_flag=cli_flag)
 
     @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
     def get_spec(spec_id: str) -> SpecView:
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        views = runtime.build_spec_views(specs)
+        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
         target = spec_id.strip().upper()
         for view in views:
             if view.id == target:
@@ -167,7 +187,12 @@ def create_app(
         runs = runtime.list_runs()
         findings = runtime.list_all_findings()
         lessons = lesson_store.list_lessons()
-        return build_harness_snapshot(runs=runs, findings=findings, lessons=lessons)
+        return build_harness_snapshot(
+            runs=runs,
+            findings=findings,
+            lessons=lessons,
+            cli_project_flag=cli_flag,
+        )
 
     @app.get("/api/events", operation_id="streamEvents")
     async def stream_events(

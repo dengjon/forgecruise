@@ -96,7 +96,7 @@ forgecruise serve --demo-workspace
 
 Open `http://127.0.0.1:8787` to inspect **Board**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
 
-### Run Inside Your Own Repository
+### Run Inside Your Own Repository (Single-Repo Mode)
 
 ```bash
 forgecruise init
@@ -107,6 +107,20 @@ forgecruise run once --spec FIX-001
 forgecruise pr approve FIX-001
 forgecruise harness diagnose
 ```
+
+### Run From a Dedicated Multi-Repo Control Plane (Out-of-Repo Mode)
+
+To keep target repositories 100% free of operational specs and deployment configs, initialize a dedicated control-plane repository (for example, `engineering-specs`):
+
+```bash
+forgecruise workspace init
+forgecruise project add my-service --repo-url https://github.com/org/my-service.git --sync
+forgecruise spec new fix tighten-timeout-handling -p my-service --allowed-path app/
+forgecruise spec ready FIX-001 -p my-service
+forgecruise run once -p my-service --spec FIX-001
+```
+
+Optionally export `FORGECRUISE_WORKSPACE=/path/to/engineering-specs` so running `forgecruise` inside any pure target clone auto-matches its project by `git remote origin`.
 
 ---
 

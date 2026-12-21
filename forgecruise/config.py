@@ -1,9 +1,12 @@
-"""Project configuration schema and filesystem loader for `.forgecruise/config.yaml`."""
+"""Project and multi-project workspace configuration loader for ForgeCruise."""
 
 from __future__ import annotations
 
 import fnmatch
 import os
+import re
+import shutil
+import subprocess
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
@@ -15,13 +18,33 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
 ENV_ANTIGRAVITY_MODEL = "FORGECRUISE_ANTIGRAVITY_MODEL"
+ENV_WORKSPACE = "FORGECRUISE_WORKSPACE"
+ENV_PROJECT = "FORGECRUISE_PROJECT"
+ENV_REPO_PATH = "FORGECRUISE_REPO_PATH"
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
 ENV_GITHUB_APP_PRIVATE_KEY_PATH = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH"
 
+DEFAULT_USER_WORKSPACE_FILE = "~/.config/forgecruise/workspace"
+
+PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+_SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
+    {
+        "protected_branches",
+        "protected_paths",
+        "max_concurrent_runs",
+        "max_autofix_rounds",
+        "runner",
+        "host",
+        "antigravity_model",
+        "github_app",
+    }
+)
+
 
 class ConfigError(RuntimeError):
-    """Raised when `.forgecruise/config.yaml` is missing or invalid."""
+    """Raised when ForgeCruise workspace or project configuration is missing or invalid."""
 
 
 class RunnerKind(StrEnum):
@@ -37,6 +60,13 @@ class HostKind(StrEnum):
 
     LOCAL = "local"
     GITHUB = "github"
+
+
+class WorkspaceMode(StrEnum):
+    """Operating mode resolved for a ForgeCruise invocation."""
+
+    SINGLE_REPO = "single_repo"
+    MULTI_PROJECT = "multi_project"
 
 
 class GitHubAppConfig(BaseModel):
@@ -84,18 +114,75 @@ def _normalize_rel_prefix(raw: str) -> str:
     return cleaned
 
 
+def validate_project_id(raw: str) -> str:
+    """Validate and normalize a multi-project workspace identifier (`forgecruise`, `api-core`)."""
+    cleaned = raw.strip().lower()
+    if not cleaned or not PROJECT_ID_PATTERN.match(cleaned):
+        raise ConfigError(
+            f"Invalid project ID {raw!r}; expected lowercase letters, digits, '-' or '_'"
+        )
+    return cleaned
+
+
+def normalize_git_url(raw: str) -> str:
+    """Normalize HTTPS/SSH Git remote URLs to a canonical `<host>/<owner>/<repo>` key."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+
+    # SCP-like syntax: git@github.com:org/repo.git
+    scp_match = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$", cleaned)
+    if scp_match and "://" not in cleaned:
+        host, path_part = scp_match.group(1), scp_match.group(2)
+        norm_path = path_part.strip("/").removesuffix(".git")
+        return f"{host.lower()}/{norm_path.lower()}"
+
+    # Standard URL syntax: https://..., ssh://git@..., file:///...
+    scheme_match = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/\s]+@)?([^/\s]+)/(.+)$", cleaned)
+    if scheme_match:
+        host, path_part = scheme_match.group(1), scheme_match.group(2)
+        norm_path = path_part.strip("/").removesuffix(".git")
+        return f"{host.lower()}/{norm_path.lower()}"
+
+    # Local filesystem path fallback
+    try:
+        resolved = Path(cleaned).expanduser().resolve().as_posix().rstrip("/")
+    except OSError:
+        resolved = cleaned.rstrip("/")
+    return resolved.removesuffix(".git").lower()
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    parts = [int(seg) for seg in re.findall(r"\d+", raw)]
+    return tuple(parts) if parts else (0,)
+
+
+def is_engine_version_compatible(current: str, minimum: str) -> bool:
+    """Return True when `current` engine version is >= `minimum`."""
+    cur_t = _parse_version_tuple(current)
+    min_t = _parse_version_tuple(minimum)
+    width = max(len(cur_t), len(min_t))
+    padded_cur = cur_t + (0,) * (width - len(cur_t))
+    padded_min = min_t + (0,) * (width - len(min_t))
+    return padded_cur >= padded_min
+
+
 class ProjectConfig(BaseModel):
-    """Canonical project-level configuration stored at `.forgecruise/config.yaml`."""
+    """Canonical project-level configuration (single-repo or per-project in a workspace)."""
 
     model_config = ConfigDict(extra="forbid")
 
     project_name: str = Field(default="forgecruise", min_length=1)
+    repo_url: str | None = None
+    repo_path: str | None = None
     default_branch: str = Field(default="main", min_length=1)
     protected_branches: list[str] = Field(default_factory=lambda: ["main", "master", "release/*"])
     protected_paths: list[str] = Field(
         default_factory=lambda: ["tests/", ".github/", ".forgecruise/"]
     )
+    setup_cmd: str | None = None
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
+    prepend_worktree_pythonpath: bool = Field(default=False)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     spec_dir: str = Field(default="specs", min_length=1)
@@ -114,14 +201,135 @@ class ProjectConfig(BaseModel):
     def _validate_spec_dir(cls, value: str) -> str:
         return _normalize_rel_prefix(value).rstrip("/")
 
+    @field_validator("repo_url", "repo_path", "setup_cmd")
+    @classmethod
+    def _strip_optional_str(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
     def is_protected_branch(self, branch: str) -> bool:
         """Return True if `branch` matches any configured protected branch pattern."""
         return any(fnmatch.fnmatchcase(branch, pattern) for pattern in self.protected_branches)
 
 
+class WorkspaceConfig(BaseModel):
+    """Top-level shared configuration stored at `.forgecruise/workspace.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    projects_dir: str = Field(default="projects", min_length=1)
+    min_engine_version: str | None = None
+    protected_branches: list[str] = Field(default_factory=lambda: ["main", "master", "release/*"])
+    protected_paths: list[str] = Field(
+        default_factory=lambda: ["tests/", ".github/", ".forgecruise/"]
+    )
+    max_concurrent_runs: int = Field(default=2, ge=1, le=32)
+    max_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    runner: RunnerKind = Field(default=RunnerKind.MOCK)
+    host: HostKind = Field(default=HostKind.LOCAL)
+    antigravity_model: str | None = None
+    github_app: GitHubAppConfig | None = None
+
+    @field_validator("projects_dir")
+    @classmethod
+    def _validate_projects_dir(cls, value: str) -> str:
+        return _normalize_rel_prefix(value).rstrip("/")
+
+    @field_validator("protected_paths")
+    @classmethod
+    def _validate_protected_paths(cls, values: list[str]) -> list[str]:
+        return [_normalize_rel_prefix(item) for item in values]
+
+    @field_validator("min_engine_version")
+    @classmethod
+    def _strip_min_version(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class LocalProjectOverride(BaseModel):
+    """Machine-local per-project override entry in `.forgecruise/local.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repo_path: str | None = None
+    setup_cmd: str | None = None
+    default_verify_cmd: str | None = None
+    runner: RunnerKind | None = None
+    host: HostKind | None = None
+    antigravity_model: str | None = None
+
+    @field_validator("repo_path", "setup_cmd", "default_verify_cmd", "antigravity_model")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class LocalOverridesConfig(BaseModel):
+    """Gitignored per-machine override file stored at `.forgecruise/local.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runner: RunnerKind | None = None
+    host: HostKind | None = None
+    antigravity_model: str | None = None
+    github_app: GitHubAppConfig | None = None
+    projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
+
+
+class WorkspaceContext(BaseModel):
+    """Fully resolved runtime paths and effective config for a single- or multi-project run."""
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    mode: WorkspaceMode
+    workspace_root: Path
+    control_root: Path
+    project_id: str | None = None
+    config: ProjectConfig
+    workspace_config: WorkspaceConfig | None = None
+    specs_root: Path
+    lessons_dir: Path
+    state_dir: Path
+    runtime_db: Path
+    worktrees_dir: Path
+    managed_repo_dir: Path | None = None
+    target_repo: Path
+    is_managed_checkout: bool = False
+
+    @property
+    def cli_project_flag(self) -> str:
+        """Return `' --project <id>'` in multi-project mode, or empty string in single-repo."""
+        if self.mode == WorkspaceMode.MULTI_PROJECT and self.project_id:
+            return f" --project {self.project_id}"
+        return ""
+
+
+# ----------------------------------------------------------------------
+# Canonical Filesystem Path Helpers
+# ----------------------------------------------------------------------
+
+
 def config_file_path(repo_root: Path) -> Path:
-    """Return `.forgecruise/config.yaml` under `repo_root`."""
+    """Return `.forgecruise/config.yaml` under `repo_root` (single-repo mode)."""
     return repo_root / ".forgecruise" / "config.yaml"
+
+
+def workspace_config_path(workspace_root: Path) -> Path:
+    """Return `.forgecruise/workspace.yaml` under `workspace_root` (multi-project mode)."""
+    return workspace_root / ".forgecruise" / "workspace.yaml"
+
+
+def local_overrides_path(workspace_root: Path) -> Path:
+    """Return gitignored `.forgecruise/local.yaml` under `workspace_root`."""
+    return workspace_root / ".forgecruise" / "local.yaml"
 
 
 def state_dir_path(repo_root: Path) -> Path:
@@ -130,18 +338,63 @@ def state_dir_path(repo_root: Path) -> Path:
 
 
 def runtime_db_path(repo_root: Path) -> Path:
-    """Return SQLite WAL runtime database file path."""
+    """Return SQLite WAL runtime database file path for single-repo mode."""
     return state_dir_path(repo_root) / "runtime.db"
 
 
 def worktrees_dir_path(repo_root: Path) -> Path:
-    """Return directory containing isolated per-run Git worktrees."""
+    """Return directory containing isolated per-run Git worktrees (single-repo mode)."""
     return state_dir_path(repo_root) / "worktrees"
 
 
 def specs_root_path(repo_root: Path, config: ProjectConfig) -> Path:
     """Return root directory containing `active/`, `archive/`, and `lessons/`."""
     return repo_root / config.spec_dir
+
+
+def project_dir_path(workspace_root: Path, workspace_cfg: WorkspaceConfig, project_id: str) -> Path:
+    """Return `projects/<project_id>` directory inside a multi-project workspace."""
+    clean_id = validate_project_id(project_id)
+    return workspace_root / workspace_cfg.projects_dir / clean_id
+
+
+def project_config_path(project_dir: Path) -> Path:
+    """Return `config.yaml` inside a workspace project directory."""
+    return project_dir / "config.yaml"
+
+
+def project_state_dir(workspace_root: Path, project_id: str) -> Path:
+    """Return gitignored runtime state directory for one project in a multi-project workspace."""
+    clean_id = validate_project_id(project_id)
+    return state_dir_path(workspace_root) / "projects" / clean_id
+
+
+def managed_repo_path(workspace_root: Path, project_id: str) -> Path:
+    """Return gitignored managed Git clone directory for one project."""
+    clean_id = validate_project_id(project_id)
+    return state_dir_path(workspace_root) / "repos" / clean_id
+
+
+# ----------------------------------------------------------------------
+# YAML Reading / Writing Helpers
+# ----------------------------------------------------------------------
+
+
+def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, Any]:
+    if not file_path.is_file():
+        if required:
+            raise ConfigError(f"Configuration file not found at {file_path}.")
+        return {}
+    try:
+        raw_data: Any = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in {file_path}: {exc}") from exc
+
+    if raw_data is None:
+        return {}
+    if not isinstance(raw_data, dict):
+        raise ConfigError(f"Expected YAML mapping in {file_path}, got {type(raw_data).__name__}")
+    return dict(raw_data)
 
 
 def apply_env_overrides(
@@ -174,6 +427,10 @@ def apply_env_overrides(
     if raw_model:
         updates["antigravity_model"] = raw_model
 
+    raw_repo_path = source.get(ENV_REPO_PATH, "").strip()
+    if raw_repo_path:
+        updates["repo_path"] = raw_repo_path
+
     if not updates:
         return config
     return config.model_copy(update=updates)
@@ -185,22 +442,13 @@ def load_config(
     apply_overrides: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> ProjectConfig:
-    """Load and validate `.forgecruise/config.yaml` from `repo_root`."""
+    """Load and validate `.forgecruise/config.yaml` from `repo_root` (single-repo mode)."""
     cfg_path = config_file_path(repo_root)
     if not cfg_path.is_file():
         raise ConfigError(
             f"Configuration file not found at {cfg_path}. Run `forgecruise init` first."
         )
-    try:
-        raw_data: Any = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"Invalid YAML in {cfg_path}: {exc}") from exc
-
-    if raw_data is None:
-        raw_data = {}
-    if not isinstance(raw_data, dict):
-        raise ConfigError(f"Expected YAML mapping in {cfg_path}, got {type(raw_data).__name__}")
-
+    raw_data = _read_yaml_mapping(cfg_path, required=True)
     try:
         loaded = ProjectConfig.model_validate(raw_data)
     except ValidationError as exc:
@@ -218,3 +466,441 @@ def save_config(repo_root: Path, config: ProjectConfig) -> Path:
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path
+
+
+def load_workspace_config(workspace_root: Path) -> WorkspaceConfig:
+    """Load and validate `.forgecruise/workspace.yaml` from `workspace_root`."""
+    ws_path = workspace_config_path(workspace_root)
+    if not ws_path.is_file():
+        raise ConfigError(
+            f"Workspace configuration not found at {ws_path}. "
+            "Run `forgecruise workspace init` first."
+        )
+    raw_data = _read_yaml_mapping(ws_path, required=True)
+    try:
+        return WorkspaceConfig.model_validate(raw_data)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid workspace configuration in {ws_path}: {exc}") from exc
+
+
+def save_workspace_config(workspace_root: Path, config: WorkspaceConfig) -> Path:
+    """Write `config` to `.forgecruise/workspace.yaml` and ensure state/projects dirs exist."""
+    ws_path = workspace_config_path(workspace_root)
+    ws_path.parent.mkdir(parents=True, exist_ok=True)
+    state_dir_path(workspace_root).mkdir(parents=True, exist_ok=True)
+    (workspace_root / config.projects_dir).mkdir(parents=True, exist_ok=True)
+    payload = config.model_dump(mode="json", exclude_none=True)
+    rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    ws_path.write_text(rendered, encoding="utf-8")
+    return ws_path
+
+
+def load_local_overrides(workspace_root: Path) -> LocalOverridesConfig:
+    """Load optional gitignored `.forgecruise/local.yaml` overrides."""
+    local_path = local_overrides_path(workspace_root)
+    if not local_path.is_file():
+        return LocalOverridesConfig()
+    raw_data = _read_yaml_mapping(local_path, required=False)
+    try:
+        return LocalOverridesConfig.model_validate(raw_data)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid local override file in {local_path}: {exc}") from exc
+
+
+def save_project_config(project_dir: Path, config: ProjectConfig) -> Path:
+    """Write a project's `config.yaml` inside `project_dir` (omitting `None` fields)."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = project_config_path(project_dir)
+    payload = config.model_dump(mode="json", exclude_none=True)
+    rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    cfg_path.write_text(rendered, encoding="utf-8")
+    return cfg_path
+
+
+def list_workspace_projects(workspace_root: Path) -> list[str]:
+    """Return sorted project IDs registered under `workspace_root / projects_dir`."""
+    ws_cfg = load_workspace_config(workspace_root)
+    projects_root = workspace_root / ws_cfg.projects_dir
+    if not projects_root.is_dir():
+        return []
+    found: list[str] = []
+    for entry in sorted(projects_root.iterdir(), key=lambda p: p.name):
+        if (
+            entry.is_dir()
+            and not entry.name.startswith(".")
+            and project_config_path(entry).is_file()
+        ):
+            found.append(entry.name)
+    return found
+
+
+# ----------------------------------------------------------------------
+# Workspace Discovery & Multi-Layer Resolution
+# ----------------------------------------------------------------------
+
+
+def find_workspace_root(start_path: Path) -> Path | None:
+    """Walk `start_path` and its parents to find `.forgecruise/workspace.yaml`."""
+    current = start_path.resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if workspace_config_path(candidate).is_file():
+            return candidate
+    return None
+
+
+def find_single_repo_root(start_path: Path) -> Path | None:
+    """Walk `start_path` and its parents to find `.forgecruise/config.yaml`."""
+    current = start_path.resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        if config_file_path(candidate).is_file():
+            return candidate
+    return None
+
+
+def read_default_workspace_hint(
+    *,
+    env: Mapping[str, str] | None = None,
+    user_file: Path | None = None,
+) -> Path | None:
+    """Read machine-local default workspace path from env or user config file."""
+    source = os.environ if env is None else env
+    raw_env = source.get(ENV_WORKSPACE, "").strip()
+    if raw_env:
+        return Path(raw_env).expanduser().resolve()
+
+    hint_file = (
+        user_file if user_file is not None else Path(DEFAULT_USER_WORKSPACE_FILE).expanduser()
+    )
+    if hint_file.is_file():
+        for line in hint_file.read_text(encoding="utf-8").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("#"):
+                return Path(cleaned).expanduser().resolve()
+    return None
+
+
+def _read_origin_from_git_config(start_path: Path) -> str | None:
+    current = start_path.resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        git_entry = candidate / ".git"
+        git_cfg: Path | None = None
+        if git_entry.is_dir():
+            git_cfg = git_entry / "config"
+        elif git_entry.is_file():
+            text = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if text.startswith("gitdir:"):
+                gitdir = Path(text.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (candidate / gitdir).resolve()
+                # Worktree gitdir points to .git/worktrees/<name>; common dir has config
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    common = Path(commondir_file.read_text(encoding="utf-8").strip())
+                    if not common.is_absolute():
+                        common = (gitdir / common).resolve()
+                    git_cfg = common / "config"
+                else:
+                    git_cfg = gitdir / "config"
+        if git_cfg is not None and git_cfg.is_file():
+            in_origin = False
+            for raw_line in git_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    in_origin = line.lower() == '[remote "origin"]'
+                    continue
+                if in_origin and line.lower().startswith("url"):
+                    _, _, value = line.partition("=")
+                    url = value.strip()
+                    if url:
+                        return url
+            return None
+    return None
+
+
+def detect_git_origin_url(start_path: Path) -> str | None:
+    """Return `origin` remote URL for the Git repo containing `start_path`, or None."""
+    # Try parsing .git/config directly first (zero subprocess overhead & sandbox-safe)
+    from_file = _read_origin_from_git_config(start_path)
+    if from_file:
+        return from_file
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    cwd = start_path.resolve()
+    if cwd.is_file():
+        cwd = cwd.parent
+    if not cwd.is_dir():
+        return None
+    proc = subprocess.run(
+        [git_bin, "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+def _infer_project_from_subdir(
+    start_path: Path, workspace_root: Path, workspace_cfg: WorkspaceConfig
+) -> str | None:
+    projects_root = (workspace_root / workspace_cfg.projects_dir).resolve()
+    resolved_start = start_path.resolve()
+    if resolved_start.is_file():
+        resolved_start = resolved_start.parent
+    try:
+        rel = resolved_start.relative_to(projects_root)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    candidate = rel.parts[0]
+    if project_config_path(projects_root / candidate).is_file():
+        return candidate
+    return None
+
+
+def _match_project_by_origin(workspace_root: Path, origin_url: str) -> str | None:
+    target_key = normalize_git_url(origin_url)
+    if not target_key:
+        return None
+    ws_cfg = load_workspace_config(workspace_root)
+    matches: list[str] = []
+    for proj_id in list_workspace_projects(workspace_root):
+        proj_dir = project_dir_path(workspace_root, ws_cfg, proj_id)
+        raw = _read_yaml_mapping(project_config_path(proj_dir), required=False)
+        raw_url = raw.get("repo_url")
+        if isinstance(raw_url, str) and normalize_git_url(raw_url) == target_key:
+            matches.append(proj_id)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _resolve_path_entry(raw_path: str, *, anchor: Path) -> Path:
+    expanded = Path(raw_path).expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve()
+    return (anchor / expanded).resolve()
+
+
+def load_workspace_project_context(
+    workspace_root: Path,
+    project_id: str,
+    *,
+    repo_override: Path | None = None,
+    apply_overrides: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> WorkspaceContext:
+    """Resolve merged config and runtime paths for `project_id` inside `workspace_root`."""
+    ws_root = workspace_root.resolve()
+    ws_cfg = load_workspace_config(ws_root)
+    clean_id = validate_project_id(project_id)
+    proj_dir = project_dir_path(ws_root, ws_cfg, clean_id)
+    proj_cfg_file = project_config_path(proj_dir)
+    if not proj_cfg_file.is_file():
+        available = list_workspace_projects(ws_root)
+        hint = f" Available projects: {', '.join(available)}." if available else ""
+        raise ConfigError(f"Project {clean_id!r} not found at {proj_cfg_file}.{hint}")
+
+    # Layer 1: workspace shared defaults
+    merged: dict[str, Any] = {
+        key: value
+        for key, value in ws_cfg.model_dump(mode="python").items()
+        if key in _SHARED_WORKSPACE_FIELDS
+    }
+    merged["project_name"] = clean_id
+
+    # Layer 2: per-project config.yaml
+    proj_raw = _read_yaml_mapping(proj_cfg_file, required=True)
+    merged.update(proj_raw)
+    repo_path_anchor = proj_dir
+
+    # Layer 3: optional gitignored .forgecruise/local.yaml
+    if apply_overrides:
+        local_cfg = load_local_overrides(ws_root)
+        for global_key in ("runner", "host", "antigravity_model", "github_app"):
+            val = getattr(local_cfg, global_key)
+            if val is not None:
+                merged[global_key] = val
+        proj_local = local_cfg.projects.get(clean_id)
+        if proj_local is not None:
+            for field_name in (
+                "repo_path",
+                "setup_cmd",
+                "default_verify_cmd",
+                "runner",
+                "host",
+                "antigravity_model",
+            ):
+                val = getattr(proj_local, field_name)
+                if val is not None:
+                    merged[field_name] = val
+                    if field_name == "repo_path":
+                        repo_path_anchor = ws_root
+
+    try:
+        effective = ProjectConfig.model_validate(merged)
+    except ValidationError as exc:
+        raise ConfigError(
+            f"Invalid merged configuration for project {clean_id!r} ({proj_cfg_file}): {exc}"
+        ) from exc
+
+    # Layer 4: environment variable overrides
+    source_env = os.environ if env is None else env
+    env_repo_raw = source_env.get(ENV_REPO_PATH, "").strip() if apply_overrides else ""
+    if apply_overrides:
+        effective = apply_env_overrides(effective, env=source_env)
+
+    # Resolve target_repo and managed checkout mode
+    m_repo_dir = managed_repo_path(ws_root, clean_id) if effective.repo_url else None
+    if repo_override is not None:
+        target_repo = repo_override.expanduser().resolve()
+        is_managed = False
+    elif env_repo_raw:
+        target_repo = Path(env_repo_raw).expanduser().resolve()
+        is_managed = False
+    elif effective.repo_path:
+        target_repo = _resolve_path_entry(effective.repo_path, anchor=repo_path_anchor)
+        is_managed = False
+    elif m_repo_dir is not None:
+        target_repo = m_repo_dir
+        is_managed = True
+    else:
+        raise ConfigError(
+            f"Project {clean_id!r} in {proj_cfg_file} must set `repo_url` or `repo_path`."
+        )
+
+    specs_root = specs_root_path(proj_dir, effective)
+    p_state = project_state_dir(ws_root, clean_id)
+    return WorkspaceContext(
+        mode=WorkspaceMode.MULTI_PROJECT,
+        workspace_root=ws_root,
+        control_root=proj_dir,
+        project_id=clean_id,
+        config=effective,
+        workspace_config=ws_cfg,
+        specs_root=specs_root,
+        lessons_dir=specs_root / "lessons",
+        state_dir=p_state,
+        runtime_db=p_state / "runtime.db",
+        worktrees_dir=p_state / "worktrees",
+        managed_repo_dir=m_repo_dir,
+        target_repo=target_repo,
+        is_managed_checkout=is_managed,
+    )
+
+
+def resolve_workspace(
+    path: Path = Path("."),
+    *,
+    project: str | None = None,
+    repo_override: Path | None = None,
+    explicit_path: bool = False,
+    apply_overrides: bool = True,
+    env: Mapping[str, str] | None = None,
+    user_workspace_file: Path | None = None,
+) -> WorkspaceContext:
+    """Resolve either a multi-project workspace or a standalone single-repo context."""
+    source_env = os.environ if env is None else env
+    start = path.expanduser().resolve()
+
+    # 1. Check multi-project workspace at/above `start`
+    ws_root = find_workspace_root(start)
+    if ws_root is not None:
+        ws_cfg = load_workspace_config(ws_root)
+        selected = (
+            project.strip()
+            if project and project.strip()
+            else _infer_project_from_subdir(start, ws_root, ws_cfg)
+            or source_env.get(ENV_PROJECT, "").strip()
+            or None
+        )
+        if not selected:
+            available = list_workspace_projects(ws_root)
+            avail_text = ", ".join(available) if available else "(none registered yet)"
+            raise ConfigError(
+                f"Multi-project workspace detected at {ws_root}, but no project was selected. "
+                f"Pass `--project <name>` or set {ENV_PROJECT}. Available projects: {avail_text}."
+            )
+        return load_workspace_project_context(
+            ws_root,
+            selected,
+            repo_override=repo_override,
+            apply_overrides=apply_overrides,
+            env=source_env,
+        )
+
+    # 2. Check standalone single-repo mode at/above `start`
+    single_root = find_single_repo_root(start)
+    if single_root is not None:
+        cfg = load_config(single_root, apply_overrides=apply_overrides, env=source_env)
+        specs_root = specs_root_path(single_root, cfg)
+        s_dir = state_dir_path(single_root)
+        target_repo = repo_override.expanduser().resolve() if repo_override else single_root
+        if not repo_override and apply_overrides:
+            env_repo = source_env.get(ENV_REPO_PATH, "").strip()
+            if env_repo:
+                target_repo = Path(env_repo).expanduser().resolve()
+            elif cfg.repo_path:
+                target_repo = _resolve_path_entry(cfg.repo_path, anchor=single_root)
+        return WorkspaceContext(
+            mode=WorkspaceMode.SINGLE_REPO,
+            workspace_root=single_root,
+            control_root=single_root,
+            project_id=None,
+            config=cfg,
+            workspace_config=None,
+            specs_root=specs_root,
+            lessons_dir=specs_root / "lessons",
+            state_dir=s_dir,
+            runtime_db=runtime_db_path(single_root),
+            worktrees_dir=worktrees_dir_path(single_root),
+            managed_repo_dir=None,
+            target_repo=target_repo,
+            is_managed_checkout=False,
+        )
+
+    # 3. Fallback to machine-local default workspace hint (ONLY when --path was NOT explicit)
+    if not explicit_path:
+        hint_ws = read_default_workspace_hint(env=source_env, user_file=user_workspace_file)
+        if hint_ws is not None and workspace_config_path(hint_ws).is_file():
+            selected = (
+                project.strip()
+                if project and project.strip()
+                else source_env.get(ENV_PROJECT, "").strip() or None
+            )
+            if not selected:
+                origin = detect_git_origin_url(start)
+                if origin:
+                    selected = _match_project_by_origin(hint_ws, origin)
+            if not selected:
+                available = list_workspace_projects(hint_ws)
+                avail_text = ", ".join(available) if available else "(none)"
+                raise ConfigError(
+                    f"Using default workspace {hint_ws}, could not auto-match current repo to "
+                    f"a project. Pass `--project <name>` or set {ENV_PROJECT}. "
+                    f"Available projects: {avail_text}."
+                )
+            return load_workspace_project_context(
+                hint_ws,
+                selected,
+                repo_override=repo_override,
+                apply_overrides=apply_overrides,
+                env=source_env,
+            )
+
+    raise ConfigError(
+        f"No ForgeCruise configuration found at {start}. "
+        f"Run `forgecruise init` (single repo), `forgecruise workspace init` (multi-project), "
+        f"or set `{ENV_WORKSPACE}`."
+    )

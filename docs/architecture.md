@@ -1,12 +1,13 @@
 # Control-Plane Architecture & Sandbox
 
-ForgeCruise separates **persistent engineering intent** (tracked in Git under `.forgecruise/config.yaml` and `specs/`) from **ephemeral execution state** (stored in `.forgecruise/state/`, ignored by Git).
+ForgeCruise separates **persistent engineering intent** (tracked in Git under `.forgecruise/config.yaml` and `specs/`, or inside a dedicated multi-project control-plane workspace via `.forgecruise/workspace.yaml` and `projects/<id>/`) from **ephemeral execution state** (stored in `.forgecruise/state/`, ignored by Git). During active runs and human-gate pauses, transient phases (`active`, `needs_human`) remain exclusively in SQLite WAL and are projected onto `SpecView` without dirtying tracked `spec.md` files.
 
 ## Component Map
 
 ```mermaid
 flowchart TD
     CLI["forgecruise/cli/main.py (Typer + Rich)"] --> Engine["forgecruise/engine.py (WorkflowEngine)"]
+    CLI --> RepoMgr["forgecruise/repos.py (RepoManager)"]
     API["forgecruise/api/app.py (Read-Only FastAPI + SSE)"] --> Store["forgecruise/store.py (SQLite WAL + Event Broker)"]
     Engine --> SpecStore["forgecruise/specs.py (FilesystemSpecStore)"]
     Engine --> Store
@@ -16,6 +17,7 @@ flowchart TD
     Engine --> Injector["forgecruise/harness/lessons.py (LessonInjector)"]
     Runner --> MockR["runners/mock.py (MockRunner)"]
     Runner --> CodexR["runners/codex.py (CodexRunner)"]
+    Runner --> AgyR["runners/antigravity.py (AntigravityRunner)"]
     Host --> LocalH["hosts/local.py (LocalGitAdapter)"]
     Host --> GitHubH["hosts/github.py (GitHubCLIAdapter)"]
 ```

@@ -4,11 +4,13 @@ ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engin
 
 ## Core Architectural Invariants
 
-1. **Flat Package Layout**: Python code lives at `forgecruise/` at the repository root (`import forgecruise.*`). Do not re-introduce a `src/` wrapper directory.
+1. **Flat Package Layout & Pure Tool Repository**:
+   - Python code lives at `forgecruise/` at the repository root (`import forgecruise.*`). Do not re-introduce a `src/` wrapper directory.
+   - Keep this repository a clean, reusable open-source engine: never commit instance-specific `.forgecruise/config.yaml`, bot installation IDs, or operational `specs/` into the tool repository root (host operational specs in an external control-plane workspace).
 2. **1 Spec = 1 Isolated Git Worktree & 1 Pull Request**:
-   - Engineers author Markdown + YAML contracts in `specs/active/<ID>-<slug>/spec.md`.
+   - Engineers author Markdown + YAML contracts in `specs/active/<ID>-<slug>/spec.md` (either inside a single target repository or inside an external multi-project control-plane workspace).
    - Multi-part changes compose through `target_branch` and `depends_on`.
-   - Never mutate a `spec.md` contract automatically mid-run to widen `allowed_paths`.
+   - Never mutate a `spec.md` contract automatically mid-run to widen `allowed_paths`; ephemeral runtime states (`active`, `needs_human`) live in SQLite WAL rather than dirtying `spec.md`.
 3. **Four High-Leverage Human Gates (`Needs You`)**:
    - `spec_review_required`: Upfront spec approval when `spec_review: true` (default for `kind: feat`).
    - `path_boundary_violation`: Diff touched unauthorized `protected_paths` or escaped `allowed_paths`.

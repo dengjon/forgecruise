@@ -75,6 +75,7 @@ def generate_suggestions(
     clusters: list[FailureCluster],
     runs: list[RunRecord],
     lessons: list[Lesson],
+    cli_project_flag: str = "",
 ) -> list[Suggestion]:
     """Produce deterministic read-only engineering improvement suggestions."""
     suggestions: list[Suggestion] = []
@@ -118,7 +119,7 @@ def generate_suggestions(
                     "Review diff scope; either narrow coding instructions or list specific "
                     "files in authorized_protected_paths before retrying."
                 ),
-                cli_command=f"forgecruise spec show {target_spec}",
+                cli_command=f"forgecruise spec show {target_spec}{cli_project_flag}",
             )
         elif cluster.cluster_key in {"gate:verify_exhausted", "gate:circuit_breaker_tripped"}:
             target_spec = cluster.affected_specs[0] if cluster.affected_specs else "<ID>"
@@ -134,7 +135,7 @@ def generate_suggestions(
                     "Inspect failing timeline steps; split multi-concern Specs using depends_on "
                     "or add concrete acceptance constraints before retrying."
                 ),
-                cli_command=f"forgecruise run retry {target_spec}",
+                cli_command=f"forgecruise run retry {target_spec}{cli_project_flag}",
             )
         elif cluster.cluster_key.startswith("review:") and cluster.count >= 2:
             _add(
@@ -149,7 +150,7 @@ def generate_suggestions(
                     "Distill and activate a scoped lesson under specs/lessons/ so Coding runs "
                     "avoid repeating this pattern on round 0."
                 ),
-                cli_command="forgecruise lesson distill",
+                cli_command=f"forgecruise lesson distill{cli_project_flag}",
             )
 
     distilled_sources = {lesson.source_run_id for lesson in lessons if lesson.source_run_id}
@@ -170,7 +171,7 @@ def generate_suggestions(
                 "Extract a candidate lesson YAML from the repair trajectory and activate it "
                 "after engineer review."
             ),
-            cli_command=f"forgecruise lesson distill --run {sample_run.id}",
+            cli_command=f"forgecruise lesson distill --run {sample_run.id}{cli_project_flag}",
         )
 
     candidates = [lesson for lesson in lessons if lesson.status == LessonStatus.CANDIDATE]
@@ -184,7 +185,7 @@ def generate_suggestions(
                 f"Candidate lesson {first_cand.id} ({first_cand.title!r}) is currently inactive."
             ),
             action_hint=("Inspect the YAML guidance in specs/lessons/ and activate or archive it."),
-            cli_command=f"forgecruise lesson activate {first_cand.id}",
+            cli_command=f"forgecruise lesson activate {first_cand.id}{cli_project_flag}",
         )
 
     if telemetry.verify_latency.p95_ms >= 5000:
@@ -200,7 +201,7 @@ def generate_suggestions(
                 "Set a targeted module-level verify_cmd in Spec frontmatter to accelerate "
                 "Auto-Fix verification loops."
             ),
-            cli_command="forgecruise harness report",
+            cli_command=f"forgecruise harness report{cli_project_flag}",
         )
 
     return suggestions
@@ -211,6 +212,7 @@ def build_harness_snapshot(
     runs: list[RunRecord],
     findings: list[ReviewFinding],
     lessons: list[Lesson],
+    cli_project_flag: str = "",
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
     telemetry = compute_telemetry(runs, findings)
@@ -220,6 +222,7 @@ def build_harness_snapshot(
         clusters=clusters,
         runs=runs,
         lessons=lessons,
+        cli_project_flag=cli_project_flag,
     )
     return HarnessSnapshot(
         telemetry=telemetry,

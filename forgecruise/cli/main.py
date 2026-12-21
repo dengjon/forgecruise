@@ -1,4 +1,4 @@
-"""Typer + Rich CLI for ForgeCruise supporting `--json` output across all commands."""
+"""Typer + Rich CLI for ForgeCruise supporting single-repo and multi-project workspaces."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from typing import Annotated, Any
 
 import typer
 import uvicorn
+import yaml
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
@@ -27,14 +28,31 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     ConfigError,
+    GitHubAppConfig,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    WorkspaceConfig,
+    WorkspaceContext,
+    WorkspaceMode,
     config_file_path,
+    find_workspace_root,
+    is_engine_version_compatible,
+    list_workspace_projects,
     load_config,
+    load_local_overrides,
+    load_workspace_config,
+    load_workspace_project_context,
+    project_config_path,
+    project_dir_path,
+    read_default_workspace_hint,
+    resolve_workspace,
     runtime_db_path,
     save_config,
+    save_workspace_config,
     specs_root_path,
+    validate_project_id,
+    workspace_config_path,
 )
 from forgecruise.engine import WorkflowEngine
 from forgecruise.harness.diagnostics import build_harness_snapshot
@@ -54,18 +72,27 @@ from forgecruise.hosts.github import (
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import LessonStatus, SpecKind
 from forgecruise.ports import AgentRunner, GitHostAdapter
+from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
 
 app = typer.Typer(
     name="forgecruise",
     help="Self-hosted, GitHub-first autonomous software engineering engine.",
     no_args_is_help=True,
     add_completion=False,
+)
+workspace_app = typer.Typer(
+    help="Initialize and manage multi-project control-plane workspaces.",
+    no_args_is_help=True,
+)
+project_app = typer.Typer(
+    help="Register, list, and sync target repositories inside a multi-project workspace.",
+    no_args_is_help=True,
 )
 spec_app = typer.Typer(help="Author and govern unified Spec contracts.", no_args_is_help=True)
 run_app = typer.Typer(help="Drive autonomous orchestration runs.", no_args_is_help=True)
@@ -83,6 +110,8 @@ bot_app = typer.Typer(
     no_args_is_help=True,
 )
 
+app.add_typer(workspace_app, name="workspace")
+app.add_typer(project_app, name="project")
 app.add_typer(spec_app, name="spec")
 app.add_typer(run_app, name="run")
 app.add_typer(pr_app, name="pr")
@@ -94,8 +123,16 @@ console = Console()
 err_console = Console(stderr=True)
 
 RepoPathOpt = Annotated[
-    Path,
-    typer.Option("--path", help="Target repository root directory."),
+    Path | None,
+    typer.Option("--path", help="Target repository or multi-project workspace directory."),
+]
+ProjectOpt = Annotated[
+    str | None,
+    typer.Option("--project", "-p", help="Project ID inside a multi-project workspace."),
+]
+TargetRepoOpt = Annotated[
+    Path | None,
+    typer.Option("--repo", help="Override target Git repository path for this invocation."),
 ]
 JsonOpt = Annotated[
     bool,
@@ -115,37 +152,80 @@ def _fail(message: str, *, json_mode: bool, exit_code: int = 1) -> None:
     raise typer.Exit(code=exit_code)
 
 
+def _resolve_workspace_root_for_hub(path: Path | None, *, json_mode: bool) -> Path:
+    explicit = path is not None
+    start = (path or Path(".")).expanduser().resolve()
+    ws_root = find_workspace_root(start)
+    if ws_root is None and not explicit:
+        hint = read_default_workspace_hint()
+        if hint is not None and workspace_config_path(hint).is_file():
+            ws_root = hint
+    if ws_root is None:
+        _fail(
+            f"No multi-project workspace found at {start}. Run `forgecruise workspace init` first.",
+            json_mode=json_mode,
+            exit_code=2,
+        )
+        raise AssertionError("unreachable")
+    return ws_root
+
+
 def _load_workspace(
-    repo_path: Path, *, json_mode: bool
-) -> tuple[Path, ProjectConfig, FilesystemSpecStore, FilesystemLessonStore]:
-    root = repo_path.resolve()
+    repo_path: Path | None,
+    *,
+    project: str | None = None,
+    repo_override: Path | None = None,
+    json_mode: bool,
+) -> tuple[WorkspaceContext, FilesystemSpecStore, FilesystemLessonStore]:
     try:
-        cfg = load_config(root)
+        ctx = resolve_workspace(
+            repo_path or Path("."),
+            project=project,
+            repo_override=repo_override,
+            explicit_path=(repo_path is not None),
+        )
     except ConfigError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=2)
         raise AssertionError("unreachable") from exc
-    specs_root = specs_root_path(root, cfg)
-    spec_store = FilesystemSpecStore(specs_root, repo_root=root)
-    lesson_store = FilesystemLessonStore(specs_root / "lessons")
-    return root, cfg, spec_store, lesson_store
+
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    return ctx, spec_store, lesson_store
 
 
 def _build_engine(
-    root: Path,
-    cfg: ProjectConfig,
+    ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore,
     lesson_store: FilesystemLessonStore,
     store: RuntimeStore,
+    *,
+    ensure_repo: bool = False,
 ) -> WorkflowEngine:
+    cfg = ctx.config
     author_name = cfg.github_app.bot_name if cfg.github_app else "ForgeCruise Agent"
     author_email = (
         cfg.github_app.bot_email
         if cfg.github_app and cfg.github_app.bot_email
         else "agent@forgecruise.local"
     )
+    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
+
+    if ensure_repo and ctx.is_managed_checkout:
+        RepoManager(token_provider=token_provider).ensure_ready(
+            ctx,
+            fetch=True,
+            run_setup=False,
+            run_setup_on_clone=True,
+        )
+
     sandbox = GitWorktreeSandbox(
-        root,
+        ctx.target_repo,
         protected_paths=cfg.protected_paths,
+        worktrees_root=ctx.worktrees_dir,
+        state_dir=ctx.state_dir,
+        project_id=ctx.project_id,
+        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
         author_name=author_name,
         author_email=author_email,
     )
@@ -157,15 +237,14 @@ def _build_engine(
     else:
         runner = MockRunner()
 
-    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
     host: GitHostAdapter = (
-        GitHubCLIAdapter(root, token_provider=token_provider)
+        GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
         if cfg.host == HostKind.GITHUB
-        else LocalGitAdapter(root, store)
+        else LocalGitAdapter(ctx.target_repo, store)
     )
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
-        repo_root=root,
+        repo_root=ctx.target_repo,
         config=cfg,
         spec_store=spec_store,
         store=store,
@@ -173,7 +252,21 @@ def _build_engine(
         runner=runner,
         host=host,
         lesson_provider=injector.select_for_coding,
+        cli_project_flag=ctx.cli_project_flag,
     )
+
+
+def _ensure_gitignore_lines(repo_root: Path, required_lines: list[str]) -> None:
+    gitignore = repo_root / ".gitignore"
+    existing = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.is_file() else []
+    existing_set = {line.strip() for line in existing}
+    additions = [line for line in required_lines if line not in existing_set]
+    if not additions:
+        return
+    if existing and existing[-1].strip():
+        existing.append("")
+    existing.extend(additions)
+    gitignore.write_text("\n".join(existing).rstrip() + "\n", encoding="utf-8")
 
 
 # ----------------------------------------------------------------------
@@ -183,13 +276,13 @@ def _build_engine(
 
 @app.command("init")
 def cmd_init(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
     project_name: Annotated[str | None, typer.Option("--name")] = None,
     default_branch: Annotated[str, typer.Option("--default-branch")] = "main",
     json_mode: JsonOpt = False,
 ) -> None:
-    """Initialize `.forgecruise/config.yaml` and `specs/{active,archive,lessons}`."""
-    root = path.resolve()
+    """Initialize standalone single-repo `.forgecruise/config.yaml` and `specs/`."""
+    root = (path or Path(".")).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     cfg_file = config_file_path(root)
     if cfg_file.is_file():
@@ -226,7 +319,9 @@ def cmd_init(
 
 @app.command("doctor")
 def cmd_doctor(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     verify_bot: Annotated[
         bool,
         typer.Option(
@@ -236,35 +331,71 @@ def cmd_doctor(
     ] = False,
     json_mode: JsonOpt = False,
 ) -> None:
-    """Verify Python, Git, optional `gh`/`codex`/`agy`/`openssl`, and config validity."""
-    root = path.resolve()
+    """Verify Python, Git, optional `gh`/`codex`/`agy`/`openssl`, and workspace config validity."""
     git_bin = shutil.which("git")
     gh_bin = shutil.which("gh")
     codex_bin = shutil.which("codex")
     agy_bin = shutil.which("agy")
     openssl_bin = shutil.which("openssl")
 
-    git_ok = False
-    git_repo_ok = False
-    if git_bin:
-        ver_proc = subprocess.run([git_bin, "--version"], capture_output=True, text=True)
-        git_ok = ver_proc.returncode == 0
-        rev_proc = subprocess.run(
-            [git_bin, "-c", "core.hooksPath=/dev/null", "rev-parse", "--is-inside-work-tree"],
-            cwd=root if root.is_dir() else Path("."),
-            capture_output=True,
-            text=True,
-        )
-        git_repo_ok = rev_proc.returncode == 0
-
     config_ok = False
     config_error = ""
+    ctx: WorkspaceContext | None = None
     cfg: ProjectConfig | None = None
     try:
-        cfg = load_config(root)
+        ctx = resolve_workspace(
+            path or Path("."),
+            project=project,
+            repo_override=repo,
+            explicit_path=(path is not None),
+        )
+        cfg = ctx.config
         config_ok = True
     except ConfigError as exc:
         config_error = str(exc)
+
+    engine_version_ok = True
+    min_engine_version: str | None = None
+    if ctx is not None and ctx.workspace_config and ctx.workspace_config.min_engine_version:
+        min_engine_version = ctx.workspace_config.min_engine_version
+        engine_version_ok = is_engine_version_compatible(__version__, min_engine_version)
+
+    git_ok = False
+    git_repo_ok = False
+    managed_repo_synced: bool | None = None
+    target_check_dir = ctx.target_repo if ctx is not None else (path or Path(".")).resolve()
+    if git_bin:
+        ver_proc = subprocess.run([git_bin, "--version"], capture_output=True, text=True)
+        git_ok = ver_proc.returncode == 0
+
+        if ctx is not None and ctx.is_managed_checkout:
+            if (target_check_dir / ".git").exists():
+                rev_proc = subprocess.run(
+                    [
+                        git_bin,
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "rev-parse",
+                        "--is-inside-work-tree",
+                    ],
+                    cwd=target_check_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                git_repo_ok = rev_proc.returncode == 0
+                managed_repo_synced = git_repo_ok
+            else:
+                # Managed clone not yet synced; do not block `doctor --verify-bot` pre-sync
+                managed_repo_synced = False
+                git_repo_ok = True
+        elif target_check_dir.is_dir():
+            rev_proc = subprocess.run(
+                [git_bin, "-c", "core.hooksPath=/dev/null", "rev-parse", "--is-inside-work-tree"],
+                cwd=target_check_dir,
+                capture_output=True,
+                text=True,
+            )
+            git_repo_ok = rev_proc.returncode == 0
 
     py_ok = sys.version_info >= (3, 12)
     github_app_configured = bool(cfg and cfg.github_app is not None)
@@ -291,9 +422,7 @@ def cmd_doctor(
     if verify_bot:
         if cfg is None or cfg.github_app is None:
             github_app_verified = False
-            github_app_verify_error = (
-                "No `github_app` section configured in .forgecruise/config.yaml"
-            )
+            github_app_verify_error = "No `github_app` section configured"
         elif not github_app_key_ok:
             github_app_verified = False
             github_app_verify_error = (
@@ -315,6 +444,7 @@ def cmd_doctor(
         and git_ok
         and git_repo_ok
         and config_ok
+        and engine_version_ok
         and runner_bin_ok
         and host_bin_ok
         and github_app_key_ok
@@ -325,6 +455,13 @@ def cmd_doctor(
     report = {
         "ok": healthy,
         "version": __version__,
+        "min_engine_version": min_engine_version,
+        "engine_version_ok": engine_version_ok,
+        "workspace_mode": ctx.mode.value if ctx else None,
+        "project_id": ctx.project_id if ctx else None,
+        "target_repo": str(ctx.target_repo) if ctx else None,
+        "is_managed_checkout": ctx.is_managed_checkout if ctx else None,
+        "managed_repo_synced": managed_repo_synced,
         "python_version": py_ver,
         "python_ok": py_ok,
         "git_available": git_ok,
@@ -352,8 +489,25 @@ def cmd_doctor(
         table.add_column("Check", style="bold")
         table.add_column("Status")
         table.add_row("Python >= 3.12", "OK" if py_ok else "FAIL")
-        table.add_row("Git CLI & Worktree", "OK" if (git_ok and git_repo_ok) else "FAIL")
-        table.add_row("Config (.forgecruise/config.yaml)", "OK" if config_ok else config_error)
+        if ctx is not None:
+            mode_label = (
+                f"{ctx.mode.value} (project={ctx.project_id})" if ctx.project_id else ctx.mode.value
+            )
+            table.add_row("Workspace Mode", rich_escape(mode_label))
+            table.add_row("Target Repository", rich_escape(str(ctx.target_repo)))
+        if min_engine_version:
+            ver_status = (
+                f"OK ({__version__} >= {min_engine_version})"
+                if engine_version_ok
+                else f"FAIL ({__version__} < {min_engine_version})"
+            )
+            table.add_row("Engine Version", ver_status)
+        if managed_repo_synced is False and ctx is not None:
+            sync_hint = f"forgecruise project sync {ctx.project_id}"
+            table.add_row("Git CLI & Target Repo", f"OK (pending sync: {sync_hint})")
+        else:
+            table.add_row("Git CLI & Worktree", "OK" if (git_ok and git_repo_ok) else "FAIL")
+        table.add_row("Configuration", "OK" if config_ok else rich_escape(config_error))
         table.add_row("GitHub CLI (gh)", "Available" if gh_bin else "Optional (not found)")
         table.add_row(
             "OpenSSL CLI (openssl)",
@@ -391,7 +545,9 @@ def cmd_doctor(
 
 @app.command("serve")
 def cmd_serve(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8787,
     demo_workspace: Annotated[
@@ -414,13 +570,285 @@ def cmd_serve(
             uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
         return
 
-    root, _cfg, _spec_store, _lesson_store = _load_workspace(path, json_mode=False)
+    ctx, _spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=False
+    )
+    label = (
+        f"project={ctx.project_id}, workspace={ctx.workspace_root}"
+        if ctx.project_id
+        else f"repo={ctx.target_repo}"
+    )
     console.print(
         f"[green]Serving ForgeCruise Engineering Console[/green] at "
-        f"[bold]http://{host}:{port}[/bold] (repo: {root})"
+        f"[bold]http://{host}:{port}[/bold] ({label})"
     )
-    fastapi_app = create_app(root)
+    fastapi_app = create_app(ctx)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+
+
+# ----------------------------------------------------------------------
+# `workspace` & `project` subcommands (Multi-Project Control Plane)
+# ----------------------------------------------------------------------
+
+
+@workspace_app.command("init")
+def cmd_workspace_init(
+    path: RepoPathOpt = None,
+    projects_dir: Annotated[str, typer.Option("--projects-dir")] = "projects",
+    runner: Annotated[RunnerKind, typer.Option("--runner")] = RunnerKind.MOCK,
+    host: Annotated[HostKind, typer.Option("--host")] = HostKind.LOCAL,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Initialize a multi-project control-plane workspace (`.forgecruise/workspace.yaml`)."""
+    ws_root = (path or Path(".")).expanduser().resolve()
+    ws_root.mkdir(parents=True, exist_ok=True)
+    ws_file = workspace_config_path(ws_root)
+    if ws_file.is_file():
+        ws_cfg = load_workspace_config(ws_root)
+    else:
+        ws_cfg = WorkspaceConfig(
+            projects_dir=projects_dir,
+            min_engine_version=__version__,
+            runner=runner,
+            host=host,
+        )
+        save_workspace_config(ws_root, ws_cfg)
+
+    _ensure_gitignore_lines(ws_root, [".forgecruise/state/", ".forgecruise/local.yaml"])
+    result = {
+        "ok": True,
+        "workspace_root": str(ws_root),
+        "workspace_config_path": str(ws_file),
+        "projects_dir": str(ws_root / ws_cfg.projects_dir),
+        "min_engine_version": ws_cfg.min_engine_version,
+        "runner": ws_cfg.runner.value,
+        "host": ws_cfg.host.value,
+    }
+    if json_mode:
+        _emit_json(result)
+    else:
+        console.print(
+            f"[green]Initialized ForgeCruise workspace[/green] in [bold]{ws_root}[/bold] "
+            f"(config: {ws_file.relative_to(ws_root)})"
+        )
+
+
+@project_app.command("list")
+def cmd_project_list(
+    path: RepoPathOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """List all repositories registered in the multi-project workspace."""
+    ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+    proj_ids = list_workspace_projects(ws_root)
+    records: list[dict[str, Any]] = []
+    for proj_id in proj_ids:
+        ctx = load_workspace_project_context(ws_root, proj_id)
+        repo_ready = (ctx.target_repo / ".git").exists()
+        records.append(
+            {
+                "project_id": proj_id,
+                "project_name": ctx.config.project_name,
+                "repo_url": ctx.config.repo_url,
+                "target_repo": str(ctx.target_repo),
+                "checkout_mode": "managed" if ctx.is_managed_checkout else "local",
+                "repo_ready": repo_ready,
+                "default_branch": ctx.config.default_branch,
+                "runner": ctx.config.runner.value,
+                "host": ctx.config.host.value,
+            }
+        )
+
+    if json_mode:
+        _emit_json(records)
+        return
+
+    table = Table(title=f"ForgeCruise Workspace Projects ({ws_root.name})")
+    table.add_column("Project", style="bold cyan")
+    table.add_column("Branch")
+    table.add_column("Checkout")
+    table.add_column("Ready")
+    table.add_column("Target Repo / URL")
+    for rec in records:
+        table.add_row(
+            str(rec["project_id"]),
+            str(rec["default_branch"]),
+            str(rec["checkout_mode"]),
+            "yes" if rec["repo_ready"] else "pending sync",
+            str(rec["repo_url"] or rec["target_repo"]),
+        )
+    console.print(table)
+
+
+@project_app.command("add")
+def cmd_project_add(
+    project_id: str,
+    repo_url: Annotated[str | None, typer.Option("--repo-url")] = None,
+    repo_path: Annotated[str | None, typer.Option("--repo-path")] = None,
+    project_name: Annotated[str | None, typer.Option("--name")] = None,
+    default_branch: Annotated[str, typer.Option("--default-branch")] = "main",
+    verify_cmd: Annotated[str, typer.Option("--verify-cmd")] = "pytest -q",
+    setup_cmd: Annotated[str | None, typer.Option("--setup-cmd")] = None,
+    prepend_worktree_pythonpath: Annotated[
+        bool,
+        typer.Option(
+            "--prepend-worktree-pythonpath",
+            help="Prepend worktree path to PYTHONPATH during verify_cmd (useful for Python repos).",
+        ),
+    ] = False,
+    sync: Annotated[
+        bool,
+        typer.Option("--sync", help="Clone/fetch the target repo and run setup_cmd immediately."),
+    ] = False,
+    path: RepoPathOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Register a target repository under `projects/<project_id>/`."""
+    ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+    if not repo_url and not repo_path:
+        _fail(
+            "Provide at least one of `--repo-url` or `--repo-path`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    try:
+        clean_id = validate_project_id(project_id)
+        ws_cfg = load_workspace_config(ws_root)
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    proj_dir = project_dir_path(ws_root, ws_cfg, clean_id)
+    cfg_file = project_config_path(proj_dir)
+    if cfg_file.exists():
+        _fail(f"Project {clean_id!r} already exists at {cfg_file}.", json_mode=json_mode)
+        return
+
+    # Write only project-specific fields so shared workspace defaults stay inherited
+    proj_payload: dict[str, Any] = {
+        "project_name": (project_name or clean_id).strip(),
+    }
+    if repo_url:
+        proj_payload["repo_url"] = repo_url.strip()
+    if repo_path:
+        proj_payload["repo_path"] = repo_path.strip()
+    proj_payload["default_branch"] = default_branch.strip()
+    if setup_cmd:
+        proj_payload["setup_cmd"] = setup_cmd.strip()
+    proj_payload["default_verify_cmd"] = verify_cmd.strip()
+    if prepend_worktree_pythonpath:
+        proj_payload["prepend_worktree_pythonpath"] = True
+
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(
+        yaml.safe_dump(proj_payload, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    try:
+        ctx = load_workspace_project_context(ws_root, clean_id)
+    except ConfigError as exc:
+        cfg_file.unlink(missing_ok=True)
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    spec_store.ensure_dirs()
+    gitkeep = spec_store.active_dir / ".gitkeep"
+    if not gitkeep.exists():
+        gitkeep.write_text("", encoding="utf-8")
+
+    sync_info: dict[str, Any] | None = None
+    if sync:
+        token_provider = (
+            GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
+        )
+        try:
+            sync_res = RepoManager(token_provider=token_provider).ensure_ready(
+                ctx, fetch=True, run_setup=True
+            )
+            sync_info = {
+                "action": sync_res.action,
+                "repo_path": str(sync_res.repo_path),
+                "setup_executed": sync_res.setup_executed,
+            }
+        except (WorkspaceError, GitHostError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+    payload = {
+        "ok": True,
+        "project_id": clean_id,
+        "config_path": str(cfg_file),
+        "specs_dir": str(ctx.specs_root),
+        "repo_url": ctx.config.repo_url,
+        "target_repo": str(ctx.target_repo),
+        "sync": sync_info,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        console.print(
+            f"[green]Added project[/green] [bold]{clean_id}[/bold] "
+            f"(config: {cfg_file.relative_to(ws_root)})"
+        )
+
+
+@project_app.command("sync")
+def cmd_project_sync(
+    project_id: str,
+    skip_setup: Annotated[
+        bool,
+        typer.Option("--skip-setup", help="Skip executing project `setup_cmd`."),
+    ] = False,
+    no_fetch: Annotated[
+        bool,
+        typer.Option("--no-fetch", help="Skip `git fetch` when the managed clone already exists."),
+    ] = False,
+    path: RepoPathOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Clone or fetch the managed repository for `project_id` and run its `setup_cmd`."""
+    ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+    try:
+        ctx = load_workspace_project_context(ws_root, project_id, repo_override=repo)
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
+
+    token_provider = (
+        GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
+    )
+    try:
+        res = RepoManager(token_provider=token_provider).ensure_ready(
+            ctx,
+            fetch=not no_fetch,
+            run_setup=not skip_setup,
+            run_setup_on_clone=not skip_setup,
+        )
+    except (WorkspaceError, GitHostError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload = {
+        "ok": True,
+        "project_id": ctx.project_id,
+        "action": res.action,
+        "repo_path": str(res.repo_path),
+        "repo_url": res.repo_url,
+        "setup_executed": res.setup_executed,
+        "setup_duration_ms": res.setup_result.duration_ms if res.setup_result else 0,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        setup_note = " + setup_cmd OK" if res.setup_executed else ""
+        console.print(
+            f"[green]Synced {ctx.project_id}[/green] ({res.action}: {res.repo_path}{setup_note})"
+        )
 
 
 # ----------------------------------------------------------------------
@@ -430,21 +858,22 @@ def cmd_serve(
 
 @spec_app.command("list")
 def cmd_spec_list(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """List all active and archived Specs with dependency and gate metadata."""
-    root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     specs = spec_store.list_specs(include_archived=True)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(specs)
-        views = store.build_spec_views(specs)
+        views = store.build_spec_views(specs, cli_project_flag=ctx.cli_project_flag)
 
     if json_mode:
         _emit_json([view.model_dump(mode="json") for view in views])
         return
 
-    table = Table(title="ForgeCruise Spec Contracts")
+    table = Table(title=f"ForgeCruise Spec Contracts ({ctx.config.project_name})")
     table.add_column("ID", style="bold cyan")
     table.add_column("Kind")
     table.add_column("Status")
@@ -466,11 +895,12 @@ def cmd_spec_list(
 @spec_app.command("show")
 def cmd_spec_show(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Inspect a single Spec contract and its latest run status."""
-    root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         target = spec_store.get_spec(spec_id)
     except SpecNotFoundError as exc:
@@ -478,9 +908,11 @@ def cmd_spec_show(
         return
 
     specs = spec_store.list_specs(include_archived=True)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(specs)
-        views = {v.id: v for v in store.build_spec_views(specs)}
+        views = {
+            v.id: v for v in store.build_spec_views(specs, cli_project_flag=ctx.cli_project_flag)
+        }
     view = views[target.id]
 
     if json_mode:
@@ -508,17 +940,18 @@ def cmd_spec_new(
     depends_on: Annotated[list[str] | None, typer.Option("--depends-on")] = None,
     allowed_path: Annotated[list[str] | None, typer.Option("--allowed-path")] = None,
     spec_review: Annotated[bool | None, typer.Option("--spec-review/--no-spec-review")] = None,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Create a new unified Spec contract under `specs/active/<ID>-<slug>/spec.md`."""
-    root, cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         created = spec_store.create_spec(
             kind=kind,
             slug=slug,
             title=title,
-            target_branch=target_branch or cfg.default_branch,
+            target_branch=target_branch or ctx.config.default_branch,
             depends_on=depends_on,
             allowed_paths=allowed_path,
             spec_review=spec_review,
@@ -527,7 +960,7 @@ def cmd_spec_new(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(spec_store.list_specs())
         store.append_event(
             "spec.created", f"Created {created.id} ({created.title}).", spec_id=created.id
@@ -542,11 +975,12 @@ def cmd_spec_new(
 @spec_app.command("check")
 def cmd_spec_check(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Validate Spec frontmatter, markdown body, and dependency graph acyclicity."""
-    _root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    _ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         issues = spec_store.check_spec(spec_id)
     except (SpecNotFoundError, SpecValidationError) as exc:
@@ -569,18 +1003,19 @@ def cmd_spec_check(
 @spec_app.command("ready")
 def cmd_spec_ready(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Mark a draft Spec ready (pauses at `review_required` when `spec_review: true`)."""
-    root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         updated = spec_store.mark_ready(spec_id)
     except (SpecNotFoundError, SpecValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(spec_store.list_specs())
         store.append_event(
             "spec.updated",
@@ -599,18 +1034,19 @@ def cmd_spec_ready(
 @spec_app.command("approve")
 def cmd_spec_approve(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Approve a `review_required` Spec contract so autonomous execution can proceed."""
-    root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         approved = spec_store.approve_spec(spec_id)
     except (SpecNotFoundError, SpecValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(spec_store.list_specs())
         store.append_event(
             "spec.approved",
@@ -634,15 +1070,23 @@ def cmd_spec_approve(
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Reconcile interrupted runs and execute one synchronous orchestration pass."""
-    root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
-        engine = _build_engine(root, cfg, spec_store, lesson_store, store)
-        recovered = engine.reconcile_interrupted_runs()
-        executed = engine.tick(spec_id=spec)
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
+            recovered = engine.reconcile_interrupted_runs()
+            executed = engine.tick(spec_id=spec)
+    except (WorkspaceError, GitHostError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
 
     payload = {
         "ok": True,
@@ -664,11 +1108,16 @@ def cmd_run_once(
 def cmd_run_daemon(
     interval: Annotated[float, typer.Option("--interval", min=0.2)] = 5.0,
     max_cycles: Annotated[int | None, typer.Option("--max-cycles", min=1)] = None,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Continuously poll and drive ready Specs as a single-writer local daemon."""
-    root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    cfg = ctx.config
     cycles = 0
     total_executed = 0
     stop_requested = False
@@ -680,9 +1129,12 @@ def cmd_run_daemon(
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
 
+    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
+    repo_manager = RepoManager(token_provider=token_provider)
+
     try:
-        with RuntimeStore(runtime_db_path(root)) as store:
-            engine = _build_engine(root, cfg, spec_store, lesson_store, store)
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             if not json_mode:
                 console.print(
                     f"[green]Daemon started[/green] (project={cfg.project_name}, "
@@ -690,6 +1142,8 @@ def cmd_run_daemon(
                 )
                 sys.stdout.flush()
             try:
+                if ctx.is_managed_checkout:
+                    repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
                 recovered = engine.reconcile_interrupted_runs()
                 if recovered and not json_mode:
                     console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
@@ -702,6 +1156,8 @@ def cmd_run_daemon(
 
             while not stop_requested:
                 try:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
                     runs = engine.tick()
                     total_executed += len(runs)
                     if not json_mode:
@@ -737,12 +1193,13 @@ def cmd_run_daemon(
 
 @run_app.command("status")
 def cmd_run_status(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Display recent runs, active phases, and `Needs You` gates."""
-    root, _cfg, spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(spec_store.list_specs())
         runs = store.list_runs()
 
@@ -750,7 +1207,7 @@ def cmd_run_status(
         _emit_json([run.model_dump(mode="json") for run in runs])
         return
 
-    table = Table(title="ForgeCruise Execution Runs")
+    table = Table(title=f"ForgeCruise Execution Runs ({ctx.config.project_name})")
     table.add_column("Run ID", style="bold")
     table.add_column("Spec")
     table.add_column("Phase")
@@ -773,13 +1230,17 @@ def cmd_run_status(
 @run_app.command("retry")
 def cmd_run_retry(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Reset a paused `needs_human` Spec back to `ready` for a fresh run."""
-    root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
-        engine = _build_engine(root, cfg, spec_store, lesson_store, store)
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             updated = engine.retry_spec(spec_id)
         except (SpecNotFoundError, SpecValidationError) as exc:
@@ -795,13 +1256,17 @@ def cmd_run_retry(
 @run_app.command("abort")
 def cmd_run_abort(
     spec_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Abort the active or paused run for `spec_id` and mark the Spec `closed`."""
-    root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
-        engine = _build_engine(root, cfg, spec_store, lesson_store, store)
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             closed = engine.abort_spec(spec_id)
         except (SpecNotFoundError, SpecValidationError) as exc:
@@ -823,16 +1288,20 @@ def cmd_run_abort(
 def cmd_pr_approve(
     spec_id: str,
     approver: Annotated[str, typer.Option("--approver")] = "engineer",
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Approve a pending Pull Request to clear `awaiting_pr_approval` and merge."""
-    root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
-        engine = _build_engine(root, cfg, spec_store, lesson_store, store)
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             updated_run = engine.approve_pr(spec_id, approver=approver)
-        except (SpecNotFoundError, ValueError) as exc:
+        except (SpecNotFoundError, ValueError, GitHostError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
@@ -852,16 +1321,18 @@ def cmd_pr_approve(
 
 @harness_app.command("report")
 def cmd_harness_report(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Report execution KPIs and stage latency percentiles."""
-    root, _cfg, _spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with RuntimeStore(ctx.runtime_db) as store:
         snapshot = build_harness_snapshot(
             runs=store.list_runs(),
             findings=store.list_all_findings(),
             lessons=lesson_store.list_lessons(),
+            cli_project_flag=ctx.cli_project_flag,
         )
 
     if json_mode:
@@ -869,8 +1340,9 @@ def cmd_harness_report(
         return
 
     t = snapshot.telemetry
+    proj = ctx.config.project_name
     console.print(
-        f"[bold]Harness Telemetry[/bold] — Total Runs: {t.total_runs} | "
+        f"[bold]Harness Telemetry ({proj})[/bold] — Total Runs: {t.total_runs} | "
         f"Merged: {t.merged_runs} | First-Pass Review: {t.first_pass_review_rate:.0%} | "
         f"Avg Auto-Fix Rounds: {t.avg_autofix_rounds}"
     )
@@ -878,16 +1350,18 @@ def cmd_harness_report(
 
 @harness_app.command("diagnose")
 def cmd_harness_diagnose(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Cluster recurring failures and emit read-only improvement suggestions."""
-    root, _cfg, _spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with RuntimeStore(ctx.runtime_db) as store:
         snapshot = build_harness_snapshot(
             runs=store.list_runs(),
             findings=store.list_all_findings(),
             lessons=lesson_store.list_lessons(),
+            cli_project_flag=ctx.cli_project_flag,
         )
 
     if json_mode:
@@ -916,11 +1390,12 @@ def cmd_harness_diagnose(
 @lesson_app.command("list")
 def cmd_lesson_list(
     status: Annotated[LessonStatus | None, typer.Option("--status")] = None,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """List Git-persisted engineering lessons under `specs/lessons/`."""
-    _root, _cfg, _spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         lessons = lesson_store.list_lessons(status=status)
     except LessonValidationError as exc:
@@ -931,7 +1406,7 @@ def cmd_lesson_list(
         _emit_json([item.model_dump(mode="json") for item in lessons])
         return
 
-    table = Table(title="ForgeCruise Engineering Lessons")
+    table = Table(title=f"ForgeCruise Engineering Lessons ({ctx.config.project_name})")
     table.add_column("ID", style="bold")
     table.add_column("Status")
     table.add_column("Kinds")
@@ -951,12 +1426,13 @@ def cmd_lesson_list(
 @lesson_app.command("distill")
 def cmd_lesson_distill(
     run_id: Annotated[str | None, typer.Option("--run", help="Target Run ID.")] = None,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Distill a `candidate` lesson YAML from a multi-round Auto-Fix or paused Run."""
-    root, _cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
-    with RuntimeStore(runtime_db_path(root)) as store:
+    ctx, spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    with RuntimeStore(ctx.runtime_db) as store:
         target_detail = None
         if run_id is not None:
             target_detail = store.get_run_detail(run_id)
@@ -995,18 +1471,19 @@ def cmd_lesson_distill(
 @lesson_app.command("activate")
 def cmd_lesson_activate(
     lesson_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Promote a lesson to `active` so Coding and Auto-Fix runs inject it."""
-    root, _cfg, _spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         updated = lesson_store.set_status(lesson_id, LessonStatus.ACTIVE)
     except (LessonNotFoundError, LessonValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.append_event("lesson.updated", f"Activated lesson {updated.id}.")
 
     if json_mode:
@@ -1018,18 +1495,19 @@ def cmd_lesson_activate(
 @lesson_app.command("archive")
 def cmd_lesson_archive(
     lesson_id: str,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Archive a retired lesson so it is no longer injected into Coding runs."""
-    root, _cfg, _spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
+    ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     try:
         updated = lesson_store.set_status(lesson_id, LessonStatus.ARCHIVED)
     except (LessonNotFoundError, LessonValidationError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    with RuntimeStore(runtime_db_path(root)) as store:
+    with RuntimeStore(ctx.runtime_db) as store:
         store.append_event("lesson.updated", f"Archived lesson {updated.id}.")
 
     if json_mode:
@@ -1041,6 +1519,52 @@ def cmd_lesson_archive(
 # ----------------------------------------------------------------------
 # `bot` subcommands
 # ----------------------------------------------------------------------
+
+
+def _resolve_bot_config_and_roots(
+    path: Path | None,
+    *,
+    project: str | None,
+    json_mode: bool,
+) -> tuple[GitHubAppConfig, list[Path]]:
+    """Resolve `github_app` from a project context OR top-level `workspace.yaml`."""
+    try:
+        ctx = resolve_workspace(
+            path or Path("."),
+            project=project,
+            explicit_path=(path is not None),
+        )
+        if ctx.config.github_app is None:
+            _fail(
+                "No `github_app` section configured in ForgeCruise configuration.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            raise AssertionError("unreachable")
+        return ctx.config.github_app, [ctx.workspace_root, ctx.target_repo]
+    except ConfigError as exc:
+        # Allow running `forgecruise bot setup/verify` at workspace root without `--project`
+        if project is None:
+            start = (path or Path(".")).expanduser().resolve()
+            ws_root = find_workspace_root(start)
+            if ws_root is None and path is None:
+                hint = read_default_workspace_hint()
+                if hint is not None and workspace_config_path(hint).is_file():
+                    ws_root = hint
+            if ws_root is not None:
+                ws_cfg = load_workspace_config(ws_root)
+                local_cfg = load_local_overrides(ws_root)
+                gh_app = local_cfg.github_app or ws_cfg.github_app
+                if gh_app is None:
+                    _fail(
+                        "No `github_app` section configured in `.forgecruise/workspace.yaml`.",
+                        json_mode=json_mode,
+                        exit_code=1,
+                    )
+                    raise AssertionError("unreachable") from exc
+                return gh_app, [ws_root]
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        raise AssertionError("unreachable") from exc
 
 
 def _write_private_key_atomically(dest_path: Path, pem_bytes: bytes) -> None:
@@ -1091,21 +1615,16 @@ def _render_bot_verification(verification: GitHubAppVerification) -> None:
 
 @bot_app.command("verify")
 def cmd_bot_verify(
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Verify GitHub App Bot token minting and repository permissions (env var or file key)."""
-    _root, cfg, _spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
-    if cfg.github_app is None:
-        _fail(
-            "No `github_app` section configured in `.forgecruise/config.yaml`.",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
-
+    gh_app, _forbidden_roots = _resolve_bot_config_and_roots(
+        path, project=project, json_mode=json_mode
+    )
     try:
-        verification = GitHubAppTokenProvider(cfg.github_app).verify_installation()
+        verification = GitHubAppTokenProvider(gh_app).verify_installation()
     except GitHostError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -1151,7 +1670,8 @@ def cmd_bot_setup(
             help="Run live GitHub App token & repo verification after saving the key.",
         ),
     ] = True,
-    path: RepoPathOpt = Path("."),
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Install a GitHub App Bot private key securely (`chmod 600`) and verify access."""
@@ -1164,28 +1684,24 @@ def cmd_bot_setup(
         )
         return
 
-    root, cfg, _spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
-    if cfg.github_app is None:
-        _fail(
-            "No `github_app` section configured in `.forgecruise/config.yaml`.",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
+    gh_app, forbidden_roots = _resolve_bot_config_and_roots(
+        path, project=project, json_mode=json_mode
+    )
 
     target_path = (
         dest.expanduser().resolve()
         if dest is not None
-        else cfg.github_app.resolved_private_key_path().resolve()
+        else gh_app.resolved_private_key_path().resolve()
     )
-    if target_path.is_relative_to(root):
-        _fail(
-            f"Refusing to write private key inside repository {root}; "
-            "store keys outside Git (e.g. ~/.config/forgecruise/bot.pem).",
-            json_mode=json_mode,
-            exit_code=1,
-        )
-        return
+    for forbidden in forbidden_roots:
+        if target_path.is_relative_to(forbidden):
+            _fail(
+                f"Refusing to write private key inside repository {forbidden}; "
+                "store keys outside Git (e.g. ~/.config/forgecruise/bot.pem).",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
     if target_path.exists() and not force:
         _fail(
             f"Private key already exists at {target_path}. Pass `--force` to overwrite.",
@@ -1257,7 +1773,7 @@ def cmd_bot_setup(
 
     verification: GitHubAppVerification | None = None
     if verify:
-        verify_cfg = cfg.github_app.model_copy(update={"private_key_path": str(target_path)})
+        verify_cfg = gh_app.model_copy(update={"private_key_path": str(target_path)})
         verify_env = {
             k: v
             for k, v in os.environ.items()

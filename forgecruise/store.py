@@ -700,7 +700,12 @@ class RuntimeStore:
     # Enriched SpecView Projection
     # ------------------------------------------------------------------
 
-    def build_spec_views(self, specs: list[SpecContract]) -> list[SpecView]:
+    def build_spec_views(
+        self,
+        specs: list[SpecContract],
+        *,
+        cli_project_flag: str = "",
+    ) -> list[SpecView]:
         """Join `specs` with dependency edges and latest run state into `SpecView` records."""
         by_id = {spec.id: spec for spec in specs}
         dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
@@ -717,26 +722,39 @@ class RuntimeStore:
                 for dep_id in spec.depends_on
                 if dep_id not in by_id or by_id[dep_id].status != SpecStatus.MERGED
             ]
+
+            # Project transient runtime status from SQLite without mutating `spec.md` on disk
+            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                effective_status = spec.status
+            elif latest_run is not None and latest_run.phase.is_transient:
+                effective_status = SpecStatus.ACTIVE
+            elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
+                effective_status = SpecStatus.NEEDS_HUMAN
+            else:
+                effective_status = spec.status
+
             active_gate: NeedsHumanGate | None = None
             gate_reason = ""
             suggested_cli: str | None = None
 
-            if spec.status == SpecStatus.REVIEW_REQUIRED:
+            if effective_status == SpecStatus.REVIEW_REQUIRED:
                 active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
                 gate_reason = "Spec contract requires human approval before autonomous dispatch."
-                suggested_cli = f"forgecruise spec approve {spec.id}"
-            elif spec.status == SpecStatus.NEEDS_HUMAN and latest_run is not None:
+                suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
+            elif effective_status == SpecStatus.NEEDS_HUMAN and latest_run is not None:
                 active_gate = latest_run.needs_human_gate
                 gate_reason = latest_run.status_reason
                 suggested_cli = latest_run.suggested_cli
-            elif spec.status == SpecStatus.DRAFT:
-                suggested_cli = f"forgecruise spec ready {spec.id}"
-            elif spec.status == SpecStatus.READY and not unmet:
-                suggested_cli = f"forgecruise run once --spec {spec.id}"
+            elif effective_status == SpecStatus.DRAFT:
+                suggested_cli = f"forgecruise spec ready {spec.id}{cli_project_flag}"
+            elif effective_status == SpecStatus.READY and not unmet:
+                suggested_cli = f"forgecruise run once --spec {spec.id}{cli_project_flag}"
 
+            base_payload = spec.model_dump()
+            base_payload["status"] = effective_status
             views.append(
                 SpecView(
-                    **spec.model_dump(),
+                    **base_payload,
                     dependents=sorted(dependents_map.get(spec.id, [])),
                     unmet_dependencies=unmet,
                     active_gate=active_gate,

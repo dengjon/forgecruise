@@ -172,6 +172,12 @@ def test_zero_workstation_paths_or_secrets_in_tracked_files() -> None:
     home_prefix = "/" + "home" + "/"
 
     assert not (REPO_ROOT / "draft").exists(), "Temporary draft/ directory must be removed"
+    assert not (REPO_ROOT / ".forgecruise" / "config.yaml").exists(), (
+        "Reusable engine repo must not commit instance-specific .forgecruise/config.yaml"
+    )
+    assert not (REPO_ROOT / "specs").exists(), (
+        "Reusable engine repo must keep operational specs/ in an external control-plane repo"
+    )
 
     for rel_line in proc.stdout.splitlines():
         rel_str = rel_line.strip()

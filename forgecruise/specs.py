@@ -196,6 +196,10 @@ class FilesystemSpecStore:
         slug_part = spec.slug or slugify(spec.title)
         return bucket / f"{spec.id}-{slug_part}" / "spec.md"
 
+    def resolve_spec_path(self, spec: SpecContract) -> Path:
+        """Return the absolute filesystem path for `spec.md`."""
+        return self._spec_file_for(spec)
+
     def create_spec(
         self,
         *,

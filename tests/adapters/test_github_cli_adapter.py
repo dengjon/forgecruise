@@ -168,8 +168,8 @@ def test_github_app_token_provider_caches_and_auto_refreshes(tmp_path: Path) -> 
         }
 
     cfg = GitHubAppConfig(
-        app_id=6325411,
-        installation_id=195584585,
+        app_id=100001,
+        installation_id=200002,
         private_key_path=str(fake_pem),
     )
     provider = GitHubAppTokenProvider(
@@ -185,7 +185,7 @@ def test_github_app_token_provider_caches_and_auto_refreshes(tmp_path: Path) -> 
     now[0] += 1800.0
     assert provider.get_token() == "ghs_tok_1"
     assert len(http_calls) == 1
-    assert "/app/installations/195584585/access_tokens" in http_calls[0][0]
+    assert "/app/installations/200002/access_tokens" in http_calls[0][0]
 
     # Within 5-min expiry margin -> automatically mints fresh token
     now[0] = 1_700_003_350.0
@@ -206,8 +206,8 @@ def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve
     fake_pem.write_text("DUMMY PEM", encoding="utf-8")
 
     cfg = GitHubAppConfig(
-        app_id=6325411,
-        installation_id=195584585,
+        app_id=100001,
+        installation_id=200002,
         private_key_path=str(fake_pem),
     )
     provider = GitHubAppTokenProvider(
@@ -285,8 +285,8 @@ def test_github_app_token_provider_reads_env_pem_and_base64_and_cleans_ephemeral
         return b"ephemeral-sig"
 
     cfg = GitHubAppConfig(
-        app_id=6325411,
-        installation_id=195584585,
+        app_id=100001,
+        installation_id=200002,
         private_key_path=str(tmp_path / "does-not-exist.pem"),
     )
 
@@ -335,17 +335,17 @@ def test_github_app_verify_installation_returns_repos_without_leaking_token(
         return {
             "total_count": 2,
             "repositories": [
-                {"full_name": "dengjon/forgecruise"},
-                {"full_name": "dengjon/another-repo"},
+                {"full_name": "example-org/example-repo"},
+                {"full_name": "example-org/another-repo"},
             ],
         }
 
     cfg = GitHubAppConfig(
-        app_id=6325411,
-        installation_id=195584585,
+        app_id=100001,
+        installation_id=200002,
         private_key_path=str(tmp_path / "unused.pem"),
         bot_name="forgecruise-bot[bot]",
-        bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+        bot_email="100001+forgecruise-bot[bot]@users.noreply.github.com",
     )
     provider = GitHubAppTokenProvider(
         cfg,
@@ -356,10 +356,10 @@ def test_github_app_verify_installation_returns_repos_without_leaking_token(
     )
 
     verification = provider.verify_installation()
-    assert verification.app_id == 6325411
-    assert verification.installation_id == 195584585
+    assert verification.app_id == 100001
+    assert verification.installation_id == 200002
     assert verification.key_source == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
-    assert verification.repositories == ["dengjon/another-repo", "dengjon/forgecruise"]
+    assert verification.repositories == ["example-org/another-repo", "example-org/example-repo"]
     assert verification.permissions == {
         "checks": "read",
         "contents": "write",

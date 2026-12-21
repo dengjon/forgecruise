@@ -268,8 +268,15 @@ export interface components {
             protected_branches: string[];
             /** Protected Paths */
             protected_paths: string[];
+            /** Repo Url */
+            repo_url?: string | null;
             /** Runner */
             runner: string;
+            /**
+             * Workspace Mode
+             * @default single_repo
+             */
+            workspace_mode: string;
         };
         /**
          * ReviewFinding

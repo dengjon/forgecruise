@@ -10,7 +10,8 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 
 | 模块路径 | 核心类 / 函数 | 职责边界与关键不变量 |
 | --- | --- | --- |
-| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `load_config` | 解析 `.forgecruise/config.yaml`，提供受保护分支通配匹配与 `.forgecruise/state/` 路径定位。 |
+| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `WorkspaceContext`, `resolve_workspace` | 统一解析单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml` 及环境变量覆盖，支持 `FORGECRUISE_WORKSPACE` + `git remote origin` 自动反查。 |
+| [`forgecruise/repos.py`](../../forgecruise/repos.py) | `RepoManager`, `RepoSyncResult` | 管理多项目模式下的隔离托管克隆（`.forgecruise/state/repos/<id>`）、远端同步与语言无关的 `setup_cmd` 初始化。 |
 | [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源，前后端通过 OpenAPI 自动共享。 |
 | [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束。 |
 | [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，执行三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |

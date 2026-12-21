@@ -167,11 +167,11 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
             runner=RunnerKind.MOCK,
             host=HostKind.LOCAL,
             github_app=GitHubAppConfig(
-                app_id=6325411,
-                installation_id=195584585,
+                app_id=100001,
+                installation_id=200002,
                 private_key_path=str(ext_key),
                 bot_name="forgecruise-bot[bot]",
-                bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+                bot_email="100001+forgecruise-bot[bot]@users.noreply.github.com",
             ),
         ),
     )
@@ -196,7 +196,7 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
                 expires_at="2026-12-21T21:00:00Z",
                 permissions={"contents": "write", "pull_requests": "write"},
                 repository_selection="selected",
-                repositories=["dengjon/forgecruise"],
+                repositories=["example-org/example-repo"],
             )
 
     monkeypatch.setattr(
@@ -228,7 +228,7 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
     setup_data = json.loads(setup_res.stdout)
     assert setup_data["ok"] is True
     assert setup_data["verified"] is True
-    assert setup_data["verification"]["repositories"] == ["dengjon/forgecruise"]
+    assert setup_data["verification"]["repositories"] == ["example-org/example-repo"]
     assert ext_key.is_file()
     assert stat.S_IMODE(ext_key.stat().st_mode) == 0o600
     assert ext_key.read_text(encoding="utf-8") == pem_text
@@ -258,7 +258,7 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
     verify_data = json.loads(verify_res.stdout)
     assert verify_data["ok"] is True
     assert verify_data["key_source"] == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
-    assert verify_data["repositories"] == ["dengjon/forgecruise"]
+    assert verify_data["repositories"] == ["example-org/example-repo"]
 
     # 5. `doctor --verify-bot` succeeds and surfaces env key source + repos
     doc_ok = cli_runner.invoke(app, ["doctor", "--verify-bot", *p_args, "--json"])
@@ -267,7 +267,7 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
     assert doc_data["ok"] is True
     assert doc_data["github_app_key_source"] == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
     assert doc_data["github_app_verified"] is True
-    assert doc_data["github_app_repositories"] == ["dengjon/forgecruise"]
+    assert doc_data["github_app_repositories"] == ["example-org/example-repo"]
 
     # 6. `doctor --verify-bot` exits 1 when live verification fails
     fail_verify[0] = True
