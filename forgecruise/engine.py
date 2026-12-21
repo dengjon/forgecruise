@@ -230,7 +230,14 @@ class WorkflowEngine:
                 branch_name=latest.branch_name,
                 pr_number=latest.pr_number,
             )
-            if pr is not None and pr.approved:
+            if pr is None:
+                continue
+            if pr.state == PullRequestState.MERGED:
+                merged_run = self._record_external_merge(spec, latest, pr)
+                processed.append(merged_run)
+                specs = self.sync_specs()
+                by_id = {item.id: item for item in specs}
+            elif pr.approved and pr.checks_status == CheckStatus.PASSED and pr.mergeable:
                 merged_run = self._complete_merge(spec, latest, pr)
                 processed.append(merged_run)
                 specs = self.sync_specs()
@@ -705,6 +712,8 @@ class WorkflowEngine:
             run.phase == RunPhase.NEEDS_HUMAN
             and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
             and pr.approved
+            and pr.checks_status == CheckStatus.PASSED
+            and pr.mergeable
         ):
             return self._complete_merge(spec, run, pr)
         return run
@@ -905,6 +914,52 @@ class WorkflowEngine:
             payload={"gate": gate.value, "suggested_cli": suggested_cli},
         )
         return paused
+
+    def _record_external_merge(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        pr: PullRequestInfo,
+    ) -> RunRecord:
+        now = utc_now_iso()
+        merge_sha = pr.head_sha or run.head_sha or "merged"
+        self.store.add_step(
+            TimelineStep(
+                id=_step_id(),
+                run_id=run.id,
+                round_num=run.autofix_round,
+                kind=StepKind.MERGE,
+                status=StepStatus.PASSED,
+                summary=f"Observed PR #{pr.number} already merged into {spec.target_branch}",
+                started_at=now,
+                finished_at=now,
+            )
+        )
+        if run.worktree_path:
+            self.sandbox.cleanup_worktree(Path(run.worktree_path))
+        self.spec_store.archive_spec(spec.id)
+        finished = self.store.update_run(
+            run.model_copy(
+                update={
+                    "phase": RunPhase.MERGED,
+                    "pr_approved": True,
+                    "merge_sha": merge_sha,
+                    "needs_human_gate": None,
+                    "status_reason": f"PR #{pr.number} merged into {spec.target_branch}.",
+                    "suggested_cli": None,
+                    "finished_at": now,
+                }
+            )
+        )
+        self.sync_specs()
+        self.store.append_event(
+            "run.merged",
+            f"Observed PR #{pr.number} for {spec.id} merged into {spec.target_branch}.",
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"merge_sha": merge_sha, "pr_number": pr.number},
+        )
+        return finished
 
     def _complete_merge(
         self,

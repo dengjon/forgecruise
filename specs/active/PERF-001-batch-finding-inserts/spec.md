@@ -3,7 +3,7 @@ id: PERF-001
 title: Batch review finding inserts inside single SQLite WAL transaction
 kind: perf
 status: draft
-target_branch: main
+target_branch: master
 depends_on:
   - FEAT-001
 spec_review: false

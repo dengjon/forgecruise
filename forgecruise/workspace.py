@@ -38,6 +38,9 @@ SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH",
         "GH_ENTERPRISE_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
@@ -189,12 +192,16 @@ class GitWorktreeSandbox:
         worktrees_root: Path | None = None,
         git_bin: str = "git",
         verify_timeout_sec: int = 300,
+        author_name: str = "ForgeCruise Agent",
+        author_email: str = "agent@forgecruise.local",
     ) -> None:
         self.repo_root = repo_root
         self.protected_paths = list(protected_paths)
         self.worktrees_root = worktrees_root or worktrees_dir_path(repo_root)
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.verify_timeout_sec = verify_timeout_sec
+        self.author_name = author_name
+        self.author_email = author_email
 
     def _run_git(
         self,
@@ -219,12 +226,25 @@ class GitWorktreeSandbox:
 
     def _resolve_target_sha(self, target_branch: str) -> str:
         local_ref = f"refs/heads/{target_branch}"
-        proc = self._run_git(["rev-parse", "--verify", local_ref], check=False)
-        if proc.returncode == 0:
-            return proc.stdout.strip()
-
         remote_ref = f"refs/remotes/origin/{target_branch}"
+        local_proc = self._run_git(["rev-parse", "--verify", local_ref], check=False)
         remote_proc = self._run_git(["rev-parse", "--verify", remote_ref], check=False)
+
+        if local_proc.returncode == 0 and remote_proc.returncode == 0:
+            local_sha = local_proc.stdout.strip()
+            remote_sha = remote_proc.stdout.strip()
+            if local_sha != remote_sha:
+                anc = self._run_git(
+                    ["merge-base", "--is-ancestor", local_sha, remote_sha],
+                    check=False,
+                )
+                if anc.returncode == 0:
+                    return remote_sha
+            return local_sha
+
+        if local_proc.returncode == 0:
+            return local_proc.stdout.strip()
+
         if remote_proc.returncode == 0:
             sha = remote_proc.stdout.strip()
             self._run_git(["branch", target_branch, sha], check=True)
@@ -291,9 +311,9 @@ class GitWorktreeSandbox:
             self._run_git(
                 [
                     "-c",
-                    "user.name=ForgeCruise Agent",
+                    f"user.name={self.author_name}",
                     "-c",
-                    "user.email=agent@forgecruise.local",
+                    f"user.email={self.author_email}",
                     "commit",
                     "-m",
                     message,

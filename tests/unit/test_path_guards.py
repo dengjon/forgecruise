@@ -26,6 +26,9 @@ def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
         "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "GIT_DIR": "/tmp/override-git",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY": "secret-pem",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64": "c2VjcmV0LXBlbQ==",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH": "/tmp/bot.pem",
     }
     clean = build_sanitized_env(dirty)
 
@@ -35,6 +38,9 @@ def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
     assert "SSH_AUTH_SOCK" not in clean
     assert "AWS_SECRET_ACCESS_KEY" not in clean
     assert "GIT_DIR" not in clean
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY" not in clean
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64" not in clean
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH" not in clean
     assert clean["GIT_TERMINAL_PROMPT"] == "0"
     assert clean["HOME"] == "/tmp/fake-home"
 

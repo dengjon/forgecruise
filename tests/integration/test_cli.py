@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import pytest
 from forgecruise.cli.main import app
+from forgecruise.config import (
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    GitHubAppConfig,
+    HostKind,
+    ProjectConfig,
+    RunnerKind,
+    save_config,
+)
+from forgecruise.hosts.github import GitHostError, GitHubAppVerification
 from typer.testing import CliRunner
 
 cli_runner = CliRunner()
@@ -126,3 +141,139 @@ def test_cli_json_end_to_end_contract(
 
     missing_spec = cli_runner.invoke(app, ["spec", "show", "FIX-999", *p_args, "--json"])
     assert missing_spec.exit_code == 1
+
+
+def _dummy_pem_text() -> str:
+    begin = "-----" + "BEGIN RSA " + "PRIVATE KEY-----"
+    end = "-----" + "END RSA " + "PRIVATE KEY-----"
+    return f"{begin}\nMIIEFAKECLITESTKEYMATERIAL\n{end}\n"
+
+
+def test_cli_bot_setup_verify_and_doctor_verify_bot(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_GITHUB_APP_PRIVATE_KEY, raising=False)
+    monkeypatch.delenv(ENV_GITHUB_APP_PRIVATE_KEY_B64, raising=False)
+
+    repo = git_repo_factory(tmp_path / "bot-cli-repo")
+    ext_key = tmp_path / "external-secrets" / "bot.pem"
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="bot-cli-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            github_app=GitHubAppConfig(
+                app_id=6325411,
+                installation_id=195584585,
+                private_key_path=str(ext_key),
+                bot_name="forgecruise-bot[bot]",
+                bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+            ),
+        ),
+    )
+
+    fail_verify = [False]
+
+    class FakeTokenProvider:
+        def __init__(self, config: GitHubAppConfig, **_kwargs: Any) -> None:
+            self.config = config
+            self._env = _kwargs.get("env")
+
+        def verify_installation(self) -> GitHubAppVerification:
+            if fail_verify[0]:
+                raise GitHostError("HTTP 401: Invalid JWT")
+            _ok, source = self.config.key_source_status(self._env)
+            return GitHubAppVerification(
+                app_id=self.config.app_id,
+                installation_id=self.config.installation_id,
+                bot_name=self.config.bot_name,
+                bot_email=self.config.bot_email,
+                key_source=source,
+                expires_at="2026-12-21T21:00:00Z",
+                permissions={"contents": "write", "pull_requests": "write"},
+                repository_selection="selected",
+                repositories=["dengjon/forgecruise"],
+            )
+
+    monkeypatch.setattr(
+        sys.modules["forgecruise.cli.main"],
+        "GitHubAppTokenProvider",
+        FakeTokenProvider,
+    )
+
+    p_args = ["--path", str(repo)]
+    pem_text = _dummy_pem_text()
+    b64_pem = base64.b64encode(pem_text.encode("utf-8")).decode("ascii")
+
+    # 1. Refuse writing key inside Git repository
+    inside_res = cli_runner.invoke(
+        app,
+        ["bot", "setup", "--stdin", "--dest", str(repo / "bot.pem"), *p_args, "--json"],
+        input=b64_pem,
+    )
+    assert inside_res.exit_code == 1
+    assert "inside repository" in json.loads(inside_res.stdout)["error"]
+
+    # 2. Install base64 PEM from stdin -> writes 0600 key & verifies live
+    setup_res = cli_runner.invoke(
+        app,
+        ["bot", "setup", "--stdin", *p_args, "--json"],
+        input=b64_pem,
+    )
+    assert setup_res.exit_code == 0, setup_res.stdout
+    setup_data = json.loads(setup_res.stdout)
+    assert setup_data["ok"] is True
+    assert setup_data["verified"] is True
+    assert setup_data["verification"]["repositories"] == ["dengjon/forgecruise"]
+    assert ext_key.is_file()
+    assert stat.S_IMODE(ext_key.stat().st_mode) == 0o600
+    assert ext_key.read_text(encoding="utf-8") == pem_text
+
+    # 3. Refuse overwrite without --force, succeed with --force --from-env --no-verify
+    no_force_res = cli_runner.invoke(
+        app,
+        ["bot", "setup", "--stdin", "--no-verify", *p_args, "--json"],
+        input=pem_text,
+    )
+    assert no_force_res.exit_code == 1
+    assert "--force" in json.loads(no_force_res.stdout)["error"]
+
+    monkeypatch.setenv(ENV_GITHUB_APP_PRIVATE_KEY_B64, b64_pem)
+    env_setup_res = cli_runner.invoke(
+        app,
+        ["bot", "setup", "--from-env", "--force", "--no-verify", *p_args, "--json"],
+    )
+    assert env_setup_res.exit_code == 0
+    assert json.loads(env_setup_res.stdout)["input_source"] == (
+        f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+    )
+
+    # 4. `bot verify` succeeds using env-var key source
+    verify_res = cli_runner.invoke(app, ["bot", "verify", *p_args, "--json"])
+    assert verify_res.exit_code == 0
+    verify_data = json.loads(verify_res.stdout)
+    assert verify_data["ok"] is True
+    assert verify_data["key_source"] == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+    assert verify_data["repositories"] == ["dengjon/forgecruise"]
+
+    # 5. `doctor --verify-bot` succeeds and surfaces env key source + repos
+    doc_ok = cli_runner.invoke(app, ["doctor", "--verify-bot", *p_args, "--json"])
+    assert doc_ok.exit_code == 0
+    doc_data = json.loads(doc_ok.stdout)
+    assert doc_data["ok"] is True
+    assert doc_data["github_app_key_source"] == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+    assert doc_data["github_app_verified"] is True
+    assert doc_data["github_app_repositories"] == ["dengjon/forgecruise"]
+
+    # 6. `doctor --verify-bot` exits 1 when live verification fails
+    fail_verify[0] = True
+    doc_fail = cli_runner.invoke(app, ["doctor", "--verify-bot", *p_args, "--json"])
+    assert doc_fail.exit_code == 1
+    doc_fail_data = json.loads(doc_fail.stdout)
+    assert doc_fail_data["ok"] is False
+    assert doc_fail_data["github_app_verified"] is False
+    assert "Invalid JWT" in doc_fail_data["github_app_verify_error"]

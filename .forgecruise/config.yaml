@@ -1,5 +1,5 @@
 project_name: forgecruise
-default_branch: main
+default_branch: master
 protected_branches:
   - main
   - master
@@ -12,5 +12,11 @@ default_verify_cmd: "pytest -q"
 max_concurrent_runs: 2
 max_autofix_rounds: 2
 spec_dir: specs
-runner: mock
-host: local
+runner: antigravity
+host: github
+github_app:
+  app_id: 6325411
+  installation_id: 195584585
+  private_key_path: "~/.config/forgecruise/bot.pem"
+  bot_name: "forgecruise-bot[bot]"
+  bot_email: "371818606+forgecruise-bot[bot]@users.noreply.github.com"

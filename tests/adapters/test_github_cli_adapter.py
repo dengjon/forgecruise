@@ -2,14 +2,32 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
-from forgecruise.hosts.github import GitHostError, GitHubCLIAdapter
+from forgecruise.config import (
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    GitHubAppConfig,
+)
+from forgecruise.hosts.github import (
+    GitHostError,
+    GitHubAppTokenProvider,
+    GitHubCLIAdapter,
+    decode_private_key_material,
+)
 from forgecruise.models import CheckStatus, PullRequestState, SpecContract, SpecKind, SpecStatus
+
+
+def _dummy_pem() -> str:
+    begin = "-----" + "BEGIN RSA " + "PRIVATE KEY-----"
+    end = "-----" + "END RSA " + "PRIVATE KEY-----"
+    return f"{begin}\nMIIEFAKEKEYMATERIALFORUNITTESTS\n{end}\n"
 
 
 def _sample_spec() -> SpecContract:
@@ -126,3 +144,227 @@ def test_github_cli_adapter_surfaces_auth_errors(tmp_path: Path) -> None:
     adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=failing_runner)
     with pytest.raises(GitHostError, match="Bad credentials"):
         adapter.get_pull_request(branch_name="fc/FEAT-001-stream-events")
+
+
+def test_github_app_token_provider_caches_and_auto_refreshes(tmp_path: Path) -> None:
+    fake_pem = tmp_path / "bot.pem"
+    fake_pem.write_text("DUMMY PEM FOR UNIT TEST", encoding="utf-8")
+
+    now = [1_700_000_000.0]
+    http_calls: list[tuple[str, dict[str, str]]] = []
+    mint_count = [0]
+
+    def fake_sign(signing_input: bytes, key_path: Path) -> bytes:
+        assert key_path == fake_pem
+        assert b"." in signing_input
+        return b"signed-bytes"
+
+    def fake_post(url: str, headers: dict[str, str]) -> dict[str, Any]:
+        http_calls.append((url, headers))
+        mint_count[0] += 1
+        return {
+            "token": f"ghs_tok_{mint_count[0]}",
+            "expires_at": "2023-11-14T23:13:20Z",  # 1700003600.0 (now + 3600)
+        }
+
+    cfg = GitHubAppConfig(
+        app_id=6325411,
+        installation_id=195584585,
+        private_key_path=str(fake_pem),
+    )
+    provider = GitHubAppTokenProvider(
+        cfg,
+        refresh_margin_sec=300,
+        sign_fn=fake_sign,
+        http_post_fn=fake_post,
+        clock_fn=lambda: now[0],
+    )
+
+    assert provider.get_token() == "ghs_tok_1"
+    # Still within cache window -> zero extra HTTP calls
+    now[0] += 1800.0
+    assert provider.get_token() == "ghs_tok_1"
+    assert len(http_calls) == 1
+    assert "/app/installations/195584585/access_tokens" in http_calls[0][0]
+
+    # Within 5-min expiry margin -> automatically mints fresh token
+    now[0] = 1_700_003_350.0
+    assert provider.get_token() == "ghs_tok_2"
+    assert len(http_calls) == 2
+
+
+def test_github_cli_adapter_uses_bot_token_for_pr_ops_and_human_auth_for_approve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv(ENV_GITHUB_APP_PRIVATE_KEY, _dummy_pem())
+    monkeypatch.setenv(
+        ENV_GITHUB_APP_PRIVATE_KEY_B64,
+        base64.b64encode(_dummy_pem().encode("utf-8")).decode("ascii"),
+    )
+    fake_pem = tmp_path / "bot.pem"
+    fake_pem.write_text("DUMMY PEM", encoding="utf-8")
+
+    cfg = GitHubAppConfig(
+        app_id=6325411,
+        installation_id=195584585,
+        private_key_path=str(fake_pem),
+    )
+    provider = GitHubAppTokenProvider(
+        cfg,
+        sign_fn=lambda _data, _p: b"sig",
+        http_post_fn=lambda _u, _h: {"token": "ghs_bot_live_token"},
+    )
+
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def fake_runner(
+        argv: list[str], *, env: dict[str, str] | None = None, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((list(argv), dict(env) if env is not None else None))
+        if argv[1:3] == ["pr", "view"]:
+            payload = {
+                "number": 7,
+                "url": "https://github.com/example/repo/pull/7",
+                "headRefName": "fc/FEAT-001-stream-events",
+                "baseRefName": "master",
+                "headRefOid": "deadbeef",
+                "state": "OPEN",
+                "reviewDecision": "APPROVED",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [],
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter = GitHubCLIAdapter(
+        tmp_path,
+        gh_bin="gh",
+        git_bin="git",
+        token_provider=provider,
+        runner_fn=fake_runner,
+    )
+
+    adapter.ensure_pull_request(
+        spec=_sample_spec(),
+        branch_name="fc/FEAT-001-stream-events",
+        target_branch="master",
+        head_sha="deadbeef",
+        body="Bot PR",
+    )
+    push_argv, push_env = calls[0]
+    assert "credential.helper=!gh auth git-credential" in push_argv
+    assert push_env is not None and push_env.get("GH_TOKEN") == "ghs_bot_live_token"
+    assert ENV_GITHUB_APP_PRIVATE_KEY not in push_env
+    assert ENV_GITHUB_APP_PRIVATE_KEY_B64 not in push_env
+
+    calls.clear()
+    adapter.approve_pull_request(pr_number=7)
+    approve_argv, approve_env = calls[0]
+    assert approve_argv[1:3] == ["pr", "review"]
+    assert approve_env is not None and "GH_TOKEN" not in approve_env
+    assert ENV_GITHUB_APP_PRIVATE_KEY not in approve_env
+    assert ENV_GITHUB_APP_PRIVATE_KEY_B64 not in approve_env
+
+
+def test_github_app_token_provider_reads_env_pem_and_base64_and_cleans_ephemeral_file(
+    tmp_path: Path,
+) -> None:
+    pem_text = _dummy_pem()
+    escaped_single_line = pem_text.strip().replace("\n", "\\n")
+    b64_pem = base64.b64encode(pem_text.encode("utf-8")).decode("ascii")
+
+    seen_paths: list[Path] = []
+    seen_contents: list[str] = []
+
+    def fake_sign(signing_input: bytes, key_path: Path) -> bytes:
+        assert b"." in signing_input
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        seen_paths.append(key_path)
+        seen_contents.append(key_path.read_text(encoding="utf-8"))
+        return b"ephemeral-sig"
+
+    cfg = GitHubAppConfig(
+        app_id=6325411,
+        installation_id=195584585,
+        private_key_path=str(tmp_path / "does-not-exist.pem"),
+    )
+
+    # 1. Raw PEM with escaped `\n` from ENV_GITHUB_APP_PRIVATE_KEY
+    provider_raw = GitHubAppTokenProvider(
+        cfg,
+        sign_fn=fake_sign,
+        http_post_fn=lambda _u, _h: {"token": "ghs_from_raw_env"},
+        env={ENV_GITHUB_APP_PRIVATE_KEY: escaped_single_line},
+    )
+    assert provider_raw.get_token() == "ghs_from_raw_env"
+    assert seen_contents[-1] == pem_text
+    assert not seen_paths[-1].exists()
+
+    # 2. Base64 PEM from ENV_GITHUB_APP_PRIVATE_KEY_B64
+    provider_b64 = GitHubAppTokenProvider(
+        cfg,
+        sign_fn=fake_sign,
+        http_post_fn=lambda _u, _h: {"token": "ghs_from_b64_env"},
+        env={ENV_GITHUB_APP_PRIVATE_KEY_B64: f"  {b64_pem[:12]}\n{b64_pem[12:]}  "},
+    )
+    assert provider_b64.get_token() == "ghs_from_b64_env"
+    assert seen_contents[-1] == pem_text
+    assert not seen_paths[-1].exists()
+
+    with pytest.raises(GitHostError, match="Invalid"):
+        decode_private_key_material("not-a-pem-or-valid-b64!!!", encoding="auto")
+
+
+def test_github_app_verify_installation_returns_repos_without_leaking_token(
+    tmp_path: Path,
+) -> None:
+    b64_pem = base64.b64encode(_dummy_pem().encode("utf-8")).decode("ascii")
+    get_calls: list[tuple[str, dict[str, str]]] = []
+
+    def fake_post(_url: str, _headers: dict[str, str]) -> dict[str, Any]:
+        return {
+            "token": "ghs_super_secret_never_serialize",
+            "expires_at": "2026-12-21T20:30:00Z",
+            "repository_selection": "selected",
+            "permissions": {"pull_requests": "write", "contents": "write", "checks": "read"},
+        }
+
+    def fake_get(url: str, headers: dict[str, str]) -> dict[str, Any]:
+        get_calls.append((url, headers))
+        return {
+            "total_count": 2,
+            "repositories": [
+                {"full_name": "dengjon/forgecruise"},
+                {"full_name": "dengjon/another-repo"},
+            ],
+        }
+
+    cfg = GitHubAppConfig(
+        app_id=6325411,
+        installation_id=195584585,
+        private_key_path=str(tmp_path / "unused.pem"),
+        bot_name="forgecruise-bot[bot]",
+        bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+    )
+    provider = GitHubAppTokenProvider(
+        cfg,
+        sign_fn=lambda _d, _p: b"sig",
+        http_post_fn=fake_post,
+        http_get_fn=fake_get,
+        env={ENV_GITHUB_APP_PRIVATE_KEY_B64: b64_pem},
+    )
+
+    verification = provider.verify_installation()
+    assert verification.app_id == 6325411
+    assert verification.installation_id == 195584585
+    assert verification.key_source == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+    assert verification.repositories == ["dengjon/another-repo", "dengjon/forgecruise"]
+    assert verification.permissions == {
+        "checks": "read",
+        "contents": "write",
+        "pull_requests": "write",
+    }
+    assert len(get_calls) == 1
+    assert get_calls[0][1]["Authorization"] == "Bearer ghs_super_secret_never_serialize"
+    assert "ghs_super_secret_never_serialize" not in verification.model_dump_json()
