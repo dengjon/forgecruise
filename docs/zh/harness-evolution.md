@@ -2,7 +2,7 @@
 
 在长时间运行自主研发引擎的过程中，最大的痛点不是“单次任务失败”，而是**同类错误在不同任务间反复重演**（例如每次改动后端响应模型都忘记同步前端 OpenAPI 类型，导致验证阶段反复触发一轮 Auto-Fix）。
 
-ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../forgecruise/harness/)）围绕**“可观测诊断 → 只读建议 → 人工策展落盘 → 认识论隔离注入”**构建了一套可审计、无失控风险的演进闭环。
+ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise/harness/)）围绕**“可观测诊断 → 只读建议 → 人工策展落盘 → 认识论隔离注入”**构建了一套可审计、无失控风险的演进闭环。
 
 ---
 
@@ -85,4 +85,4 @@ flowchart LR
 - `AgentRunner.run_coding(request, lessons)` 显式接收匹配的激活经验列表；
 - `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，让“独立审查零污染”在测试断言与 Web 控制台中随时可验证。
 
-您也可以直接双击打开同目录下的 [`showcase.html`](showcase.html)，在第四个交互模块中动态体验完整的遥测诊断与经验隔离流转。
+您也可以直接双击打开上级目录中的 [`docs/showcase.html`](../showcase.html)，在交互式展板中动态体验完整的架构拓扑、遥测诊断与经验隔离流转。

@@ -21,6 +21,7 @@ interface LaneDefinition {
   id: string;
   title: string;
   subtitle: string;
+  accentColor: string;
   statuses: Set<string>;
 }
 
@@ -29,30 +30,35 @@ const LANES: LaneDefinition[] = [
     id: "draft",
     title: "Draft & Gate",
     subtitle: "Authoring & upfront spec review",
+    accentColor: "var(--fc-text-muted)",
     statuses: new Set(["draft", "review_required"]),
   },
   {
     id: "ready",
     title: "Ready",
     subtitle: "Queued for autonomous dispatch",
+    accentColor: "var(--fc-accent)",
     statuses: new Set(["ready"]),
   },
   {
     id: "active",
     title: "Active",
     subtitle: "Isolated worktree execution",
+    accentColor: "var(--fc-blue)",
     statuses: new Set(["active"]),
   },
   {
     id: "needs_human",
     title: "Needs You",
     subtitle: "High-leverage human decision",
+    accentColor: "var(--fc-amber)",
     statuses: new Set(["needs_human"]),
   },
   {
     id: "merged",
     title: "Merged & Closed",
     subtitle: "Archived contracts",
+    accentColor: "var(--fc-emerald)",
     statuses: new Set(["merged", "closed"]),
   },
 ];
@@ -87,9 +93,9 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
       {needsYouSpecs.length > 0 && (
         <section
           aria-label="Needs You gates"
-          className="rounded-lg border border-[var(--fc-amber-border)] bg-[var(--fc-surface)] p-4"
+          className="fc-panel overflow-hidden border-[var(--fc-amber-border)]"
         >
-          <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="fc-hairline-b flex flex-wrap items-center justify-between gap-2 bg-[var(--fc-amber-bg)] px-4 py-2.5">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 text-[var(--fc-amber)]" />
               <h2 className="m-0 text-sm font-semibold">
@@ -99,58 +105,76 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                 High-leverage gates awaiting explicit CLI or PR action
               </span>
             </div>
+            <span className="fc-pill fc-pill-amber fc-mono">
+              Single Mutation Surface
+            </span>
           </div>
 
-          <div className="grid gap-2.5 md:grid-cols-2">
-            {needsYouSpecs.map((item) => (
-              <div
-                key={item.id}
-                className="fc-panel flex flex-col justify-between gap-2.5 p-3"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => onSelectSpec(item.id)}
-                        className="fc-mono cursor-pointer border-0 bg-transparent p-0 text-xs font-semibold text-[var(--fc-text)] underline-offset-2 hover:underline"
-                      >
-                        {item.id}
-                      </button>
-                      {item.active_gate ? (
-                        <StatusBadge value={item.active_gate} variant="gate" />
+          <div className="grid gap-3 bg-[var(--fc-surface-recessed)] p-3.5 md:grid-cols-2">
+            {needsYouSpecs.map((item) => {
+              const isDanger =
+                item.active_gate === "path_boundary_violation" ||
+                item.active_gate === "circuit_breaker_tripped";
+              return (
+                <div
+                  key={item.id}
+                  className="fc-card flex flex-col justify-between gap-2.5 p-3.5"
+                  style={{
+                    borderLeftWidth: "3px",
+                    borderLeftColor: isDanger
+                      ? "var(--fc-rose)"
+                      : "var(--fc-amber)",
+                  }}
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSpec(item.id)}
+                          className="fc-mono cursor-pointer border-0 bg-transparent p-0 text-xs font-semibold text-[var(--fc-text)] underline-offset-2 hover:underline"
+                        >
+                          {item.id}
+                        </button>
+                        {item.active_gate ? (
+                          <StatusBadge value={item.active_gate} variant="gate" />
+                        ) : null}
+                      </div>
+                      {item.latest_run_id ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenRun(item.latest_run_id!)}
+                          className="fc-btn !px-2 !py-0.5 fc-mono !text-[11px]"
+                        >
+                          {item.latest_run_id}
+                        </button>
                       ) : null}
                     </div>
-                    {item.latest_run_id ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenRun(item.latest_run_id!)}
-                        className="fc-btn !px-2 !py-0.5 fc-mono !text-[11px]"
-                      >
-                        {item.latest_run_id}
-                      </button>
+                    <div className="text-xs font-medium">{item.title}</div>
+                    {item.gate_reason ? (
+                      <div className="text-xs text-[var(--fc-text-secondary)]">
+                        {item.gate_reason}
+                      </div>
                     ) : null}
                   </div>
-                  <div className="text-xs font-medium">{item.title}</div>
-                  {item.gate_reason ? (
-                    <div className="text-xs text-[var(--fc-text-secondary)]">
-                      {item.gate_reason}
-                    </div>
+
+                  {item.suggested_cli ? (
+                    <CopyCommand command={item.suggested_cli} compact />
                   ) : null}
                 </div>
-
-                {item.suggested_cli ? (
-                  <CopyCommand command={item.suggested_cli} compact />
-                ) : null}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
 
       {/* Filter & Search Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5" role="group" aria-label="Filter by kind">
+        <div
+          className="flex items-center gap-1 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-1"
+          role="group"
+          aria-label="Filter by kind"
+        >
           {["all", "feat", "fix", "refactor", "perf"].map((kind) => {
             const active = kindFilter === kind;
             return (
@@ -158,10 +182,10 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                 key={kind}
                 type="button"
                 onClick={() => setKindFilter(kind)}
-                className={`fc-btn !px-2.5 !py-1 uppercase !text-[11px] ${
+                className={`cursor-pointer rounded-md border px-2.5 py-1 uppercase text-[11px] transition-all ${
                   active
-                    ? "!border-[var(--fc-border-strong)] !bg-[var(--fc-surface-muted)] font-semibold"
-                    : "opacity-80"
+                    ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] font-semibold text-[var(--fc-text)] shadow-2xs"
+                    : "border-transparent bg-transparent font-medium text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
                 }`}
               >
                 {kind}
@@ -170,7 +194,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
           })}
         </div>
 
-        <div className="fc-panel flex items-center gap-2 px-2.5 py-1">
+        <div className="fc-panel flex items-center gap-2 px-3 py-1.5">
           <Search className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
           <input
             type="search"
@@ -178,7 +202,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter specs by ID, title, or branch..."
             aria-label="Search specs"
-            className="w-56 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
+            className="w-60 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
           />
         </div>
       </div>
@@ -193,9 +217,13 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
             <section
               key={lane.id}
               aria-label={`Lane ${lane.title}`}
-              className="fc-panel flex min-h-[340px] flex-col"
+              className="fc-lane flex min-h-[360px] flex-col"
             >
-              <header className="fc-hairline-b flex items-center justify-between px-3 py-2.5">
+              <div
+                className="h-[2px] w-full"
+                style={{ backgroundColor: lane.accentColor, opacity: 0.72 }}
+              />
+              <header className="fc-hairline-b flex items-center justify-between bg-[var(--fc-surface)] px-3 py-2.5">
                 <div>
                   <div className="text-xs font-semibold">{lane.title}</div>
                   <div className="text-[11px] text-[var(--fc-text-muted)]">
@@ -209,7 +237,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
 
               <div className="flex-1 space-y-2.5 p-2.5">
                 {laneSpecs.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-[var(--fc-text-muted)]">
+                  <div className="rounded-md border border-dashed border-[var(--fc-border)] py-8 text-center text-xs text-[var(--fc-text-muted)]">
                     No specs
                   </div>
                 ) : (
@@ -217,7 +245,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                     <article
                       key={spec.id}
                       onClick={() => onSelectSpec(spec.id)}
-                      className="fc-panel cursor-pointer space-y-2 p-2.5 transition-colors hover:border-[var(--fc-border-strong)]"
+                      className="fc-card fc-card-interactive space-y-2 p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <span className="fc-mono text-xs font-semibold">

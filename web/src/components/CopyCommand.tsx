@@ -25,11 +25,11 @@ export function CopyCommand({ command, compact = false }: CopyCommandProps) {
   return (
     <div
       className={`fc-panel-muted flex items-center justify-between gap-2 ${
-        compact ? "px-2 py-1" : "px-2.5 py-1.5"
+        compact ? "px-2.5 py-1.5" : "px-3 py-2"
       }`}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
-        <Terminal className="h-3.5 w-3.5 shrink-0 opacity-60" />
+      <div className="flex min-w-0 items-center gap-2">
+        <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--fc-accent)] opacity-80" />
         <code className="fc-mono truncate text-xs" title={command}>
           {command}
         </code>

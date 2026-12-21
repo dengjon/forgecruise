@@ -1,4 +1,4 @@
-type Tone = "neutral" | "blue" | "amber" | "emerald" | "rose";
+type Tone = "neutral" | "accent" | "blue" | "amber" | "emerald" | "rose";
 
 interface StatusBadgeProps {
   value: string;
@@ -10,6 +10,15 @@ const GATE_LABELS: Record<string, string> = {
   path_boundary_violation: "Path Boundary Violation",
   circuit_breaker_tripped: "Circuit Breaker Tripped",
   awaiting_pr_approval: "Awaiting PR Approval",
+};
+
+const DOT_COLORS: Record<Tone, string> = {
+  neutral: "bg-[var(--fc-text-muted)]",
+  accent: "bg-[var(--fc-accent)]",
+  blue: "bg-[var(--fc-blue)]",
+  amber: "bg-[var(--fc-amber)]",
+  emerald: "bg-[var(--fc-emerald)]",
+  rose: "bg-[var(--fc-rose)]",
 };
 
 function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone {
@@ -35,7 +44,7 @@ function resolveTone(value: string, variant: StatusBadgeProps["variant"]): Tone 
   }
 
   if (variant === "kind") {
-    if (key === "feat") return "blue";
+    if (key === "feat") return "accent";
     if (key === "fix") return "amber";
     if (key === "perf") return "emerald";
     return "neutral";
@@ -62,9 +71,13 @@ export function StatusBadge({ value, variant = "status" }: StatusBadgeProps) {
     variant === "gate"
       ? GATE_LABELS[value] ?? value.replaceAll("_", " ")
       : value.replaceAll("_", " ");
+  const showDot = variant === "status" || variant === "gate" || variant === "lesson";
 
   return (
     <span className={`fc-pill fc-pill-${tone} uppercase tracking-wider`}>
+      {showDot && (
+        <span className={`inline-block h-1.5 w-1.5 rounded-full ${DOT_COLORS[tone]}`} />
+      )}
       {label}
     </span>
   );

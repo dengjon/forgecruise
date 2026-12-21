@@ -21,6 +21,37 @@ interface RunsViewProps {
   onSelectSpec: (specId: string) => void;
 }
 
+function renderHighlightedDiff(diffText: string) {
+  return diffText.split("\n").map((line, index) => {
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      return (
+        <span key={index} className="fc-diff-add">
+          {line}
+        </span>
+      );
+    }
+    if (line.startsWith("-") && !line.startsWith("---")) {
+      return (
+        <span key={index} className="fc-diff-del">
+          {line}
+        </span>
+      );
+    }
+    if (line.startsWith("@@")) {
+      return (
+        <span key={index} className="fc-diff-hunk">
+          {line}
+        </span>
+      );
+    }
+    return (
+      <span key={index} className="block px-1">
+        {line || " "}
+      </span>
+    );
+  });
+}
+
 export function RunsView({
   runs,
   selectedRunId,
@@ -63,10 +94,16 @@ export function RunsView({
     );
   }
 
+  const codingMs = detail?.coding_ms ?? 0;
+  const reviewMs = detail?.review_ms ?? 0;
+  const autofixMs = detail?.autofix_ms ?? 0;
+  const verifyMs = detail?.verify_ms ?? 0;
+  const totalDetailMs = Math.max(codingMs + reviewMs + autofixMs + verifyMs, 1);
+
   return (
-    <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
+    <div className="grid gap-4 lg:grid-cols-[310px_1fr]">
       {/* Left Run Selector */}
-      <aside className="fc-panel overflow-hidden">
+      <aside className="fc-panel overflow-hidden self-start">
         <header className="fc-hairline-b flex items-center justify-between px-3.5 py-2.5">
           <span className="text-xs font-semibold">Execution Runs</span>
           <span className="fc-pill fc-pill-neutral fc-mono">{runs.length}</span>
@@ -74,20 +111,21 @@ export function RunsView({
         <div className="divide-y divide-[var(--fc-border)]">
           {runs.map((run) => {
             const isSelected = run.id === activeId;
-            const totalMs =
-              (run.coding_ms ?? 0) +
-              (run.review_ms ?? 0) +
-              (run.autofix_ms ?? 0) +
-              (run.verify_ms ?? 0);
+            const cMs = run.coding_ms ?? 0;
+            const rMs = run.review_ms ?? 0;
+            const aMs = run.autofix_ms ?? 0;
+            const vMs = run.verify_ms ?? 0;
+            const totalMs = cMs + rMs + aMs + vMs;
+            const denom = Math.max(totalMs, 1);
             return (
               <button
                 key={run.id}
                 type="button"
                 onClick={() => onSelectRun(run.id)}
-                className={`flex w-full cursor-pointer flex-col gap-1.5 border-0 px-3.5 py-3 text-left transition-colors ${
+                className={`flex w-full cursor-pointer flex-col gap-1.5 border-0 border-l-2 px-3.5 py-3 text-left transition-colors ${
                   isSelected
-                    ? "bg-[var(--fc-surface-muted)]"
-                    : "bg-transparent hover:bg-[var(--fc-surface-muted)]"
+                    ? "border-l-[var(--fc-accent)] bg-[var(--fc-surface-muted)]"
+                    : "border-l-transparent bg-transparent hover:bg-[var(--fc-surface-recessed)]"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -104,6 +142,42 @@ export function RunsView({
                   <span className="fc-mono truncate">{run.target_branch}</span>
                   <span className="fc-mono">{totalMs}ms</span>
                 </div>
+                {totalMs > 0 && (
+                  <div className="fc-meter-track mt-0.5 !h-1">
+                    {cMs > 0 && (
+                      <div
+                        style={{
+                          width: `${(cMs / denom) * 100}%`,
+                          backgroundColor: "var(--fc-accent)",
+                        }}
+                      />
+                    )}
+                    {rMs > 0 && (
+                      <div
+                        style={{
+                          width: `${(rMs / denom) * 100}%`,
+                          backgroundColor: "var(--fc-emerald)",
+                        }}
+                      />
+                    )}
+                    {aMs > 0 && (
+                      <div
+                        style={{
+                          width: `${(aMs / denom) * 100}%`,
+                          backgroundColor: "var(--fc-amber)",
+                        }}
+                      />
+                    )}
+                    {vMs > 0 && (
+                      <div
+                        style={{
+                          width: `${(vMs / denom) * 100}%`,
+                          backgroundColor: "var(--fc-blue)",
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
               </button>
             );
           })}
@@ -115,7 +189,7 @@ export function RunsView({
         {detail ? (
           <>
             {/* Run Summary Card */}
-            <div className="fc-panel space-y-3 p-4">
+            <div className="fc-panel space-y-3.5 p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -154,20 +228,70 @@ export function RunsView({
                   </div>
                 </div>
 
-                {/* Stage Latency Breakdown */}
-                <div className="flex flex-wrap gap-1.5 text-[11px]">
-                  <span className="fc-pill fc-pill-neutral fc-mono">
-                    coding {detail.coding_ms ?? 0}ms
-                  </span>
-                  <span className="fc-pill fc-pill-neutral fc-mono">
-                    review {detail.review_ms ?? 0}ms
-                  </span>
-                  <span className="fc-pill fc-pill-neutral fc-mono">
-                    autofix {detail.autofix_ms ?? 0}ms
-                  </span>
-                  <span className="fc-pill fc-pill-neutral fc-mono">
-                    verify {detail.verify_ms ?? 0}ms
-                  </span>
+                {/* Segmented Stage Latency Breakdown */}
+                <div className="min-w-[240px] flex-1 max-w-sm space-y-1.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2">
+                  <div className="flex items-center justify-between text-[11px] text-[var(--fc-text-muted)]">
+                    <span>Stage Latency Split</span>
+                    <span className="fc-mono font-medium text-[var(--fc-text)]">
+                      {codingMs + reviewMs + autofixMs + verifyMs}ms
+                    </span>
+                  </div>
+                  <div className="fc-meter-track !h-2">
+                    {codingMs > 0 && (
+                      <div
+                        title={`coding ${codingMs}ms`}
+                        style={{
+                          width: `${(codingMs / totalDetailMs) * 100}%`,
+                          backgroundColor: "var(--fc-accent)",
+                        }}
+                      />
+                    )}
+                    {reviewMs > 0 && (
+                      <div
+                        title={`review ${reviewMs}ms`}
+                        style={{
+                          width: `${(reviewMs / totalDetailMs) * 100}%`,
+                          backgroundColor: "var(--fc-emerald)",
+                        }}
+                      />
+                    )}
+                    {autofixMs > 0 && (
+                      <div
+                        title={`autofix ${autofixMs}ms`}
+                        style={{
+                          width: `${(autofixMs / totalDetailMs) * 100}%`,
+                          backgroundColor: "var(--fc-amber)",
+                        }}
+                      />
+                    )}
+                    {verifyMs > 0 && (
+                      <div
+                        title={`verify ${verifyMs}ms`}
+                        style={{
+                          width: `${(verifyMs / totalDetailMs) * 100}%`,
+                          backgroundColor: "var(--fc-blue)",
+                        }}
+                      />
+                    )}
+                  </div>
+                  <div className="fc-mono flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[var(--fc-text-secondary)]">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--fc-accent)]" />
+                      coding {codingMs}ms
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--fc-emerald)]" />
+                      review {reviewMs}ms
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--fc-amber)]" />
+                      autofix {autofixMs}ms
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--fc-blue)]" />
+                      verify {verifyMs}ms
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -182,7 +306,7 @@ export function RunsView({
               )}
             </div>
 
-            {/* Multi-Round Execution Timeline */}
+            {/* Multi-Round Execution Timeline with Vertical Rail */}
             <div className="fc-panel overflow-hidden">
               <header className="fc-hairline-b flex items-center justify-between px-4 py-2.5">
                 <span className="text-xs font-semibold">
@@ -193,90 +317,107 @@ export function RunsView({
                 </span>
               </header>
 
-              <div className="divide-y divide-[var(--fc-border)]">
-                {(detail.steps ?? []).map((step) => {
-                  const hasDetails = Boolean(
-                    step.output_excerpt || step.diff_excerpt,
-                  );
-                  const isExpanded = Boolean(expandedSteps[step.id]);
-                  const isReview = step.kind === "review";
-                  const isCodingOrFix =
-                    step.kind === "coding" || step.kind === "autofix";
-                  const injected = step.lessons_injected ?? [];
+              <div className="p-4">
+                <div className="relative ml-2.5 space-y-3 border-l-2 border-[var(--fc-border)] pl-5">
+                  {(detail.steps ?? []).map((step) => {
+                    const hasDetails = Boolean(
+                      step.output_excerpt || step.diff_excerpt,
+                    );
+                    const isExpanded = Boolean(expandedSteps[step.id]);
+                    const isReview = step.kind === "review";
+                    const isCodingOrFix =
+                      step.kind === "coding" || step.kind === "autofix";
+                    const injected = step.lessons_injected ?? [];
 
-                  return (
-                    <div key={step.id} className="px-4 py-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          {step.status === "passed" ? (
-                            <CheckCircle2 className="h-3.5 w-3.5 text-[var(--fc-emerald)]" />
-                          ) : step.status === "failed" ? (
-                            <XCircle className="h-3.5 w-3.5 text-[var(--fc-rose)]" />
-                          ) : (
-                            <Clock className="h-3.5 w-3.5 text-[var(--fc-blue)]" />
-                          )}
-                          <span className="fc-pill fc-pill-neutral fc-mono">
-                            r{step.round_num ?? 0}
-                          </span>
-                          <StatusBadge value={step.kind} />
-                          <span className="text-xs font-medium">
-                            {step.summary}
-                          </span>
-                        </div>
+                    const nodeRingColor =
+                      step.status === "passed"
+                        ? "var(--fc-emerald)"
+                        : step.status === "failed"
+                          ? "var(--fc-rose)"
+                          : "var(--fc-blue)";
 
-                        <div className="flex items-center gap-2">
-                          {isReview && (
-                            <span
-                              className="fc-pill fc-pill-emerald"
-                              title="Independent Reviewer receives zero lessons by construction"
-                            >
-                              <ShieldOff className="h-3 w-3" />
-                              0 Lessons · Isolated Reviewer
-                            </span>
-                          )}
-                          {isCodingOrFix && injected.length > 0 && (
-                            <span className="fc-pill fc-pill-blue fc-mono">
-                              <BookOpen className="h-3 w-3" />
-                              {injected.join(", ")}
-                            </span>
-                          )}
-                          <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
-                            {step.duration_ms ?? 0}ms
-                          </span>
-                          {hasDetails && (
-                            <button
-                              type="button"
-                              onClick={() => toggleStep(step.id)}
-                              className="fc-btn !px-1.5 !py-0.5 !text-[11px]"
-                            >
-                              {isExpanded ? (
-                                <ChevronDown className="h-3 w-3" />
+                    return (
+                      <div key={step.id} className="relative">
+                        {/* Vertical Rail Node */}
+                        <span
+                          className="absolute -left-[27px] top-3.5 flex h-3 w-3 items-center justify-center rounded-full border-2 bg-[var(--fc-surface)]"
+                          style={{ borderColor: nodeRingColor }}
+                        />
+
+                        <div className="fc-card px-3.5 py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {step.status === "passed" ? (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-[var(--fc-emerald)]" />
+                              ) : step.status === "failed" ? (
+                                <XCircle className="h-3.5 w-3.5 text-[var(--fc-rose)]" />
                               ) : (
-                                <ChevronRight className="h-3 w-3" />
+                                <Clock className="h-3.5 w-3.5 text-[var(--fc-blue)]" />
                               )}
-                              <span>Logs/Diff</span>
-                            </button>
+                              <span className="fc-pill fc-pill-neutral fc-mono">
+                                r{step.round_num ?? 0}
+                              </span>
+                              <StatusBadge value={step.kind} />
+                              <span className="text-xs font-medium">
+                                {step.summary}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              {isReview && (
+                                <span
+                                  className="fc-pill fc-pill-emerald"
+                                  title="Independent Reviewer receives zero lessons by construction"
+                                >
+                                  <ShieldOff className="h-3 w-3" />
+                                  0 Lessons · Isolated Reviewer
+                                </span>
+                              )}
+                              {isCodingOrFix && injected.length > 0 && (
+                                <span className="fc-pill fc-pill-accent fc-mono">
+                                  <BookOpen className="h-3 w-3" />
+                                  {injected.join(", ")}
+                                </span>
+                              )}
+                              <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
+                                {step.duration_ms ?? 0}ms
+                              </span>
+                              {hasDetails && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleStep(step.id)}
+                                  className="fc-btn !px-1.5 !py-0.5 !text-[11px]"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3 w-3" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3" />
+                                  )}
+                                  <span>Logs/Diff</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {hasDetails && isExpanded && (
+                            <div className="mt-2.5 space-y-2">
+                              {step.output_excerpt ? (
+                                <pre className="fc-panel-muted m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed">
+                                  {step.output_excerpt}
+                                </pre>
+                              ) : null}
+                              {step.diff_excerpt ? (
+                                <pre className="fc-panel-muted m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed">
+                                  {renderHighlightedDiff(step.diff_excerpt)}
+                                </pre>
+                              ) : null}
+                            </div>
                           )}
                         </div>
                       </div>
-
-                      {hasDetails && isExpanded && (
-                        <div className="mt-2.5 space-y-2">
-                          {step.output_excerpt ? (
-                            <pre className="fc-panel-muted m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed">
-                              {step.output_excerpt}
-                            </pre>
-                          ) : null}
-                          {step.diff_excerpt ? (
-                            <pre className="fc-panel-muted m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed">
-                              {step.diff_excerpt}
-                            </pre>
-                          ) : null}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
