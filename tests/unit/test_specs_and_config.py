@@ -48,6 +48,8 @@ def test_project_config_roundtrip_and_protected_branch_matching(tmp_path: Path) 
     with pytest.raises(ConfigError):
         load_config(repo)
 
+    from forgecruise.config import GitHubAppConfig
+
     cfg = ProjectConfig(
         project_name="core-engine",
         default_branch="main",
@@ -57,12 +59,20 @@ def test_project_config_roundtrip_and_protected_branch_matching(tmp_path: Path) 
         max_autofix_rounds=2,
         runner=RunnerKind.MOCK,
         host=HostKind.LOCAL,
+        github_app=GitHubAppConfig(
+            app_id="6325411",
+            installation_id="195584585",
+            private_key_path="~/.config/forgecruise/forgecruise-bot.private-key.pem",
+        ),
     )
     save_config(repo, cfg)
     loaded = load_config(repo)
 
     assert loaded.project_name == "core-engine"
     assert loaded.protected_paths == ["tests/", ".github/", ".forgecruise/"]
+    assert loaded.github_app is not None
+    assert loaded.github_app.app_id == "6325411"
+    assert loaded.github_app.installation_id == "195584585"
     assert loaded.is_protected_branch("main") is True
     assert loaded.is_protected_branch("release/2026.12") is True
     assert loaded.is_protected_branch("feat/stream-events") is False

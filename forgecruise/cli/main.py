@@ -37,7 +37,11 @@ from forgecruise.harness.lessons import (
     LessonNotFoundError,
     LessonValidationError,
 )
-from forgecruise.hosts.github import GitHubCLIAdapter
+from forgecruise.hosts.github import (
+    GitHostError,
+    GitHubCLIAdapter,
+    resolve_github_app_provider,
+)
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import LessonStatus, SpecKind
 from forgecruise.ports import AgentRunner, GitHostAdapter
@@ -121,7 +125,9 @@ def _build_engine(
     sandbox = GitWorktreeSandbox(root, protected_paths=cfg.protected_paths)
     runner: AgentRunner = CodexRunner() if cfg.runner == RunnerKind.CODEX else MockRunner()
     host: GitHostAdapter = (
-        GitHubCLIAdapter(root) if cfg.host == HostKind.GITHUB else LocalGitAdapter(root, store)
+        GitHubCLIAdapter(root, github_app=cfg.github_app)
+        if cfg.host == HostKind.GITHUB
+        else LocalGitAdapter(root, store)
     )
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
@@ -217,8 +223,31 @@ def cmd_doctor(
     except ConfigError as exc:
         config_error = str(exc)
 
+    github_app_configured = False
+    github_app_ready = False
+    github_app_id: str | None = None
+    github_app_installation_id: str | None = None
+    github_app_error: str | None = None
+    try:
+        provider = resolve_github_app_provider(
+            github_app=cfg.github_app if cfg else None,
+            repo_root=root,
+        )
+        if provider is not None:
+            github_app_configured = True
+            github_app_id = provider.app_id
+            github_app_installation_id = provider.installation_id
+            if provider.private_key_path is not None and not provider.private_key_path.is_file():
+                github_app_error = f"Private key not found: {provider.private_key_path}"
+            else:
+                github_app_ready = True
+    except GitHostError as exc:
+        github_app_configured = True
+        github_app_error = str(exc)
+
     py_ok = sys.version_info >= (3, 12)
-    healthy = py_ok and git_ok and git_repo_ok and config_ok
+    bot_ok = (not github_app_configured) or github_app_ready
+    healthy = py_ok and git_ok and git_repo_ok and config_ok and bot_ok
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     report = {
         "ok": healthy,
@@ -229,6 +258,11 @@ def cmd_doctor(
         "git_worktree_ok": git_repo_ok,
         "gh_available": gh_bin is not None,
         "codex_available": codex_bin is not None,
+        "github_app_configured": github_app_configured,
+        "github_app_ready": github_app_ready,
+        "github_app_id": github_app_id,
+        "github_app_installation_id": github_app_installation_id,
+        "github_app_error": github_app_error,
         "config_valid": config_ok,
         "config_error": config_error or None,
         "runner": cfg.runner.value if cfg else None,
@@ -244,6 +278,15 @@ def cmd_doctor(
         table.add_row("Git CLI & Worktree", "OK" if (git_ok and git_repo_ok) else "FAIL")
         table.add_row("Config (.forgecruise/config.yaml)", "OK" if config_ok else config_error)
         table.add_row("GitHub CLI (gh)", "Available" if gh_bin else "Optional (not found)")
+        if github_app_configured:
+            bot_status = (
+                f"OK (app_id={github_app_id}, installation_id={github_app_installation_id})"
+                if github_app_ready
+                else f"FAIL ({github_app_error})"
+            )
+        else:
+            bot_status = "Optional (not configured)"
+        table.add_row("GitHub App Bot", bot_status)
         table.add_row("Codex CLI (codex)", "Available" if codex_bin else "Optional (not found)")
         console.print(table)
 
@@ -650,7 +693,7 @@ def cmd_pr_approve(
         engine = _build_engine(root, cfg, spec_store, lesson_store, store)
         try:
             updated_run = engine.approve_pr(spec_id, approver=approver)
-        except (SpecNotFoundError, ValueError) as exc:
+        except (SpecNotFoundError, ValueError, GitHostError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 

@@ -40,6 +40,32 @@ def _normalize_rel_prefix(raw: str) -> str:
     return cleaned
 
 
+class GitHubAppConfig(BaseModel):
+    """Optional GitHub App bot configuration for autonomous PR creation and merges."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    app_id: str | None = Field(default=None, min_length=1)
+    installation_id: str | None = Field(default=None, min_length=1)
+    private_key_path: str | None = Field(default=None, min_length=1)
+
+    @field_validator("app_id", "installation_id", mode="before")
+    @classmethod
+    def _coerce_numeric_id(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @field_validator("private_key_path", mode="before")
+    @classmethod
+    def _clean_key_path(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+
 class ProjectConfig(BaseModel):
     """Canonical project-level configuration stored at `.forgecruise/config.yaml`."""
 
@@ -57,6 +83,7 @@ class ProjectConfig(BaseModel):
     spec_dir: str = Field(default="specs", min_length=1)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
     host: HostKind = Field(default=HostKind.LOCAL)
+    github_app: GitHubAppConfig | None = None
 
     @field_validator("protected_paths")
     @classmethod
@@ -126,7 +153,7 @@ def save_config(repo_root: Path, config: ProjectConfig) -> Path:
     cfg_path = config_file_path(repo_root)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     state_dir_path(repo_root).mkdir(parents=True, exist_ok=True)
-    payload = config.model_dump(mode="json")
+    payload = config.model_dump(mode="json", exclude_none=True)
     rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
     cfg_path.write_text(rendered, encoding="utf-8")
     return cfg_path

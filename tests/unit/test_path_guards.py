@@ -22,6 +22,10 @@ def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
         "HOME": "/tmp/fake-home",
         "GH_TOKEN": "ghp_secret_value",
         "GITHUB_TOKEN": "ghs_secret_value",
+        "FORGECRUISE_GITHUB_APP_ID": "6325411",
+        "FORGECRUISE_GITHUB_APP_INSTALLATION_ID": "195584585",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY": "secret-pem",
+        "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH": "/tmp/bot.pem",
         "OPENAI_API_KEY": "sk-secret",
         "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
@@ -31,6 +35,10 @@ def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
 
     assert "GH_TOKEN" not in clean
     assert "GITHUB_TOKEN" not in clean
+    assert "FORGECRUISE_GITHUB_APP_ID" not in clean
+    assert "FORGECRUISE_GITHUB_APP_INSTALLATION_ID" not in clean
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY" not in clean
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH" not in clean
     assert "OPENAI_API_KEY" not in clean
     assert "SSH_AUTH_SOCK" not in clean
     assert "AWS_SECRET_ACCESS_KEY" not in clean
