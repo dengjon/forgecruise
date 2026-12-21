@@ -65,10 +65,15 @@ def build_sanitized_env(
     base_env: dict[str, str] | None = None,
     *,
     extra_allow: set[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    include_engine_python: bool = True,
 ) -> dict[str, str]:
     """Construct a minimal environment stripping tokens, SSH sockets, and Git overrides."""
     source = dict(os.environ) if base_env is None else dict(base_env)
     allowed = set(SAFE_ENV_WHITELIST)
+    if not include_engine_python:
+        allowed.discard("VIRTUAL_ENV")
+        allowed.discard("PYTHONPATH")
     if extra_allow:
         allowed |= extra_allow
 
@@ -79,11 +84,18 @@ def build_sanitized_env(
         if key in allowed:
             clean[key] = value
 
-    py_bin_dir = str(Path(sys.executable).resolve().parent)
-    existing_path = clean.get("PATH", "/usr/bin:/bin")
-    path_parts = existing_path.split(os.pathsep) if existing_path else []
-    if py_bin_dir not in path_parts:
-        clean["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}"
+    if include_engine_python:
+        py_bin_dir = str(Path(sys.executable).parent)
+        existing_path = clean.get("PATH", "/usr/bin:/bin")
+        path_parts = existing_path.split(os.pathsep) if existing_path else []
+        if py_bin_dir not in path_parts:
+            clean["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}"
+
+    if extra_env:
+        for key, value in extra_env.items():
+            if key in SENSITIVE_ENV_KEYS and (extra_allow is None or key not in extra_allow):
+                continue
+            clean[key] = value
 
     clean["GIT_TERMINAL_PROMPT"] = "0"
     clean.setdefault("LANG", "C.UTF-8")
@@ -190,6 +202,10 @@ class GitWorktreeSandbox:
         *,
         protected_paths: list[str],
         worktrees_root: Path | None = None,
+        state_dir: Path | None = None,
+        project_id: str | None = None,
+        include_engine_python: bool = True,
+        prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
         verify_timeout_sec: int = 300,
         author_name: str = "ForgeCruise Agent",
@@ -198,6 +214,10 @@ class GitWorktreeSandbox:
         self.repo_root = repo_root
         self.protected_paths = list(protected_paths)
         self.worktrees_root = worktrees_root or worktrees_dir_path(repo_root)
+        self.state_dir = state_dir
+        self.project_id = project_id
+        self.include_engine_python = include_engine_python
+        self.prepend_worktree_pythonpath = prepend_worktree_pythonpath
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.verify_timeout_sec = verify_timeout_sec
         self.author_name = author_name
@@ -335,12 +355,31 @@ class GitWorktreeSandbox:
 
     def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
         """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+        extra_env: dict[str, str] = {
+            "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
+            "FORGECRUISE_REPO_DIR": str(self.repo_root),
+        }
+        if self.state_dir is not None:
+            extra_env["FORGECRUISE_STATE_DIR"] = str(self.state_dir)
+        if self.project_id:
+            extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
+
+        env = build_sanitized_env(
+            include_engine_python=self.include_engine_python,
+            extra_env=extra_env,
+        )
+        if self.prepend_worktree_pythonpath:
+            existing_pp = env.get("PYTHONPATH", "").strip()
+            env["PYTHONPATH"] = (
+                f"{worktree_path}{os.pathsep}{existing_pp}" if existing_pp else str(worktree_path)
+            )
+
         start = time.monotonic()
         try:
             proc = subprocess.run(
                 ["/bin/sh", "-c", verify_cmd],
                 cwd=worktree_path,
-                env=build_sanitized_env(),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=self.verify_timeout_sec,

@@ -6,12 +6,31 @@ All state-changing actions in ForgeCruise execute through the `forgecruise` CLI,
 - `1`: Validation, lookup, or gate check failed.
 - `2`: Usage error or missing/invalid `.forgecruise/config.yaml`.
 
-## Project Configuration (`.forgecruise/config.yaml`)
+## Project Configuration (Single-Repo vs. Multi-Project Control Plane)
 
-`forgecruise init` creates `.forgecruise/config.yaml` (safe to commit to Git) and `.forgecruise/state/` (gitignored local SQLite WAL and worktrees):
+ForgeCruise supports two first-class topologies with identical Spec and Harness mechanics:
+
+1. **Single-Repo Mode**: `forgecruise init` creates `.forgecruise/config.yaml` and `specs/{active,archive,lessons}` directly inside a repository.
+2. **Multi-Project Workspace Mode**: `forgecruise workspace init` initializes a dedicated control-plane repository (such as `engineering-specs`) containing:
+   - `.forgecruise/workspace.yaml`: shared defaults (`runner`, `host`, `github_app`, `min_engine_version`, `protected_branches`, `protected_paths`, `max_autofix_rounds`).
+   - `.forgecruise/local.yaml` (gitignored): per-machine overrides such as local `projects.<id>.repo_path` or temporary `runner`.
+   - `projects/<id>/config.yaml`: per-project `repo_url` (or `repo_path`), `default_branch`, `setup_cmd`, `default_verify_cmd`, `prepend_worktree_pythonpath`, and project-specific overrides.
+   - `projects/<id>/specs/{active,archive,lessons}`: Git-versioned contracts and lessons isolated from target source trees.
+   - `.forgecruise/state/` (gitignored): managed target clones (`repos/<id>/`) and per-project SQLite WAL + worktrees (`projects/<id>/`).
+
+### Resolution Precedence & Auto-Discovery
+
+When invoked without `--path`, ForgeCruise discovers its context in order:
+1. Nearest `.forgecruise/workspace.yaml` (auto-detecting `<id>` when inside `projects/<id>/`, or reading `--project` / `FORGECRUISE_PROJECT`).
+2. Nearest `.forgecruise/config.yaml` (single-repo mode).
+3. Machine-local default workspace from `FORGECRUISE_WORKSPACE` or `~/.config/forgecruise/workspace`, automatically matching the current pure Git repository's `origin` remote against `projects/*/config.yaml` `repo_url`.
+
+Explicit `--path <dir>` never silently falls back to `FORGECRUISE_WORKSPACE`.
+
+### Example Single-Repo `.forgecruise/config.yaml`
 
 ```yaml
-project_name: forgecruise
+project_name: my-service
 default_branch: main
 protected_branches:
   - main
@@ -25,7 +44,7 @@ default_verify_cmd: "pytest -q"
 max_concurrent_runs: 2
 max_autofix_rounds: 2
 spec_dir: specs
-runner: mock          # mock | codex
+runner: mock          # mock | codex | antigravity
 host: local           # local | github
 ```
 
@@ -34,26 +53,36 @@ host: local           # local | github
 | Field | Default | Description |
 | --- | --- | --- |
 | `project_name` | `"forgecruise"` | Display name shown in CLI reports and Web Console header. |
+| `repo_url` | `null` | Remote Git URL for managed clone checkout in multi-project mode. |
+| `repo_path` | `null` | Optional local repository checkout path overriding managed clone. |
 | `default_branch` | `"main"` | Default `target_branch` assigned by `forgecruise spec new`. |
 | `protected_branches` | `["main", "master", "release/*"]` | Glob patterns requiring human PR approval (`awaiting_pr_approval`) before squash-merge. |
 | `protected_paths` | `["tests/", ".github/", ".forgecruise/"]` | Repository prefixes blocked unless explicitly listed in a Spec's `authorized_protected_paths`. |
+| `setup_cmd` | `null` | Optional language-agnostic shell command run by `project sync` or initial managed clone. |
 | `default_verify_cmd` | `"pytest -q"` | Shell command run by the control plane during `verifying` when `spec.verify_cmd` is `null`. |
+| `prepend_worktree_pythonpath` | `false` | Prepend active worktree path to `PYTHONPATH` during `verify_cmd` (essential for Python self-hosting). |
 | `max_concurrent_runs` | `2` | Maximum simultaneous active runs dispatched per orchestration tick. |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
-| `spec_dir` | `"specs"` | Repository-relative directory containing `active/`, `archive/`, and `lessons/`. |
-| `runner` | `"mock"` | Agent execution backend: `mock` (offline deterministic) or `codex` (`codex exec --json`). |
+| `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
+| `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, or `antigravity`. |
 | `host` | `"local"` | Pull Request backend: `local` (offline Git two-tree squash merge) or `github` (`gh pr`). |
 
 ---
 
 ## CLI Command Reference
 
-### Workspace Setup & Health
+### Workspace Setup, Multi-Repo Onboarding & Health
 
 ```bash
 forgecruise init [--path .] [--name my-service] [--default-branch main] [--json]
-forgecruise doctor [--path .] [--json]
+forgecruise workspace init [--path .] [--runner mock|codex|antigravity] [--host local|github] [--json]
+forgecruise project list [--path .] [--json]
+forgecruise project add <id> --repo-url <url> [--default-branch main] [--setup-cmd "..."] [--verify-cmd "..."] [--sync] [--json]
+forgecruise project sync <id> [--skip-setup] [--no-fetch] [--path .] [--repo <dir>] [--json]
+forgecruise doctor [--path .] [--project <id>] [--repo <dir>] [--verify-bot] [--json]
 ```
+
+> All `spec`, `run`, `pr`, `harness`, `lesson`, `bot`, and `serve` commands accept `--project <id>` (`-p`) when operating inside a multi-project workspace. Execution commands (`run`, `pr`, `project sync`, `doctor`, `serve`) also accept `--repo <dir>` to override the target repository path.
 
 ### Spec Contract Authoring & Entry Gates
 

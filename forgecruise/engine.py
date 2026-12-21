@@ -58,6 +58,7 @@ class WorkflowEngine:
         runner: AgentRunner,
         host: GitHostAdapter,
         lesson_provider: LessonProvider | None = None,
+        cli_project_flag: str = "",
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -67,6 +68,7 @@ class WorkflowEngine:
         self.runner = runner
         self.host = host
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
+        self._cli_flag = cli_project_flag
 
     def sync_specs(self) -> list[SpecContract]:
         """Synchronize filesystem Spec contracts into SQLite `specs_index`."""
@@ -150,7 +152,9 @@ class WorkflowEngine:
                         finished_at=now,
                     )
                 )
-                self.spec_store.set_status(run.spec_id, SpecStatus.READY)
+                existing_spec = self.spec_store.get_spec(run.spec_id)
+                if existing_spec.status in {SpecStatus.ACTIVE, SpecStatus.NEEDS_HUMAN}:
+                    self.spec_store.set_status(run.spec_id, SpecStatus.READY)
                 self.store.append_event(
                     "run.recovered",
                     f"Reset interrupted pre-PR run {run.id} ({run.spec_id}) to ready.",
@@ -165,7 +169,7 @@ class WorkflowEngine:
                     f"Process interrupted during {run.phase.value}; "
                     "reconciled to needs_human for explicit retry."
                 )
-                cli_hint = f"forgecruise run retry {run.spec_id}"
+                cli_hint = f"forgecruise run retry {run.spec_id}{self._cli_flag}"
                 updated = self.store.update_run(
                     run.model_copy(
                         update={
@@ -188,7 +192,6 @@ class WorkflowEngine:
                         finished_at=now,
                     )
                 )
-                self.spec_store.set_status(run.spec_id, SpecStatus.NEEDS_HUMAN)
                 self.store.append_event(
                     "run.recovered",
                     reason,
@@ -216,7 +219,7 @@ class WorkflowEngine:
         for spec in specs:
             if spec_id and spec.id != spec_id.strip().upper():
                 continue
-            if spec.status != SpecStatus.NEEDS_HUMAN:
+            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                 continue
             latest = self.store.get_latest_run_for_spec(spec.id)
             if (
@@ -254,7 +257,14 @@ class WorkflowEngine:
                 break
             if spec_id and spec.id != spec_id.strip().upper():
                 continue
-            if spec.status != SpecStatus.READY:
+            if spec.archived or spec.status != SpecStatus.READY:
+                continue
+
+            # Skip Specs whose latest runtime state is already active or paused on human gate
+            latest = self.store.get_latest_run_for_spec(spec.id)
+            if latest is not None and (
+                latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN
+            ):
                 continue
 
             # Defense-in-depth Gate #1 check before spending agent tokens
@@ -289,13 +299,12 @@ class WorkflowEngine:
 
     def execute_spec(self, spec: SpecContract) -> RunRecord:
         """Execute Coding -> Review -> Bounded Auto-Fix -> Verify -> Merge for `spec`."""
-        original_spec_raw = (self.repo_root / spec.file_path).read_text(encoding="utf-8")
+        original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
         branch_name = f"fc/{spec.id}-{spec.slug}"
         run_id = self.store.next_run_id()
         active_lessons = self._lesson_provider(spec)
         lesson_ids = [lesson.id for lesson in active_lessons]
 
-        self.spec_store.set_status(spec.id, SpecStatus.ACTIVE)
         self.sync_specs()
 
         run = RunRecord(
@@ -326,7 +335,7 @@ class WorkflowEngine:
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=str(exc),
-                suggested_cli=f"forgecruise run retry {spec.id}",
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
             )
 
         run = self.store.update_run(
@@ -377,7 +386,7 @@ class WorkflowEngine:
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=f"Coding runner failed: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}",
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
             )
 
         self.store.update_step(
@@ -428,7 +437,7 @@ class WorkflowEngine:
                     run=run,
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=boundary.reason,
-                    suggested_cli=f"forgecruise run retry {spec.id}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                 )
 
             # 2. Commit & synchronize Pull Request
@@ -478,7 +487,7 @@ class WorkflowEngine:
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}.",
-                    suggested_cli=f"forgecruise run retry {spec.id}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                 )
 
             # 3. Epistemically Isolated Independent Code Review (ZERO lessons injected)
@@ -522,7 +531,7 @@ class WorkflowEngine:
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=f"Independent review failed: {exc}",
-                    suggested_cli=f"forgecruise run retry {spec.id}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                 )
 
             self.store.add_findings(review_res.findings)
@@ -558,7 +567,7 @@ class WorkflowEngine:
                             f"Circuit breaker tripped after {round_num} autofix round(s); "
                             f"unresolved review findings: {titles}"
                         ),
-                        suggested_cli=f"forgecruise run retry {spec.id}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                     )
                 round_num += 1
                 run, ok = self._execute_autofix_round(
@@ -584,7 +593,7 @@ class WorkflowEngine:
                     run=run,
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=recheck.reason,
-                    suggested_cli=f"forgecruise run retry {spec.id}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                 )
 
             verify_cmd = spec.verify_cmd or self.config.default_verify_cmd
@@ -642,7 +651,7 @@ class WorkflowEngine:
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=conflict_msg,
-                    suggested_cli=f"forgecruise run retry {spec.id}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                 )
 
             if not verify_ok:
@@ -656,7 +665,7 @@ class WorkflowEngine:
                             f"Circuit breaker tripped: verification failed after "
                             f"{round_num} autofix round(s) ({verify_cmd})."
                         ),
-                        suggested_cli=f"forgecruise run retry {spec.id}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                     )
                 round_num += 1
                 run, ok = self._execute_autofix_round(
@@ -683,7 +692,7 @@ class WorkflowEngine:
                         f"All checks and AI review passed; awaiting human PR approval on "
                         f"protected branch {spec.target_branch!r} (PR #{refreshed_pr.number})."
                     ),
-                    suggested_cli=f"forgecruise pr approve {spec.id}",
+                    suggested_cli=f"forgecruise pr approve {spec.id}{self._cli_flag}",
                 )
 
             return self._complete_merge(spec, run, refreshed_pr)
@@ -734,7 +743,11 @@ class WorkflowEngine:
                     }
                 )
             )
-        updated_spec = self.spec_store.set_status(spec.id, SpecStatus.READY)
+        updated_spec = (
+            self.spec_store.set_status(spec.id, SpecStatus.READY)
+            if spec.status != SpecStatus.READY
+            else spec
+        )
         self.sync_specs()
         self.store.append_event(
             "spec.retried",
@@ -774,7 +787,7 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
 
     def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> None:
-        spec_path = self.repo_root / spec.file_path
+        spec_path = self.spec_store.resolve_spec_path(spec)
         if not spec_path.is_file():
             return
         current = self.spec_store.get_spec(spec.id)
@@ -783,7 +796,6 @@ class WorkflowEngine:
             or current.authorized_protected_paths != spec.authorized_protected_paths
         ):
             spec_path.write_text(original_raw, encoding="utf-8")
-            self.spec_store.set_status(spec.id, SpecStatus.ACTIVE)
 
     def _set_run_phase(self, run: RunRecord, phase: RunPhase) -> RunRecord:
         updated = self.store.update_run(run.model_copy(update={"phase": phase}))
@@ -865,7 +877,7 @@ class WorkflowEngine:
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=f"Auto-Fix round {round_num} failed: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}",
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
             )
             return paused, False
 
@@ -904,7 +916,6 @@ class WorkflowEngine:
                 }
             )
         )
-        self.spec_store.set_status(spec.id, SpecStatus.NEEDS_HUMAN)
         self.sync_specs()
         self.store.append_event(
             "run.needs_human",
@@ -1000,7 +1011,7 @@ class WorkflowEngine:
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=f"Failed to squash-merge PR #{pr.number}: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}",
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
             )
 
         merged_summary = f"Merged PR #{pr.number} into {spec.target_branch} ({merge_sha[:8]})"

@@ -555,6 +555,8 @@ class OverviewResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_name: str
+    workspace_mode: str = "single_repo"
+    repo_url: str | None = None
     default_branch: str
     protected_branches: list[str]
     protected_paths: list[str]

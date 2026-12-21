@@ -4,7 +4,9 @@
 
 ---
 
-## 一、快速上手五步曲
+## 一、快速上手：单仓模式与多项目控制面模式
+
+### 方式 A：单仓快速上手（适合单一业务仓库）
 
 在任意已完成首次提交的 Git 仓库根目录执行：
 
@@ -16,7 +18,7 @@ forgecruise doctor
 # 2. 创建一份修复类契约并限定允许修改的路径前缀
 forgecruise spec new fix normalize-cursor-parsing \
   --title "修复游标解析对空字符串的边界处理" \
-  --allowed-path forgecruise/api/
+  --allowed-path app/
 
 # 3. 校验契约语法与依赖图无环后，标记为就绪
 forgecruise spec check FIX-001
@@ -28,6 +30,28 @@ forgecruise run once --spec FIX-001
 # 5. 若目标分支为受保护分支 main，人工确认后批准合入
 forgecruise pr approve FIX-001
 ```
+
+### 方式 B：独立多仓库控制面模式（推荐用于纯工具仓自举与多仓团队）
+
+若希望目标代码仓保持 100% 纯净（零 `specs/` 与部署态配置污染），可建立独立控制面仓（如 `engineering-specs`）：
+
+```bash
+# 1. 初始化多项目工作区 (.forgecruise/workspace.yaml)
+forgecruise workspace init --runner antigravity --host github
+
+# 2. 注册目标代码库并同步托管克隆
+forgecruise project add my-service \
+  --repo-url https://github.com/org/my-service.git \
+  --default-branch main \
+  --sync
+
+# 3. 使用 -p/--project 驱动闭环（或在 projects/my-service/ 子目录下免 -p 执行）
+forgecruise spec new fix normalize-cursor-parsing -p my-service --allowed-path app/
+forgecruise spec ready FIX-001 -p my-service
+forgecruise run once -p my-service --spec FIX-001
+```
+
+在开发机设置 `export FORGECRUISE_WORKSPACE=/path/to/engineering-specs` 后，即使直接身处纯净目标代码仓中运行 `forgecruise spec list`，引擎也会依据 `git remote origin` 自动匹配对应项目。运行期间 `active` / `needs_human` 等高频状态仅保存在 SQLite WAL 中，`spec.md` 保持干净无未提交脏文件。
 
 若希望在不改动当前仓库的前提下直观体验完整三视图 Web 控制台，可随时启动内置演示工作区：
 

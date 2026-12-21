@@ -312,11 +312,11 @@ def test_config_roundtrip_with_antigravity_runner_and_github_app(tmp_path: Path)
         runner=RunnerKind.ANTIGRAVITY,
         host=HostKind.GITHUB,
         github_app=GitHubAppConfig(
-            app_id=6325411,
-            installation_id=195584585,
+            app_id=100001,
+            installation_id=200002,
             private_key_path="~/.config/forgecruise/bot.pem",
             bot_name="forgecruise-bot[bot]",
-            bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+            bot_email="100001+forgecruise-bot[bot]@users.noreply.github.com",
         ),
     )
     save_config(tmp_path, cfg)
@@ -324,8 +324,8 @@ def test_config_roundtrip_with_antigravity_runner_and_github_app(tmp_path: Path)
     assert reloaded.runner == RunnerKind.ANTIGRAVITY
     assert reloaded.host == HostKind.GITHUB
     assert reloaded.github_app is not None
-    assert reloaded.github_app.app_id == 6325411
-    assert reloaded.github_app.installation_id == 195584585
+    assert reloaded.github_app.app_id == 100001
+    assert reloaded.github_app.installation_id == 200002
     assert reloaded.github_app.resolved_private_key_path().name == "bot.pem"
 
 
@@ -374,8 +374,8 @@ def test_github_app_key_source_status_precedence(tmp_path: Path) -> None:
     existing_file.write_text("placeholder", encoding="utf-8")
 
     app_cfg = GitHubAppConfig(
-        app_id=6325411,
-        installation_id=195584585,
+        app_id=100001,
+        installation_id=200002,
         private_key_path=str(missing_file),
     )
 

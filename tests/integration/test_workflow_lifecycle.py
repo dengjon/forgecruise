@@ -188,7 +188,13 @@ def test_scenario_4_two_round_exhaustion_trips_circuit_breaker(
     assert runs[0].phase == RunPhase.NEEDS_HUMAN
     assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert runs[0].autofix_round == 2
-    assert spec_store.get_spec(spec.id).status == SpecStatus.NEEDS_HUMAN
+    # Static spec.md remains cleanly at `ready`; SQLite projection surfaces `needs_human`
+    assert spec_store.get_spec(spec.id).status == SpecStatus.READY
+    views = {v.id: v for v in runtime_store.build_spec_views(spec_store.list_specs())}
+    assert views[spec.id].status == SpecStatus.NEEDS_HUMAN
+    assert views[spec.id].active_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    # Subsequent tick must not re-dispatch paused spec until explicitly retried
+    assert engine.tick() == []
 
 
 def test_scenario_5_unauthorized_protected_path_edit_pauses_before_pr(
@@ -355,7 +361,9 @@ def test_scenario_8_startup_recovery_of_interrupted_runs(
     assert run2 is not None
     assert run2.phase == RunPhase.NEEDS_HUMAN
     assert any(step.kind == StepKind.RECOVERY for step in run2.steps)
-    assert spec_store.get_spec(spec_mid_pr.id).status == SpecStatus.NEEDS_HUMAN
+    views = {v.id: v for v in runtime_store.build_spec_views(spec_store.list_specs())}
+    assert views[spec_mid_pr.id].status == SpecStatus.NEEDS_HUMAN
+    assert views[spec_mid_pr.id].active_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
 
     events = runtime_store.list_events()
     recovered_events = [evt for evt in events if evt.event_type == "run.recovered"]
