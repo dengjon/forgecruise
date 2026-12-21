@@ -12,28 +12,28 @@ dist/
 venv/
 ENV/
 
-# Testing & linting
+# Testing, linting & typechecking
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 
-# Local SQLite databases & runtime state
+# Local ForgeCruise runtime state & SQLite WAL files
+.forgecruise/state/
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
-.forgecruise-state/
-.forgecruise/state/
-.forgecruise/daemon.token
 
-# Keep legacy instance files out of version control
-.planferry-state/
-.planferry/state/
-.planferry/daemon.token
+# Frontend build & dependencies
+node_modules/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
 
-# IDE / OS
+# IDE & OS
 .vscode/
 .idea/
 .DS_Store

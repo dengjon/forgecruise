@@ -1,21 +1,41 @@
-# ForgeCruise development
+# ForgeCruise Contributor & Coding-Agent Guidelines
 
-ForgeCruise is an independent Python and TypeScript project. Work from the repository root. Read README.md and docs/acceptance.md first. Use docs/product.md for product requirements, docs/architecture.md for invariants and docs/delivery.md for the R/T/S mapping. Keep documentation and tests aligned with behavior.
+ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engine built on Python 3.12 (`forgecruise/`) and a read-only React + TypeScript engineering console (`web/`).
 
-## Setup and verification
+## Core Architectural Invariants
 
-- Use Linux x86_64, CPython 3.12 and Node.js 22 for the locked development environment. Run `bash tools/setup-cloud.sh` during setup. Activate `source .venv/bin/activate` in each new shell. Use `FORGECRUISE_VENV` to choose another virtual environment.
-- For quick checks run `ruff check .`, `ruff format --check .`, and `python -m pytest -q` with the affected tests. Run `forgecruise sim run --seed 42 --iterations 300 --json` after state-machine changes.
-- Run `bash tools/verify.sh cloud` for local or cloud checks without Docker or PostgreSQL. Report skipped integrations. For the complete suite use `bash tools/verify.sh full` with the dedicated resources in docs/cloud.md. GitHub Actions runs this profile.
-- After changing Pydantic models or API schemas run `(cd web && npm run generate)`, inspect the generated diff and include the updated schema. Keep UI changes within the three existing views. Run `(cd web && npm test)` for browser coverage.
-- Modify dependency declarations before regenerating hash locks. Keep web/package-lock.json synchronized via npm. Never commit local paths, workstation details, secrets, browser traces, virtual environments or build output.
+1. **Flat Package Layout**: Python code lives at `forgecruise/` at the repository root (`import forgecruise.*`). Do not re-introduce a `src/` wrapper directory.
+2. **1 Spec = 1 Isolated Git Worktree & 1 Pull Request**:
+   - Engineers author Markdown + YAML contracts in `specs/active/<ID>-<slug>/spec.md`.
+   - Multi-part changes compose through `target_branch` and `depends_on`.
+   - Never mutate a `spec.md` contract automatically mid-run to widen `allowed_paths`.
+3. **Four High-Leverage Human Gates (`Needs You`)**:
+   - `spec_review_required`: Upfront spec approval when `spec_review: true` (default for `kind: feat`).
+   - `path_boundary_violation`: Diff touched unauthorized `protected_paths` or escaped `allowed_paths`.
+   - `circuit_breaker_tripped`: Review or verification failed after `max_autofix_rounds` (default `2`), or Git conflict occurred.
+   - `awaiting_pr_approval`: Protected target branch (`main`, `master`, `release/*`) awaiting human PR approval after clean verification.
+4. **Control-Plane Truth & Sandbox Hygiene**:
+   - All `git` subprocesses inside `WorkspaceSandbox` must disable hooks (`-c core.hooksPath=/dev/null`).
+   - Agent and verification subprocesses run with a minimal sanitized environment whitelist.
+   - Path boundaries and `verify_cmd` exit status are verified deterministically by the Python control plane.
+5. **Single Mutation Surface & Read-Only Web Console**:
+   - All mutations flow through Git, `forgecruise` CLI commands, and native Pull Requests.
+   - FastAPI `/api/*` exposes strictly read-only `GET` and SSE (`/api/events`) endpoints.
+   - Keep `web/` focused on three precision views (`Board`, `Runs`, `Harness`).
+6. **Epistemic Reviewer Isolation**:
+   - Harness diagnostics and Improvement Suggestions are strictly read-only advisories.
+   - Active Git-persisted `Lessons` (`specs/lessons/*.yaml`) are injected into Coding and Auto-Fix runs only, and must never be passed to the Independent Reviewer (`AgentRunner.run_review`).
 
-## Boundaries
+## Verification Workflow
 
-- Keep one daemon writer. Use the API for interactive mutations. Preserve server-side identity, optimistic concurrency, durable receipts, isolation, evidence signatures and merge-tree verification.
-- Use offline fixtures by default. Never use a production database in tests. Do not mount host credentials, a Docker socket or a developer profile into untrusted workloads. Missing Docker isolation must block real execution.
-- External model use, remote writes, pushes, releases, credential changes and repository administration require explicit user authority for the task. Never change branch protection to get CI to pass.
+Activate `.venv` (`source .venv/bin/activate`) using CPython 3.12 and Node.js 22:
 
-## Review guidelines
+```bash
+ruff check .
+ruff format --check .
+mypy forgecruise
+pytest -q
+(cd web && npm run generate && npm test && npm run build)
+```
 
-Prioritize authorization regressions, stale approval or lease reuse, lost remote intents, evidence drift, budget overruns and path escapes. Check that a regression test observes durable state after restart where relevant. Review release permissions and prevent privileged execution of pull request code. Identify exact files, impact, and how to verify each issue.
+Whenever FastAPI routes or Pydantic response schemas change, regenerate `web/src/api/schema.d.ts` via `(cd web && npm run generate)` and include the updated schema in the same change.

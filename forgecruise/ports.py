@@ -1,0 +1,108 @@
+"""Extensibility protocols for Spec storage, worktree sandboxes, agent runners, and Git hosts."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    CommandExecutionResult,
+    Lesson,
+    PathBoundaryCheck,
+    PullRequestInfo,
+    ReviewRequest,
+    ReviewResult,
+    SpecContract,
+)
+
+
+@runtime_checkable
+class SpecStore(Protocol):
+    """Persistence contract for unified Markdown + YAML Spec files."""
+
+    def list_specs(self, *, include_archived: bool = True) -> list[SpecContract]:
+        """List all specs ordered deterministically by ID."""
+
+    def get_spec(self, spec_id: str) -> SpecContract:
+        """Load a single spec by ID from active or archive storage."""
+
+    def save_spec(self, spec: SpecContract) -> SpecContract:
+        """Persist frontmatter and body updates to disk."""
+
+    def archive_spec(self, spec_id: str) -> SpecContract:
+        """Mark a spec as merged and relocate it to archive storage."""
+
+
+@runtime_checkable
+class WorkspaceSandbox(Protocol):
+    """Isolated Git worktree execution and control-plane verification boundary."""
+
+    def prepare_worktree(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Create or reset an isolated worktree branched from `target_branch`."""
+
+    def check_path_boundaries(
+        self, worktree_path: Path, base_sha: str, spec: SpecContract
+    ) -> PathBoundaryCheck:
+        """Inspect diff paths against `allowed_paths` and `protected_paths`."""
+
+    def commit_all(self, worktree_path: Path, message: str) -> str:
+        """Stage and commit worktree changes with hooks disabled, returning HEAD SHA."""
+
+    def get_diff(self, worktree_path: Path, base_sha: str) -> str:
+        """Return unified Git diff between `base_sha` and current worktree HEAD/working tree."""
+
+    def get_head_sha(self, worktree_path: Path) -> str:
+        """Return current HEAD commit SHA inside `worktree_path`."""
+
+    def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
+        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+
+    def cleanup_worktree(self, worktree_path: Path) -> None:
+        """Remove an isolated worktree directory cleanly."""
+
+
+@runtime_checkable
+class AgentRunner(Protocol):
+    """Execution adapter for Coding/Auto-Fix runs and epistemically isolated Review runs."""
+
+    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+        """Execute initial coding or Auto-Fix inside `request.worktree_path` with scoped lessons."""
+
+    def run_review(self, request: ReviewRequest) -> ReviewResult:
+        """Execute read-only independent code review. Must NEVER accept or inject lessons."""
+
+
+@runtime_checkable
+class GitHostAdapter(Protocol):
+    """Pull Request lifecycle adapter across offline Local Git and GitHub CLI (`gh`)."""
+
+    def ensure_pull_request(
+        self,
+        *,
+        spec: SpecContract,
+        branch_name: str,
+        target_branch: str,
+        head_sha: str,
+        body: str,
+    ) -> PullRequestInfo:
+        """Open a Pull Request for `branch_name` or update the existing open PR."""
+
+    def get_pull_request(
+        self, *, branch_name: str, pr_number: int | None = None
+    ) -> PullRequestInfo | None:
+        """Fetch current PR state, human approval status, and CI check rollup."""
+
+    def post_comment(self, *, pr_number: int, body: str) -> None:
+        """Publish a structured review or verification comment on the PR."""
+
+    def approve_pull_request(
+        self, *, pr_number: int, approver: str = "engineer"
+    ) -> PullRequestInfo:
+        """Record human approval on `pr_number`."""
+
+    def merge_pull_request(self, *, pr_number: int, target_branch: str, commit_title: str) -> str:
+        """Squash-merge `pr_number` into `target_branch` and return the resulting merge SHA."""
