@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="420" viewBox="0 0 1120 420" fill="none">
+  <defs>
+    <pattern id="archGrid-light" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="rgba(15,23,42,0.065)" />
+    </pattern>
+    <marker id="aAccent-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#4f46e5" />
+    </marker>
+    <marker id="aEmerald-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#059669" />
+    </marker>
+    <marker id="aMuted-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#737e91" />
+    </marker>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="418.5" rx="14" fill="#f8f9fb" stroke="#dde1ea" stroke-width="1.5" />
+  <rect x="1" y="1" width="1118" height="418" rx="14" fill="url(#archGrid-light)" />
+
+  <!-- Top Diagram Caption -->
+  <text x="24" y="29" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.7">SYSTEM ARCHITECTURE · CONTROL PLANE, SANDBOX ISOLATION &amp; EPISTEMIC FIREWALL</text>
+  <text x="1096" y="29" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" text-anchor="end">forgecruise/ (Flat Package)</text>
+
+  <!-- Zone 1: Single Mutation Surface -->
+  <rect x="20" y="44" width="212" height="282" rx="10" fill="#ffffff" stroke="#dde1ea" stroke-width="1.2" />
+  <text x="34" y="65" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">01 / SINGLE MUTATION SURFACE</text>
+  <text x="34" y="83" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700">Engineer Control</text>
+
+  <rect x="34" y="96" width="184" height="58" rx="7" fill="#f1f3f7" stroke="#c7d2fe" />
+  <text x="44" y="116" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">specs/active/*/spec.md</text>
+  <text x="44" y="132" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Markdown + YAML Contract</text>
+  <text x="44" y="146" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">allowed_paths · depends_on</text>
+
+  <rect x="34" y="166" width="184" height="54" rx="7" fill="#f1f3f7" stroke="#dde1ea" />
+  <text x="44" y="186" fill="#0b0e14" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">forgecruise CLI</text>
+  <text x="44" y="202" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">spec ready / approve / run / pr</text>
+  <text x="44" y="214" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Typer · --json · exit codes</text>
+
+  <rect x="34" y="232" width="184" height="52" rx="7" fill="#f1f3f7" stroke="#dde1ea" />
+  <text x="44" y="252" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600">GitHub / Local PR</text>
+  <text x="44" y="269" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Human sign-off on main</text>
+
+  <text x="34" y="310" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Zero Web CRUD · Zero drift</text>
+
+  <!-- Zone 2: Deterministic Control Plane -->
+  <rect x="262" y="44" width="384" height="282" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.3" />
+  <text x="278" y="65" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">02 / DETERMINISTIC CONTROL PLANE (PYTHON 3.12)</text>
+
+  <rect x="278" y="76" width="352" height="50" rx="7" fill="#eef2ff" stroke="#c7d2fe" />
+  <text x="290" y="96" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">WorkflowEngine (Single-Writer)</text>
+  <text x="290" y="114" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Crash reconciliation · depends_on queue · Bounded Auto-Fix (&lt;=2)</text>
+
+  <rect x="278" y="136" width="352" height="108" rx="8" fill="#f1f3f7" stroke="#c2c9d6" stroke-dasharray="5 3" />
+  <text x="290" y="155" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="700">GitWorktreeSandbox</text>
+  <text x="440" y="155" fill="#059669" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="600">-c core.hooksPath=/dev/null</text>
+
+  <rect x="290" y="165" width="154" height="66" rx="6" fill="#ffffff" stroke="#c7d2fe" />
+  <text x="300" y="183" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">run_coding(req, les)</text>
+  <text x="300" y="199" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Coding &amp; Auto-Fix</text>
+  <text x="300" y="215" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">CodexRunner / Mock</text>
+
+  <rect x="462" y="165" width="156" height="66" rx="6" fill="#ffffff" stroke="#dde1ea" />
+  <text x="472" y="183" fill="#0b0e14" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">PathGuard &amp; Verify</text>
+  <text x="472" y="199" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Diff check + verify_cmd</text>
+  <text x="472" y="215" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Clean env · GitHost PR</text>
+
+  <path d="M 444 198 H 462" stroke="#4f46e5" stroke-width="1.7" marker-end="url(#aAccent-light)" />
+
+  <!-- 4 Needs You Gates -->
+  <rect x="278" y="254" width="352" height="58" rx="7" fill="#fffbeb" stroke="#fde68a" />
+  <text x="290" y="272" fill="#d97706" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">4 HIGH-LEVERAGE NEEDS YOU GATES</text>
+  <text x="290" y="290" fill="#0b0e14" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.3">#1 spec_review  #2 path_boundary  #3 circuit_break  #4 pr_approval</text>
+  <text x="290" y="304" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5">Deterministic pauses with exact one-click CLI recovery hints</text>
+
+  <!-- Vertical Epistemic Firewall -->
+  <rect x="668" y="44" width="24" height="282" rx="6" fill="#ecfdf5" stroke="#059669" stroke-width="1.4" stroke-dasharray="4 3" />
+  <text x="683" y="185" fill="#059669" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700" text-anchor="middle" transform="rotate(-90 680 185)">EPISTEMIC FIREWALL · 0 LESSONS TO REVIEW</text>
+
+  <!-- Zone 3A: Isolated Reviewer -->
+  <rect x="714" y="44" width="188" height="156" rx="10" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.3" />
+  <text x="728" y="65" fill="#059669" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">03 / ISOLATED REVIEWER</text>
+  <text x="728" y="83" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">Independent Review</text>
+
+  <rect x="728" y="95" width="160" height="46" rx="6" fill="#ecfdf5" stroke="#a7f3d0" />
+  <text x="738" y="114" fill="#059669" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">run_review(req)</text>
+  <text x="738" y="130" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Zero lessons by signature</text>
+
+  <text x="728" y="159" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Spec + Unified Diff only</text>
+  <text x="728" y="175" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">--sandbox read-only</text>
+  <text x="728" y="189" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">Blocker / Major / Minor</text>
+
+  <!-- Zone 3B: Git Lessons -->
+  <rect x="714" y="214" width="188" height="112" rx="10" fill="#ffffff" stroke="#dde1ea" stroke-width="1.2" />
+  <text x="728" y="235" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">04 / GIT LESSONS</text>
+  <text x="728" y="253" fill="#0b0e14" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">specs/lessons/*.yaml</text>
+  <text x="728" y="272" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">candidate → active → archived</text>
+  <text x="728" y="290" fill="#4f46e5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10" font-weight="600">Active lessons → Coding only</text>
+  <text x="728" y="309" fill="#059669" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">✕ Never passed to Reviewer</text>
+
+  <!-- Zone 4: Read-Only Console & Harness -->
+  <rect x="924" y="44" width="176" height="282" rx="10" fill="#ffffff" stroke="#dde1ea" stroke-width="1.2" />
+  <text x="938" y="65" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">05 / 100% READ-ONLY</text>
+  <text x="938" y="83" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700">Observability</text>
+
+  <rect x="938" y="96" width="148" height="62" rx="7" fill="#f1f3f7" stroke="#dde1ea" />
+  <text x="948" y="116" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="700">3-View Web Console</text>
+  <text x="948" y="132" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Board · Runs · Harness</text>
+  <text x="948" y="147" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5">React 19 · Light/Dark</text>
+
+  <rect x="938" y="170" width="148" height="64" rx="7" fill="#f1f3f7" stroke="#dde1ea" />
+  <text x="948" y="190" fill="#0b0e14" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="700">Harness Advisor</text>
+  <text x="948" y="206" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">P50/P95 · Failure clusters</text>
+  <text x="948" y="221" fill="#d97706" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5">Advisory only · 0 mutation</text>
+
+  <rect x="938" y="246" width="148" height="64" rx="7" fill="#eef2ff" stroke="#c7d2fe" />
+  <text x="948" y="267" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">GET /api/*</text>
+  <text x="948" y="284" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">SSE /api/events</text>
+  <text x="948" y="300" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5">Zero write endpoints</text>
+
+  <!-- Bottom Backbone: SQLite WAL -->
+  <rect x="20" y="352" width="1080" height="52" rx="9" fill="#ffffff" stroke="#c2c9d6" stroke-width="1.2" />
+  <text x="36" y="374" fill="#0b0e14" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">SQLite WAL RuntimeStore &amp; Monotonic Event Broker</text>
+  <text x="36" y="393" fill="#4b5565" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Single-writer RLock transactions · Cross-process CLI event push to browser SSE · Crash recovery</text>
+  <text x="1084" y="382" fill="#737e91" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" text-anchor="end">specs_index · runs · timeline_steps · review_findings · events · local_prs</text>
+
+  <!-- Directed Arrows -->
+  <path d="M 232 125 H 262" stroke="#4f46e5" stroke-width="2" marker-end="url(#aAccent-light)" />
+  <path d="M 646 118 H 714" stroke="#059669" stroke-width="2" marker-end="url(#aEmerald-light)" />
+  <!-- Active lessons routed cleanly via bottom channel & gutter into run_coding -->
+  <path d="M 714 296 H 700 V 339 H 247 V 198 H 290" stroke="#4f46e5" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#aAccent-light)" />
+  <rect x="466" y="329" width="218" height="18" rx="9" fill="#f8f9fb" stroke="#c7d2fe" />
+  <text x="575" y="341" fill="#4f46e5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="600" text-anchor="middle">active lessons → run_coding only</text>
+  <path d="M 418 326 V 352" stroke="#737e91" stroke-width="1.6" marker-end="url(#aMuted-light)" />
+  <path d="M 1012 352 V 326" stroke="#4f46e5" stroke-width="1.8" marker-end="url(#aAccent-light)" />
+  <path d="M 808 352 V 326" stroke="#737e91" stroke-width="1.4" marker-end="url(#aMuted-light)" />
+</svg>

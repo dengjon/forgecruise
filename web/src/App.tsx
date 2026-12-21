@@ -1,7 +1,7 @@
 import {
   Activity,
   GitBranch,
-   Kanban,
+  Kanban,
   Moon,
   PlayCircle,
   RefreshCw,
@@ -29,6 +29,38 @@ function readInitialTheme(): ThemeMode {
   const saved = window.localStorage?.getItem("fc-theme");
   if (saved === "dark" || saved === "light") return saved;
   return "light";
+}
+
+function BrandMark() {
+  return (
+    <svg
+      width="26"
+      height="26"
+      viewBox="0 0 28 28"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect
+        x="1"
+        y="1"
+        width="26"
+        height="26"
+        rx="7"
+        fill="var(--fc-accent-bg)"
+        stroke="var(--fc-accent-border)"
+        strokeWidth="1.25"
+      />
+      <path
+        d="M 8.5 9.5 H 19.5 M 8.5 14 H 15.5 M 8.5 18.5 V 9.5"
+        stroke="var(--fc-accent)"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="19.5" cy="18.5" r="2.3" fill="var(--fc-emerald)" />
+    </svg>
+  );
 }
 
 export function App() {
@@ -93,51 +125,51 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[var(--fc-bg)] text-[var(--fc-text)]">
+    <div className="min-h-screen text-[var(--fc-text)]">
       {/* Top Precision Command Header */}
-      <header className="fc-hairline-b sticky top-0 z-30 bg-[var(--fc-surface)]">
+      <header className="fc-header sticky top-0 z-30">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-5 py-2.5">
           {/* Project Identity */}
           <div className="flex items-center gap-2.5">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--fc-border-strong)] bg-[var(--fc-surface-muted)] fc-mono text-xs font-bold">
-              FC
+            <BrandMark />
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold tracking-tight">
+                ForgeCruise
+              </span>
+              {overview && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    {overview.project_name}
+                  </span>
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <GitBranch className="h-3 w-3 opacity-70" />
+                    {overview.default_branch}
+                  </span>
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    {overview.runner} · {overview.host}
+                  </span>
+                </div>
+              )}
             </div>
-            <span className="text-sm font-semibold tracking-tight">
-              ForgeCruise
-            </span>
-            {overview && (
-              <div className="flex items-center gap-1.5">
-                <span className="fc-pill fc-pill-neutral fc-mono">
-                  {overview.project_name}
-                </span>
-                <span className="fc-pill fc-pill-neutral fc-mono">
-                  <GitBranch className="h-3 w-3 opacity-70" />
-                  {overview.default_branch}
-                </span>
-                <span className="fc-pill fc-pill-neutral fc-mono">
-                  {overview.runner} · {overview.host}
-                </span>
-              </div>
-            )}
           </div>
 
           {/* 3-View Segmented Switcher */}
           <nav
             aria-label="Primary console views"
-            className="flex items-center gap-1 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-muted)] p-0.5"
+            className="flex items-center gap-1 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-1"
           >
             <button
               type="button"
               onClick={() => setTab("board")}
-              className={`flex cursor-pointer items-center gap-1.5 rounded-md border-0 px-3 py-1 text-xs font-medium transition-colors ${
+              className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-all ${
                 tab === "board"
-                  ? "bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
-                  : "bg-transparent text-[var(--fc-text-secondary)]"
+                  ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
+                  : "border-transparent bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
               <Kanban className="h-3.5 w-3.5" />
               <span>Board</span>
-              <span className="fc-mono text-[11px] opacity-75">
+              <span className="fc-mono text-[11px] opacity-70">
                 {specs.length}
               </span>
               {(overview?.needs_you_count ?? 0) > 0 && (
@@ -150,15 +182,15 @@ export function App() {
             <button
               type="button"
               onClick={() => setTab("runs")}
-              className={`flex cursor-pointer items-center gap-1.5 rounded-md border-0 px-3 py-1 text-xs font-medium transition-colors ${
+              className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-all ${
                 tab === "runs"
-                  ? "bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
-                  : "bg-transparent text-[var(--fc-text-secondary)]"
+                  ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
+                  : "border-transparent bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
               <PlayCircle className="h-3.5 w-3.5" />
               <span>Runs</span>
-              <span className="fc-mono text-[11px] opacity-75">
+              <span className="fc-mono text-[11px] opacity-70">
                 {runs.length}
               </span>
             </button>
@@ -166,15 +198,15 @@ export function App() {
             <button
               type="button"
               onClick={() => setTab("harness")}
-              className={`flex cursor-pointer items-center gap-1.5 rounded-md border-0 px-3 py-1 text-xs font-medium transition-colors ${
+              className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-all ${
                 tab === "harness"
-                  ? "bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
-                  : "bg-transparent text-[var(--fc-text-secondary)]"
+                  ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
+                  : "border-transparent bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
               <Activity className="h-3.5 w-3.5" />
               <span>Harness</span>
-              <span className="fc-mono text-[11px] opacity-75">
+              <span className="fc-mono text-[11px] opacity-70">
                 {harness?.suggestions?.length ?? 0}
               </span>
             </button>
@@ -191,7 +223,7 @@ export function App() {
               <span
                 className={`inline-block h-1.5 w-1.5 rounded-full ${
                   sseState === "live"
-                    ? "bg-[var(--fc-emerald)]"
+                    ? "fc-live-dot bg-[var(--fc-emerald)]"
                     : "bg-[var(--fc-text-muted)]"
                 }`}
               />
@@ -233,7 +265,7 @@ export function App() {
       {/* Main Content */}
       <main className="mx-auto max-w-[1440px] px-5 py-5">
         {error && (
-          <div className="mb-4 rounded-md border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] px-3.5 py-2.5 text-xs text-[var(--fc-rose)]">
+          <div className="mb-4 rounded-lg border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] px-3.5 py-2.5 text-xs text-[var(--fc-rose)]">
             {error}
           </div>
         )}

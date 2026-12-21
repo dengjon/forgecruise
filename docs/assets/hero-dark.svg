@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="236" viewBox="0 0 1120 236" fill="none">
+  <defs>
+    <pattern id="dotGrid-dark" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="rgba(255,255,255,0.065)" />
+    </pattern>
+    <radialGradient id="glowIndigo-dark" cx="22%" cy="15%" r="60%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glowEmerald-dark" cx="85%" cy="85%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <rect x="0.75" y="0.75" width="1118.5" height="234.5" rx="14" fill="#09090c" stroke="#262632" stroke-width="1.5" />
+  <rect x="1" y="1" width="1118" height="234" rx="14" fill="url(#dotGrid-dark)" />
+  <rect x="1" y="1" width="1118" height="234" rx="14" fill="url(#glowIndigo-dark)" />
+  <rect x="1" y="1" width="1118" height="234" rx="14" fill="url(#glowEmerald-dark)" />
+
+  <!-- Top Brand Row -->
+  <g transform="translate(44, 38)">
+    <rect x="0" y="0" width="44" height="44" rx="11" fill="#1a1b30" stroke="#43488a" stroke-width="1.5" />
+    <path d="M13 15H31M13 22H24.5M13 29V15" stroke="#818cf8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="31" cy="29" r="3.6" fill="#34d399" />
+
+    <text x="58" y="21" fill="#f8f9fb" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.6">ForgeCruise</text>
+    <text x="59" y="42" fill="#818cf8" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.8">SELF-HOSTED · GITHUB-FIRST · AUTONOMOUS SOFTWARE ENGINEERING ENGINE</text>
+  </g>
+
+  <!-- Right-side compact status chip -->
+  <g transform="translate(866, 40)">
+    <rect x="0" y="0" width="210" height="32" rx="16" fill="#121218" stroke="#262632" />
+    <circle cx="18" cy="16" r="4" fill="#34d399" />
+    <text x="30" y="20" fill="#a1a6b5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600">Python 3.12 · React 19</text>
+  </g>
+
+  <!-- Subtitle -->
+  <text x="44" y="114" fill="#f8f9fb" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600" letter-spacing="-0.2">Engineers own intent &amp; safety boundaries. Agents own isolated execution.</text>
+  <text x="44" y="138" fill="#a1a6b5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13.5">Author one Markdown + YAML Spec contract; ForgeCruise handles worktree isolation, coding, 0-lesson independent review, bounded auto-fix &amp; squash-merge.</text>
+
+  <!-- 4 Architectural Invariant Pills -->
+  <g transform="translate(44, 162)">
+    <rect x="0" y="0" width="246" height="44" rx="9" fill="#121218" stroke="#262632" />
+    <circle cx="18" cy="22" r="4" fill="#818cf8" />
+    <text x="30" y="19" fill="#f8f9fb" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">1 Spec = 1 Worktree = 1 PR</text>
+    <text x="30" y="34" fill="#71778a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10">Composable via branch &amp; depends_on</text>
+
+    <rect x="262" y="0" width="246" height="44" rx="9" fill="#121218" stroke="#262632" />
+    <circle cx="280" cy="22" r="4" fill="#fbbf24" />
+    <text x="292" y="19" fill="#f8f9fb" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">4 High-Leverage Gates</text>
+    <text x="292" y="34" fill="#71778a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Zero-noise Needs You pauses with CLI hints</text>
+
+    <rect x="524" y="0" width="246" height="44" rx="9" fill="#121218" stroke="#262632" />
+    <circle cx="542" cy="22" r="4" fill="#818cf8" />
+    <text x="554" y="19" fill="#f8f9fb" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">100% Read-Only Console</text>
+    <text x="554" y="34" fill="#71778a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">GET /api/* + SSE · Zero dual-write drift</text>
+
+    <rect x="786" y="0" width="246" height="44" rx="9" fill="#121218" stroke="#1d6351" />
+    <circle cx="804" cy="22" r="4" fill="#34d399" />
+    <text x="816" y="19" fill="#34d399" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">0-Lesson Isolated Review</text>
+    <text x="816" y="34" fill="#71778a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Signature-level epistemic firewall</text>
+  </g>
+</svg>

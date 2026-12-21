@@ -13,6 +13,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+HTML_ASSET_RE = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -80,8 +81,11 @@ def test_openapi_schema_matches_generated_typescript_definitions(tmp_path: Path)
 
 
 def test_offline_showcase_html_is_self_contained_with_zero_external_urls() -> None:
-    showcase = REPO_ROOT / "human" / "showcase.html"
-    assert showcase.is_file(), "Missing human/showcase.html"
+    assert not (REPO_ROOT / "human").exists(), (
+        "Legacy human/ directory should be consolidated into docs/"
+    )
+    showcase = REPO_ROOT / "docs" / "showcase.html"
+    assert showcase.is_file(), "Missing docs/showcase.html"
 
     size_bytes = showcase.stat().st_size
     assert size_bytes < 250 * 1024, f"showcase.html exceeds 250 KB ({size_bytes} bytes)"
@@ -91,11 +95,12 @@ def test_offline_showcase_html_is_self_contained_with_zero_external_urls() -> No
     assert "<!doctype html>" in lower
     assert "</html>" in lower
     assert "data-theme" in raw
-    assert CJK_RE.search(raw), "Expected Chinese content in human/showcase.html"
+    assert "<svg" in lower, "Expected vector architecture diagrams in docs/showcase.html"
+    assert CJK_RE.search(raw), "Expected Chinese content in docs/showcase.html"
 
     # Zero external http:// or https:// references anywhere in showcase.html
-    assert "http://" not in lower, "External http:// URL found in air-gapped human/showcase.html"
-    assert "https://" not in lower, "External https:// URL found in air-gapped human/showcase.html"
+    assert "http://" not in lower, "External http:// URL found in air-gapped docs/showcase.html"
+    assert "https://" not in lower, "External https:// URL found in air-gapped docs/showcase.html"
 
     for required_tab in ("tab-sandbox", "tab-arch", "tab-matrix", "tab-harness"):
         assert required_tab in raw, f"Missing interactive module {required_tab} in showcase.html"
@@ -103,10 +108,10 @@ def test_offline_showcase_html_is_self_contained_with_zero_external_urls() -> No
 
 def test_bilingual_doc_separation_and_markdown_links_resolve() -> None:
     english_docs = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").glob("*.md"))]
-    chinese_docs = sorted((REPO_ROOT / "human").glob("*.md"))
+    chinese_docs = sorted((REPO_ROOT / "docs" / "zh").glob("*.md"))
 
     assert len(english_docs) == 7, "Expected README.md + 6 docs/*.md files"
-    assert len(chinese_docs) == 4, "Expected 4 human/*.md files"
+    assert len(chinese_docs) == 4, "Expected 4 docs/zh/*.md files"
 
     for en_file in english_docs:
         text = en_file.read_text(encoding="utf-8")
@@ -118,8 +123,9 @@ def test_bilingual_doc_separation_and_markdown_links_resolve() -> None:
 
     for md_file in [*english_docs, *chinese_docs]:
         stripped = FENCED_CODE_RE.sub("", md_file.read_text(encoding="utf-8"))
-        for match in MD_LINK_RE.finditer(stripped):
-            raw_target = match.group(1).strip()
+        targets = [m.group(1).strip() for m in MD_LINK_RE.finditer(stripped)]
+        targets.extend(m.group(1).strip() for m in HTML_ASSET_RE.finditer(stripped))
+        for raw_target in targets:
             if not raw_target or raw_target.startswith(("#", "http://", "https://", "mailto:")):
                 continue
             path_part = raw_target.split("#", 1)[0].strip()
@@ -136,7 +142,9 @@ def test_zero_legacy_identifiers_in_code_and_documentation() -> None:
         REPO_ROOT / "README.md",
         REPO_ROOT / "AGENTS.md",
         *sorted((REPO_ROOT / "docs").glob("*.md")),
-        *sorted((REPO_ROOT / "human").glob("*")),
+        REPO_ROOT / "docs" / "showcase.html",
+        *sorted((REPO_ROOT / "docs" / "zh").glob("*.md")),
+        *sorted((REPO_ROOT / "docs" / "assets").glob("*.svg")),
         *sorted((REPO_ROOT / "forgecruise").rglob("*.py")),
         *sorted((REPO_ROOT / "web" / "src").rglob("*.ts")),
         *sorted((REPO_ROOT / "web" / "src").rglob("*.tsx")),

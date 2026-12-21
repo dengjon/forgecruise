@@ -28,13 +28,13 @@ export function SpecDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/35"
+      className="fixed inset-0 z-40 flex justify-end bg-black/45 backdrop-blur-[2px]"
       role="dialog"
       aria-label={`Spec details ${spec.id}`}
       onClick={onClose}
     >
       <aside
-        className="flex h-full w-full max-w-xl flex-col overflow-y-auto border-l border-[var(--fc-border)] bg-[var(--fc-surface)] p-5"
+        className="flex h-full w-full max-w-xl flex-col overflow-y-auto border-l border-[var(--fc-border-strong)] bg-[var(--fc-surface)] p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}

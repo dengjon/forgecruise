@@ -34,70 +34,183 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
   const clusters = harness.clusters ?? [];
   const suggestions = harness.suggestions ?? [];
 
+  const totalRuns = Math.max(t.total_runs ?? 0, 1);
+  const mergedPct = Math.min(((t.merged_runs ?? 0) / totalRuns) * 100, 100);
+  const pausedPct = Math.min(((t.needs_human_runs ?? 0) / totalRuns) * 100, 100);
+  const firstPassPct = Math.round((t.first_pass_review_rate ?? 0) * 100);
+  const humanPct = Math.round((t.human_intervention_rate ?? 0) * 100);
+  const autofixPct = Math.min(((t.avg_autofix_rounds ?? 0) / 2) * 100, 100);
+
+  const maxLatencyMs = Math.max(
+    t.coding_latency?.p95_ms ?? 0,
+    t.review_latency?.p95_ms ?? 0,
+    t.verify_latency?.p95_ms ?? 0,
+    1,
+  );
+
+  const latencyRows = [
+    {
+      label: "code",
+      p50: t.coding_latency?.p50_ms ?? 0,
+      p95: t.coding_latency?.p95_ms ?? 0,
+      color: "var(--fc-accent)",
+    },
+    {
+      label: "rev",
+      p50: t.review_latency?.p50_ms ?? 0,
+      p95: t.review_latency?.p95_ms ?? 0,
+      color: "var(--fc-emerald)",
+    },
+    {
+      label: "ver",
+      p50: t.verify_latency?.p50_ms ?? 0,
+      p95: t.verify_latency?.p95_ms ?? 0,
+      color: "var(--fc-blue)",
+    },
+  ];
+
   return (
     <div className="space-y-4">
       {/* KPI Strip */}
-      <section aria-label="Harness KPI strip" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <div className="fc-panel p-3.5">
-          <div className="text-[11px] text-[var(--fc-text-muted)]">Total Runs</div>
-          <div className="fc-mono mt-1 text-xl font-semibold">
-            {t.total_runs ?? 0}
+      <section
+        aria-label="Harness KPI strip"
+        className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"
+      >
+        <div className="fc-panel flex flex-col justify-between gap-2 p-3.5">
+          <div>
+            <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+              Total Runs
+            </div>
+            <div className="fc-mono mt-1 text-2xl font-semibold tracking-tight">
+              {t.total_runs ?? 0}
+            </div>
           </div>
-          <div className="mt-0.5 text-[11px] text-[var(--fc-text-secondary)]">
-            {t.merged_runs ?? 0} merged · {t.needs_human_runs ?? 0} paused
-          </div>
-        </div>
-
-        <div className="fc-panel p-3.5">
-          <div className="text-[11px] text-[var(--fc-text-muted)]">
-            First-Pass Review Rate
-          </div>
-          <div className="fc-mono mt-1 text-xl font-semibold text-[var(--fc-emerald)]">
-            {formatPct(t.first_pass_review_rate)}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--fc-text-secondary)]">
-            0 Blocker / 0 Major on round 0
-          </div>
-        </div>
-
-        <div className="fc-panel p-3.5">
-          <div className="text-[11px] text-[var(--fc-text-muted)]">
-            Avg Auto-Fix Rounds
-          </div>
-          <div className="fc-mono mt-1 text-xl font-semibold">
-            {t.avg_autofix_rounds ?? 0}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--fc-text-secondary)]">
-            Bounded circuit-breaker budget
-          </div>
-        </div>
-
-        <div className="fc-panel p-3.5">
-          <div className="text-[11px] text-[var(--fc-text-muted)]">
-            Human Intervention Rate
-          </div>
-          <div className="fc-mono mt-1 text-xl font-semibold">
-            {formatPct(t.human_intervention_rate)}
-          </div>
-          <div className="mt-0.5 text-[11px] text-[var(--fc-text-secondary)]">
-            High-leverage Needs You gates
+          <div className="space-y-1.5">
+            <div className="fc-meter-track">
+              <div
+                style={{
+                  width: `${mergedPct}%`,
+                  backgroundColor: "var(--fc-emerald)",
+                }}
+              />
+              <div
+                style={{
+                  width: `${pausedPct}%`,
+                  backgroundColor: "var(--fc-amber)",
+                }}
+              />
+            </div>
+            <div className="text-[11px] text-[var(--fc-text-secondary)]">
+              {t.merged_runs ?? 0} merged · {t.needs_human_runs ?? 0} paused
+            </div>
           </div>
         </div>
 
-        <div className="fc-panel p-3.5">
-          <div className="text-[11px] text-[var(--fc-text-muted)]">
+        <div className="fc-panel flex flex-col justify-between gap-2 p-3.5">
+          <div>
+            <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+              First-Pass Review Rate
+            </div>
+            <div className="fc-mono mt-1 text-2xl font-semibold tracking-tight text-[var(--fc-emerald)]">
+              {formatPct(t.first_pass_review_rate)}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="fc-meter-track">
+              <div
+                style={{
+                  width: `${firstPassPct}%`,
+                  backgroundColor: "var(--fc-emerald)",
+                }}
+              />
+            </div>
+            <div className="text-[11px] text-[var(--fc-text-secondary)]">
+              0 Blocker / 0 Major on round 0
+            </div>
+          </div>
+        </div>
+
+        <div className="fc-panel flex flex-col justify-between gap-2 p-3.5">
+          <div>
+            <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+              Avg Auto-Fix Rounds
+            </div>
+            <div className="fc-mono mt-1 text-2xl font-semibold tracking-tight">
+              {t.avg_autofix_rounds ?? 0}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="fc-meter-track">
+              <div
+                style={{
+                  width: `${autofixPct}%`,
+                  backgroundColor: "var(--fc-accent)",
+                }}
+              />
+            </div>
+            <div className="text-[11px] text-[var(--fc-text-secondary)]">
+              Bounded circuit-breaker budget
+            </div>
+          </div>
+        </div>
+
+        <div className="fc-panel flex flex-col justify-between gap-2 p-3.5">
+          <div>
+            <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+              Human Intervention Rate
+            </div>
+            <div className="fc-mono mt-1 text-2xl font-semibold tracking-tight">
+              {formatPct(t.human_intervention_rate)}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <div className="fc-meter-track">
+              <div
+                style={{
+                  width: `${humanPct}%`,
+                  backgroundColor: "var(--fc-amber)",
+                }}
+              />
+            </div>
+            <div className="text-[11px] text-[var(--fc-text-secondary)]">
+              High-leverage Needs You gates
+            </div>
+          </div>
+        </div>
+
+        <div className="fc-panel flex flex-col justify-between gap-2 p-3.5">
+          <div className="text-[11px] font-medium text-[var(--fc-text-muted)]">
             Stage P50 / P95 Latency
           </div>
-          <div className="fc-mono mt-1 space-y-0.5 text-[11px]">
-            <div>
-              code {t.coding_latency?.p50_ms ?? 0} / {t.coding_latency?.p95_ms ?? 0}ms
-            </div>
-            <div>
-              rev {t.review_latency?.p50_ms ?? 0} / {t.review_latency?.p95_ms ?? 0}ms
-            </div>
-            <div>
-              ver {t.verify_latency?.p50_ms ?? 0} / {t.verify_latency?.p95_ms ?? 0}ms
-            </div>
+          <div className="fc-mono space-y-1.5 text-[11px]">
+            {latencyRows.map((row) => (
+              <div key={row.label} className="space-y-0.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--fc-text-secondary)]">
+                    {row.label}
+                  </span>
+                  <span>
+                    {row.p50} / {row.p95}ms
+                  </span>
+                </div>
+                <div className="relative h-1.5 overflow-hidden rounded-full bg-[var(--fc-surface-muted)]">
+                  <div
+                    className="absolute inset-y-0 left-0 rounded-full opacity-35"
+                    style={{
+                      width: `${Math.max((row.p95 / maxLatencyMs) * 100, row.p95 > 0 ? 6 : 0)}%`,
+                      backgroundColor: row.color,
+                    }}
+                  />
+                  <div
+                    className="absolute inset-y-0 left-0 rounded-full"
+                    style={{
+                      width: `${Math.max((row.p50 / maxLatencyMs) * 100, row.p50 > 0 ? 4 : 0)}%`,
+                      backgroundColor: row.color,
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       </section>
@@ -105,7 +218,7 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
       {/* Diagnostics & Advisory Suggestions */}
       <div className="grid gap-4 lg:grid-cols-2">
         {/* Improvement Suggestions (Read-Only Advisor) */}
-        <section className="fc-panel flex flex-col">
+        <section className="fc-panel flex flex-col overflow-hidden">
           <header className="fc-hairline-b flex items-center justify-between px-4 py-3">
             <div className="flex items-center gap-2">
               <Lightbulb className="h-4 w-4 text-[var(--fc-amber)]" />
@@ -123,14 +236,14 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
             </span>
           </header>
 
-          <div className="flex-1 space-y-3 p-4">
+          <div className="flex-1 space-y-3 bg-[var(--fc-surface-recessed)] p-4">
             {suggestions.length === 0 ? (
               <div className="py-6 text-center text-xs text-[var(--fc-text-muted)]">
                 No active advisory suggestions. Execution pipeline is clean.
               </div>
             ) : (
               suggestions.map((sug) => (
-                <article key={sug.id} className="fc-panel space-y-2 p-3">
+                <article key={sug.id} className="fc-card space-y-2 p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="fc-mono text-xs font-semibold">
@@ -157,7 +270,7 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
         </section>
 
         {/* Failure & Bottleneck Clusters */}
-        <section className="fc-panel flex flex-col">
+        <section className="fc-panel flex flex-col overflow-hidden">
           <header className="fc-hairline-b flex items-center justify-between px-4 py-3">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-[var(--fc-blue)]" />
@@ -175,14 +288,14 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
             </span>
           </header>
 
-          <div className="flex-1 space-y-2.5 p-4">
+          <div className="flex-1 space-y-2.5 bg-[var(--fc-surface-recessed)] p-4">
             {clusters.length === 0 ? (
               <div className="py-6 text-center text-xs text-[var(--fc-text-muted)]">
                 Zero failure clusters recorded.
               </div>
             ) : (
               clusters.map((cluster) => (
-                <div key={cluster.cluster_key} className="fc-panel space-y-1.5 p-3">
+                <div key={cluster.cluster_key} className="fc-card space-y-1.5 p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <code className="fc-mono text-xs font-semibold">
                       {cluster.cluster_key}
@@ -218,31 +331,35 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
       {/* Reviewer-Isolated Git Lessons Catalog */}
       <section className="fc-panel overflow-hidden">
         <header className="fc-hairline-b flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <BookOpen className="h-4 w-4 text-[var(--fc-emerald)]" />
-            <div>
+            <div className="space-y-1">
               <div className="text-xs font-semibold">
                 Git-Persisted Engineering Lessons (specs/lessons/*.yaml)
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--fc-text-muted)]">
-                <ShieldCheck className="h-3.5 w-3.5 text-[var(--fc-emerald)]" />
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--fc-emerald-border)] bg-[var(--fc-emerald-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--fc-emerald)]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  Epistemic Isolation: Active lessons inject into Coding & Auto-Fix only — never into Independent Review
+                  Epistemic Isolation: Active lessons inject into Coding &amp; Auto-Fix only — never into Independent Review
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1" role="group" aria-label="Filter lessons">
+          <div
+            className="flex items-center gap-1 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-1"
+            role="group"
+            aria-label="Filter lessons"
+          >
             {["all", "active", "candidate", "archived"].map((st) => (
               <button
                 key={st}
                 type="button"
                 onClick={() => setLessonFilter(st)}
-                className={`fc-btn !px-2.5 !py-1 uppercase !text-[11px] ${
+                className={`cursor-pointer rounded-md border px-2.5 py-1 uppercase text-[11px] transition-all ${
                   lessonFilter === st
-                    ? "!border-[var(--fc-border-strong)] !bg-[var(--fc-surface-muted)] font-semibold"
-                    : "opacity-80"
+                    ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] font-semibold text-[var(--fc-text)] shadow-2xs"
+                    : "border-transparent bg-transparent font-medium text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
                 }`}
               >
                 {st}
@@ -251,14 +368,14 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
           </div>
         </header>
 
-        <div className="grid gap-3 p-4 md:grid-cols-2">
+        <div className="grid gap-3 bg-[var(--fc-surface-recessed)] p-4 md:grid-cols-2">
           {filteredLessons.length === 0 ? (
             <div className="col-span-2 py-6 text-center text-xs text-[var(--fc-text-muted)]">
               No lessons matching filter.
             </div>
           ) : (
             filteredLessons.map((lesson) => (
-              <article key={lesson.id} className="fc-panel space-y-2.5 p-3.5">
+              <article key={lesson.id} className="fc-card space-y-2.5 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="fc-mono text-xs font-semibold">

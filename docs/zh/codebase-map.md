@@ -1,0 +1,73 @@
+# 架构与源码地图：模块职责、状态跃迁与扩展点索引
+
+ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**：Python 核心代码直接位于仓库根目录 [`forgecruise/`](../../forgecruise/)，前端只读工程控制台位于 [`web/`](../../web/)，无多余的嵌套包装层。
+
+---
+
+## 一、全仓目录与模块职责速查
+
+### 1. Python 控制面内核（`forgecruise/`）
+
+| 模块路径 | 核心类 / 函数 | 职责边界与关键不变量 |
+| --- | --- | --- |
+| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `load_config` | 解析 `.forgecruise/config.yaml`，提供受保护分支通配匹配与 `.forgecruise/state/` 路径定位。 |
+| [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源，前后端通过 OpenAPI 自动共享。 |
+| [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束。 |
+| [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，执行三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
+| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env` | 创建隔离工作区、强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、确定性校验路径边界与 `verify_cmd`。 |
+| [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 六张表及异步 SSE 广播队列。 |
+| [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | 自主执行状态机、启动期中断任务对账恢复、`depends_on` 依赖门控、最多 2 轮有界自动修复与契约防篡改守卫。 |
+| [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner` | 零算力离线确定性剧本执行器（`mock.py`）与 `codex exec --json` 子进程适配器（`codex.py`）。 |
+| [`forgecruise/hosts/`](../../forgecruise/hosts/) | `LocalGitAdapter`, `GitHubCLIAdapter` | 基于 Git `merge-tree --write-tree` + `commit-tree` 的离线本地 PR 合并器（`local.py`）与官方 `gh pr` 封装器（`github.py`）。 |
+| [`forgecruise/harness/`](../../forgecruise/harness/) | `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合、失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
+| [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_demo_workspace` | 严格只读的 `/api/*` REST 接口、`/api/events` SSE 实时流、`web/dist` 静态托管与一键演示工作区工厂。 |
+| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口，所有子命令均支持 `--json` 机器可读输出与确定性退出码。 |
+
+### 2. 三视图只读 Web 工程控制台（`web/`）
+
+| 模块路径 | 职责说明 |
+| --- | --- |
+| [`web/scripts/export_openapi.py`](../../web/scripts/export_openapi.py) | 从 `forgecruise.api.app` 导出确定性 OpenAPI JSON，供 `openapi-typescript` 生成 [`schema.d.ts`](../../web/src/api/schema.d.ts)。 |
+| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装与 `EventSource("/api/events")` 实时自动刷新 Hook。 |
+| [`web/src/views/BoardView.tsx`](../../web/src/views/BoardView.tsx) | 顶部 `Needs You` 醒目横幅 + 五列契约流转看板 + 卡片内联上下游依赖跳转胶囊。 |
+| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 多轮 `Coding → Path Check → PR Sync → Review → Auto-Fix → Verify → Merge` 时间线、认识论隔离徽章、审查发现与日志/Diff 折叠面板。 |
+| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 核心效能指标条、阶段 `P50`/`P95` 延迟、只读改进建议卡片与 `specs/lessons/` 经验目录。 |
+| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：展示完整边界元数据、上下游双向点击导航、一键复制 CLI 命令与 Markdown 正文。 |
+
+---
+
+## 二、执行状态机与关键防线数据流
+
+```mermaid
+flowchart TD
+    Start["WorkflowEngine.tick()"] --> Recover["reconcile_interrupted_runs() 启动对账恢复"]
+    Recover --> ResumeApproved["检查已获人工批准的 awaiting_pr_approval 任务并合入"]
+    ResumeApproved --> Claim["按 depends_on 已合入 + 并发槽位认领 ready Spec"]
+    Claim --> Prepare["GitWorktreeSandbox.prepare_worktree()"]
+    Prepare --> Inject["LessonInjector.select_for_coding() (仅匹配 active 经验)"]
+    Inject --> Code["AgentRunner.run_coding(request, active_lessons)"]
+    Code --> Guard["check_path_boundaries() + Spec 防篡改校验"]
+    Guard -->|"越界"| Pause2["暂停: path_boundary_violation"]
+    Guard -->|"通过"| SyncPR["commit_all(禁用 hooks) + host.ensure_pull_request()"]
+    SyncPR --> Review["AgentRunner.run_review(request) (零经验注入)"]
+    Review -->|"发现 Blocker/Major 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
+    AutoFix --> Guard
+    Review -->|"超出 max_autofix_rounds"| Pause3["暂停: circuit_breaker_tripped"]
+    Review -->|"0 Blocker & 0 Major"| Verify["run_verify(清洗环境变量) + 检查托管 CI"]
+    Verify -->|"失败且未超限"| AutoFix
+    Verify -->|"失败且超限"| Pause3
+    Verify -->|"全部通过"| BranchGate{"目标分支受保护且未获 PR 审批?"}
+    BranchGate -->|"是"| Pause4["暂停: awaiting_pr_approval"]
+    BranchGate -->|"否"| Merge["host.merge_pull_request() + archive_spec()"]
+```
+
+---
+
+## 三、两个值得重点关注的工程实现细节
+
+1. **为什么 `LocalGitAdapter.merge_pull_request` 使用 `git merge-tree --write-tree` + `commit-tree` + `read-tree -u -m`？**
+   在本地单仓开发时，工程师的主工作区通常正检出在 `main` 分支，且工作区里可能存有尚未提交的 `specs/` 草稿文件。传统 `git checkout` + `git merge --squash` 很容易受未提交文件干扰甚至误把草稿卷入合并提交。采用 Git 底层双树管道命令可在完全不污染未触碰工作区文件的前提下完成冲突检测、Squash 提交构建与安全快进更新。
+2. **为什么跨进程 CLI 操作也能实时触发浏览器 SSE 刷新？**
+   当工程师在另一个终端窗口执行 `forgecruise spec approve` 或 `forgecruise pr approve` 时，该进程直接写入 SQLite WAL 的 `events` 自增账本。`forgecruise serve` 进程中的 `/api/events` 生成器一方面监听进程内 `asyncio.Queue` 实时推送，另一方面在空闲心跳周期按游标增量轮询 `events` 表，从而零消息中间件实现跨进程毫秒级至秒级浏览器同步。
+
+想深入了解遥测诊断与经验闭环机制，请继续阅读 [Harness 自演进详解](harness-evolution.md)。
