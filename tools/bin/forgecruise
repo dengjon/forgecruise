@@ -1,3 +1,0 @@
-#!/bin/sh
-set -eu
-exec python3 -I -B -S "$(dirname "$0")/../tools/launcher.py" "$@"

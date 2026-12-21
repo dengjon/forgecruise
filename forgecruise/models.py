@@ -1,0 +1,569 @@
+"""Canonical Pydantic domain models and enums for ForgeCruise."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*-\d{3,}$")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)."""
+    return datetime.now(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_relative_repo_path(raw: str) -> str:
+    """Validate and normalize a repository-relative path or prefix."""
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        raise ValueError("Repository path entry cannot be empty")
+    if cleaned.startswith("/") or ".." in Path(cleaned).parts:
+        raise ValueError(f"Repository path must be relative and must not contain '..': {raw!r}")
+    return cleaned
+
+
+class SpecKind(StrEnum):
+    """Semantic classification of a unified Spec contract."""
+
+    FEAT = "feat"
+    FIX = "fix"
+    REFACTOR = "refactor"
+    PERF = "perf"
+
+
+class SpecStatus(StrEnum):
+    """Lifecycle status persisted in `spec.md` frontmatter."""
+
+    DRAFT = "draft"
+    REVIEW_REQUIRED = "review_required"
+    READY = "ready"
+    ACTIVE = "active"
+    NEEDS_HUMAN = "needs_human"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+class NeedsHumanGate(StrEnum):
+    """The four high-leverage human intervention gates."""
+
+    SPEC_REVIEW_REQUIRED = "spec_review_required"
+    PATH_BOUNDARY_VIOLATION = "path_boundary_violation"
+    CIRCUIT_BREAKER_TRIPPED = "circuit_breaker_tripped"
+    AWAITING_PR_APPROVAL = "awaiting_pr_approval"
+
+
+class RunPhase(StrEnum):
+    """Execution state machine phases for an autonomous run."""
+
+    CODING = "coding"
+    IN_REVIEW = "in_review"
+    AUTO_FIXING = "auto_fixing"
+    VERIFYING = "verifying"
+    MERGING = "merging"
+    NEEDS_HUMAN = "needs_human"
+    MERGED = "merged"
+    ABORTED = "aborted"
+
+    @property
+    def is_transient(self) -> bool:
+        """Return True if the phase represents an active in-flight worker execution."""
+        return self in {
+            RunPhase.CODING,
+            RunPhase.IN_REVIEW,
+            RunPhase.AUTO_FIXING,
+            RunPhase.VERIFYING,
+            RunPhase.MERGING,
+        }
+
+
+class FindingSeverity(StrEnum):
+    """Independent code review finding severity levels."""
+
+    BLOCKER = "blocker"
+    MAJOR = "major"
+    MINOR = "minor"
+    NIT = "nit"
+
+    @property
+    def blocks_merge(self) -> bool:
+        """Return True when finding severity requires Auto-Fix before merge."""
+        return self in {FindingSeverity.BLOCKER, FindingSeverity.MAJOR}
+
+
+class StepKind(StrEnum):
+    """Structured timeline step categories within a Run."""
+
+    CODING = "coding"
+    PATH_CHECK = "path_check"
+    PR_SYNC = "pr_sync"
+    REVIEW = "review"
+    AUTOFIX = "autofix"
+    VERIFY = "verify"
+    MERGE = "merge"
+    RECOVERY = "recovery"
+
+
+class StepStatus(StrEnum):
+    """Completion state of an individual timeline step."""
+
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class PullRequestState(StrEnum):
+    """Normalized Pull Request state across Local and GitHub hosts."""
+
+    OPEN = "open"
+    MERGED = "merged"
+    CLOSED = "closed"
+
+
+class CheckStatus(StrEnum):
+    """Normalized CI check rollup status on a Pull Request."""
+
+    PENDING = "pending"
+    PASSED = "passed"
+    FAILED = "failed"
+
+
+class LessonStatus(StrEnum):
+    """Lifecycle stage of a Git-persisted engineering lesson."""
+
+    CANDIDATE = "candidate"
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class SuggestionSeverity(StrEnum):
+    """Advisory priority of a Harness improvement suggestion."""
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+class SpecFrontmatter(BaseModel):
+    """Validated YAML frontmatter block for `specs/active/<ID>-<slug>/spec.md`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str = Field(min_length=1)
+    kind: SpecKind = Field(default=SpecKind.FEAT)
+    status: SpecStatus = Field(default=SpecStatus.DRAFT)
+    target_branch: str = Field(default="main", min_length=1)
+    depends_on: list[str] = Field(default_factory=list)
+    spec_review: bool = Field(default=True)
+    spec_approved: bool = Field(default=False)
+    allowed_paths: list[str] = Field(default_factory=list)
+    authorized_protected_paths: list[str] = Field(default_factory=list)
+    verify_cmd: str | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_default_spec_review(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("spec_review") is None:
+            raw_kind = data.get("kind", SpecKind.FEAT)
+            is_feat = str(raw_kind) == SpecKind.FEAT.value
+            copied = dict(data)
+            copied["spec_review"] = is_feat
+            return copied
+        return data
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not SPEC_ID_PATTERN.match(cleaned):
+            raise ValueError(
+                f"Spec ID must match '<PREFIX>-<NNN>' (e.g. 'FEAT-001'), got {value!r}"
+            )
+        return cleaned
+
+    @field_validator("depends_on")
+    @classmethod
+    def _validate_depends_on(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not SPEC_ID_PATTERN.match(cleaned):
+                raise ValueError(f"Invalid dependency Spec ID: {item!r}")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("allowed_paths", "authorized_protected_paths")
+    @classmethod
+    def _validate_paths(cls, values: list[str]) -> list[str]:
+        return [validate_relative_repo_path(item) for item in values]
+
+    @field_validator("verify_cmd")
+    @classmethod
+    def _validate_verify_cmd(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def _check_no_self_dependency(self) -> SpecFrontmatter:
+        if self.id in self.depends_on:
+            raise ValueError(f"Spec {self.id} cannot depend on itself")
+        return self
+
+
+class SpecContract(SpecFrontmatter):
+    """Full parsed Spec contract combining frontmatter, markdown body, and location metadata."""
+
+    slug: str = Field(default="")
+    body_markdown: str = Field(default="")
+    file_path: str = Field(default="")
+    archived: bool = Field(default=False)
+
+    def to_frontmatter(self) -> SpecFrontmatter:
+        """Extract pure frontmatter fields for YAML serialization."""
+        return SpecFrontmatter(
+            id=self.id,
+            title=self.title,
+            kind=self.kind,
+            status=self.status,
+            target_branch=self.target_branch,
+            depends_on=list(self.depends_on),
+            spec_review=self.spec_review,
+            spec_approved=self.spec_approved,
+            allowed_paths=list(self.allowed_paths),
+            authorized_protected_paths=list(self.authorized_protected_paths),
+            verify_cmd=self.verify_cmd,
+        )
+
+
+class SpecView(SpecContract):
+    """Enriched read-only Spec projection served to the CLI and Web Console."""
+
+    dependents: list[str] = Field(default_factory=list)
+    unmet_dependencies: list[str] = Field(default_factory=list)
+    active_gate: NeedsHumanGate | None = None
+    gate_reason: str = ""
+    suggested_cli: str | None = None
+    latest_run_id: str | None = None
+    latest_run_phase: RunPhase | None = None
+    autofix_round: int = 0
+    pr_number: int | None = None
+    pr_url: str | None = None
+
+
+class PathBoundaryCheck(BaseModel):
+    """Control-plane path boundary evaluation against `allowed_paths` and `protected_paths`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    changed_files: list[str] = Field(default_factory=list)
+    unauthorized_protected: list[str] = Field(default_factory=list)
+    outside_allowed: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class CommandExecutionResult(BaseModel):
+    """Deterministic subprocess outcome captured by the control plane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: str
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    duration_ms: int = 0
+
+    @property
+    def succeeded(self) -> bool:
+        """Return True when exit code is 0."""
+        return self.exit_code == 0
+
+    @property
+    def combined_output(self) -> str:
+        """Return combined stdout and stderr trimmed for diagnostics."""
+        parts = [part.strip() for part in (self.stdout, self.stderr) if part.strip()]
+        return "\n".join(parts)
+
+
+class ReviewFinding(BaseModel):
+    """Structured finding emitted by the Independent Reviewer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    run_id: str
+    round_num: int = Field(ge=0)
+    severity: FindingSeverity
+    category: str = Field(default="correctness", min_length=1)
+    file_path: str | None = None
+    line: int | None = Field(default=None, ge=1)
+    title: str = Field(min_length=1)
+    detail: str = Field(default="")
+
+
+class TimelineStep(BaseModel):
+    """Ordered execution step within a Run's multi-round timeline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    run_id: str
+    round_num: int = Field(default=0, ge=0)
+    kind: StepKind
+    status: StepStatus
+    summary: str
+    duration_ms: int = Field(default=0, ge=0)
+    output_excerpt: str = ""
+    diff_excerpt: str = ""
+    lessons_injected: list[str] = Field(default_factory=list)
+    started_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+
+
+class RunRecord(BaseModel):
+    """Durable runtime summary for a Spec execution attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    spec_id: str
+    phase: RunPhase
+    branch_name: str
+    target_branch: str
+    worktree_path: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    autofix_round: int = Field(default=0, ge=0)
+    max_autofix_rounds: int = Field(default=2, ge=0)
+    pr_number: int | None = None
+    pr_url: str | None = None
+    pr_approved: bool = False
+    merge_sha: str | None = None
+    needs_human_gate: NeedsHumanGate | None = None
+    status_reason: str = ""
+    suggested_cli: str | None = None
+    lessons_used: list[str] = Field(default_factory=list)
+    changed_files: list[str] = Field(default_factory=list)
+    coding_ms: int = Field(default=0, ge=0)
+    review_ms: int = Field(default=0, ge=0)
+    autofix_ms: int = Field(default=0, ge=0)
+    verify_ms: int = Field(default=0, ge=0)
+    started_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+
+
+class RunDetail(RunRecord):
+    """Full Run view including ordered timeline steps and review findings."""
+
+    steps: list[TimelineStep] = Field(default_factory=list)
+    findings: list[ReviewFinding] = Field(default_factory=list)
+
+
+class RuntimeEvent(BaseModel):
+    """Monotonic event ledger entry streamed over `/api/events` SSE."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    event_type: str
+    spec_id: str | None = None
+    run_id: str | None = None
+    message: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class PullRequestInfo(BaseModel):
+    """Normalized Pull Request snapshot returned by `GitHostAdapter`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    number: int
+    url: str
+    branch_name: str
+    target_branch: str
+    head_sha: str
+    state: PullRequestState = PullRequestState.OPEN
+    approved: bool = False
+    checks_status: CheckStatus = CheckStatus.PASSED
+    checks_summary: str = ""
+    mergeable: bool = True
+
+
+class Lesson(BaseModel):
+    """Git-persisted engineering lesson stored in `specs/lessons/<LES-ID>.yaml`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=r"^LES-\d{3,}$")
+    title: str = Field(min_length=1)
+    status: LessonStatus = LessonStatus.CANDIDATE
+    applies_to_kinds: list[SpecKind] = Field(
+        default_factory=lambda: [
+            SpecKind.FEAT,
+            SpecKind.FIX,
+            SpecKind.REFACTOR,
+            SpecKind.PERF,
+        ]
+    )
+    path_globs: list[str] = Field(default_factory=lambda: ["**"])
+    cue: str = Field(min_length=1)
+    guidance: str = Field(min_length=1)
+    counterexample: str = Field(default="")
+    source_run_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class CodingRequest(BaseModel):
+    """Input envelope for `AgentRunner.run_coding` (initial coding and Auto-Fix rounds)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    spec: SpecContract
+    worktree_path: Path
+    base_sha: str
+    round_num: int = Field(default=0, ge=0)
+    is_autofix: bool = False
+    prior_findings: list[ReviewFinding] = Field(default_factory=list)
+    verify_failure_output: str = ""
+
+
+class CodingResult(BaseModel):
+    """Result envelope returned by `AgentRunner.run_coding`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    output_log: str = ""
+    duration_ms: int = Field(default=0, ge=0)
+
+
+class ReviewRequest(BaseModel):
+    """Epistemically isolated input envelope for `AgentRunner.run_review` (zero lessons)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    spec: SpecContract
+    worktree_path: Path
+    base_sha: str
+    head_sha: str
+    round_num: int = Field(default=0, ge=0)
+    diff_text: str
+    changed_files: list[str] = Field(default_factory=list)
+
+
+class ReviewResult(BaseModel):
+    """Independent review verdict and structured findings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    findings: list[ReviewFinding] = Field(default_factory=list)
+    output_log: str = ""
+    duration_ms: int = Field(default=0, ge=0)
+
+    @property
+    def passed(self) -> bool:
+        """Return True when zero Blocker and zero Major findings exist."""
+        return not any(finding.severity.blocks_merge for finding in self.findings)
+
+
+class StageLatencyStats(BaseModel):
+    """P50 and P95 latency percentiles in milliseconds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    p50_ms: int = 0
+    p95_ms: int = 0
+
+
+class TelemetryReport(BaseModel):
+    """Aggregated Harness execution KPIs and stage latency distribution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_runs: int = 0
+    merged_runs: int = 0
+    needs_human_runs: int = 0
+    aborted_runs: int = 0
+    first_pass_review_rate: float = 0.0
+    avg_autofix_rounds: float = 0.0
+    human_intervention_rate: float = 0.0
+    coding_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
+    review_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
+    autofix_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
+    verify_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
+
+
+class FailureCluster(BaseModel):
+    """Cluster of recurring failures or bottlenecks identified by Harness diagnostics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_key: str
+    category: str
+    count: int
+    affected_specs: list[str] = Field(default_factory=list)
+    sample_reason: str
+
+
+class Suggestion(BaseModel):
+    """Deterministic read-only improvement suggestion produced by Harness diagnostics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    category: str
+    severity: SuggestionSeverity
+    title: str
+    evidence: str
+    action_hint: str
+    cli_command: str
+
+
+class HarnessSnapshot(BaseModel):
+    """Combined read-only Harness payload for CLI and `/api/harness`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    telemetry: TelemetryReport
+    clusters: list[FailureCluster] = Field(default_factory=list)
+    suggestions: list[Suggestion] = Field(default_factory=list)
+    lessons: list[Lesson] = Field(default_factory=list)
+
+
+class OverviewResponse(BaseModel):
+    """Top-level project summary served by `/api/overview`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_name: str
+    default_branch: str
+    protected_branches: list[str]
+    protected_paths: list[str]
+    runner: str
+    host: str
+    max_concurrent_runs: int
+    max_autofix_rounds: int
+    counts_by_status: dict[str, int]
+    needs_you_count: int
+    active_runs_count: int
+    active_lessons_count: int
+    latest_event_id: int

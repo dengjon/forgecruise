@@ -1,49 +1,54 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgecruise"
-version = "0.5.0a0"
-description = "Self-hosted software engineering automation from design through verified merge"
+version = "1.0.0"
+description = "Self-hosted, GitHub-first autonomous software engineering engine"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
-    "cryptography>=44",
-    "fastapi>=0.111.0",
-    "httpx>=0.27.0",
+    "fastapi>=0.115.0",
     "pydantic>=2.7.0",
     "PyYAML>=6.0.1",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
     "uvicorn>=0.30.0",
 ]
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary]>=3.2,<4"]
 dev = [
+    "httpx>=0.27.0",
+    "mypy>=1.11.0",
     "pytest>=8.2.0",
     "ruff>=0.6.0",
+    "types-PyYAML>=6.0.12",
 ]
 
 [project.scripts]
-forgecruise = "forgecruise.cli:main"
+forgecruise = "forgecruise.cli.main:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-forgecruise = ["_web/*", "_web/assets/*"]
+where = ["."]
+include = ["forgecruise*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 100
-src = ["src", "tests"]
+src = ["forgecruise"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true

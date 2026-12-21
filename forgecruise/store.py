@@ -1,0 +1,1018 @@
+"""Single-writer SQLite (WAL) runtime store, event ledger, and async SSE pub/sub broker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from forgecruise.models import (
+    CheckStatus,
+    FindingSeverity,
+    NeedsHumanGate,
+    PullRequestInfo,
+    PullRequestState,
+    ReviewFinding,
+    RunDetail,
+    RunPhase,
+    RunRecord,
+    RuntimeEvent,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    SpecView,
+    StepKind,
+    StepStatus,
+    TimelineStep,
+    utc_now_iso,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS specs_index (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    spec_review INTEGER NOT NULL,
+    spec_approved INTEGER NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL,
+    authorized_protected_paths_json TEXT NOT NULL,
+    verify_cmd TEXT,
+    file_path TEXT NOT NULL,
+    archived INTEGER NOT NULL DEFAULT 0,
+    body_markdown TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    spec_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    branch_name TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    worktree_path TEXT,
+    base_sha TEXT,
+    head_sha TEXT,
+    autofix_round INTEGER NOT NULL DEFAULT 0,
+    max_autofix_rounds INTEGER NOT NULL DEFAULT 2,
+    pr_number INTEGER,
+    pr_url TEXT,
+    pr_approved INTEGER NOT NULL DEFAULT 0,
+    merge_sha TEXT,
+    needs_human_gate TEXT,
+    status_reason TEXT NOT NULL DEFAULT '',
+    suggested_cli TEXT,
+    lessons_used_json TEXT NOT NULL DEFAULT '[]',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    coding_ms INTEGER NOT NULL DEFAULT 0,
+    review_ms INTEGER NOT NULL DEFAULT 0,
+    autofix_ms INTEGER NOT NULL DEFAULT 0,
+    verify_ms INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_spec_id ON runs(spec_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
+
+CREATE TABLE IF NOT EXISTS timeline_steps (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    round_num INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    output_excerpt TEXT NOT NULL DEFAULT '',
+    diff_excerpt TEXT NOT NULL DEFAULT '',
+    lessons_injected_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_steps_run_seq ON timeline_steps(run_id, seq);
+
+CREATE TABLE IF NOT EXISTS review_findings (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    round_num INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    file_path TEXT,
+    line INTEGER,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_findings_run_round ON review_findings(run_id, round_num);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    spec_id TEXT,
+    run_id TEXT,
+    message TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_prs (
+    number INTEGER PRIMARY KEY AUTOINCREMENT,
+    spec_id TEXT NOT NULL,
+    branch_name TEXT NOT NULL UNIQUE,
+    target_branch TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    state TEXT NOT NULL,
+    approved INTEGER NOT NULL DEFAULT 0,
+    approver TEXT,
+    checks_status TEXT NOT NULL DEFAULT 'passed',
+    checks_summary TEXT NOT NULL DEFAULT '',
+    merge_sha TEXT,
+    comments_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class RuntimeStore:
+    """Thread-safe single-writer SQLite WAL runtime store with async SSE event broker."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = (
+            set()
+        )
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._configure_connection()
+        self._init_schema()
+
+    def _configure_connection(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.executescript(SCHEMA_SQL)
+
+    def journal_mode(self) -> str:
+        """Return active SQLite journal mode (expected `'wal'`)."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else ""
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> RuntimeStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Specs Index
+    # ------------------------------------------------------------------
+
+    def upsert_spec(self, spec: SpecContract) -> None:
+        """Insert or update a single `SpecContract` row in `specs_index`."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO specs_index (
+                    id, slug, title, kind, status, target_branch,
+                    spec_review, spec_approved, depends_on_json,
+                    allowed_paths_json, authorized_protected_paths_json,
+                    verify_cmd, file_path, archived, body_markdown, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    slug=excluded.slug,
+                    title=excluded.title,
+                    kind=excluded.kind,
+                    status=excluded.status,
+                    target_branch=excluded.target_branch,
+                    spec_review=excluded.spec_review,
+                    spec_approved=excluded.spec_approved,
+                    depends_on_json=excluded.depends_on_json,
+                    allowed_paths_json=excluded.allowed_paths_json,
+                    authorized_protected_paths_json=excluded.authorized_protected_paths_json,
+                    verify_cmd=excluded.verify_cmd,
+                    file_path=excluded.file_path,
+                    archived=excluded.archived,
+                    body_markdown=excluded.body_markdown,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    spec.id,
+                    spec.slug,
+                    spec.title,
+                    spec.kind.value,
+                    spec.status.value,
+                    spec.target_branch,
+                    int(spec.spec_review),
+                    int(spec.spec_approved),
+                    json.dumps(spec.depends_on),
+                    json.dumps(spec.allowed_paths),
+                    json.dumps(spec.authorized_protected_paths),
+                    spec.verify_cmd,
+                    spec.file_path,
+                    int(spec.archived),
+                    spec.body_markdown,
+                    now,
+                ),
+            )
+
+    def sync_specs(self, specs: list[SpecContract]) -> None:
+        """Synchronize `specs_index` atomically with filesystem `specs`."""
+        now = utc_now_iso()
+        keep_ids = [spec.id for spec in specs]
+        with self._lock, self._conn:
+            if keep_ids:
+                placeholders = ",".join("?" for _ in keep_ids)
+                self._conn.execute(
+                    f"DELETE FROM specs_index WHERE id NOT IN ({placeholders})",
+                    keep_ids,
+                )
+            else:
+                self._conn.execute("DELETE FROM specs_index")
+
+            for spec in specs:
+                self._conn.execute(
+                    """
+                    INSERT INTO specs_index (
+                        id, slug, title, kind, status, target_branch,
+                        spec_review, spec_approved, depends_on_json,
+                        allowed_paths_json, authorized_protected_paths_json,
+                        verify_cmd, file_path, archived, body_markdown, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        slug=excluded.slug,
+                        title=excluded.title,
+                        kind=excluded.kind,
+                        status=excluded.status,
+                        target_branch=excluded.target_branch,
+                        spec_review=excluded.spec_review,
+                        spec_approved=excluded.spec_approved,
+                        depends_on_json=excluded.depends_on_json,
+                        allowed_paths_json=excluded.allowed_paths_json,
+                        authorized_protected_paths_json=excluded.authorized_protected_paths_json,
+                        verify_cmd=excluded.verify_cmd,
+                        file_path=excluded.file_path,
+                        archived=excluded.archived,
+                        body_markdown=excluded.body_markdown,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        spec.id,
+                        spec.slug,
+                        spec.title,
+                        spec.kind.value,
+                        spec.status.value,
+                        spec.target_branch,
+                        int(spec.spec_review),
+                        int(spec.spec_approved),
+                        json.dumps(spec.depends_on),
+                        json.dumps(spec.allowed_paths),
+                        json.dumps(spec.authorized_protected_paths),
+                        spec.verify_cmd,
+                        spec.file_path,
+                        int(spec.archived),
+                        spec.body_markdown,
+                        now,
+                    ),
+                )
+
+    @staticmethod
+    def _row_to_spec(row: sqlite3.Row) -> SpecContract:
+        return SpecContract(
+            id=row["id"],
+            slug=row["slug"],
+            title=row["title"],
+            kind=SpecKind(row["kind"]),
+            status=SpecStatus(row["status"]),
+            target_branch=row["target_branch"],
+            spec_review=bool(row["spec_review"]),
+            spec_approved=bool(row["spec_approved"]),
+            depends_on=json.loads(row["depends_on_json"]),
+            allowed_paths=json.loads(row["allowed_paths_json"]),
+            authorized_protected_paths=json.loads(row["authorized_protected_paths_json"]),
+            verify_cmd=row["verify_cmd"],
+            file_path=row["file_path"],
+            archived=bool(row["archived"]),
+            body_markdown=row["body_markdown"],
+        )
+
+    def list_indexed_specs(self) -> list[SpecContract]:
+        """Return all specs currently cached in `specs_index` ordered by ID."""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM specs_index ORDER BY id ASC").fetchall()
+        return [self._row_to_spec(row) for row in rows]
+
+    def get_indexed_spec(self, spec_id: str) -> SpecContract | None:
+        """Return a single indexed spec by ID, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM specs_index WHERE id = ?",
+                (spec_id.strip().upper(),),
+            ).fetchone()
+        return self._row_to_spec(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Runs, Timeline Steps & Review Findings
+    # ------------------------------------------------------------------
+
+    def next_run_id(self) -> str:
+        """Generate the next sequential human-readable run identifier (`run-001`, ...)."""
+        with self._lock:
+            rows = self._conn.execute("SELECT id FROM runs").fetchall()
+        max_num = 0
+        for row in rows:
+            raw_id = str(row["id"])
+            if raw_id.startswith("run-") and raw_id[4:].isdigit():
+                max_num = max(max_num, int(raw_id[4:]))
+        return f"run-{max_num + 1:03d}"
+
+    def create_run(self, run: RunRecord) -> RunRecord:
+        """Insert a new `RunRecord` row into `runs`."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    id, spec_id, phase, branch_name, target_branch,
+                    worktree_path, base_sha, head_sha,
+                    autofix_round, max_autofix_rounds,
+                    pr_number, pr_url, pr_approved, merge_sha,
+                    needs_human_gate, status_reason, suggested_cli,
+                    lessons_used_json, changed_files_json,
+                    coding_ms, review_ms, autofix_ms, verify_ms,
+                    started_at, updated_at, finished_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    run.id,
+                    run.spec_id,
+                    run.phase.value,
+                    run.branch_name,
+                    run.target_branch,
+                    run.worktree_path,
+                    run.base_sha,
+                    run.head_sha,
+                    run.autofix_round,
+                    run.max_autofix_rounds,
+                    run.pr_number,
+                    run.pr_url,
+                    int(run.pr_approved),
+                    run.merge_sha,
+                    run.needs_human_gate.value if run.needs_human_gate else None,
+                    run.status_reason,
+                    run.suggested_cli,
+                    json.dumps(run.lessons_used),
+                    json.dumps(run.changed_files),
+                    run.coding_ms,
+                    run.review_ms,
+                    run.autofix_ms,
+                    run.verify_ms,
+                    run.started_at,
+                    run.updated_at,
+                    run.finished_at,
+                ),
+            )
+        return run
+
+    def update_run(self, run: RunRecord) -> RunRecord:
+        """Persist updates to an existing `RunRecord`."""
+        updated = run.model_copy(update={"updated_at": utc_now_iso()})
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE runs SET
+                    phase=?,
+                    branch_name=?,
+                    target_branch=?,
+                    worktree_path=?,
+                    base_sha=?,
+                    head_sha=?,
+                    autofix_round=?,
+                    max_autofix_rounds=?,
+                    pr_number=?,
+                    pr_url=?,
+                    pr_approved=?,
+                    merge_sha=?,
+                    needs_human_gate=?,
+                    status_reason=?,
+                    suggested_cli=?,
+                    lessons_used_json=?,
+                    changed_files_json=?,
+                    coding_ms=?,
+                    review_ms=?,
+                    autofix_ms=?,
+                    verify_ms=?,
+                    updated_at=?,
+                    finished_at=?
+                WHERE id=?
+                """,
+                (
+                    updated.phase.value,
+                    updated.branch_name,
+                    updated.target_branch,
+                    updated.worktree_path,
+                    updated.base_sha,
+                    updated.head_sha,
+                    updated.autofix_round,
+                    updated.max_autofix_rounds,
+                    updated.pr_number,
+                    updated.pr_url,
+                    int(updated.pr_approved),
+                    updated.merge_sha,
+                    updated.needs_human_gate.value if updated.needs_human_gate else None,
+                    updated.status_reason,
+                    updated.suggested_cli,
+                    json.dumps(updated.lessons_used),
+                    json.dumps(updated.changed_files),
+                    updated.coding_ms,
+                    updated.review_ms,
+                    updated.autofix_ms,
+                    updated.verify_ms,
+                    updated.updated_at,
+                    updated.finished_at,
+                    updated.id,
+                ),
+            )
+        return updated
+
+    @staticmethod
+    def _row_to_run(row: sqlite3.Row) -> RunRecord:
+        gate_raw = row["needs_human_gate"]
+        return RunRecord(
+            id=row["id"],
+            spec_id=row["spec_id"],
+            phase=RunPhase(row["phase"]),
+            branch_name=row["branch_name"],
+            target_branch=row["target_branch"],
+            worktree_path=row["worktree_path"],
+            base_sha=row["base_sha"],
+            head_sha=row["head_sha"],
+            autofix_round=int(row["autofix_round"]),
+            max_autofix_rounds=int(row["max_autofix_rounds"]),
+            pr_number=row["pr_number"],
+            pr_url=row["pr_url"],
+            pr_approved=bool(row["pr_approved"]),
+            merge_sha=row["merge_sha"],
+            needs_human_gate=NeedsHumanGate(gate_raw) if gate_raw else None,
+            status_reason=row["status_reason"],
+            suggested_cli=row["suggested_cli"],
+            lessons_used=json.loads(row["lessons_used_json"]),
+            changed_files=json.loads(row["changed_files_json"]),
+            coding_ms=int(row["coding_ms"]),
+            review_ms=int(row["review_ms"]),
+            autofix_ms=int(row["autofix_ms"]),
+            verify_ms=int(row["verify_ms"]),
+            started_at=row["started_at"],
+            updated_at=row["updated_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        """Fetch a single `RunRecord` by ID."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        return self._row_to_run(row) if row else None
+
+    def list_runs(
+        self,
+        *,
+        spec_id: str | None = None,
+        phases: list[RunPhase] | None = None,
+    ) -> list[RunRecord]:
+        """List runs ordered newest-first, optionally filtered by `spec_id` or `phases`."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if spec_id is not None:
+            clauses.append("spec_id = ?")
+            params.append(spec_id.strip().upper())
+        if phases:
+            placeholders = ",".join("?" for _ in phases)
+            clauses.append(f"phase IN ({placeholders})")
+            params.extend(phase.value for phase in phases)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM runs {where} ORDER BY rowid DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_run(row) for row in rows]
+
+    def get_latest_run_for_spec(self, spec_id: str) -> RunRecord | None:
+        """Return the most recent `RunRecord` for `spec_id`, or None."""
+        runs = self.list_runs(spec_id=spec_id)
+        return runs[0] if runs else None
+
+    def add_step(self, step: TimelineStep) -> TimelineStep:
+        """Append an ordered timeline step to `run_id`."""
+        with self._lock, self._conn:
+            seq_row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM timeline_steps WHERE run_id = ?",
+                (step.run_id,),
+            ).fetchone()
+            next_seq = int(seq_row["next_seq"]) if seq_row else 1
+            self._conn.execute(
+                """
+                INSERT INTO timeline_steps (
+                    id, run_id, seq, round_num, kind, status, summary,
+                    duration_ms, output_excerpt, diff_excerpt,
+                    lessons_injected_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step.id,
+                    step.run_id,
+                    next_seq,
+                    step.round_num,
+                    step.kind.value,
+                    step.status.value,
+                    step.summary,
+                    step.duration_ms,
+                    step.output_excerpt,
+                    step.diff_excerpt,
+                    json.dumps(step.lessons_injected),
+                    step.started_at,
+                    step.finished_at,
+                ),
+            )
+        return step
+
+    def update_step(self, step: TimelineStep) -> TimelineStep:
+        """Update status, timing, and excerpts of an existing timeline step."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE timeline_steps SET
+                    status=?,
+                    summary=?,
+                    duration_ms=?,
+                    output_excerpt=?,
+                    diff_excerpt=?,
+                    lessons_injected_json=?,
+                    finished_at=?
+                WHERE id=?
+                """,
+                (
+                    step.status.value,
+                    step.summary,
+                    step.duration_ms,
+                    step.output_excerpt,
+                    step.diff_excerpt,
+                    json.dumps(step.lessons_injected),
+                    step.finished_at,
+                    step.id,
+                ),
+            )
+        return step
+
+    @staticmethod
+    def _row_to_step(row: sqlite3.Row) -> TimelineStep:
+        return TimelineStep(
+            id=row["id"],
+            run_id=row["run_id"],
+            round_num=int(row["round_num"]),
+            kind=StepKind(row["kind"]),
+            status=StepStatus(row["status"]),
+            summary=row["summary"],
+            duration_ms=int(row["duration_ms"]),
+            output_excerpt=row["output_excerpt"],
+            diff_excerpt=row["diff_excerpt"],
+            lessons_injected=json.loads(row["lessons_injected_json"]),
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    def list_steps(self, run_id: str) -> list[TimelineStep]:
+        """List timeline steps for `run_id` in execution sequence order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM timeline_steps WHERE run_id = ? ORDER BY seq ASC",
+                (run_id,),
+            ).fetchall()
+        return [self._row_to_step(row) for row in rows]
+
+    def add_findings(self, findings: list[ReviewFinding]) -> None:
+        """Persist a batch of `ReviewFinding` rows."""
+        if not findings:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO review_findings (
+                    id, run_id, round_num, severity, category,
+                    file_path, line, title, detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        item.id,
+                        item.run_id,
+                        item.round_num,
+                        item.severity.value,
+                        item.category,
+                        item.file_path,
+                        item.line,
+                        item.title,
+                        item.detail,
+                    )
+                    for item in findings
+                ],
+            )
+
+    @staticmethod
+    def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
+        return ReviewFinding(
+            id=row["id"],
+            run_id=row["run_id"],
+            round_num=int(row["round_num"]),
+            severity=FindingSeverity(row["severity"]),
+            category=row["category"],
+            file_path=row["file_path"],
+            line=row["line"],
+            title=row["title"],
+            detail=row["detail"],
+        )
+
+    def list_findings(self, run_id: str, *, round_num: int | None = None) -> list[ReviewFinding]:
+        """List review findings for `run_id`, optionally filtered to one review round."""
+        with self._lock:
+            if round_num is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM review_findings WHERE run_id = ? "
+                    "ORDER BY round_num ASC, rowid ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM review_findings WHERE run_id = ? AND round_num = ? "
+                    "ORDER BY rowid ASC",
+                    (run_id, round_num),
+                ).fetchall()
+        return [self._row_to_finding(row) for row in rows]
+
+    def list_all_findings(self) -> list[ReviewFinding]:
+        """List all review findings across all runs for Harness clustering."""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM review_findings ORDER BY rowid ASC").fetchall()
+        return [self._row_to_finding(row) for row in rows]
+
+    def get_run_detail(self, run_id: str) -> RunDetail | None:
+        """Load a `RunDetail` including all ordered steps and review findings."""
+        run = self.get_run(run_id)
+        if run is None:
+            return None
+        steps = self.list_steps(run_id)
+        findings = self.list_findings(run_id)
+        return RunDetail(
+            **run.model_dump(),
+            steps=steps,
+            findings=findings,
+        )
+
+    # ------------------------------------------------------------------
+    # Enriched SpecView Projection
+    # ------------------------------------------------------------------
+
+    def build_spec_views(self, specs: list[SpecContract]) -> list[SpecView]:
+        """Join `specs` with dependency edges and latest run state into `SpecView` records."""
+        by_id = {spec.id: spec for spec in specs}
+        dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
+        for spec in specs:
+            for dep_id in spec.depends_on:
+                if dep_id in dependents_map:
+                    dependents_map[dep_id].append(spec.id)
+
+        views: list[SpecView] = []
+        for spec in specs:
+            latest_run = self.get_latest_run_for_spec(spec.id)
+            unmet = [
+                dep_id
+                for dep_id in spec.depends_on
+                if dep_id not in by_id or by_id[dep_id].status != SpecStatus.MERGED
+            ]
+            active_gate: NeedsHumanGate | None = None
+            gate_reason = ""
+            suggested_cli: str | None = None
+
+            if spec.status == SpecStatus.REVIEW_REQUIRED:
+                active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
+                gate_reason = "Spec contract requires human approval before autonomous dispatch."
+                suggested_cli = f"forgecruise spec approve {spec.id}"
+            elif spec.status == SpecStatus.NEEDS_HUMAN and latest_run is not None:
+                active_gate = latest_run.needs_human_gate
+                gate_reason = latest_run.status_reason
+                suggested_cli = latest_run.suggested_cli
+            elif spec.status == SpecStatus.DRAFT:
+                suggested_cli = f"forgecruise spec ready {spec.id}"
+            elif spec.status == SpecStatus.READY and not unmet:
+                suggested_cli = f"forgecruise run once --spec {spec.id}"
+
+            views.append(
+                SpecView(
+                    **spec.model_dump(),
+                    dependents=sorted(dependents_map.get(spec.id, [])),
+                    unmet_dependencies=unmet,
+                    active_gate=active_gate,
+                    gate_reason=gate_reason,
+                    suggested_cli=suggested_cli,
+                    latest_run_id=latest_run.id if latest_run else None,
+                    latest_run_phase=latest_run.phase if latest_run else None,
+                    autofix_round=latest_run.autofix_round if latest_run else 0,
+                    pr_number=latest_run.pr_number if latest_run else None,
+                    pr_url=latest_run.pr_url if latest_run else None,
+                )
+            )
+        return views
+
+    # ------------------------------------------------------------------
+    # Event Ledger & Async SSE Pub/Sub Broker
+    # ------------------------------------------------------------------
+
+    def append_event(
+        self,
+        event_type: str,
+        message: str,
+        *,
+        spec_id: str | None = None,
+        run_id: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> RuntimeEvent:
+        """Persist an event to SQLite and broadcast it to all live async SSE subscribers."""
+        created_at = utc_now_iso()
+        clean_payload = payload or {}
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_type,
+                    spec_id,
+                    run_id,
+                    message,
+                    json.dumps(clean_payload),
+                    created_at,
+                ),
+            )
+            event_id = int(cursor.lastrowid or 0)
+            subscribers_snapshot = list(self._subscribers)
+
+        event = RuntimeEvent(
+            id=event_id,
+            event_type=event_type,
+            spec_id=spec_id,
+            run_id=run_id,
+            message=message,
+            payload=clean_payload,
+            created_at=created_at,
+        )
+
+        for loop, queue in subscribers_snapshot:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        return event
+
+    def list_events(self, *, since_id: int = 0, limit: int = 100) -> list[RuntimeEvent]:
+        """List events strictly newer than `since_id` in ascending ID order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM events
+                WHERE id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (since_id, limit),
+            ).fetchall()
+        return [
+            RuntimeEvent(
+                id=int(row["id"]),
+                event_type=row["event_type"],
+                spec_id=row["spec_id"],
+                run_id=row["run_id"],
+                message=row["message"],
+                payload=json.loads(row["payload_json"]),
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+    def latest_event_id(self) -> int:
+        """Return the highest event ID currently persisted, or 0 if empty."""
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM events").fetchone()
+        return int(row["max_id"]) if row else 0
+
+    @asynccontextmanager
+    async def subscribe(self) -> AsyncIterator[asyncio.Queue[RuntimeEvent]]:
+        """Register an async queue receiving live `RuntimeEvent` broadcasts."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
+        entry = (loop, queue)
+        with self._lock:
+            self._subscribers.add(entry)
+        try:
+            yield queue
+        finally:
+            with self._lock:
+                self._subscribers.discard(entry)
+
+    # ------------------------------------------------------------------
+    # Local Pull Request Metadata Persistence (for `LocalGitAdapter`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_pr(row: sqlite3.Row) -> PullRequestInfo:
+        number = int(row["number"])
+        return PullRequestInfo(
+            number=number,
+            url=f"local://pr/{number}",
+            branch_name=row["branch_name"],
+            target_branch=row["target_branch"],
+            head_sha=row["head_sha"],
+            state=PullRequestState(row["state"]),
+            approved=bool(row["approved"]),
+            checks_status=CheckStatus(row["checks_status"]),
+            checks_summary=row["checks_summary"],
+            mergeable=True,
+        )
+
+    def upsert_local_pr(
+        self,
+        *,
+        spec_id: str,
+        branch_name: str,
+        target_branch: str,
+        title: str,
+        body: str,
+        head_sha: str,
+    ) -> PullRequestInfo:
+        """Create or update an offline simulated Pull Request record."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM local_prs WHERE branch_name = ?",
+                (branch_name,),
+            ).fetchone()
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO local_prs (
+                        spec_id, branch_name, target_branch, title, body,
+                        head_sha, state, approved, checks_status, checks_summary,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'passed', 'Local checks clean', ?, ?)
+                    """,
+                    (
+                        spec_id,
+                        branch_name,
+                        target_branch,
+                        title,
+                        body,
+                        head_sha,
+                        PullRequestState.OPEN.value,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                # Reset approval if a new commit was pushed to the PR branch
+                keep_approved = int(existing["approved"]) if existing["head_sha"] == head_sha else 0
+                self._conn.execute(
+                    """
+                    UPDATE local_prs SET
+                        target_branch=?,
+                        title=?,
+                        body=?,
+                        head_sha=?,
+                        state=?,
+                        approved=?,
+                        updated_at=?
+                    WHERE branch_name=?
+                    """,
+                    (
+                        target_branch,
+                        title,
+                        body,
+                        head_sha,
+                        PullRequestState.OPEN.value,
+                        keep_approved,
+                        now,
+                        branch_name,
+                    ),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM local_prs WHERE branch_name = ?",
+                (branch_name,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_pr(row)
+
+    def get_local_pr(
+        self, *, branch_name: str | None = None, pr_number: int | None = None
+    ) -> PullRequestInfo | None:
+        """Fetch an offline Pull Request by `pr_number` or `branch_name`."""
+        with self._lock:
+            if pr_number is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
+                ).fetchone()
+            elif branch_name is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM local_prs WHERE branch_name = ?", (branch_name,)
+                ).fetchone()
+            else:
+                row = None
+        return self._row_to_pr(row) if row else None
+
+    def append_local_pr_comment(self, *, pr_number: int, body: str) -> None:
+        """Record a review/verification comment on an offline Pull Request."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT comments_json FROM local_prs WHERE number = ?", (pr_number,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Local PR #{pr_number} not found")
+            comments: list[dict[str, str]] = json.loads(row["comments_json"])
+            comments.append({"body": body, "created_at": now})
+            self._conn.execute(
+                "UPDATE local_prs SET comments_json=?, updated_at=? WHERE number=?",
+                (json.dumps(comments), now, pr_number),
+            )
+
+    def list_local_pr_comments(self, *, pr_number: int) -> list[dict[str, str]]:
+        """List comments recorded on an offline Pull Request."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT comments_json FROM local_prs WHERE number = ?", (pr_number,)
+            ).fetchone()
+        if row is None:
+            return []
+        result: list[dict[str, str]] = json.loads(row["comments_json"])
+        return result
+
+    def set_local_pr_approved(
+        self, *, pr_number: int, approver: str = "engineer"
+    ) -> PullRequestInfo:
+        """Mark an offline Pull Request as approved by a human reviewer."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE local_prs SET approved=1, approver=?, updated_at=? WHERE number=?",
+                (approver, now, pr_number),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Local PR #{pr_number} not found")
+        return self._row_to_pr(row)
+
+    def set_local_pr_merged(self, *, pr_number: int, merge_sha: str) -> PullRequestInfo:
+        """Mark an offline Pull Request as merged with `merge_sha`."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE local_prs
+                SET state=?, merge_sha=?, updated_at=?
+                WHERE number=?
+                """,
+                (PullRequestState.MERGED.value, merge_sha, now, pr_number),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Local PR #{pr_number} not found")
+        return self._row_to_pr(row)
