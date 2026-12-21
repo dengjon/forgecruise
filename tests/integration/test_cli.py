@@ -15,10 +15,14 @@ from forgecruise.cli.main import app
 from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    ENV_HOST,
+    ENV_RUNNER,
     GitHubAppConfig,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    config_file_path,
+    load_config,
     save_config,
 )
 from forgecruise.hosts.github import GitHostError, GitHubAppVerification
@@ -277,3 +281,101 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
     assert doc_fail_data["ok"] is False
     assert doc_fail_data["github_app_verified"] is False
     assert "Invalid JWT" in doc_fail_data["github_app_verify_error"]
+
+
+def test_cli_single_repo_bot_setup_persists_without_leaking_env_overrides(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_GITHUB_APP_PRIVATE_KEY, raising=False)
+    monkeypatch.delenv(ENV_GITHUB_APP_PRIVATE_KEY_B64, raising=False)
+
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    repo = git_repo_factory(tmp_path / "single-bot-repo")
+    p_args = ["--path", str(repo)]
+
+    # 1. Initialize single-repo and confirm idempotency + non-JSON workspace tip
+    init_res = cli_runner.invoke(app, ["init", *p_args])
+    assert init_res.exit_code == 0, init_res.stdout
+    assert "forgecruise workspace init" in init_res.stdout
+
+    init_again = cli_runner.invoke(app, ["init", *p_args, "--json"])
+    assert init_again.exit_code == 0, init_again.stdout
+
+    # 2. Set transient env overrides that must NOT be persisted into config.yaml
+    monkeypatch.setenv(ENV_RUNNER, "codex")
+    monkeypatch.setenv(ENV_HOST, "github")
+
+    pem_text = _dummy_pem_text()
+    setup_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "300003",
+            "--installation-id",
+            "400004",
+            "--bot-name",
+            "single-bot[bot]",
+            "--bot-email",
+            "single-bot@example.com",
+            "--stdin",
+            "--no-verify",
+            *p_args,
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert setup_res.exit_code == 0, setup_res.stdout
+    data = json.loads(setup_res.stdout)
+    assert data["ok"] is True
+    assert data["config_updated"] is True
+
+    default_key = fake_home / ".config" / "forgecruise" / "bot.pem"
+    assert default_key.is_file()
+    assert stat.S_IMODE(default_key.stat().st_mode) == 0o600
+    assert data["key_path"] == str(default_key.resolve())
+
+    # Reload without env overrides: runner/host remain mock/local and github_app is persisted
+    persisted = load_config(repo, apply_overrides=False)
+    assert persisted.runner == RunnerKind.MOCK
+    assert persisted.host == HostKind.LOCAL
+    assert persisted.github_app is not None
+    assert persisted.github_app.app_id == 300003
+    assert persisted.github_app.installation_id == 400004
+    assert persisted.github_app.bot_name == "single-bot[bot]"
+    assert persisted.github_app.bot_email == "single-bot@example.com"
+    assert persisted.github_app.private_key_path == "~/.config/forgecruise/bot.pem"
+
+    raw_yaml = config_file_path(repo).read_text(encoding="utf-8")
+    assert "PRIVATE KEY" not in raw_yaml
+    assert "MIIEFAKECLITESTKEYMATERIAL" not in raw_yaml
+
+    # 3. Calling bot setup without metadata flags keeps config_updated=False
+    ext_key = tmp_path / "external-single.pem"
+    plain_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--dest",
+            str(ext_key),
+            "--stdin",
+            "--no-verify",
+            *p_args,
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert plain_res.exit_code == 0, plain_res.stdout
+    assert json.loads(plain_res.stdout)["config_updated"] is False
+    assert load_config(repo, apply_overrides=False).github_app is not None
+    assert (
+        load_config(repo, apply_overrides=False).github_app.private_key_path
+        == "~/.config/forgecruise/bot.pem"
+    )

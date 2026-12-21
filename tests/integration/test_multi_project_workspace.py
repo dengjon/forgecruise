@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -21,11 +22,14 @@ from forgecruise.config import (
     RunnerKind,
     WorkspaceConfig,
     WorkspaceMode,
+    config_file_path,
     is_engine_version_compatible,
+    load_workspace_config,
     load_workspace_project_context,
     normalize_git_url,
     resolve_workspace,
     save_workspace_config,
+    workspace_config_path,
 )
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
@@ -458,3 +462,324 @@ def test_external_control_plane_workflow_engine_does_not_require_spec_in_target_
         # Target repo has zero specs/ or .forgecruise/ pollution
         assert not (target_repo / "specs").exists()
         assert not (target_repo / ".forgecruise").exists()
+
+
+def _dummy_pem() -> str:
+    begin = "-----" + "BEGIN RSA " + "PRIVATE KEY-----"
+    end = "-----" + "END RSA " + "PRIVATE KEY-----"
+    return f"{begin}\nMIIEFAKEWORKSPACETESTKEY\n{end}\n"
+
+
+def test_workspace_init_scaffolding_github_app_and_mode_guardrails(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    # 1. Partial github_app flags fail cleanly without creating workspace files
+    partial_ws = tmp_path / "partial-ws"
+    only_app = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(partial_ws), "--app-id", "111", "--json"],
+    )
+    assert only_app.exit_code == 1
+    assert not workspace_config_path(partial_ws).exists()
+
+    only_inst = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(partial_ws), "--installation-id", "222", "--json"],
+    )
+    assert only_inst.exit_code == 1
+    assert not workspace_config_path(partial_ws).exists()
+
+    # 2. Full workspace init creates .gitignore entries, starter docs, and persists github_app
+    ws = tmp_path / "engineering-specs"
+    init_res = cli_runner.invoke(
+        app,
+        [
+            "workspace",
+            "init",
+            "--path",
+            str(ws),
+            "--runner",
+            "mock",
+            "--host",
+            "github",
+            "--app-id",
+            "111",
+            "--installation-id",
+            "222",
+            "--bot-name",
+            "custom-bot[bot]",
+            "--bot-email",
+            "custom-bot@example.com",
+            "--private-key-path",
+            "~/.config/forgecruise/custom.pem",
+            "--json",
+        ],
+    )
+    assert init_res.exit_code == 0, init_res.stdout
+    init_data = json.loads(init_res.stdout)
+    assert init_data["ok"] is True
+    assert init_data["created_docs"] == ["README.md", "AGENTS.md"]
+    assert init_data["host"] == "github"
+
+    gitignore_lines = (ws / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".forgecruise/state/" in gitignore_lines
+    assert ".forgecruise/local.yaml" in gitignore_lines
+    assert "*.pem" in gitignore_lines
+
+    readme_text = (ws / "README.md").read_text(encoding="utf-8")
+    assert ".forgecruise/workspace.yaml" in readme_text
+    assert ".forgecruise/local.yaml" in readme_text
+    assert "FORGECRUISE_WORKSPACE" in readme_text
+    assert "forgecruise project add" in readme_text
+    assert "forgecruise bot setup" in readme_text
+    assert "forgecruise serve" in readme_text
+
+    agents_text = (ws / "AGENTS.md").read_text(encoding="utf-8")
+    assert ".forgecruise/local.yaml" in agents_text
+    assert ".forgecruise/state/" in agents_text
+    assert "needs_human" in agents_text
+    assert "spec.md" in agents_text
+
+    ws_cfg = load_workspace_config(ws)
+    assert ws_cfg.github_app is not None
+    assert ws_cfg.github_app.app_id == 111
+    assert ws_cfg.github_app.installation_id == 222
+    assert ws_cfg.github_app.bot_name == "custom-bot[bot]"
+    assert ws_cfg.github_app.bot_email == "custom-bot@example.com"
+    assert ws_cfg.github_app.private_key_path == "~/.config/forgecruise/custom.pem"
+
+    # 3. Re-running workspace init is idempotent and never overwrites user-edited docs
+    (ws / "README.md").write_text("# Custom User README\n", encoding="utf-8")
+    rerun_res = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(ws), "--json"],
+    )
+    assert rerun_res.exit_code == 0, rerun_res.stdout
+    assert json.loads(rerun_res.stdout)["created_docs"] == []
+    assert (ws / "README.md").read_text(encoding="utf-8") == "# Custom User README\n"
+
+    # 4. Pre-existing README.md is preserved while missing AGENTS.md is created
+    partial_docs_ws = tmp_path / "partial-docs-ws"
+    partial_docs_ws.mkdir()
+    (partial_docs_ws / "README.md").write_text("# Keep Me\n", encoding="utf-8")
+    partial_docs_res = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(partial_docs_ws), "--json"],
+    )
+    assert partial_docs_res.exit_code == 0, partial_docs_res.stdout
+    assert json.loads(partial_docs_res.stdout)["created_docs"] == ["AGENTS.md"]
+    assert (partial_docs_ws / "README.md").read_text(encoding="utf-8") == "# Keep Me\n"
+    assert (partial_docs_ws / "AGENTS.md").is_file()
+
+    # 5. --no-docs skips starter doc generation
+    nodocs_ws = tmp_path / "nodocs-ws"
+    nodocs_res = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(nodocs_ws), "--no-docs", "--json"],
+    )
+    assert nodocs_res.exit_code == 0, nodocs_res.stdout
+    assert json.loads(nodocs_res.stdout)["created_docs"] == []
+    assert not (nodocs_ws / "README.md").exists()
+    assert not (nodocs_ws / "AGENTS.md").exists()
+
+    # 6. Non-JSON output prints Next steps (with bot setup for github host)
+    gh_text_ws = tmp_path / "gh-text-ws"
+    gh_text_res = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(gh_text_ws), "--host", "github"],
+    )
+    assert gh_text_res.exit_code == 0, gh_text_res.stdout
+    assert "Next steps:" in gh_text_res.stdout
+    assert "forgecruise project add" in gh_text_res.stdout
+    assert "forgecruise bot setup" in gh_text_res.stdout
+    assert "forgecruise doctor" in gh_text_res.stdout
+
+    # 7. Mode-conflict guardrails: `init` fails in workspace; `workspace init` fails in single-repo
+    mix_init = cli_runner.invoke(app, ["init", "--path", str(ws), "--json"])
+    assert mix_init.exit_code == 1
+    assert "project add" in json.loads(mix_init.stdout)["error"]
+    assert not config_file_path(ws).exists()
+
+    single_repo = git_repo_factory(tmp_path / "single-repo")
+    single_init = cli_runner.invoke(app, ["init", "--path", str(single_repo)])
+    assert single_init.exit_code == 0, single_init.stdout
+    assert "forgecruise workspace init" in single_init.stdout
+
+    mix_ws = cli_runner.invoke(app, ["workspace", "init", "--path", str(single_repo), "--json"])
+    assert mix_ws.exit_code == 1
+    assert "single-repo" in json.loads(mix_ws.stdout)["error"].lower()
+    assert not workspace_config_path(single_repo).exists()
+
+
+def test_workspace_bot_setup_one_step_persistence_and_atomic_validation(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "bot-ws"
+    init_res = cli_runner.invoke(
+        app,
+        ["workspace", "init", "--path", str(ws), "--no-docs", "--json"],
+    )
+    assert init_res.exit_code == 0, init_res.stdout
+
+    ext_key = tmp_path / "keys" / "ws-bot.pem"
+    pem_text = _dummy_pem()
+
+    # 1. Partial flags when no github_app exists fail before mutating config or writing key
+    partial_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--app-id",
+            "555",
+            "--dest",
+            str(ext_key),
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert partial_res.exit_code == 1
+    assert load_workspace_config(ws).github_app is None
+    assert not ext_key.exists()
+
+    # 2. Forbidden in-repo destination rejected BEFORE persisting github_app
+    in_repo_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--app-id",
+            "555",
+            "--installation-id",
+            "666",
+            "--dest",
+            str(ws / "leaked.pem"),
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert in_repo_res.exit_code == 1
+    assert "inside repository" in json.loads(in_repo_res.stdout)["error"]
+    assert load_workspace_config(ws).github_app is None
+    assert not (ws / "leaked.pem").exists()
+
+    # 3. Invalid PEM input rejected BEFORE persisting github_app
+    bad_pem_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--app-id",
+            "555",
+            "--installation-id",
+            "666",
+            "--dest",
+            str(ext_key),
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input="not-valid-pem-or-base64!!!",
+    )
+    assert bad_pem_res.exit_code == 1
+    assert load_workspace_config(ws).github_app is None
+    assert not ext_key.exists()
+
+    # 4. Valid one-step setup creates github_app in workspace.yaml and installs 0600 key
+    ok_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--app-id",
+            "555",
+            "--installation-id",
+            "666",
+            "--bot-name",
+            "ws-bot[bot]",
+            "--bot-email",
+            "ws-bot@example.com",
+            "--dest",
+            str(ext_key),
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert ok_res.exit_code == 0, ok_res.stdout
+    ok_data = json.loads(ok_res.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["config_updated"] is True
+    assert ext_key.is_file()
+    assert stat.S_IMODE(ext_key.stat().st_mode) == 0o600
+
+    raw_ws_yaml = workspace_config_path(ws).read_text(encoding="utf-8")
+    assert "PRIVATE KEY" not in raw_ws_yaml
+    assert "MIIEFAKEWORKSPACETESTKEY" not in raw_ws_yaml
+
+    ws_cfg = load_workspace_config(ws)
+    assert ws_cfg.github_app is not None
+    assert ws_cfg.github_app.app_id == 555
+    assert ws_cfg.github_app.installation_id == 666
+    assert ws_cfg.github_app.bot_name == "ws-bot[bot]"
+    assert ws_cfg.github_app.bot_email == "ws-bot@example.com"
+    assert Path(ws_cfg.github_app.private_key_path).resolve() == ext_key.resolve()
+
+    # 5. Missing --force fails BEFORE mutating workspace.yaml
+    no_force_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--app-id",
+            "999",
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert no_force_res.exit_code == 1
+    assert load_workspace_config(ws).github_app is not None
+    assert load_workspace_config(ws).github_app.app_id == 555
+
+    # 6. Updating a subset of fields when github_app already exists preserves other fields
+    upd_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--path",
+            str(ws),
+            "--bot-name",
+            "ws-bot-v2[bot]",
+            "--force",
+            "--stdin",
+            "--no-verify",
+            "--json",
+        ],
+        input=pem_text,
+    )
+    assert upd_res.exit_code == 0, upd_res.stdout
+    assert json.loads(upd_res.stdout)["config_updated"] is True
+    ws_cfg_after = load_workspace_config(ws)
+    assert ws_cfg_after.github_app is not None
+    assert ws_cfg_after.github_app.app_id == 555
+    assert ws_cfg_after.github_app.installation_id == 666
+    assert ws_cfg_after.github_app.bot_name == "ws-bot-v2[bot]"

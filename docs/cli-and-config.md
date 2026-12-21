@@ -17,6 +17,63 @@ ForgeCruise supports two first-class topologies with identical Spec and Harness 
    - `projects/<id>/config.yaml`: per-project `repo_url` (or `repo_path`), `default_branch`, `setup_cmd`, `default_verify_cmd`, `prepend_worktree_pythonpath`, and project-specific overrides.
    - `projects/<id>/specs/{active,archive,lessons}`: Git-versioned contracts and lessons isolated from target source trees.
    - `.forgecruise/state/` (gitignored): managed target clones (`repos/<id>/`) and per-project SQLite WAL + worktrees (`projects/<id>/`).
+   - Starter `README.md`, `AGENTS.md`, and `.gitignore` entries (`.forgecruise/state/`, `.forgecruise/local.yaml`, `*.pem`) generated when absent (opt out of starter docs with `--no-docs`).
+
+> **Mode-conflict guardrails**: `forgecruise init` exits `1` if `.forgecruise/workspace.yaml` already exists at the target path (directing you to `forgecruise project add <id> ...`), and `forgecruise workspace init` exits `1` if `.forgecruise/config.yaml` already exists at the target path. Re-running either command in its own matching workspace mode remains idempotent.
+
+### Canonical Multi-Project Spec Repository Blueprint
+
+```text
+engineering-specs/
+├── .gitignore
+├── README.md
+├── AGENTS.md
+├── .forgecruise/
+│   ├── workspace.yaml
+│   ├── local.yaml                  # gitignored
+│   └── state/                      # gitignored (repos/<id>/, projects/<id>/)
+└── projects/
+    └── my-service/
+        ├── config.yaml
+        └── specs/
+            ├── active/
+            ├── archive/
+            └── lessons/
+```
+
+### Example Multi-Project `.forgecruise/workspace.yaml` & `projects/<id>/config.yaml`
+
+```yaml
+# .forgecruise/workspace.yaml
+projects_dir: projects
+min_engine_version: "1.1.0"
+protected_branches:
+  - main
+  - master
+  - "release/*"
+protected_paths:
+  - tests/
+  - .github/
+  - .forgecruise/
+max_concurrent_runs: 2
+max_autofix_rounds: 2
+runner: antigravity                 # mock | codex | antigravity
+host: github                        # local | github
+github_app:
+  app_id: 123456
+  installation_id: 789012
+  private_key_path: ~/.config/forgecruise/bot.pem
+  bot_name: forgecruise-bot[bot]
+```
+
+```yaml
+# projects/my-service/config.yaml
+project_name: my-service
+repo_url: https://github.com/org/my-service.git
+default_branch: main
+setup_cmd: "python3 -m venv $FORGECRUISE_STATE_DIR/venv && $FORGECRUISE_STATE_DIR/venv/bin/pip install -e '.[dev]'"
+default_verify_cmd: "$FORGECRUISE_STATE_DIR/venv/bin/pytest -q"
+```
 
 ### Resolution Precedence & Auto-Discovery
 
@@ -75,11 +132,28 @@ host: local           # local | github
 
 ```bash
 forgecruise init [--path .] [--name my-service] [--default-branch main] [--json]
-forgecruise workspace init [--path .] [--runner mock|codex|antigravity] [--host local|github] [--json]
+forgecruise workspace init [--path .] [--projects-dir projects] \
+  [--runner mock|codex|antigravity] [--host local|github] [--docs/--no-docs] \
+  [--app-id <id> --installation-id <id>] [--bot-name "forgecruise-bot[bot]"] \
+  [--bot-email "bot@example.com"] [--private-key-path ~/.config/forgecruise/bot.pem] [--json]
 forgecruise project list [--path .] [--json]
 forgecruise project add <id> --repo-url <url> [--default-branch main] [--setup-cmd "..."] [--verify-cmd "..."] [--sync] [--json]
 forgecruise project sync <id> [--skip-setup] [--no-fetch] [--path .] [--repo <dir>] [--json]
 forgecruise doctor [--path .] [--project <id>] [--repo <dir>] [--verify-bot] [--json]
+```
+
+### GitHub App Bot Setup & Verification
+
+```bash
+# One-step setup: persist github_app into workspace.yaml or config.yaml, install chmod 600 key, and verify
+forgecruise bot setup --app-id <id> --installation-id <id> \
+  [--bot-name "forgecruise-bot[bot]"] [--bot-email "bot@example.com"] \
+  [--key-file /path/to/app.pem | --from-env | --stdin] \
+  [--dest ~/.config/forgecruise/bot.pem] [--force] [--verify/--no-verify] \
+  [--path .] [--project <id>] [--json]
+
+# Verify token minting and repository permissions
+forgecruise bot verify [--path .] [--project <id>] [--json]
 ```
 
 > All `spec`, `run`, `pr`, `harness`, `lesson`, `bot`, and `serve` commands accept `--project <id>` (`-p`) when operating inside a multi-project workspace. Execution commands (`run`, `pr`, `project sync`, `doctor`, `serve`) also accept `--repo <dir>` to override the target repository path.

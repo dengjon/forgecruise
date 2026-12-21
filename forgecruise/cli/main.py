@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
 import uvicorn
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
@@ -269,6 +271,187 @@ def _ensure_gitignore_lines(repo_root: Path, required_lines: list[str]) -> None:
     gitignore.write_text("\n".join(existing).rstrip() + "\n", encoding="utf-8")
 
 
+def _format_key_path_for_config(raw_path: Path, resolved_path: Path) -> str:
+    raw_text = str(raw_path)
+    if raw_text.startswith("~"):
+        return raw_text
+    return str(resolved_path)
+
+
+def _merge_github_app_config(
+    existing: GitHubAppConfig | None,
+    *,
+    app_id: int | None,
+    installation_id: int | None,
+    bot_name: str | None,
+    bot_email: str | None,
+    private_key_path: str | None,
+    json_mode: bool,
+) -> GitHubAppConfig | None:
+    has_any = any(
+        val is not None for val in (app_id, installation_id, bot_name, bot_email, private_key_path)
+    )
+    if not has_any:
+        return existing
+
+    if existing is None:
+        if app_id is None or installation_id is None:
+            _fail(
+                "Provide both `--app-id` and `--installation-id` when configuring "
+                "`github_app` for the first time.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            raise AssertionError("unreachable")
+        payload: dict[str, Any] = {
+            "app_id": app_id,
+            "installation_id": installation_id,
+        }
+        if bot_name is not None:
+            payload["bot_name"] = bot_name.strip()
+        if bot_email is not None:
+            payload["bot_email"] = bot_email.strip() or None
+        if private_key_path is not None:
+            payload["private_key_path"] = private_key_path.strip()
+    else:
+        payload = existing.model_dump(mode="python")
+        if app_id is not None:
+            payload["app_id"] = app_id
+        if installation_id is not None:
+            payload["installation_id"] = installation_id
+        if bot_name is not None:
+            payload["bot_name"] = bot_name.strip()
+        if bot_email is not None:
+            payload["bot_email"] = bot_email.strip() or None
+        if private_key_path is not None:
+            payload["private_key_path"] = private_key_path.strip()
+
+    try:
+        return GitHubAppConfig.model_validate(payload)
+    except ValidationError as exc:
+        _fail(f"Invalid `github_app` configuration: {exc}", json_mode=json_mode, exit_code=1)
+        raise AssertionError("unreachable") from exc
+
+
+def _render_workspace_readme(workspace_name: str, projects_dir: str) -> str:
+    return f"""# {workspace_name} — ForgeCruise Spec Control Plane
+
+This repository is a dedicated **ForgeCruise multi-project control plane** that stores
+Git-versioned Spec contracts and engineering Lessons outside target source repositories.
+
+## Control-Plane Layout
+
+```text
+.
+├── .forgecruise/
+│   ├── workspace.yaml        # Shared defaults (runner, host, github_app, branch/path guards)
+│   ├── local.yaml            # Gitignored per-machine overrides (local repo_path, runner)
+│   └── state/                # Gitignored managed clones, worktrees, and SQLite WAL DB
+├── {projects_dir}/
+│   └── <id>/
+│       ├── config.yaml       # Target repo_url/repo_path, default_branch, setup/verify cmds
+│       └── specs/
+│           ├── active/       # In-flight Spec contracts (<ID>-<slug>/spec.md)
+│           ├── archive/      # Merged/archived Spec contracts
+│           └── lessons/      # Git-persisted Lessons (injected into Coding/Auto-Fix only)
+├── AGENTS.md                 # Coding-agent guardrails for this control-plane repo
+└── README.md                 # Workspace overview and operator commands
+```
+
+- `.forgecruise/workspace.yaml`: shared defaults (`runner`, `host`, `github_app`,
+  protected branches and paths).
+- `.forgecruise/local.yaml` (gitignored): per-machine overrides such as local `repo_path`
+  or temporary `runner`.
+- `{projects_dir}/<id>/config.yaml`: per-project `repo_url`/`repo_path`, `default_branch`,
+  `setup_cmd`, and `default_verify_cmd`.
+- `{projects_dir}/<id>/specs/{{active,archive,lessons}}`: Git-versioned Spec contracts and
+  engineering Lessons.
+
+## Core Lifecycle Commands
+
+```bash
+# Register and sync a target repository
+forgecruise project add <id> --repo-url https://github.com/org/repo.git --sync
+forgecruise project sync <id>
+
+# Author, validate, and approve a Spec contract
+forgecruise spec new feat my-change -p <id> --allowed-path src/
+forgecruise spec check FEAT-001 -p <id>
+forgecruise spec ready FEAT-001 -p <id>
+forgecruise spec approve FEAT-001 -p <id>
+
+# Execute autonomously (single pass or local daemon)
+forgecruise run once -p <id> --spec FEAT-001
+forgecruise run daemon -p <id>
+
+# Configure GitHub App Bot credentials (key stored outside Git with chmod 600)
+forgecruise bot setup --app-id <app-id> --installation-id <inst-id> --key-file /path/to/app.pem
+
+# Inspect health and launch the read-only Web Engineering Console
+forgecruise doctor -p <id>
+forgecruise serve -p <id>
+```
+
+## Auto-Discovery via `FORGECRUISE_WORKSPACE`
+
+Export `FORGECRUISE_WORKSPACE` (or write this workspace path to `~/.config/forgecruise/workspace`)
+so running `forgecruise` inside any pure target repository clone automatically matches its project
+via `git remote origin`:
+
+```bash
+export FORGECRUISE_WORKSPACE="/path/to/{workspace_name}"
+```
+"""
+
+
+def _render_workspace_agents(projects_dir: str) -> str:
+    return f"""# Control-Plane Agent Guidelines
+
+This repository is a **ForgeCruise multi-project control-plane workspace**. Follow these
+invariants whenever editing files or assisting engineers here:
+
+1. **Specs & Lessons Only**:
+   - Keep this repository limited to `.forgecruise/workspace.yaml`,
+     `{projects_dir}/<id>/config.yaml`, Spec contracts
+     (`{projects_dir}/<id>/specs/{{active,archive}}/`), and Lessons
+     (`{projects_dir}/<id>/specs/lessons/`).
+   - Do not commit target application source code into this control-plane repository.
+2. **CLI-First Workflow**:
+   - Prefer `forgecruise` CLI commands (`project add/sync`, `spec new/check/ready/approve`,
+     `run once/daemon`, `pr approve`, `lesson distill/activate/archive`, `bot setup/verify`,
+     `doctor`) over manual structural edits.
+3. **Never Commit Secrets or Machine-Local State**:
+   - Never commit `*.pem` private keys, API tokens, `.forgecruise/local.yaml`, or
+     `.forgecruise/state/`.
+   - Store GitHub App private keys outside Git (for example `~/.config/forgecruise/bot.pem`) via
+     `forgecruise bot setup`.
+4. **Never Hand-Write Ephemeral Runtime Statuses**:
+   - Ephemeral runtime statuses (`active`, `needs_human`) live strictly in SQLite WAL under
+     `.forgecruise/state/`.
+   - Never hand-write `status: active` or `status: needs_human` into `spec.md`; only Git-persisted
+     contract states (`draft`, `review_required`, `ready`, `merged`, `closed`) belong in `spec.md`.
+5. **Preserve Path & Review Boundaries**:
+   - Keep `allowed_paths` scoped narrowly and never widen `allowed_paths` or
+     `authorized_protected_paths` without explicit human review.
+"""
+
+
+def _write_workspace_starter_docs(ws_root: Path, ws_cfg: WorkspaceConfig) -> list[str]:
+    """Create starter README.md and AGENTS.md only when absent; never overwrite existing files."""
+    created: list[str] = []
+    workspace_name = ws_root.name or "forgecruise-workspace"
+    doc_specs = [
+        ("README.md", _render_workspace_readme(workspace_name, ws_cfg.projects_dir)),
+        ("AGENTS.md", _render_workspace_agents(ws_cfg.projects_dir)),
+    ]
+    for filename, content in doc_specs:
+        target = ws_root / filename
+        if not target.exists():
+            target.write_text(content, encoding="utf-8")
+            created.append(filename)
+    return created
+
+
 # ----------------------------------------------------------------------
 # Root commands: `init`, `doctor`, `serve`
 # ----------------------------------------------------------------------
@@ -283,6 +466,17 @@ def cmd_init(
 ) -> None:
     """Initialize standalone single-repo `.forgecruise/config.yaml` and `specs/`."""
     root = (path or Path(".")).expanduser().resolve()
+    if workspace_config_path(root).is_file():
+        _fail(
+            f"Multi-project workspace already initialized at {root} "
+            "(`.forgecruise/workspace.yaml` exists). "
+            "Use `forgecruise project add <id> --repo-url <url>` to register a repository "
+            "instead of mixing single-repo and multi-project configurations.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
     root.mkdir(parents=True, exist_ok=True)
     cfg_file = config_file_path(root)
     if cfg_file.is_file():
@@ -314,6 +508,10 @@ def cmd_init(
         console.print(
             f"[green]Initialized ForgeCruise[/green] in [bold]{root}[/bold] "
             f"(config: {cfg_file.relative_to(root)})"
+        )
+        console.print(
+            "[dim]Tip: Multi-repo Spec workspace? Run `forgecruise workspace init` "
+            "in a dedicated specs repo.[/dim]"
         )
 
 
@@ -597,24 +795,108 @@ def cmd_workspace_init(
     projects_dir: Annotated[str, typer.Option("--projects-dir")] = "projects",
     runner: Annotated[RunnerKind, typer.Option("--runner")] = RunnerKind.MOCK,
     host: Annotated[HostKind, typer.Option("--host")] = HostKind.LOCAL,
+    docs: Annotated[
+        bool,
+        typer.Option(
+            "--docs/--no-docs",
+            help="Generate starter README.md and AGENTS.md at workspace root when absent.",
+        ),
+    ] = True,
+    app_id: Annotated[
+        int | None,
+        typer.Option("--app-id", help="GitHub App ID to persist under `github_app`."),
+    ] = None,
+    installation_id: Annotated[
+        int | None,
+        typer.Option(
+            "--installation-id",
+            help="GitHub App installation ID to persist under `github_app`.",
+        ),
+    ] = None,
+    bot_name: Annotated[
+        str | None,
+        typer.Option("--bot-name", help="GitHub App Bot display name for `github_app`."),
+    ] = None,
+    bot_email: Annotated[
+        str | None,
+        typer.Option("--bot-email", help="GitHub App Bot commit email for `github_app`."),
+    ] = None,
+    private_key_path: Annotated[
+        str | None,
+        typer.Option(
+            "--private-key-path",
+            help="Path to the external GitHub App .pem private key (outside Git).",
+        ),
+    ] = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Initialize a multi-project control-plane workspace (`.forgecruise/workspace.yaml`)."""
     ws_root = (path or Path(".")).expanduser().resolve()
-    ws_root.mkdir(parents=True, exist_ok=True)
-    ws_file = workspace_config_path(ws_root)
-    if ws_file.is_file():
-        ws_cfg = load_workspace_config(ws_root)
-    else:
-        ws_cfg = WorkspaceConfig(
-            projects_dir=projects_dir,
-            min_engine_version=__version__,
-            runner=runner,
-            host=host,
+    if config_file_path(ws_root).is_file():
+        _fail(
+            f"Single-repo ForgeCruise workspace already initialized at {ws_root} "
+            "(`.forgecruise/config.yaml` exists). "
+            "Initialize multi-project workspaces in a separate control-plane directory.",
+            json_mode=json_mode,
+            exit_code=1,
         )
+        return
+
+    if (app_id is None) != (installation_id is None):
+        _fail(
+            "Provide both `--app-id` and `--installation-id` together when configuring "
+            "`github_app`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    ws_file = workspace_config_path(ws_root)
+    existing_cfg: WorkspaceConfig | None = None
+    if ws_file.is_file():
+        try:
+            existing_cfg = load_workspace_config(ws_root)
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+
+    merged_gh_app = _merge_github_app_config(
+        existing_cfg.github_app if existing_cfg is not None else None,
+        app_id=app_id,
+        installation_id=installation_id,
+        bot_name=bot_name,
+        bot_email=bot_email,
+        private_key_path=private_key_path,
+        json_mode=json_mode,
+    )
+
+    if existing_cfg is not None:
+        ws_cfg = existing_cfg
+        if merged_gh_app != existing_cfg.github_app:
+            ws_cfg = existing_cfg.model_copy(update={"github_app": merged_gh_app})
+            save_workspace_config(ws_root, ws_cfg)
+    else:
+        try:
+            ws_cfg = WorkspaceConfig(
+                projects_dir=projects_dir,
+                min_engine_version=__version__,
+                runner=runner,
+                host=host,
+                github_app=merged_gh_app,
+            )
+        except ValidationError as exc:
+            _fail(
+                f"Invalid workspace configuration: {exc}",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        ws_root.mkdir(parents=True, exist_ok=True)
         save_workspace_config(ws_root, ws_cfg)
 
-    _ensure_gitignore_lines(ws_root, [".forgecruise/state/", ".forgecruise/local.yaml"])
+    _ensure_gitignore_lines(ws_root, [".forgecruise/state/", ".forgecruise/local.yaml", "*.pem"])
+    created_docs = _write_workspace_starter_docs(ws_root, ws_cfg) if docs else []
+
     result = {
         "ok": True,
         "workspace_root": str(ws_root),
@@ -623,6 +905,7 @@ def cmd_workspace_init(
         "min_engine_version": ws_cfg.min_engine_version,
         "runner": ws_cfg.runner.value,
         "host": ws_cfg.host.value,
+        "created_docs": created_docs,
     }
     if json_mode:
         _emit_json(result)
@@ -631,6 +914,24 @@ def cmd_workspace_init(
             f"[green]Initialized ForgeCruise workspace[/green] in [bold]{ws_root}[/bold] "
             f"(config: {ws_file.relative_to(ws_root)})"
         )
+        if created_docs:
+            console.print(f"Created starter docs: {', '.join(created_docs)}")
+        console.print("\n[bold]Next steps:[/bold]")
+        console.print(
+            "  1. Register a target repo: `forgecruise project add <id> --repo-url <url> --sync`"
+        )
+        step_idx = 2
+        if ws_cfg.host == HostKind.GITHUB:
+            if ws_cfg.github_app is not None:
+                bot_cmd = "forgecruise bot setup --key-file /path/to/app.pem"
+            else:
+                bot_cmd = (
+                    "forgecruise bot setup --app-id <id> --installation-id <id> "
+                    "--key-file /path/to/app.pem"
+                )
+            console.print(f"  {step_idx}. Configure GitHub App Bot: `{bot_cmd}`")
+            step_idx += 1
+        console.print(f"  {step_idx}. Verify environment: `forgecruise doctor --project <id>`")
 
 
 @project_app.command("list")
@@ -1521,29 +1822,57 @@ def cmd_lesson_archive(
 # ----------------------------------------------------------------------
 
 
-def _resolve_bot_config_and_roots(
+@dataclass(frozen=True)
+class _BotSetupTarget:
+    mode: WorkspaceMode
+    config_root: Path
+    config_path: Path
+    workspace_config: WorkspaceConfig | None
+    single_config: ProjectConfig | None
+    effective_github_app: GitHubAppConfig | None
+    persisted_github_app: GitHubAppConfig | None
+    forbidden_roots: list[Path]
+
+
+def _resolve_bot_setup_target(
     path: Path | None,
     *,
     project: str | None,
     json_mode: bool,
-) -> tuple[GitHubAppConfig, list[Path]]:
-    """Resolve `github_app` from a project context OR top-level `workspace.yaml`."""
+) -> _BotSetupTarget:
+    """Locate single-repo or multi-project config target for `bot setup`."""
     try:
         ctx = resolve_workspace(
             path or Path("."),
             project=project,
             explicit_path=(path is not None),
         )
-        if ctx.config.github_app is None:
-            _fail(
-                "No `github_app` section configured in ForgeCruise configuration.",
-                json_mode=json_mode,
-                exit_code=1,
+        forbidden = list(dict.fromkeys([ctx.workspace_root, ctx.target_repo]))
+        if ctx.mode == WorkspaceMode.MULTI_PROJECT:
+            ws_cfg = load_workspace_config(ctx.workspace_root)
+            return _BotSetupTarget(
+                mode=WorkspaceMode.MULTI_PROJECT,
+                config_root=ctx.workspace_root,
+                config_path=workspace_config_path(ctx.workspace_root),
+                workspace_config=ws_cfg,
+                single_config=None,
+                effective_github_app=ctx.config.github_app,
+                persisted_github_app=ws_cfg.github_app,
+                forbidden_roots=forbidden,
             )
-            raise AssertionError("unreachable")
-        return ctx.config.github_app, [ctx.workspace_root, ctx.target_repo]
+        raw_cfg = load_config(ctx.workspace_root, apply_overrides=False)
+        return _BotSetupTarget(
+            mode=WorkspaceMode.SINGLE_REPO,
+            config_root=ctx.workspace_root,
+            config_path=config_file_path(ctx.workspace_root),
+            workspace_config=None,
+            single_config=raw_cfg,
+            effective_github_app=raw_cfg.github_app,
+            persisted_github_app=raw_cfg.github_app,
+            forbidden_roots=forbidden,
+        )
     except ConfigError as exc:
-        # Allow running `forgecruise bot setup/verify` at workspace root without `--project`
+        # Allow running `forgecruise bot setup` at workspace root without `--project`
         if project is None:
             start = (path or Path(".")).expanduser().resolve()
             ws_root = find_workspace_root(start)
@@ -1554,17 +1883,36 @@ def _resolve_bot_config_and_roots(
             if ws_root is not None:
                 ws_cfg = load_workspace_config(ws_root)
                 local_cfg = load_local_overrides(ws_root)
-                gh_app = local_cfg.github_app or ws_cfg.github_app
-                if gh_app is None:
-                    _fail(
-                        "No `github_app` section configured in `.forgecruise/workspace.yaml`.",
-                        json_mode=json_mode,
-                        exit_code=1,
-                    )
-                    raise AssertionError("unreachable") from exc
-                return gh_app, [ws_root]
+                return _BotSetupTarget(
+                    mode=WorkspaceMode.MULTI_PROJECT,
+                    config_root=ws_root,
+                    config_path=workspace_config_path(ws_root),
+                    workspace_config=ws_cfg,
+                    single_config=None,
+                    effective_github_app=local_cfg.github_app or ws_cfg.github_app,
+                    persisted_github_app=ws_cfg.github_app,
+                    forbidden_roots=[ws_root],
+                )
         _fail(str(exc), json_mode=json_mode, exit_code=2)
         raise AssertionError("unreachable") from exc
+
+
+def _resolve_bot_config_and_roots(
+    path: Path | None,
+    *,
+    project: str | None,
+    json_mode: bool,
+) -> tuple[GitHubAppConfig, list[Path]]:
+    """Resolve `github_app` from a project context OR top-level `workspace.yaml`."""
+    target = _resolve_bot_setup_target(path, project=project, json_mode=json_mode)
+    if target.effective_github_app is None:
+        _fail(
+            f"No `github_app` section configured in `{target.config_path}`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        raise AssertionError("unreachable")
+    return target.effective_github_app, target.forbidden_roots
 
 
 def _write_private_key_atomically(dest_path: Path, pem_bytes: bytes) -> None:
@@ -1659,6 +2007,25 @@ def cmd_bot_setup(
             help="Destination key path (defaults to `github_app.private_key_path`).",
         ),
     ] = None,
+    app_id: Annotated[
+        int | None,
+        typer.Option("--app-id", help="GitHub App ID to create/update in `github_app` config."),
+    ] = None,
+    installation_id: Annotated[
+        int | None,
+        typer.Option(
+            "--installation-id",
+            help="GitHub App installation ID to create/update in `github_app` config.",
+        ),
+    ] = None,
+    bot_name: Annotated[
+        str | None,
+        typer.Option("--bot-name", help="GitHub App Bot display name for `github_app` config."),
+    ] = None,
+    bot_email: Annotated[
+        str | None,
+        typer.Option("--bot-email", help="GitHub App Bot commit email for `github_app` config."),
+    ] = None,
     force: Annotated[
         bool,
         typer.Option("--force", help="Overwrite an existing private key file at destination."),
@@ -1684,16 +2051,47 @@ def cmd_bot_setup(
         )
         return
 
-    gh_app, forbidden_roots = _resolve_bot_config_and_roots(
-        path, project=project, json_mode=json_mode
+    target = _resolve_bot_setup_target(path, project=project, json_mode=json_mode)
+    has_metadata_flags = any(
+        val is not None for val in (app_id, installation_id, bot_name, bot_email)
     )
+
+    if has_metadata_flags:
+        dest_config_str = (
+            _format_key_path_for_config(dest, dest.expanduser().resolve())
+            if dest is not None
+            else None
+        )
+        merged_gh_app = _merge_github_app_config(
+            target.persisted_github_app,
+            app_id=app_id,
+            installation_id=installation_id,
+            bot_name=bot_name,
+            bot_email=bot_email,
+            private_key_path=dest_config_str,
+            json_mode=json_mode,
+        )
+        assert merged_gh_app is not None
+        gh_app = merged_gh_app
+        config_updated = True
+    else:
+        if target.effective_github_app is None:
+            _fail(
+                f"No `github_app` section configured in `{target.config_path}`. "
+                "Pass `--app-id` and `--installation-id` to configure it in one step.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        gh_app = target.effective_github_app
+        config_updated = False
 
     target_path = (
         dest.expanduser().resolve()
         if dest is not None
         else gh_app.resolved_private_key_path().resolve()
     )
-    for forbidden in forbidden_roots:
+    for forbidden in target.forbidden_roots:
         if target_path.is_relative_to(forbidden):
             _fail(
                 f"Refusing to write private key inside repository {forbidden}; "
@@ -1771,6 +2169,16 @@ def cmd_bot_setup(
         _fail(f"Failed to write private key to {target_path}: {exc}", json_mode=json_mode)
         return
 
+    if config_updated:
+        if target.mode == WorkspaceMode.MULTI_PROJECT:
+            assert target.workspace_config is not None
+            updated_ws = target.workspace_config.model_copy(update={"github_app": gh_app})
+            save_workspace_config(target.config_root, updated_ws)
+        else:
+            assert target.single_config is not None
+            updated_single = target.single_config.model_copy(update={"github_app": gh_app})
+            save_config(target.config_root, updated_single)
+
     verification: GitHubAppVerification | None = None
     if verify:
         verify_cfg = gh_app.model_copy(update={"private_key_path": str(target_path)})
@@ -1799,12 +2207,17 @@ def cmd_bot_setup(
         "key_path": str(target_path),
         "mode": "0600",
         "input_source": input_source,
+        "config_updated": config_updated,
         "verified": verification is not None,
         "verification": verification.model_dump(mode="json") if verification else None,
     }
     if json_mode:
         _emit_json(payload)
     else:
+        if config_updated:
+            console.print(
+                f"[green]Updated `github_app`[/green] in [bold]{target.config_path}[/bold]"
+            )
         console.print(
             f"[green]Installed GitHub App private key[/green] at [bold]{target_path}[/bold] "
             f"(mode 0600, source: {input_source})"

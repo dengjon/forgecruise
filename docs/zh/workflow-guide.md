@@ -33,22 +33,74 @@ forgecruise pr approve FIX-001
 
 ### 方式 B：独立多仓库控制面模式（推荐用于纯工具仓自举与多仓团队）
 
-若希望目标代码仓保持 100% 纯净（零 `specs/` 与部署态配置污染），可建立独立控制面仓（如 `engineering-specs`）：
+若希望目标代码仓保持 100% 纯净（零 `specs/` 与部署态配置污染），可建立独立控制面仓（如 `engineering-specs`）。执行 `forgecruise workspace init` 时，CLI 会自动写入 `.gitignore` 规则（`.forgecruise/state/`、`.forgecruise/local.yaml`、`*.pem`），并在不存在时生成初始 `README.md` 与 `AGENTS.md`（不覆盖已有文件，可用 `--no-docs` 关闭）：
 
 ```bash
-# 1. 初始化多项目工作区 (.forgecruise/workspace.yaml)
-forgecruise workspace init --runner antigravity --host github
+# 1. 初始化多项目工作区（可选同步写入 github_app 元数据）
+forgecruise workspace init --runner antigravity --host github \
+  --app-id 123456 --installation-id 789012
 
-# 2. 注册目标代码库并同步托管克隆
+# 2. 或使用 bot setup 一步持久化 github_app 配置并安全安装 chmod 600 私钥
+forgecruise bot setup \
+  --app-id 123456 --installation-id 789012 \
+  --bot-name "forgecruise-bot[bot]" \
+  --key-file /path/to/app.pem
+
+# 3. 注册目标代码库并同步托管克隆
 forgecruise project add my-service \
   --repo-url https://github.com/org/my-service.git \
   --default-branch main \
   --sync
 
-# 3. 使用 -p/--project 驱动闭环（或在 projects/my-service/ 子目录下免 -p 执行）
+# 4. 使用 -p/--project 驱动闭环（或在 projects/my-service/ 子目录下免 -p 执行）
 forgecruise spec new fix normalize-cursor-parsing -p my-service --allowed-path app/
 forgecruise spec ready FIX-001 -p my-service
 forgecruise run once -p my-service --spec FIX-001
+```
+
+> **防误用护栏**：若目录已存在 `.forgecruise/workspace.yaml`，执行 `forgecruise init` 会以退出码 `1` 拒绝并提示改用 `forgecruise project add`；反之若目录已存在 `.forgecruise/config.yaml`，执行 `forgecruise workspace init` 也会以退出码 `1` 拒绝，防止单仓与多项目配置混用。
+
+#### 标准多项目 Spec 控制面仓目录结构
+
+```text
+engineering-specs/
+├── .gitignore                        # 自动忽略 .forgecruise/state/、.forgecruise/local.yaml、*.pem
+├── README.md                         # 自动生成的控制面说明文档（不会覆盖已有文件）
+├── AGENTS.md                         # 自动生成的控制面 Agent 规范护栏（不会覆盖已有文件）
+├── .forgecruise/
+│   ├── workspace.yaml                # 多项目共享配置（runner、host、github_app、路径/分支守卫）
+│   ├── local.yaml                    # gitignored 本机覆盖配置（本地 repo_path 等）
+│   └── state/                        # gitignored 托管克隆、worktree 与 SQLite WAL
+└── projects/
+    └── my-service/
+        ├── config.yaml               # 单项目仓库地址、默认分支与 setup/verify 命令
+        └── specs/
+            ├── active/               # 进行中的 Spec 契约（<ID>-<slug>/spec.md）
+            ├── archive/              # 已合入归档的 Spec 契约
+            └── lessons/              # Git 持久化的工程教训（仅注入 Coding/Auto-Fix）
+```
+
+最小配置示例：
+
+```yaml
+# .forgecruise/workspace.yaml
+projects_dir: projects
+min_engine_version: "1.1.0"
+runner: antigravity
+host: github
+github_app:
+  app_id: 123456
+  installation_id: 789012
+  private_key_path: ~/.config/forgecruise/bot.pem
+  bot_name: forgecruise-bot[bot]
+```
+
+```yaml
+# projects/my-service/config.yaml
+project_name: my-service
+repo_url: https://github.com/org/my-service.git
+default_branch: main
+default_verify_cmd: "pytest -q"
 ```
 
 在开发机设置 `export FORGECRUISE_WORKSPACE=/path/to/engineering-specs` 后，即使直接身处纯净目标代码仓中运行 `forgecruise spec list`，引擎也会依据 `git remote origin` 自动匹配对应项目。运行期间 `active` / `needs_human` 等高频状态仅保存在 SQLite WAL 中，`spec.md` 保持干净无未提交脏文件。

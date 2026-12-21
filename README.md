@@ -110,17 +110,67 @@ forgecruise harness diagnose
 
 ### Run From a Dedicated Multi-Repo Control Plane (Out-of-Repo Mode)
 
-To keep target repositories 100% free of operational specs and deployment configs, initialize a dedicated control-plane repository (for example, `engineering-specs`):
+To keep target repositories 100% free of operational specs and deployment configs, initialize a dedicated control-plane repository (for example, `engineering-specs`). `forgecruise workspace init` scaffolds `.forgecruise/workspace.yaml`, `.gitignore` rules (`.forgecruise/state/`, `.forgecruise/local.yaml`, `*.pem`), and starter `README.md` / `AGENTS.md` (opt out with `--no-docs`):
 
 ```bash
-forgecruise workspace init
+# 1. Initialize the control-plane workspace (optionally persisting github_app metadata)
+forgecruise workspace init --runner antigravity --host github \
+  --app-id 123456 --installation-id 789012
+
+# 2. Or configure github_app + install the chmod 600 private key in one step
+forgecruise bot setup --app-id 123456 --installation-id 789012 --key-file /path/to/app.pem
+
+# 3. Register a target repository and run the autonomous loop
 forgecruise project add my-service --repo-url https://github.com/org/my-service.git --sync
 forgecruise spec new fix tighten-timeout-handling -p my-service --allowed-path app/
 forgecruise spec ready FIX-001 -p my-service
 forgecruise run once -p my-service --spec FIX-001
 ```
 
-Optionally export `FORGECRUISE_WORKSPACE=/path/to/engineering-specs` so running `forgecruise` inside any pure target clone auto-matches its project by `git remote origin`.
+Canonical Spec control-plane layout:
+
+```text
+engineering-specs/
+├── .gitignore                        # Ignores .forgecruise/state/, .forgecruise/local.yaml, *.pem
+├── README.md                         # Generated starter operator guide (never overwritten)
+├── AGENTS.md                         # Generated control-plane agent guardrails (never overwritten)
+├── .forgecruise/
+│   ├── workspace.yaml                # Shared defaults (runner, host, github_app, branch/path guards)
+│   ├── local.yaml                    # Gitignored per-machine overrides
+│   └── state/                        # Gitignored managed clones, worktrees, SQLite WAL DB
+└── projects/
+    └── my-service/
+        ├── config.yaml               # Target repo_url/repo_path, default_branch, verify/setup cmds
+        └── specs/
+            ├── active/               # Active Spec contracts (<ID>-<slug>/spec.md)
+            ├── archive/              # Merged/archived Spec contracts
+            └── lessons/              # Git-persisted engineering lessons
+```
+
+Minimal `.forgecruise/workspace.yaml` and `projects/my-service/config.yaml`:
+
+```yaml
+# .forgecruise/workspace.yaml
+projects_dir: projects
+min_engine_version: "1.1.0"
+runner: antigravity
+host: github
+github_app:
+  app_id: 123456
+  installation_id: 789012
+  private_key_path: ~/.config/forgecruise/bot.pem
+  bot_name: forgecruise-bot[bot]
+```
+
+```yaml
+# projects/my-service/config.yaml
+project_name: my-service
+repo_url: https://github.com/org/my-service.git
+default_branch: main
+default_verify_cmd: "pytest -q"
+```
+
+Optionally export `FORGECRUISE_WORKSPACE=/path/to/engineering-specs` so running `forgecruise` inside any pure target clone auto-matches its project by `git remote origin`. See [CLI & Config](docs/cli-and-config.md) for full flag references.
 
 ---
 
