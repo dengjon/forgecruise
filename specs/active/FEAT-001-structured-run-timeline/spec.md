@@ -2,8 +2,8 @@
 id: FEAT-001
 title: Add structured run timeline endpoint and SSE live refresh
 kind: feat
-status: ready
-target_branch: main
+status: draft
+target_branch: master
 depends_on:
   - FIX-001
 spec_review: true
