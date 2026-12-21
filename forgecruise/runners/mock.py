@@ -1,0 +1,156 @@
+"""Deterministic zero-token `MockRunner` for offline workflows, demos, and integration tests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    FindingSeverity,
+    Lesson,
+    ReviewFinding,
+    ReviewRequest,
+    ReviewResult,
+    SpecContract,
+)
+
+
+@dataclass(frozen=True)
+class MockFindingSpec:
+    """Declarative review finding template for a `MockScenario` round."""
+
+    severity: FindingSeverity
+    title: str
+    detail: str = ""
+    category: str = "correctness"
+    file_path: str | None = None
+    line: int | None = 1
+
+
+@dataclass
+class MockScenario:
+    """Scripted coding, autofix, and review behavior for a specific Spec ID."""
+
+    initial_files: dict[str, str] = field(default_factory=dict)
+    autofix_files_by_round: dict[int, dict[str, str]] = field(default_factory=dict)
+    findings_by_round: dict[int, list[MockFindingSpec]] = field(default_factory=dict)
+    coding_duration_ms: int = 45
+    review_duration_ms: int = 30
+
+
+def _default_target_file(spec: SpecContract) -> str:
+    safe_tag = spec.id.lower().replace("-", "_")
+    if spec.allowed_paths:
+        first = spec.allowed_paths[0].rstrip("/")
+        if first.endswith(".py") or "." in Path(first).name:
+            return first
+        return f"{first}/fc_{safe_tag}.py"
+    return f"app/fc_{safe_tag}.py"
+
+
+class MockRunner:
+    """Zero-token deterministic runner recording all coding (with lessons) and review calls."""
+
+    def __init__(self, scenarios: dict[str, MockScenario] | None = None) -> None:
+        self.scenarios: dict[str, MockScenario] = dict(scenarios or {})
+        self.coding_calls: list[tuple[CodingRequest, list[Lesson]]] = []
+        self.review_calls: list[ReviewRequest] = []
+
+    def register_scenario(self, spec_id: str, scenario: MockScenario) -> None:
+        """Register or replace a deterministic `MockScenario` for `spec_id`."""
+        self.scenarios[spec_id.strip().upper()] = scenario
+
+    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+        """Write deterministic file edits into `request.worktree_path`."""
+        self.coding_calls.append((request, list(lessons)))
+        scenario = self.scenarios.get(request.spec.id)
+
+        files_to_write: dict[str, str]
+        if scenario is not None:
+            if request.is_autofix:
+                files_to_write = dict(scenario.autofix_files_by_round.get(request.round_num, {}))
+                if not files_to_write:
+                    rel = _default_target_file(request.spec)
+                    files_to_write = {
+                        rel: (
+                            f'"""Auto-fix round {request.round_num} for {request.spec.id}."""\n\n'
+                            f"ROUND = {request.round_num}\n"
+                        )
+                    }
+            else:
+                files_to_write = dict(scenario.initial_files)
+                if not files_to_write:
+                    rel = _default_target_file(request.spec)
+                    files_to_write = {
+                        rel: f'"""Generated implementation for {request.spec.id}."""\n'
+                    }
+            duration_ms = scenario.coding_duration_ms
+        else:
+            rel = _default_target_file(request.spec)
+            files_to_write = {
+                rel: (
+                    f'"""Autonomous code for {request.spec.id}: {request.spec.title}."""\n'
+                    f"ROUND = {request.round_num}\n"
+                )
+            }
+            duration_ms = 40
+
+        for rel_path, content in files_to_write.items():
+            dest = request.worktree_path / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+
+        mode = f"autofix round {request.round_num}" if request.is_autofix else "initial coding"
+        lesson_ids = ", ".join(item.id for item in lessons) if lessons else "none"
+        return CodingResult(
+            summary=f"Completed {mode} ({len(files_to_write)} file(s) updated)",
+            output_log=(
+                f"MockRunner {mode} for {request.spec.id}; "
+                f"injected lessons: {lesson_ids}; files: {sorted(files_to_write)}"
+            ),
+            duration_ms=duration_ms,
+        )
+
+    def run_review(self, request: ReviewRequest) -> ReviewResult:
+        """Produce deterministic review findings with strictly zero lesson inputs."""
+        self.review_calls.append(request)
+        scenario = self.scenarios.get(request.spec.id)
+
+        if scenario is None:
+            return ReviewResult(
+                summary="Independent review passed with 0 findings.",
+                findings=[],
+                output_log=f"MockRunner review round {request.round_num}: clean",
+                duration_ms=25,
+            )
+
+        templates = scenario.findings_by_round.get(request.round_num, [])
+        findings = [
+            ReviewFinding(
+                id=f"{request.run_id}-r{request.round_num}-f{idx + 1}",
+                run_id=request.run_id,
+                round_num=request.round_num,
+                severity=tpl.severity,
+                category=tpl.category,
+                file_path=tpl.file_path,
+                line=tpl.line,
+                title=tpl.title,
+                detail=tpl.detail,
+            )
+            for idx, tpl in enumerate(templates)
+        ]
+
+        blocking = sum(1 for item in findings if item.severity.blocks_merge)
+        summary = (
+            f"Independent review reported {blocking} blocking finding(s)."
+            if blocking
+            else f"Independent review passed ({len(findings)} non-blocking note(s))."
+        )
+        return ReviewResult(
+            summary=summary,
+            findings=findings,
+            output_log=f"MockRunner review round {request.round_num}: {len(findings)} finding(s)",
+            duration_ms=scenario.review_duration_ms,
+        )

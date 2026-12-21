@@ -1,0 +1,358 @@
+"""Isolated Git worktree sandbox, hook/environment sanitizer, and deterministic path verifier."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from forgecruise.config import worktrees_dir_path
+from forgecruise.models import CommandExecutionResult, PathBoundaryCheck, SpecContract
+
+SAFE_ENV_WHITELIST: frozenset[str] = frozenset(
+    {
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LOGNAME",
+        "PATH",
+        "PYTHONPATH",
+        "SYSTEMROOT",
+        "TEMP",
+        "TERM",
+        "TMP",
+        "TMPDIR",
+        "USER",
+        "VIRTUAL_ENV",
+    }
+)
+
+SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GITLAB_TOKEN",
+        "GIT_ASKPASS",
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_SSH_COMMAND",
+        "GIT_WORK_TREE",
+        "OPENAI_API_KEY",
+        "SSH_AGENT_PID",
+        "SSH_AUTH_SOCK",
+    }
+)
+
+
+class WorkspaceError(RuntimeError):
+    """Raised when Git worktree management or verification setup fails."""
+
+
+def build_sanitized_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    extra_allow: set[str] | None = None,
+) -> dict[str, str]:
+    """Construct a minimal environment stripping tokens, SSH sockets, and Git overrides."""
+    source = dict(os.environ) if base_env is None else dict(base_env)
+    allowed = set(SAFE_ENV_WHITELIST)
+    if extra_allow:
+        allowed |= extra_allow
+
+    clean: dict[str, str] = {}
+    for key, value in source.items():
+        if key in SENSITIVE_ENV_KEYS and (extra_allow is None or key not in extra_allow):
+            continue
+        if key in allowed:
+            clean[key] = value
+
+    py_bin_dir = str(Path(sys.executable).resolve().parent)
+    existing_path = clean.get("PATH", "/usr/bin:/bin")
+    path_parts = existing_path.split(os.pathsep) if existing_path else []
+    if py_bin_dir not in path_parts:
+        clean["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}"
+
+    clean["GIT_TERMINAL_PROMPT"] = "0"
+    clean.setdefault("LANG", "C.UTF-8")
+    return clean
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a repository glob pattern (`**`, `*`, `?`) into an anchored regex."""
+    i = 0
+    n = len(pattern)
+    out: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def match_repo_path_rule(rel_path: str, rule: str) -> bool:
+    """Return True if `rel_path` matches directory prefix, exact path, or glob `rule`."""
+    norm_path = rel_path.strip().replace("\\", "/").lstrip("./")
+    norm_rule = rule.strip().replace("\\", "/")
+    while norm_rule.startswith("./"):
+        norm_rule = norm_rule[2:]
+    if not norm_path or not norm_rule:
+        return False
+
+    if norm_rule.endswith("/"):
+        return norm_path.startswith(norm_rule)
+
+    if any(ch in norm_rule for ch in ("*", "?")):
+        return bool(_glob_to_regex(norm_rule).match(norm_path))
+
+    return norm_path == norm_rule or norm_path.startswith(f"{norm_rule}/")
+
+
+def evaluate_path_boundaries(
+    *,
+    changed_files: list[str],
+    protected_paths: list[str],
+    allowed_paths: list[str],
+    authorized_protected_paths: list[str],
+) -> PathBoundaryCheck:
+    """Deterministically check changed files against `protected_paths` and `allowed_paths`."""
+    deduped = sorted(
+        {item.strip().replace("\\", "/").lstrip("./") for item in changed_files if item.strip()}
+    )
+    unauthorized_protected: list[str] = []
+    outside_allowed: list[str] = []
+
+    for rel_file in deduped:
+        is_protected = any(match_repo_path_rule(rel_file, rule) for rule in protected_paths)
+        is_authorized = any(
+            match_repo_path_rule(rel_file, rule) for rule in authorized_protected_paths
+        )
+        if is_protected and not is_authorized:
+            unauthorized_protected.append(rel_file)
+
+        if allowed_paths:
+            in_allowed = any(match_repo_path_rule(rel_file, rule) for rule in allowed_paths)
+            if not (in_allowed or is_authorized):
+                outside_allowed.append(rel_file)
+
+    reasons: list[str] = []
+    if unauthorized_protected:
+        joined = ", ".join(unauthorized_protected)
+        reasons.append(f"Touched protected_paths without authorization: {joined}")
+    if outside_allowed:
+        joined = ", ".join(outside_allowed)
+        reasons.append(f"Touched files outside allowed_paths: {joined}")
+
+    passed = not unauthorized_protected and not outside_allowed
+    return PathBoundaryCheck(
+        passed=passed,
+        changed_files=deduped,
+        unauthorized_protected=unauthorized_protected,
+        outside_allowed=outside_allowed,
+        reason="; ".join(reasons),
+    )
+
+
+class GitWorktreeSandbox:
+    """Control-plane isolated Git worktree sandbox enforcing hook disabling & clean env."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        *,
+        protected_paths: list[str],
+        worktrees_root: Path | None = None,
+        git_bin: str = "git",
+        verify_timeout_sec: int = 300,
+    ) -> None:
+        self.repo_root = repo_root
+        self.protected_paths = list(protected_paths)
+        self.worktrees_root = worktrees_root or worktrees_dir_path(repo_root)
+        self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
+        self.verify_timeout_sec = verify_timeout_sec
+
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd or self.repo_root,
+            env=build_sanitized_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise WorkspaceError(f"Git command failed ({' '.join(args)}): {detail}")
+        return proc
+
+    def _resolve_target_sha(self, target_branch: str) -> str:
+        local_ref = f"refs/heads/{target_branch}"
+        proc = self._run_git(["rev-parse", "--verify", local_ref], check=False)
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+
+        remote_ref = f"refs/remotes/origin/{target_branch}"
+        remote_proc = self._run_git(["rev-parse", "--verify", remote_ref], check=False)
+        if remote_proc.returncode == 0:
+            sha = remote_proc.stdout.strip()
+            self._run_git(["branch", target_branch, sha], check=True)
+            return sha
+
+        raise WorkspaceError(f"Target branch {target_branch!r} does not exist in {self.repo_root}")
+
+    def prepare_worktree(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Create or reset an isolated Git worktree for `spec_id` off `target_branch`."""
+        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+        base_sha = self._resolve_target_sha(target_branch)
+        worktree_path = self.worktrees_root / spec_id.strip().upper()
+
+        if worktree_path.exists():
+            self.cleanup_worktree(worktree_path)
+
+        self._run_git(["worktree", "prune"], check=False)
+        self._run_git(
+            ["worktree", "add", "-B", branch_name, str(worktree_path), base_sha],
+            check=True,
+        )
+        return worktree_path, base_sha
+
+    def collect_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
+        """Collect all committed, staged, unstaged, and untracked files since `base_sha`."""
+        committed = self._run_git(
+            ["diff", "--name-only", f"{base_sha}...HEAD"],
+            cwd=worktree_path,
+        ).stdout.splitlines()
+        unstaged = self._run_git(
+            ["diff", "--name-only", "HEAD"],
+            cwd=worktree_path,
+        ).stdout.splitlines()
+        staged = self._run_git(
+            ["diff", "--name-only", "--cached"],
+            cwd=worktree_path,
+        ).stdout.splitlines()
+        untracked = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree_path,
+        ).stdout.splitlines()
+        combined = {*committed, *unstaged, *staged, *untracked}
+        return sorted(item.strip() for item in combined if item.strip())
+
+    def check_path_boundaries(
+        self, worktree_path: Path, base_sha: str, spec: SpecContract
+    ) -> PathBoundaryCheck:
+        """Inspect diff paths against `spec.allowed_paths` and project `protected_paths`."""
+        changed = self.collect_changed_files(worktree_path, base_sha)
+        return evaluate_path_boundaries(
+            changed_files=changed,
+            protected_paths=self.protected_paths,
+            allowed_paths=spec.allowed_paths,
+            authorized_protected_paths=spec.authorized_protected_paths,
+        )
+
+    def commit_all(self, worktree_path: Path, message: str) -> str:
+        """Stage and commit worktree modifications with hooks disabled, returning HEAD SHA."""
+        status = self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout.strip()
+        if status:
+            self._run_git(["add", "-A"], cwd=worktree_path)
+            self._run_git(
+                [
+                    "-c",
+                    "user.name=ForgeCruise Agent",
+                    "-c",
+                    "user.email=agent@forgecruise.local",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+                cwd=worktree_path,
+            )
+        return self.get_head_sha(worktree_path)
+
+    def get_diff(self, worktree_path: Path, base_sha: str) -> str:
+        """Return unified diff between `base_sha` and current worktree state."""
+        return self._run_git(
+            ["diff", base_sha],
+            cwd=worktree_path,
+        ).stdout
+
+    def get_head_sha(self, worktree_path: Path) -> str:
+        """Return full HEAD commit SHA inside `worktree_path`."""
+        return self._run_git(["rev-parse", "HEAD"], cwd=worktree_path).stdout.strip()
+
+    def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
+        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+        start = time.monotonic()
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", verify_cmd],
+                cwd=worktree_path,
+                env=build_sanitized_env(),
+                capture_output=True,
+                text=True,
+                timeout=self.verify_timeout_sec,
+                check=False,
+            )
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            return CommandExecutionResult(
+                command=verify_cmd,
+                exit_code=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                duration_ms=elapsed_ms,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            return CommandExecutionResult(
+                command=verify_cmd,
+                exit_code=124,
+                stdout=exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or ""),
+                stderr=f"Verification timed out after {self.verify_timeout_sec}s",
+                duration_ms=elapsed_ms,
+            )
+
+    def cleanup_worktree(self, worktree_path: Path) -> None:
+        """Remove an isolated worktree directory cleanly."""
+        if worktree_path.exists():
+            proc = self._run_git(
+                ["worktree", "remove", "--force", str(worktree_path)],
+                check=False,
+            )
+            if proc.returncode != 0 and worktree_path.exists():
+                shutil.rmtree(worktree_path, ignore_errors=True)
+        self._run_git(["worktree", "prune"], check=False)

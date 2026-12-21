@@ -24,7 +24,12 @@ def init_git_repo(repo_dir: Path, *, default_branch: str = "main") -> Path:
         check=True,
     )
 
+    (repo_dir / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
+        encoding="utf-8",
+    )
     (repo_dir / "app").mkdir(exist_ok=True)
+    (repo_dir / "app" / "__init__.py").write_text("", encoding="utf-8")
     (repo_dir / "app" / "service.py").write_text(
         'def greet(name: str) -> str:\n    return f"hello {name}"\n',
         encoding="utf-8",
@@ -54,7 +59,7 @@ def temp_repo(tmp_path: Path) -> Path:
     cfg = ProjectConfig(
         project_name="demo-app",
         default_branch="main",
-        default_verify_cmd="python3 -m unittest discover -s tests -p 'test_*.py'",
+        default_verify_cmd="pytest -q",
     )
     save_config(repo, cfg)
     FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo).ensure_dirs()
