@@ -1,0 +1,245 @@
+"""Unit tests for Harness telemetry, failure clustering, suggestions, and isolated lessons."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from forgecruise.config import load_config, specs_root_path
+from forgecruise.engine import WorkflowEngine
+from forgecruise.harness.diagnostics import build_harness_snapshot
+from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    FindingSeverity,
+    Lesson,
+    LessonStatus,
+    NeedsHumanGate,
+    ReviewFinding,
+    RunPhase,
+    RunRecord,
+    SpecKind,
+    StepKind,
+)
+from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitWorktreeSandbox
+
+
+def test_harness_telemetry_clustering_and_suggestions() -> None:
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="feat/a",
+            autofix_round=0,
+            coding_ms=300,
+            review_ms=200,
+            verify_ms=800,
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-002",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-002",
+            target_branch="feat/a",
+            autofix_round=1,
+            coding_ms=400,
+            review_ms=350,
+            autofix_ms=250,
+            verify_ms=6200,
+        ),
+        RunRecord(
+            id="run-003",
+            spec_id="FIX-003",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FIX-003",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            status_reason="Touched protected_paths without authorization: tests/test_core.py",
+            coding_ms=220,
+        ),
+    ]
+    findings = [
+        ReviewFinding(
+            id="f-1",
+            run_id="run-002",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Unsanitized subprocess token",
+            detail="Strip GH_TOKEN before invoking child command.",
+        ),
+        ReviewFinding(
+            id="f-2",
+            run_id="run-003",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            category="security",
+            title="Exposed environment variable",
+            detail="Filter sensitive keys.",
+        ),
+    ]
+    candidate_lesson = Lesson(
+        id="LES-001",
+        title="Candidate lesson awaiting review",
+        status=LessonStatus.CANDIDATE,
+        cue="Subprocess invocation",
+        guidance="Use build_sanitized_env().",
+    )
+
+    snapshot = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=[candidate_lesson],
+    )
+
+    assert snapshot.telemetry.total_runs == 3
+    assert snapshot.telemetry.merged_runs == 2
+    assert snapshot.telemetry.needs_human_runs == 1
+    assert snapshot.telemetry.first_pass_review_rate == 0.3333
+    assert snapshot.telemetry.verify_latency.p95_ms == 6200
+
+    cluster_keys = {c.cluster_key for c in snapshot.clusters}
+    assert "gate:path_boundary_violation" in cluster_keys
+    assert "review:security" in cluster_keys
+
+    categories = {s.category for s in snapshot.suggestions}
+    assert {"boundary", "review_quality", "lessons", "latency"} <= categories
+
+
+def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/lessons"],
+        cwd=temp_repo,
+        check=True,
+    )
+    cfg = load_config(temp_repo)
+    specs_root = specs_root_path(temp_repo, cfg)
+    spec_store = FilesystemSpecStore(specs_root, repo_root=temp_repo)
+    lesson_store = FilesystemLessonStore(specs_root / "lessons")
+
+    # 1. Matching active lesson
+    les_active = lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Active app-scoped lesson",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Modifying app services",
+            guidance="Keep pure functions deterministic.",
+            counterexample="Global mutable state breaks tests.",
+        )
+    )
+    # 2. Candidate lesson (must NOT be injected)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Unapproved candidate lesson",
+            status=LessonStatus.CANDIDATE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Modifying app services",
+            guidance="Pending approval.",
+        )
+    )
+    # 3. Archived lesson (must NOT be injected)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Retired archived lesson",
+            status=LessonStatus.ARCHIVED,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Old guidance",
+            guidance="Obsolete.",
+        )
+    )
+    # 4. Active lesson for non-matching path glob (must NOT be injected)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-004",
+            title="Web-only active lesson",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["web/**"],
+            cue="Editing frontend",
+            guidance="Regenerate OpenAPI types.",
+        )
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="lesson-guided-fix",
+        title="Fix greeting formatter with 1 autofix round",
+        target_branch="feat/lessons",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runner = MockRunner(
+        {
+            spec.id: MockScenario(
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            category="correctness",
+                            title="Handle whitespace in greet()",
+                            detail="Strip leading/trailing spaces.",
+                        )
+                    ],
+                    1: [],
+                }
+            )
+        }
+    )
+    injector = LessonInjector(lesson_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=runner,
+        host=LocalGitAdapter(temp_repo, runtime_store),
+        lesson_provider=injector.select_for_coding,
+    )
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+
+    # Verify both initial coding and autofix round received ONLY LES-001
+    assert len(runner.coding_calls) == 2
+    assert [item.id for item in runner.coding_calls[0][1]] == [les_active.id]
+    assert [item.id for item in runner.coding_calls[1][1]] == [les_active.id]
+
+    # Verify review calls and review timeline steps have ZERO lessons
+    assert len(runner.review_calls) == 2
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    for step in detail.steps:
+        if step.kind == StepKind.REVIEW:
+            assert step.lessons_injected == []
+        elif step.kind in {StepKind.CODING, StepKind.AUTOFIX}:
+            assert step.lessons_injected == ["LES-001"]
+
+    # Distill candidate lesson from run-001 and verify lifecycle transitions
+    distilled = lesson_store.distill_from_run(detail, spec)
+    assert distilled.id == "LES-005"
+    assert distilled.status == LessonStatus.CANDIDATE
+    assert distilled.source_run_id == detail.id
+    # Idempotent second call returns the same distilled lesson
+    assert lesson_store.distill_from_run(detail, spec).id == "LES-005"
+
+    activated = lesson_store.set_status(distilled.id, LessonStatus.ACTIVE)
+    assert activated.status == LessonStatus.ACTIVE
+    archived = lesson_store.set_status(distilled.id, LessonStatus.ARCHIVED)
+    assert archived.status == LessonStatus.ARCHIVED

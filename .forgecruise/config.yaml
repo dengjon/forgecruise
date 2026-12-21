@@ -1,0 +1,16 @@
+project_name: forgecruise
+default_branch: main
+protected_branches:
+  - main
+  - master
+  - "release/*"
+protected_paths:
+  - tests/
+  - .github/
+  - .forgecruise/
+default_verify_cmd: "pytest -q"
+max_concurrent_runs: 2
+max_autofix_rounds: 2
+spec_dir: specs
+runner: mock
+host: local
