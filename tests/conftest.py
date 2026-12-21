@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -50,6 +50,12 @@ def init_git_repo(repo_dir: Path, *, default_branch: str = "main") -> Path:
         check=True,
     )
     return repo_dir
+
+
+@pytest.fixture()
+def git_repo_factory() -> Callable[[Path], Path]:
+    """Provide a factory creating uninitialized bare-working-tree Git repositories."""
+    return lambda path: init_git_repo(path)
 
 
 @pytest.fixture()
