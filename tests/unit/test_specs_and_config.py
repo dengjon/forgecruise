@@ -8,7 +8,14 @@ from pathlib import Path
 
 import pytest
 from forgecruise.config import (
+    ENV_ANTIGRAVITY_MODEL,
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ENV_HOST,
+    ENV_RUNNER,
     ConfigError,
+    GitHubAppConfig,
     HostKind,
     ProjectConfig,
     RunnerKind,
@@ -296,3 +303,106 @@ def test_sqlite_wal_store_persistence_and_sse_broker(temp_repo: Path) -> None:
         events = reopened.list_events(since_id=0)
         assert len(events) == 1
         assert events[0].spec_id == "FIX-001"
+
+
+def test_config_roundtrip_with_antigravity_runner_and_github_app(tmp_path: Path) -> None:
+    cfg = ProjectConfig(
+        project_name="live-repo",
+        default_branch="master",
+        runner=RunnerKind.ANTIGRAVITY,
+        host=HostKind.GITHUB,
+        github_app=GitHubAppConfig(
+            app_id=6325411,
+            installation_id=195584585,
+            private_key_path="~/.config/forgecruise/bot.pem",
+            bot_name="forgecruise-bot[bot]",
+            bot_email="371818606+forgecruise-bot[bot]@users.noreply.github.com",
+        ),
+    )
+    save_config(tmp_path, cfg)
+    reloaded = load_config(tmp_path)
+    assert reloaded.runner == RunnerKind.ANTIGRAVITY
+    assert reloaded.host == HostKind.GITHUB
+    assert reloaded.github_app is not None
+    assert reloaded.github_app.app_id == 6325411
+    assert reloaded.github_app.installation_id == 195584585
+    assert reloaded.github_app.resolved_private_key_path().name == "bot.pem"
+
+
+def test_config_env_overrides_runner_host_and_model_without_mutating_yaml(
+    tmp_path: Path,
+) -> None:
+    cfg = ProjectConfig(
+        project_name="multi-device",
+        default_branch="master",
+        runner=RunnerKind.ANTIGRAVITY,
+        host=HostKind.GITHUB,
+    )
+    save_config(tmp_path, cfg)
+
+    overridden = load_config(
+        tmp_path,
+        env={
+            ENV_RUNNER: "codex",
+            ENV_HOST: "local",
+            ENV_ANTIGRAVITY_MODEL: "gemini-2.5-pro",
+        },
+    )
+    assert overridden.runner == RunnerKind.CODEX
+    assert overridden.host == HostKind.LOCAL
+    assert overridden.antigravity_model == "gemini-2.5-pro"
+
+    # Disk YAML remains untouched and can be loaded raw via apply_overrides=False
+    raw = load_config(
+        tmp_path,
+        apply_overrides=False,
+        env={ENV_RUNNER: "codex", ENV_HOST: "local"},
+    )
+    assert raw.runner == RunnerKind.ANTIGRAVITY
+    assert raw.host == HostKind.GITHUB
+
+    with pytest.raises(ConfigError, match=ENV_RUNNER):
+        load_config(tmp_path, env={ENV_RUNNER: "unknown-runner"})
+
+    with pytest.raises(ConfigError, match=ENV_HOST):
+        load_config(tmp_path, env={ENV_HOST: "gitlab"})
+
+
+def test_github_app_key_source_status_precedence(tmp_path: Path) -> None:
+    missing_file = tmp_path / "missing.pem"
+    existing_file = tmp_path / "existing.pem"
+    existing_file.write_text("placeholder", encoding="utf-8")
+
+    app_cfg = GitHubAppConfig(
+        app_id=6325411,
+        installation_id=195584585,
+        private_key_path=str(missing_file),
+    )
+
+    ok_missing, src_missing = app_cfg.key_source_status(env={})
+    assert ok_missing is False
+    assert src_missing == f"file:{missing_file}"
+
+    ok_path, src_path = app_cfg.key_source_status(
+        env={ENV_GITHUB_APP_PRIVATE_KEY_PATH: str(existing_file)}
+    )
+    assert ok_path is True
+    assert src_path == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_PATH}:{existing_file}"
+
+    ok_b64, src_b64 = app_cfg.key_source_status(
+        env={
+            ENV_GITHUB_APP_PRIVATE_KEY_B64: "ZHVtbXk=",
+            ENV_GITHUB_APP_PRIVATE_KEY_PATH: str(missing_file),
+        }
+    )
+    assert ok_b64 is True
+    assert src_b64 == f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+
+    ok_raw, src_raw = app_cfg.key_source_status(
+        env={
+            ENV_GITHUB_APP_PRIVATE_KEY: "raw-key",
+            ENV_GITHUB_APP_PRIVATE_KEY_B64: "ZHVtbXk=",
+        }
+    )
+    assert ok_raw is True
+    assert src_raw == f"env:{ENV_GITHUB_APP_PRIVATE_KEY}"

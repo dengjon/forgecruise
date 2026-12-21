@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,11 +17,15 @@ from typing import Annotated, Any
 import typer
 import uvicorn
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from forgecruise import __version__
 from forgecruise.api.app import create_app, create_demo_workspace
 from forgecruise.config import (
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     ConfigError,
     HostKind,
     ProjectConfig,
@@ -37,10 +44,17 @@ from forgecruise.harness.lessons import (
     LessonNotFoundError,
     LessonValidationError,
 )
-from forgecruise.hosts.github import GitHubCLIAdapter
+from forgecruise.hosts.github import (
+    GitHostError,
+    GitHubAppTokenProvider,
+    GitHubAppVerification,
+    GitHubCLIAdapter,
+    decode_private_key_material,
+)
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import LessonStatus, SpecKind
 from forgecruise.ports import AgentRunner, GitHostAdapter
+from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
@@ -64,12 +78,17 @@ lesson_app = typer.Typer(
     help="Manage Git-persisted, Reviewer-isolated engineering lessons.",
     no_args_is_help=True,
 )
+bot_app = typer.Typer(
+    help="Configure and verify GitHub App Bot credentials on local or remote machines.",
+    no_args_is_help=True,
+)
 
 app.add_typer(spec_app, name="spec")
 app.add_typer(run_app, name="run")
 app.add_typer(pr_app, name="pr")
 app.add_typer(harness_app, name="harness")
 app.add_typer(lesson_app, name="lesson")
+app.add_typer(bot_app, name="bot")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -118,10 +137,31 @@ def _build_engine(
     lesson_store: FilesystemLessonStore,
     store: RuntimeStore,
 ) -> WorkflowEngine:
-    sandbox = GitWorktreeSandbox(root, protected_paths=cfg.protected_paths)
-    runner: AgentRunner = CodexRunner() if cfg.runner == RunnerKind.CODEX else MockRunner()
+    author_name = cfg.github_app.bot_name if cfg.github_app else "ForgeCruise Agent"
+    author_email = (
+        cfg.github_app.bot_email
+        if cfg.github_app and cfg.github_app.bot_email
+        else "agent@forgecruise.local"
+    )
+    sandbox = GitWorktreeSandbox(
+        root,
+        protected_paths=cfg.protected_paths,
+        author_name=author_name,
+        author_email=author_email,
+    )
+    runner: AgentRunner
+    if cfg.runner == RunnerKind.ANTIGRAVITY:
+        runner = AntigravityRunner(model=cfg.antigravity_model)
+    elif cfg.runner == RunnerKind.CODEX:
+        runner = CodexRunner()
+    else:
+        runner = MockRunner()
+
+    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
     host: GitHostAdapter = (
-        GitHubCLIAdapter(root) if cfg.host == HostKind.GITHUB else LocalGitAdapter(root, store)
+        GitHubCLIAdapter(root, token_provider=token_provider)
+        if cfg.host == HostKind.GITHUB
+        else LocalGitAdapter(root, store)
     )
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
@@ -187,13 +227,22 @@ def cmd_init(
 @app.command("doctor")
 def cmd_doctor(
     path: RepoPathOpt = Path("."),
+    verify_bot: Annotated[
+        bool,
+        typer.Option(
+            "--verify-bot",
+            help="Verify live GitHub App token minting and accessible repositories.",
+        ),
+    ] = False,
     json_mode: JsonOpt = False,
 ) -> None:
-    """Verify Python, Git, optional `gh`/`codex` availability, and config validity."""
+    """Verify Python, Git, optional `gh`/`codex`/`agy`/`openssl`, and config validity."""
     root = path.resolve()
     git_bin = shutil.which("git")
     gh_bin = shutil.which("gh")
     codex_bin = shutil.which("codex")
+    agy_bin = shutil.which("agy")
+    openssl_bin = shutil.which("openssl")
 
     git_ok = False
     git_repo_ok = False
@@ -218,7 +267,60 @@ def cmd_doctor(
         config_error = str(exc)
 
     py_ok = sys.version_info >= (3, 12)
-    healthy = py_ok and git_ok and git_repo_ok and config_ok
+    github_app_configured = bool(cfg and cfg.github_app is not None)
+    github_app_key_ok = True
+    github_app_key_source: str | None = None
+    if cfg and cfg.github_app is not None:
+        github_app_key_ok, github_app_key_source = cfg.github_app.key_source_status()
+
+    openssl_ok = (openssl_bin is not None) if github_app_configured else True
+
+    runner_bin_ok = True
+    if cfg and cfg.runner == RunnerKind.ANTIGRAVITY:
+        runner_bin_ok = agy_bin is not None
+    elif cfg and cfg.runner == RunnerKind.CODEX:
+        runner_bin_ok = codex_bin is not None
+
+    host_bin_ok = True
+    if cfg and cfg.host == HostKind.GITHUB:
+        host_bin_ok = gh_bin is not None
+
+    github_app_verified: bool | None = None
+    github_app_verify_error: str | None = None
+    verification: GitHubAppVerification | None = None
+    if verify_bot:
+        if cfg is None or cfg.github_app is None:
+            github_app_verified = False
+            github_app_verify_error = (
+                "No `github_app` section configured in .forgecruise/config.yaml"
+            )
+        elif not github_app_key_ok:
+            github_app_verified = False
+            github_app_verify_error = (
+                f"GitHub App private key unavailable ({github_app_key_source})"
+            )
+        elif not openssl_ok:
+            github_app_verified = False
+            github_app_verify_error = "openssl CLI not found in PATH"
+        else:
+            try:
+                verification = GitHubAppTokenProvider(cfg.github_app).verify_installation()
+                github_app_verified = True
+            except GitHostError as exc:
+                github_app_verified = False
+                github_app_verify_error = str(exc)
+
+    healthy = (
+        py_ok
+        and git_ok
+        and git_repo_ok
+        and config_ok
+        and runner_bin_ok
+        and host_bin_ok
+        and github_app_key_ok
+        and openssl_ok
+        and (github_app_verified is not False)
+    )
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     report = {
         "ok": healthy,
@@ -228,7 +330,16 @@ def cmd_doctor(
         "git_available": git_ok,
         "git_worktree_ok": git_repo_ok,
         "gh_available": gh_bin is not None,
+        "openssl_available": openssl_bin is not None,
         "codex_available": codex_bin is not None,
+        "antigravity_available": agy_bin is not None,
+        "github_app_configured": github_app_configured,
+        "github_app_key_ok": github_app_key_ok,
+        "github_app_key_source": github_app_key_source,
+        "github_app_verified": github_app_verified,
+        "github_app_repositories": verification.repositories if verification else None,
+        "github_app_permissions": verification.permissions if verification else None,
+        "github_app_verify_error": github_app_verify_error,
         "config_valid": config_ok,
         "config_error": config_error or None,
         "runner": cfg.runner.value if cfg else None,
@@ -244,7 +355,34 @@ def cmd_doctor(
         table.add_row("Git CLI & Worktree", "OK" if (git_ok and git_repo_ok) else "FAIL")
         table.add_row("Config (.forgecruise/config.yaml)", "OK" if config_ok else config_error)
         table.add_row("GitHub CLI (gh)", "Available" if gh_bin else "Optional (not found)")
+        table.add_row(
+            "OpenSSL CLI (openssl)",
+            "Available"
+            if openssl_bin
+            else ("FAIL (required for GitHub App)" if github_app_configured else "Optional"),
+        )
+        table.add_row("Antigravity CLI (agy)", "Available" if agy_bin else "Optional (not found)")
         table.add_row("Codex CLI (codex)", "Available" if codex_bin else "Optional (not found)")
+        if cfg and cfg.github_app is not None:
+            app_status = (
+                f"OK (app_id={cfg.github_app.app_id}, inst={cfg.github_app.installation_id}, "
+                f"source={github_app_key_source})"
+                if github_app_key_ok
+                else f"FAIL (missing key: {github_app_key_source})"
+            )
+            table.add_row("GitHub App Auth", app_status)
+        if verify_bot:
+            if github_app_verified and verification is not None:
+                repos = ", ".join(verification.repositories) or "(none)"
+                table.add_row(
+                    "GitHub App Live Verify",
+                    f"OK ({rich_escape(verification.bot_name)}; repos: {rich_escape(repos)})",
+                )
+            else:
+                table.add_row(
+                    "GitHub App Live Verify",
+                    f"FAIL ({rich_escape(str(github_app_verify_error))})",
+                )
         console.print(table)
 
     if not healthy:
@@ -533,19 +671,63 @@ def cmd_run_daemon(
     root, cfg, spec_store, lesson_store = _load_workspace(path, json_mode=json_mode)
     cycles = 0
     total_executed = 0
-    with RuntimeStore(runtime_db_path(root)) as store:
-        engine = _build_engine(root, cfg, spec_store, lesson_store, store)
-        engine.reconcile_interrupted_runs()
-        try:
-            while True:
-                runs = engine.tick()
-                total_executed += len(runs)
+    stop_requested = False
+
+    def _handle_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+    prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+
+    try:
+        with RuntimeStore(runtime_db_path(root)) as store:
+            engine = _build_engine(root, cfg, spec_store, lesson_store, store)
+            if not json_mode:
+                console.print(
+                    f"[green]Daemon started[/green] (project={cfg.project_name}, "
+                    f"runner={cfg.runner.value}, host={cfg.host.value}, interval={interval}s)"
+                )
+                sys.stdout.flush()
+            try:
+                recovered = engine.reconcile_interrupted_runs()
+                if recovered and not json_mode:
+                    console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
+                    sys.stdout.flush()
+            except Exception as exc:
+                err_msg = f"Startup reconciliation error: {exc}"
+                if not json_mode:
+                    err_console.print(f"[yellow]{err_msg}[/yellow]")
+                store.append_event("daemon.error", err_msg)
+
+            while not stop_requested:
+                try:
+                    runs = engine.tick()
+                    total_executed += len(runs)
+                    if not json_mode:
+                        for run in runs:
+                            console.print(
+                                f"Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
+                                f"[cyan]{run.phase.value}[/cyan]"
+                            )
+                        if runs:
+                            sys.stdout.flush()
+                except Exception as exc:
+                    err_msg = f"Daemon tick error: {exc}"
+                    if not json_mode:
+                        err_console.print(f"[yellow]{err_msg}[/yellow]")
+                    store.append_event("daemon.error", err_msg)
+
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                time.sleep(interval)
-        except KeyboardInterrupt:
-            pass
+
+                deadline = time.monotonic() + interval
+                while not stop_requested and time.monotonic() < deadline:
+                    time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
     if json_mode:
         _emit_json({"ok": True, "cycles": cycles, "executed_runs": total_executed})
@@ -854,6 +1036,265 @@ def cmd_lesson_archive(
         _emit_json(updated.model_dump(mode="json"))
     else:
         console.print(f"[yellow]Archived lesson {updated.id}.[/yellow]")
+
+
+# ----------------------------------------------------------------------
+# `bot` subcommands
+# ----------------------------------------------------------------------
+
+
+def _write_private_key_atomically(dest_path: Path, pem_bytes: bytes) -> None:
+    """Atomically persist a private key file with strict `0600` permissions."""
+    parent_existed = dest_path.parent.exists()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        os.chmod(dest_path.parent, 0o700)
+
+    tmp_path = dest_path.parent / f".{dest_path.name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(pem_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _render_bot_verification(verification: GitHubAppVerification) -> None:
+    table = Table(title="ForgeCruise GitHub App Bot Verification")
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    identity = (
+        f"{verification.bot_name} <{verification.bot_email}>"
+        if verification.bot_email
+        else verification.bot_name
+    )
+    perms = ", ".join(f"{k}:{v}" for k, v in verification.permissions.items()) or "(none)"
+    repos = ", ".join(verification.repositories) or "(none)"
+    table.add_row("Bot Identity", rich_escape(identity))
+    table.add_row("App ID", str(verification.app_id))
+    table.add_row("Installation ID", str(verification.installation_id))
+    table.add_row("Key Source", rich_escape(verification.key_source))
+    table.add_row("Token Expires At", rich_escape(verification.expires_at or "-"))
+    table.add_row("Permissions", rich_escape(perms))
+    table.add_row("Repositories", rich_escape(repos))
+    console.print(table)
+
+
+@bot_app.command("verify")
+def cmd_bot_verify(
+    path: RepoPathOpt = Path("."),
+    json_mode: JsonOpt = False,
+) -> None:
+    """Verify GitHub App Bot token minting and repository permissions (env var or file key)."""
+    _root, cfg, _spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    if cfg.github_app is None:
+        _fail(
+            "No `github_app` section configured in `.forgecruise/config.yaml`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    try:
+        verification = GitHubAppTokenProvider(cfg.github_app).verify_installation()
+    except GitHostError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    if json_mode:
+        _emit_json({"ok": True, **verification.model_dump(mode="json")})
+    else:
+        _render_bot_verification(verification)
+
+
+@bot_app.command("setup")
+def cmd_bot_setup(
+    key_file: Annotated[
+        Path | None,
+        typer.Option("--key-file", help="Import an existing GitHub App .pem file."),
+    ] = None,
+    from_env: Annotated[
+        bool,
+        typer.Option(
+            "--from-env",
+            help="Import key from FORGECRUISE_GITHUB_APP_PRIVATE_KEY(_B64) into local disk.",
+        ),
+    ] = False,
+    from_stdin: Annotated[
+        bool,
+        typer.Option("--stdin", help="Read raw PEM or base64-encoded PEM from stdin."),
+    ] = False,
+    dest: Annotated[
+        Path | None,
+        typer.Option(
+            "--dest",
+            help="Destination key path (defaults to `github_app.private_key_path`).",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite an existing private key file at destination."),
+    ] = False,
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Run live GitHub App token & repo verification after saving the key.",
+        ),
+    ] = True,
+    path: RepoPathOpt = Path("."),
+    json_mode: JsonOpt = False,
+) -> None:
+    """Install a GitHub App Bot private key securely (`chmod 600`) and verify access."""
+    source_count = int(key_file is not None) + int(from_env) + int(from_stdin)
+    if source_count > 1:
+        _fail(
+            "Specify at most one of `--key-file`, `--from-env`, or `--stdin`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    root, cfg, _spec_store, _lesson_store = _load_workspace(path, json_mode=json_mode)
+    if cfg.github_app is None:
+        _fail(
+            "No `github_app` section configured in `.forgecruise/config.yaml`.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    target_path = (
+        dest.expanduser().resolve()
+        if dest is not None
+        else cfg.github_app.resolved_private_key_path().resolve()
+    )
+    if target_path.is_relative_to(root):
+        _fail(
+            f"Refusing to write private key inside repository {root}; "
+            "store keys outside Git (e.g. ~/.config/forgecruise/bot.pem).",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+    if target_path.exists() and not force:
+        _fail(
+            f"Private key already exists at {target_path}. Pass `--force` to overwrite.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    try:
+        if key_file is not None:
+            src_path = key_file.expanduser()
+            if not src_path.is_file():
+                _fail(f"Key file not found: {src_path}", json_mode=json_mode, exit_code=1)
+                return
+            pem_bytes = decode_private_key_material(
+                src_path.read_text(encoding="utf-8"), encoding="auto"
+            )
+            input_source = f"file:{src_path}"
+        elif from_env:
+            raw_pem = os.environ.get(ENV_GITHUB_APP_PRIVATE_KEY, "").strip()
+            raw_b64 = os.environ.get(ENV_GITHUB_APP_PRIVATE_KEY_B64, "").strip()
+            if raw_pem:
+                pem_bytes = decode_private_key_material(raw_pem, encoding="pem")
+                input_source = f"env:{ENV_GITHUB_APP_PRIVATE_KEY}"
+            elif raw_b64:
+                pem_bytes = decode_private_key_material(raw_b64, encoding="base64")
+                input_source = f"env:{ENV_GITHUB_APP_PRIVATE_KEY_B64}"
+            else:
+                _fail(
+                    f"Neither {ENV_GITHUB_APP_PRIVATE_KEY} nor "
+                    f"{ENV_GITHUB_APP_PRIVATE_KEY_B64} is set.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+        elif from_stdin or not sys.stdin.isatty():
+            pem_bytes = decode_private_key_material(sys.stdin.read(), encoding="auto")
+            input_source = "stdin"
+        else:
+            entered = typer.prompt(
+                "Path to GitHub App .pem file (leave empty to paste PEM/base64)",
+                default="",
+                show_default=False,
+            ).strip()
+            if entered:
+                src_path = Path(entered).expanduser()
+                if not src_path.is_file():
+                    _fail(f"Key file not found: {src_path}", json_mode=json_mode, exit_code=1)
+                    return
+                pem_bytes = decode_private_key_material(
+                    src_path.read_text(encoding="utf-8"), encoding="auto"
+                )
+                input_source = f"file:{src_path}"
+            else:
+                console.print(
+                    "Paste PEM or base64 private key, then press Ctrl-D on an empty line:"
+                )
+                pem_bytes = decode_private_key_material(sys.stdin.read(), encoding="auto")
+                input_source = "stdin"
+    except (GitHostError, OSError, UnicodeDecodeError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    try:
+        _write_private_key_atomically(target_path, pem_bytes)
+    except OSError as exc:
+        _fail(f"Failed to write private key to {target_path}: {exc}", json_mode=json_mode)
+        return
+
+    verification: GitHubAppVerification | None = None
+    if verify:
+        verify_cfg = cfg.github_app.model_copy(update={"private_key_path": str(target_path)})
+        verify_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                ENV_GITHUB_APP_PRIVATE_KEY,
+                ENV_GITHUB_APP_PRIVATE_KEY_B64,
+                ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+            }
+        }
+        try:
+            verification = GitHubAppTokenProvider(verify_cfg, env=verify_env).verify_installation()
+        except GitHostError as exc:
+            _fail(
+                f"Saved key to {target_path}, but live verification failed: {exc}",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "key_path": str(target_path),
+        "mode": "0600",
+        "input_source": input_source,
+        "verified": verification is not None,
+        "verification": verification.model_dump(mode="json") if verification else None,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        console.print(
+            f"[green]Installed GitHub App private key[/green] at [bold]{target_path}[/bold] "
+            f"(mode 0600, source: {input_source})"
+        )
+        if verification is not None:
+            _render_bot_verification(verification)
 
 
 def main() -> None:

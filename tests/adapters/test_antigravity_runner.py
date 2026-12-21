@@ -1,0 +1,169 @@
+"""Offline subprocess fixture tests for `AntigravityRunner` and Reviewer isolation."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.models import (
+    CodingRequest,
+    FindingSeverity,
+    Lesson,
+    LessonStatus,
+    ReviewRequest,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+)
+from forgecruise.runners.antigravity import REVIEW_JSON_SCHEMA, AntigravityRunner
+from forgecruise.runners.codex import RunnerExecutionError
+
+
+def _sample_spec() -> SpecContract:
+    return SpecContract(
+        id="FIX-010",
+        slug="retry-backoff",
+        title="Add jittered backoff on transient API errors",
+        kind=SpecKind.FIX,
+        status=SpecStatus.ACTIVE,
+        target_branch="master",
+        allowed_paths=["forgecruise/hosts/github.py"],
+        body_markdown="## Goal\nRetry transient 5xx responses safely.\n",
+    )
+
+
+def _sample_lesson() -> Lesson:
+    return Lesson(
+        id="LES-009",
+        title="Never inject Bot GH_TOKEN into human PR approval calls",
+        status=LessonStatus.ACTIVE,
+        applies_to_kinds=[SpecKind.FIX],
+        path_globs=["forgecruise/hosts/**"],
+        cue="Editing GitHubCLIAdapter methods",
+        guidance="Keep approve_pull_request using human gh credentials.",
+        counterexample="Passing Bot token to gh pr review --approve fails self-approval.",
+    )
+
+
+def test_antigravity_runner_coding_and_epistemically_isolated_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "ghs_secret_should_be_stripped")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+    captured: list[tuple[list[str], dict[str, str]]] = []
+    spec = _sample_spec()
+    lesson = _sample_lesson()
+
+    def fake_runner(
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(argv), dict(env)))
+        if "--sandbox" in argv:
+            envelope = {
+                "conversation_id": "conv-rev-1",
+                "status": "SUCCESS",
+                "response": '{"summary":"Found one major issue.","findings":[]}',
+                "structured_output": {
+                    "summary": "Found one major issue.",
+                    "findings": [
+                        {
+                            "severity": "major",
+                            "category": "correctness",
+                            "file_path": "forgecruise/hosts/github.py",
+                            "line": 88,
+                            "title": "Missing timeout bound",
+                            "detail": "Ensure urllib timeout is always positive.",
+                        }
+                    ],
+                },
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+
+        envelope = {
+            "conversation_id": "conv-code-1",
+            "status": "SUCCESS",
+            "response": "Updated forgecruise/hosts/github.py with retry logic.\nAll tests pass.",
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", model="Gemini Neon (High)", runner_fn=fake_runner)
+
+    coding_req = CodingRequest(
+        run_id="run-010",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        round_num=0,
+    )
+    coding_res = runner.run_coding(coding_req, [lesson])
+    assert "Updated forgecruise/hosts/github.py" in coding_res.summary
+
+    coding_argv, coding_env = captured[0]
+    assert "--output-format" in coding_argv
+    assert "--dangerously-skip-permissions" in coding_argv
+    assert "--model" in coding_argv
+    assert "Gemini Neon (High)" in coding_argv
+    assert "LES-009" in coding_argv[-1]
+    assert "GH_TOKEN" not in coding_env
+    assert coding_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+
+    # Epistemic Isolation: signature and review prompt carry ZERO lessons
+    assert "lessons" not in inspect.signature(runner.run_review).parameters
+
+    review_req = ReviewRequest(
+        run_id="run-010",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        round_num=0,
+        diff_text="+timeout=15\n",
+        changed_files=["forgecruise/hosts/github.py"],
+    )
+    review_res = runner.run_review(review_req)
+    assert review_res.passed is False
+    assert len(review_res.findings) == 1
+    assert review_res.findings[0].severity == FindingSeverity.MAJOR
+    assert review_res.findings[0].line == 88
+
+    review_argv, review_env = captured[1]
+    assert "--sandbox" in review_argv
+    assert "--json-schema" in review_argv
+    assert REVIEW_JSON_SCHEMA in review_argv
+    assert "--dangerously-skip-permissions" not in review_argv
+    assert "LES-009" not in review_argv[-1]
+    assert "Active Engineering Lessons" not in review_argv[-1]
+    assert "GH_TOKEN" not in review_env
+
+
+def test_antigravity_runner_handles_cli_and_envelope_errors(tmp_path: Path) -> None:
+    spec = _sample_spec()
+    req = CodingRequest(
+        run_id="run-011",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+
+    def error_status_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {"status": "ERROR", "error": "INVALID_ARGUMENT: schema mismatch"}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    runner_err = AntigravityRunner(agy_bin="agy", runner_fn=error_status_runner)
+    with pytest.raises(RunnerExecutionError, match="schema mismatch"):
+        runner_err.run_coding(req, [])
+
+    def nonzero_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="agy crashed")
+
+    runner_fail = AntigravityRunner(agy_bin="agy", runner_fn=nonzero_runner)
+    with pytest.raises(RunnerExecutionError, match="agy crashed"):
+        runner_fail.run_coding(req, [])
