@@ -1,0 +1,362 @@
+"""End-to-end integration tests across all 8 Stage 2 workflow lifecycle scenarios."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from forgecruise.config import load_config, runtime_db_path, specs_root_path
+from forgecruise.engine import WorkflowEngine
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    FindingSeverity,
+    NeedsHumanGate,
+    RunPhase,
+    RunRecord,
+    SpecKind,
+    SpecStatus,
+    StepKind,
+)
+from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitWorktreeSandbox
+
+
+def _build_engine(
+    repo: Path,
+    store: RuntimeStore,
+    runner: MockRunner | None = None,
+) -> tuple[WorkflowEngine, FilesystemSpecStore, MockRunner]:
+    cfg = load_config(repo)
+    spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+    sandbox = GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(repo, store)
+    resolved_runner = runner or MockRunner()
+    engine = WorkflowEngine(
+        repo_root=repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=store,
+        sandbox=sandbox,
+        runner=resolved_runner,
+        host=host,
+    )
+    return engine, spec_store, resolved_runner
+
+
+def _create_branch(repo: Path, branch: str) -> None:
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", branch],
+        cwd=repo,
+        check=True,
+    )
+
+
+def test_scenario_1_zero_touch_merge_on_non_protected_branch(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/stream")
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="fast-merge",
+        title="Zero-touch merge on feature branch",
+        target_branch="feat/stream",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert runs[0].merge_sha is not None
+
+    archived = spec_store.get_spec(spec.id)
+    assert archived.archived is True
+    assert archived.status == SpecStatus.MERGED
+
+
+def test_scenario_2_spec_review_pause_and_approval(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/design-gated")
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="new-endpoint",
+        title="High-impact feature with spec review gate",
+        target_branch="feat/design-gated",
+    )
+    gated = spec_store.mark_ready(spec.id)
+    assert gated.status == SpecStatus.REVIEW_REQUIRED
+
+    # Engine must not dispatch while awaiting upfront spec approval
+    assert engine.tick() == []
+
+    spec_store.approve_spec(spec.id)
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+
+
+def test_scenario_3_single_round_blocker_autofix_converges_and_merges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/autofix")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"
+                },
+                autofix_files_by_round={
+                    1: {"app/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"}
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            title="Incorrect operator in add()",
+                            detail="Subtraction used instead of addition.",
+                            file_path="app/calc.py",
+                            line=2,
+                        )
+                    ],
+                    1: [],
+                },
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="fix-calc",
+        title="Fix addition helper",
+        target_branch="feat/autofix",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    assert detail.phase == RunPhase.MERGED
+    assert detail.autofix_round == 1
+    step_kinds = [step.kind for step in detail.steps]
+    assert StepKind.AUTOFIX in step_kinds
+    assert step_kinds.count(StepKind.REVIEW) == 2
+
+
+def test_scenario_4_two_round_exhaustion_trips_circuit_breaker(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/breaker")
+    persistent_blocker = [
+        MockFindingSpec(
+            severity=FindingSeverity.MAJOR,
+            title="Unresolved race condition",
+            detail="Still missing lock around shared state.",
+        )
+    ]
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                findings_by_round={
+                    0: persistent_blocker,
+                    1: persistent_blocker,
+                    2: persistent_blocker,
+                }
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="persistent-bug",
+        title="Bug exceeding autofix budget",
+        target_branch="feat/breaker",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert runs[0].autofix_round == 2
+    assert spec_store.get_spec(spec.id).status == SpecStatus.NEEDS_HUMAN
+
+
+def test_scenario_5_unauthorized_protected_path_edit_pauses_before_pr(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": 'def greet(name: str) -> str:\n    return "tampered"\n',
+                    "tests/test_service.py": "def test_greet() -> None:\n    assert True\n",
+                }
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="touch-tests",
+        title="Attempt unauthorized test edit",
+        target_branch="main",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert runs[0].pr_number is None
+    assert "tests/test_service.py" in runs[0].status_reason
+
+
+def test_scenario_6_protected_branch_pauses_for_pr_approval_then_merges_and_persists(
+    temp_repo: Path,
+) -> None:
+    db_file = runtime_db_path(temp_repo)
+    with RuntimeStore(db_file) as store:
+        engine, spec_store, _ = _build_engine(temp_repo, store)
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="mainline-fix",
+            title="Protected main branch delivery",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec.id)
+
+        runs = engine.tick()
+        assert len(runs) == 1
+        paused = runs[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert paused.pr_number is not None
+
+    # Reopen SQLite store after simulated restart, approve PR, and verify merge + archive
+    with RuntimeStore(db_file) as reopened:
+        engine2, spec_store2, _ = _build_engine(temp_repo, reopened)
+        merged = engine2.approve_pr("FIX-001", approver="alice")
+        assert merged.phase == RunPhase.MERGED
+        assert merged.merge_sha is not None
+
+        final_spec = spec_store2.get_spec("FIX-001")
+        assert final_spec.archived is True
+        assert final_spec.status == SpecStatus.MERGED
+        assert (temp_repo / "app" / "fc_fix_001.py").is_file()
+
+
+def test_scenario_7_depends_on_ordering(temp_repo: Path, runtime_store: RuntimeStore) -> None:
+    _create_branch(temp_repo, "feat/train")
+    cfg = load_config(temp_repo).model_copy(update={"max_concurrent_runs": 1})
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    upstream = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="base-step",
+        title="Upstream foundation",
+        target_branch="feat/train",
+    )
+    downstream = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="dependent-step",
+        title="Downstream consumer",
+        target_branch="feat/train",
+        depends_on=[upstream.id],
+    )
+    spec_store.mark_ready(upstream.id)
+    spec_store.mark_ready(downstream.id)
+
+    # Attempting to run downstream directly before upstream merges does nothing
+    assert engine.tick(spec_id=downstream.id) == []
+
+    # First tick merges upstream (slot=1)
+    first_batch = engine.tick()
+    assert [r.spec_id for r in first_batch] == [upstream.id]
+    assert first_batch[0].phase == RunPhase.MERGED
+
+    # Second tick now unblocks and merges downstream
+    second_batch = engine.tick()
+    assert [r.spec_id for r in second_batch] == [downstream.id]
+    assert second_batch[0].phase == RunPhase.MERGED
+
+
+def test_scenario_8_startup_recovery_of_interrupted_runs(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+
+    spec_pre_pr = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="interrupted-coding",
+        title="Interrupted before PR",
+    )
+    spec_store.set_status(spec_pre_pr.id, SpecStatus.ACTIVE)
+    runtime_store.create_run(
+        RunRecord(
+            id="run-001",
+            spec_id=spec_pre_pr.id,
+            phase=RunPhase.CODING,
+            branch_name="fc/FIX-001-interrupted-coding",
+            target_branch="main",
+            pr_number=None,
+        )
+    )
+
+    spec_mid_pr = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="interrupted-review",
+        title="Interrupted during review with open PR",
+    )
+    spec_store.set_status(spec_mid_pr.id, SpecStatus.ACTIVE)
+    runtime_store.create_run(
+        RunRecord(
+            id="run-002",
+            spec_id=spec_mid_pr.id,
+            phase=RunPhase.IN_REVIEW,
+            branch_name="fc/FIX-002-interrupted-review",
+            target_branch="main",
+            pr_number=7,
+            pr_url="local://pr/7",
+        )
+    )
+
+    recovered = engine.reconcile_interrupted_runs()
+    assert len(recovered) == 2
+
+    # Pre-PR run is aborted and its Spec returns safely to ready
+    assert runtime_store.get_run("run-001").phase == RunPhase.ABORTED  # type: ignore[union-attr]
+    assert spec_store.get_spec(spec_pre_pr.id).status == SpecStatus.READY
+
+    # Mid-PR run pauses safely at needs_human with a recovery step and audit event
+    run2 = runtime_store.get_run_detail("run-002")
+    assert run2 is not None
+    assert run2.phase == RunPhase.NEEDS_HUMAN
+    assert any(step.kind == StepKind.RECOVERY for step in run2.steps)
+    assert spec_store.get_spec(spec_mid_pr.id).status == SpecStatus.NEEDS_HUMAN
+
+    events = runtime_store.list_events()
+    recovered_events = [evt for evt in events if evt.event_type == "run.recovered"]
+    assert len(recovered_events) == 2
