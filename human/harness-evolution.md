@@ -1,0 +1,88 @@
+# Harness 自演进详解：遥测诊断、只读建议与经验隔离闭环
+
+在长时间运行自主研发引擎的过程中，最大的痛点不是“单次任务失败”，而是**同类错误在不同任务间反复重演**（例如每次改动后端响应模型都忘记同步前端 OpenAPI 类型，导致验证阶段反复触发一轮 Auto-Fix）。
+
+ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../forgecruise/harness/)）围绕**“可观测诊断 → 只读建议 → 人工策展落盘 → 认识论隔离注入”**构建了一套可审计、无失控风险的演进闭环。
+
+---
+
+## 一、核心遥测指标（Telemetry）
+
+`forgecruise harness report` 与 Web 控制台 `Harness` 视图实时计算以下指标：
+
+1. **吞吐与结果分布**：`total_runs`（总运行次数）、`merged_runs`（已合入）、`needs_human_runs`（等待人工介入）、`aborted_runs`（已中止）。
+2. **一次审查通过率（`first_pass_review_rate`）**：首轮（Round 0）独立代码审查即达到 `0 Blocker / 0 Major` 的运行占比。该指标直接反映编码 Agent 结合现有仓内经验后的首发质量。
+3. **平均自动修复轮次（`avg_autofix_rounds`）**：每次运行消耗的平均修复迭代次数。当经验库有效命中高频踩坑点时，该均值应随时间稳步下降。
+4. **人工介入率（`human_intervention_rate`）**：触发四个 `Needs You` 门控的运行比例，用于衡量自主边界设置的合理度。
+5. **分阶段耗时分位数（`P50` / `P95`）**：分别统计 `coding_ms`、`review_ms`、`autofix_ms` 与 `verify_ms`，快速识别拖慢反馈闭环的慢测试瓶颈。
+
+---
+
+## 二、失败聚类与只读改进建议（Read-Only Advisor）
+
+`forgecruise harness diagnose` 会对历史运行和审查发现进行确定性聚类：
+
+- **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录的契约，提示工程师收紧需求描述或显式配置 `authorized_protected_paths`；
+- **熔断未收敛簇（`gate:verify_exhausted` / `gate:circuit_breaker_tripped`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
+- **高频阻塞审查簇（`review:<category>`）**：当同一类别（如 `security`、`correctness`）阻塞级问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`；
+- **慢验证告警（`latency`）**：当 `verify_cmd` 的 `P95 >= 5000ms` 时，建议在具体契约头部设置模块级定向 `verify_cmd` 加速修复验证循环。
+
+> **安全边界：为什么 Harness 绝不自动改配置或自己发代码 PR？**
+> 自动修改运行策略或自发提交修复 PR 极易引发反馈震荡与权限逃逸。ForgeCruise 坚持让 Harness 扮演**高信噪比只读顾问**——每条 `Suggestion` 都附带确凿证据与可一键复制的 CLI 命令，最终是否采纳始终由工程师拍板。
+
+---
+
+## 三、仓内版本化经验库（`specs/lessons/<LES-ID>.yaml`）
+
+每一条经验都是存储在 Git 仓库中的标准 YAML 文件，随代码一同接受版本管理与 Code Review：
+
+```yaml
+id: LES-001
+title: Keep FastAPI routes strictly read-only and regenerate OpenAPI schema
+status: active          # candidate | active | archived
+applies_to_kinds:
+  - feat
+  - fix
+  - refactor
+  - perf
+path_globs:
+  - forgecruise/api/**
+  - web/src/api/**
+cue: Changing Pydantic response models or FastAPI route signatures
+guidance: Expose GET and SSE endpoints only, and regenerate web/src/api/schema.d.ts in the same change.
+counterexample: Updating models.py without regenerating schema.d.ts breaks frontend typechecking.
+source_run_id: run-001
+created_at: "2026-12-21T00:00:00Z"
+```
+
+### 三态演进生命周期
+
+1. **提炼候选（`candidate`）**：
+   当某次运行经历了 Auto-Fix 才收敛时，执行 `forgecruise lesson distill --run run-001`，系统自动从首轮阻塞审查意见或失败验证输出中提取结构化草稿，保存为 `status: candidate`。**候选态经验绝不会被自动注入任何后续运行。**
+2. **人工审校与激活（`active`）**：
+   工程师检查并润色 YAML 中的触发线索（`cue`）、正向指引（`guidance`）与反例（`counterexample`），执行 `forgecruise lesson activate LES-001`。此后，凡是 `kind` 与 `allowed_paths` 匹配该规则的任务，在初始编码与自动修复阶段都会自动加载该经验。
+3. **归档退役（`archived`）**：
+   当某条经验已被静态 Linter 或类型系统彻底固化（不再需要占用提示词上下文）时，执行 `forgecruise lesson archive LES-001` 将其退役归档，保留历史溯源。
+
+---
+
+## 四、认识论隔离（Epistemic Isolation）：守住独立审查的客观性
+
+为什么不能把激活的 `Lessons` 同时塞给独立审查员（Independent Reviewer）？
+
+假设某条人为编写的 `Lesson` 表述不够严密（例如“在内部辅助函数中可跳过空值检查”）。如果编码 Agent 与审查 Agent 同时注入了这条规则，两者就会在相同的提示词先验下达成“错误共识”，导致潜在缺陷毫无阻碍地滑入主干分支。
+
+因此 ForgeCruise 从架构构造上强制实施**单向注入与审查隔离**：
+
+```mermaid
+flowchart LR
+    YAML["specs/lessons/*.yaml (status: active)"] --> Injector["LessonInjector.select_for_coding()"]
+    Injector -->|"注入匹配经验"| Coding["AgentRunner.run_coding (初始编码 & Auto-Fix)"]
+    SpecOnly["Spec 契约 + Git Unified Diff"] --> Reviewer["AgentRunner.run_review (只读独立审查)"]
+    Injector -.->|"签名级物理阻断 (0 经验参数)"| Reviewer
+```
+
+- `AgentRunner.run_coding(request, lessons)` 显式接收匹配的激活经验列表；
+- `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，让“独立审查零污染”在测试断言与 Web 控制台中随时可验证。
+
+您也可以直接双击打开同目录下的 [`showcase.html`](showcase.html)，在第四个交互模块中动态体验完整的遥测诊断与经验隔离流转。
