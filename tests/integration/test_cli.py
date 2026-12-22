@@ -690,9 +690,11 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         _build_runner,
         _build_sandbox,
     )
-    from forgecruise.config import ReviewPolicyConfig, resolve_workspace
+    from forgecruise.config import HostAuthConfig, ReviewPolicyConfig, resolve_workspace
     from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.hosts.bitbucket import BitbucketAdapter
     from forgecruise.hosts.github import GitHubCLIAdapter
+    from forgecruise.hosts.gitlab import GitLabAdapter
     from forgecruise.hosts.local import LocalGitAdapter
     from forgecruise.runners.antigravity import AntigravityRunner
     from forgecruise.runners.codex import CodexRunner
@@ -737,11 +739,44 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         )
         assert isinstance(_build_host(gh_ctx, store), GitHubCLIAdapter)
 
-        unsupported_ctx = ctx.model_copy(
-            update={"config": ctx.config.model_copy(update={"host": HostKind.GITLAB})}
+        gl_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "host": HostKind.GITLAB,
+                        "host_auth": HostAuthConfig(
+                            provider="gitlab",
+                            namespace="org",
+                            repo_slug="app",
+                            token_env="GL_BOT_TOKEN",
+                        ),
+                    }
+                )
+            }
         )
-        with pytest.raises(GitHostError, match="not yet implemented"):
-            _build_host(unsupported_ctx, store)
+        gl_host = _build_host(gl_ctx, store)
+        assert isinstance(gl_host, GitLabAdapter)
+
+        bb_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "host": HostKind.BITBUCKET,
+                        "host_auth": HostAuthConfig(
+                            provider="bitbucket",
+                            flavor="server",
+                            api_base_url="https://bitbucket.example.com",
+                            project_key="ENG",
+                            repo_slug="app",
+                            token_env="BB_BOT_TOKEN",
+                        ),
+                    }
+                )
+            }
+        )
+        bb_host = _build_host(bb_ctx, store)
+        assert isinstance(bb_host, BitbucketAdapter)
+        assert bb_host.flavor == "server"
 
         # 2. _build_engine preserves explicit skeptic_verifier_runner wiring
         engine = _build_engine(ctx, spec_store, lesson_store, store)
@@ -1049,3 +1084,168 @@ def test_build_engine_multi_project_handoff_uses_workspace_root(
         assert sync_b.status != "skipped_dirty"
         assert engine_a.handoff_channel.worktree_path == engine_b.handoff_channel.worktree_path
         assert engine_a.handoff_channel.worktree_path.is_dir()
+
+
+def test_cli_doctor_and_host_wiring_for_gitlab_and_bitbucket(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forgecruise.config import HostAuthConfig
+
+    gl_bot_secret = "glpat-doctor-secret-value-12345"
+    gl_human_secret = "glpat-doctor-human-value-67890"
+    bb_bot_secret = "BBDC-doctor-secret-value-54321"
+
+    # 1. GitLab config with token_env + human_token_env
+    gl_repo = git_repo_factory(tmp_path / "gl-doctor-repo")
+    save_config(
+        gl_repo,
+        ProjectConfig(
+            project_name="gl-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.GITLAB,
+            host_auth=HostAuthConfig(
+                provider="gitlab",
+                api_base_url="https://gitlab.example.com",
+                namespace="eng",
+                repo_slug="gl-demo",
+                bot_name="fc-gitlab-bot",
+                bot_email="fc-gitlab-bot@example.com",
+                token_env="TEST_GL_BOT_TOKEN",
+                human_token_env="TEST_GL_HUMAN_TOKEN",
+            ),
+        ),
+    )
+
+    monkeypatch.delenv("TEST_GL_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TEST_GL_HUMAN_TOKEN", raising=False)
+
+    # Missing Bot token -> doctor exits 1 with clear error
+    gl_missing = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo), "--json"])
+    assert gl_missing.exit_code == 1
+    gl_missing_data = json.loads(gl_missing.stdout)
+    assert gl_missing_data["ok"] is False
+    assert gl_missing_data["host"] == "gitlab"
+    assert gl_missing_data["host_auth_configured"] is True
+    assert gl_missing_data["host_auth_token_ok"] is False
+    assert gl_missing_data["host_auth_token_source"] == "env:TEST_GL_BOT_TOKEN"
+    assert gl_missing_data["host_auth_error"] is not None
+
+    # Present Bot & Human tokens -> doctor passes in JSON and table modes without secrets
+    monkeypatch.setenv("TEST_GL_BOT_TOKEN", gl_bot_secret)
+    monkeypatch.setenv("TEST_GL_HUMAN_TOKEN", gl_human_secret)
+
+    gl_ok_json = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo), "--json"])
+    assert gl_ok_json.exit_code == 0, gl_ok_json.stdout
+    assert gl_bot_secret not in gl_ok_json.stdout
+    assert gl_human_secret not in gl_ok_json.stdout
+    gl_data = json.loads(gl_ok_json.stdout)
+    assert gl_data["ok"] is True
+    assert gl_data["host_auth_provider"] == "gitlab"
+    assert gl_data["host_auth_token_ok"] is True
+    assert gl_data["host_auth_token_source"] == "env:TEST_GL_BOT_TOKEN"
+    assert gl_data["host_auth_human_token_ok"] is True
+    assert gl_data["host_auth_human_token_source"] == "env:TEST_GL_HUMAN_TOKEN"
+
+    gl_ok_table = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo)], env={"COLUMNS": "160"})
+    assert gl_ok_table.exit_code == 0, gl_ok_table.stdout
+    assert "Host Auth" in gl_ok_table.stdout
+    assert "env:TEST_GL_BOT_TOKEN" in gl_ok_table.stdout
+    assert "env:TEST_GL_HUMAN_TOKEN" in gl_ok_table.stdout
+    assert gl_bot_secret not in gl_ok_table.stdout
+    assert gl_human_secret not in gl_ok_table.stdout
+
+    # 2. Bitbucket Server config using token_file
+    bb_token_file = tmp_path / "bb_bot.token"
+    bb_token_file.write_text(f"{bb_bot_secret}\n", encoding="utf-8")
+    bb_repo = git_repo_factory(tmp_path / "bb-doctor-repo")
+    save_config(
+        bb_repo,
+        ProjectConfig(
+            project_name="bb-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.BITBUCKET,
+            host_auth=HostAuthConfig(
+                provider="bitbucket",
+                flavor="server",
+                api_base_url="https://bitbucket.corp.internal",
+                project_key="ENG",
+                repo_slug="bb-demo",
+                token_file=str(bb_token_file),
+            ),
+        ),
+    )
+
+    bb_ok_json = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo), "--json"])
+    assert bb_ok_json.exit_code == 0, bb_ok_json.stdout
+    assert bb_bot_secret not in bb_ok_json.stdout
+    bb_data = json.loads(bb_ok_json.stdout)
+    assert bb_data["ok"] is True
+    assert bb_data["host"] == "bitbucket"
+    assert bb_data["host_auth_provider"] == "bitbucket"
+    assert bb_data["host_auth_flavor"] == "server"
+    assert bb_data["host_auth_token_ok"] is True
+    assert bb_data["host_auth_token_source"] == f"file:{bb_token_file}"
+    assert bb_data["host_auth_human_token_ok"] is False
+
+    bb_ok_table = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo)], env={"COLUMNS": "160"})
+    assert bb_ok_table.exit_code == 0, bb_ok_table.stdout
+    assert "provider=bitbucket, flavor=server" in bb_ok_table.stdout
+    assert bb_bot_secret not in bb_ok_table.stdout
+
+    # 3. Provider mismatch in host_auth fails doctor cleanly
+    save_config(
+        bb_repo,
+        ProjectConfig(
+            project_name="bb-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.BITBUCKET,
+            host_auth=HostAuthConfig(
+                provider="gitlab",
+                token_file=str(bb_token_file),
+            ),
+        ),
+    )
+    bb_mismatch = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo), "--json"])
+    assert bb_mismatch.exit_code == 1
+    mismatch_data = json.loads(bb_mismatch.stdout)
+    assert mismatch_data["ok"] is False
+    assert "does not match" in str(mismatch_data["host_auth_error"])
+
+
+def test_cli_github_token_provider_scoped_to_github_host_only() -> None:
+    from forgecruise.cli.main import _build_github_token_provider
+    from forgecruise.config import GitHubAppConfig, HostAuthConfig
+
+    gh_app = GitHubAppConfig(
+        app_id=12345,
+        installation_id=67890,
+        private_key_path="/tmp/nonexistent.pem",
+    )
+
+    gh_cfg = ProjectConfig(
+        project_name="gh-proj",
+        host=HostKind.GITHUB,
+        github_app=gh_app,
+    )
+    assert _build_github_token_provider(gh_cfg) is not None
+
+    gl_cfg = ProjectConfig(
+        project_name="gl-proj",
+        host=HostKind.GITLAB,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="gitlab", token_env="GL_BOT"),
+    )
+    assert _build_github_token_provider(gl_cfg) is None
+
+    bb_cfg = ProjectConfig(
+        project_name="bb-proj",
+        host=HostKind.BITBUCKET,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="server", token_env="BB_BOT"),
+    )
+    assert _build_github_token_provider(bb_cfg) is None

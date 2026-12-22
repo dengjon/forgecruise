@@ -68,6 +68,7 @@ from forgecruise.harness.lessons import (
     LessonNotFoundError,
     LessonValidationError,
 )
+from forgecruise.hosts.bitbucket import BitbucketAdapter
 from forgecruise.hosts.github import (
     GitHostError,
     GitHubAppTokenProvider,
@@ -75,6 +76,7 @@ from forgecruise.hosts.github import (
     GitHubCLIAdapter,
     decode_private_key_material,
 )
+from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
@@ -213,13 +215,17 @@ def _build_sandbox(
     author_email: str | None = None,
 ) -> WorkspaceSandbox:
     cfg = ctx.config
-    resolved_author_name = author_name or (
-        cfg.github_app.bot_name if cfg.github_app else "ForgeCruise Agent"
+    resolved_author_name = (
+        author_name
+        or (cfg.github_app.bot_name if cfg.github_app else None)
+        or (cfg.host_auth.bot_name if cfg.host_auth and cfg.host_auth.bot_name else None)
+        or "ForgeCruise Agent"
     )
-    resolved_author_email = author_email or (
-        cfg.github_app.bot_email
-        if cfg.github_app and cfg.github_app.bot_email
-        else "agent@forgecruise.local"
+    resolved_author_email = (
+        author_email
+        or (cfg.github_app.bot_email if cfg.github_app and cfg.github_app.bot_email else None)
+        or (cfg.host_auth.bot_email if cfg.host_auth and cfg.host_auth.bot_email else None)
+        or "agent@forgecruise.local"
     )
     return GitWorktreeSandbox(
         ctx.target_repo,
@@ -255,6 +261,12 @@ def _build_runner(
     return MockRunner()
 
 
+def _build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | None:
+    if cfg.host == HostKind.GITHUB and cfg.github_app:
+        return GitHubAppTokenProvider(cfg.github_app)
+    return None
+
+
 def _build_host(
     ctx: WorkspaceContext,
     store: RuntimeStore,
@@ -264,11 +276,21 @@ def _build_host(
     cfg = ctx.config
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
-            token_provider
-            if token_provider is not None
-            else (GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None)
+            token_provider if token_provider is not None else _build_github_token_provider(cfg)
         )
         return GitHubCLIAdapter(ctx.target_repo, token_provider=resolved_provider)
+    if cfg.host == HostKind.GITLAB:
+        return GitLabAdapter(
+            ctx.target_repo,
+            host_auth=cfg.host_auth,
+            repo_url=cfg.repo_url,
+        )
+    if cfg.host == HostKind.BITBUCKET:
+        return BitbucketAdapter(
+            ctx.target_repo,
+            host_auth=cfg.host_auth,
+            repo_url=cfg.repo_url,
+        )
     if cfg.host == HostKind.LOCAL:
         return LocalGitAdapter(ctx.target_repo, store)
     raise GitHostError(
@@ -285,10 +307,10 @@ def _build_engine(
     ensure_repo: bool = False,
 ) -> WorkflowEngine:
     cfg = ctx.config
-    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
+    token_provider = _build_github_token_provider(cfg)
 
     if ensure_repo and ctx.is_managed_checkout:
-        RepoManager(token_provider=token_provider).ensure_ready(
+        RepoManager(token_provider=token_provider, host_auth=cfg.host_auth).ensure_ready(
             ctx,
             fetch=True,
             run_setup=False,
@@ -731,6 +753,45 @@ def cmd_doctor(
     if cfg and cfg.host == HostKind.GITHUB:
         host_bin_ok = gh_bin is not None
 
+    host_auth_configured = bool(cfg and cfg.host_auth is not None)
+    host_auth_provider: str | None = cfg.host_auth.provider if (cfg and cfg.host_auth) else None
+    host_auth_flavor: str | None = cfg.host_auth.flavor if (cfg and cfg.host_auth) else None
+    host_auth_token_ok = True
+    host_auth_token_source: str | None = None
+    host_auth_human_token_ok = False
+    host_auth_human_token_source: str | None = None
+    host_auth_error: str | None = None
+    host_auth_ok = True
+    if cfg and cfg.host_auth is not None:
+        host_auth_token_ok, host_auth_token_source = cfg.host_auth.token_source_status()
+        host_auth_human_token_ok, host_auth_human_token_source = (
+            cfg.host_auth.human_token_source_status()
+        )
+
+    if cfg and cfg.host in {HostKind.GITLAB, HostKind.BITBUCKET}:
+        if cfg.host_auth is None:
+            host_auth_ok = False
+            host_auth_token_ok = False
+            host_auth_token_source = "unconfigured"
+            host_auth_error = f"`host_auth` must be configured when host={cfg.host.value!r}"
+        elif cfg.host_auth.provider != cfg.host.value:
+            host_auth_ok = False
+            host_auth_error = (
+                f"`host_auth.provider` ({cfg.host_auth.provider!r}) does not match "
+                f"`host` ({cfg.host.value!r})"
+            )
+        elif not host_auth_token_ok:
+            host_auth_ok = False
+            host_auth_error = f"Bot token unavailable ({host_auth_token_source})"
+        elif (
+            cfg.host == HostKind.BITBUCKET
+            and cfg.host_auth.flavor == "server"
+            and not cfg.host_auth.api_base_url
+            and not cfg.repo_url
+        ):
+            host_auth_ok = False
+            host_auth_error = "Bitbucket Server requires `host_auth.api_base_url` or `repo_url`"
+
     github_app_verified: bool | None = None
     github_app_verify_error: str | None = None
     verification: GitHubAppVerification | None = None
@@ -762,6 +823,7 @@ def cmd_doctor(
         and engine_version_ok
         and runner_bin_ok
         and host_bin_ok
+        and host_auth_ok
         and github_app_key_ok
         and openssl_ok
         and (github_app_verified is not False)
@@ -792,6 +854,14 @@ def cmd_doctor(
         "github_app_repositories": verification.repositories if verification else None,
         "github_app_permissions": verification.permissions if verification else None,
         "github_app_verify_error": github_app_verify_error,
+        "host_auth_configured": host_auth_configured,
+        "host_auth_provider": host_auth_provider,
+        "host_auth_flavor": host_auth_flavor,
+        "host_auth_token_ok": host_auth_token_ok,
+        "host_auth_token_source": host_auth_token_source,
+        "host_auth_human_token_ok": host_auth_human_token_ok,
+        "host_auth_human_token_source": host_auth_human_token_source,
+        "host_auth_error": host_auth_error,
         "config_valid": config_ok,
         "config_error": config_error or None,
         "runner": cfg.runner.value if cfg else None,
@@ -840,6 +910,25 @@ def cmd_doctor(
                 else f"FAIL (missing key: {github_app_key_source})"
             )
             table.add_row("GitHub App Auth", app_status)
+        if cfg and (cfg.host in {HostKind.GITLAB, HostKind.BITBUCKET} or cfg.host_auth is not None):
+            flavor_note = f", flavor={host_auth_flavor}" if host_auth_flavor else ""
+            if host_auth_ok:
+                auth_status = (
+                    f"OK (provider={host_auth_provider}{flavor_note}, "
+                    f"bot_token={host_auth_token_source})"
+                )
+            else:
+                auth_status = (
+                    f"FAIL ({rich_escape(host_auth_error or str(host_auth_token_source))})"
+                )
+            table.add_row("Host Auth", auth_status)
+            if host_auth_human_token_ok:
+                human_status = f"Available ({host_auth_human_token_source})"
+            elif cfg.host_auth and cfg.host_auth.human_token_env:
+                human_status = f"Optional (unset: {host_auth_human_token_source})"
+            else:
+                human_status = "Optional (unconfigured)"
+            table.add_row("Human Approval Token", human_status)
         if verify_bot:
             if github_app_verified and verification is not None:
                 repos = ", ".join(verification.repositories) or "(none)"
@@ -1180,13 +1269,11 @@ def cmd_project_add(
 
     sync_info: dict[str, Any] | None = None
     if sync:
-        token_provider = (
-            GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
-        )
+        token_provider = _build_github_token_provider(ctx.config)
         try:
-            sync_res = RepoManager(token_provider=token_provider).ensure_ready(
-                ctx, fetch=True, run_setup=True
-            )
+            sync_res = RepoManager(
+                token_provider=token_provider, host_auth=ctx.config.host_auth
+            ).ensure_ready(ctx, fetch=True, run_setup=True)
             sync_info = {
                 "action": sync_res.action,
                 "repo_path": str(sync_res.repo_path),
@@ -1237,11 +1324,11 @@ def cmd_project_sync(
         _fail(str(exc), json_mode=json_mode, exit_code=2)
         return
 
-    token_provider = (
-        GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
-    )
+    token_provider = _build_github_token_provider(ctx.config)
     try:
-        res = RepoManager(token_provider=token_provider).ensure_ready(
+        res = RepoManager(
+            token_provider=token_provider, host_auth=ctx.config.host_auth
+        ).ensure_ready(
             ctx,
             fetch=not no_fetch,
             run_setup=not skip_setup,
@@ -1933,8 +2020,8 @@ def cmd_run_daemon(
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
 
-    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
-    repo_manager = RepoManager(token_provider=token_provider)
+    token_provider = _build_github_token_provider(cfg)
+    repo_manager = RepoManager(token_provider=token_provider, host_auth=cfg.host_auth)
 
     try:
         with RuntimeStore(ctx.runtime_db) as store:
