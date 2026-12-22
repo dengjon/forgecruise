@@ -75,3 +75,34 @@ Describe the problem and intended engineering outcome concisely.
 4. **Pre-PR Path Verification**: `GitWorktreeSandbox.check_path_boundaries` inspects committed, staged, unstaged, and untracked files before committing or pushing.
 5. **Independent Review & Bounded Auto-Fix**: `AgentRunner.run_review` evaluates the unified diff in read-only mode with zero lessons injected. Any `Blocker` or `Major` finding triggers up to `max_autofix_rounds` repair cycles.
 6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
+
+## Integrating with Orca & Interactive ADEs
+
+ForgeCruise supports two complementary ADE workflows while keeping the Python control plane as the sole source of truth:
+
+### Approach A: Hybrid Orca Backend (Recommended for Autonomous Local Dispatch)
+
+Configure `.forgecruise/local.yaml` on an engineer workstation with `sandbox: orca`, `runner: orca`, and a decoupled headless `review_runner: antigravity` (or `codex`):
+
+- ForgeCruise creates background Orca-tracked worktrees and drives Coding plus Auto-Fix rounds inside one continuous visible Orca chat session (`session_ref`), so engineers can inspect live progress or take over immediately if `circuit_breaker_tripped` fires.
+- Status transitions (`in-progress`, `in-review`, `completed`), cross-platform PR/MR links (GitHub, GitLab, Bitbucket via `orca reference add`), and `--unread` sidebar attention badges on `Needs You` gates project automatically to Orca without ever stealing window focus (`orca open` is never invoked).
+- Independent Review runs in headless OS-sandboxed mode with zero lessons injected (or, when `review_runner` is omitted with `runner: orca`, in an isolated fresh Orca session guarded by read-only worktree snapshot assertions).
+
+### Approach B: ADE-Agnostic Atomic CLI Primitives & Zero-Token Automations
+
+Interactive sessions in Orca, Cursor, Claude Code, or Codex can drive individual control-plane stages deterministically with `--json`:
+
+1. `forgecruise spec claim <ID> [--ade-provider orca --workspace-ref <ref> --session-ref <id>] --json` — validates readiness & `depends_on`, claims in `fc/state` when `handoff_mode: git_state`, and returns the contract, `spec_sha`, branch name, and active scoped lessons.
+2. `forgecruise check paths <ID> --worktree <path> --json` — deterministic path-boundary guard (`0` clean, `1` violation).
+3. `forgecruise verify <ID> --worktree <path> [--stage dispatch|converge] --json` — sanitized `verify_cmd` execution (`0` pass, `1` fail).
+4. `forgecruise review <ID> --worktree <path> [--runner antigravity|codex] --json` — zero-lessons independent review with read-only worktree enforcement (`0` pass, `1` blocking findings).
+5. `forgecruise pr handoff <ID> --worktree <path> --json` — verifies path boundaries before commit, pushes/opens the Bot PR, and publishes `ready_for_converge` to `fc/state` (or publishes a `path_boundary_violation` failure envelope without committing unauthorized files).
+
+For scheduled Orca Automations, pair `--precheck` with `forgecruise run precheck` so idle ticks spend zero LLM tokens:
+
+```bash
+orca-ide automations create \
+  --name forgecruise-dispatch \
+  --precheck "forgecruise run precheck --role dispatch --owner me --all-projects" \
+  --command "forgecruise run once --role dispatch --owner me --all-projects"
+```

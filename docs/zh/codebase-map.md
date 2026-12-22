@@ -10,7 +10,7 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 
 | 模块路径 | 核心类 / 函数 | 职责边界与关键不变量 |
 | --- | --- | --- |
-| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `WorkspaceContext`, `resolve_workspace` | 统一解析单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml` 及环境变量覆盖，支持 `FORGECRUISE_WORKSPACE` + `git remote origin` 自动反查。 |
+| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `OrcaConfig`, `SandboxKind`, `WorkspaceContext`, `resolve_workspace` | 统一解析单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml`（含 `sandbox`、`review_runner`、`orca` 与环境变量 `FORGECRUISE_SANDBOX` / `FORGECRUISE_REVIEW_RUNNER` 覆盖），支持 `FORGECRUISE_WORKSPACE` + `git remote origin` 自动反查。 |
 | [`forgecruise/repos.py`](../../forgecruise/repos.py) | `RepoManager`, `RepoSyncResult` | 管理多项目模式下的隔离托管克隆（`.forgecruise/state/repos/<id>`）、远端同步与语言无关的 `setup_cmd` 初始化。 |
 | [`forgecruise/workspace_daemon.py`](../../forgecruise/workspace_daemon.py) | `WorkspaceDaemon`, `WorkspaceTickResult`, `build_project_engine` | 多项目工作区守护进程：按周期单次同步控制面 `main` 与 `fc/state`，以隔离 `RuntimeStore`/worktree 驱动全工作区项目，统一执行全局与单项目并发上限、错误隔离，并暴露无副作用的 `inspect_pending_work(...)`。 |
 | [`forgecruise/handoff.py`](../../forgecruise/handoff.py) | `GitStateChannel`, `ControlPlaneSyncer` | 基于孤儿分支 `fc/state` 的跨平台交接通道与控制面同步器，通过 `git push` 乐观并发锁实现原子认领，并向共享控制台上报远端本机 Dispatch 状态与失败摘录。 |
@@ -21,10 +21,11 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 与 `local_commit_statuses` 表及异步 SSE 广播队列。 |
 | [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | Dispatch 内循环与 Converge 外循环双状态机、进展感知超时续跑（`coding_timeout_sec`/`review_timeout_sec`/`max_coding_continuations`）、Promotion Spec 集成流转、启动期中断任务对账恢复与契约防篡改守卫。 |
 | [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner`, `AntigravityRunner` | 零算力离线确定性剧本执行器（`mock.py`）、`codex exec --json` 适配器（`codex.py`）与 Antigravity CLI 适配器（`antigravity.py`）。 |
+| [`forgecruise/ade/orca.py`](../../forgecruise/ade/orca.py) | `resolve_orca_cli_bin`, `OrcaCLIClient`, `OrcaWorktreeSandbox`, `OrcaAgentRunner` | 可选 Orca ADE 集成后端：Linux 安全二进制解析（规避 `/usr/bin/orca`）、零焦点抢占后台 worktree 与 `--unread` 状态投影、跨平台 PR/MR 链接挂载，以及支持对话续跑与独立隔离审查会话的 `AgentRunner`。 |
 | [`forgecruise/hosts/`](../../forgecruise/hosts/) | `LocalGitAdapter`, `GitHubCLIAdapter`, `GitLabAdapter`, `BitbucketAdapter` | 离线本地双树合并器（`local.py`）、GitHub `gh pr` + GitHub App 适配器（`github.py`）、GitLab REST 适配器（`gitlab.py`）与 Bitbucket Cloud/Server 适配器（`bitbucket.py`）。 |
 | [`forgecruise/harness/`](../../forgecruise/harness/) | `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合、失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
 | [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_workspace_app`, `create_demo_workspace` | 严格只读的 `/api/*` REST 接口（含 `GET /api/projects` 与 `?project=`/`?owner=` 筛选）、跨项目聚合 WAL + `fc/state` 的 `/api/events` SSE 实时流、`web/dist` 静态托管与一键演示工作区工厂。 |
-| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口（含 `run once/daemon --all-projects`、`spec retarget/promote` 与多项目 `serve`），所有子命令均支持 `--json` 输出与确定性退出码。 |
+| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口（含 `run once/daemon/precheck --all-projects`、`spec retarget/promote/claim`、原子原语 `check paths`/`verify`/`review`/`pr handoff`、Orca `doctor` 健康检查与多项目 `serve`），所有子命令均支持 `--json` 输出与确定性退出码。 |
 
 ### 2. 三视图只读 Web 工程控制台（`web/`）
 

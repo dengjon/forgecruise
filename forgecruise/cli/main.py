@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,6 +26,13 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from forgecruise import __version__
+from forgecruise.ade.orca import (
+    OrcaAgentRunner,
+    OrcaCLIClient,
+    OrcaCLIError,
+    OrcaWorktreeSandbox,
+    resolve_orca_cli_bin,
+)
 from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
 from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
@@ -36,8 +45,10 @@ from forgecruise.config import (
     HandoffMode,
     HostKind,
     LocalOverridesConfig,
+    OrcaConfig,
     ProjectConfig,
     RunnerKind,
+    SandboxKind,
     WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
@@ -61,8 +72,13 @@ from forgecruise.config import (
     validate_project_id,
     workspace_config_path,
 )
-from forgecruise.engine import WorkflowEngine
-from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
+from forgecruise.engine import PathBoundaryViolationError, WorkflowEngine
+from forgecruise.handoff import (
+    ClaimConflictError,
+    ControlPlaneSyncer,
+    GitStateChannel,
+    HandoffError,
+)
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -83,15 +99,21 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
     DispatchMode,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     LessonStatus,
     MergeStrategy,
+    NeedsHumanGate,
     SpecKind,
     SpecStatus,
+    compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
 from forgecruise.repos import RepoManager
+from forgecruise.review import ReadOnlyReviewViolationError
 from forgecruise.runners.antigravity import AntigravityRunner
-from forgecruise.runners.codex import CodexRunner
+from forgecruise.runners.codex import CodexRunner, RunnerExecutionError
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore
@@ -113,6 +135,10 @@ project_app = typer.Typer(
     no_args_is_help=True,
 )
 spec_app = typer.Typer(help="Author and govern unified Spec contracts.", no_args_is_help=True)
+check_app = typer.Typer(
+    help="Run deterministic control-plane guard checks against a worktree.",
+    no_args_is_help=True,
+)
 run_app = typer.Typer(help="Drive autonomous orchestration runs.", no_args_is_help=True)
 pr_app = typer.Typer(help="Approve Pull Requests clearing human gates.", no_args_is_help=True)
 harness_app = typer.Typer(
@@ -131,6 +157,7 @@ bot_app = typer.Typer(
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(project_app, name="project")
 app.add_typer(spec_app, name="spec")
+app.add_typer(check_app, name="check")
 app.add_typer(run_app, name="run")
 app.add_typer(pr_app, name="pr")
 app.add_typer(harness_app, name="harness")
@@ -211,6 +238,13 @@ def _load_workspace(
     return ctx, spec_store, lesson_store
 
 
+class VerifyStage(StrEnum):
+    """Execution stage selector for `forgecruise verify`."""
+
+    DISPATCH = "dispatch"
+    CONVERGE = "converge"
+
+
 def _build_sandbox(
     ctx: WorkspaceContext,
     *,
@@ -230,6 +264,19 @@ def _build_sandbox(
         or (cfg.host_auth.bot_email if cfg.host_auth and cfg.host_auth.bot_email else None)
         or "agent@forgecruise.local"
     )
+    if cfg.sandbox == SandboxKind.ORCA:
+        return OrcaWorktreeSandbox(
+            ctx.target_repo,
+            protected_paths=cfg.protected_paths,
+            orca_config=cfg.orca,
+            worktrees_root=ctx.worktrees_dir,
+            state_dir=ctx.state_dir,
+            project_id=ctx.project_id,
+            include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+            prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+            author_name=resolved_author_name,
+            author_email=resolved_author_email,
+        )
     return GitWorktreeSandbox(
         ctx.target_repo,
         protected_paths=cfg.protected_paths,
@@ -249,7 +296,16 @@ def _build_runner(
     antigravity_model: str | None = None,
     coding_timeout_sec: int | None = None,
     review_timeout_sec: int | None = None,
+    orca_config: OrcaConfig | None = None,
+    sandbox: WorkspaceSandbox | None = None,
 ) -> AgentRunner:
+    if runner_kind == RunnerKind.ORCA:
+        return OrcaAgentRunner(
+            orca_config=orca_config,
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+            sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
+        )
     if runner_kind == RunnerKind.ANTIGRAVITY:
         return AntigravityRunner(
             model=antigravity_model,
@@ -326,7 +382,31 @@ def _build_engine(
         antigravity_model=cfg.antigravity_model,
         coding_timeout_sec=cfg.coding_timeout_sec,
         review_timeout_sec=cfg.review_timeout_sec,
+        orca_config=cfg.orca,
+        sandbox=sandbox,
     )
+
+    review_runner: AgentRunner | None = None
+    if cfg.review_runner is not None:
+        review_runner = _build_runner(
+            cfg.review_runner,
+            antigravity_model=cfg.review_antigravity_model or cfg.antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+    elif (
+        cfg.review_antigravity_model
+        and cfg.review_antigravity_model != cfg.antigravity_model
+        and cfg.runner == RunnerKind.ANTIGRAVITY
+    ):
+        review_runner = _build_runner(
+            RunnerKind.ANTIGRAVITY,
+            antigravity_model=cfg.review_antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+        )
 
     converge_runner: AgentRunner | None = None
     if cfg.converge_runner is not None:
@@ -335,6 +415,8 @@ def _build_engine(
             antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
         )
     elif (
         cfg.converge_antigravity_model
@@ -358,6 +440,8 @@ def _build_engine(
             ),
             coding_timeout_sec=cfg.coding_timeout_sec,
             review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
         )
     elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
         skeptic_verifier_runner = _build_runner(
@@ -393,6 +477,7 @@ def _build_engine(
         lesson_provider=injector.select_for_coding,
         cli_project_flag=ctx.cli_project_flag,
         skeptic_verifier_runner=skeptic_verifier_runner,
+        review_runner=review_runner,
         converge_runner=converge_runner,
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
@@ -752,6 +837,63 @@ def cmd_doctor(
     elif cfg and cfg.runner == RunnerKind.CODEX:
         runner_bin_ok = codex_bin is not None
 
+    review_runner_bin_ok = True
+    if cfg and cfg.review_runner == RunnerKind.ANTIGRAVITY:
+        review_runner_bin_ok = agy_bin is not None
+    elif cfg and cfg.review_runner == RunnerKind.CODEX:
+        review_runner_bin_ok = codex_bin is not None
+
+    orca_required = bool(
+        cfg
+        and (
+            cfg.sandbox == SandboxKind.ORCA
+            or cfg.runner == RunnerKind.ORCA
+            or cfg.review_runner == RunnerKind.ORCA
+        )
+    )
+    orca_cli_bin: str | None = None
+    orca_available: bool | None = None
+    orca_status_ok: bool | None = None
+    orca_status_payload: dict[str, Any] | None = None
+    orca_error: str | None = None
+    orca_ok = True
+    if orca_required and cfg is not None:
+        orca_cfg = cfg.orca or OrcaConfig()
+        try:
+            orca_cli_bin = resolve_orca_cli_bin(orca_cfg.cli_bin)
+            resolved_path = shutil.which(orca_cli_bin) or (
+                orca_cli_bin if Path(orca_cli_bin).is_file() else None
+            )
+            orca_available = resolved_path is not None
+            if not orca_available:
+                orca_status_ok = False
+                orca_error = f"Orca CLI binary not found: {orca_cli_bin}"
+            else:
+                client = OrcaCLIClient(
+                    cli_bin=orca_cli_bin,
+                    environment=orca_cfg.environment,
+                    max_retries=0,
+                )
+                status_payload = client.status()
+                orca_status_payload = status_payload
+                raw_result = status_payload.get("result")
+                inner: dict[str, Any] = (
+                    raw_result if isinstance(raw_result, dict) else status_payload
+                )
+                raw_app_info = inner.get("app")
+                app_info = raw_app_info if isinstance(raw_app_info, dict) else None
+                if app_info is not None and app_info.get("running") is False:
+                    orca_status_ok = False
+                    orca_error = "Orca runtime reports app.running=false"
+                else:
+                    orca_status_ok = True
+        except OrcaCLIError as exc:
+            if orca_available is None:
+                orca_available = False
+            orca_status_ok = False
+            orca_error = str(exc)
+        orca_ok = bool(orca_available and orca_status_ok)
+
     host_bin_ok = True
     if cfg and cfg.host == HostKind.GITHUB:
         host_bin_ok = gh_bin is not None
@@ -825,6 +967,8 @@ def cmd_doctor(
         and config_ok
         and engine_version_ok
         and runner_bin_ok
+        and review_runner_bin_ok
+        and orca_ok
         and host_bin_ok
         and host_auth_ok
         and github_app_key_ok
@@ -850,6 +994,12 @@ def cmd_doctor(
         "openssl_available": openssl_bin is not None,
         "codex_available": codex_bin is not None,
         "antigravity_available": agy_bin is not None,
+        "orca_required": orca_required,
+        "orca_cli_bin": orca_cli_bin,
+        "orca_available": orca_available,
+        "orca_status_ok": orca_status_ok,
+        "orca_status": orca_status_payload,
+        "orca_error": orca_error,
         "github_app_configured": github_app_configured,
         "github_app_key_ok": github_app_key_ok,
         "github_app_key_source": github_app_key_source,
@@ -867,7 +1017,9 @@ def cmd_doctor(
         "host_auth_error": host_auth_error,
         "config_valid": config_ok,
         "config_error": config_error or None,
+        "sandbox": cfg.sandbox.value if cfg else None,
         "runner": cfg.runner.value if cfg else None,
+        "review_runner": cfg.review_runner.value if (cfg and cfg.review_runner) else None,
         "host": cfg.host.value if cfg else None,
     }
     if json_mode:
@@ -905,6 +1057,19 @@ def cmd_doctor(
         )
         table.add_row("Antigravity CLI (agy)", "Available" if agy_bin else "Optional (not found)")
         table.add_row("Codex CLI (codex)", "Available" if codex_bin else "Optional (not found)")
+        if orca_required:
+            table.add_row(
+                "Orca CLI",
+                f"OK ({rich_escape(str(orca_cli_bin))})"
+                if orca_available
+                else f"FAIL ({rich_escape(str(orca_error or orca_cli_bin))})",
+            )
+            table.add_row(
+                "Orca Runtime Status",
+                "OK"
+                if orca_status_ok
+                else f"FAIL ({rich_escape(str(orca_error or 'unavailable'))})",
+            )
         if cfg and cfg.github_app is not None:
             app_status = (
                 f"OK (app_id={cfg.github_app.app_id}, inst={cfg.github_app.installation_id}, "
@@ -1930,6 +2095,364 @@ def cmd_spec_approve(
         )
 
 
+@spec_app.command("claim")
+def cmd_spec_claim(
+    spec_id: str,
+    ade_provider: Annotated[
+        str | None,
+        typer.Option("--ade-provider", help="Optional ADE provider identifier (e.g. orca)."),
+    ] = None,
+    workspace_ref: Annotated[
+        str | None,
+        typer.Option("--workspace-ref", help="Optional ADE workspace reference."),
+    ] = None,
+    session_ref: Annotated[
+        str | None,
+        typer.Option("--session-ref", help="Optional ADE agent session reference."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Validate readiness & dependencies, claim a Spec in `fc/state`, and return its contract."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except SpecNotFoundError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    if spec.archived or spec.status != SpecStatus.READY:
+        _fail(
+            f"Spec {spec.id} is not claimable (status={spec.status.value}, "
+            f"archived={spec.archived}).",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    if spec.spec_review and not spec.spec_approved:
+        _fail(
+            f"Spec {spec.id} requires upfront spec approval (`spec_approved: true`) before claim.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    all_specs = spec_store.list_specs(include_archived=True)
+    specs_by_id = {item.id: item for item in all_specs}
+    unmet_deps = [
+        dep
+        for dep in spec.depends_on
+        if dep not in specs_by_id or specs_by_id[dep].status != SpecStatus.MERGED
+    ]
+    if unmet_deps:
+        _fail(
+            f"Spec {spec.id} has unmet dependencies: {', '.join(unmet_deps)}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    spec_sha = compute_spec_sha(spec)
+    branch_name = (
+        spec.promote_from
+        if spec.is_promotion and spec.promote_from
+        else f"fc/{spec.id}-{spec.slug}"
+    )
+    lessons = LessonInjector(lesson_store).select_for_coding(spec)
+
+    claimed_envelope: HandoffEnvelope | None = None
+    if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
+        channel = GitStateChannel(
+            ctx.workspace_root,
+            handoff_branch=ctx.config.handoff_branch,
+            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        )
+        envelope = HandoffEnvelope(
+            project_id=ctx.project_id or ctx.config.project_name,
+            spec_id=spec.id,
+            spec_sha=spec_sha,
+            owner=spec.owner,
+            executor_host=ctx.config.resolved_host_id(),
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.CLAIMING,
+            branch_name=branch_name,
+            lessons_used=[lesson.id for lesson in lessons],
+            ade_provider=ade_provider,
+            ade_workspace_ref=workspace_ref,
+            ade_session_ref=session_ref,
+        )
+        try:
+            claimed_envelope = channel.claim_spec(envelope, allow_same_host_reclaim=True)
+        except (ClaimConflictError, HandoffError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+    payload = {
+        "ok": True,
+        "spec_id": spec.id,
+        "spec_sha": spec_sha,
+        "branch_name": branch_name,
+        "target_branch": spec.target_branch,
+        "spec": spec.model_dump(mode="json"),
+        "lessons": [lesson.model_dump(mode="json") for lesson in lessons],
+        "claimed_in_handoff": claimed_envelope is not None,
+        "envelope": claimed_envelope.model_dump(mode="json") if claimed_envelope else None,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        claim_note = " (claimed in fc/state)" if claimed_envelope is not None else ""
+        console.print(
+            f"[green]Claimed {spec.id}[/green]{claim_note} — branch `{branch_name}`, "
+            f"lessons={len(lessons)}, spec_sha=`{spec_sha[:12]}`"
+        )
+
+
+# ----------------------------------------------------------------------
+# ADE-Agnostic Atomic Primitives: `check paths`, `verify`, `review`
+# ----------------------------------------------------------------------
+
+
+@check_app.command("paths")
+def cmd_check_paths(
+    spec_id: str,
+    worktree: Annotated[
+        Path,
+        typer.Option("--worktree", help="Path to the isolated Git worktree to inspect."),
+    ],
+    base_sha: Annotated[
+        str | None,
+        typer.Option("--base-sha", help="Explicit base commit SHA (defaults to merge-base)."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Deterministically verify worktree changes against `allowed_paths` and `protected_paths`."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except SpecNotFoundError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    wt_path = worktree.expanduser().resolve()
+    if not wt_path.is_dir():
+        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
+        return
+
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            boundary = engine.check_worktree_paths(spec, wt_path, base_sha=base_sha)
+    except (WorkspaceError, GitHostError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload = {
+        "ok": boundary.passed,
+        "spec_id": spec.id,
+        "worktree": str(wt_path),
+        **boundary.model_dump(mode="json"),
+    }
+    if json_mode:
+        _emit_json(payload)
+    elif boundary.passed:
+        console.print(
+            f"[green]Path boundaries clean[/green] for [bold]{spec.id}[/bold] "
+            f"({len(boundary.changed_files)} changed file(s))."
+        )
+    else:
+        err_console.print(
+            f"[bold red]Path boundary violation[/bold red] for [bold]{spec.id}[/bold]: "
+            f"{boundary.reason}"
+        )
+
+    if not boundary.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("verify")
+def cmd_verify(
+    spec_id: str,
+    worktree: Annotated[
+        Path,
+        typer.Option("--worktree", help="Path to the isolated Git worktree to verify."),
+    ],
+    stage: Annotated[
+        VerifyStage,
+        typer.Option("--stage", help="Verification stage profile (dispatch or converge)."),
+    ] = VerifyStage.DISPATCH,
+    cmd: Annotated[
+        str | None,
+        typer.Option("--cmd", help="Optional explicit verification command override."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Execute deterministic verification in a sanitized environment inside `--worktree`."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except SpecNotFoundError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    wt_path = worktree.expanduser().resolve()
+    if not wt_path.is_dir():
+        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
+        return
+
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            result = engine.verify_worktree(
+                spec,
+                wt_path,
+                stage=stage.value,
+                verify_cmd=cmd,
+            )
+    except (WorkspaceError, GitHostError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload = {
+        "ok": result.succeeded,
+        "spec_id": spec.id,
+        "stage": stage.value,
+        "worktree": str(wt_path),
+        **result.model_dump(mode="json"),
+    }
+    if json_mode:
+        _emit_json(payload)
+    elif result.succeeded:
+        console.print(
+            f"[green]Verification passed[/green] for [bold]{spec.id}[/bold] "
+            f"(`{result.command}`, {result.duration_ms}ms)."
+        )
+    else:
+        err_console.print(
+            f"[bold red]Verification failed[/bold red] for [bold]{spec.id}[/bold] "
+            f"(exit={result.exit_code}, `{result.command}`)."
+        )
+        if result.combined_output:
+            err_console.print(result.combined_output)
+
+    if not result.succeeded:
+        raise typer.Exit(code=1)
+
+
+@app.command("review")
+def cmd_review(
+    spec_id: str,
+    worktree: Annotated[
+        Path,
+        typer.Option("--worktree", help="Path to the isolated Git worktree to review."),
+    ],
+    base_sha: Annotated[
+        str | None,
+        typer.Option("--base-sha", help="Explicit base commit SHA (defaults to merge-base)."),
+    ] = None,
+    runner: Annotated[
+        RunnerKind | None,
+        typer.Option("--runner", help="Optional reviewer backend override."),
+    ] = None,
+    round_num: Annotated[
+        int,
+        typer.Option("--round", min=0, help="Review round index (default 0)."),
+    ] = 0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Execute epistemically isolated independent review (0 Lessons + read-only worktree)."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except SpecNotFoundError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    wt_path = worktree.expanduser().resolve()
+    if not wt_path.is_dir():
+        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
+        return
+
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            override_runner: AgentRunner | None = None
+            if runner is not None:
+                override_runner = _build_runner(
+                    runner,
+                    antigravity_model=(
+                        ctx.config.review_antigravity_model or ctx.config.antigravity_model
+                    ),
+                    coding_timeout_sec=ctx.config.coding_timeout_sec,
+                    review_timeout_sec=ctx.config.review_timeout_sec,
+                    orca_config=ctx.config.orca,
+                    sandbox=engine.sandbox,
+                )
+            review_res = engine.review_worktree(
+                spec,
+                wt_path,
+                base_sha=base_sha,
+                round_num=round_num,
+                runner=override_runner,
+            )
+    except (
+        WorkspaceError,
+        GitHostError,
+        ReadOnlyReviewViolationError,
+        RunnerExecutionError,
+    ) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload = {
+        "ok": review_res.passed,
+        "passed": review_res.passed,
+        "spec_id": spec.id,
+        "round": round_num,
+        "worktree": str(wt_path),
+        **review_res.model_dump(mode="json"),
+    }
+    if json_mode:
+        _emit_json(payload)
+    elif review_res.passed:
+        console.print(
+            f"[green]Independent review passed[/green] for [bold]{spec.id}[/bold] "
+            f"(round {round_num}, {len(review_res.findings)} finding(s)): {review_res.summary}"
+        )
+    else:
+        blocking = [f for f in review_res.findings if f.severity.blocks_merge]
+        err_console.print(
+            f"[bold red]Independent review blocked[/bold red] for [bold]{spec.id}[/bold] "
+            f"({len(blocking)} blocking finding(s)): {review_res.summary}"
+        )
+        for item in blocking:
+            loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
+            err_console.print(f"- [{item.severity.value.upper()}] {item.title}{loc}: {item.detail}")
+
+    if not review_res.passed:
+        raise typer.Exit(code=1)
+
+
 # ----------------------------------------------------------------------
 # `run` subcommands
 # ----------------------------------------------------------------------
@@ -2007,6 +2530,132 @@ def _resolve_workspace_owner_option(
             return resolved
         return raw_owner
     return None
+
+
+@run_app.command("precheck")
+def cmd_run_precheck(
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Worker role filter (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Probe actionable work across all projects in a multi-project workspace.",
+        ),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Zero-token, side-effect-free readiness probe (exit 0 if actionable work exists, 1 idle)."""
+    if all_projects:
+        if project is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--project`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if repo is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
+        try:
+            daemon = WorkspaceDaemon(ws_root, engine_factory=_build_engine, ensure_repos=False)
+            pending = daemon.inspect_pending_work(
+                worker_role=role,
+                owner_filter=resolved_owner,
+            )
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+        except (WorkspaceError, GitHostError, HandoffError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        actionable = len(pending) > 0
+        payload: dict[str, Any] = {
+            "ok": actionable,
+            "actionable": actionable,
+            "all_projects": True,
+            "workspace_root": str(ws_root),
+            "role": role.value if role is not None else None,
+            "owner": resolved_owner,
+            "count": len(pending),
+            "pending": pending,
+        }
+        if json_mode:
+            _emit_json(payload)
+        elif actionable:
+            console.print(
+                f"[green]Actionable work found[/green] ({len(pending)} item(s) across workspace)."
+            )
+            for item in pending:
+                proj_label = f"[{item.get('project_id')}] " if item.get("project_id") else ""
+                console.print(
+                    f"  - {proj_label}{item.get('spec_id')} ({item.get('action')}, "
+                    f"stage={item.get('stage')})"
+                )
+        else:
+            console.print("[dim]Idle: no actionable Specs found across workspace.[/dim]")
+
+        if not actionable:
+            raise typer.Exit(code=1)
+        return
+
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    resolved_role = role if role is not None else ctx.config.worker_role
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            pending = engine.inspect_pending_work(
+                worker_role=resolved_role,
+                owner_filter=resolved_owner,
+            )
+    except (WorkspaceError, GitHostError, HandoffError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    actionable = len(pending) > 0
+    payload = {
+        "ok": actionable,
+        "actionable": actionable,
+        "all_projects": False,
+        "project_id": ctx.project_id,
+        "role": resolved_role.value,
+        "owner": resolved_owner,
+        "count": len(pending),
+        "pending": pending,
+    }
+    if json_mode:
+        _emit_json(payload)
+    elif actionable:
+        console.print(f"[green]Actionable work found[/green] ({len(pending)} item(s)).")
+        for item in pending:
+            console.print(
+                f"  - {item.get('spec_id')} ({item.get('action')}, stage={item.get('stage')})"
+            )
+    else:
+        console.print("[dim]Idle: no actionable Specs found.[/dim]")
+
+    if not actionable:
+        raise typer.Exit(code=1)
 
 
 @run_app.command("once")
@@ -2498,6 +3147,166 @@ def cmd_pr_approve(
         console.print(
             f"[green]Approved PR for {updated_run.spec_id}[/green]; "
             f"run {updated_run.id} -> [bold]{updated_run.phase.value}[/bold]"
+        )
+
+
+@pr_app.command("handoff")
+def cmd_pr_handoff(
+    spec_id: str,
+    worktree: Annotated[
+        Path,
+        typer.Option("--worktree", help="Path to the isolated Git worktree to hand off."),
+    ],
+    base_sha: Annotated[
+        str | None,
+        typer.Option("--base-sha", help="Explicit base commit SHA (defaults to merge-base)."),
+    ] = None,
+    message: Annotated[
+        str | None,
+        typer.Option("--message", help="Optional commit message override."),
+    ] = None,
+    coding_ms: Annotated[
+        int,
+        typer.Option("--coding-ms", min=0, help="Elapsed coding duration in milliseconds."),
+    ] = 0,
+    review_ms: Annotated[
+        int,
+        typer.Option("--review-ms", min=0, help="Elapsed local review duration in milliseconds."),
+    ] = 0,
+    rounds: Annotated[
+        int,
+        typer.Option("--rounds", min=0, help="Dispatch Auto-Fix rounds completed."),
+    ] = 0,
+    reviewed_head_sha: Annotated[
+        str | None,
+        typer.Option("--reviewed-head-sha", help="Optional HEAD SHA already reviewed locally."),
+    ] = None,
+    ade_provider: Annotated[
+        str | None,
+        typer.Option("--ade-provider", help="Optional ADE provider identifier (e.g. orca)."),
+    ] = None,
+    workspace_ref: Annotated[
+        str | None,
+        typer.Option("--workspace-ref", help="Optional ADE workspace reference."),
+    ] = None,
+    session_ref: Annotated[
+        str | None,
+        typer.Option("--session-ref", help="Optional ADE agent session reference."),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Check path boundaries, commit, open/update Bot PR, and publish `ready_for_converge`."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    try:
+        spec = spec_store.get_spec(spec_id)
+    except SpecNotFoundError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    wt_path = worktree.expanduser().resolve()
+    if not wt_path.is_dir():
+        _fail(f"Worktree directory not found: {wt_path}", json_mode=json_mode, exit_code=1)
+        return
+
+    lessons = LessonInjector(lesson_store).select_for_coding(spec)
+    lesson_ids = [item.id for item in lessons]
+
+    try:
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            try:
+                envelope = engine.handoff_worktree(
+                    spec,
+                    wt_path,
+                    base_sha=base_sha,
+                    commit_message=message,
+                    coding_ms=coding_ms,
+                    local_review_ms=review_ms,
+                    dispatch_rounds=rounds,
+                    lessons_used=lesson_ids,
+                    ade_provider=ade_provider,
+                    ade_workspace_ref=workspace_ref,
+                    ade_session_ref=session_ref,
+                    reviewed_head_sha=reviewed_head_sha,
+                )
+            except PathBoundaryViolationError as exc:
+                failure_envelope: HandoffEnvelope | None = None
+                if (
+                    ctx.config.handoff_mode == HandoffMode.GIT_STATE
+                    and engine.handoff_channel is not None
+                ):
+                    branch_name = (
+                        spec.promote_from
+                        if spec.is_promotion and spec.promote_from
+                        else f"fc/{spec.id}-{spec.slug}"
+                    )
+                    failure_envelope = HandoffEnvelope(
+                        project_id=ctx.project_id or ctx.config.project_name,
+                        spec_id=spec.id,
+                        spec_sha=compute_spec_sha(spec),
+                        owner=spec.owner,
+                        executor_host=ctx.config.resolved_host_id(),
+                        stage=HandoffStage.HANDOFF,
+                        state=HandoffState.NEEDS_HUMAN,
+                        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                        reason=exc.boundary.reason,
+                        error_excerpt=exc.boundary.reason,
+                        branch_name=branch_name,
+                        dispatch_rounds=rounds,
+                        coding_ms=coding_ms,
+                        local_review_ms=review_ms,
+                        lessons_used=lesson_ids,
+                        ade_provider=ade_provider,
+                        ade_workspace_ref=workspace_ref,
+                        ade_session_ref=session_ref,
+                    )
+                    with contextlib.suppress(HandoffError):
+                        failure_envelope = engine.handoff_channel.publish_envelope(failure_envelope)
+
+                if json_mode:
+                    _emit_json(
+                        {
+                            "ok": False,
+                            "spec_id": spec.id,
+                            "error": str(exc),
+                            "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
+                            "boundary": exc.boundary.model_dump(mode="json"),
+                            "envelope": (
+                                failure_envelope.model_dump(mode="json")
+                                if failure_envelope is not None
+                                else None
+                            ),
+                        }
+                    )
+                else:
+                    err_console.print(
+                        f"[bold red]Handoff blocked by path boundary guard[/bold red] for "
+                        f"[bold]{spec.id}[/bold]: {exc.boundary.reason}"
+                    )
+                raise typer.Exit(code=1) from exc
+    except typer.Exit:
+        raise
+    except (WorkspaceError, GitHostError, HandoffError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload = {
+        "ok": True,
+        "spec_id": spec.id,
+        "envelope": envelope.model_dump(mode="json"),
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        pr_note = f", PR #{envelope.pr_number} ({envelope.pr_url})" if envelope.pr_number else ""
+        console.print(
+            f"[green]Handed off {spec.id}[/green] -> `{envelope.state.value}` "
+            f"(branch `{envelope.branch_name}`, head `{str(envelope.head_sha)[:8]}`{pr_note})"
         )
 
 

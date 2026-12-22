@@ -16,12 +16,14 @@ flowchart TD
     Engine --> Store
     Engine --> Handoff
     Engine --> Sandbox["forgecruise/workspace.py (GitWorktreeSandbox)"]
+    Sandbox --> OrcaSandbox["forgecruise/ade/orca.py (OrcaWorktreeSandbox)"]
     Engine --> Runner["forgecruise/ports.py :: AgentRunner"]
     Engine --> Host["forgecruise/ports.py :: GitHostAdapter"]
     Engine --> Injector["forgecruise/harness/lessons.py (LessonInjector)"]
     Runner --> MockR["runners/mock.py (MockRunner)"]
     Runner --> CodexR["runners/codex.py (CodexRunner)"]
     Runner --> AgyR["runners/antigravity.py (AntigravityRunner)"]
+    Runner --> OrcaR["ade/orca.py (OrcaAgentRunner)"]
     Host --> LocalH["hosts/local.py (LocalGitAdapter)"]
     Host --> GitHubH["hosts/github.py (GitHubCLIAdapter)"]
     Host --> GitLabH["hosts/gitlab.py (GitLabAdapter)"]
@@ -48,9 +50,14 @@ When `forgecruise serve` runs at a multi-project workspace root without `--proje
 - **Live Remote Failure Visibility**: Even when a laptop Dispatch run fails before opening a PR (`pr_number: null`), the `fc/state` envelope records `executor_host`, `gate`, `reason`, and `error_excerpt`. FastAPI reads cached `fc/state` refs strictly read-only (`pull_first=False`) and streams updates over `/api/events` SSE so remote failures appear directly in the Console's `Needs You` banner.
 - **PR Metadata Fallback**: Pull Request descriptions also embed deterministic `<!-- forgecruise:v1 {...} -->` HTML comments for cross-host auditability.
 
-## Extensible Port Hooks for Optional ADE Backends
+## Optional Orca ADE Backend & ADE-Agnostic Atomic Primitives
 
-`WorkspaceSandbox` and `AgentRunner` (`forgecruise/ports.py`) plus `RunRecord` and `HandoffEnvelope` (`forgecruise/models.py`) reserve optional, read-only metadata hooks (`ade_provider`, `ade_workspace_ref`, `coding_session_ref`, `ade_session_ref`, `CodingRequest.session_ref`, and `WorkspaceSandbox.report_worktree_status`) so external Agentic Development Environment backends can attach workspace/session telemetry without altering core control-plane invariants. When unused, these fields remain `null` and are omitted from the UI.
+`forgecruise/ade/orca.py` implements an optional **Hybrid ADE Execution Backend (Approach A)** without adding any mandatory dependency or weakening control-plane invariants:
+
+- **`OrcaCLIClient` & Safe Binary Resolution**: Resolves the Orca executable safely (`orca.cli_bin` -> `ORCA_CLI_COMMAND` -> `orca-dev` -> `orca-ide` on Linux outside Orca terminals -> `orca`), explicitly refusing Linux GNOME `/usr/bin/orca` and never invoking `orca open` (zero focus stealing). Preserves Orca IPC variables while stripping VCS/API secrets, and retries transient `runtime_unavailable` errors.
+- **`OrcaWorktreeSandbox(GitWorktreeSandbox)`**: Creates background Orca-tracked worktrees (`--no-parent`, omitting `--activate`), aligns branch checkouts with `-c core.hooksPath=/dev/null`, projects lifecycle card status (`in-progress`, `in-review`, `completed`) plus `--unread` attention alerts on `Needs You` gates, attaches GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`, and inherits every deterministic path-guard and `verify_cmd` check from `GitWorktreeSandbox`.
+- **`OrcaAgentRunner` & Decoupled Headless Review**: Runs Coding and Auto-Fix rounds inside a continuous visible Orca chat session (`agent launch` -> `agent send` / `agent wait` / `agent read`, surfacing `RunnerTimeoutError` for progress-aware continuation). By configuring `review_runner: antigravity` (or `codex`), Independent Review remains in a headless OS-sandboxed subprocess with zero lessons injected; even when `runner: orca` is used for review, `OrcaAgentRunner.run_review` always launches a brand-new unlinked session guarded by `WorkflowEngine`'s `snapshot_worktree_state` read-only worktree check.
+- **ADE-Agnostic Atomic Primitives (Approach B)**: `forgecruise/cli/main.py` exposes `--json`-capable single-stage governance commands (`spec claim`, `check paths`, `verify`, `review`, `pr handoff`) and a zero-token `run precheck` probe (exit `0` when actionable work exists, `1` when idle) built directly on `WorkflowEngine` and `GitStateChannel`. When ADE metadata fields (`ade_provider`, `ade_workspace_ref`, `coding_session_ref`, `ade_session_ref`) are unused, they stay `null` and are omitted from the UI.
 
 ## Single-Writer SQLite (WAL) Store & SSE Broker
 

@@ -90,6 +90,24 @@ forgecruise serve --host 0.0.0.0 --port 8787
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
 
+### Orca ADE 集成与原子化 CLI 原语（可选扩展）
+
+ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：
+
+1. **方式 A：混合 Orca 后端（推荐用于本机自动 Dispatch 内循环）**
+   在 gitignored 的 `.forgecruise/local.yaml` 中配置 `sandbox: orca`、`runner: orca` 以及独立无头审查后端 `review_runner: antigravity`（或 `codex`）：
+   - `OrcaWorktreeSandbox` 在后台创建受 Orca 追踪的 worktree（不抢占焦点，绝不调用 `orca open`，并在 Linux 端安全解析 `orca-ide` 避免误触 GNOME `/usr/bin/orca`），自动同步卡片状态（`in-progress` / `in-review` / `completed`）、通过 `orca reference add` 挂载 GitHub/GitLab/Bitbucket PR/MR 链接，并在触发 `Needs You` 时点亮 `--unread` 侧边栏提醒；
+   - `OrcaAgentRunner` 让 Coding 与 Auto-Fix 在同一个可见 Orca Chat 会话（`session_ref`）中连续执行，熔断时工程师可即时接管；独立审查则默认保持在 OS 沙箱无头子进程中（零经验注入），也可选择开启隔离的新 Orca 审查会话并受控制面只读 worktree 快照断言保护；
+   - 运行 `forgecruise doctor` 时会自动检查 Orca CLI 解析结果与 `orca status --json` 运行时健康度。
+2. **方式 B：ADE 无关的原子化 `--json` CLI 原语与零 Token 定时调度**
+   任意交互式 ADE 会话（Orca、Cursor、Claude Code、Codex）均可直接调用单阶段确定性治理原语：
+   - `forgecruise spec claim <ID> [--ade-provider orca --workspace-ref <ref> --session-ref <id>] --json`（校验就绪状态与依赖、在 `fc/state` 认领并返回契约、`spec_sha`、分支名与匹配经验）；
+   - `forgecruise check paths <ID> --worktree <dir> --json`（路径边界守卫，干净返回 `0`，越界返回 `1`）；
+   - `forgecruise verify <ID> --worktree <dir> [--stage dispatch|converge] --json`（脱敏环境执行 `verify_cmd`）；
+   - `forgecruise review <ID> --worktree <dir> [--runner antigravity|codex] --json`（零经验独立审查 + 只读 worktree 校验）；
+   - `forgecruise pr handoff <ID> --worktree <dir> --json`（提交前路径守卫 -> Bot 推送/建 PR -> 发布 `ready_for_converge`，越界时零提交并发布失败信封）；
+   - `forgecruise run precheck [--role dispatch --owner me --all-projects] --json`（零 Token、无副作用就绪探测：有可执行任务退出 `0`，空闲退出 `1`，可直接作为 `orca-ide automations create --precheck ...` 门控条件）。
+
 > **防误用护栏**：若目录已存在 `.forgecruise/workspace.yaml`，执行 `forgecruise init` 会以退出码 `1` 拒绝并提示改用 `forgecruise project add`；反之若目录已存在 `.forgecruise/config.yaml`，执行 `forgecruise workspace init` 也会以退出码 `1` 拒绝，防止单仓与多项目配置混用。
 
 #### 标准多项目 Spec 控制面仓目录结构

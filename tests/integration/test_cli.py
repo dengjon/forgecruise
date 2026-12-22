@@ -1517,3 +1517,471 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
         "alpha": WorkerRole.CONVERGE,
         "beta": WorkerRole.CONVERGE,
     }
+
+
+def test_cli_hybrid_orca_engine_wiring_from_local_yaml(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    import yaml
+    from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeSandbox
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import (
+        local_overrides_path,
+        resolve_workspace,
+    )
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "orca-wire-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="orca-wire",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            coding_timeout_sec=2100,
+            review_timeout_sec=750,
+        ),
+    )
+    local_overrides_path(repo).write_text(
+        yaml.safe_dump(
+            {
+                "sandbox": "orca",
+                "runner": "orca",
+                "review_runner": "antigravity",
+                "review_antigravity_model": "Gemini Neon (High)",
+                "orca": {
+                    "cli_bin": "orca-ide",
+                    "coding_agent": "codex",
+                    "turn_timeout_sec": 600,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx = resolve_workspace(repo, explicit_path=True, env={})
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+
+    assert isinstance(engine.sandbox, OrcaWorktreeSandbox)
+    assert isinstance(engine.runner, OrcaAgentRunner)
+    assert engine.runner.coding_timeout_sec == 2100
+    assert engine.runner.review_timeout_sec == 750
+    assert engine.runner.orca_config.coding_agent == "codex"
+    assert isinstance(engine.review_runner, AntigravityRunner)
+    assert engine.review_runner.model == "Gemini Neon (High)"
+    assert engine.review_runner.review_timeout_sec == 750
+
+
+def test_cli_atomic_primitives_and_run_precheck_end_to_end(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        HandoffMode,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.handoff import GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import Lesson, LessonStatus, SpecKind
+    from forgecruise.specs import FilesystemSpecStore
+
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    repo = git_repo_factory(tmp_path / "atomic-repo")
+    subprocess.run([*git_cmd, "branch", "feat/dev"], cwd=repo, check=True, capture_output=True)
+
+    # Enable git_state handoff mode in a single-repo git repository
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="atomic-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            handoff_mode=HandoffMode.GIT_STATE,
+            default_verify_cmd=f"{shlex.quote(sys.executable)} -m pytest -q",
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    lesson_store = FilesystemLessonStore(repo / "specs" / "lessons")
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Keep calculator pure",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FIX],
+            path_globs=["app/**"],
+            cue="Editing app/",
+            guidance="Do not introduce side effects in app/calculator.py.",
+        )
+    )
+
+    upstream = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="upstream-dep",
+        target_branch="feat/dev",
+        allowed_paths=["app/"],
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="atomic-fix",
+        target_branch="feat/dev",
+        depends_on=[upstream.id],
+        allowed_paths=["app/"],
+    )
+
+    # 1. `run precheck` is idle (exit 1) before any spec is ready
+    idle_precheck = cli_runner.invoke(app, ["run", "precheck", "--path", str(repo), "--json"])
+    assert idle_precheck.exit_code == 1
+    idle_data = json.loads(idle_precheck.stdout)
+    assert idle_data["actionable"] is False
+    assert idle_data["count"] == 0
+
+    # 2. `spec claim` rejects draft spec and unmet dependencies
+    draft_claim = cli_runner.invoke(app, ["spec", "claim", spec.id, "--path", str(repo), "--json"])
+    assert draft_claim.exit_code == 1
+    assert "not claimable" in json.loads(draft_claim.stdout)["error"].lower()
+
+    spec_store.mark_ready(spec.id)
+    unmet_claim = cli_runner.invoke(app, ["spec", "claim", spec.id, "--path", str(repo), "--json"])
+    assert unmet_claim.exit_code == 1
+    assert "unmet dependencies" in json.loads(unmet_claim.stdout)["error"].lower()
+
+    # Archive/merge upstream dependency so spec becomes actionable
+    spec_store.archive_spec(upstream.id)
+
+    # 3. `run precheck` now exits 0 with actionable work (single-repo)
+    active_precheck = cli_runner.invoke(app, ["run", "precheck", "--path", str(repo), "--json"])
+    assert active_precheck.exit_code == 0, active_precheck.stdout
+    active_data = json.loads(active_precheck.stdout)
+    assert active_data["actionable"] is True
+    assert active_data["count"] == 1
+    assert active_data["pending"][0]["spec_id"] == spec.id
+
+    # 4. `spec claim` claims in fc/state (same-host reclaim allowed) and returns contract + lessons
+    claim_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "claim",
+            spec.id,
+            "--ade-provider",
+            "orca",
+            "--workspace-ref",
+            "repo-1::/tmp/wt",
+            "--session-ref",
+            "orca_session_id:s1",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert claim_res.exit_code == 0, claim_res.stdout
+    claim_data = json.loads(claim_res.stdout)
+    assert claim_data["ok"] is True
+    assert claim_data["spec_id"] == spec.id
+    assert len(claim_data["spec_sha"]) == 64
+    assert claim_data["branch_name"] == f"fc/{spec.id}-atomic-fix"
+    assert [les["id"] for les in claim_data["lessons"]] == ["LES-001"]
+    assert claim_data["claimed_in_handoff"] is True
+    assert claim_data["envelope"]["ade_provider"] == "orca"
+    assert claim_data["envelope"]["ade_session_ref"] == "orca_session_id:s1"
+
+    # Same host reclaim succeeds deterministically
+    reclaim_res = cli_runner.invoke(app, ["spec", "claim", spec.id, "--path", str(repo), "--json"])
+    assert reclaim_res.exit_code == 0, reclaim_res.stdout
+
+    # Prepare an isolated worktree for atomic stage checks
+    wt_dir = tmp_path / "atomic-wt"
+    subprocess.run(
+        [*git_cmd, "worktree", "add", "-B", claim_data["branch_name"], str(wt_dir), "feat/dev"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        [*git_cmd, "rev-parse", "HEAD"], cwd=wt_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Make an allowed change inside app/
+    (wt_dir / "app" / "atomic_mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+    # 5. `check paths` exits 0 when clean
+    chk_ok = cli_runner.invoke(
+        app,
+        [
+            "check",
+            "paths",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert chk_ok.exit_code == 0, chk_ok.stdout
+    assert json.loads(chk_ok.stdout)["passed"] is True
+
+    # 6. `verify` exits 0 on pass and 1 on failure
+    ver_ok = cli_runner.invoke(
+        app,
+        [
+            "verify",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--stage",
+            "dispatch",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ver_ok.exit_code == 0, ver_ok.stdout
+    assert json.loads(ver_ok.stdout)["ok"] is True
+
+    ver_fail = cli_runner.invoke(
+        app,
+        [
+            "verify",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--cmd",
+            "exit 1",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert ver_fail.exit_code == 1
+    assert json.loads(ver_fail.stdout)["ok"] is False
+
+    # 7. `review` exits 0 with MockRunner (0 blocking findings)
+    rev_ok = cli_runner.invoke(
+        app,
+        [
+            "review",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--base-sha",
+            base_sha,
+            "--runner",
+            "mock",
+            "--round",
+            "0",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert rev_ok.exit_code == 0, rev_ok.stdout
+    rev_data = json.loads(rev_ok.stdout)
+    assert rev_data["ok"] is True
+    assert rev_data["passed"] is True
+
+    # 8. Touch unauthorized protected path -> check paths fails & pr handoff blocks pre-commit
+    unauthorized_file = wt_dir / "tests" / "test_sneaky.py"
+    unauthorized_file.write_text("assert True\n", encoding="utf-8")
+
+    chk_bad = cli_runner.invoke(
+        app,
+        [
+            "check",
+            "paths",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert chk_bad.exit_code == 1
+    assert "tests/test_sneaky.py" in json.loads(chk_bad.stdout)["unauthorized_protected"]
+
+    bad_handoff = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--base-sha",
+            base_sha,
+            "--ade-provider",
+            "orca",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert bad_handoff.exit_code == 1
+    bad_ho_data = json.loads(bad_handoff.stdout)
+    assert bad_ho_data["ok"] is False
+    assert bad_ho_data["gate"] == "path_boundary_violation"
+    assert bad_ho_data["envelope"]["state"] == "needs_human"
+    # Verify HEAD did NOT advance (unauthorized file was NOT committed)
+    head_after_bad = subprocess.run(
+        [*git_cmd, "rev-parse", "HEAD"], cwd=wt_dir, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert head_after_bad == base_sha
+
+    # Remove unauthorized file -> `pr handoff` commits, opens PR, and publishes `ready_for_converge`
+    unauthorized_file.unlink()
+    good_handoff = cli_runner.invoke(
+        app,
+        [
+            "pr",
+            "handoff",
+            spec.id,
+            "--worktree",
+            str(wt_dir),
+            "--base-sha",
+            base_sha,
+            "--coding-ms",
+            "1200",
+            "--review-ms",
+            "400",
+            "--rounds",
+            "1",
+            "--ade-provider",
+            "orca",
+            "--workspace-ref",
+            "repo-1::/tmp/wt",
+            "--session-ref",
+            "orca_session_id:s1",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert good_handoff.exit_code == 0, good_handoff.stdout
+    ho_data = json.loads(good_handoff.stdout)
+    assert ho_data["ok"] is True
+    assert ho_data["envelope"]["state"] == "ready_for_converge"
+    assert ho_data["envelope"]["pr_number"] is not None
+    assert ho_data["envelope"]["coding_ms"] == 1200
+    assert ho_data["envelope"]["local_review_ms"] == 400
+    assert ho_data["envelope"]["dispatch_rounds"] == 1
+    assert ho_data["envelope"]["ade_provider"] == "orca"
+    channel = GitStateChannel(repo, single_repo=True)
+    stored_env = channel.get_envelope(None, spec.id)
+    assert stored_env is not None
+    assert stored_env.state.value == "ready_for_converge"
+
+    # 9. `run precheck --all-projects` across multi-project workspace (exit 0 vs 1)
+    ws = tmp_path / "precheck-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    proj_dir = ws / "projects" / "alpha"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump({"project_name": "alpha", "repo_path": str(repo), "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    ws_ctx = load_workspace_project_context(ws, "alpha")
+    ws_store = FilesystemSpecStore(ws_ctx.specs_root, repo_root=ws_ctx.control_root)
+    ws_store.ensure_dirs()
+
+    ws_idle = cli_runner.invoke(
+        app, ["run", "precheck", "--all-projects", "--path", str(ws), "--json"]
+    )
+    assert ws_idle.exit_code == 1
+    assert json.loads(ws_idle.stdout)["actionable"] is False
+
+    ws_spec = ws_store.create_spec(
+        kind=SpecKind.FIX, slug="ws-ready", target_branch="feat/dev", allowed_paths=["app/"]
+    )
+    ws_store.mark_ready(ws_spec.id)
+
+    ws_active = cli_runner.invoke(
+        app, ["run", "precheck", "--all-projects", "--path", str(ws), "--json"]
+    )
+    assert ws_active.exit_code == 0, ws_active.stdout
+    ws_active_data = json.loads(ws_active.stdout)
+    assert ws_active_data["actionable"] is True
+    assert ws_active_data["all_projects"] is True
+    assert ws_active_data["pending"][0]["project_id"] == "alpha"
+    assert ws_active_data["pending"][0]["spec_id"] == ws_spec.id
+
+
+def test_cli_doctor_reports_orca_cli_and_runtime_health(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forgecruise.config import OrcaConfig, SandboxKind
+
+    repo = git_repo_factory(tmp_path / "orca-doctor-repo")
+    fake_orca_bin = tmp_path / "orca-ide-mock"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="orca-doc",
+            default_branch="main",
+            sandbox=SandboxKind.ORCA,
+            runner=RunnerKind.ORCA,
+            review_runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            orca=OrcaConfig(cli_bin=str(fake_orca_bin)),
+        ),
+    )
+
+    seen_calls: list[list[str]] = []
+    running_flag = [True]
+
+    def _fake_orca_status(self: Any) -> dict[str, Any]:
+        seen_calls.append([self.cli_bin, "status", "--json"])
+        return {"ok": True, "result": {"app": {"running": running_flag[0]}}}
+
+    monkeypatch.setattr(
+        sys.modules["forgecruise.cli.main"].OrcaCLIClient, "status", _fake_orca_status
+    )
+
+    # 1. Healthy Orca runtime -> doctor exits 0 and reports orca fields
+    ok_res = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert ok_res.exit_code == 0, ok_res.stdout
+    ok_data = json.loads(ok_res.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["sandbox"] == "orca"
+    assert ok_data["runner"] == "orca"
+    assert ok_data["review_runner"] == "mock"
+    assert ok_data["orca_required"] is True
+    assert ok_data["orca_available"] is True
+    assert ok_data["orca_status_ok"] is True
+    assert ok_data["orca_cli_bin"] == str(fake_orca_bin)
+    assert all("open" not in cmd for cmd in seen_calls)
+
+    # 2. Orca runtime reporting app.running=false fails doctor cleanly without invoking `orca open`
+    running_flag[0] = False
+    down_res = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert down_res.exit_code == 1
+    down_data = json.loads(down_res.stdout)
+    assert down_data["ok"] is False
+    assert down_data["orca_status_ok"] is False
+    assert "app.running=false" in str(down_data["orca_error"])
+    assert all("open" not in cmd for cmd in seen_calls)

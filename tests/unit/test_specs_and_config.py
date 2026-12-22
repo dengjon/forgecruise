@@ -1639,3 +1639,139 @@ Keep default frontmatter serialization untouched when timeout overrides are unse
         assert resynced.coding_timeout_sec == 3000
         assert resynced.review_timeout_sec == 1200
         assert resynced.max_coding_continuations == 0
+
+
+def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.config import (
+        ENV_REVIEW_RUNNER,
+        ENV_SANDBOX,
+        OrcaConfig,
+        SandboxKind,
+    )
+
+    # 1. Backward-compatible defaults on ProjectConfig & WorkspaceConfig
+    default_proj = ProjectConfig()
+    assert default_proj.sandbox == SandboxKind.GIT
+    assert default_proj.runner == RunnerKind.MOCK
+    assert default_proj.review_runner is None
+    assert default_proj.review_antigravity_model is None
+    assert default_proj.orca is None
+
+    default_ws = WorkspaceConfig()
+    assert default_ws.sandbox == SandboxKind.GIT
+    assert default_ws.review_runner is None
+    assert default_ws.orca is None
+
+    # 2. OrcaConfig defaults, stripping, and strict bounds
+    orca_default = OrcaConfig()
+    assert orca_default.coding_agent == "antigravity"
+    assert orca_default.surface == "chat"
+    assert orca_default.setup_policy == "skip"
+    assert orca_default.turn_timeout_sec is None
+    assert orca_default.poll_interval_sec == 2.0
+    assert orca_default.keep_worktree_on_needs_human is True
+    assert orca_default.auto_register_repo is True
+
+    stripped = OrcaConfig(coding_agent="  codex  ", cli_bin="   ", coding_model="  gpt-5 ")
+    assert stripped.coding_agent == "codex"
+    assert stripped.cli_bin is None
+    assert stripped.coding_model == "gpt-5"
+
+    for bad_orca in (
+        {"coding_agent": "   "},
+        {"turn_timeout_sec": 29},
+        {"turn_timeout_sec": 7201},
+        {"poll_interval_sec": 0.1},
+        {"poll_interval_sec": 31.0},
+        {"surface": "browser"},
+        {"setup_policy": "always"},
+        {"unknown_field": True},
+    ):
+        with pytest.raises(ValueError):
+            OrcaConfig(**bad_orca)
+
+    # 3. Legacy single-repo config without ADE keys still loads cleanly
+    save_config(temp_repo, ProjectConfig(project_name="legacy-repo", default_branch="main"))
+    loaded_legacy = load_config(temp_repo, env={})
+    assert loaded_legacy.sandbox == SandboxKind.GIT
+    assert loaded_legacy.review_runner is None
+    assert loaded_legacy.orca is None
+
+    # 4. Multi-layer merging (workspace -> project -> local global -> local project -> env)
+    ws_root = tmp_path / "orca-ws"
+    ws_cfg = WorkspaceConfig(
+        sandbox=SandboxKind.GIT,
+        runner=RunnerKind.MOCK,
+        orca=OrcaConfig(coding_agent="codex", coding_model="gpt-5", setup_policy="run"),
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "orca": {"coding_effort": "high"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_base = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_base.config.sandbox == SandboxKind.GIT
+    assert ctx_base.config.orca is not None
+    assert ctx_base.config.orca.coding_agent == "codex"
+    assert ctx_base.config.orca.coding_model == "gpt-5"
+    assert ctx_base.config.orca.coding_effort == "high"
+    assert ctx_base.config.orca.setup_policy == "run"
+
+    # Local overrides switch machine to Orca coding + headless Antigravity review
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "sandbox": "orca",
+                "runner": "orca",
+                "review_runner": "antigravity",
+                "review_antigravity_model": "Gemini Neon (High)",
+                "orca": {"cli_bin": "orca-ide", "turn_timeout_sec": 600},
+                "projects": {
+                    "svc": {
+                        "orca": {"repo_selector": "id:repo-svc"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.sandbox == SandboxKind.ORCA
+    assert ctx_local.config.runner == RunnerKind.ORCA
+    assert ctx_local.config.review_runner == RunnerKind.ANTIGRAVITY
+    assert ctx_local.config.review_antigravity_model == "Gemini Neon (High)"
+    assert ctx_local.config.orca is not None
+    assert ctx_local.config.orca.cli_bin == "orca-ide"
+    assert ctx_local.config.orca.turn_timeout_sec == 600
+    assert ctx_local.config.orca.repo_selector == "id:repo-svc"
+    # Preserved from lower workspace/project layers
+    assert ctx_local.config.orca.coding_agent == "codex"
+    assert ctx_local.config.orca.coding_effort == "high"
+
+    # Env overrides beat local.yaml
+    ctx_env = load_workspace_project_context(
+        ws_root,
+        "svc",
+        env={ENV_SANDBOX: "git", ENV_REVIEW_RUNNER: "codex"},
+    )
+    assert ctx_env.config.sandbox == SandboxKind.GIT
+    assert ctx_env.config.review_runner == RunnerKind.CODEX
+
+    # Invalid env overrides fail cleanly with ConfigError
+    for bad_env in (
+        {ENV_SANDBOX: "docker"},
+        {ENV_REVIEW_RUNNER: "unknown"},
+    ):
+        with pytest.raises(ConfigError):
+            load_workspace_project_context(ws_root, "svc", env=bad_env)
