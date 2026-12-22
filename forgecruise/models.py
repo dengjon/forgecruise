@@ -49,6 +49,22 @@ class DispatchMode(StrEnum):
     ANY = "any"
 
 
+class MergeStrategy(StrEnum):
+    """Git merge strategy used when landing a Pull Request into its target branch."""
+
+    SQUASH = "squash"
+    MERGE = "merge"
+    REBASE = "rebase"
+
+
+class BaseSyncStrategy(StrEnum):
+    """Strategy for keeping a Promotion branch validated against target branch drift."""
+
+    TRIAL_MERGE = "trial_merge"
+    MERGE_BASE = "merge_base"
+    NONE = "none"
+
+
 class SpecStatus(StrEnum):
     """Lifecycle status persisted in `spec.md` frontmatter."""
 
@@ -172,6 +188,12 @@ class SpecFrontmatter(BaseModel):
     kind: SpecKind = Field(default=SpecKind.FEAT)
     status: SpecStatus = Field(default=SpecStatus.DRAFT)
     target_branch: str = Field(default="main", min_length=1)
+    base_branch: str | None = Field(default=None)
+    promote_from: str | None = Field(default=None)
+    wait_for_branch_specs: bool = Field(default=True)
+    merge_strategy: MergeStrategy | None = Field(default=None)
+    integration_review: bool = Field(default=True)
+    base_sync_strategy: BaseSyncStrategy = Field(default=BaseSyncStrategy.TRIAL_MERGE)
     depends_on: list[str] = Field(default_factory=list)
     spec_review: bool = Field(default=True)
     spec_approved: bool = Field(default=False)
@@ -182,18 +204,34 @@ class SpecFrontmatter(BaseModel):
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
 
+    @property
+    def is_promotion(self) -> bool:
+        """Return True when this Spec promotes an integration branch into `target_branch`."""
+        return bool(self.promote_from)
+
     @model_validator(mode="before")
     @classmethod
     def _apply_default_spec_review(cls, data: Any) -> Any:
         if isinstance(data, dict):
             copied = dict(data)
+            raw_promote_from = copied.get("promote_from")
+            has_promote_from = isinstance(raw_promote_from, str) and bool(raw_promote_from.strip())
             if copied.get("spec_review") is None:
-                raw_kind = copied.get("kind", SpecKind.FEAT)
-                copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
+                if has_promote_from:
+                    copied["spec_review"] = False
+                else:
+                    raw_kind = copied.get("kind", SpecKind.FEAT)
+                    copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
             if copied.get("reviewers") is None and "reviewers" in copied:
                 copied["reviewers"] = []
             if copied.get("dispatch_mode") is None and "dispatch_mode" in copied:
                 copied["dispatch_mode"] = DispatchMode.ANY
+            if copied.get("wait_for_branch_specs") is None and "wait_for_branch_specs" in copied:
+                copied["wait_for_branch_specs"] = True
+            if copied.get("integration_review") is None and "integration_review" in copied:
+                copied["integration_review"] = True
+            if copied.get("base_sync_strategy") is None and "base_sync_strategy" in copied:
+                copied["base_sync_strategy"] = BaseSyncStrategy.TRIAL_MERGE
             return copied
         return data
 
@@ -227,7 +265,7 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner")
+    @field_validator("verify_cmd", "owner", "base_branch", "promote_from")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -254,6 +292,21 @@ class SpecFrontmatter(BaseModel):
     def _check_no_self_dependency(self) -> SpecFrontmatter:
         if self.id in self.depends_on:
             raise ValueError(f"Spec {self.id} cannot depend on itself")
+        if self.promote_from is not None:
+            if self.promote_from == self.target_branch:
+                raise ValueError(
+                    f"Spec {self.id}: promote_from ({self.promote_from!r}) "
+                    f"cannot equal target_branch ({self.target_branch!r})"
+                )
+            if self.base_branch is not None:
+                raise ValueError(
+                    f"Spec {self.id}: base_branch cannot be set when promote_from is configured"
+                )
+        if self.base_branch is not None and self.base_branch == self.target_branch:
+            raise ValueError(
+                f"Spec {self.id}: base_branch ({self.base_branch!r}) "
+                f"cannot equal target_branch ({self.target_branch!r})"
+            )
         return self
 
 
@@ -273,6 +326,12 @@ class SpecContract(SpecFrontmatter):
             kind=self.kind,
             status=self.status,
             target_branch=self.target_branch,
+            base_branch=self.base_branch,
+            promote_from=self.promote_from,
+            wait_for_branch_specs=self.wait_for_branch_specs,
+            merge_strategy=self.merge_strategy,
+            integration_review=self.integration_review,
+            base_sync_strategy=self.base_sync_strategy,
             depends_on=list(self.depends_on),
             spec_review=self.spec_review,
             spec_approved=self.spec_approved,

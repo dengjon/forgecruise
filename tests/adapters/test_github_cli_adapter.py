@@ -21,7 +21,14 @@ from forgecruise.hosts.github import (
     GitHubCLIAdapter,
     decode_private_key_material,
 )
-from forgecruise.models import CheckStatus, PullRequestState, SpecContract, SpecKind, SpecStatus
+from forgecruise.models import (
+    CheckStatus,
+    MergeStrategy,
+    PullRequestState,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+)
 
 
 def _dummy_pem() -> str:
@@ -368,3 +375,146 @@ def test_github_app_verify_installation_returns_repos_without_leaking_token(
     assert len(get_calls) == 1
     assert get_calls[0][1]["Authorization"] == "Bearer ghs_super_secret_never_serialize"
     assert "ghs_super_secret_never_serialize" not in verification.model_dump_json()
+
+
+def test_github_cli_adapter_ensure_branch_atomic_and_race_safe(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+    remote_branches: dict[str, str] = {"main": "1111111111111111111111111111111111111111"}
+    simulate_race = False
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        if "rev-parse" in argv:
+            ref = argv[-1]
+            prefix = "refs/remotes/origin/"
+            if ref.startswith(prefix):
+                name = ref[len(prefix) :]
+                if name in remote_branches:
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=f"{remote_branches[name]}\n", stderr=""
+                    )
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unknown revision")
+        if "push" in argv:
+            # Verify strictly non-force push with explicit sha:refs/heads/<branch>
+            assert "--force" not in argv
+            assert "--force-with-lease" not in argv
+            refspec = argv[-1]
+            sha, dest = refspec.split(":refs/heads/", 1)
+            if simulate_race:
+                remote_branches[dest] = "2222222222222222222222222222222222222222"
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr="! [rejected] non-fast-forward"
+                )
+            remote_branches[dest] = sha
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if "fetch" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", git_bin="git", runner_fn=fake_runner)
+
+    # Normal atomic branch creation
+    created_sha = adapter.ensure_branch(branch_name="feat/billing", base_branch="main")
+    assert created_sha == "1111111111111111111111111111111111111111"
+    assert any(
+        "push" in cmd and "1111111111111111111111111111111111111111:refs/heads/feat/billing" in cmd
+        for cmd in recorded_cmds
+    )
+
+    # Race-safe creation when another worker already pushed the branch on origin
+    simulate_race = True
+    raced_sha = adapter.ensure_branch(branch_name="feat/raced", base_branch="main")
+    assert raced_sha == "2222222222222222222222222222222222222222"
+
+
+def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+    remote_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        if "rev-parse" in argv and argv[-1] == "refs/remotes/origin/feat/billing":
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{remote_sha}\n", stderr="")
+        if argv[1:3] == ["pr", "view"]:
+            if "--json" in argv and argv[-1] == "mergeCommit":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "deadbeef0001"}}), stderr=""
+                )
+            payload = {
+                "number": 99,
+                "url": "https://github.com/example/repo/pull/99",
+                "headRefName": "feat/billing",
+                "baseRefName": "main",
+                "headRefOid": remote_sha,
+                "state": "OPEN",
+                "reviewDecision": "APPROVED",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [],
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", git_bin="git", runner_fn=fake_runner)
+    spec = _sample_spec()
+
+    # 1. force_push=False skips git push when origin/<branch> already equals head_sha
+    adapter.ensure_pull_request(
+        spec=spec,
+        branch_name="feat/billing",
+        target_branch="main",
+        head_sha=remote_sha,
+        body="Promotion PR",
+        force_push=False,
+    )
+    assert not any("push" in cmd for cmd in recorded_cmds)
+
+    # 2. force_push=False fast-forward pushes (never --force-with-lease) when head_sha advanced
+    recorded_cmds.clear()
+    adapter.ensure_pull_request(
+        spec=spec,
+        branch_name="feat/billing",
+        target_branch="main",
+        head_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        body="Promotion PR after autofix",
+        force_push=False,
+    )
+    push_cmds = [cmd for cmd in recorded_cmds if "push" in cmd]
+    assert len(push_cmds) == 1
+    assert "--force-with-lease" not in push_cmds[0]
+    assert "--force" not in push_cmds[0]
+    assert push_cmds[0][-2:] == ["origin", "feat/billing"]
+
+    # 3. merge_strategy flags: squash, merge, rebase (no --subject on rebase)
+    recorded_cmds.clear()
+    adapter.merge_pull_request(
+        pr_number=99,
+        target_branch="main",
+        commit_title="feat: squash title",
+        merge_strategy=MergeStrategy.SQUASH,
+    )
+    squash_cmd = next(cmd for cmd in recorded_cmds if cmd[1:3] == ["pr", "merge"])
+    assert "--squash" in squash_cmd
+    assert "--subject" in squash_cmd
+
+    recorded_cmds.clear()
+    adapter.merge_pull_request(
+        pr_number=99,
+        target_branch="main",
+        commit_title="feat: merge title",
+        merge_strategy=MergeStrategy.MERGE,
+    )
+    merge_cmd = next(cmd for cmd in recorded_cmds if cmd[1:3] == ["pr", "merge"])
+    assert "--merge" in merge_cmd
+    assert "--subject" in merge_cmd
+
+    recorded_cmds.clear()
+    adapter.merge_pull_request(
+        pr_number=99,
+        target_branch="main",
+        commit_title="feat: rebase title",
+        merge_strategy=MergeStrategy.REBASE,
+    )
+    rebase_cmd = next(cmd for cmd in recorded_cmds if cmd[1:3] == ["pr", "merge"])
+    assert "--rebase" in rebase_cmd
+    assert "--delete-branch" in rebase_cmd
+    assert "--subject" not in rebase_cmd

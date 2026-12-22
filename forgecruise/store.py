@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.models import (
+    BaseSyncStrategy,
     CheckStatus,
     DispatchMode,
     FindingSeverity,
+    MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
     PullRequestState,
@@ -41,6 +43,12 @@ CREATE TABLE IF NOT EXISTS specs_index (
     kind TEXT NOT NULL,
     status TEXT NOT NULL,
     target_branch TEXT NOT NULL,
+    base_branch TEXT,
+    promote_from TEXT,
+    wait_for_branch_specs INTEGER NOT NULL DEFAULT 1,
+    merge_strategy TEXT,
+    integration_review INTEGER NOT NULL DEFAULT 1,
+    base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge',
     spec_review INTEGER NOT NULL,
     spec_approved INTEGER NOT NULL,
     depends_on_json TEXT NOT NULL,
@@ -188,6 +196,27 @@ class RuntimeStore:
                 self._conn.execute(
                     "ALTER TABLE specs_index ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'any'"
                 )
+            if "base_branch" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN base_branch TEXT")
+            if "promote_from" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN promote_from TEXT")
+            if "wait_for_branch_specs" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN "
+                    "wait_for_branch_specs INTEGER NOT NULL DEFAULT 1"
+                )
+            if "merge_strategy" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN merge_strategy TEXT")
+            if "integration_review" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN "
+                    "integration_review INTEGER NOT NULL DEFAULT 1"
+                )
+            if "base_sync_strategy" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN "
+                    "base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge'"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
             )
@@ -221,17 +250,25 @@ class RuntimeStore:
                 """
                 INSERT INTO specs_index (
                     id, slug, title, kind, status, target_branch,
+                    base_branch, promote_from, wait_for_branch_specs,
+                    merge_strategy, integration_review, base_sync_strategy,
                     spec_review, spec_approved, depends_on_json,
                     allowed_paths_json, authorized_protected_paths_json,
                     verify_cmd, owner, reviewers_json, dispatch_mode,
                     file_path, archived, body_markdown, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
                     title=excluded.title,
                     kind=excluded.kind,
                     status=excluded.status,
                     target_branch=excluded.target_branch,
+                    base_branch=excluded.base_branch,
+                    promote_from=excluded.promote_from,
+                    wait_for_branch_specs=excluded.wait_for_branch_specs,
+                    merge_strategy=excluded.merge_strategy,
+                    integration_review=excluded.integration_review,
+                    base_sync_strategy=excluded.base_sync_strategy,
                     spec_review=excluded.spec_review,
                     spec_approved=excluded.spec_approved,
                     depends_on_json=excluded.depends_on_json,
@@ -253,6 +290,12 @@ class RuntimeStore:
                     spec.kind.value,
                     spec.status.value,
                     spec.target_branch,
+                    spec.base_branch,
+                    spec.promote_from,
+                    int(spec.wait_for_branch_specs),
+                    spec.merge_strategy.value if spec.merge_strategy else None,
+                    int(spec.integration_review),
+                    spec.base_sync_strategy.value,
                     int(spec.spec_review),
                     int(spec.spec_approved),
                     json.dumps(spec.depends_on),
@@ -288,17 +331,27 @@ class RuntimeStore:
                     """
                     INSERT INTO specs_index (
                         id, slug, title, kind, status, target_branch,
+                        base_branch, promote_from, wait_for_branch_specs,
+                        merge_strategy, integration_review, base_sync_strategy,
                         spec_review, spec_approved, depends_on_json,
                         allowed_paths_json, authorized_protected_paths_json,
                         verify_cmd, owner, reviewers_json, dispatch_mode,
                         file_path, archived, body_markdown, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
                         title=excluded.title,
                         kind=excluded.kind,
                         status=excluded.status,
                         target_branch=excluded.target_branch,
+                        base_branch=excluded.base_branch,
+                        promote_from=excluded.promote_from,
+                        wait_for_branch_specs=excluded.wait_for_branch_specs,
+                        merge_strategy=excluded.merge_strategy,
+                        integration_review=excluded.integration_review,
+                        base_sync_strategy=excluded.base_sync_strategy,
                         spec_review=excluded.spec_review,
                         spec_approved=excluded.spec_approved,
                         depends_on_json=excluded.depends_on_json,
@@ -320,6 +373,12 @@ class RuntimeStore:
                         spec.kind.value,
                         spec.status.value,
                         spec.target_branch,
+                        spec.base_branch,
+                        spec.promote_from,
+                        int(spec.wait_for_branch_specs),
+                        spec.merge_strategy.value if spec.merge_strategy else None,
+                        int(spec.integration_review),
+                        spec.base_sync_strategy.value,
                         int(spec.spec_review),
                         int(spec.spec_approved),
                         json.dumps(spec.depends_on),
@@ -338,6 +397,7 @@ class RuntimeStore:
 
     @staticmethod
     def _row_to_spec(row: sqlite3.Row) -> SpecContract:
+        raw_strategy = row["merge_strategy"]
         return SpecContract(
             id=row["id"],
             slug=row["slug"],
@@ -345,6 +405,14 @@ class RuntimeStore:
             kind=SpecKind(row["kind"]),
             status=SpecStatus(row["status"]),
             target_branch=row["target_branch"],
+            base_branch=row["base_branch"],
+            promote_from=row["promote_from"],
+            wait_for_branch_specs=bool(row["wait_for_branch_specs"]),
+            merge_strategy=MergeStrategy(raw_strategy) if raw_strategy else None,
+            integration_review=bool(row["integration_review"]),
+            base_sync_strategy=BaseSyncStrategy(
+                row["base_sync_strategy"] or BaseSyncStrategy.TRIAL_MERGE.value
+            ),
             spec_review=bool(row["spec_review"]),
             spec_approved=bool(row["spec_approved"]),
             depends_on=json.loads(row["depends_on_json"]),

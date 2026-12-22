@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from forgecruise.models import PullRequestInfo, SpecContract
+from forgecruise.models import MergeStrategy, PullRequestInfo, SpecContract
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import build_sanitized_env
 
@@ -66,6 +66,38 @@ class LocalGitAdapter:
         )
         return merge_tree.returncode == 0
 
+    def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
+        """Ensure local `branch_name` exists, creating it from `base_branch` if missing."""
+        existing = self._run_git(
+            ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
+            check=False,
+        )
+        if existing.returncode == 0:
+            return existing.stdout.strip()
+
+        base_sha: str | None = None
+        for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
+            proc = self._run_git(["rev-parse", "--verify", ref], check=False)
+            if proc.returncode == 0:
+                base_sha = proc.stdout.strip()
+                break
+        if base_sha is None:
+            raise LocalGitError(f"Base branch {base_branch!r} does not exist in {self.repo_root}")
+
+        create_proc = self._run_git(["branch", branch_name, base_sha], check=False)
+        if create_proc.returncode != 0:
+            recheck = self._run_git(
+                ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
+                check=False,
+            )
+            if recheck.returncode == 0:
+                return recheck.stdout.strip()
+            detail = create_proc.stderr.strip() or create_proc.stdout.strip()
+            raise LocalGitError(
+                f"Failed to create local branch {branch_name!r} from {base_branch!r}: {detail}"
+            )
+        return base_sha
+
     def ensure_pull_request(
         self,
         *,
@@ -74,8 +106,10 @@ class LocalGitAdapter:
         target_branch: str,
         head_sha: str,
         body: str,
+        force_push: bool = True,
     ) -> PullRequestInfo:
         """Create or update a local Pull Request record and verify Git mergeability."""
+        _ = force_push
         title = f"{spec.id}: {spec.title}"
         pr = self.store.upsert_local_pr(
             spec_id=spec.id,
@@ -112,40 +146,115 @@ class LocalGitAdapter:
         mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
         return pr.model_copy(update={"mergeable": mergeable})
 
-    def merge_pull_request(self, *, pr_number: int, target_branch: str, commit_title: str) -> str:
-        """Squash-merge `pr_number` into `target_branch` cleanly using Git two-tree plumbing."""
+    def merge_pull_request(
+        self,
+        *,
+        pr_number: int,
+        target_branch: str,
+        commit_title: str,
+        merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+    ) -> str:
+        """Merge `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
         pr = self.store.get_local_pr(pr_number=pr_number)
         if pr is None:
             raise LocalGitError(f"Local Pull Request #{pr_number} does not exist")
 
         target_ref = f"refs/heads/{target_branch}"
         target_sha = self._run_git(["rev-parse", "--verify", target_ref]).stdout.strip()
-
-        merge_tree = self._run_git(
-            ["merge-tree", "--write-tree", target_branch, pr.branch_name],
-            check=False,
-        )
-        if merge_tree.returncode != 0:
-            detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
-            raise LocalGitError(
-                f"Merge conflict merging {pr.branch_name} into {target_branch}: {detail}"
-            )
-        tree_sha = merge_tree.stdout.splitlines()[0].strip()
-
-        merge_sha = self._run_git(
-            [
-                "-c",
-                "user.name=ForgeCruise Merger",
-                "-c",
-                "user.email=merger@forgecruise.local",
-                "commit-tree",
-                tree_sha,
-                "-p",
-                target_sha,
-                "-m",
-                commit_title,
-            ]
+        source_sha = self._run_git(
+            ["rev-parse", "--verify", f"refs/heads/{pr.branch_name}"]
         ).stdout.strip()
+
+        if merge_strategy == MergeStrategy.REBASE:
+            commits = [
+                line.strip()
+                for line in self._run_git(
+                    ["rev-list", "--reverse", "--no-merges", f"{target_sha}..{source_sha}"]
+                ).stdout.splitlines()
+                if line.strip()
+            ]
+            if not commits:
+                raise LocalGitError(
+                    f"No non-merge commits to rebase from {pr.branch_name} onto {target_branch}"
+                )
+            current_tip = target_sha
+            for commit_oid in commits:
+                parent_sha = self._run_git(["rev-parse", f"{commit_oid}^"]).stdout.strip()
+                merge_tree = self._run_git(
+                    [
+                        "merge-tree",
+                        "--write-tree",
+                        f"--merge-base={parent_sha}",
+                        current_tip,
+                        commit_oid,
+                    ],
+                    check=False,
+                )
+                if merge_tree.returncode != 0:
+                    detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
+                    raise LocalGitError(
+                        f"Rebase conflict replaying {commit_oid[:8]} onto {target_branch}: {detail}"
+                    )
+                tree_sha = merge_tree.stdout.splitlines()[0].strip()
+                meta = self._run_git(["show", "-s", "--format=%an%x00%ae%x00%B", commit_oid]).stdout
+                parts = meta.split("\x00", 2)
+                author_name = (
+                    parts[0].strip()
+                    if len(parts) > 0 and parts[0].strip()
+                    else "ForgeCruise Merger"
+                )
+                author_email = (
+                    parts[1].strip()
+                    if len(parts) > 1 and parts[1].strip()
+                    else "merger@forgecruise.local"
+                )
+                commit_msg = (
+                    parts[2].strip() if len(parts) > 2 and parts[2].strip() else commit_title
+                )
+                current_tip = self._run_git(
+                    [
+                        "-c",
+                        f"user.name={author_name}",
+                        "-c",
+                        f"user.email={author_email}",
+                        "commit-tree",
+                        tree_sha,
+                        "-p",
+                        current_tip,
+                        "-m",
+                        commit_msg,
+                    ]
+                ).stdout.strip()
+            merge_sha = current_tip
+        else:
+            merge_tree = self._run_git(
+                ["merge-tree", "--write-tree", target_branch, pr.branch_name],
+                check=False,
+            )
+            if merge_tree.returncode != 0:
+                detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
+                raise LocalGitError(
+                    f"Merge conflict merging {pr.branch_name} into {target_branch}: {detail}"
+                )
+            tree_sha = merge_tree.stdout.splitlines()[0].strip()
+
+            parent_args = ["-p", target_sha]
+            if merge_strategy == MergeStrategy.MERGE:
+                parent_args.extend(["-p", source_sha])
+
+            merge_sha = self._run_git(
+                [
+                    "-c",
+                    "user.name=ForgeCruise Merger",
+                    "-c",
+                    "user.email=merger@forgecruise.local",
+                    "commit-tree",
+                    tree_sha,
+                    *parent_args,
+                    "-m",
+                    commit_title,
+                ]
+            ).stdout.strip()
 
         head_symref = self._run_git(
             ["symbolic-ref", "-q", "HEAD"],

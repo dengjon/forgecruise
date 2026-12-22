@@ -8,9 +8,11 @@ from uuid import uuid4
 
 from forgecruise.config import ProjectConfig
 from forgecruise.models import (
+    BaseSyncStrategy,
     CheckStatus,
     CodingRequest,
     Lesson,
+    MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
     PullRequestState,
@@ -97,6 +99,12 @@ class WorkflowEngine:
             except Exception:
                 pr = None
 
+            existing_spec: SpecContract | None = None
+            try:
+                existing_spec = self.spec_store.get_spec(run.spec_id)
+            except Exception:
+                existing_spec = None
+
             now = utc_now_iso()
             if pr is not None and pr.state == PullRequestState.MERGED:
                 updated = self.store.update_run(
@@ -120,6 +128,8 @@ class WorkflowEngine:
                         finished_at=now,
                     )
                 )
+                if run.worktree_path:
+                    self.sandbox.cleanup_worktree(Path(run.worktree_path))
                 self.spec_store.archive_spec(run.spec_id)
                 self.store.append_event(
                     "run.recovered",
@@ -129,13 +139,18 @@ class WorkflowEngine:
                     payload={"outcome": "merged"},
                 )
                 recovered.append(updated)
-            elif run.pr_number is None and run.phase == RunPhase.CODING:
+            elif run.pr_number is None and (
+                run.phase == RunPhase.CODING
+                or (existing_spec is not None and existing_spec.is_promotion)
+            ):
                 # Interrupted before opening a PR: abort stale run and reset Spec to ready
+                if run.worktree_path:
+                    self.sandbox.cleanup_worktree(Path(run.worktree_path))
                 updated = self.store.update_run(
                     run.model_copy(
                         update={
                             "phase": RunPhase.ABORTED,
-                            "status_reason": "Interrupted during initial coding; reset to ready.",
+                            "status_reason": "Interrupted before opening PR; reset to ready.",
                             "finished_at": now,
                         }
                     )
@@ -152,8 +167,10 @@ class WorkflowEngine:
                         finished_at=now,
                     )
                 )
-                existing_spec = self.spec_store.get_spec(run.spec_id)
-                if existing_spec.status in {SpecStatus.ACTIVE, SpecStatus.NEEDS_HUMAN}:
+                if existing_spec is not None and existing_spec.status in {
+                    SpecStatus.ACTIVE,
+                    SpecStatus.NEEDS_HUMAN,
+                }:
                     self.spec_store.set_status(run.spec_id, SpecStatus.READY)
                 self.store.append_event(
                     "run.recovered",
@@ -240,7 +257,7 @@ class WorkflowEngine:
                 processed.append(merged_run)
                 specs = self.sync_specs()
                 by_id = {item.id: item for item in specs}
-            elif pr.approved and pr.checks_status == CheckStatus.PASSED and pr.mergeable:
+            elif self._is_pr_ready_to_merge(spec.target_branch, pr):
                 merged_run = self._complete_merge(spec, latest, pr)
                 processed.append(merged_run)
                 specs = self.sync_specs()
@@ -285,7 +302,12 @@ class WorkflowEngine:
             if not deps_merged:
                 continue
 
-            finished_run = self.execute_spec(spec)
+            if spec.is_promotion:
+                if not self._is_promotion_drained(spec, specs):
+                    continue
+                finished_run = self.execute_promotion(spec)
+            else:
+                finished_run = self.execute_spec(spec)
             processed.append(finished_run)
             available_slots = max(0, available_slots - 1)
             specs = self.sync_specs()
@@ -299,6 +321,9 @@ class WorkflowEngine:
 
     def execute_spec(self, spec: SpecContract) -> RunRecord:
         """Execute Coding -> Review -> Bounded Auto-Fix -> Verify -> Merge for `spec`."""
+        if spec.is_promotion:
+            return self.execute_promotion(spec)
+
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
         branch_name = f"fc/{spec.id}-{spec.slug}"
         run_id = self.store.next_run_id()
@@ -324,6 +349,93 @@ class WorkflowEngine:
             run_id=run.id,
             payload={"branch": branch_name, "lessons": lesson_ids},
         )
+
+        # Lazy integration branch provisioning & cross-branch dependency ancestor check
+        all_specs = self.spec_store.list_specs(include_archived=True)
+        by_id = {item.id: item for item in all_specs}
+        effective_base = self._resolve_effective_base(spec, all_specs)
+        if not self.sandbox.branch_exists(spec.target_branch):
+            if (
+                not self.config.is_protected_branch(spec.target_branch)
+                and effective_base is not None
+            ):
+                try:
+                    created_sha = self.host.ensure_branch(
+                        branch_name=spec.target_branch,
+                        base_branch=effective_base,
+                    )
+                except Exception as exc:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            f"Failed to provision integration branch {spec.target_branch!r} "
+                            f"from {effective_base!r}: {exc}"
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                self.store.append_event(
+                    "branch.provisioned",
+                    (
+                        f"Provisioned integration branch {spec.target_branch!r} "
+                        f"from {effective_base!r} ({created_sha[:8]})."
+                    ),
+                    spec_id=spec.id,
+                    run_id=run.id,
+                    payload={
+                        "branch": spec.target_branch,
+                        "base_branch": effective_base,
+                        "sha": created_sha,
+                    },
+                )
+            else:
+                if self.config.is_protected_branch(spec.target_branch):
+                    reason = (
+                        f"Protected target branch {spec.target_branch!r} does not exist "
+                        "and cannot be auto-provisioned."
+                    )
+                else:
+                    reason = (
+                        f"Target branch {spec.target_branch!r} does not exist and has no "
+                        "base_branch or active Promotion Spec to provision from."
+                    )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
+        parent_branch = effective_base or self._resolve_branch_parent(spec, all_specs)
+        if parent_branch is not None and spec.target_branch != parent_branch:
+            for dep_id in spec.depends_on:
+                dep_spec = by_id.get(dep_id)
+                if (
+                    dep_spec is not None
+                    and dep_spec.status == SpecStatus.MERGED
+                    and dep_spec.target_branch == parent_branch
+                ):
+                    merged_runs = self.store.list_runs(spec_id=dep_id, phases=[RunPhase.MERGED])
+                    dep_sha = merged_runs[0].merge_sha if merged_runs else None
+                    if (
+                        dep_sha
+                        and dep_sha != "merged"
+                        and not self.sandbox.is_ancestor(dep_sha, spec.target_branch)
+                    ):
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=(
+                                f"Integration branch {spec.target_branch!r} does not contain "
+                                f"merged dependency {dep_id} ({dep_sha[:8]}) from "
+                                f"{parent_branch!r}; sync {parent_branch!r} into "
+                                f"{spec.target_branch!r} before retrying."
+                            ),
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        )
 
         try:
             worktree_path, base_sha = self.sandbox.prepare_worktree(
@@ -682,17 +794,506 @@ class WorkflowEngine:
                     return run
                 continue
 
-            # All checks & independent review green -> check protected branch approval gate
-            if self.config.is_protected_branch(spec.target_branch) and not refreshed_pr.approved:
+            # All checks & independent review green -> check protected / CI checks gate
+            if not self._is_pr_ready_to_merge(spec.target_branch, refreshed_pr):
+                if self.config.is_protected_branch(spec.target_branch):
+                    reason = (
+                        f"All checks and AI review passed; awaiting human PR approval on "
+                        f"protected branch {spec.target_branch!r} (PR #{refreshed_pr.number})."
+                    )
+                    suggested_cli = f"forgecruise pr approve {spec.id}{self._cli_flag}"
+                else:
+                    reason = (
+                        f"Waiting for CI checks to pass on {spec.target_branch!r} "
+                        f"(PR #{refreshed_pr.number}, checks={refreshed_pr.checks_status.value})."
+                    )
+                    suggested_cli = f"forgecruise run once --spec {spec.id}{self._cli_flag}"
                 return self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                    reason=(
-                        f"All checks and AI review passed; awaiting human PR approval on "
-                        f"protected branch {spec.target_branch!r} (PR #{refreshed_pr.number})."
+                    reason=reason,
+                    suggested_cli=suggested_cli,
+                )
+
+            return self._complete_merge(spec, run, refreshed_pr)
+
+    # ------------------------------------------------------------------
+    # Promotion Spec Execution State Machine
+    # ------------------------------------------------------------------
+
+    def execute_promotion(self, spec: SpecContract) -> RunRecord:
+        """Promote `spec.promote_from` -> `spec.target_branch` with aggregate audit & review."""
+        if not spec.promote_from:
+            raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
+
+        source_branch = spec.promote_from
+        target_branch = spec.target_branch
+        original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
+        run_id = self.store.next_run_id()
+        active_lessons = self._lesson_provider(spec)
+        lesson_ids = [lesson.id for lesson in active_lessons]
+        max_rounds = self.config.max_autofix_rounds if self.config.promotion_autofix else 0
+
+        self.sync_specs()
+
+        run = RunRecord(
+            id=run_id,
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name=source_branch,
+            target_branch=target_branch,
+            max_autofix_rounds=max_rounds,
+            lessons_used=[],
+        )
+        self.store.create_run(run)
+        self.store.append_event(
+            "run.started",
+            (f"Started promotion run {run.id} for {spec.id} ({source_branch} -> {target_branch})."),
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"branch": source_branch, "target_branch": target_branch, "promotion": True},
+        )
+
+        # 1. Check branch mergeability & commits ahead before opening PR
+        try:
+            mergeable, conflict_files, commits_ahead = self.sandbox.check_branch_mergeability(
+                source_branch, target_branch
+            )
+        except WorkspaceError as exc:
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=str(exc),
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+            )
+
+        if commits_ahead == 0:
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=(
+                    f"Promotion branch {source_branch!r} has 0 commits ahead of "
+                    f"{target_branch!r}; nothing to promote."
+                ),
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+            )
+
+        if not mergeable:
+            files_text = ", ".join(conflict_files) if conflict_files else "(unresolved conflicts)"
+            conflict_reason = (
+                f"Promotion branch {source_branch!r} has merge conflicts with "
+                f"{target_branch!r} in: {files_text}"
+            )
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=0,
+                    kind=StepKind.PR_SYNC,
+                    status=StepStatus.FAILED,
+                    summary=conflict_reason,
+                    finished_at=utc_now_iso(),
+                )
+            )
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=conflict_reason,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+            )
+
+        # 2. Prepare non-destructive promotion worktree checking out existing source_branch
+        try:
+            worktree_path, merge_base_sha, head_sha = self.sandbox.prepare_promotion_worktree(
+                spec.id, source_branch, target_branch
+            )
+        except WorkspaceError as exc:
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=str(exc),
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+            )
+
+        run = self.store.update_run(
+            run.model_copy(
+                update={
+                    "worktree_path": str(worktree_path),
+                    "base_sha": merge_base_sha,
+                    "head_sha": head_sha,
+                }
+            )
+        )
+
+        # 3. Compute Aggregate Path Boundary Envelope & Promotion PR rollup body
+        all_specs = self.spec_store.list_specs(include_archived=True)
+        merged_members = sorted(
+            (
+                item
+                for item in all_specs
+                if item.id != spec.id
+                and item.target_branch == source_branch
+                and item.status == SpecStatus.MERGED
+            ),
+            key=lambda item: item.id,
+        )
+        envelope_spec = self._build_promotion_envelope(spec, merged_members)
+        pr_body = self._render_promotion_pr_body(spec, merged_members)
+
+        # 4. Bounded Review -> Auto-Fix -> Verify convergence loop on promote_from
+        round_num = 0
+        while True:
+            self._enforce_spec_immutability(spec, original_spec_raw)
+
+            # Aggregate zero-trust path boundary audit BEFORE opening PR / pushing autofix
+            boundary = self.sandbox.check_path_boundaries(
+                worktree_path, merge_base_sha, envelope_spec
+            )
+            path_step_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=round_num,
+                    kind=StepKind.PATH_CHECK,
+                    status=path_step_status,
+                    summary=(
+                        f"Aggregate path check clean ({len(boundary.changed_files)} file(s))"
+                        if boundary.passed
+                        else boundary.reason
                     ),
-                    suggested_cli=f"forgecruise pr approve {spec.id}{self._cli_flag}",
+                    finished_at=utc_now_iso(),
+                )
+            )
+            run = self.store.update_run(
+                run.model_copy(update={"changed_files": boundary.changed_files})
+            )
+            if not boundary.passed:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                    reason=boundary.reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
+            # Optional base_sync_strategy == merge_base: merge target_branch into promote_from
+            if round_num == 0 and spec.base_sync_strategy == BaseSyncStrategy.MERGE_BASE:
+                sync_ok, new_base_sha, new_head_sha = self.sandbox.merge_target_into_worktree(
+                    worktree_path, target_branch
+                )
+                if not sync_ok:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            f"Failed to merge {target_branch!r} into {source_branch!r} "
+                            "during base_sync_strategy=merge_base."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                if new_head_sha != head_sha or new_base_sha != merge_base_sha:
+                    merge_base_sha = new_base_sha
+                    head_sha = new_head_sha
+                    run = self.store.update_run(
+                        run.model_copy(
+                            update={
+                                "base_sha": merge_base_sha,
+                                "head_sha": head_sha,
+                            }
+                        )
+                    )
+                    boundary = self.sandbox.check_path_boundaries(
+                        worktree_path, merge_base_sha, envelope_spec
+                    )
+                    run = self.store.update_run(
+                        run.model_copy(update={"changed_files": boundary.changed_files})
+                    )
+
+            # Commit autofix edits (round > 0) and open/update ONE consolidated Promotion PR
+            if round_num > 0:
+                commit_msg = (
+                    f"fix: address promotion review and verification feedback (round {round_num})"
+                )
+                head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
+            else:
+                head_sha = self.sandbox.get_head_sha(worktree_path)
+
+            diff_text = self.sandbox.get_diff(worktree_path, merge_base_sha)
+            pr = self.host.ensure_pull_request(
+                spec=spec,
+                branch_name=source_branch,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=pr_body,
+                force_push=False,
+            )
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=round_num,
+                    kind=StepKind.PR_SYNC,
+                    status=StepStatus.PASSED if pr.mergeable else StepStatus.FAILED,
+                    summary=f"Synchronized Promotion PR #{pr.number} at {head_sha[:8]}",
+                    diff_excerpt=_excerpt(diff_text),
+                    finished_at=utc_now_iso(),
+                )
+            )
+            run = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "head_sha": head_sha,
+                        "pr_number": pr.number,
+                        "pr_url": pr.url,
+                        "pr_approved": pr.approved,
+                    }
+                )
+            )
+            if not pr.mergeable:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=(
+                        f"Promotion PR #{pr.number} has a Git merge conflict with {target_branch}."
+                    ),
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
+            # Holistic 0-Lessons Independent Review (when integration_review is enabled)
+            if spec.integration_review:
+                run = self._set_run_phase(run, RunPhase.IN_REVIEW)
+                review_step = self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=round_num,
+                        kind=StepKind.REVIEW,
+                        status=StepStatus.RUNNING,
+                        summary=f"Dispatching holistic Independent Reviewer (round {round_num})",
+                        lessons_injected=[],
+                    )
+                )
+                try:
+                    review_res = self.runner.run_review(
+                        ReviewRequest(
+                            run_id=run.id,
+                            spec=spec,
+                            worktree_path=worktree_path,
+                            base_sha=merge_base_sha,
+                            head_sha=head_sha,
+                            round_num=round_num,
+                            diff_text=diff_text,
+                            changed_files=boundary.changed_files,
+                        )
+                    )
+                except Exception as exc:
+                    self.store.update_step(
+                        review_step.model_copy(
+                            update={
+                                "status": StepStatus.FAILED,
+                                "summary": f"Holistic independent review failed: {exc}",
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=f"Holistic independent review failed: {exc}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+
+                self.store.add_findings(review_res.findings)
+                self.host.post_comment(
+                    pr_number=pr.number,
+                    body=f"[Round {round_num} Holistic Promotion Review] {review_res.summary}",
+                )
+                self.store.update_step(
+                    review_step.model_copy(
+                        update={
+                            "status": StepStatus.PASSED if review_res.passed else StepStatus.FAILED,
+                            "summary": review_res.summary,
+                            "duration_ms": review_res.duration_ms,
+                            "output_excerpt": _excerpt(review_res.output_log),
+                            "lessons_injected": [],
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                run = self.store.update_run(
+                    run.model_copy(update={"review_ms": run.review_ms + review_res.duration_ms})
+                )
+
+                if not review_res.passed:
+                    blocking = [f for f in review_res.findings if f.severity.blocks_merge]
+                    if not self.config.promotion_autofix or round_num >= max_rounds:
+                        titles = ", ".join(item.title for item in blocking[:3])
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=(
+                                f"Promotion circuit breaker tripped after {round_num} autofix "
+                                f"round(s); unresolved review findings: {titles}"
+                            ),
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        )
+                    round_num += 1
+                    run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
+                    run, ok = self._execute_autofix_round(
+                        spec=envelope_spec,
+                        run=run,
+                        worktree_path=worktree_path,
+                        base_sha=merge_base_sha,
+                        round_num=round_num,
+                        active_lessons=active_lessons,
+                        prior_findings=blocking,
+                        verify_failure_output="",
+                    )
+                    if not ok:
+                        return run
+                    continue
+
+            # Deterministic Verification (trial_merge vs direct run_verify)
+            run = self._set_run_phase(run, RunPhase.VERIFYING)
+            recheck = self.sandbox.check_path_boundaries(
+                worktree_path, merge_base_sha, envelope_spec
+            )
+            if not recheck.passed:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                    reason=recheck.reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
+            verify_cmd = spec.verify_cmd or self.config.default_verify_cmd
+            verify_step = self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=round_num,
+                    kind=StepKind.VERIFY,
+                    status=StepStatus.RUNNING,
+                    summary=(
+                        f"Executing promotion verify_cmd ({spec.base_sync_strategy.value}): "
+                        f"{verify_cmd}"
+                    ),
+                )
+            )
+            if spec.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE:
+                cmd_res = self.sandbox.run_verify_with_trial_merge(
+                    worktree_path, target_branch, verify_cmd
+                )
+            else:
+                cmd_res = self.sandbox.run_verify(worktree_path, verify_cmd)
+
+            refreshed_pr = (
+                self.host.get_pull_request(branch_name=source_branch, pr_number=pr.number) or pr
+            )
+            verify_ok = (
+                cmd_res.succeeded
+                and refreshed_pr.checks_status != CheckStatus.FAILED
+                and refreshed_pr.mergeable
+            )
+            checks_val = refreshed_pr.checks_status.value
+            verify_summary = (
+                f"Promotion verification passed ({verify_cmd}) and host checks {checks_val}"
+                if verify_ok
+                else f"Promotion verify failed (exit={cmd_res.exit_code}, checks={checks_val})"
+            )
+            self.store.update_step(
+                verify_step.model_copy(
+                    update={
+                        "status": StepStatus.PASSED if verify_ok else StepStatus.FAILED,
+                        "summary": verify_summary,
+                        "duration_ms": cmd_res.duration_ms,
+                        "output_excerpt": _excerpt(cmd_res.combined_output),
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+            )
+            run = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "verify_ms": run.verify_ms + cmd_res.duration_ms,
+                        "pr_approved": refreshed_pr.approved,
+                    }
+                )
+            )
+
+            if not refreshed_pr.mergeable:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=(
+                        f"Promotion PR #{refreshed_pr.number} has merge conflicts with "
+                        f"{target_branch}."
+                    ),
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
+            if not verify_ok:
+                failure_log = cmd_res.combined_output or refreshed_pr.checks_summary
+                if not self.config.promotion_autofix or round_num >= max_rounds:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            f"Promotion circuit breaker tripped: verification failed after "
+                            f"{round_num} autofix round(s) ({verify_cmd})."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                round_num += 1
+                run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
+                run, ok = self._execute_autofix_round(
+                    spec=envelope_spec,
+                    run=run,
+                    worktree_path=worktree_path,
+                    base_sha=merge_base_sha,
+                    round_num=round_num,
+                    active_lessons=active_lessons,
+                    prior_findings=[],
+                    verify_failure_output=failure_log,
+                )
+                if not ok:
+                    return run
+                continue
+
+            # Green -> enforce Gate #4 on protected branches (or checks on unprotected)
+            if not self._is_pr_ready_to_merge(target_branch, refreshed_pr):
+                if self.config.is_protected_branch(target_branch):
+                    reason = (
+                        f"All promotion checks and holistic review passed; awaiting human PR "
+                        f"approval on protected branch {target_branch!r} "
+                        f"(PR #{refreshed_pr.number})."
+                    )
+                    suggested_cli = f"forgecruise pr approve {spec.id}{self._cli_flag}"
+                else:
+                    reason = (
+                        f"Waiting for CI checks to pass on {target_branch!r} "
+                        f"(PR #{refreshed_pr.number}, checks={refreshed_pr.checks_status.value})."
+                    )
+                    suggested_cli = f"forgecruise run once --spec {spec.id}{self._cli_flag}"
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                    reason=reason,
+                    suggested_cli=suggested_cli,
                 )
 
             return self._complete_merge(spec, run, refreshed_pr)
@@ -785,6 +1386,135 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
     # Internal State Transition Helpers
     # ------------------------------------------------------------------
+
+    def _is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
+        if not pr.mergeable:
+            return False
+        if self.config.is_protected_branch(target_branch):
+            return pr.approved and pr.checks_status == CheckStatus.PASSED
+        if self.config.require_checks_on_unprotected:
+            return pr.checks_status == CheckStatus.PASSED
+        return pr.checks_status != CheckStatus.FAILED
+
+    @staticmethod
+    def _resolve_effective_base(spec: SpecContract, all_specs: list[SpecContract]) -> str | None:
+        if spec.base_branch:
+            return spec.base_branch
+        for other in all_specs:
+            if (
+                other.is_promotion
+                and other.promote_from == spec.target_branch
+                and not other.archived
+                and other.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                return other.target_branch
+        return None
+
+    @staticmethod
+    def _resolve_branch_parent(spec: SpecContract, all_specs: list[SpecContract]) -> str | None:
+        for other in all_specs:
+            if other.status == SpecStatus.CLOSED:
+                continue
+            if other.target_branch == spec.target_branch and other.base_branch:
+                return other.base_branch
+        for other in all_specs:
+            if other.status == SpecStatus.CLOSED:
+                continue
+            if other.is_promotion and other.promote_from == spec.target_branch:
+                return other.target_branch
+        return None
+
+    def _is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:
+        if not spec.promote_from:
+            return False
+        source_branch = spec.promote_from
+        member_specs = [
+            other
+            for other in all_specs
+            if other.id != spec.id
+            and other.target_branch == source_branch
+            and other.status != SpecStatus.CLOSED
+        ]
+        if spec.wait_for_branch_specs and any(
+            member.status != SpecStatus.MERGED for member in member_specs
+        ):
+            return False
+
+        merged_members = [member for member in member_specs if member.status == SpecStatus.MERGED]
+        if merged_members:
+            return True
+
+        if self.sandbox.branch_exists(source_branch) and self.sandbox.branch_exists(
+            spec.target_branch
+        ):
+            try:
+                _mergeable, _conflicts, commits_ahead = self.sandbox.check_branch_mergeability(
+                    source_branch, spec.target_branch
+                )
+            except WorkspaceError:
+                return False
+            return commits_ahead > 0
+        return False
+
+    @staticmethod
+    def _build_promotion_envelope(
+        spec: SpecContract, merged_members: list[SpecContract]
+    ) -> SpecContract:
+        envelope_specs = [*merged_members, spec]
+        if merged_members and any(not member.allowed_paths for member in merged_members):
+            aggregate_allowed: list[str] = []
+        else:
+            aggregate_allowed = sorted(
+                {path for item in envelope_specs for path in item.allowed_paths}
+            )
+        aggregate_authorized_protected = sorted(
+            {path for item in envelope_specs for path in item.authorized_protected_paths}
+        )
+        return spec.model_copy(
+            update={
+                "allowed_paths": aggregate_allowed,
+                "authorized_protected_paths": aggregate_authorized_protected,
+            }
+        )
+
+    def _render_promotion_pr_body(
+        self, spec: SpecContract, merged_members: list[SpecContract]
+    ) -> str:
+        header = (
+            f"Consolidated Promotion Pull Request for **{spec.id}**: "
+            f"`{spec.promote_from}` -> `{spec.target_branch}`."
+        )
+        if not merged_members:
+            return (
+                f"{header}\n\n"
+                f"_No merged member Specs recorded; promoting commits directly from "
+                f"`{spec.promote_from}`._"
+            )
+
+        lines = [
+            header,
+            "",
+            f"### Included Specs ({len(merged_members)})",
+            "",
+            "| Spec | Title | Owner | Sub-PR | Merge SHA |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for member in merged_members:
+            merged_runs = self.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
+            m_run = merged_runs[0] if merged_runs else self.store.get_latest_run_for_spec(member.id)
+            owner = member.owner or "-"
+            sub_pr = f"#{m_run.pr_number}" if m_run and m_run.pr_number is not None else "-"
+            merge_sha = f"`{m_run.merge_sha[:8]}`" if m_run and m_run.merge_sha else "-"
+            safe_title = member.title.replace("|", "\\|")
+            lines.append(f"| `{member.id}` | {safe_title} | {owner} | {sub_pr} | {merge_sha} |")
+        return "\n".join(lines)
+
+    def _resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
+        if spec.merge_strategy is not None:
+            return spec.merge_strategy
+        if spec.is_promotion:
+            return self.config.default_promotion_merge_strategy
+        return self.config.default_merge_strategy
 
     def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> None:
         spec_path = self.spec_store.resolve_spec_path(spec)
@@ -979,6 +1709,7 @@ class WorkflowEngine:
         pr: PullRequestInfo,
     ) -> RunRecord:
         run = self._set_run_phase(run, RunPhase.MERGING)
+        merge_strategy = self._resolve_merge_strategy(spec)
         merge_step = self.store.add_step(
             TimelineStep(
                 id=_step_id(),
@@ -986,7 +1717,9 @@ class WorkflowEngine:
                 round_num=run.autofix_round,
                 kind=StepKind.MERGE,
                 status=StepStatus.RUNNING,
-                summary=f"Squash-merging PR #{pr.number} into {spec.target_branch}",
+                summary=(
+                    f"Merging ({merge_strategy.value}) PR #{pr.number} into {spec.target_branch}"
+                ),
             )
         )
         commit_title = f"{spec.kind.value}: {spec.title} ({spec.id})"
@@ -995,6 +1728,7 @@ class WorkflowEngine:
                 pr_number=pr.number,
                 target_branch=spec.target_branch,
                 commit_title=commit_title,
+                merge_strategy=merge_strategy,
             )
         except Exception as exc:
             self.store.update_step(
@@ -1010,7 +1744,7 @@ class WorkflowEngine:
                 spec=spec,
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                reason=f"Failed to squash-merge PR #{pr.number}: {exc}",
+                reason=f"Failed to {merge_strategy.value}-merge PR #{pr.number}: {exc}",
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
             )
 

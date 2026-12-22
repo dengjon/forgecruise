@@ -27,7 +27,13 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     GitHubAppConfig,
 )
-from forgecruise.models import CheckStatus, PullRequestInfo, PullRequestState, SpecContract
+from forgecruise.models import (
+    CheckStatus,
+    MergeStrategy,
+    PullRequestInfo,
+    PullRequestState,
+    SpecContract,
+)
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 SignFn = Callable[[bytes, Path], bytes]
@@ -476,6 +482,103 @@ class GitHubCLIAdapter:
             raise GitHostError("Expected JSON object from gh pr view")
         return _parse_gh_pr_payload(payload)
 
+    def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
+        """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""
+        existing = self._exec(
+            [
+                *self._git_remote_prefix(),
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{branch_name}",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
+        if existing.returncode == 0 and existing.stdout.strip():
+            return existing.stdout.strip()
+
+        base_sha: str | None = None
+        for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
+            proc = self._exec(
+                [*self._git_remote_prefix(), "rev-parse", "--verify", ref],
+                check=False,
+                use_bot_token=True,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                base_sha = proc.stdout.strip()
+                break
+
+        if base_sha is None and self.push_branch:
+            self._exec(
+                [*self._git_remote_prefix(), "fetch", "origin", base_branch],
+                check=False,
+                use_bot_token=True,
+            )
+            proc = self._exec(
+                [
+                    *self._git_remote_prefix(),
+                    "rev-parse",
+                    "--verify",
+                    f"refs/remotes/origin/{base_branch}",
+                ],
+                check=False,
+                use_bot_token=True,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                base_sha = proc.stdout.strip()
+
+        if base_sha is None:
+            raise GitHostError(f"Base branch {base_branch!r} not found in {self.repo_root}")
+
+        if not self.push_branch:
+            self._exec(
+                [*self._git_remote_prefix(), "branch", branch_name, base_sha],
+                check=False,
+                use_bot_token=True,
+            )
+            return base_sha
+
+        push_proc = self._exec(
+            [
+                *self._git_remote_prefix(),
+                "push",
+                "origin",
+                f"{base_sha}:refs/heads/{branch_name}",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
+        fetch_proc = self._exec(
+            [*self._git_remote_prefix(), "fetch", "origin", branch_name],
+            check=False,
+            use_bot_token=True,
+        )
+        ref_proc = self._exec(
+            [
+                *self._git_remote_prefix(),
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{branch_name}",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
+        if push_proc.returncode != 0:
+            if fetch_proc.returncode == 0 and ref_proc.returncode == 0 and ref_proc.stdout.strip():
+                return ref_proc.stdout.strip()
+            detail = (
+                push_proc.stderr.strip()
+                or push_proc.stdout.strip()
+                or f"exit {push_proc.returncode}"
+            )
+            raise GitHostError(
+                f"Failed to provision remote branch {branch_name!r} from {base_branch!r}: {detail}"
+            )
+
+        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+            return ref_proc.stdout.strip()
+        return base_sha
+
     def ensure_pull_request(
         self,
         *,
@@ -484,19 +587,43 @@ class GitHubCLIAdapter:
         target_branch: str,
         head_sha: str,
         body: str,
+        force_push: bool = True,
     ) -> PullRequestInfo:
         """Push `branch_name` (when enabled) and create or update the GitHub Pull Request."""
         if self.push_branch:
-            self._exec(
-                [
-                    *self._git_remote_prefix(),
-                    "push",
-                    "--force-with-lease",
-                    "origin",
-                    branch_name,
-                ],
-                use_bot_token=True,
-            )
+            if force_push:
+                self._exec(
+                    [
+                        *self._git_remote_prefix(),
+                        "push",
+                        "--force-with-lease",
+                        "origin",
+                        branch_name,
+                    ],
+                    use_bot_token=True,
+                )
+            else:
+                remote_proc = self._exec(
+                    [
+                        *self._git_remote_prefix(),
+                        "rev-parse",
+                        "--verify",
+                        f"refs/remotes/origin/{branch_name}",
+                    ],
+                    check=False,
+                    use_bot_token=True,
+                )
+                remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+                if not head_sha or remote_sha != head_sha:
+                    self._exec(
+                        [
+                            *self._git_remote_prefix(),
+                            "push",
+                            "origin",
+                            branch_name,
+                        ],
+                        use_bot_token=True,
+                    )
 
         title = f"{spec.id}: {spec.title}"
         existing = self.get_pull_request(branch_name=branch_name)
@@ -562,10 +689,37 @@ class GitHubCLIAdapter:
             raise GitHostError(f"PR #{pr_number} not found after gh pr review --approve")
         return refreshed
 
-    def merge_pull_request(self, *, pr_number: int, target_branch: str, commit_title: str) -> str:
-        """Squash-merge `pr_number` via `gh pr merge --squash` and refresh remote base ref."""
-        self._exec(
-            [
+    def merge_pull_request(
+        self,
+        *,
+        pr_number: int,
+        target_branch: str,
+        commit_title: str,
+        merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+    ) -> str:
+        """Merge `pr_number` via `gh pr merge` (`squash`/`merge`/`rebase`) and refresh base ref."""
+        if merge_strategy == MergeStrategy.MERGE:
+            merge_cmd = [
+                self.gh_bin,
+                "pr",
+                "merge",
+                str(pr_number),
+                "--merge",
+                "--delete-branch",
+                "--subject",
+                commit_title,
+            ]
+        elif merge_strategy == MergeStrategy.REBASE:
+            merge_cmd = [
+                self.gh_bin,
+                "pr",
+                "merge",
+                str(pr_number),
+                "--rebase",
+                "--delete-branch",
+            ]
+        else:
+            merge_cmd = [
                 self.gh_bin,
                 "pr",
                 "merge",
@@ -574,9 +728,9 @@ class GitHubCLIAdapter:
                 "--delete-branch",
                 "--subject",
                 commit_title,
-            ],
-            use_bot_token=True,
-        )
+            ]
+
+        self._exec(merge_cmd, use_bot_token=True)
         view_proc = self._exec(
             [self.gh_bin, "pr", "view", str(pr_number), "--json", "mergeCommit"],
             use_bot_token=True,

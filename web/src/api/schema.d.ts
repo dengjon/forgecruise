@@ -145,6 +145,12 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * BaseSyncStrategy
+         * @description Strategy for keeping a Promotion branch validated against target branch drift.
+         * @enum {string}
+         */
+        BaseSyncStrategy: "trial_merge" | "merge_base" | "none";
+        /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
          * @enum {string}
@@ -237,6 +243,12 @@ export interface components {
          * @enum {string}
          */
         LessonStatus: "candidate" | "active" | "archived";
+        /**
+         * MergeStrategy
+         * @description Git merge strategy used when landing a Pull Request into its target branch.
+         * @enum {string}
+         */
+        MergeStrategy: "squash" | "merge" | "rebase";
         /**
          * NeedsHumanGate
          * @description The four high-leverage human intervention gates.
@@ -535,6 +547,10 @@ export interface components {
              * @default 0
              */
             autofix_round: number;
+            /** Base Branch */
+            base_branch?: string | null;
+            /** @default trial_merge */
+            base_sync_strategy: components["schemas"]["BaseSyncStrategy"];
             /**
              * Body Markdown
              * @default
@@ -558,17 +574,25 @@ export interface components {
             gate_reason: string;
             /** Id */
             id: string;
+            /**
+             * Integration Review
+             * @default true
+             */
+            integration_review: boolean;
             /** @default feat */
             kind: components["schemas"]["SpecKind"];
             /** Latest Run Id */
             latest_run_id?: string | null;
             latest_run_phase?: components["schemas"]["RunPhase"] | null;
+            merge_strategy?: components["schemas"]["MergeStrategy"] | null;
             /** Owner */
             owner?: string | null;
             /** Pr Number */
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Promote From */
+            promote_from?: string | null;
             /** Reviewers */
             reviewers?: string[];
             /**
@@ -601,6 +625,11 @@ export interface components {
             unmet_dependencies?: string[];
             /** Verify Cmd */
             verify_cmd?: string | null;
+            /**
+             * Wait For Branch Specs
+             * @default true
+             */
+            wait_for_branch_specs: boolean;
         };
         /**
          * StageLatencyStats

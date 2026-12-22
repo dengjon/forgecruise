@@ -31,16 +31,23 @@ from forgecruise.config import (
     RunnerKind,
     SpecIdStrategy,
     WorkerRole,
+    WorkspaceConfig,
     load_config,
+    load_workspace_project_context,
     local_overrides_path,
+    project_config_path,
+    project_dir_path,
     runtime_db_path,
     save_config,
+    save_workspace_config,
     specs_root_path,
 )
 from forgecruise.models import (
     SPEC_ID_PATTERN,
+    BaseSyncStrategy,
     DispatchMode,
     FindingSeverity,
+    MergeStrategy,
     NeedsHumanGate,
     ReviewFinding,
     ReviewRequest,
@@ -705,3 +712,231 @@ def test_sqlite_legacy_specs_index_migration(tmp_path: Path) -> None:
         assert reloaded.owner == "dennis"
         assert reloaded.reviewers == ["alice"]
         assert reloaded.dispatch_mode == DispatchMode.LOCAL
+        assert reloaded.base_branch is None
+        assert reloaded.promote_from is None
+        assert reloaded.wait_for_branch_specs is True
+        assert reloaded.merge_strategy is None
+        assert reloaded.integration_review is True
+        assert reloaded.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE
+
+        promoted = reloaded.model_copy(
+            update={
+                "promote_from": "feat/billing",
+                "wait_for_branch_specs": False,
+                "merge_strategy": MergeStrategy.REBASE,
+                "integration_review": False,
+                "base_sync_strategy": BaseSyncStrategy.MERGE_BASE,
+            }
+        )
+        store.upsert_spec(promoted)
+        reloaded_promo = store.get_indexed_spec("FIX-001")
+        assert reloaded_promo is not None
+        assert reloaded_promo.is_promotion is True
+        assert reloaded_promo.promote_from == "feat/billing"
+        assert reloaded_promo.wait_for_branch_specs is False
+        assert reloaded_promo.merge_strategy == MergeStrategy.REBASE
+        assert reloaded_promo.integration_review is False
+        assert reloaded_promo.base_sync_strategy == BaseSyncStrategy.MERGE_BASE
+
+
+def test_promotion_frontmatter_invariants_clean_yaml_and_config_defaults(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    # 1. Config defaults and multi-project workspace inheritance
+    cfg = ProjectConfig()
+    assert cfg.default_merge_strategy == MergeStrategy.SQUASH
+    assert cfg.default_promotion_merge_strategy == MergeStrategy.MERGE
+    assert cfg.promotion_autofix is True
+    assert cfg.require_checks_on_unprotected is False
+
+    ws_root = tmp_path / "ws"
+    ws_cfg = WorkspaceConfig(
+        default_merge_strategy=MergeStrategy.REBASE,
+        default_promotion_merge_strategy=MergeStrategy.MERGE,
+        promotion_autofix=False,
+        require_checks_on_unprotected=True,
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "demo", "repo_path": str(temp_repo)}),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    assert ctx.config.default_merge_strategy == MergeStrategy.REBASE
+    assert ctx.config.default_promotion_merge_strategy == MergeStrategy.MERGE
+    assert ctx.config.promotion_autofix is False
+    assert ctx.config.require_checks_on_unprotected is True
+
+    # 2. Frontmatter invariants on promote_from / base_branch / spec_review
+    promo_raw = """---
+id: PROMOTE-001
+title: Promote billing integration branch
+kind: feat
+status: draft
+target_branch: main
+promote_from: feat/billing
+---
+
+## Goal
+Promote feat/billing to main.
+"""
+    promo = parse_spec_markdown(promo_raw, slug="promote-billing")
+    assert promo.is_promotion is True
+    assert promo.spec_review is False  # defaults to False even when kind=feat
+    assert promo.wait_for_branch_specs is True
+    assert promo.integration_review is True
+    assert promo.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE
+
+    explicit_review_promo = parse_spec_markdown(
+        promo_raw.replace(
+            "promote_from: feat/billing", "promote_from: feat/billing\nspec_review: true"
+        )
+    )
+    assert explicit_review_promo.spec_review is True
+
+    with pytest.raises(SpecValidationError, match="promote_from"):
+        parse_spec_markdown(promo_raw.replace("promote_from: feat/billing", "promote_from: main"))
+
+    with pytest.raises(SpecValidationError, match="base_branch"):
+        parse_spec_markdown(
+            promo_raw.replace(
+                "promote_from: feat/billing", "promote_from: feat/billing\nbase_branch: main"
+            )
+        )
+
+    with pytest.raises(SpecValidationError, match="base_branch"):
+        parse_spec_markdown(
+            """---
+id: FIX-010
+title: Invalid self base
+kind: fix
+target_branch: feat/x
+base_branch: feat/x
+---
+
+## Goal
+Invalid.
+"""
+        )
+
+    # 3. Legacy specs omit all 6 new fields when at defaults
+    spec_store = FilesystemSpecStore(
+        specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
+    )
+    legacy = spec_store.create_spec(kind=SpecKind.FIX, slug="plain-fix", title="Plain fix")
+    rendered_legacy = render_spec_markdown(legacy)
+    for key in (
+        "base_branch:",
+        "promote_from:",
+        "wait_for_branch_specs:",
+        "merge_strategy:",
+        "integration_review:",
+        "base_sync_strategy:",
+    ):
+        assert key not in rendered_legacy
+
+    # 4. Auto-allocates PROMOTE-NNN and round-trips non-default promotion fields
+    auto_promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="ship-billing",
+        title="Promote billing to main",
+        target_branch="main",
+        promote_from="feat/billing",
+        wait_for_branch_specs=False,
+        merge_strategy=MergeStrategy.REBASE,
+        integration_review=False,
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+    )
+    assert auto_promo.id == "PROMOTE-001"
+    assert auto_promo.spec_review is False
+    rendered_promo = render_spec_markdown(auto_promo)
+    assert "promote_from: feat/billing" in rendered_promo
+    assert "wait_for_branch_specs: false" in rendered_promo
+    assert "merge_strategy: rebase" in rendered_promo
+    assert "integration_review: false" in rendered_promo
+    assert "base_sync_strategy: merge_base" in rendered_promo
+    reparsed = parse_spec_markdown(rendered_promo, slug="ship-billing")
+    assert reparsed.merge_strategy == MergeStrategy.REBASE
+    assert reparsed.base_sync_strategy == BaseSyncStrategy.MERGE_BASE
+
+
+def test_branch_lineage_dag_validation_rules(temp_repo: Path) -> None:
+    spec_store = FilesystemSpecStore(
+        specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
+    )
+
+    main_base = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="main-foundation",
+        target_branch="main",
+    )
+    sub_a = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sub-a",
+        target_branch="feat/billing",
+        base_branch="main",
+        depends_on=[main_base.id],  # valid: T_A == parent_of(T_B)
+    )
+    sub_b = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sub-b",
+        target_branch="feat/billing",
+        depends_on=[sub_a.id],  # valid: T_A == T_B
+    )
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-billing",
+        target_branch="main",
+        promote_from="feat/billing",
+        depends_on=[sub_b.id],  # valid: B.is_promotion and B.promote_from == T_A
+    )
+    assert spec_store.validate_dependency_graph() == []
+
+    # Reject cross-branch dependency mismatch (sibling branch feat/other -> feat/billing)
+    bad_sibling = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="other-branch",
+        target_branch="feat/other",
+        base_branch="main",
+        depends_on=[sub_a.id],
+    )
+    errors = spec_store.validate_dependency_graph()
+    assert any(
+        bad_sibling.id in err and sub_a.id in err and "incompatible branch lineage" in err
+        for err in errors
+    )
+    # Close invalid sibling so graph is clean again
+    spec_store.set_status(bad_sibling.id, SpecStatus.CLOSED)
+    assert spec_store.validate_dependency_graph() == []
+
+    # Reject conflicting base_branch for same target_branch
+    conflict_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="conflicting-base",
+        target_branch="feat/billing",
+        base_branch="develop",
+    )
+    errors = spec_store.validate_dependency_graph()
+    assert any("Conflicting base_branch" in err and "feat/billing" in err for err in errors)
+    spec_store.set_status(conflict_spec.id, SpecStatus.CLOSED)
+    assert spec_store.validate_dependency_graph() == []
+
+    # Reject duplicate active Promotion Specs for same (promote_from, target_branch)
+    dup_promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-billing-dup",
+        target_branch="main",
+        promote_from="feat/billing",
+    )
+    assert dup_promo.id == "PROMOTE-002"
+    errors = spec_store.validate_dependency_graph()
+    assert any(
+        "Duplicate active Promotion Specs" in err and promo.id in err and dup_promo.id in err
+        for err in errors
+    )
+
+    # Archiving/merging the first Promotion Spec allows the second to be the sole active one
+    spec_store.archive_spec(promo.id)
+    assert spec_store.validate_dependency_graph() == []
