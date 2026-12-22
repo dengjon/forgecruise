@@ -193,7 +193,8 @@ class LocalGitAdapter:
             body=body,
             head_sha=head_sha,
         )
-        mergeable = self._is_mergeable(target_branch, branch_name)
+        prefer_remote = self.push_branch and self._has_origin_remote()
+        mergeable = self._is_mergeable(target_branch, branch_name, prefer_remote=prefer_remote)
         return pr.model_copy(update={"mergeable": mergeable})
 
     def get_pull_request(

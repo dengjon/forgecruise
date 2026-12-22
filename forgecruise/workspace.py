@@ -457,7 +457,16 @@ class GitWorktreeSandbox:
     ) -> tuple[bool, list[str], int]:
         """Return `(mergeable, conflict_files, commits_ahead)` for `target..source`."""
         target_sha = self._resolve_target_sha(target_branch)
-        source_sha = self._resolve_target_sha(source_branch)
+        try:
+            source_sha = self._resolve_target_sha(source_branch)
+        except WorkspaceError:
+            commit_proc = self._run_git(
+                ["rev-parse", "--verify", f"{source_branch}^{{commit}}"],
+                check=False,
+            )
+            if commit_proc.returncode != 0 or not commit_proc.stdout.strip():
+                raise
+            source_sha = commit_proc.stdout.strip()
         count_proc = self._run_git(
             ["rev-list", "--count", f"{target_sha}..{source_sha}"],
             check=True,
@@ -607,10 +616,10 @@ class GitWorktreeSandbox:
             parts.append(tracked)
 
         untracked_out = self._run_git(
-            ["ls-files", "--others", "--exclude-standard"],
+            ["ls-files", "--others", "--exclude-standard", "-z"],
             cwd=worktree_path,
         ).stdout
-        for rel_line in sorted(line.strip() for line in untracked_out.splitlines() if line.strip()):
+        for rel_line in sorted(item for item in untracked_out.split("\0") if item):
             untracked_diff = self._run_git(
                 ["diff", "--no-index", "--", "/dev/null", rel_line],
                 cwd=worktree_path,

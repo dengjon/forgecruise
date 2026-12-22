@@ -61,6 +61,7 @@ _BLOCKING_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
         HandoffState.READY_FOR_CONVERGE,
         HandoffState.CONVERGING,
         HandoffState.NEEDS_HUMAN,
+        HandoffState.MERGED,
     }
 )
 
@@ -1482,7 +1483,15 @@ class WorkflowEngine:
                 executor_host=executor_host,
                 ade_provider=handoff.ade_provider if handoff else None,
                 ade_workspace_ref=handoff.ade_workspace_ref if handoff else None,
-                coding_session_ref=handoff.ade_session_ref if handoff else None,
+                coding_session_ref=(
+                    handoff.ade_session_ref
+                    if (
+                        handoff is not None
+                        and handoff.executor_host == executor_host
+                        and not self._has_distinct_converge_runner()
+                    )
+                    else None
+                ),
             )
             self.store.create_run(run)
             self.store.append_event(
@@ -1618,6 +1627,24 @@ class WorkflowEngine:
             )
 
         head_sha = self.sandbox.get_head_sha(worktree_path)
+        expected_head_sha = (pr.head_sha if pr is not None and pr.head_sha else None) or (
+            handoff.head_sha if handoff is not None and handoff.head_sha else None
+        )
+        if expected_head_sha and head_sha != expected_head_sha:
+            mismatch_reason = (
+                f"Checked-out branch {branch_name!r} is at stale commit {head_sha[:8]}, "
+                f"expected {expected_head_sha[:8]}; fetch latest remote branch before retrying."
+            )
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=mismatch_reason,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                publish_handoff_stage=HandoffStage.CONVERGE,
+                error_excerpt=mismatch_reason,
+            )
+
         run = self.store.update_run(
             run.model_copy(
                 update={
@@ -1688,10 +1715,17 @@ class WorkflowEngine:
                     error_excerpt=boundary.reason,
                 )
 
-            # 2. Check mergeability against latest target_branch
+            # 2. Commit Converge autofix edits (round > 0) BEFORE checking mergeability & pushing
+            if round_num > 0:
+                commit_msg = f"fix: address converge review and verify feedback (round {round_num})"
+                head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
+            else:
+                head_sha = self.sandbox.get_head_sha(worktree_path)
+
+            # 3. Check mergeability of the exact commit against latest target_branch
             try:
                 mergeable, conflict_files, _commits_ahead = self.sandbox.check_branch_mergeability(
-                    branch_name, spec.target_branch
+                    head_sha, spec.target_branch
                 )
             except WorkspaceError as exc:
                 return self._pause_needs_human(
@@ -1718,13 +1752,6 @@ class WorkflowEngine:
                     publish_handoff_stage=HandoffStage.CONVERGE,
                     error_excerpt=conflict_reason,
                 )
-
-            # 3. Commit Converge autofix edits (round > 0) & ensure Bot PR exists/synced
-            if round_num > 0:
-                commit_msg = f"fix: address converge review and verify feedback (round {round_num})"
-                head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
-            else:
-                head_sha = self.sandbox.get_head_sha(worktree_path)
 
             diff_text = self.sandbox.get_diff(worktree_path, base_sha)
             pr_body = self._render_spec_pr_body(
@@ -2746,6 +2773,7 @@ class WorkflowEngine:
         if spec.spec_review and not spec.spec_approved:
             return False
         latest = self.store.get_latest_run_for_spec(spec.id)
+        bypassed_finished_dispatch = False
         if latest is not None and (
             latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN
         ):
@@ -2754,10 +2782,15 @@ class WorkflowEngine:
             )
             if not (is_finished_dispatch and self.config.handoff_mode == HandoffMode.GIT_STATE):
                 return False
+            bypassed_finished_dispatch = True
         if self.config.handoff_mode == HandoffMode.GIT_STATE:
             env = envelopes.get(spec.id)
             if env is not None and env.state in _BLOCKING_HANDOFF_STATES:
                 return False
+            if env is None and bypassed_finished_dispatch and latest is not None:
+                existing_pr = self._safe_get_pr(latest.branch_name, latest.pr_number)
+                if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
+                    return False
         return all(
             dep_id in by_id and by_id[dep_id].status == SpecStatus.MERGED
             for dep_id in spec.depends_on
@@ -2997,8 +3030,12 @@ class WorkflowEngine:
         force_push: bool = True,
     ) -> None:
         push_fn = getattr(self.host, "push_branch_ref", None)
-        if callable(push_fn):
-            push_fn(branch_name=branch_name, head_sha=head_sha, force_push=force_push)
+        if not callable(push_fn):
+            raise WorkspaceError(
+                f"Host adapter {type(self.host).__name__} does not implement "
+                "push_branch_ref required for pr_creation_mode='shared_bot'."
+            )
+        push_fn(branch_name=branch_name, head_sha=head_sha, force_push=force_push)
 
     def _prepare_converge_worktree(
         self,

@@ -285,11 +285,17 @@ def _build_engine(
 
     sandbox = _build_sandbox(ctx, author_name=author_name, author_email=author_email)
     runner = _build_runner(cfg.runner, antigravity_model=cfg.antigravity_model)
+    eff_converge_runner = cfg.converge_runner or cfg.runner
+    eff_converge_model = (
+        cfg.converge_antigravity_model
+        if cfg.converge_antigravity_model is not None
+        else cfg.antigravity_model
+    )
     converge_runner: AgentRunner | None = None
-    if cfg.converge_runner is not None or cfg.converge_antigravity_model is not None:
+    if eff_converge_runner != cfg.runner or eff_converge_model != cfg.antigravity_model:
         converge_runner = _build_runner(
-            cfg.converge_runner or cfg.runner,
-            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
+            eff_converge_runner,
+            antigravity_model=eff_converge_model,
         )
     host = _build_host(ctx, store, token_provider=token_provider)
 

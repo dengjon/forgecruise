@@ -1383,3 +1383,90 @@ def test_snapshot_worktree_state_catches_binary_and_unicode_untracked_mutations(
     unicode_file.write_text("v2\n", encoding="utf-8")
     snap_uni_2 = sandbox.snapshot_worktree_state(repo)
     assert snap_uni_1 != snap_uni_2
+    diff_text = sandbox.get_diff(repo, _git(repo, "rev-parse", "HEAD"))
+    assert "v2" in diff_text
+
+
+def test_converge_stale_head_mismatch_and_dirty_host_a_no_redispatch(tmp_path: Path) -> None:
+    """Converge pauses on stale checked-out HEAD; dirty Host A never re-dispatches merged Specs."""
+    cluster = _create_hybrid_cluster(tmp_path)
+    try:
+        # 1. Host A dispatches & Host B merges into unprotected integration branch
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="no-redispatch-dirty",
+            title="Avoid re-dispatch after merge when Host A specs repo is dirty",
+            target_branch="feat/integration",
+            base_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.push_spec_changes_from_a("spec: add no-redispatch-dirty")
+
+        class SimpleRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                (request.worktree_path / "app" / "no_redispatch.py").write_text(
+                    "DONE = True\n", encoding="utf-8"
+                )
+                return CodingResult(summary="done", duration_ms=20)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="clean", findings=[])
+
+        engine_a = cluster.host_a.build_engine(runner=SimpleRunner())
+        dispatched = engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(dispatched) == 1
+        assert dispatched[0].pr_number == 1
+
+        cluster.host_b.sync_all()
+        engine_b = cluster.host_b.build_engine(runner=SimpleRunner())
+        merged = engine_b.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(merged) == 1
+        assert merged[0].phase == RunPhase.MERGED
+
+        # Host A has uncommitted dirty edits in its specs repo -> sync_specs_branch skips
+        # while fc/state pull clears the envelope; Host A must NOT re-dispatch the merged Spec!
+        (cluster.host_a.specs_repo / "scratch.tmp").write_text("dirty\n", encoding="utf-8")
+        cluster.host_a.channel.pull()
+        assert cluster.host_a.channel.get_envelope("demo-app", spec.id) is None
+        assert engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH) == []
+
+        # 2. Converge pauses cleanly if checked-out HEAD does not match PR head_sha
+        (cluster.host_a.specs_repo / "scratch.tmp").unlink()
+        cluster.host_a.sync_all()
+        spec2 = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="stale-head-guard",
+            title="Pause converge if checked-out branch lags PR head_sha",
+            target_branch="feat/integration",
+            base_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec2.id)
+        cluster.push_spec_changes_from_a("spec: add stale-head-guard")
+
+        d2 = engine_a.tick(spec_id=spec2.id, worker_role=WorkerRole.DISPATCH)
+        assert len(d2) == 1
+        stale_sha = d2[0].head_sha
+        assert stale_sha is not None
+
+        cluster.host_b.sync_all()
+        # Simulate PR reporting a newer un-fetched head_sha while Host B only has stale_sha
+        pr2 = cluster.host_b.host.get_pull_request(
+            branch_name=d2[0].branch_name, pr_number=d2[0].pr_number
+        )
+        assert pr2 is not None
+        newer_pr = pr2.model_copy(update={"head_sha": "f" * 40})
+        paused = engine_b.converge_spec(
+            cluster.host_b.spec_store.get_spec(spec2.id),
+            handoff=cluster.host_b.channel.get_envelope("demo-app", spec2.id),
+            pr=newer_pr,
+            worker_role=WorkerRole.CONVERGE,
+        )
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "stale commit" in paused.status_reason
+    finally:
+        cluster.close()
