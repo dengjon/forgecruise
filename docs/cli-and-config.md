@@ -83,6 +83,36 @@ setup_cmd: "python3 -m venv $FORGECRUISE_STATE_DIR/venv && $FORGECRUISE_STATE_DI
 default_verify_cmd: "$FORGECRUISE_STATE_DIR/venv/bin/pytest -q"
 ```
 
+### Optional Orca ADE Backend (`.forgecruise/local.yaml`)
+
+Keep Orca settings machine-local in gitignored `.forgecruise/local.yaml` so shared repositories stay 100% ADE-free. Recommended Hybrid Approach A pairs visible Orca Coding/Auto-Fix sessions with a decoupled headless OS-sandboxed `review_runner`:
+
+```yaml
+# .forgecruise/local.yaml (gitignored)
+sandbox: orca                    # git | orca (env: FORGECRUISE_SANDBOX)
+runner: orca                     # mock | codex | antigravity | orca
+review_runner: antigravity       # headless OS-sandboxed reviewer (env: FORGECRUISE_REVIEW_RUNNER)
+review_antigravity_model: null   # optional model override for headless Antigravity review
+orca:
+  cli_bin: null                  # auto-resolves ORCA_CLI_COMMAND -> orca-dev -> orca-ide (Linux) -> orca
+  repo_selector: null            # optional explicit Orca repo selector (auto-matched/registered by default)
+  coding_agent: antigravity      # Orca agent id for coding/auto-fix
+  coding_model: null
+  coding_effort: null
+  surface: chat                  # chat | terminal (chat preserves session_ref across Auto-Fix)
+  review_agent: null             # fallback when runner=orca is also used for review
+  review_model: null
+  review_effort: null
+  setup_policy: skip             # inherit | run | skip
+  environment: null              # optional paired Orca environment selector
+  turn_timeout_sec: null         # optional override (precedence: request > turn_timeout_sec > stage timeout)
+  poll_interval_sec: 2.0
+  keep_worktree_on_needs_human: true
+  auto_register_repo: true
+```
+
+When `sandbox: orca` or `runner: orca` is enabled, `forgecruise doctor` validates safe Orca CLI resolution (explicitly avoiding Linux GNOME `/usr/bin/orca`) and reports `orca status --json` health without ever invoking `orca open`.
+
 ### Multi-Host Auth (`host_auth`) for GitLab & Bitbucket
 
 Projects targeting GitLab or Bitbucket (Cloud or Data Center / Server) configure `host` and `host_auth` in `workspace.yaml` or `projects/<id>/config.yaml` (keeping bot tokens and human approval tokens strictly separated):
@@ -159,7 +189,11 @@ host: local           # local | github
 | `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
-| `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, or `antigravity`. |
+| `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |
+| `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, `antigravity`, or `orca` (env: `FORGECRUISE_RUNNER`). |
+| `review_runner` | `null` | Optional dedicated runner for Independent Review (e.g. headless `antigravity` or `codex` when `runner: orca`; env: `FORGECRUISE_REVIEW_RUNNER`). |
+| `review_antigravity_model` | `null` | Optional model override when `review_runner` is `antigravity`. |
+| `orca` | `null` | Optional `OrcaConfig` block (`cli_bin`, `coding_agent`, `surface`, `setup_policy`, `turn_timeout_sec`, `auto_register_repo`, etc.). |
 | `host` | `"local"` | Pull Request backend: `local`, `github`, `gitlab`, or `bitbucket`. |
 | `host_auth` | `null` | Structured auth settings for GitLab / Bitbucket (`provider`, `flavor`, `api_base_url`, `token_env`, `token_file`, `human_token_env`). |
 | `worker_role` | `"all"` | Stage ownership: `all`, `dispatch` (local inner loop), or `converge` (shared outer loop); env: `FORGECRUISE_WORKER_ROLE`. |
@@ -225,6 +259,39 @@ forgecruise spec promote <source-branch> --into <target-branch> \
 forgecruise spec check <ID> [--path .] [--json]
 forgecruise spec ready <ID> [--path .] [--json]
 forgecruise spec approve <ID> [--path .] [--json]
+forgecruise spec claim <ID> [--ade-provider orca] [--workspace-ref <ref>] [--session-ref <id>] [--path .] [--project <id>] [--json]
+```
+
+### ADE-Agnostic Atomic CLI Primitives & Automation Precheck
+
+Drive individual deterministic control-plane stages from interactive ADE sessions (Orca, Cursor, Claude Code, Codex) or zero-token scheduled automations:
+
+```bash
+# Deterministic path boundary guard (exit 0 clean, 1 violation)
+forgecruise check paths <ID> --worktree <dir> [--base-sha <sha>] [--path .] [--project <id>] [--json]
+
+# Deterministic sanitized verification command (exit 0 pass, 1 fail)
+forgecruise verify <ID> --worktree <dir> [--stage dispatch|converge] [--cmd "..."] [--path .] [--project <id>] [--json]
+
+# Epistemically isolated 0-lessons review with read-only worktree check (exit 0 pass, 1 blocking findings)
+forgecruise review <ID> --worktree <dir> [--base-sha <sha>] [--runner mock|codex|antigravity|orca] [--round 0] [--path .] [--project <id>] [--json]
+
+# Path-guarded commit, Bot PR creation/update, and fc/state ready_for_converge handoff
+forgecruise pr handoff <ID> --worktree <dir> [--base-sha <sha>] [--message "..."] \
+  [--coding-ms 0] [--review-ms 0] [--rounds 0] [--reviewed-head-sha <sha>] \
+  [--ade-provider orca] [--workspace-ref <ref>] [--session-ref <id>] [--path .] [--project <id>] [--json]
+
+# Zero-token, side-effect-free readiness probe (exit 0 actionable work exists, 1 idle)
+forgecruise run precheck [--role all|dispatch|converge] [--owner <handle|me>] [--all-projects] [--path .] [--project <id>] [--json]
+```
+
+Example zero-token Orca Automation registration:
+
+```bash
+orca-ide automations create \
+  --name forgecruise-dispatch \
+  --precheck "forgecruise run precheck --role dispatch --owner me --all-projects" \
+  --command "forgecruise run once --role dispatch --owner me --all-projects"
 ```
 
 ### Autonomous Execution, Multi-Project Daemon & Recovery

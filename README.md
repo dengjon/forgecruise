@@ -141,6 +141,13 @@ ForgeCruise scales seamlessly across three deployment topologies without changin
 | **Shared-Host** | Central team server coordinating multiple GitHub / GitLab / Bitbucket repos from one `engineering-specs` workspace behind a reverse proxy / SSO. | `forgecruise run daemon --all-projects` + `forgecruise serve` |
 | **Hybrid Split-Stage** | Engineer laptops run fast **Local Dispatch** (`--role dispatch --owner me`), push branches & publish platform-agnostic `fc/state` handoff envelopes; the shared server runs **Shared Converge** (`--role converge --all-projects`) for independent review, full CI verification, and merge. | Laptop: `forgecruise run daemon --all-projects --role dispatch --owner me`<br>Server: `forgecruise run daemon --all-projects --role converge` |
 
+### Optional Orca ADE Integration & Atomic CLI Primitives
+
+ForgeCruise remains 100% standalone with zero hard dependency on any IDE/ADE, and supports two complementary integration paths for Agentic Development Environments (such as **Orca**, Cursor, Claude Code, or Codex):
+
+- **Hybrid ADE Backend (Approach A)**: Set `sandbox: orca`, `runner: orca`, and a decoupled headless `review_runner: antigravity` (or `codex`) in `.forgecruise/local.yaml` so Dispatch worktrees and Coding/Auto-Fix chat sessions appear natively in Orca (with live card status, cross-platform PR/MR links, and `--unread` attention badges on `Needs You` gates) while Independent Review stays OS-sandboxed with zero lessons injected.
+- **ADE-Agnostic Atomic CLI Primitives & Zero-Token Automations (Approach B)**: Interactive ADE sessions can invoke deterministic `--json` governance primitives directly (`forgecruise spec claim`, `forgecruise check paths`, `forgecruise verify`, `forgecruise review`, `forgecruise pr handoff`), and Orca Automations can gate runs with zero LLM tokens using `forgecruise run precheck --role dispatch --owner me --all-projects` (exits `0` when actionable work exists, `1` when idle).
+
 Multi-Spec initiatives targeting a shared integration branch compose via `base_branch`, `forgecruise spec retarget`, and `forgecruise spec promote <branch> --into main` (creating a Promotion Spec with configurable `merge_strategy` and holistic integration review). See [Unified Spec Workflow](docs/workflow.md) and [CLI & Config](docs/cli-and-config.md) for full references.
 
 Canonical Spec control-plane layout:

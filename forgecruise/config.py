@@ -19,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from forgecruise.models import DispatchMode, MergeStrategy, ReviewScopePolicy
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
+ENV_SANDBOX = "FORGECRUISE_SANDBOX"
+ENV_REVIEW_RUNNER = "FORGECRUISE_REVIEW_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
 ENV_ANTIGRAVITY_MODEL = "FORGECRUISE_ANTIGRAVITY_MODEL"
 ENV_WORKSPACE = "FORGECRUISE_WORKSPACE"
@@ -48,7 +50,11 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "coding_timeout_sec",
         "review_timeout_sec",
         "max_coding_continuations",
+        "sandbox",
         "runner",
+        "review_runner",
+        "review_antigravity_model",
+        "orca",
         "host",
         "antigravity_model",
         "github_app",
@@ -75,7 +81,11 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
 )
 
 _LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
+    "sandbox",
     "runner",
+    "review_runner",
+    "review_antigravity_model",
+    "orca",
     "host",
     "antigravity_model",
     "github_app",
@@ -103,7 +113,11 @@ _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
     "repo_path",
     "setup_cmd",
     "default_verify_cmd",
+    "sandbox",
     "runner",
+    "review_runner",
+    "review_antigravity_model",
+    "orca",
     "host",
     "antigravity_model",
     "worker_role",
@@ -131,12 +145,20 @@ class ConfigError(RuntimeError):
     """Raised when ForgeCruise workspace or project configuration is missing or invalid."""
 
 
+class SandboxKind(StrEnum):
+    """Supported isolated worktree execution backends."""
+
+    GIT = "git"
+    ORCA = "orca"
+
+
 class RunnerKind(StrEnum):
     """Supported coding and review execution backends."""
 
     MOCK = "mock"
     CODEX = "codex"
     ANTIGRAVITY = "antigravity"
+    ORCA = "orca"
 
 
 class HostKind(StrEnum):
@@ -204,6 +226,53 @@ class ReviewPolicyConfig(BaseModel):
     @field_validator("skeptic_verifier_antigravity_model")
     @classmethod
     def _strip_optional_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class OrcaConfig(BaseModel):
+    """Optional Orca ADE integration configuration for worktrees and visible agent sessions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cli_bin: str | None = None
+    repo_selector: str | None = None
+    coding_agent: str = Field(default="antigravity", min_length=1)
+    coding_model: str | None = None
+    coding_effort: str | None = None
+    surface: Literal["chat", "terminal"] = Field(default="chat")
+    review_agent: str | None = None
+    review_model: str | None = None
+    review_effort: str | None = None
+    setup_policy: Literal["inherit", "run", "skip"] = Field(default="skip")
+    environment: str | None = None
+    turn_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    poll_interval_sec: float = Field(default=2.0, ge=0.2, le=30.0)
+    keep_worktree_on_needs_human: bool = Field(default=True)
+    auto_register_repo: bool = Field(default=True)
+
+    @field_validator("coding_agent")
+    @classmethod
+    def _strip_coding_agent(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("coding_agent cannot be empty")
+        return cleaned
+
+    @field_validator(
+        "cli_bin",
+        "repo_selector",
+        "coding_model",
+        "coding_effort",
+        "review_agent",
+        "review_model",
+        "review_effort",
+        "environment",
+    )
+    @classmethod
+    def _strip_optional_str(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
@@ -426,7 +495,11 @@ class ProjectConfig(BaseModel):
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
     spec_dir: str = Field(default="specs", min_length=1)
+    sandbox: SandboxKind = Field(default=SandboxKind.GIT)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
+    review_runner: RunnerKind | None = None
+    review_antigravity_model: str | None = None
+    orca: OrcaConfig | None = None
     host: HostKind = Field(default=HostKind.LOCAL)
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
@@ -473,6 +546,7 @@ class ProjectConfig(BaseModel):
         "repo_path",
         "setup_cmd",
         "antigravity_model",
+        "review_antigravity_model",
         "dispatch_verify_cmd",
         "converge_verify_cmd",
         "converge_antigravity_model",
@@ -511,7 +585,11 @@ class WorkspaceConfig(BaseModel):
     coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
+    sandbox: SandboxKind = Field(default=SandboxKind.GIT)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
+    review_runner: RunnerKind | None = None
+    review_antigravity_model: str | None = None
+    orca: OrcaConfig | None = None
     host: HostKind = Field(default=HostKind.LOCAL)
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
@@ -556,6 +634,7 @@ class WorkspaceConfig(BaseModel):
     @field_validator(
         "min_engine_version",
         "antigravity_model",
+        "review_antigravity_model",
         "dispatch_verify_cmd",
         "converge_verify_cmd",
         "converge_antigravity_model",
@@ -578,7 +657,11 @@ class LocalProjectOverride(BaseModel):
     repo_path: str | None = None
     setup_cmd: str | None = None
     default_verify_cmd: str | None = None
+    sandbox: SandboxKind | None = None
     runner: RunnerKind | None = None
+    review_runner: RunnerKind | None = None
+    review_antigravity_model: str | None = None
+    orca: OrcaConfig | None = None
     host: HostKind | None = None
     antigravity_model: str | None = None
     worker_role: WorkerRole | None = None
@@ -605,6 +688,7 @@ class LocalProjectOverride(BaseModel):
         "setup_cmd",
         "default_verify_cmd",
         "antigravity_model",
+        "review_antigravity_model",
         "handoff_branch",
         "dispatch_verify_cmd",
         "converge_verify_cmd",
@@ -625,7 +709,11 @@ class LocalOverridesConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    sandbox: SandboxKind | None = None
     runner: RunnerKind | None = None
+    review_runner: RunnerKind | None = None
+    review_antigravity_model: str | None = None
+    orca: OrcaConfig | None = None
     host: HostKind | None = None
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
@@ -651,6 +739,7 @@ class LocalOverridesConfig(BaseModel):
 
     @field_validator(
         "antigravity_model",
+        "review_antigravity_model",
         "handoff_branch",
         "dispatch_verify_cmd",
         "converge_verify_cmd",
@@ -821,6 +910,27 @@ def _merge_review_policy(base: Any, override: Any) -> Any:
     return merged
 
 
+def _merge_orca_config(base: Any, override: Any) -> Any:
+    """Merge layered `orca` mappings, preserving unset fields from lower layers."""
+    if override is None:
+        return base
+    if base is None:
+        if isinstance(override, BaseModel):
+            return override.model_dump(mode="python")
+        return dict(override)
+    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
+    over_dict = (
+        override.model_dump(mode="python", exclude_unset=True)
+        if isinstance(override, BaseModel)
+        else dict(override)
+    )
+    merged = dict(base_dict)
+    for key, val in over_dict.items():
+        if val is not None:
+            merged[key] = val
+    return merged
+
+
 def apply_env_overrides(
     config: ProjectConfig,
     env: Mapping[str, str] | None = None,
@@ -828,6 +938,16 @@ def apply_env_overrides(
     """Apply transient per-machine environment overrides without mutating YAML on disk."""
     source = os.environ if env is None else env
     updates: dict[str, Any] = {}
+
+    raw_sandbox = source.get(ENV_SANDBOX, "").strip().lower()
+    if raw_sandbox:
+        try:
+            updates["sandbox"] = SandboxKind(raw_sandbox)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in SandboxKind)
+            raise ConfigError(
+                f"Invalid {ENV_SANDBOX}={raw_sandbox!r}; expected one of: {valid}"
+            ) from exc
 
     raw_runner = source.get(ENV_RUNNER, "").strip().lower()
     if raw_runner:
@@ -837,6 +957,16 @@ def apply_env_overrides(
             valid = ", ".join(item.value for item in RunnerKind)
             raise ConfigError(
                 f"Invalid {ENV_RUNNER}={raw_runner!r}; expected one of: {valid}"
+            ) from exc
+
+    raw_review_runner = source.get(ENV_REVIEW_RUNNER, "").strip().lower()
+    if raw_review_runner:
+        try:
+            updates["review_runner"] = RunnerKind(raw_review_runner)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in RunnerKind)
+            raise ConfigError(
+                f"Invalid {ENV_REVIEW_RUNNER}={raw_review_runner!r}; expected one of: {valid}"
             ) from exc
 
     raw_host = source.get(ENV_HOST, "").strip().lower()
@@ -931,6 +1061,8 @@ def load_config(
                     raw_data[global_key] = _merge_host_auth(raw_data.get(global_key), val)
                 elif global_key == "review_policy":
                     raw_data[global_key] = _merge_review_policy(raw_data.get(global_key), val)
+                elif global_key == "orca":
+                    raw_data[global_key] = _merge_orca_config(raw_data.get(global_key), val)
                 else:
                     raw_data[global_key] = val
     try:
@@ -1211,6 +1343,8 @@ def load_workspace_project_context(
             merged[key] = _merge_host_auth(merged.get(key), val)
         elif key == "review_policy":
             merged[key] = _merge_review_policy(merged.get(key), val)
+        elif key == "orca":
+            merged[key] = _merge_orca_config(merged.get(key), val)
         else:
             merged[key] = val
     repo_path_anchor = proj_dir
@@ -1225,6 +1359,8 @@ def load_workspace_project_context(
                     merged[global_key] = _merge_host_auth(merged.get(global_key), val)
                 elif global_key == "review_policy":
                     merged[global_key] = _merge_review_policy(merged.get(global_key), val)
+                elif global_key == "orca":
+                    merged[global_key] = _merge_orca_config(merged.get(global_key), val)
                 else:
                     merged[global_key] = val
         proj_local = local_cfg.projects.get(clean_id)
@@ -1236,6 +1372,8 @@ def load_workspace_project_context(
                         merged[field_name] = _merge_host_auth(merged.get(field_name), val)
                     elif field_name == "review_policy":
                         merged[field_name] = _merge_review_policy(merged.get(field_name), val)
+                    elif field_name == "orca":
+                        merged[field_name] = _merge_orca_config(merged.get(field_name), val)
                     else:
                         merged[field_name] = val
                     if field_name == "repo_path":
