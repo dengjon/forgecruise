@@ -976,7 +976,7 @@ class WorkflowEngine:
                                     f"({latest.head_sha[:8]} -> {live_sha[:8]})."
                                 ),
                                 latest_run=latest,
-                                pr=pr.model_copy(update={"head_sha": live_sha}),
+                                pr=pr,
                                 handoff=envelope,
                                 head_sha=live_sha,
                             )
@@ -1041,7 +1041,7 @@ class WorkflowEngine:
                                         f"({latest.head_sha[:8]} -> {live_sha[:8]})."
                                     ),
                                     latest_run=latest,
-                                    pr=pr.model_copy(update={"head_sha": live_sha}),
+                                    pr=pr,
                                     handoff=envelope,
                                     head_sha=live_sha,
                                 )
@@ -1082,9 +1082,10 @@ class WorkflowEngine:
                         queued_ids.add(spec.id)
                     continue
 
-                # 1d. Completed same-host Dispatch waiting for Converge
+                # 1d. Completed same-host Dispatch waiting for Converge (non-git_state mode)
                 if (
-                    latest is not None
+                    not self._handoff_enabled()
+                    and latest is not None
                     and latest.stage == RunStage.DISPATCH
                     and latest.finished_at is not None
                     and latest.phase.is_transient
@@ -1142,9 +1143,19 @@ class WorkflowEngine:
             if spec.archived or spec.status != SpecStatus.READY:
                 continue
 
+            envelope = envelopes_by_id.get(spec.id.upper())
             latest = self.store.get_latest_run_for_spec(spec.id)
-            if latest is not None and (
-                latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN
+            completed_dispatch_cleared_on_state = (
+                self._handoff_enabled()
+                and envelope is None
+                and latest is not None
+                and latest.stage == RunStage.DISPATCH
+                and latest.finished_at is not None
+            )
+            if (
+                latest is not None
+                and not completed_dispatch_cleared_on_state
+                and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN)
             ):
                 continue
 
@@ -1180,7 +1191,6 @@ class WorkflowEngine:
             if not self._matches_dispatch_mode(spec, effective_role):
                 continue
 
-            envelope = envelopes_by_id.get(spec.id.upper())
             if envelope is not None:
                 if envelope.state in {
                     HandoffState.NEEDS_HUMAN,
@@ -2080,6 +2090,8 @@ class WorkflowEngine:
             try:
                 self.handoff_channel.claim_spec(converge_claim, allow_same_host_reclaim=True)
             except ClaimConflictError:
+                if _existing_worktree is not None:
+                    self.sandbox.cleanup_worktree(_existing_worktree)
                 if _existing_run is None:
                     self.store.update_run(
                         run.model_copy(
@@ -2089,6 +2101,33 @@ class WorkflowEngine:
                                 "finished_at": utc_now_iso(),
                             }
                         )
+                    )
+                else:
+                    self.store.update_run(
+                        run.model_copy(
+                            update={
+                                "stage": RunStage.DISPATCH,
+                                "status_reason": (
+                                    "Dispatched and handed off to concurrent Converge worker."
+                                ),
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                    self.store.append_event(
+                        "run.handed_off",
+                        (
+                            f"Dispatched {spec.id} and handed off to concurrent Converge worker "
+                            f"({run.head_sha[:8] if run.head_sha else 'unknown'})."
+                        ),
+                        spec_id=spec.id,
+                        run_id=run.id,
+                        payload={
+                            "branch": branch_name,
+                            "head_sha": run.head_sha,
+                            "pr_number": run.pr_number,
+                            "pr_url": run.pr_url,
+                        },
                     )
                 raise
 
@@ -2169,9 +2208,20 @@ class WorkflowEngine:
             )
 
         # 5. Ensure Bot PR exists (critical for `shared_bot` mode and resumed manual pushes)
-        current_pr = pr or self.host.get_pull_request(
-            branch_name=branch_name,
-            pr_number=run.pr_number,
+        current_pr = (
+            (
+                self.host.get_pull_request(
+                    branch_name=branch_name,
+                    pr_number=pr.number if pr is not None else run.pr_number,
+                )
+                if checked_out_fresh
+                else None
+            )
+            or pr
+            or self.host.get_pull_request(
+                branch_name=branch_name,
+                pr_number=run.pr_number,
+            )
         )
         if current_pr is not None and current_pr.state == PullRequestState.MERGED:
             return self._record_external_merge(spec, run, current_pr)
@@ -3496,7 +3546,10 @@ class WorkflowEngine:
         """Reset a `needs_human` Spec back to `ready` and abort the paused run."""
         spec = self.spec_store.get_spec(spec_id)
         latest = self.store.get_latest_run_for_spec(spec.id)
-        if latest is not None and latest.phase == RunPhase.NEEDS_HUMAN:
+        if latest is not None and (
+            latest.phase == RunPhase.NEEDS_HUMAN
+            or (latest.stage == RunStage.DISPATCH and latest.finished_at is not None)
+        ):
             if latest.worktree_path:
                 self.sandbox.cleanup_worktree(Path(latest.worktree_path))
             self.store.update_run(

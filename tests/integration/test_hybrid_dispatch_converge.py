@@ -971,3 +971,342 @@ def test_dispatch_tick_skips_cleanly_on_concurrent_fc_state_claim_conflict(
         with pytest.raises(ClaimConflictError):
             engine_a.dispatch_spec(spec)
         assert store_a.list_runs() == []
+
+
+def test_execute_spec_converge_claim_conflict_cleans_worktree_and_slot(
+    tmp_path: Path,
+) -> None:
+    """ClaimConflictError inside execute_spec -> converge_spec cleans worktree & frees slot."""
+    from forgecruise.models import HandoffEnvelope, compute_spec_sha
+
+    env = _init_hybrid_two_host_env(tmp_path)
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={
+            "worker_role": WorkerRole.ALL,
+            "host_id": "shared-a",
+            "max_concurrent_runs": 1,
+        }
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec_1 = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="race-slot-one",
+        title="Spec 1 hits concurrent converge claim",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_2 = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="race-slot-two",
+        title="Spec 2 verifies concurrency slot is not leaked",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec_1.id)
+    spec_store_a.mark_ready(spec_2.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", "feat(specs): add two specs for claim race")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    channel_a = GitStateChannel(env["host_a_specs"], single_repo=True)
+    channel_b = GitStateChannel(env["host_b_specs"], single_repo=True)
+    orig_claim = channel_a.claim_spec
+
+    def _raced_claim(envelope: HandoffEnvelope, **kwargs: object) -> HandoffEnvelope:
+        # Simulate concurrent Converge worker claiming Spec 1 right before Host A claims converge
+        if envelope.spec_id == spec_1.id and envelope.stage == HandoffStage.CONVERGE:
+            channel_b.claim_spec(
+                HandoffEnvelope(
+                    project_id=cfg_a.project_name,
+                    spec_id=spec_1.id,
+                    spec_sha=compute_spec_sha(spec_1),
+                    executor_host="converge-worker-b",
+                    stage=HandoffStage.CONVERGE,
+                    state=HandoffState.CONVERGING,
+                    branch_name=envelope.branch_name,
+                    head_sha=envelope.head_sha,
+                ),
+                allow_same_host_reclaim=False,
+            )
+        return orig_claim(envelope, **kwargs)  # type: ignore[arg-type]
+
+    channel_a.claim_spec = _raced_claim  # type: ignore[method-assign]
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+    ):
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=MockRunner(),
+            host=LocalGitAdapter(env["host_a_target"], shared_pr_store),
+            handoff_channel=channel_a,
+        )
+
+        # Tick 1: Spec 1 dispatches, then concurrent worker claims converge -> ClaimConflictError
+        runs_1 = engine_a.tick(spec_id=spec_1.id, worker_role=WorkerRole.ALL)
+        assert runs_1 == []
+
+        run_1 = store_a.get_latest_run_for_spec(spec_1.id)
+        assert run_1 is not None
+        assert run_1.stage == RunStage.DISPATCH
+        assert run_1.finished_at is not None
+        assert run_1.worktree_path is not None
+        assert not Path(run_1.worktree_path).exists()
+
+        # Pending work does NOT re-queue Spec 1 while converge-worker-b owns CONVERGING
+        pending = engine_a.inspect_pending_work(worker_role=WorkerRole.ALL)
+        assert [item["spec_id"] for item in pending] == [spec_2.id]
+
+        # Tick 2: max_concurrent_runs=1 is NOT leaked, so Spec 2 executes immediately
+        runs_2 = engine_a.tick(worker_role=WorkerRole.ALL)
+        assert len(runs_2) == 1
+        assert runs_2[0].spec_id == spec_2.id
+        assert runs_2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+
+def test_manual_push_recovery_refreshes_mergeability_and_invalidates_approval(
+    tmp_path: Path,
+) -> None:
+    """Manual pushes post-conflict and post-approval refresh LocalGitAdapter PR state cleanly."""
+    env = _init_hybrid_two_host_env(tmp_path)
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={"worker_role": WorkerRole.DISPATCH, "host_id": "laptop-a"}
+    )
+    cfg_b = load_config(env["host_b_specs"]).model_copy(
+        update={"worker_role": WorkerRole.CONVERGE, "host_id": "shared-b"}
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec_store_b = FilesystemSpecStore(
+        specs_root_path(env["host_b_specs"], cfg_b), repo_root=env["host_b_specs"]
+    )
+    spec = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="manual-push-refresh",
+        title="Manual push refreshes mergeability and invalidates stale approval",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", f"feat(specs): add {spec.id}")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    runner_a = MockRunner(
+        scenarios={
+            spec.id: MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"hello {name}"  # branch edit\n'
+                    )
+                }
+            )
+        }
+    )
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+        RuntimeStore(runtime_db_path(env["host_b_specs"])) as store_b,
+    ):
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=runner_a,
+            host=LocalGitAdapter(env["host_a_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_a_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_a_specs"], specs_root=specs_root_path(env["host_a_specs"], cfg_a)
+            ),
+        )
+        engine_b = WorkflowEngine(
+            repo_root=env["host_b_target"],
+            config=cfg_b,
+            spec_store=spec_store_b,
+            store=store_b,
+            sandbox=GitWorktreeSandbox(env["host_b_target"], protected_paths=cfg_b.protected_paths),
+            runner=MockRunner(),
+            host=LocalGitAdapter(env["host_b_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_b_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_b_specs"], specs_root=specs_root_path(env["host_b_specs"], cfg_b)
+            ),
+        )
+
+        # 1. Host A dispatches cleanly
+        assert len(engine_a.tick(worker_role=WorkerRole.DISPATCH)) == 1
+        branch_name = f"fc/{spec.id}-{spec.slug}"
+
+        # 2. Introduce a conflicting commit on origin/main before Host B converges
+        eng_clone = tmp_path / "engineer-conflict-clone"
+        _git(tmp_path, "clone", str(env["bare_target"]), str(eng_clone))
+        _git(eng_clone, "config", "user.name", "Engineer")
+        _git(eng_clone, "config", "user.email", "eng@example.com")
+        (eng_clone / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name}"  # main edit\n',
+            encoding="utf-8",
+        )
+        _git(eng_clone, "add", "app/service.py")
+        _git(eng_clone, "commit", "-m", "main: conflicting edit")
+        _git(eng_clone, "push", "origin", "main")
+
+        # 3. Host B detects merge conflict and trips Gate #3
+        runs_b1 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b1) == 1
+        assert runs_b1[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b1[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "conflict" in runs_b1[0].status_reason.lower()
+
+        # 4. Engineer resolves conflict by merging origin/main into fc/<ID>-<slug> and pushing
+        _git(eng_clone, "fetch", "origin")
+        _git(eng_clone, "checkout", "-B", branch_name, f"origin/{branch_name}")
+        _git(eng_clone, "merge", "-X", "ours", "origin/main", "-m", "resolve conflict")
+        (eng_clone / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name}"  # resolved\n',
+            encoding="utf-8",
+        )
+        _git(eng_clone, "add", "app/service.py")
+        _git(eng_clone, "commit", "--amend", "--no-edit")
+        resolved_sha = _git(eng_clone, "rev-parse", "HEAD")
+        _git(eng_clone, "push", "--force", "origin", branch_name)
+
+        # 5. Host B refreshes mergeability post-checkout and advances to AWAITING_PR_APPROVAL
+        runs_b2 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b2) == 1
+        assert runs_b2[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert runs_b2[0].head_sha == resolved_sha
+
+        pr_after_resolve = shared_pr_store.get_local_pr(branch_name=branch_name)
+        assert pr_after_resolve is not None
+        assert pr_after_resolve.head_sha == resolved_sha
+
+        # 6. Mark PR approved at resolved_sha, then engineer pushes another commit before merge
+        engine_b.host.approve_pull_request(pr_number=pr_after_resolve.number, approver="reviewer")
+        approved_pr = shared_pr_store.get_local_pr(branch_name=branch_name)
+        assert approved_pr is not None and approved_pr.approved is True
+
+        (eng_clone / "app" / "extra.py").write_text("X = 2\n", encoding="utf-8")
+        _git(eng_clone, "add", "app/extra.py")
+        _git(eng_clone, "commit", "-m", "manual followup after approval")
+        followup_sha = _git(eng_clone, "rev-parse", "HEAD")
+        _git(eng_clone, "push", "origin", branch_name)
+
+        # 7. Host B must re-converge, invalidate stale approval, and pause at AWAITING_PR_APPROVAL
+        runs_b3 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b3) == 1
+        assert runs_b3[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b3[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert runs_b3[0].head_sha == followup_sha
+        assert runs_b3[0].pr_approved is False
+
+        pr_after_followup = shared_pr_store.get_local_pr(branch_name=branch_name)
+        assert pr_after_followup is not None
+        assert pr_after_followup.head_sha == followup_sha
+        assert pr_after_followup.approved is False
+
+
+def test_retry_spec_aborts_completed_dispatch_and_unblocks_redispatch(
+    tmp_path: Path,
+) -> None:
+    """Clearing fc/state via retry on Host B or Host A never deadlocks re-dispatch on Host A."""
+    env = _init_hybrid_two_host_env(tmp_path)
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={"worker_role": WorkerRole.DISPATCH, "host_id": "laptop-a"}
+    )
+    cfg_b = load_config(env["host_b_specs"]).model_copy(
+        update={
+            "worker_role": WorkerRole.CONVERGE,
+            "host_id": "shared-b",
+            "max_autofix_rounds": 0,
+            "converge_verify_cmd": "python3 -c \"import sys; print('fail'); sys.exit(1)\"",
+        }
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec_store_b = FilesystemSpecStore(
+        specs_root_path(env["host_b_specs"], cfg_b), repo_root=env["host_b_specs"]
+    )
+    spec = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="retry-redispatch",
+        title="Verify retry unblocks re-dispatch across hosts",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", f"feat(specs): add {spec.id}")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+        RuntimeStore(runtime_db_path(env["host_b_specs"])) as store_b,
+    ):
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=MockRunner(),
+            host=LocalGitAdapter(env["host_a_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_a_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_a_specs"], specs_root=specs_root_path(env["host_a_specs"], cfg_a)
+            ),
+        )
+        engine_b = WorkflowEngine(
+            repo_root=env["host_b_target"],
+            config=cfg_b,
+            spec_store=spec_store_b,
+            store=store_b,
+            sandbox=GitWorktreeSandbox(env["host_b_target"], protected_paths=cfg_b.protected_paths),
+            runner=MockRunner(),
+            host=LocalGitAdapter(env["host_b_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_b_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_b_specs"], specs_root=specs_root_path(env["host_b_specs"], cfg_b)
+            ),
+        )
+
+        # 1. Host A dispatches; Host B fails converge -> NEEDS_HUMAN
+        runs_a1 = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a1) == 1
+        assert runs_a1[0].stage == RunStage.DISPATCH
+        assert runs_a1[0].finished_at is not None
+
+        runs_b1 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b1) == 1
+        assert runs_b1[0].phase == RunPhase.NEEDS_HUMAN
+
+        # 2. Retry on Host B clears fc/state while Host A still has its completed DISPATCH run
+        engine_b.retry_spec(spec.id)
+        runs_a2 = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a2) == 1
+        assert runs_a2[0].id != runs_a1[0].id
+        assert runs_a2[0].stage == RunStage.DISPATCH
+
+        # 3. Retry directly on Host A aborts its completed DISPATCH run & clears fc/state
+        engine_a.retry_spec(spec.id)
+        aborted_a2 = store_a.get_run(runs_a2[0].id)
+        assert aborted_a2 is not None
+        assert aborted_a2.phase == RunPhase.ABORTED
+
+        runs_a3 = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a3) == 1
+        assert runs_a3[0].id != runs_a2[0].id
+        assert runs_a3[0].stage == RunStage.DISPATCH

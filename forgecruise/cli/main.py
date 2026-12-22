@@ -346,12 +346,12 @@ def _build_engine(
     control_plane_syncer: ControlPlaneSyncer | None = None
     if cfg.handoff_mode == HandoffMode.GIT_STATE:
         handoff_channel = GitStateChannel(
-            ctx.control_root,
+            ctx.workspace_root,
             handoff_branch=cfg.handoff_branch,
             single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         )
         control_plane_syncer = ControlPlaneSyncer(
-            ctx.control_root,
+            ctx.workspace_root,
             specs_root=ctx.specs_root,
         )
 

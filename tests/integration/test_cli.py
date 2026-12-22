@@ -904,3 +904,148 @@ def test_cli_run_once_and_daemon_role_and_owner_routing(
     assert daemon_data["ok"] is True
     assert daemon_data["cycles"] == 1
     assert daemon_data["executed_runs"] == 1
+
+
+def test_build_engine_multi_project_handoff_uses_workspace_root(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Multi-project `git_state` binds GitStateChannel and ControlPlaneSyncer to workspace_root."""
+    import subprocess
+
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import HandoffMode, resolve_workspace
+    from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    ws_bare = tmp_path / "ws-origin.git"
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "init", "--bare", str(ws_bare)],
+        check=True,
+    )
+    ws_root = tmp_path / "control-workspace"
+    ws_root.mkdir()
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "init", "-b", "main"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.name", "Test"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.email", "t@local"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "remote", "add", "origin", str(ws_bare)],
+        cwd=ws_root,
+        check=True,
+    )
+
+    repo_alpha = git_repo_factory(tmp_path / "target-alpha")
+    repo_beta = git_repo_factory(tmp_path / "target-beta")
+
+    assert cli_runner.invoke(app, ["workspace", "init", "--path", str(ws_root)]).exit_code == 0
+    assert (
+        cli_runner.invoke(
+            app,
+            [
+                "project",
+                "add",
+                "alpha",
+                "--repo-path",
+                str(repo_alpha),
+                "--path",
+                str(ws_root),
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        cli_runner.invoke(
+            app,
+            [
+                "project",
+                "add",
+                "beta",
+                "--repo-path",
+                str(repo_beta),
+                "--path",
+                str(ws_root),
+            ],
+        ).exit_code
+        == 0
+    )
+
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "add", "-A"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "init multi-project ws"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "push", "-u", "origin", "main"],
+        cwd=ws_root,
+        check=True,
+    )
+
+    ctx_alpha = resolve_workspace(ws_root, project="alpha")
+    ctx_beta = resolve_workspace(ws_root, project="beta")
+    ctx_alpha = ctx_alpha.model_copy(
+        update={
+            "config": ctx_alpha.config.model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+        }
+    )
+    ctx_beta = ctx_beta.model_copy(
+        update={
+            "config": ctx_beta.config.model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+        }
+    )
+
+    with (
+        RuntimeStore(ctx_alpha.runtime_db) as store_a,
+        RuntimeStore(ctx_beta.runtime_db) as store_b,
+    ):
+        engine_a = _build_engine(
+            ctx_alpha,
+            FilesystemSpecStore(ctx_alpha.specs_root, repo_root=ctx_alpha.control_root),
+            FilesystemLessonStore(ctx_alpha.lessons_dir),
+            store_a,
+        )
+        engine_b = _build_engine(
+            ctx_beta,
+            FilesystemSpecStore(ctx_beta.specs_root, repo_root=ctx_beta.control_root),
+            FilesystemLessonStore(ctx_beta.lessons_dir),
+            store_b,
+        )
+
+        assert isinstance(engine_a.handoff_channel, GitStateChannel)
+        assert isinstance(engine_a.control_plane_syncer, ControlPlaneSyncer)
+        assert isinstance(engine_b.handoff_channel, GitStateChannel)
+        assert isinstance(engine_b.control_plane_syncer, ControlPlaneSyncer)
+
+        assert engine_a.handoff_channel.control_root == ws_root.resolve()
+        assert engine_a.control_plane_syncer.control_root == ws_root.resolve()
+        assert engine_b.handoff_channel.control_root == ws_root.resolve()
+        assert engine_b.control_plane_syncer.control_root == ws_root.resolve()
+
+        # Both projects share the workspace-level fc/state worktree cleanly without crashing or
+        # making the workspace repo dirty.
+        engine_a.sync_control_plane()
+        engine_b.sync_control_plane()
+        sync_a = engine_a.control_plane_syncer.sync_specs_branch()
+        sync_b = engine_b.control_plane_syncer.sync_specs_branch()
+        assert sync_a.status != "skipped_dirty"
+        assert sync_b.status != "skipped_dirty"
+        assert engine_a.handoff_channel.worktree_path == engine_b.handoff_channel.worktree_path
+        assert engine_a.handoff_channel.worktree_path.is_dir()
