@@ -670,6 +670,24 @@ class WorkflowEngine:
                     SpecStatus.NEEDS_HUMAN,
                 }:
                     self.spec_store.set_status(run.spec_id, SpecStatus.READY)
+                if self._handoff_enabled():
+                    assert self.handoff_channel is not None
+                    with contextlib.suppress(HandoffError):
+                        envelope = self.handoff_channel.get_envelope(
+                            self._channel_project_id(),
+                            run.spec_id,
+                            pull_first=True,
+                        )
+                        if (
+                            envelope is not None
+                            and envelope.executor_host == self.config.resolved_host_id()
+                            and envelope.state
+                            not in {HandoffState.MERGED, HandoffState.READY_FOR_CONVERGE}
+                        ):
+                            self.handoff_channel.clear_envelope(
+                                self._channel_project_id(),
+                                run.spec_id,
+                            )
                 self.store.append_event(
                     "run.recovered",
                     f"Reset interrupted pre-PR run {run.id} ({run.spec_id}) to ready.",
@@ -701,6 +719,58 @@ class WorkflowEngine:
                     comment=reason,
                     needs_attention=True,
                 )
+                if self._handoff_enabled():
+                    assert self.handoff_channel is not None
+                    with contextlib.suppress(HandoffError):
+                        envelope = self.handoff_channel.get_envelope(
+                            self._channel_project_id(),
+                            run.spec_id,
+                            pull_first=True,
+                        )
+                        if (
+                            envelope is None
+                            or envelope.executor_host == self.config.resolved_host_id()
+                        ):
+                            if run.stage == RunStage.CONVERGE or (
+                                existing_spec is not None and existing_spec.is_promotion
+                            ):
+                                recovery_stage = HandoffStage.CONVERGE
+                            elif run.stage == RunStage.DISPATCH:
+                                recovery_stage = HandoffStage.DISPATCH
+                            elif envelope is not None and envelope.stage in {
+                                HandoffStage.DISPATCH,
+                                HandoffStage.CONVERGE,
+                            }:
+                                recovery_stage = envelope.stage
+                            else:
+                                recovery_stage = (
+                                    HandoffStage.CONVERGE
+                                    if run.pr_number is not None
+                                    else HandoffStage.DISPATCH
+                                )
+                            if existing_spec is not None:
+                                self._publish_handoff_state(
+                                    spec=existing_spec,
+                                    run=updated,
+                                    stage=recovery_stage,
+                                    state=HandoffState.NEEDS_HUMAN,
+                                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                    reason=reason,
+                                    error_excerpt=reason,
+                                )
+                            elif envelope is not None:
+                                self.handoff_channel.publish_envelope(
+                                    envelope.model_copy(
+                                        update={
+                                            "stage": recovery_stage,
+                                            "state": HandoffState.NEEDS_HUMAN,
+                                            "gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                            "reason": reason,
+                                            "error_excerpt": reason,
+                                            "updated_at": utc_now_iso(),
+                                        }
+                                    )
+                                )
                 self.store.add_step(
                     TimelineStep(
                         id=_step_id(),
@@ -746,8 +816,7 @@ class WorkflowEngine:
 
         if self._handoff_enabled():
             self.sync_control_plane()
-            if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
-                self._fetch_target_origin()
+            self._fetch_target_origin()
 
         specs = self.sync_specs()
         processed: list[RunRecord] = []
@@ -2138,9 +2207,8 @@ class WorkflowEngine:
             head_sha = self.sandbox.get_head_sha(worktree_path)
             checked_out_fresh = False
         else:
-            if self._handoff_enabled() or effective_role == WorkerRole.CONVERGE:
-                self._fetch_target_origin()
-                self._sync_local_target_branch_from_origin(spec.target_branch)
+            self._fetch_target_origin()
+            self._sync_local_target_branch_from_origin(spec.target_branch)
             try:
                 worktree_path, base_sha = self.sandbox.checkout_existing_branch(
                     spec.id, branch_name, spec.target_branch
@@ -2398,15 +2466,37 @@ class WorkflowEngine:
                     review_profile=converge_review_profile,
                     verify_profile=converge_verify_profile,
                 )
-                current_pr = self.host.ensure_pull_request(
-                    spec=spec,
-                    branch_name=branch_name,
-                    target_branch=spec.target_branch,
-                    head_sha=head_sha,
-                    body=self._render_pr_body(spec, pr_meta),
-                )
-                if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
-                    self._push_target_branch_to_origin(worktree_path, branch_name, force=True)
+                try:
+                    current_pr = self.host.ensure_pull_request(
+                        spec=spec,
+                        branch_name=branch_name,
+                        target_branch=spec.target_branch,
+                        head_sha=head_sha,
+                        body=self._render_pr_body(spec, pr_meta),
+                    )
+                    if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
+                        self._push_target_branch_to_origin(worktree_path, branch_name, force=True)
+                except Exception as exc:
+                    self.store.add_step(
+                        TimelineStep(
+                            id=_step_id(),
+                            run_id=run.id,
+                            round_num=step_round,
+                            kind=StepKind.PR_SYNC,
+                            status=StepStatus.FAILED,
+                            summary=f"Failed to synchronize Converge PR: {exc}",
+                            finished_at=utc_now_iso(),
+                        )
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=f"Failed to synchronize Converge PR: {exc}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(str(exc)),
+                    )
                 self._safe_attach_worktree_reference(worktree_path, url=current_pr.url)
                 self.store.add_step(
                     TimelineStep(
