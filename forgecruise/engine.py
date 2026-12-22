@@ -34,7 +34,9 @@ from forgecruise.review import (
     build_issue_ledger,
     evaluate_convergence_progress,
     normalize_finding_fingerprint,
+    split_unified_diff_by_file,
 )
+from forgecruise.runners.codex import RunnerTimeoutError
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError
@@ -86,6 +88,7 @@ class WorkflowEngine:
             runner=runner,
             skeptic_verifier_runner=skeptic_verifier_runner,
             policy=config.review_policy,
+            review_timeout_sec=config.review_timeout_sec,
         )
 
     def sync_specs(self) -> list[SpecContract]:
@@ -479,62 +482,21 @@ class WorkflowEngine:
             )
         )
 
-        # Initial coding pass (round 0)
-        coding_step = self.store.add_step(
-            TimelineStep(
-                id=_step_id(),
-                run_id=run.id,
-                round_num=0,
-                kind=StepKind.CODING,
-                status=StepStatus.RUNNING,
-                summary=f"Running Coding Agent in isolated worktree ({branch_name})",
-                lessons_injected=lesson_ids,
-            )
+        # Initial coding pass (round 0) with progress-aware bounded continuation
+        run, coding_ok = self._run_coding_with_continuation(
+            spec=spec,
+            run=run,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            round_num=0,
+            is_autofix=False,
+            active_lessons=active_lessons,
+            prior_findings=[],
+            verify_failure_output="",
+            original_spec_raw=original_spec_raw,
         )
-        try:
-            coding_res = self.runner.run_coding(
-                CodingRequest(
-                    run_id=run.id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    round_num=0,
-                    is_autofix=False,
-                ),
-                active_lessons,
-            )
-        except Exception as exc:
-            self.store.update_step(
-                coding_step.model_copy(
-                    update={
-                        "status": StepStatus.FAILED,
-                        "summary": f"Coding runner failed: {exc}",
-                        "finished_at": utc_now_iso(),
-                    }
-                )
-            )
-            return self._pause_needs_human(
-                spec=spec,
-                run=run,
-                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                reason=f"Coding runner failed: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-            )
-
-        self.store.update_step(
-            coding_step.model_copy(
-                update={
-                    "status": StepStatus.PASSED,
-                    "summary": coding_res.summary,
-                    "duration_ms": coding_res.duration_ms,
-                    "output_excerpt": _excerpt(coding_res.output_log),
-                    "finished_at": utc_now_iso(),
-                }
-            )
-        )
-        run = self.store.update_run(
-            run.model_copy(update={"coding_ms": run.coding_ms + coding_res.duration_ms})
-        )
+        if not coding_ok:
+            return run
 
         # Bounded Review -> Auto-Fix -> Verify convergence loop
         round_num = 0
@@ -734,6 +696,7 @@ class WorkflowEngine:
                     active_lessons=active_lessons,
                     prior_findings=blocking,
                     verify_failure_output="",
+                    original_spec_raw=original_spec_raw,
                 )
                 if not ok:
                     return run
@@ -832,6 +795,7 @@ class WorkflowEngine:
                     active_lessons=active_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
+                    original_spec_raw=original_spec_raw,
                 )
                 if not ok:
                     return run
@@ -1265,6 +1229,8 @@ class WorkflowEngine:
                         active_lessons=active_lessons,
                         prior_findings=blocking,
                         verify_failure_output="",
+                        original_spec_raw=original_spec_raw,
+                        immutability_spec=spec,
                     )
                     if not ok:
                         return run
@@ -1375,6 +1341,8 @@ class WorkflowEngine:
                     active_lessons=active_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
+                    original_spec_raw=original_spec_raw,
+                    immutability_spec=spec,
                 )
                 if not ok:
                     return run
@@ -1632,16 +1600,305 @@ class WorkflowEngine:
             return self.config.default_promotion_merge_strategy
         return self.config.default_merge_strategy
 
-    def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> None:
+    def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> bool:
         spec_path = self.spec_store.resolve_spec_path(spec)
         if not spec_path.is_file():
-            return
+            return False
         current = self.spec_store.get_spec(spec.id)
         if (
             current.allowed_paths != spec.allowed_paths
             or current.authorized_protected_paths != spec.authorized_protected_paths
         ):
             spec_path.write_text(original_raw, encoding="utf-8")
+            return True
+        return False
+
+    @staticmethod
+    def _build_continuation_context(
+        *,
+        changed_files: list[str],
+        diff_text: str,
+        partial_output: str,
+        timeout_sec: int,
+        attempt: int,
+        max_continuations: int,
+    ) -> str:
+        stats_by_file: dict[str, tuple[int, int]] = {}
+        for rel_path, chunk in split_unified_diff_by_file(diff_text):
+            added = 0
+            removed = 0
+            for line in chunk.splitlines():
+                if line.startswith("+++") or line.startswith("---"):
+                    continue
+                if line.startswith("+"):
+                    added += 1
+                elif line.startswith("-"):
+                    removed += 1
+            stats_by_file[rel_path] = (added, removed)
+
+        lines = [
+            f"- Previous attempt timed out after `{timeout_sec}s` "
+            f"(launching continuation `{attempt}/{max_continuations}`).",
+            f"- Preserved changed files in worktree ({len(changed_files)} total):",
+        ]
+        max_listed = 50
+        for rel_path in changed_files[:max_listed]:
+            if rel_path in stats_by_file:
+                added, removed = stats_by_file[rel_path]
+                lines.append(f"  - `{rel_path}` (+{added}/-{removed})")
+            else:
+                lines.append(f"  - `{rel_path}` (new/untracked or binary)")
+        if len(changed_files) > max_listed:
+            lines.append(f"  - ... and {len(changed_files) - max_listed} more file(s)")
+
+        excerpt = _excerpt(partial_output, limit=1600)
+        if excerpt:
+            lines.extend(
+                [
+                    "- Bounded partial output from timed-out turn:",
+                    "```text",
+                    excerpt,
+                    "```",
+                ]
+            )
+        return "\n".join(lines)
+
+    def _run_coding_with_continuation(
+        self,
+        *,
+        spec: SpecContract,
+        run: RunRecord,
+        worktree_path: Path,
+        base_sha: str,
+        round_num: int,
+        is_autofix: bool,
+        active_lessons: list[Lesson],
+        prior_findings: list[ReviewFinding],
+        verify_failure_output: str,
+        original_spec_raw: str | None = None,
+        immutability_spec: SpecContract | None = None,
+    ) -> tuple[RunRecord, bool]:
+        lesson_ids = [lesson.id for lesson in active_lessons]
+        effective_timeout = spec.coding_timeout_sec or self.config.coding_timeout_sec
+        effective_max_continuations = (
+            spec.max_coding_continuations
+            if spec.max_coding_continuations is not None
+            else self.config.max_coding_continuations
+        )
+        step_kind = StepKind.AUTOFIX if is_autofix else StepKind.CODING
+        stage_label = f"Auto-Fix round {round_num}" if is_autofix else "Coding runner"
+        duration_field = "autofix_ms" if is_autofix else "coding_ms"
+
+        attempt = 0
+        continuation_context = ""
+        total_elapsed_ms = 0
+
+        while True:
+            if attempt == 0:
+                running_summary = (
+                    f"Running Auto-Fix round {round_num}"
+                    if is_autofix
+                    else f"Running Coding Agent in isolated worktree ({run.branch_name})"
+                )
+            else:
+                running_summary = (
+                    f"Running Auto-Fix round {round_num} continuation "
+                    f"{attempt}/{effective_max_continuations}"
+                    if is_autofix
+                    else f"Running Coding Agent continuation "
+                    f"{attempt}/{effective_max_continuations} ({run.branch_name})"
+                )
+
+            attempt_step = self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=round_num,
+                    kind=step_kind,
+                    status=StepStatus.RUNNING,
+                    summary=running_summary,
+                    lessons_injected=lesson_ids,
+                )
+            )
+            before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+
+            try:
+                coding_res = self.runner.run_coding(
+                    CodingRequest(
+                        run_id=run.id,
+                        spec=spec,
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
+                        round_num=round_num,
+                        is_autofix=is_autofix,
+                        prior_findings=prior_findings,
+                        verify_failure_output=verify_failure_output,
+                        timeout_sec=effective_timeout,
+                        continuation_attempt=attempt,
+                        continuation_context=continuation_context,
+                    ),
+                    active_lessons,
+                )
+            except RunnerTimeoutError as exc:
+                total_elapsed_ms += exc.elapsed_ms
+                current_ms = run.autofix_ms if is_autofix else run.coding_ms
+                run = self.store.update_run(
+                    run.model_copy(update={duration_field: current_ms + exc.elapsed_ms})
+                )
+                self.store.update_step(
+                    attempt_step.model_copy(
+                        update={
+                            "status": StepStatus.FAILED,
+                            "summary": (
+                                f"{stage_label} timed out after {exc.timeout_sec}s "
+                                f"(attempt {attempt + 1})"
+                            ),
+                            "duration_ms": exc.elapsed_ms,
+                            "output_excerpt": _excerpt(exc.partial_output or str(exc)),
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+
+                # Priority 1: Enforce spec immutability & path boundaries before continuing
+                spec_mutated = (
+                    self._enforce_spec_immutability(immutability_spec or spec, original_spec_raw)
+                    if original_spec_raw is not None
+                    else False
+                )
+                boundary = self.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
+                run = self.store.update_run(
+                    run.model_copy(update={"changed_files": boundary.changed_files})
+                )
+                if spec_mutated or not boundary.passed:
+                    reasons: list[str] = []
+                    if spec_mutated:
+                        reasons.append(
+                            "Spec contract frontmatter was mutated during timed-out turn"
+                        )
+                    if not boundary.passed and boundary.reason:
+                        reasons.append(boundary.reason)
+                    violation_reason = "; ".join(reasons) or "Path boundary violation"
+                    self.store.add_step(
+                        TimelineStep(
+                            id=_step_id(),
+                            run_id=run.id,
+                            round_num=round_num,
+                            kind=StepKind.PATH_CHECK,
+                            status=StepStatus.FAILED,
+                            summary=violation_reason,
+                            finished_at=utc_now_iso(),
+                        )
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                        reason=violation_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                    return paused, False
+
+                # Priority 2: Deterministic progress detection via worktree state snapshot
+                after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+                if after_snapshot == before_snapshot:
+                    stalled_reason = (
+                        f"{stage_label} stalled and timed out after {exc.timeout_sec}s "
+                        f"with zero worktree progress (attempt {attempt + 1})."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=stalled_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                    return paused, False
+
+                # Priority 3: Bounded continuation when real progress occurred and budget remains
+                if attempt < effective_max_continuations:
+                    next_attempt = attempt + 1
+                    diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+                    continuation_context = self._build_continuation_context(
+                        changed_files=boundary.changed_files,
+                        diff_text=diff_text,
+                        partial_output=exc.partial_output,
+                        timeout_sec=exc.timeout_sec,
+                        attempt=next_attempt,
+                        max_continuations=effective_max_continuations,
+                    )
+                    self.store.append_event(
+                        "run.coding_continuation",
+                        (
+                            f"{stage_label} timed out after {exc.timeout_sec}s with progress "
+                            f"({len(boundary.changed_files)} changed file(s)); launching "
+                            f"continuation {next_attempt}/{effective_max_continuations}."
+                        ),
+                        spec_id=spec.id,
+                        run_id=run.id,
+                        payload={
+                            "continuation_attempt": next_attempt,
+                            "max_continuations": effective_max_continuations,
+                            "timeout_sec": exc.timeout_sec,
+                            "changed_files_count": len(boundary.changed_files),
+                        },
+                    )
+                    attempt = next_attempt
+                    continue
+
+                # Continuation budget exhausted (including max_coding_continuations == 0)
+                attempts_total = attempt + 1
+                elapsed_sec = round(total_elapsed_ms / 1000.0, 1)
+                exhausted_reason = (
+                    f"{stage_label} timed out and exhausted continuation budget after "
+                    f"{attempts_total} attempt(s) ({effective_max_continuations} continuation(s) "
+                    f"max, {elapsed_sec}s elapsed; {len(boundary.changed_files)} changed file(s) "
+                    "preserved in worktree)."
+                )
+                paused = self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=exhausted_reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+                return paused, False
+
+            except Exception as exc:
+                self.store.update_step(
+                    attempt_step.model_copy(
+                        update={
+                            "status": StepStatus.FAILED,
+                            "summary": f"{stage_label} failed: {exc}",
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                paused = self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=f"{stage_label} failed: {exc}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+                return paused, False
+
+            self.store.update_step(
+                attempt_step.model_copy(
+                    update={
+                        "status": StepStatus.PASSED,
+                        "summary": coding_res.summary,
+                        "duration_ms": coding_res.duration_ms,
+                        "output_excerpt": _excerpt(coding_res.output_log),
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+            )
+            current_ms = run.autofix_ms if is_autofix else run.coding_ms
+            run = self.store.update_run(
+                run.model_copy(update={duration_field: current_ms + coding_res.duration_ms})
+            )
+            return run, True
 
     def _run_convergent_review(
         self,
@@ -1720,8 +1977,9 @@ class WorkflowEngine:
         active_lessons: list[Lesson],
         prior_findings: list[ReviewFinding],
         verify_failure_output: str,
+        original_spec_raw: str | None = None,
+        immutability_spec: SpecContract | None = None,
     ) -> tuple[RunRecord, bool]:
-        lesson_ids = [lesson.id for lesson in active_lessons]
         run = self.store.update_run(
             run.model_copy(
                 update={
@@ -1738,65 +1996,19 @@ class WorkflowEngine:
             payload={"phase": RunPhase.AUTO_FIXING.value, "round": round_num},
         )
 
-        autofix_step = self.store.add_step(
-            TimelineStep(
-                id=_step_id(),
-                run_id=run.id,
-                round_num=round_num,
-                kind=StepKind.AUTOFIX,
-                status=StepStatus.RUNNING,
-                summary=f"Running Auto-Fix round {round_num}",
-                lessons_injected=lesson_ids,
-            )
+        return self._run_coding_with_continuation(
+            spec=spec,
+            run=run,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            round_num=round_num,
+            is_autofix=True,
+            active_lessons=active_lessons,
+            prior_findings=prior_findings,
+            verify_failure_output=verify_failure_output,
+            original_spec_raw=original_spec_raw,
+            immutability_spec=immutability_spec,
         )
-        try:
-            fix_res = self.runner.run_coding(
-                CodingRequest(
-                    run_id=run.id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    round_num=round_num,
-                    is_autofix=True,
-                    prior_findings=prior_findings,
-                    verify_failure_output=verify_failure_output,
-                ),
-                active_lessons,
-            )
-        except Exception as exc:
-            self.store.update_step(
-                autofix_step.model_copy(
-                    update={
-                        "status": StepStatus.FAILED,
-                        "summary": f"Auto-Fix round {round_num} failed: {exc}",
-                        "finished_at": utc_now_iso(),
-                    }
-                )
-            )
-            paused = self._pause_needs_human(
-                spec=spec,
-                run=run,
-                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                reason=f"Auto-Fix round {round_num} failed: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-            )
-            return paused, False
-
-        self.store.update_step(
-            autofix_step.model_copy(
-                update={
-                    "status": StepStatus.PASSED,
-                    "summary": fix_res.summary,
-                    "duration_ms": fix_res.duration_ms,
-                    "output_excerpt": _excerpt(fix_res.output_log),
-                    "finished_at": utc_now_iso(),
-                }
-            )
-        )
-        run = self.store.update_run(
-            run.model_copy(update={"autofix_ms": run.autofix_ms + fix_res.duration_ms})
-        )
-        return run, True
 
     def _pause_needs_human(
         self,

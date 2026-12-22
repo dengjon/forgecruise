@@ -230,6 +230,9 @@ class SpecFrontmatter(BaseModel):
     owner: str | None = Field(default=None)
     reviewers: list[str] = Field(default_factory=list)
     dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
+    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
 
     @property
     def is_promotion(self) -> bool:
@@ -368,6 +371,9 @@ class SpecContract(SpecFrontmatter):
             owner=self.owner,
             reviewers=list(self.reviewers),
             dispatch_mode=self.dispatch_mode,
+            coding_timeout_sec=self.coding_timeout_sec,
+            review_timeout_sec=self.review_timeout_sec,
+            max_coding_continuations=self.max_coding_continuations,
         )
 
 
@@ -586,6 +592,9 @@ class CodingRequest(BaseModel):
     is_autofix: bool = False
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
+    timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    continuation_attempt: int = Field(default=0, ge=0)
+    continuation_context: str = Field(default="")
 
 
 class CodingResult(BaseModel):
@@ -641,6 +650,7 @@ class ReviewRequest(BaseModel):
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
+    timeout_sec: int | None = Field(default=None, ge=30, le=7200)
 
 
 class ReviewResult(BaseModel):

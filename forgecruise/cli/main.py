@@ -241,9 +241,16 @@ def _build_engine(
     )
     runner: AgentRunner
     if cfg.runner == RunnerKind.ANTIGRAVITY:
-        runner = AntigravityRunner(model=cfg.antigravity_model)
+        runner = AntigravityRunner(
+            model=cfg.antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+        )
     elif cfg.runner == RunnerKind.CODEX:
-        runner = CodexRunner()
+        runner = CodexRunner(
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+        )
     else:
         runner = MockRunner()
 
@@ -252,15 +259,22 @@ def _build_engine(
     if review_policy.skeptic_verifier_runner is not None:
         if review_policy.skeptic_verifier_runner == RunnerKind.ANTIGRAVITY:
             skeptic_verifier_runner = AntigravityRunner(
-                model=review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
+                model=review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model,
+                coding_timeout_sec=cfg.coding_timeout_sec,
+                review_timeout_sec=cfg.review_timeout_sec,
             )
         elif review_policy.skeptic_verifier_runner == RunnerKind.CODEX:
-            skeptic_verifier_runner = CodexRunner()
+            skeptic_verifier_runner = CodexRunner(
+                coding_timeout_sec=cfg.coding_timeout_sec,
+                review_timeout_sec=cfg.review_timeout_sec,
+            )
         else:
             skeptic_verifier_runner = MockRunner()
     elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
         skeptic_verifier_runner = AntigravityRunner(
-            model=review_policy.skeptic_verifier_antigravity_model
+            model=review_policy.skeptic_verifier_antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
         )
 
     host: GitHostAdapter
