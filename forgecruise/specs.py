@@ -13,7 +13,9 @@ from pydantic import ValidationError
 
 from forgecruise.config import SpecIdStrategy
 from forgecruise.models import (
+    BaseSyncStrategy,
     DispatchMode,
+    MergeStrategy,
     SpecContract,
     SpecKind,
     SpecStatus,
@@ -132,6 +134,18 @@ def _derive_spec_scope(owner: str | None) -> str:
 def render_spec_markdown(spec: SpecContract) -> str:
     """Render a `SpecContract` back into deterministic YAML frontmatter + Markdown."""
     frontmatter_dict = spec.to_frontmatter().model_dump(mode="json")
+    if frontmatter_dict.get("base_branch") is None:
+        frontmatter_dict.pop("base_branch", None)
+    if frontmatter_dict.get("promote_from") is None:
+        frontmatter_dict.pop("promote_from", None)
+    if frontmatter_dict.get("wait_for_branch_specs", True) is True:
+        frontmatter_dict.pop("wait_for_branch_specs", None)
+    if frontmatter_dict.get("merge_strategy") is None:
+        frontmatter_dict.pop("merge_strategy", None)
+    if frontmatter_dict.get("integration_review", True) is True:
+        frontmatter_dict.pop("integration_review", None)
+    if frontmatter_dict.get("base_sync_strategy") == BaseSyncStrategy.TRIAL_MERGE.value:
+        frontmatter_dict.pop("base_sync_strategy", None)
     if not frontmatter_dict.get("spec_approved"):
         frontmatter_dict.pop("spec_approved", None)
     if frontmatter_dict.get("owner") is None:
@@ -227,8 +241,9 @@ class FilesystemSpecStore:
         *,
         strategy: SpecIdStrategy = SpecIdStrategy.SEQUENTIAL,
         owner: str | None = None,
+        prefix_override: str | None = None,
     ) -> str:
-        prefix = kind.value.upper()
+        prefix = prefix_override.upper() if prefix_override else kind.value.upper()
         if strategy == SpecIdStrategy.SCOPED:
             prefix = f"{prefix}-{_derive_spec_scope(owner)}"
         max_num = 0
@@ -255,6 +270,12 @@ class FilesystemSpecStore:
         slug: str,
         title: str | None = None,
         target_branch: str = "main",
+        base_branch: str | None = None,
+        promote_from: str | None = None,
+        wait_for_branch_specs: bool = True,
+        merge_strategy: MergeStrategy | str | None = None,
+        integration_review: bool = True,
+        base_sync_strategy: BaseSyncStrategy | str = BaseSyncStrategy.TRIAL_MERGE,
         spec_id: str | None = None,
         spec_id_strategy: SpecIdStrategy | str = SpecIdStrategy.SEQUENTIAL,
         owner: str | None = None,
@@ -288,10 +309,40 @@ class FilesystemSpecStore:
         except ValueError as exc:
             raise SpecValidationError(f"Invalid dispatch_mode: {dispatch_mode!r}") from exc
 
+        resolved_merge_strategy: MergeStrategy | None = None
+        if merge_strategy is not None:
+            try:
+                resolved_merge_strategy = (
+                    merge_strategy
+                    if isinstance(merge_strategy, MergeStrategy)
+                    else MergeStrategy(str(merge_strategy).strip().lower())
+                )
+            except ValueError as exc:
+                raise SpecValidationError(f"Invalid merge_strategy: {merge_strategy!r}") from exc
+
+        try:
+            resolved_base_sync = (
+                base_sync_strategy
+                if isinstance(base_sync_strategy, BaseSyncStrategy)
+                else BaseSyncStrategy(str(base_sync_strategy).strip().lower())
+            )
+        except ValueError as exc:
+            raise SpecValidationError(
+                f"Invalid base_sync_strategy: {base_sync_strategy!r}"
+            ) from exc
+
+        clean_promote_from = promote_from.strip() if promote_from and promote_from.strip() else None
+        clean_base_branch = base_branch.strip() if base_branch and base_branch.strip() else None
+
         resolved_id = (
             spec_id.strip().upper()
             if spec_id
-            else self._next_spec_id(kind, strategy=resolved_strategy, owner=owner)
+            else self._next_spec_id(
+                kind,
+                strategy=resolved_strategy,
+                owner=owner,
+                prefix_override="PROMOTE" if clean_promote_from else None,
+            )
         )
         existing_ids = {item.id for item in self.list_specs(include_archived=True)}
         if resolved_id in existing_ids:
@@ -300,7 +351,12 @@ class FilesystemSpecStore:
         resolved_title = (
             title.strip() if title and title.strip() else clean_slug.replace("-", " ").capitalize()
         )
-        resolved_review = (kind == SpecKind.FEAT) if spec_review is None else spec_review
+        if spec_review is not None:
+            resolved_review = spec_review
+        elif clean_promote_from is not None:
+            resolved_review = False
+        else:
+            resolved_review = kind == SpecKind.FEAT
         try:
             spec = SpecContract(
                 id=resolved_id,
@@ -309,6 +365,12 @@ class FilesystemSpecStore:
                 kind=kind,
                 status=SpecStatus.DRAFT,
                 target_branch=target_branch,
+                base_branch=clean_base_branch,
+                promote_from=clean_promote_from,
+                wait_for_branch_specs=wait_for_branch_specs,
+                merge_strategy=resolved_merge_strategy,
+                integration_review=integration_review,
+                base_sync_strategy=resolved_base_sync,
                 depends_on=depends_on or [],
                 spec_review=resolved_review,
                 spec_approved=False,
@@ -338,11 +400,70 @@ class FilesystemSpecStore:
         return updated.model_copy(update={"file_path": self._rel_path(dest_file)})
 
     def validate_dependency_graph(self, specs: list[SpecContract] | None = None) -> list[str]:
-        """Validate `depends_on` references and check for dependency cycles across specs."""
+        """Validate `depends_on` references, branch lineage, promotions, and dependency cycles."""
         all_specs = specs if specs is not None else self.list_specs(include_archived=True)
         by_id = {spec.id: spec for spec in all_specs}
         errors: list[str] = []
 
+        # 1. Derive parent_of(branch) and reject conflicting base_branch declarations
+        explicit_bases: dict[str, list[tuple[str, str]]] = {}
+        parent_of: dict[str, str] = {}
+        for spec in all_specs:
+            if spec.status == SpecStatus.CLOSED:
+                continue
+            if spec.base_branch is not None:
+                explicit_bases.setdefault(spec.target_branch, []).append(
+                    (spec.id, spec.base_branch)
+                )
+
+        for target_branch, entries in sorted(explicit_bases.items()):
+            distinct_bases = sorted({base for _sid, base in entries})
+            if len(distinct_bases) > 1:
+                spec_ids = ", ".join(sid for sid, _base in entries)
+                bases_text = ", ".join(distinct_bases)
+                errors.append(
+                    f"Conflicting base_branch values for target_branch {target_branch!r} "
+                    f"({bases_text}) across specs: {spec_ids}"
+                )
+            else:
+                parent_of[target_branch] = distinct_bases[0]
+
+        # Prefer active (non-archived, non-merged) Promotion Specs before historical archived ones
+        for spec in all_specs:
+            if (
+                spec.is_promotion
+                and spec.promote_from is not None
+                and not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                parent_of.setdefault(spec.promote_from, spec.target_branch)
+
+        for spec in all_specs:
+            if spec.status == SpecStatus.CLOSED:
+                continue
+            if spec.is_promotion and spec.promote_from is not None:
+                parent_of.setdefault(spec.promote_from, spec.target_branch)
+
+        # 2. Reject duplicate active (non-merged, non-closed) Promotion Specs for same branch pair
+        active_promotions: dict[tuple[str, str], list[str]] = {}
+        for spec in all_specs:
+            if (
+                spec.is_promotion
+                and spec.promote_from is not None
+                and not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                key = (spec.promote_from, spec.target_branch)
+                active_promotions.setdefault(key, []).append(spec.id)
+
+        for (src, dst), promo_ids in sorted(active_promotions.items()):
+            if len(promo_ids) > 1:
+                errors.append(
+                    f"Duplicate active Promotion Specs for {src!r} -> {dst!r}: "
+                    f"{', '.join(sorted(promo_ids))}"
+                )
+
+        # 3. Validate depends_on existence, closed targets, and branch compatibility
         for spec in all_specs:
             for dep_id in spec.depends_on:
                 dep = by_id.get(dep_id)
@@ -353,8 +474,21 @@ class FilesystemSpecStore:
                     SpecStatus.MERGED,
                 }:
                     errors.append(f"Spec {spec.id} depends on closed Spec {dep_id}")
+                elif spec.status != SpecStatus.CLOSED:
+                    t_a = dep.target_branch
+                    t_b = spec.target_branch
+                    compatible = (
+                        t_a == t_b
+                        or parent_of.get(t_b) == t_a
+                        or (spec.is_promotion and spec.promote_from == t_a)
+                    )
+                    if not compatible:
+                        errors.append(
+                            f"Spec {spec.id} (target_branch={t_b!r}) cannot depend on "
+                            f"{dep.id} (target_branch={t_a!r}): incompatible branch lineage"
+                        )
 
-        # 3-color DFS cycle detection: 0=unvisited, 1=visiting, 2=visited
+        # 4. 3-color DFS cycle detection: 0=unvisited, 1=visiting, 2=visited
         color: dict[str, int] = {spec_id: 0 for spec_id in by_id}
         stack: list[str] = []
 

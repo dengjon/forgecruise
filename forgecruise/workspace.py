@@ -245,32 +245,25 @@ class GitWorktreeSandbox:
         return proc
 
     def _resolve_target_sha(self, target_branch: str) -> str:
-        local_ref = f"refs/heads/{target_branch}"
         remote_ref = f"refs/remotes/origin/{target_branch}"
-        local_proc = self._run_git(["rev-parse", "--verify", local_ref], check=False)
         remote_proc = self._run_git(["rev-parse", "--verify", remote_ref], check=False)
+        if remote_proc.returncode == 0:
+            return remote_proc.stdout.strip()
 
-        if local_proc.returncode == 0 and remote_proc.returncode == 0:
-            local_sha = local_proc.stdout.strip()
-            remote_sha = remote_proc.stdout.strip()
-            if local_sha != remote_sha:
-                anc = self._run_git(
-                    ["merge-base", "--is-ancestor", local_sha, remote_sha],
-                    check=False,
-                )
-                if anc.returncode == 0:
-                    return remote_sha
-            return local_sha
-
+        local_ref = f"refs/heads/{target_branch}"
+        local_proc = self._run_git(["rev-parse", "--verify", local_ref], check=False)
         if local_proc.returncode == 0:
             return local_proc.stdout.strip()
 
-        if remote_proc.returncode == 0:
-            sha = remote_proc.stdout.strip()
-            self._run_git(["branch", target_branch, sha], check=True)
-            return sha
-
         raise WorkspaceError(f"Target branch {target_branch!r} does not exist in {self.repo_root}")
+
+    def branch_exists(self, branch: str) -> bool:
+        """Return True if `branch` exists in remote-tracking or local refs."""
+        for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
+            proc = self._run_git(["rev-parse", "--verify", ref], check=False)
+            if proc.returncode == 0:
+                return True
+        return False
 
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
@@ -289,6 +282,129 @@ class GitWorktreeSandbox:
             check=True,
         )
         return worktree_path, base_sha
+
+    def prepare_promotion_worktree(
+        self, spec_id: str, source_branch: str, target_branch: str
+    ) -> tuple[Path, str, str]:
+        """Check out existing `source_branch` without resetting it to `target_branch`."""
+        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+        target_sha = self._resolve_target_sha(target_branch)
+        source_sha = self._resolve_target_sha(source_branch)
+        worktree_path = self.worktrees_root / spec_id.strip().upper()
+
+        if worktree_path.exists():
+            self.cleanup_worktree(worktree_path)
+
+        self._run_git(["worktree", "prune"], check=False)
+        local_proc = self._run_git(
+            ["rev-parse", "--verify", f"refs/heads/{source_branch}"], check=False
+        )
+        if local_proc.returncode == 0 and local_proc.stdout.strip() == source_sha:
+            self._run_git(["worktree", "add", str(worktree_path), source_branch], check=True)
+        else:
+            self._run_git(
+                ["worktree", "add", "-B", source_branch, str(worktree_path), source_sha],
+                check=True,
+            )
+
+        head_sha = self.get_head_sha(worktree_path)
+        merge_base_sha = self._run_git(
+            ["merge-base", target_sha, head_sha],
+            cwd=worktree_path,
+        ).stdout.strip()
+        return worktree_path, merge_base_sha, head_sha
+
+    def check_branch_mergeability(
+        self, source_branch: str, target_branch: str
+    ) -> tuple[bool, list[str], int]:
+        """Return `(mergeable, conflict_files, commits_ahead)` for `target..source`."""
+        target_sha = self._resolve_target_sha(target_branch)
+        source_sha = self._resolve_target_sha(source_branch)
+        count_proc = self._run_git(
+            ["rev-list", "--count", f"{target_sha}..{source_sha}"],
+            check=True,
+        )
+        commits_ahead = int(count_proc.stdout.strip())
+
+        merge_proc = self._run_git(
+            [
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                target_sha,
+                source_sha,
+            ],
+            check=False,
+        )
+        if merge_proc.returncode == 0:
+            return True, [], commits_ahead
+        if merge_proc.returncode == 1:
+            conflict_files = sorted(
+                {line.strip() for line in merge_proc.stdout.splitlines()[1:] if line.strip()}
+            )
+            return False, conflict_files, commits_ahead
+        detail = merge_proc.stderr.strip() or merge_proc.stdout.strip()
+        raise WorkspaceError(
+            f"git merge-tree failed for {source_branch!r} -> {target_branch!r}: {detail}"
+        )
+
+    def is_ancestor(self, ancestor_sha: str, target_branch: str) -> bool:
+        """Return True if `ancestor_sha` is an ancestor of `target_branch`."""
+        if not ancestor_sha.strip() or not self.branch_exists(target_branch):
+            return False
+        target_sha = self._resolve_target_sha(target_branch)
+        proc = self._run_git(
+            ["merge-base", "--is-ancestor", ancestor_sha.strip(), target_sha],
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def merge_target_into_worktree(
+        self, worktree_path: Path, target_branch: str
+    ) -> tuple[bool, str, str]:
+        """Cleanly merge `target_branch` into `worktree_path` when `target_branch` moved ahead."""
+        target_sha = self._resolve_target_sha(target_branch)
+        head_sha = self.get_head_sha(worktree_path)
+        anc = self._run_git(
+            ["merge-base", "--is-ancestor", target_sha, head_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if anc.returncode == 0:
+            merge_base = self._run_git(
+                ["merge-base", target_sha, head_sha],
+                cwd=worktree_path,
+            ).stdout.strip()
+            return True, merge_base, head_sha
+
+        merge_proc = self._run_git(
+            [
+                "-c",
+                f"user.name={self.author_name}",
+                "-c",
+                f"user.email={self.author_email}",
+                "merge",
+                "--no-edit",
+                target_sha,
+            ],
+            cwd=worktree_path,
+            check=False,
+        )
+        if merge_proc.returncode != 0:
+            self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+            merge_base = self._run_git(
+                ["merge-base", target_sha, head_sha],
+                cwd=worktree_path,
+            ).stdout.strip()
+            return False, merge_base, head_sha
+
+        new_head = self.get_head_sha(worktree_path)
+        new_base = self._run_git(
+            ["merge-base", target_sha, new_head],
+            cwd=worktree_path,
+        ).stdout.strip()
+        return True, new_base, new_head
 
     def collect_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
         """Collect all committed, staged, unstaged, and untracked files since `base_sha`."""
@@ -404,6 +520,70 @@ class GitWorktreeSandbox:
                 stderr=f"Verification timed out after {self.verify_timeout_sec}s",
                 duration_ms=elapsed_ms,
             )
+
+    def run_verify_with_trial_merge(
+        self, worktree_path: Path, target_branch: str, verify_cmd: str
+    ) -> CommandExecutionResult:
+        """Run `verify_cmd` against a detached trial-merge with `target_branch` when behind."""
+        target_sha = self._resolve_target_sha(target_branch)
+        head_sha = self.get_head_sha(worktree_path)
+        anc = self._run_git(
+            ["merge-base", "--is-ancestor", target_sha, head_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if anc.returncode == 0:
+            return self.run_verify(worktree_path, verify_cmd)
+
+        branch_proc = self._run_git(
+            ["symbolic-ref", "--short", "-q", "HEAD"],
+            cwd=worktree_path,
+            check=False,
+        )
+        original_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+
+        try:
+            self._run_git(["checkout", "--detach", head_sha], cwd=worktree_path, check=True)
+            merge_proc = self._run_git(
+                [
+                    "-c",
+                    f"user.name={self.author_name}",
+                    "-c",
+                    f"user.email={self.author_email}",
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    target_sha,
+                ],
+                cwd=worktree_path,
+                check=False,
+            )
+            if merge_proc.returncode != 0:
+                self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+                detail = merge_proc.stderr.strip() or merge_proc.stdout.strip()
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=1,
+                    stdout=merge_proc.stdout,
+                    stderr=f"Trial merge with {target_branch!r} failed: {detail}",
+                    duration_ms=0,
+                )
+            return self.run_verify(worktree_path, verify_cmd)
+        finally:
+            self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+            self._run_git(["reset", "--hard", head_sha], cwd=worktree_path, check=False)
+            if original_branch:
+                self._run_git(
+                    ["checkout", "--force", original_branch],
+                    cwd=worktree_path,
+                    check=True,
+                )
+            else:
+                self._run_git(
+                    ["checkout", "--force", "--detach", head_sha],
+                    cwd=worktree_path,
+                    check=True,
+                )
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""

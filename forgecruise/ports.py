@@ -10,6 +10,7 @@ from forgecruise.models import (
     CodingResult,
     CommandExecutionResult,
     Lesson,
+    MergeStrategy,
     PathBoundaryCheck,
     PullRequestInfo,
     ReviewRequest,
@@ -39,10 +40,31 @@ class SpecStore(Protocol):
 class WorkspaceSandbox(Protocol):
     """Isolated Git worktree execution and control-plane verification boundary."""
 
+    def branch_exists(self, branch: str) -> bool:
+        """Return True if `branch` exists in remote-tracking or local refs."""
+
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Create or reset an isolated worktree branched from `target_branch`."""
+
+    def prepare_promotion_worktree(
+        self, spec_id: str, source_branch: str, target_branch: str
+    ) -> tuple[Path, str, str]:
+        """Check out existing `source_branch` without resetting to `target_branch`."""
+
+    def check_branch_mergeability(
+        self, source_branch: str, target_branch: str
+    ) -> tuple[bool, list[str], int]:
+        """Return `(mergeable, conflict_files, commits_ahead)` for `target..source`."""
+
+    def is_ancestor(self, ancestor_sha: str, target_branch: str) -> bool:
+        """Return True if `ancestor_sha` is an ancestor of `target_branch`."""
+
+    def merge_target_into_worktree(
+        self, worktree_path: Path, target_branch: str
+    ) -> tuple[bool, str, str]:
+        """Merge `target_branch` into `worktree_path` when ahead; return `(ok, base, head)`."""
 
     def check_path_boundaries(
         self, worktree_path: Path, base_sha: str, spec: SpecContract
@@ -60,6 +82,11 @@ class WorkspaceSandbox(Protocol):
 
     def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
         """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+
+    def run_verify_with_trial_merge(
+        self, worktree_path: Path, target_branch: str, verify_cmd: str
+    ) -> CommandExecutionResult:
+        """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
@@ -80,6 +107,9 @@ class AgentRunner(Protocol):
 class GitHostAdapter(Protocol):
     """Pull Request lifecycle adapter across offline Local Git and GitHub CLI (`gh`)."""
 
+    def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
+        """Atomically ensure `branch_name` exists, creating it from `base_branch` if missing."""
+
     def ensure_pull_request(
         self,
         *,
@@ -88,6 +118,7 @@ class GitHostAdapter(Protocol):
         target_branch: str,
         head_sha: str,
         body: str,
+        force_push: bool = True,
     ) -> PullRequestInfo:
         """Open a Pull Request for `branch_name` or update the existing open PR."""
 
@@ -104,5 +135,12 @@ class GitHostAdapter(Protocol):
     ) -> PullRequestInfo:
         """Record human approval on `pr_number`."""
 
-    def merge_pull_request(self, *, pr_number: int, target_branch: str, commit_title: str) -> str:
-        """Squash-merge `pr_number` into `target_branch` and return the resulting merge SHA."""
+    def merge_pull_request(
+        self,
+        *,
+        pr_number: int,
+        target_branch: str,
+        commit_title: str,
+        merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+    ) -> str:
+        """Merge `pr_number` into `target_branch` using `merge_strategy` and return merge SHA."""

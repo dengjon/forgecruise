@@ -1,0 +1,713 @@
+"""End-to-end integration tests for integration branch provisioning and Promotion Specs."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from forgecruise.config import ProjectConfig, load_config, specs_root_path
+from forgecruise.engine import WorkflowEngine
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    BaseSyncStrategy,
+    CheckStatus,
+    FindingSeverity,
+    Lesson,
+    LessonStatus,
+    MergeStrategy,
+    NeedsHumanGate,
+    PullRequestInfo,
+    RunPhase,
+    RunRecord,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    StepKind,
+)
+from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitWorktreeSandbox
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _commit_on_branch(repo: Path, branch: str, files: dict[str, str], message: str) -> str:
+    """Create a commit directly on `branch` (restoring previous checkout afterward)."""
+    prev = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(repo, "checkout", branch)
+    try:
+        for rel, content in files.items():
+            dest = repo / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        _git(repo, "add", *files.keys())
+        _git(repo, "commit", "-m", message)
+        return _git(repo, "rev-parse", "HEAD")
+    finally:
+        _git(repo, "checkout", prev)
+
+
+def _build_engine(
+    repo: Path,
+    store: RuntimeStore,
+    *,
+    config: ProjectConfig | None = None,
+    runner: MockRunner | None = None,
+    host: LocalGitAdapter | None = None,
+    lessons: list[Lesson] | None = None,
+) -> tuple[WorkflowEngine, FilesystemSpecStore, MockRunner, GitWorktreeSandbox]:
+    cfg = config or load_config(repo)
+    spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+    sandbox = GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths)
+    resolved_host = host or LocalGitAdapter(repo, store)
+    resolved_runner = runner or MockRunner()
+    lesson_list = list(lessons or [])
+    engine = WorkflowEngine(
+        repo_root=repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=store,
+        sandbox=sandbox,
+        runner=resolved_runner,
+        host=resolved_host,
+        lesson_provider=lambda _spec: list(lesson_list),
+    )
+    return engine, spec_store, resolved_runner, sandbox
+
+
+def test_full_integration_branch_and_promotion_lifecycle_with_autofix_and_merge_commit(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """End-to-end integration branch -> Drain Guard -> holistic review -> autofix -> merge."""
+    active_lesson = Lesson(
+        id="LES-001",
+        title="Keep billing math pure",
+        status=LessonStatus.ACTIVE,
+        cue="Editing app/billing_*.py",
+        guidance="Return integer cents.",
+    )
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/billing_a.py": "def price_a() -> int:\n    return 10\n"}
+            ),
+            "FIX-002": MockScenario(
+                initial_files={
+                    "app/billing_b.py": (
+                        "from app.billing_a import price_a\n\n"
+                        "def total() -> int:\n    return price_a() + 5\n"
+                    )
+                }
+            ),
+            "PROMOTE-001": MockScenario(
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            title="Add explicit docstring on billing total",
+                            file_path="app/billing_b.py",
+                            line=3,
+                        )
+                    ],
+                    1: [],
+                },
+                autofix_files_by_round={
+                    1: {
+                        "app/billing_b.py": (
+                            "from app.billing_a import price_a\n\n"
+                            'def total() -> int:\n    """Return total cents."""\n'
+                            "    return price_a() + 5\n"
+                        )
+                    }
+                },
+            ),
+        }
+    )
+    cfg = load_config(temp_repo).model_copy(update={"max_concurrent_runs": 1})
+    engine, spec_store, runner, sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, lessons=[active_lesson]
+    )
+
+    # Create sub-Specs and Promotion Spec upfront BEFORE `feat/billing` branch exists
+    sub1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="billing-a",
+        title="Add billing component A",
+        target_branch="feat/billing",
+        allowed_paths=["app/billing_a.py"],
+        owner="alice",
+    )
+    sub2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="billing-b",
+        title="Add billing component B",
+        target_branch="feat/billing",
+        depends_on=[sub1.id],
+        allowed_paths=["app/billing_b.py"],
+        owner="bob",
+    )
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-billing",
+        title="Promote billing to main",
+        target_branch="main",
+        promote_from="feat/billing",
+    )
+    assert promo.id == "PROMOTE-001"
+    assert promo.spec_review is False
+
+    spec_store.mark_ready(sub1.id)
+    spec_store.mark_ready(sub2.id)
+    spec_store.mark_ready(promo.id)
+
+    # Branch does not exist yet; Branch Drain Guard holds PROMOTE-001 back
+    assert not sandbox.branch_exists("feat/billing")
+    assert engine.tick(spec_id=promo.id) == []
+
+    # Tick 1: sub1 auto-provisions `feat/billing` from active Promotion Spec's target_branch `main`
+    runs_1 = engine.tick()
+    assert [r.spec_id for r in runs_1] == [sub1.id]
+    assert runs_1[0].phase == RunPhase.MERGED
+    assert sandbox.branch_exists("feat/billing")
+
+    # Branch Drain Guard STILL holds PROMOTE-001 back because sub2 is not merged yet
+    assert engine.tick(spec_id=promo.id) == []
+
+    # Tick 2: sub2 merges into `feat/billing`
+    runs_2 = engine.tick()
+    assert [r.spec_id for r in runs_2] == [sub2.id]
+    assert runs_2[0].phase == RunPhase.MERGED
+
+    # Tick 3: All sub-Specs drained -> PROMOTE-001 runs holistic review + autofix -> Gate #4
+    runs_3 = engine.tick()
+    assert [r.spec_id for r in runs_3] == [promo.id]
+    promo_run = runs_3[0]
+    assert promo_run.phase == RunPhase.NEEDS_HUMAN
+    assert promo_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert promo_run.branch_name == "feat/billing"
+    assert promo_run.autofix_round == 1
+    assert promo_run.pr_number is not None
+
+    # Verify holistic review had ZERO lessons injected while promotion autofix received LES-001
+    promo_detail = runtime_store.get_run_detail(promo_run.id)
+    assert promo_detail is not None
+    review_steps = [s for s in promo_detail.steps if s.kind == StepKind.REVIEW]
+    autofix_steps = [s for s in promo_detail.steps if s.kind == StepKind.AUTOFIX]
+    assert len(review_steps) == 2
+    assert all(step.lessons_injected == [] for step in review_steps)
+    assert len(autofix_steps) == 1
+    assert autofix_steps[0].lessons_injected == ["LES-001"]
+
+    # Verify Promotion PR body includes Markdown rollup table of merged member Specs
+    pr_row = runtime_store._conn.execute(  # noqa: SLF001
+        "SELECT body FROM local_prs WHERE number = ?", (promo_run.pr_number,)
+    ).fetchone()
+    assert pr_row is not None
+    pr_body = str(pr_row["body"])
+    assert "FIX-001" in pr_body and "alice" in pr_body
+    assert "FIX-002" in pr_body and "bob" in pr_body
+
+    # Approve Promotion PR -> default `merge` strategy produces a 2-parent merge commit on `main`
+    merged_promo = engine.approve_pr(promo.id, approver="lead")
+    assert merged_promo.phase == RunPhase.MERGED
+    assert merged_promo.merge_sha is not None
+    assert spec_store.get_spec(promo.id).archived is True
+    assert spec_store.get_spec(promo.id).status == SpecStatus.MERGED
+
+    # Verify 2-parent merge commit preserving individual sub-Spec commits in `main` history
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", merged_promo.merge_sha).split()
+    assert len(parents) == 3  # commit + 2 parents
+    main_log = _git(temp_repo, "log", "--format=%s", "main")
+    assert "FIX-001" in main_log
+    assert "FIX-002" in main_log
+    assert (temp_repo / "app" / "billing_a.py").is_file()
+    assert (temp_repo / "app" / "billing_b.py").is_file()
+
+
+def test_promotion_aggregate_path_audit_blocks_out_of_band_edits_before_pr(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    engine, spec_store, _runner, _sandbox = _build_engine(temp_repo, runtime_store)
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="scoped-sub",
+        target_branch="feat/audited",
+        base_branch="main",
+        allowed_paths=["app/scoped.py"],
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick()[0].phase == RunPhase.MERGED
+
+    # Out-of-band edit outside allowed_paths committed directly to `feat/audited`
+    _commit_on_branch(
+        temp_repo,
+        "feat/audited",
+        {"scripts/unauthorized.sh": "#!/bin/sh\necho oops\n"},
+        "chore: sneaky out-of-band edit",
+    )
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-audited",
+        target_branch="main",
+        promote_from="feat/audited",
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert runs[0].pr_number is None  # Blocked BEFORE opening PR
+    assert "scripts/unauthorized.sh" in runs[0].status_reason
+
+
+def test_promotion_trial_merge_catches_main_drift_and_restores_worktree_cleanly(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`trial_merge` catches semantic drift on `main`, leaves branch clean, and autofix fixes it."""
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/adapter.py": (
+                        "from app.service import greet\n\n"
+                        "def shout(name: str) -> str:\n    return greet(name).upper()\n"
+                    )
+                }
+            ),
+            "PROMOTE-001": MockScenario(
+                autofix_files_by_round={
+                    1: {
+                        "app/adapter.py": (
+                            "from app.service import greet\n\n"
+                            "def shout(name: str) -> str:\n"
+                            '    return greet(name, "!").upper()\n'
+                        )
+                    }
+                }
+            ),
+        }
+    )
+    engine, spec_store, _runner, sandbox = _build_engine(temp_repo, runtime_store, runner=runner)
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="add-adapter",
+        target_branch="feat/drift",
+        base_branch="main",
+        allowed_paths=["app/adapter.py"],
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick()[0].phase == RunPhase.MERGED
+
+    # Advance `main` with a new required arg on `greet()` + updated test (no textual conflict)
+    _commit_on_branch(
+        temp_repo,
+        "main",
+        {
+            "app/service.py": (
+                'def greet(name: str, suffix: str) -> str:\n    return f"hello {name}{suffix}"\n'
+            ),
+            "tests/test_service.py": (
+                "from app.service import greet\n\n\n"
+                "def test_greet() -> None:\n"
+                '    assert greet("world", "!") == "hello world!"\n'
+            ),
+        },
+        "feat: require suffix in greet()",
+    )
+
+    # First verify trial_merge directly fails AND restores worktree HEAD/branch untouched
+    wt_path, _mb, before_head = sandbox.prepare_promotion_worktree(
+        "CHECK-001", "feat/drift", "main"
+    )
+    try:
+        verify_cmd = "python3 -c \"from app.adapter import shout; assert shout('x') == 'HELLO X!'\""
+        res = sandbox.run_verify_with_trial_merge(wt_path, "main", verify_cmd)
+        assert res.succeeded is False
+        assert sandbox.get_head_sha(wt_path) == before_head
+        assert _git(wt_path, "rev-parse", "--abbrev-ref", "HEAD") == "feat/drift"
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+    # Now run Promotion Spec with trial_merge: fails round 0 -> autofix adapts -> passes round 1
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-drift",
+        target_branch="main",
+        promote_from="feat/drift",
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+        verify_cmd=(
+            'pytest -q && python3 -c "from app.adapter import shout; '
+            "assert shout('world') == 'HELLO WORLD!'\""
+        ),
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert runs[0].autofix_round == 1
+
+    merged = engine.approve_pr(promo.id)
+    assert merged.phase == RunPhase.MERGED
+
+
+def test_promotion_rebase_strategy_and_merge_base_sync(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    engine, spec_store, _runner, _sandbox = _build_engine(temp_repo, runtime_store)
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="rebase-one",
+        target_branch="feat/rebased",
+        base_branch="main",
+        allowed_paths=["app/r1.py"],
+    )
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="rebase-two",
+        target_branch="feat/rebased",
+        depends_on=[s1.id],
+        allowed_paths=["app/r2.py"],
+    )
+    spec_store.mark_ready(s1.id)
+    spec_store.mark_ready(s2.id)
+    engine.tick()
+
+    # Advance `main` cleanly on an unrelated file
+    _commit_on_branch(temp_repo, "main", {"app/unrelated.py": "X = 1\n"}, "chore: advance main")
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-rebase",
+        target_branch="main",
+        promote_from="feat/rebased",
+        merge_strategy=MergeStrategy.REBASE,
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    merged = engine.approve_pr(promo.id)
+    assert merged.phase == RunPhase.MERGED
+    assert merged.merge_sha is not None
+
+    # Rebased tip on `main` has strictly 1 parent (linear history, no merge commit)
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", merged.merge_sha).split()
+    assert len(parents) == 2
+    assert (temp_repo / "app" / "r1.py").is_file()
+    assert (temp_repo / "app" / "r2.py").is_file()
+    assert (temp_repo / "app" / "unrelated.py").is_file()
+
+
+def test_promotion_merge_conflict_pauses_at_circuit_breaker_with_file_list(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/service.py": 'def greet(name: str) -> str:\n    return f"hi {name}"\n'
+                }
+            )
+        }
+    )
+    engine, spec_store, _runner, _sandbox = _build_engine(temp_repo, runtime_store, runner=runner)
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="edit-greet",
+        target_branch="feat/conflict",
+        base_branch="main",
+        allowed_paths=["app/service.py"],
+        verify_cmd="true",
+    )
+    spec_store.mark_ready(sub.id)
+    assert engine.tick()[0].phase == RunPhase.MERGED
+
+    # Conflicting edit on `main`
+    _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/service.py": 'def greet(name: str) -> str:\n    return f"hola {name}"\n'},
+        "feat: conflicting greet change on main",
+    )
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-conflict",
+        target_branch="main",
+        promote_from="feat/conflict",
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "app/service.py" in runs[0].status_reason
+
+
+def test_safe_retry_abort_recovery_and_cross_branch_guards(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    engine, spec_store, _runner, sandbox = _build_engine(temp_repo, runtime_store)
+
+    # 1. Missing protected branch is NOT auto-provisioned
+    prot_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="missing-release",
+        target_branch="release/9.9",
+        base_branch="main",
+    )
+    spec_store.mark_ready(prot_spec.id)
+    prot_run = engine.tick(spec_id=prot_spec.id)[0]
+    assert prot_run.phase == RunPhase.NEEDS_HUMAN
+    assert not sandbox.branch_exists("release/9.9")
+
+    # 2. Cross-branch depends_on checks is_ancestor(dep_merge_sha, target_branch)
+    _git(temp_repo, "branch", "feat/stale", "main")
+    dep_main = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="main-dep",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(dep_main.id)
+    paused_dep = engine.tick(spec_id=dep_main.id)[0]
+    assert paused_dep.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    engine.approve_pr(dep_main.id)
+
+    stale_child = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="stale-child",
+        target_branch="feat/stale",
+        base_branch="main",
+        depends_on=[dep_main.id],
+    )
+    spec_store.mark_ready(stale_child.id)
+    stale_run = engine.tick(spec_id=stale_child.id)[0]
+    assert stale_run.phase == RunPhase.NEEDS_HUMAN
+    assert "does not contain merged dependency" in stale_run.status_reason
+
+    # 3. Safe retry, abort, and pre-PR crash recovery NEVER delete or reset promote_from
+    _git(temp_repo, "branch", "feat/preserve", "main")
+    expected_tip = _commit_on_branch(
+        temp_repo,
+        "feat/preserve",
+        {"app/keep.py": "KEEP = True\n"},
+        "feat: precious integration commit",
+    )
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-preserve",
+        target_branch="main",
+        promote_from="feat/preserve",
+    )
+    spec_store.set_status(promo.id, SpecStatus.ACTIVE)
+    runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=promo.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="feat/preserve",
+            target_branch="main",
+            pr_number=None,
+        )
+    )
+    recovered = engine.reconcile_interrupted_runs()
+    assert any(r.spec_id == promo.id and r.phase == RunPhase.ABORTED for r in recovered)
+    assert spec_store.get_spec(promo.id).status == SpecStatus.READY
+    assert _git(temp_repo, "rev-parse", "refs/heads/feat/preserve") == expected_tip
+
+    # Execute -> pauses at Gate #4 -> retry_spec and abort_spec keep `feat/preserve` intact
+    paused_promo = engine.tick(spec_id=promo.id)[0]
+    assert paused_promo.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    engine.retry_spec(promo.id)
+    assert spec_store.get_spec(promo.id).status == SpecStatus.READY
+    assert _git(temp_repo, "rev-parse", "refs/heads/feat/preserve") == expected_tip
+
+    engine.abort_spec(promo.id)
+    assert spec_store.get_spec(promo.id).status == SpecStatus.CLOSED
+    assert _git(temp_repo, "rev-parse", "refs/heads/feat/preserve") == expected_tip
+
+
+def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotected(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    # 1. _resolve_target_sha prefers refs/remotes/origin/<branch> over diverged local branch
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=[])
+    local_sha = _git(temp_repo, "rev-parse", "refs/heads/main")
+    remote_sha = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/remote_only.py": "REMOTE = 1\n"},
+        "feat: remote rebased commit",
+    )
+    # Move local main back and point refs/remotes/origin/main at remote_sha (diverged/rebased)
+    _git(temp_repo, "update-ref", "refs/remotes/origin/main", remote_sha)
+    _git(temp_repo, "reset", "--hard", local_sha)
+    diverged_local = _commit_on_branch(
+        temp_repo,
+        "main",
+        {"app/local_stale.py": "STALE = 1\n"},
+        "chore: stale local commit",
+    )
+    assert diverged_local != remote_sha
+    assert sandbox._resolve_target_sha("main") == remote_sha  # noqa: SLF001
+
+    # Clean up fake remote ref so LocalGitAdapter works purely on local refs below
+    _git(temp_repo, "update-ref", "-d", "refs/remotes/origin/main")
+
+    # 2. require_checks_on_unprotected=True waits while checks are PENDING, then merges on PASSED
+    class PendingThenPassedHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.checks_status = CheckStatus.PENDING
+
+        def ensure_pull_request(
+            self,
+            *,
+            spec: SpecContract,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+        ) -> PullRequestInfo:
+            pr = super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+            )
+            return pr.model_copy(update={"checks_status": self.checks_status})
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            return pr.model_copy(update={"checks_status": self.checks_status})
+
+    host = PendingThenPassedHost(temp_repo, runtime_store)
+    cfg = load_config(temp_repo).model_copy(update={"require_checks_on_unprotected": True})
+    engine, spec_store, _runner, _sb = _build_engine(
+        temp_repo, runtime_store, config=cfg, host=host
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wait-checks",
+        target_branch="feat/gated-ci",
+        base_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # First tick pauses while checks are PENDING on unprotected branch
+    paused = engine.tick(spec_id=spec.id)[0]
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    # Once checks turn PASSED, tick() auto-merges WITHOUT requiring human PR approval
+    host.checks_status = CheckStatus.PASSED
+    resumed = engine.tick(spec_id=spec.id)[0]
+    assert resumed.phase == RunPhase.MERGED
+
+
+def test_pre_pr_promotion_recovery_does_not_match_prior_merged_pr_on_reused_branch(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Interrupted pre-PR Promotion on a reused branch resets to ready instead of false-merging."""
+    engine, spec_store, runner, _sb = _build_engine(temp_repo, runtime_store)
+    dev_branch = "feat/reused-train"
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-one",
+        target_branch=dev_branch,
+        base_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s1.id)
+    runner.scenarios[s1.id] = MockScenario(initial_files={"app/w1.py": "W1 = 1\n"})
+    assert engine.tick(spec_id=s1.id)[0].phase == RunPhase.MERGED
+
+    p1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-wave-one",
+        promote_from=dev_branch,
+        target_branch="main",
+        depends_on=[s1.id],
+        integration_review=False,
+    )
+    spec_store.mark_ready(p1.id)
+    assert engine.tick(spec_id=p1.id)[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(p1.id).phase == RunPhase.MERGED
+
+    # Second wave on the same integration branch: simulate crash during VERIFYING before PR opens
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-two",
+        target_branch=dev_branch,
+        base_branch="main",
+        depends_on=[s1.id],
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s2.id)
+    runner.scenarios[s2.id] = MockScenario(initial_files={"app/w2.py": "W2 = 2\n"})
+    assert engine.tick(spec_id=s2.id)[0].phase == RunPhase.MERGED
+
+    p2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-wave-two",
+        promote_from=dev_branch,
+        target_branch="main",
+        depends_on=[s2.id],
+        integration_review=False,
+    )
+    spec_store.mark_ready(p2.id)
+    crashed_run = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=p2.id,
+        phase=RunPhase.VERIFYING,
+        branch_name=dev_branch,
+        target_branch="main",
+        pr_number=None,
+    )
+    runtime_store.create_run(crashed_run)
+
+    recovered = engine.reconcile_interrupted_runs()
+    assert len(recovered) == 1
+    assert recovered[0].id == crashed_run.id
+    assert recovered[0].phase == RunPhase.ABORTED
+    refreshed_p2 = spec_store.get_spec(p2.id)
+    assert refreshed_p2.status == SpecStatus.READY
+    assert refreshed_p2.archived is False
+
+    # Subsequent tick actually promotes wave two through Gate #4 and merges cleanly
+    p2_run = engine.tick(spec_id=p2.id)[0]
+    assert p2_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(p2.id).phase == RunPhase.MERGED
+    assert (temp_repo / "app" / "w2.py").is_file()

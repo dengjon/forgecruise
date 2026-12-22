@@ -16,7 +16,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise.models import DispatchMode
+from forgecruise.models import DispatchMode, MergeStrategy
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
@@ -60,6 +60,10 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "owner_filter",
         "host_id",
         "host_auth",
+        "default_merge_strategy",
+        "default_promotion_merge_strategy",
+        "promotion_autofix",
+        "require_checks_on_unprotected",
     }
 )
 
@@ -342,6 +346,10 @@ class ProjectConfig(BaseModel):
     owner_filter: str | None = None
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
+    default_merge_strategy: MergeStrategy = Field(default=MergeStrategy.SQUASH)
+    default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
+    promotion_autofix: bool = Field(default=True)
+    require_checks_on_unprotected: bool = Field(default=False)
 
     @field_validator("protected_paths")
     @classmethod
@@ -419,6 +427,10 @@ class WorkspaceConfig(BaseModel):
     owner_filter: str | None = None
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
+    default_merge_strategy: MergeStrategy = Field(default=MergeStrategy.SQUASH)
+    default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
+    promotion_autofix: bool = Field(default=True)
+    require_checks_on_unprotected: bool = Field(default=False)
 
     @field_validator("projects_dir")
     @classmethod
