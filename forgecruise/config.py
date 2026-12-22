@@ -251,6 +251,60 @@ class HostAuthConfig(BaseModel):
             return None
         return Path(self.token_file).expanduser()
 
+    def resolve_bot_token(self, env: Mapping[str, str] | None = None) -> str | None:
+        """Resolve the Bot access token from `token_env` or `token_file`, or return None."""
+        source = os.environ if env is None else env
+        if self.token_env:
+            raw_env = source.get(self.token_env, "").strip()
+            if raw_env:
+                return raw_env
+        token_path = self.resolved_token_file()
+        if token_path is not None and token_path.is_file():
+            try:
+                raw_file = token_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            if raw_file:
+                return raw_file
+        return None
+
+    def resolve_human_token(self, env: Mapping[str, str] | None = None) -> str | None:
+        """Resolve the human approval token strictly from `human_token_env` (never Bot token)."""
+        if not self.human_token_env:
+            return None
+        source = os.environ if env is None else env
+        raw_env = source.get(self.human_token_env, "").strip()
+        return raw_env or None
+
+    def token_source_status(self, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+        """Return `(is_available, source_label)` for the Bot token without exposing secret text."""
+        source = os.environ if env is None else env
+        if self.token_env and source.get(self.token_env, "").strip():
+            return True, f"env:{self.token_env}"
+        token_path = self.resolved_token_file()
+        if token_path is not None:
+            if token_path.is_file():
+                try:
+                    has_content = bool(token_path.read_text(encoding="utf-8").strip())
+                except OSError:
+                    has_content = False
+                if has_content:
+                    return True, f"file:{token_path}"
+            if self.token_env:
+                return False, f"env:{self.token_env} / file:{token_path}"
+            return False, f"file:{token_path}"
+        if self.token_env:
+            return False, f"env:{self.token_env}"
+        return False, "unconfigured"
+
+    def human_token_source_status(self, env: Mapping[str, str] | None = None) -> tuple[bool, str]:
+        """Return `(is_available, source_label)` for `human_token_env` without exposing secrets."""
+        if not self.human_token_env:
+            return False, "unconfigured"
+        source = os.environ if env is None else env
+        available = bool(source.get(self.human_token_env, "").strip())
+        return available, f"env:{self.human_token_env}"
+
 
 class GitHubAppConfig(BaseModel):
     """Optional GitHub App settings for auto-refreshing Bot PR credentials."""
