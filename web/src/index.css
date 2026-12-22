@@ -148,6 +148,10 @@ pre,
   transform: translateY(-1px);
 }
 
+.fc-table-row:hover {
+  background-color: var(--fc-surface-recessed);
+}
+
 .fc-panel-muted {
   background-color: var(--fc-surface-muted);
   border: 1px solid var(--fc-border);
