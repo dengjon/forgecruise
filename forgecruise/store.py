@@ -1400,6 +1400,25 @@ class RuntimeStore:
         result: list[dict[str, str]] = json.loads(row["comments_json"])
         return result
 
+    def update_local_pr_head(self, *, pr_number: int, head_sha: str) -> PullRequestInfo:
+        """Persist a newer branch `head_sha` on an open local PR and reset prior approval."""
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE local_prs
+                SET head_sha=?, approved=0, approver=NULL, updated_at=?
+                WHERE number=?
+                """,
+                (head_sha, now, pr_number),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Local PR #{pr_number} not found")
+        return self._row_to_pr(row)
+
     def set_local_pr_approved(
         self, *, pr_number: int, approver: str = "engineer"
     ) -> PullRequestInfo:

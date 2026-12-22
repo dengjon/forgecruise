@@ -656,3 +656,67 @@ def test_review_worktree_rejects_mutating_reviewer_and_reusable_stage_primitives
         assert envelope.lessons_used == ["LES-001"]
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_solo_execute_spec_honors_max_autofix_rounds_over_default_dispatch_rounds(
+    temp_repo: Path,
+) -> None:
+    """Solo execute_spec must honor config.max_autofix_rounds (including after YAML save/load)."""
+    from forgecruise.config import ProjectConfig, load_config, save_config
+
+    for configured_rounds in (0, 1):
+        cfg = ProjectConfig(
+            project_name="solo-rounds",
+            default_verify_cmd="pytest -q",
+            max_autofix_rounds=configured_rounds,
+        )
+        # Round-trip through YAML config to verify saved default max_dispatch_autofix_rounds=2
+        # does not override Solo max_autofix_rounds
+        save_config(temp_repo, cfg)
+        loaded_cfg = load_config(temp_repo)
+        assert loaded_cfg.max_autofix_rounds == configured_rounds
+
+        spec_store = FilesystemSpecStore(temp_repo / "specs")
+        store = RuntimeStore(temp_repo / ".forgecruise" / "state" / f"solo_{configured_rounds}.db")
+        try:
+            sandbox = GitWorktreeSandbox(
+                temp_repo,
+                protected_paths=loaded_cfg.protected_paths,
+                worktrees_root=temp_repo / ".forgecruise" / "state" / f"wt_{configured_rounds}",
+            )
+            host = LocalGitAdapter(temp_repo, store)
+            spec = spec_store.create_spec(
+                kind=SpecKind.FIX,
+                slug=f"solo-rounds-{configured_rounds}",
+                title=f"Honor max_autofix_rounds={configured_rounds}",
+                target_branch="main",
+                allowed_paths=["app/"],
+            )
+            spec_store.mark_ready(spec.id)
+
+            blocker = [
+                MockFindingSpec(
+                    severity=FindingSeverity.BLOCKER,
+                    title="Persistent blocker",
+                    detail="Always fails review.",
+                )
+            ]
+            runner = MockRunner(
+                {spec.id: MockScenario(findings_by_round={0: blocker, 1: blocker, 2: blocker})}
+            )
+            engine = WorkflowEngine(
+                repo_root=temp_repo,
+                config=loaded_cfg,
+                spec_store=spec_store,
+                store=store,
+                sandbox=sandbox,
+                runner=runner,
+                host=host,
+            )
+            run = engine.execute_spec(spec)
+            assert run.phase == RunPhase.NEEDS_HUMAN
+            assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            assert run.max_autofix_rounds == configured_rounds
+            assert run.autofix_round == configured_rounds
+        finally:
+            store.close()

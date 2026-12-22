@@ -293,16 +293,15 @@ class GitWorktreeSandbox:
     ) -> tuple[Path, str]:
         """Check out an existing remote or local branch and compute merge-base against target."""
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
-        fetched_remote = False
-        if self._has_origin_remote():
+        has_origin = self._has_origin_remote()
+        if has_origin:
             self._run_git(["fetch", "origin", target_branch], check=False)
-            fetch_branch = self._run_git(["fetch", "origin", branch_name], check=False)
-            fetched_remote = fetch_branch.returncode == 0
+            self._run_git(["fetch", "origin", branch_name], check=False)
 
         branch_sha: str | None = None
         candidate_refs = (
             (f"refs/remotes/origin/{branch_name}", f"refs/heads/{branch_name}")
-            if fetched_remote
+            if has_origin
             else (f"refs/heads/{branch_name}", f"refs/remotes/origin/{branch_name}")
         )
         for ref in candidate_refs:

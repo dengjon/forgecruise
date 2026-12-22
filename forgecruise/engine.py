@@ -815,7 +815,7 @@ class WorkflowEngine:
         run_id = self.store.next_run_id()
         active_lessons = self._lesson_provider(spec)
         lesson_ids = [lesson.id for lesson in active_lessons]
-        max_dispatch_rounds = self.config.max_dispatch_autofix_rounds
+        max_dispatch_rounds = self._resolve_dispatch_autofix_rounds(stage)
 
         self.sync_specs()
 
@@ -2546,7 +2546,13 @@ class WorkflowEngine:
         """Reset a `needs_human` Spec back to `ready`, abort paused run, and clear `fc/state`."""
         spec = self.spec_store.get_spec(spec_id)
         latest = self.store.get_latest_run_for_spec(spec.id)
-        if latest is not None and latest.phase == RunPhase.NEEDS_HUMAN:
+        is_finished_dispatch = (
+            latest is not None
+            and latest.stage == RunStage.DISPATCH
+            and latest.finished_at is not None
+            and latest.phase.is_transient
+        )
+        if latest is not None and (latest.phase == RunPhase.NEEDS_HUMAN or is_finished_dispatch):
             if latest.worktree_path:
                 self.sandbox.cleanup_worktree(Path(latest.worktree_path))
             self.store.update_run(
@@ -2665,6 +2671,20 @@ class WorkflowEngine:
             return False
         return True
 
+    def _resolve_dispatch_autofix_rounds(self, stage: RunStage) -> int:
+        if stage == RunStage.FULL:
+            default_dispatch = ProjectConfig.model_fields["max_dispatch_autofix_rounds"].default
+            if (
+                "max_dispatch_autofix_rounds" in self.config.model_fields_set
+                and self.config.max_dispatch_autofix_rounds != default_dispatch
+            ):
+                return self.config.max_dispatch_autofix_rounds
+            if self.config.handoff_mode == HandoffMode.NONE:
+                return self.config.max_autofix_rounds
+            if "max_dispatch_autofix_rounds" not in self.config.model_fields_set:
+                return self.config.max_autofix_rounds
+        return self.config.max_dispatch_autofix_rounds
+
     def _is_spec_dispatchable_base(
         self,
         spec: SpecContract,
@@ -2679,7 +2699,11 @@ class WorkflowEngine:
         if latest is not None and (
             latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN
         ):
-            return False
+            is_finished_dispatch = (
+                latest.stage == RunStage.DISPATCH and latest.finished_at is not None
+            )
+            if not (is_finished_dispatch and self.config.handoff_mode == HandoffMode.GIT_STATE):
+                return False
         if self.config.handoff_mode == HandoffMode.GIT_STATE:
             env = envelopes.get(spec.id)
             if env is not None and env.state in _BLOCKING_HANDOFF_STATES:

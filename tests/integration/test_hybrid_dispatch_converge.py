@@ -819,3 +819,221 @@ def test_hybrid_spec_sha_drift_claim_conflict_and_promotion_routed_strictly_to_c
         assert engine_a.tick(spec_id=claimed_spec.id, worker_role=WorkerRole.DISPATCH) == []
     finally:
         cluster.close()
+
+
+def test_hybrid_retry_unblocks_redispatch_on_host_a_after_converge_failure(
+    tmp_path: Path,
+) -> None:
+    """Retry on Host B (clearing fc/state) or Host A unblocks re-dispatch after finished Stage 1."""
+    cluster = _create_hybrid_cluster(tmp_path)
+    try:
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="retry-redispatch",
+            title="Initial contract",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.push_spec_changes_from_a("spec: add retry-redispatch")
+
+        engine_a = cluster.host_a.build_engine()
+        engine_b = cluster.host_b.build_engine()
+
+        # 1. Host A completes Stage 1 dispatch cleanly (phase=IN_REVIEW, finished_at set)
+        runs_a1 = engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a1) == 1
+        assert runs_a1[0].stage == RunStage.DISPATCH
+        assert runs_a1[0].phase == RunPhase.IN_REVIEW
+        assert runs_a1[0].finished_at is not None
+
+        # While fc/state holds ready_for_converge, Host A does NOT spuriously re-dispatch
+        assert engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH) == []
+
+        # 2. Simulate Converge failure on Host B (spec_sha drift) followed by retry_spec on Host B
+        loaded = cluster.host_b.spec_store.get_spec(spec.id)
+        cluster.host_b.spec_store.save_spec(
+            loaded.model_copy(update={"title": "Updated contract before retry"})
+        )
+        cluster.host_b.channel.pull()
+        drift_runs = engine_b.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(drift_runs) == 1
+        assert drift_runs[0].phase == RunPhase.NEEDS_HUMAN
+
+        engine_b.retry_spec(spec.id)
+        assert cluster.host_b.channel.get_envelope("demo-app", spec.id, pull_first=True) is None
+
+        # 3. Host A syncs fc/state and cleanly re-dispatches despite finished local DISPATCH run
+        cluster.host_a.channel.pull()
+        runs_a2 = engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a2) == 1
+        assert runs_a2[0].id != runs_a1[0].id
+        assert runs_a2[0].stage == RunStage.DISPATCH
+        assert runs_a2[0].phase == RunPhase.IN_REVIEW
+        assert runs_a2[0].finished_at is not None
+
+        # 4. Calling retry_spec directly on Host A aborts the finished DISPATCH run cleanly
+        engine_a.retry_spec(spec.id)
+        aborted = cluster.host_a.store.get_run(runs_a2[0].id)
+        assert aborted is not None
+        assert aborted.phase == RunPhase.ABORTED
+    finally:
+        cluster.close()
+
+
+def test_hybrid_manual_push_recovery_on_protected_branch_persists_head_sha_and_merges(
+    tmp_path: Path,
+) -> None:
+    """Manual push after Converge breaker on protected main persists head_sha so approval merges."""
+    cluster = _create_hybrid_cluster(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        dispatch_verify_cmd="pytest -q",
+        converge_verify_cmd='python3 -B -c "import app.prot_mod as m; assert m.OK is True"',
+        max_autofix_rounds=0,
+    )
+    try:
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="protected-manual-recovery",
+            title="Manual push recovery on protected main",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.push_spec_changes_from_a("spec: add protected-manual-recovery")
+
+        class InitialBrokenRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                (request.worktree_path / "app" / "prot_mod.py").write_text(
+                    "OK = False\n", encoding="utf-8"
+                )
+                return CodingResult(summary="initial broken prot_mod", duration_ms=50)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="review clean", findings=[])
+
+        engine_a = cluster.host_a.build_engine(runner=InitialBrokenRunner())
+        runs_a = engine_a.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 1
+        assert runs_a[0].pr_number == 1
+
+        # Host B fails converge_verify_cmd on round 0 (max_autofix_rounds=0) -> breaker trips
+        cluster.host_b.sync_all()
+        engine_b = cluster.host_b.build_engine()
+        runs_b1 = engine_b.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b1) == 1
+        assert runs_b1[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b1[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+
+        # Engineer pushes manual fix commit SHA_2 to fc/<ID>-<slug>
+        dev_clone = tmp_path / "dev-protected"
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(cluster.target_bare), str(dev_clone)],
+            check=True,
+            capture_output=True,
+        )
+        _git(dev_clone, "config", "user.name", "Engineer")
+        _git(dev_clone, "config", "user.email", "eng@forgecruise.local")
+        branch_name = f"fc/{spec.id}-protected-manual-recovery"
+        _git(dev_clone, "checkout", "-B", branch_name, f"origin/{branch_name}")
+        (dev_clone / "app" / "prot_mod.py").write_text("OK = True\n", encoding="utf-8")
+        _git(dev_clone, "add", "app/prot_mod.py")
+        _git(dev_clone, "commit", "-m", "fix: set OK = True")
+        manual_sha = _git(dev_clone, "rev-parse", "HEAD")
+        _git(dev_clone, "push", "origin", branch_name)
+
+        # Host B detects SHA_2, passes round 0, and pauses at AWAITING_PR_APPROVAL on main
+        runs_b2 = engine_b.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b2) == 1
+        assert runs_b2[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert runs_b2[0].head_sha == manual_sha
+
+        # Human approves PR #1 -> persisted head_sha stays SHA_2, approval survives refresh & merges
+        approved_pr = cluster.host_b.host.approve_pull_request(pr_number=1, approver="dennis")
+        assert approved_pr.approved is True
+        assert approved_pr.head_sha == manual_sha
+
+        refreshed_pr = cluster.host_b.host.get_pull_request(branch_name=branch_name, pr_number=1)
+        assert refreshed_pr is not None
+        assert refreshed_pr.approved is True
+        assert refreshed_pr.head_sha == manual_sha
+
+        runs_b3 = engine_b.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b3) == 1
+        assert runs_b3[0].phase == RunPhase.MERGED
+        assert runs_b3[0].merge_sha is not None
+    finally:
+        cluster.close()
+
+
+def test_checkout_existing_branch_prefers_origin_ref_when_sandbox_fetch_fails(
+    tmp_path: Path,
+) -> None:
+    """When unauthenticated sandbox fetch fails, checkout_existing_branch still prefers origin."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(
+        ["/usr/bin/git", "init", "--bare", "-b", "main", str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    clone = tmp_path / "repo"
+    subprocess.run(
+        ["/usr/bin/git", "clone", str(bare), str(clone)],
+        check=True,
+        capture_output=True,
+    )
+    _git(clone, "config", "user.name", "Tester")
+    _git(clone, "config", "user.email", "test@forgecruise.local")
+    (clone / "app.txt").write_text("v0\n", encoding="utf-8")
+    _git(clone, "add", "app.txt")
+    _git(clone, "commit", "-m", "init")
+    _git(clone, "push", "-u", "origin", "main")
+
+    branch = "fc/FIX-001-remote-pref"
+    _git(clone, "checkout", "-b", branch)
+    (clone / "app.txt").write_text("v1-stale-local\n", encoding="utf-8")
+    _git(clone, "add", "app.txt")
+    _git(clone, "commit", "-m", "v1")
+    sha1 = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "push", "-u", "origin", branch)
+
+    # Create newer commit v2 on origin and fetch into refs/remotes/origin/<branch>
+    # while leaving local refs/heads/<branch> at stale sha1
+    peer = tmp_path / "peer"
+    subprocess.run(
+        ["/usr/bin/git", "clone", str(bare), str(peer)],
+        check=True,
+        capture_output=True,
+    )
+    _git(peer, "config", "user.name", "Peer")
+    _git(peer, "config", "user.email", "peer@forgecruise.local")
+    _git(peer, "checkout", "-B", branch, f"origin/{branch}")
+    (peer / "app.txt").write_text("v2-fresh-origin\n", encoding="utf-8")
+    _git(peer, "add", "app.txt")
+    _git(peer, "commit", "-m", "v2")
+    sha2 = _git(peer, "rev-parse", "HEAD")
+    _git(peer, "push", "origin", branch)
+
+    _git(clone, "checkout", "main")
+    _git(clone, "fetch", "origin", branch)
+    assert _git(clone, "rev-parse", f"refs/heads/{branch}") == sha1
+    assert _git(clone, "rev-parse", f"refs/remotes/origin/{branch}") == sha2
+
+    # Break origin URL so unauthenticated sandbox `git fetch origin` fails (private HTTPS)
+    _git(clone, "remote", "set-url", "origin", str(tmp_path / "nonexistent-origin.git"))
+
+    sandbox = GitWorktreeSandbox(
+        clone,
+        protected_paths=["tests/"],
+        worktrees_root=tmp_path / "worktrees",
+    )
+    wt, _base_sha = sandbox.checkout_existing_branch("FIX-001", branch, "main")
+    try:
+        assert sandbox.get_head_sha(wt) == sha2
+        assert (wt / "app.txt").read_text(encoding="utf-8") == "v2-fresh-origin\n"
+    finally:
+        sandbox.cleanup_worktree(wt)

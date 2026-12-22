@@ -98,11 +98,9 @@ class LocalGitAdapter:
         mergeable = self._is_mergeable(
             pr.target_branch, pr.branch_name, prefer_remote=prefer_remote
         )
-        updates: dict[str, object] = {"mergeable": mergeable}
         if live_head is not None and live_head != pr.head_sha:
-            updates["head_sha"] = live_head
-            updates["approved"] = False
-        return pr.model_copy(update=updates)
+            pr = self.store.update_local_pr_head(pr_number=pr.number, head_sha=live_head)
+        return pr.model_copy(update={"mergeable": mergeable})
 
     def push_branch_ref(
         self,
@@ -239,6 +237,9 @@ class LocalGitAdapter:
         self, *, pr_number: int, approver: str = "engineer"
     ) -> PullRequestInfo:
         """Mark the local Pull Request as human-approved."""
+        existing = self.store.get_local_pr(pr_number=pr_number)
+        if existing is not None and existing.state == PullRequestState.OPEN:
+            self._refresh_open_pr(existing)
         pr = self.store.set_local_pr_approved(pr_number=pr_number, approver=approver)
         prefer_remote = self.push_branch and self._has_origin_remote()
         mergeable = self._is_mergeable(
