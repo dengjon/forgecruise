@@ -81,7 +81,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
@@ -203,6 +203,67 @@ def _load_workspace(
     return ctx, spec_store, lesson_store
 
 
+def _build_sandbox(
+    ctx: WorkspaceContext,
+    *,
+    author_name: str | None = None,
+    author_email: str | None = None,
+) -> WorkspaceSandbox:
+    cfg = ctx.config
+    resolved_author_name = author_name or (
+        cfg.github_app.bot_name if cfg.github_app else "ForgeCruise Agent"
+    )
+    resolved_author_email = author_email or (
+        cfg.github_app.bot_email
+        if cfg.github_app and cfg.github_app.bot_email
+        else "agent@forgecruise.local"
+    )
+    return GitWorktreeSandbox(
+        ctx.target_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=ctx.worktrees_dir,
+        state_dir=ctx.state_dir,
+        project_id=ctx.project_id,
+        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        author_name=resolved_author_name,
+        author_email=resolved_author_email,
+    )
+
+
+def _build_runner(
+    runner_kind: RunnerKind,
+    *,
+    antigravity_model: str | None = None,
+) -> AgentRunner:
+    if runner_kind == RunnerKind.ANTIGRAVITY:
+        return AntigravityRunner(model=antigravity_model)
+    if runner_kind == RunnerKind.CODEX:
+        return CodexRunner()
+    return MockRunner()
+
+
+def _build_host(
+    ctx: WorkspaceContext,
+    store: RuntimeStore,
+    *,
+    token_provider: GitHubAppTokenProvider | None = None,
+) -> GitHostAdapter:
+    cfg = ctx.config
+    if cfg.host == HostKind.GITHUB:
+        resolved_provider = (
+            token_provider
+            if token_provider is not None
+            else (GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None)
+        )
+        return GitHubCLIAdapter(ctx.target_repo, token_provider=resolved_provider)
+    if cfg.host == HostKind.LOCAL:
+        return LocalGitAdapter(ctx.target_repo, store)
+    raise GitHostError(
+        f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
+    )
+
+
 def _build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore,
@@ -212,12 +273,6 @@ def _build_engine(
     ensure_repo: bool = False,
 ) -> WorkflowEngine:
     cfg = ctx.config
-    author_name = cfg.github_app.bot_name if cfg.github_app else "ForgeCruise Agent"
-    author_email = (
-        cfg.github_app.bot_email
-        if cfg.github_app and cfg.github_app.bot_email
-        else "agent@forgecruise.local"
-    )
     token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
 
     if ensure_repo and ctx.is_managed_checkout:
@@ -228,50 +283,25 @@ def _build_engine(
             run_setup_on_clone=True,
         )
 
-    sandbox = GitWorktreeSandbox(
-        ctx.target_repo,
-        protected_paths=cfg.protected_paths,
-        worktrees_root=ctx.worktrees_dir,
-        state_dir=ctx.state_dir,
-        project_id=ctx.project_id,
-        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
-        author_name=author_name,
-        author_email=author_email,
-    )
-    runner: AgentRunner
-    if cfg.runner == RunnerKind.ANTIGRAVITY:
-        runner = AntigravityRunner(model=cfg.antigravity_model)
-    elif cfg.runner == RunnerKind.CODEX:
-        runner = CodexRunner()
-    else:
-        runner = MockRunner()
+    sandbox = _build_sandbox(ctx)
+    runner = _build_runner(cfg.runner, antigravity_model=cfg.antigravity_model)
 
     skeptic_verifier_runner: AgentRunner | None = None
     review_policy = cfg.review_policy
     if review_policy.skeptic_verifier_runner is not None:
-        if review_policy.skeptic_verifier_runner == RunnerKind.ANTIGRAVITY:
-            skeptic_verifier_runner = AntigravityRunner(
-                model=review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
-            )
-        elif review_policy.skeptic_verifier_runner == RunnerKind.CODEX:
-            skeptic_verifier_runner = CodexRunner()
-        else:
-            skeptic_verifier_runner = MockRunner()
+        skeptic_verifier_runner = _build_runner(
+            review_policy.skeptic_verifier_runner,
+            antigravity_model=(
+                review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
+            ),
+        )
     elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
-        skeptic_verifier_runner = AntigravityRunner(
-            model=review_policy.skeptic_verifier_antigravity_model
+        skeptic_verifier_runner = _build_runner(
+            RunnerKind.ANTIGRAVITY,
+            antigravity_model=review_policy.skeptic_verifier_antigravity_model,
         )
 
-    host: GitHostAdapter
-    if cfg.host == HostKind.GITHUB:
-        host = GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
-    elif cfg.host == HostKind.LOCAL:
-        host = LocalGitAdapter(ctx.target_repo, store)
-    else:
-        raise GitHostError(
-            f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
-        )
+    host = _build_host(ctx, store, token_provider=token_provider)
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
