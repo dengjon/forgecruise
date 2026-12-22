@@ -1703,8 +1703,10 @@ class WorkflowEngine:
             else (pr_meta.dispatch_rounds if pr_meta else run.autofix_round)
         )
 
+        round_offset = existing_run.autofix_round + 1 if existing_run is not None else 0
         round_num = 0
         while True:
+            step_round = round_offset + round_num
             self._enforce_spec_immutability(spec, original_spec_raw)
 
             # 1. Zero-trust Path Boundary Audit
@@ -1713,7 +1715,7 @@ class WorkflowEngine:
                 TimelineStep(
                     id=_step_id(),
                     run_id=run.id,
-                    round_num=round_num,
+                    round_num=step_round,
                     kind=StepKind.PATH_CHECK,
                     status=StepStatus.PASSED if boundary.passed else StepStatus.FAILED,
                     summary=(
@@ -1801,7 +1803,7 @@ class WorkflowEngine:
                         TimelineStep(
                             id=_step_id(),
                             run_id=run.id,
-                            round_num=round_num,
+                            round_num=step_round,
                             kind=StepKind.PR_SYNC,
                             status=StepStatus.FAILED,
                             summary=f"Failed to synchronize PR: {exc}",
@@ -1822,7 +1824,7 @@ class WorkflowEngine:
                     TimelineStep(
                         id=_step_id(),
                         run_id=run.id,
-                        round_num=round_num,
+                        round_num=step_round,
                         kind=StepKind.PR_SYNC,
                         status=StepStatus.PASSED if pr.mergeable else StepStatus.FAILED,
                         summary=f"Synchronized PR #{pr.number} at {head_sha[:8]}",
@@ -1861,7 +1863,7 @@ class WorkflowEngine:
                 TimelineStep(
                     id=_step_id(),
                     run_id=run.id,
-                    round_num=round_num,
+                    round_num=step_round,
                     kind=StepKind.REVIEW,
                     status=StepStatus.RUNNING,
                     summary=f"Dispatching Converge Independent Reviewer (round {round_num})",
@@ -1873,7 +1875,7 @@ class WorkflowEngine:
                     spec,
                     worktree_path,
                     base_sha=base_sha,
-                    round_num=round_num,
+                    round_num=step_round,
                     run_id=run.id,
                     runner=self.converge_review_runner,
                 )
@@ -1942,6 +1944,7 @@ class WorkflowEngine:
                         error_excerpt=titles,
                     )
                 round_num += 1
+                next_step_round = round_offset + round_num
                 combined_lesson_ids = _dedupe_str_list(
                     [*run.lessons_used, *(lesson.id for lesson in active_lessons)]
                 )
@@ -1954,7 +1957,7 @@ class WorkflowEngine:
                     run=run,
                     worktree_path=worktree_path,
                     base_sha=base_sha,
-                    round_num=round_num,
+                    round_num=next_step_round,
                     active_lessons=active_lessons,
                     prior_findings=blocking,
                     verify_failure_output="",
@@ -1984,7 +1987,7 @@ class WorkflowEngine:
                 TimelineStep(
                     id=_step_id(),
                     run_id=run.id,
-                    round_num=round_num,
+                    round_num=step_round,
                     kind=StepKind.VERIFY,
                     status=StepStatus.RUNNING,
                     summary=f"Executing converge verify_cmd: {verify_cmd}",
@@ -2062,6 +2065,7 @@ class WorkflowEngine:
                         error_excerpt=failure_log,
                     )
                 round_num += 1
+                next_step_round = round_offset + round_num
                 combined_lesson_ids = _dedupe_str_list(
                     [*run.lessons_used, *(lesson.id for lesson in active_lessons)]
                 )
@@ -2074,7 +2078,7 @@ class WorkflowEngine:
                     run=run,
                     worktree_path=worktree_path,
                     base_sha=base_sha,
-                    round_num=round_num,
+                    round_num=next_step_round,
                     active_lessons=active_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
@@ -2653,15 +2657,32 @@ class WorkflowEngine:
         if run is None or run.pr_number is None:
             raise ValueError(f"Spec {spec.id} does not have an open Pull Request to approve")
 
-        pr = self.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
-        run = self.store.update_run(run.model_copy(update={"pr_approved": pr.approved}))
-        self.store.append_event(
-            "pr.approved",
-            f"PR #{pr.number} for {spec.id} approved by {approver}.",
-            spec_id=spec.id,
-            run_id=run.id,
+        live_pr = self.host.get_pull_request(
+            branch_name=run.branch_name,
+            pr_number=run.pr_number,
         )
+        if live_pr is not None:
+            if live_pr.state != PullRequestState.OPEN:
+                raise ValueError(
+                    f"PR #{live_pr.number} for {spec.id} is {live_pr.state.value}, not open"
+                )
+            if run.head_sha and live_pr.head_sha and live_pr.head_sha != run.head_sha:
+                self.store.append_event(
+                    "pr.head_advanced",
+                    (
+                        f"PR #{live_pr.number} for {spec.id} advanced to {live_pr.head_sha[:8]} "
+                        f"(verified {run.head_sha[:8]}); re-verification required before approval."
+                    ),
+                    spec_id=spec.id,
+                    run_id=run.id,
+                    payload={
+                        "pr_head_sha": live_pr.head_sha,
+                        "verified_head_sha": run.head_sha,
+                    },
+                )
+                return run
 
+        pr = self.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
         head_matches = not run.head_sha or not pr.head_sha or pr.head_sha == run.head_sha
         if not head_matches:
             self.store.append_event(
@@ -2676,6 +2697,14 @@ class WorkflowEngine:
                 payload={"pr_head_sha": pr.head_sha, "verified_head_sha": run.head_sha},
             )
             return run
+
+        run = self.store.update_run(run.model_copy(update={"pr_approved": pr.approved}))
+        self.store.append_event(
+            "pr.approved",
+            f"PR #{pr.number} for {spec.id} approved by {approver}.",
+            spec_id=spec.id,
+            run_id=run.id,
+        )
 
         if (
             run.phase == RunPhase.NEEDS_HUMAN
@@ -3642,7 +3671,6 @@ class WorkflowEngine:
 
         channel = self._active_handoff_channel()
         if channel is not None and publish_handoff_stage is not None:
-            is_dispatch = publish_handoff_stage == HandoffStage.DISPATCH
             channel.publish_envelope(
                 HandoffEnvelope(
                     project_id=self.project_id,
@@ -3656,9 +3684,9 @@ class WorkflowEngine:
                     reason=reason,
                     error_excerpt=_excerpt(error_excerpt, limit=1200),
                     branch_name=paused.branch_name,
-                    pr_number=None if is_dispatch else paused.pr_number,
-                    pr_url=None if is_dispatch else paused.pr_url,
-                    head_sha=None if is_dispatch else paused.head_sha,
+                    pr_number=paused.pr_number,
+                    pr_url=paused.pr_url,
+                    head_sha=paused.head_sha,
                     dispatch_rounds=paused.autofix_round,
                     coding_ms=paused.coding_ms,
                     lessons_used=list(paused.lessons_used),

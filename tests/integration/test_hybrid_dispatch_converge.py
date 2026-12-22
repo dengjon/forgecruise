@@ -1506,6 +1506,12 @@ def test_converge_stale_head_mismatch_and_dirty_host_a_no_redispatch(tmp_path: P
         res_approve = engine_b.approve_pr(spec3.id, approver="dennis")
         assert res_approve.phase == RunPhase.NEEDS_HUMAN
         assert res_approve.head_sha == verified_sha
+        assert res_approve.pr_approved is False
         assert res_approve.merge_sha is None
+        pr3_after = cluster.host_b.host.get_pull_request(
+            branch_name=d3[0].branch_name, pr_number=d3[0].pr_number
+        )
+        assert pr3_after is not None
+        assert pr3_after.approved is False
     finally:
         cluster.close()
