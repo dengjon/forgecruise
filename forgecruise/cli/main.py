@@ -29,6 +29,7 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ENV_OWNER,
     ConfigError,
     GitHubAppConfig,
     HostKind,
@@ -72,7 +73,7 @@ from forgecruise.hosts.github import (
     decode_private_key_material,
 )
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import LessonStatus, SpecKind
+from forgecruise.models import DispatchMode, LessonStatus, SpecKind
 from forgecruise.ports import AgentRunner, GitHostAdapter
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
@@ -239,11 +240,15 @@ def _build_engine(
     else:
         runner = MockRunner()
 
-    host: GitHostAdapter = (
-        GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
-        if cfg.host == HostKind.GITHUB
-        else LocalGitAdapter(ctx.target_repo, store)
-    )
+    host: GitHostAdapter
+    if cfg.host == HostKind.GITHUB:
+        host = GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
+    elif cfg.host == HostKind.LOCAL:
+        host = LocalGitAdapter(ctx.target_repo, store)
+    else:
+        raise GitHostError(
+            f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
+        )
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
@@ -1157,8 +1162,44 @@ def cmd_project_sync(
 # ----------------------------------------------------------------------
 
 
+def _git_config_user_name(search_dirs: list[Path]) -> str | None:
+    """Read `git config --get user.name` without running Git hooks."""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    cwd: Path | None = None
+    for candidate in search_dirs:
+        if candidate.is_dir():
+            cwd = candidate
+            break
+    proc = subprocess.run(
+        [git_bin, "-c", "core.hooksPath=/dev/null", "config", "--get", "user.name"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+def _resolve_current_owner(ctx: WorkspaceContext) -> str | None:
+    """Resolve current engineer handle from `FORGECRUISE_OWNER`, config, or `git user.name`."""
+    env_owner = os.environ.get(ENV_OWNER, "").strip()
+    if env_owner:
+        return env_owner
+    if ctx.config.owner_filter:
+        return ctx.config.owner_filter
+    return _git_config_user_name([ctx.target_repo, ctx.workspace_root, Path.cwd()])
+
+
 @spec_app.command("list")
 def cmd_spec_list(
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
@@ -1170,14 +1211,36 @@ def cmd_spec_list(
         store.sync_specs(specs)
         views = store.build_spec_views(specs, cli_project_flag=ctx.cli_project_flag)
 
+    if owner is not None and owner.strip():
+        raw_owner = owner.strip()
+        if raw_owner.lower() == "me":
+            resolved_owner = _resolve_current_owner(ctx)
+            if not resolved_owner:
+                _fail(
+                    f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+        else:
+            resolved_owner = raw_owner
+        target_owner = resolved_owner.lower()
+        views = [
+            view
+            for view in views
+            if view.owner is not None and view.owner.strip().lower() == target_owner
+        ]
+
     if json_mode:
         _emit_json([view.model_dump(mode="json") for view in views])
         return
 
     table = Table(title=f"ForgeCruise Spec Contracts ({ctx.config.project_name})")
-    table.add_column("ID", style="bold cyan")
+    table.add_column("ID", style="bold cyan", no_wrap=True)
     table.add_column("Kind")
     table.add_column("Status")
+    table.add_column("Owner")
+    table.add_column("Dispatch")
     table.add_column("Target")
     table.add_column("Gate")
     table.add_column("Title")
@@ -1186,6 +1249,8 @@ def cmd_spec_list(
             view.id,
             view.kind.value,
             view.status.value,
+            view.owner or "-",
+            view.dispatch_mode.value,
             view.target_branch,
             view.active_gate.value if view.active_gate else "-",
             view.title,
@@ -1223,8 +1288,11 @@ def cmd_spec_show(
     console.print(f"[bold]{view.id}[/bold] — {view.title}")
     console.print(
         f"Kind: [cyan]{view.kind.value}[/cyan] | Status: [bold]{view.status.value}[/bold] | "
+        f"Owner: {view.owner or '-'} | Dispatch: {view.dispatch_mode.value} | "
         f"Target: `{view.target_branch}` | File: `{view.file_path}`"
     )
+    if view.reviewers:
+        console.print(f"Reviewers: {', '.join(view.reviewers)}")
     if view.active_gate:
         console.print(f"[yellow]Needs You ({view.active_gate.value}):[/yellow] {view.gate_reason}")
     if view.suggested_cli:
@@ -1241,18 +1309,47 @@ def cmd_spec_new(
     depends_on: Annotated[list[str] | None, typer.Option("--depends-on")] = None,
     allowed_path: Annotated[list[str] | None, typer.Option("--allowed-path")] = None,
     spec_review: Annotated[bool | None, typer.Option("--spec-review/--no-spec-review")] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Spec owner handle (defaults to FORGECRUISE_OWNER or git)."),
+    ] = None,
+    reviewer: Annotated[
+        list[str] | None,
+        typer.Option("--reviewer", help="Suggested reviewer handle (repeatable)."),
+    ] = None,
+    dispatch_mode: Annotated[
+        DispatchMode | None,
+        typer.Option("--dispatch-mode", help="Dispatch routing preference (local, shared, any)."),
+    ] = None,
+    spec_id: Annotated[
+        str | None,
+        typer.Option("--id", help="Explicit Spec ID override (e.g. FEAT-DS-001)."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Create a new unified Spec contract under `specs/active/<ID>-<slug>/spec.md`."""
     ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    if owner is None or owner.strip().lower() == "me":
+        resolved_owner = _resolve_current_owner(ctx)
+    else:
+        resolved_owner = owner.strip() or None
+
+    resolved_dispatch = (
+        dispatch_mode if dispatch_mode is not None else ctx.config.default_dispatch_mode
+    )
     try:
         created = spec_store.create_spec(
             kind=kind,
             slug=slug,
             title=title,
             target_branch=target_branch or ctx.config.default_branch,
+            spec_id=spec_id,
+            spec_id_strategy=ctx.config.spec_id_strategy,
+            owner=resolved_owner,
+            reviewers=reviewer,
+            dispatch_mode=resolved_dispatch,
             depends_on=depends_on,
             allowed_paths=allowed_path,
             spec_review=spec_review,

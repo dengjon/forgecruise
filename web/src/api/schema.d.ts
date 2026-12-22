@@ -145,6 +145,12 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * DispatchMode
+         * @description Execution routing preference for a Spec across local and shared workers.
+         * @enum {string}
+         */
+        DispatchMode: "local" | "shared" | "any";
+        /**
          * FailureCluster
          * @description Cluster of recurring failures or bottlenecks identified by Harness diagnostics.
          */
@@ -252,6 +258,16 @@ export interface components {
             };
             /** Default Branch */
             default_branch: string;
+            /**
+             * Default Dispatch Mode
+             * @default any
+             */
+            default_dispatch_mode: string;
+            /**
+             * Handoff Mode
+             * @default none
+             */
+            handoff_mode: string;
             /** Host */
             host: string;
             /** Latest Event Id */
@@ -262,6 +278,11 @@ export interface components {
             max_concurrent_runs: number;
             /** Needs You Count */
             needs_you_count: number;
+            /**
+             * Pr Creation Mode
+             * @default local_bot
+             */
+            pr_creation_mode: string;
             /** Project Name */
             project_name: string;
             /** Protected Branches */
@@ -272,6 +293,11 @@ export interface components {
             repo_url?: string | null;
             /** Runner */
             runner: string;
+            /**
+             * Worker Role
+             * @default all
+             */
+            worker_role: string;
             /**
              * Workspace Mode
              * @default single_repo
@@ -518,6 +544,8 @@ export interface components {
             dependents?: string[];
             /** Depends On */
             depends_on?: string[];
+            /** @default any */
+            dispatch_mode: components["schemas"]["DispatchMode"];
             /**
              * File Path
              * @default
@@ -535,10 +563,14 @@ export interface components {
             /** Latest Run Id */
             latest_run_id?: string | null;
             latest_run_phase?: components["schemas"]["RunPhase"] | null;
+            /** Owner */
+            owner?: string | null;
             /** Pr Number */
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Reviewers */
+            reviewers?: string[];
             /**
              * Slug
              * @default
@@ -827,6 +859,8 @@ export interface operations {
             query?: {
                 /** @description Optional Spec ID filter */
                 spec_id?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
             };
             header?: never;
             path?: never;
@@ -887,7 +921,10 @@ export interface operations {
     };
     listSpecs: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -901,6 +938,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SpecView"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -14,12 +14,21 @@ import yaml
 from forgecruise.api.app import create_app
 from forgecruise.cli.main import app
 from forgecruise.config import (
+    ENV_HANDOFF_MODE,
+    ENV_HOST_ID,
+    ENV_OWNER,
     ENV_PROJECT,
     ENV_REPO_PATH,
+    ENV_WORKER_ROLE,
     ENV_WORKSPACE,
     ConfigError,
+    HandoffMode,
+    HostAuthConfig,
     HostKind,
+    PrCreationMode,
     RunnerKind,
+    SpecIdStrategy,
+    WorkerRole,
     WorkspaceConfig,
     WorkspaceMode,
     config_file_path,
@@ -33,7 +42,7 @@ from forgecruise.config import (
 )
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import NeedsHumanGate, RunPhase, SpecKind, SpecStatus
+from forgecruise.models import DispatchMode, NeedsHumanGate, RunPhase, SpecKind, SpecStatus
 from forgecruise.repos import RepoManager
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
@@ -783,3 +792,146 @@ def test_workspace_bot_setup_one_step_persistence_and_atomic_validation(
     assert ws_cfg_after.github_app.app_id == 555
     assert ws_cfg_after.github_app.installation_id == 666
     assert ws_cfg_after.github_app.bot_name == "ws-bot-v2[bot]"
+
+
+def test_multi_project_dual_loop_and_host_auth_layer_precedence(tmp_path: Path) -> None:
+    """Verify Workspace -> Project -> local.yaml (global & project) -> Env precedence."""
+    ws = tmp_path / "team-workspace"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.BITBUCKET,
+            worker_role=WorkerRole.ALL,
+            handoff_mode=HandoffMode.GIT_STATE,
+            handoff_branch="fc/state",
+            pr_creation_mode=PrCreationMode.SHARED_BOT,
+            default_dispatch_mode=DispatchMode.LOCAL,
+            spec_id_strategy=SpecIdStrategy.SCOPED,
+            max_dispatch_autofix_rounds=2,
+            dispatch_verify_cmd="pytest tests/unit -q",
+            converge_verify_cmd="pytest -q",
+            converge_runner=RunnerKind.CODEX,
+            converge_antigravity_model="gemini-2.5-pro",
+            host_auth=HostAuthConfig(
+                provider="bitbucket",
+                flavor="server",
+                api_base_url="https://bitbucket.internal/rest/api/1.0",
+                project_key="PLATFORM",
+                bot_name="fc-shared-bot",
+                token_env="BB_BOT_TOKEN",
+            ),
+        ),
+    )
+
+    proj_dir = ws / "projects" / "billing"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "billing-api",
+                "repo_url": "https://bitbucket.internal/scm/platform/billing.git",
+                "default_branch": "main",
+                "max_dispatch_autofix_rounds": 1,
+                "converge_verify_cmd": "pytest tests/integration -q",
+                "host_auth": {
+                    "provider": "bitbucket",
+                    "repo_slug": "billing",
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Layer 1 + 2: workspace defaults + project overrides + same-provider host_auth merge
+    ctx_base = load_workspace_project_context(ws, "billing", env={})
+    assert ctx_base.config.worker_role == WorkerRole.ALL
+    assert ctx_base.config.handoff_mode == HandoffMode.GIT_STATE
+    assert ctx_base.config.pr_creation_mode == PrCreationMode.SHARED_BOT
+    assert ctx_base.config.default_dispatch_mode == DispatchMode.LOCAL
+    assert ctx_base.config.spec_id_strategy == SpecIdStrategy.SCOPED
+    assert ctx_base.config.max_dispatch_autofix_rounds == 1
+    assert ctx_base.config.dispatch_verify_cmd == "pytest tests/unit -q"
+    assert ctx_base.config.converge_verify_cmd == "pytest tests/integration -q"
+    assert ctx_base.config.converge_runner == RunnerKind.CODEX
+    assert ctx_base.config.converge_antigravity_model == "gemini-2.5-pro"
+    assert ctx_base.config.host_auth is not None
+    assert ctx_base.config.host_auth.provider == "bitbucket"
+    assert ctx_base.config.host_auth.flavor == "server"
+    assert ctx_base.config.host_auth.project_key == "PLATFORM"
+    assert ctx_base.config.host_auth.repo_slug == "billing"
+    assert ctx_base.config.host_auth.token_env == "BB_BOT_TOKEN"
+
+    # Layer 3a + 3b: `.forgecruise/local.yaml` global & per-project overrides
+    (ws / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "worker_role": "dispatch",
+                "owner_filter": "dennis",
+                "host_id": "dennis-laptop",
+                "pr_creation_mode": "local_bot",
+                "projects": {
+                    "billing": {
+                        "dispatch_verify_cmd": "pytest tests/unit/test_billing.py -q",
+                        "converge_runner": "antigravity",
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws, "billing", env={})
+    assert ctx_local.config.worker_role == WorkerRole.DISPATCH
+    assert ctx_local.config.owner_filter == "dennis"
+    assert ctx_local.config.host_id == "dennis-laptop"
+    assert ctx_local.config.pr_creation_mode == PrCreationMode.LOCAL_BOT
+    assert ctx_local.config.dispatch_verify_cmd == "pytest tests/unit/test_billing.py -q"
+    assert ctx_local.config.converge_runner == RunnerKind.ANTIGRAVITY
+
+    # Layer 4: Environment overrides take highest precedence
+    ctx_env = load_workspace_project_context(
+        ws,
+        "billing",
+        env={
+            ENV_WORKER_ROLE: "converge",
+            ENV_OWNER: "alice",
+            ENV_HOST_ID: "ci-converge-01",
+            ENV_HANDOFF_MODE: "none",
+        },
+    )
+    assert ctx_env.config.worker_role == WorkerRole.CONVERGE
+    assert ctx_env.config.owner_filter == "alice"
+    assert ctx_env.config.host_id == "ci-converge-01"
+    assert ctx_env.config.handoff_mode == HandoffMode.NONE
+
+    # Switching host_auth provider in project replaces cleanly without leaking prior host fields
+    gl_dir = ws / "projects" / "gitlab-svc"
+    gl_dir.mkdir(parents=True)
+    (gl_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "gitlab-svc",
+                "repo_url": "https://gitlab.example.com/eng/gitlab-svc.git",
+                "host": "gitlab",
+                "host_auth": {
+                    "provider": "gitlab",
+                    "api_base_url": "https://gitlab.example.com/api/v4",
+                    "namespace": "eng",
+                    "repo_slug": "gitlab-svc",
+                    "token_env": "GITLAB_TOKEN",
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ctx_gl = load_workspace_project_context(ws, "gitlab-svc", env={})
+    assert ctx_gl.config.host == HostKind.GITLAB
+    assert ctx_gl.config.host_auth is not None
+    assert ctx_gl.config.host_auth.provider == "gitlab"
+    assert ctx_gl.config.host_auth.flavor is None
+    assert ctx_gl.config.host_auth.project_key is None
+    assert ctx_gl.config.host_auth.namespace == "eng"

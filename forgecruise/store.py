@@ -13,6 +13,7 @@ from typing import Any
 
 from forgecruise.models import (
     CheckStatus,
+    DispatchMode,
     FindingSeverity,
     NeedsHumanGate,
     PullRequestInfo,
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS specs_index (
     allowed_paths_json TEXT NOT NULL,
     authorized_protected_paths_json TEXT NOT NULL,
     verify_cmd TEXT,
+    owner TEXT,
+    reviewers_json TEXT NOT NULL DEFAULT '[]',
+    dispatch_mode TEXT NOT NULL DEFAULT 'any',
     file_path TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     body_markdown TEXT NOT NULL,
@@ -172,6 +176,21 @@ class RuntimeStore:
     def _init_schema(self) -> None:
         with self._lock, self._conn:
             self._conn.executescript(SCHEMA_SQL)
+            rows = self._conn.execute("PRAGMA table_info(specs_index)").fetchall()
+            existing_cols = {str(row["name"]) for row in rows}
+            if "owner" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN owner TEXT")
+            if "reviewers_json" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN reviewers_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "dispatch_mode" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'any'"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
+            )
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -204,8 +223,9 @@ class RuntimeStore:
                     id, slug, title, kind, status, target_branch,
                     spec_review, spec_approved, depends_on_json,
                     allowed_paths_json, authorized_protected_paths_json,
-                    verify_cmd, file_path, archived, body_markdown, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    verify_cmd, owner, reviewers_json, dispatch_mode,
+                    file_path, archived, body_markdown, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
                     title=excluded.title,
@@ -218,6 +238,9 @@ class RuntimeStore:
                     allowed_paths_json=excluded.allowed_paths_json,
                     authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                     verify_cmd=excluded.verify_cmd,
+                    owner=excluded.owner,
+                    reviewers_json=excluded.reviewers_json,
+                    dispatch_mode=excluded.dispatch_mode,
                     file_path=excluded.file_path,
                     archived=excluded.archived,
                     body_markdown=excluded.body_markdown,
@@ -236,6 +259,9 @@ class RuntimeStore:
                     json.dumps(spec.allowed_paths),
                     json.dumps(spec.authorized_protected_paths),
                     spec.verify_cmd,
+                    spec.owner,
+                    json.dumps(spec.reviewers),
+                    spec.dispatch_mode.value,
                     spec.file_path,
                     int(spec.archived),
                     spec.body_markdown,
@@ -264,8 +290,9 @@ class RuntimeStore:
                         id, slug, title, kind, status, target_branch,
                         spec_review, spec_approved, depends_on_json,
                         allowed_paths_json, authorized_protected_paths_json,
-                        verify_cmd, file_path, archived, body_markdown, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        verify_cmd, owner, reviewers_json, dispatch_mode,
+                        file_path, archived, body_markdown, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
                         title=excluded.title,
@@ -278,6 +305,9 @@ class RuntimeStore:
                         allowed_paths_json=excluded.allowed_paths_json,
                         authorized_protected_paths_json=excluded.authorized_protected_paths_json,
                         verify_cmd=excluded.verify_cmd,
+                        owner=excluded.owner,
+                        reviewers_json=excluded.reviewers_json,
+                        dispatch_mode=excluded.dispatch_mode,
                         file_path=excluded.file_path,
                         archived=excluded.archived,
                         body_markdown=excluded.body_markdown,
@@ -296,6 +326,9 @@ class RuntimeStore:
                         json.dumps(spec.allowed_paths),
                         json.dumps(spec.authorized_protected_paths),
                         spec.verify_cmd,
+                        spec.owner,
+                        json.dumps(spec.reviewers),
+                        spec.dispatch_mode.value,
                         spec.file_path,
                         int(spec.archived),
                         spec.body_markdown,
@@ -318,6 +351,9 @@ class RuntimeStore:
             allowed_paths=json.loads(row["allowed_paths_json"]),
             authorized_protected_paths=json.loads(row["authorized_protected_paths_json"]),
             verify_cmd=row["verify_cmd"],
+            owner=row["owner"],
+            reviewers=json.loads(row["reviewers_json"] or "[]"),
+            dispatch_mode=DispatchMode(row["dispatch_mode"] or DispatchMode.ANY.value),
             file_path=row["file_path"],
             archived=bool(row["archived"]),
             body_markdown=row["body_markdown"],

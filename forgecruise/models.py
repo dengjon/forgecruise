@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -10,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*-\d{3,}$")
+SPEC_ID_PATTERN = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]{2,8})?-\d{3,}$")
 
 
 def utc_now_iso() -> str:
@@ -37,6 +39,14 @@ class SpecKind(StrEnum):
     FIX = "fix"
     REFACTOR = "refactor"
     PERF = "perf"
+
+
+class DispatchMode(StrEnum):
+    """Execution routing preference for a Spec across local and shared workers."""
+
+    LOCAL = "local"
+    SHARED = "shared"
+    ANY = "any"
 
 
 class SpecStatus(StrEnum):
@@ -168,15 +178,22 @@ class SpecFrontmatter(BaseModel):
     allowed_paths: list[str] = Field(default_factory=list)
     authorized_protected_paths: list[str] = Field(default_factory=list)
     verify_cmd: str | None = Field(default=None)
+    owner: str | None = Field(default=None)
+    reviewers: list[str] = Field(default_factory=list)
+    dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
 
     @model_validator(mode="before")
     @classmethod
     def _apply_default_spec_review(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("spec_review") is None:
-            raw_kind = data.get("kind", SpecKind.FEAT)
-            is_feat = str(raw_kind) == SpecKind.FEAT.value
+        if isinstance(data, dict):
             copied = dict(data)
-            copied["spec_review"] = is_feat
+            if copied.get("spec_review") is None:
+                raw_kind = copied.get("kind", SpecKind.FEAT)
+                copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
+            if copied.get("reviewers") is None and "reviewers" in copied:
+                copied["reviewers"] = []
+            if copied.get("dispatch_mode") is None and "dispatch_mode" in copied:
+                copied["dispatch_mode"] = DispatchMode.ANY
             return copied
         return data
 
@@ -186,7 +203,8 @@ class SpecFrontmatter(BaseModel):
         cleaned = value.strip()
         if not SPEC_ID_PATTERN.match(cleaned):
             raise ValueError(
-                f"Spec ID must match '<PREFIX>-<NNN>' (e.g. 'FEAT-001'), got {value!r}"
+                "Spec ID must match '<PREFIX>[-<SCOPE>]-<NNN>' "
+                f"(e.g. 'FEAT-001' or 'FEAT-DS-001'), got {value!r}"
             )
         return cleaned
 
@@ -209,13 +227,28 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd")
+    @field_validator("verify_cmd", "owner")
     @classmethod
-    def _validate_verify_cmd(cls, value: str | None) -> str | None:
+    def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("reviewers")
+    @classmethod
+    def _validate_reviewers(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(cleaned)
+        return normalized
 
     @model_validator(mode="after")
     def _check_no_self_dependency(self) -> SpecFrontmatter:
@@ -246,7 +279,20 @@ class SpecContract(SpecFrontmatter):
             allowed_paths=list(self.allowed_paths),
             authorized_protected_paths=list(self.authorized_protected_paths),
             verify_cmd=self.verify_cmd,
+            owner=self.owner,
+            reviewers=list(self.reviewers),
+            dispatch_mode=self.dispatch_mode,
         )
+
+
+def compute_spec_sha(spec: SpecContract) -> str:
+    """Return a deterministic SHA-256 hex digest over normalized contract frontmatter + body."""
+    payload = {
+        "frontmatter": spec.to_frontmatter().model_dump(mode="json"),
+        "body": spec.body_markdown.replace("\r\n", "\n").strip(),
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class SpecView(SpecContract):
@@ -562,6 +608,10 @@ class OverviewResponse(BaseModel):
     protected_paths: list[str]
     runner: str
     host: str
+    worker_role: str = "all"
+    handoff_mode: str = "none"
+    pr_creation_mode: str = "local_bot"
+    default_dispatch_mode: str = "any"
     max_concurrent_runs: int
     max_autofix_rounds: int
     counts_by_status: dict[str, int]

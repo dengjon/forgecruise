@@ -138,6 +138,10 @@ def create_app(
             protected_paths=cfg.protected_paths,
             runner=cfg.runner.value,
             host=cfg.host.value,
+            worker_role=cfg.worker_role.value,
+            handoff_mode=cfg.handoff_mode.value,
+            pr_creation_mode=cfg.pr_creation_mode.value,
+            default_dispatch_mode=cfg.default_dispatch_mode.value,
             max_concurrent_runs=cfg.max_concurrent_runs,
             max_autofix_rounds=cfg.max_autofix_rounds,
             counts_by_status=counts_by_status,
@@ -148,10 +152,20 @@ def create_app(
         )
 
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
-    def list_specs() -> list[SpecView]:
+    def list_specs(
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> list[SpecView]:
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        return runtime.build_spec_views(specs, cli_project_flag=cli_flag)
+        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
+        if owner is not None and owner.strip():
+            target_owner = owner.strip().lower()
+            views = [
+                view
+                for view in views
+                if view.owner is not None and view.owner.strip().lower() == target_owner
+            ]
+        return views
 
     @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
     def get_spec(spec_id: str) -> SpecView:
@@ -167,12 +181,32 @@ def create_app(
     @app.get("/api/runs", response_model=list[RunRecord], operation_id="listRuns")
     def list_runs(
         spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
     ) -> list[RunRecord]:
+        target_owner = owner.strip().lower() if owner is not None and owner.strip() else None
         if spec_id is not None:
             try:
-                spec_store.get_spec(spec_id)
+                spec = spec_store.get_spec(spec_id)
             except SpecNotFoundError:
                 return []
+            if target_owner is not None and (
+                spec.owner is None or spec.owner.strip().lower() != target_owner
+            ):
+                return []
+            return runtime.list_runs(spec_id=spec_id)
+
+        if target_owner is not None:
+            specs = spec_store.list_specs(include_archived=True)
+            runtime.sync_specs(specs)
+            matching_spec_ids = {
+                spec.id
+                for spec in specs
+                if spec.owner is not None and spec.owner.strip().lower() == target_owner
+            }
+            if not matching_spec_ids:
+                return []
+            return [run for run in runtime.list_runs() if run.spec_id in matching_spec_ids]
+
         return runtime.list_runs(spec_id=spec_id)
 
     @app.get("/api/runs/{run_id}", response_model=RunDetail, operation_id="getRun")
