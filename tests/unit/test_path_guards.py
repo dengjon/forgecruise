@@ -13,6 +13,7 @@ from forgecruise.workspace import (
     GitWorktreeSandbox,
     build_sanitized_env,
     evaluate_path_boundaries,
+    match_repo_path_rule,
 )
 
 
@@ -85,6 +86,40 @@ def test_evaluate_path_boundaries_protected_and_allowed_rules() -> None:
     )
     assert escaped.passed is False
     assert escaped.outside_allowed == ["scripts/deploy.sh"]
+
+
+def test_evaluate_path_boundaries_preserves_leading_dot_paths() -> None:
+    protected = ["tests/", ".github/", ".forgecruise/"]
+
+    assert match_repo_path_rule(".github/workflows/ci.yml", ".github/") is True
+    assert match_repo_path_rule("./.github/workflows/ci.yml", ".github/workflows/ci.yml") is True
+    assert match_repo_path_rule("github/workflows/ci.yml", ".github/") is False
+
+    # Security invariant: dotfiles/dotdirs must NEVER bypass protected_paths when allowed_paths=[]
+    blocked = evaluate_path_boundaries(
+        changed_files=[".github/workflows/ci.yml", ".forgecruise/config.yaml"],
+        protected_paths=protected,
+        allowed_paths=[],
+        authorized_protected_paths=[],
+    )
+    assert blocked.passed is False
+    assert blocked.changed_files == [".forgecruise/config.yaml", ".github/workflows/ci.yml"]
+    assert blocked.unauthorized_protected == [
+        ".forgecruise/config.yaml",
+        ".github/workflows/ci.yml",
+    ]
+
+    # Authorized dot-prefixed protected path must pass cleanly (including leading './')
+    authorized = evaluate_path_boundaries(
+        changed_files=["forgecruise/engine.py", "./.github/workflows/ci.yml"],
+        protected_paths=protected,
+        allowed_paths=["forgecruise/engine.py"],
+        authorized_protected_paths=[".github/workflows/ci.yml"],
+    )
+    assert authorized.passed is True
+    assert authorized.changed_files == [".github/workflows/ci.yml", "forgecruise/engine.py"]
+    assert authorized.unauthorized_protected == []
+    assert authorized.outside_allowed == []
 
 
 def test_worktree_sandbox_disables_git_hooks_and_sanitizes_verify_env(
