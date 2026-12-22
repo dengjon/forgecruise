@@ -52,11 +52,43 @@ forgecruise project add my-service \
   --default-branch main \
   --sync
 
-# 4. 使用 -p/--project 驱动闭环（或在 projects/my-service/ 子目录下免 -p 执行）
+# 4. 使用 -p/--project 驱动单项目，或使用 --all-projects 统筹全工作区
 forgecruise spec new fix normalize-cursor-parsing -p my-service --allowed-path app/
 forgecruise spec ready FIX-001 -p my-service
 forgecruise run once -p my-service --spec FIX-001
+
+# 5. 在共享主机上启动全工作区守护进程与只读团队控制台
+forgecruise run daemon --all-projects
+forgecruise serve --host 0.0.0.0 --port 8787
 ```
+
+### 方式 C：三种协作模式与双循环（Solo / 共享主机 / 混合分阶段）
+
+无需修改 Spec 编写方式，ForgeCruise 可平滑演进至团队协作：
+
+| 协作模式 | 拓扑说明 | 典型启动命令 |
+| --- | --- | --- |
+| **单人模式（Solo）** | 个人开发机以 `worker_role: all` 运行单仓或本地多项目工作区。 | `forgecruise run once` / `forgecruise run daemon` |
+| **共享主机模式（Shared-Host）** | 一台团队服务器统一托管 GitHub、GitLab 与 Bitbucket（Cloud / Server）多仓库，配合只读团队控制台与反向代理/内网 SSO。 | `forgecruise run daemon --all-projects` + `forgecruise serve` |
+| **混合分阶段模式（Hybrid Split-Stage）** | 工程师本机运行轻量 **Dispatch 内循环**（`--role dispatch --owner me`）完成编码、路径守卫与快速验证，通过无平台锁定的孤儿分支 `fc/state` 交接；共享主机运行 **Converge 外循环**（`--role converge --all-projects`）执行独立审查、完整 CI 校验与合入。 | 本机：`forgecruise run daemon --all-projects --role dispatch --owner me`<br>服务器：`forgecruise run daemon --all-projects --role converge` |
+
+> **跨平台 `fc/state` 交接与远端失败可见性**：开启 `handoff_mode: git_state` 后，本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台的 `Needs You` 横幅与 `/api/events` SSE 会直接展示该失败与恢复命令。
+
+### 集成分支与 Promotion Spec（多 Spec 协同交付）
+
+当多个 Spec 面向同一共享集成分支（如 `feat/multi-mode-collab`）协作开发时：
+1. 在子 Spec 中声明 `target_branch: feat/multi-mode-collab` 与可选 `base_branch: main`（自动创建远端集成分支），或使用 `forgecruise spec retarget <ID...> --target-branch feat/multi-mode-collab --base-branch main` 原子重定目标；
+2. 使用 `forgecruise spec promote feat/multi-mode-collab --into main --merge-strategy merge` 生成 **Promotion Spec**（`promote_from: feat/multi-mode-collab`）；
+3. 默认 `wait_for_branch_specs: true` 会等待该集成分支下所有未关闭子 Spec 合入，按 `base_sync_strategy`（`trial_merge` / `merge_base` / `none`）验证目标分支漂移，并执行零经验注入的整体集成审查（`integration_review: true`）后统一合入 `main`。
+
+### 长任务超时与进展感知续跑（Progress-Aware Continuation）
+
+- 编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在 `workspace.yaml`、`config.yaml`、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；
+- 当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
+
+### GitLab 与 Bitbucket 托管配置（`host_auth`）
+
+除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
 
 > **防误用护栏**：若目录已存在 `.forgecruise/workspace.yaml`，执行 `forgecruise init` 会以退出码 `1` 拒绝并提示改用 `forgecruise project add`；反之若目录已存在 `.forgecruise/config.yaml`，执行 `forgecruise workspace init` 也会以退出码 `1` 拒绝，防止单仓与多项目配置混用。
 
@@ -160,6 +192,8 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
    - 当某项需求确实需要新增或同步更新某个测试文件时，由工程师显式写入 `authorized_protected_paths: ["tests/unit/test_api.py"]` 精确放行该文件。
 4. **用 `depends_on` 串联多步变更**：
    - 大需求拆分为多份小 Spec（例如 `FIX-001` 铺底数据结构 → `FEAT-002` 暴露只读接口），下游填写 `depends_on: ["FIX-001"]`。调度器只会在上游彻底 `merged` 后才拉起下游工作区。
+5. **善用 `owner`、`dispatch_mode` 与团队只读控制台筛选**：
+   - 创建契约时可自动或显式标注 `owner` 与 `dispatch_mode: local | shared | any`，在共享主机启动 `forgecruise serve` 后，Web 控制台顶部支持按 **项目（`All Projects` 或单项目）**、**负责人（`All` / `Mine` / 指定成员）** 与 **集成分支** 实时筛选 `Board`、`Runs`、`Harness` 三视图，且保持严格零写接口。
 
 ---
 

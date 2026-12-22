@@ -12,28 +12,31 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | --- | --- | --- |
 | [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `WorkspaceContext`, `resolve_workspace` | 统一解析单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml` 及环境变量覆盖，支持 `FORGECRUISE_WORKSPACE` + `git remote origin` 自动反查。 |
 | [`forgecruise/repos.py`](../../forgecruise/repos.py) | `RepoManager`, `RepoSyncResult` | 管理多项目模式下的隔离托管克隆（`.forgecruise/state/repos/<id>`）、远端同步与语言无关的 `setup_cmd` 初始化。 |
-| [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源，前后端通过 OpenAPI 自动共享。 |
-| [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束。 |
-| [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，执行三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
+| [`forgecruise/workspace_daemon.py`](../../forgecruise/workspace_daemon.py) | `WorkspaceDaemon`, `WorkspaceTickResult`, `build_project_engine` | 多项目工作区守护进程：按周期单次同步控制面 `main` 与 `fc/state`，以隔离 `RuntimeStore`/worktree 驱动全工作区项目，统一执行全局与单项目并发上限、错误隔离，并暴露无副作用的 `inspect_pending_work(...)`。 |
+| [`forgecruise/handoff.py`](../../forgecruise/handoff.py) | `GitStateChannel`, `ControlPlaneSyncer` | 基于孤儿分支 `fc/state` 的跨平台交接通道与控制面同步器，通过 `git push` 乐观并发锁实现原子认领，并向共享控制台上报远端本机 Dispatch 状态与失败摘录。 |
+| [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `HandoffEnvelope`, `ProjectSummary`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源（含 Promotion Spec、超时续跑及可选只读 ADE 元数据字段），前后端通过 OpenAPI 自动共享。 |
+| [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束，并预留 `session_ref` 与 `report_worktree_status` 等面向可选外部 ADE 的扩展钩子。 |
+| [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，支持 `retarget_specs` 与 `create_promotion_spec`、三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
 | [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env` | 创建隔离工作区、强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、确定性校验路径边界与 `verify_cmd`。 |
-| [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 六张表及异步 SSE 广播队列。 |
-| [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | 自主执行状态机、启动期中断任务对账恢复、`depends_on` 依赖门控、最多 2 轮有界自动修复与契约防篡改守卫。 |
-| [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner` | 零算力离线确定性剧本执行器（`mock.py`）与 `codex exec --json` 子进程适配器（`codex.py`）。 |
-| [`forgecruise/hosts/`](../../forgecruise/hosts/) | `LocalGitAdapter`, `GitHubCLIAdapter` | 基于 Git `merge-tree --write-tree` + `commit-tree` 的离线本地 PR 合并器（`local.py`）与官方 `gh pr` 封装器（`github.py`）。 |
+| [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 与 `local_commit_statuses` 表及异步 SSE 广播队列。 |
+| [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | Dispatch 内循环与 Converge 外循环双状态机、进展感知超时续跑（`coding_timeout_sec`/`review_timeout_sec`/`max_coding_continuations`）、Promotion Spec 集成流转、启动期中断任务对账恢复与契约防篡改守卫。 |
+| [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner`, `AntigravityRunner` | 零算力离线确定性剧本执行器（`mock.py`）、`codex exec --json` 适配器（`codex.py`）与 Antigravity CLI 适配器（`antigravity.py`）。 |
+| [`forgecruise/hosts/`](../../forgecruise/hosts/) | `LocalGitAdapter`, `GitHubCLIAdapter`, `GitLabAdapter`, `BitbucketAdapter` | 离线本地双树合并器（`local.py`）、GitHub `gh pr` + GitHub App 适配器（`github.py`）、GitLab REST 适配器（`gitlab.py`）与 Bitbucket Cloud/Server 适配器（`bitbucket.py`）。 |
 | [`forgecruise/harness/`](../../forgecruise/harness/) | `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合、失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
-| [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_demo_workspace` | 严格只读的 `/api/*` REST 接口、`/api/events` SSE 实时流、`web/dist` 静态托管与一键演示工作区工厂。 |
-| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口，所有子命令均支持 `--json` 机器可读输出与确定性退出码。 |
+| [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_workspace_app`, `create_demo_workspace` | 严格只读的 `/api/*` REST 接口（含 `GET /api/projects` 与 `?project=`/`?owner=` 筛选）、跨项目聚合 WAL + `fc/state` 的 `/api/events` SSE 实时流、`web/dist` 静态托管与一键演示工作区工厂。 |
+| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口（含 `run once/daemon --all-projects`、`spec retarget/promote` 与多项目 `serve`），所有子命令均支持 `--json` 输出与确定性退出码。 |
 
 ### 2. 三视图只读 Web 工程控制台（`web/`）
 
 | 模块路径 | 职责说明 |
 | --- | --- |
 | [`web/scripts/export_openapi.py`](../../web/scripts/export_openapi.py) | 从 `forgecruise.api.app` 导出确定性 OpenAPI JSON，供 `openapi-typescript` 生成 [`schema.d.ts`](../../web/src/api/schema.d.ts)。 |
-| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装与 `EventSource("/api/events")` 实时自动刷新 Hook。 |
-| [`web/src/views/BoardView.tsx`](../../web/src/views/BoardView.tsx) | 顶部 `Needs You` 醒目横幅 + 五列契约流转看板 + 卡片内联上下游依赖跳转胶囊。 |
-| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 多轮 `Coding → Path Check → PR Sync → Review → Auto-Fix → Verify → Merge` 时间线、认识论隔离徽章、审查发现与日志/Diff 折叠面板。 |
-| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 核心效能指标条、阶段 `P50`/`P95` 延迟、只读改进建议卡片与 `specs/lessons/` 经验目录。 |
-| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：展示完整边界元数据、上下游双向点击导航、一键复制 CLI 命令与 Markdown 正文。 |
+| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装（含 `listProjects()` 与 `project`/`owner` 筛选参数）及 `EventSource("/api/events")` 实时自动刷新 Hook。 |
+| [`web/src/App.tsx`](../../web/src/App.tsx) | 顶部命令栏集成 **Project 切换器（`All Projects` 或单项目）**、**Owner 筛选器（`All` / `Mine` 持久化至 `localStorage` / 团队成员）**（与 URL 查询参数 `?project=&owner=` 双向同步）及明暗主题切换。 |
+| [`web/src/views/BoardView.tsx`](../../web/src/views/BoardView.tsx) | 顶部 `Needs You` 醒目横幅（直接呈现远端本机 Dispatch 失败主机、原因与错误摘录及可选 ADE 徽章）+ 集成分支筛选与 Promotion 进度 + 五列契约流转看板 + 上下游依赖跳转胶囊。 |
+| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 多轮执行时间线、项目/阶段/执行主机与可选只读 ADE 上下文徽章、认识论隔离徽章、审查发现与日志/Diff 折叠面板。 |
+| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 响应当前 `project`/`owner` 范围的效能指标条、阶段 `P50`/`P95` 延迟、只读改进建议卡片与 `specs/lessons/` 经验目录。 |
+| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：展示项目/负责人/执行阶段、远端 Dispatch 错误摘录、Promotion 成员互跳、上下游依赖导航、一键复制 CLI 命令与 Markdown 正文。 |
 
 ---
 

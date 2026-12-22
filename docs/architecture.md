@@ -6,11 +6,15 @@ ForgeCruise separates **persistent engineering intent** (tracked in Git under `.
 
 ```mermaid
 flowchart TD
-    CLI["forgecruise/cli/main.py (Typer + Rich)"] --> Engine["forgecruise/engine.py (WorkflowEngine)"]
+    CLI["forgecruise/cli/main.py (Typer + Rich)"] --> WsDaemon["forgecruise/workspace_daemon.py (WorkspaceDaemon)"]
+    CLI --> Engine["forgecruise/engine.py (WorkflowEngine)"]
+    WsDaemon --> Engine
     CLI --> RepoMgr["forgecruise/repos.py (RepoManager)"]
-    API["forgecruise/api/app.py (Read-Only FastAPI + SSE)"] --> Store["forgecruise/store.py (SQLite WAL + Event Broker)"]
+    API["forgecruise/api/app.py (Read-Only FastAPI + Aggregated SSE)"] --> Store["forgecruise/store.py (SQLite WAL + Event Broker)"]
+    API --> Handoff["forgecruise/handoff.py (GitStateChannel fc/state)"]
     Engine --> SpecStore["forgecruise/specs.py (FilesystemSpecStore)"]
     Engine --> Store
+    Engine --> Handoff
     Engine --> Sandbox["forgecruise/workspace.py (GitWorktreeSandbox)"]
     Engine --> Runner["forgecruise/ports.py :: AgentRunner"]
     Engine --> Host["forgecruise/ports.py :: GitHostAdapter"]
@@ -20,7 +24,33 @@ flowchart TD
     Runner --> AgyR["runners/antigravity.py (AntigravityRunner)"]
     Host --> LocalH["hosts/local.py (LocalGitAdapter)"]
     Host --> GitHubH["hosts/github.py (GitHubCLIAdapter)"]
+    Host --> GitLabH["hosts/gitlab.py (GitLabAdapter)"]
+    Host --> BitbucketH["hosts/bitbucket.py (BitbucketAdapter)"]
 ```
+
+## Multi-Project Workspace Daemon & Team Console
+
+`WorkspaceDaemon` (`forgecruise/workspace_daemon.py`) orchestrates every registered project under `.forgecruise/workspace.yaml` from a single host (`forgecruise run once --all-projects` / `forgecruise run daemon --all-projects`):
+
+- **Per-Project Isolation**: Every project keeps its own SQLite WAL (`state/projects/<id>/runtime.db`), worktree root (`state/projects/<id>/worktrees/`), managed clone (`state/repos/<id>/`), and `GitHostAdapter` (allowing GitHub, GitLab, and Bitbucket projects to coexist in one workspace).
+- **Single Control-Plane Sync per Cycle**: When `handoff_mode: git_state` is enabled, `WorkspaceDaemon` fast-forwards the Spec repository branch and pulls `fc/state` once per cycle before ticking projects.
+- **Global & Per-Project Concurrency Caps**: Honors both workspace-level `max_concurrent_runs` and per-project limits while isolating per-project errors so one misconfigured or failing repository never stalls other projects.
+- **Side-Effect-Free Precheck**: `WorkspaceDaemon.inspect_pending_work(worker_role=..., owner_filter=...)` aggregates each project's `WorkflowEngine.inspect_pending_work(...)` with `project_id` attached for zero-side-effect scheduling probes.
+
+When `forgecruise serve` runs at a multi-project workspace root without `--project`, `create_workspace_app(workspace_root)` serves the strictly read-only Team Console (`GET /api/projects`, workspace-aggregated `/api/overview`, `/api/specs`, `/api/runs`, `/api/harness`, and `/api/events` SSE with `?project=` and `?owner=` filtering). Deploy behind a standard reverse proxy or internal SSO—ForgeCruise requires no external database or custom auth backend.
+
+## Dual Loops (`Dispatch` vs `Converge`) & `fc/state` Cross-Platform Handoff
+
+`forgecruise/handoff.py` (`GitStateChannel` and `ControlPlaneSyncer`) enables split-stage execution across developer laptops and shared servers without relying on host-specific labels or external databases:
+
+- **Orphan Branch Storage**: `GitStateChannel` stores per-Spec JSON envelopes at `projects/<id>/specs/<SPEC_ID>.json` (or `specs/<SPEC_ID>.json` in single-repo mode) on the orphan `fc/state` branch inside an isolated `.forgecruise/state/handoff-worktree`.
+- **Optimistic Atomic Claims**: Workers claim a Spec via `git push`; non-fast-forward rejection guarantees at most one active executor per Spec.
+- **Live Remote Failure Visibility**: Even when a laptop Dispatch run fails before opening a PR (`pr_number: null`), the `fc/state` envelope records `executor_host`, `gate`, `reason`, and `error_excerpt`. FastAPI reads cached `fc/state` refs strictly read-only (`pull_first=False`) and streams updates over `/api/events` SSE so remote failures appear directly in the Console's `Needs You` banner.
+- **PR Metadata Fallback**: Pull Request descriptions also embed deterministic `<!-- forgecruise:v1 {...} -->` HTML comments for cross-host auditability.
+
+## Extensible Port Hooks for Optional ADE Backends
+
+`WorkspaceSandbox` and `AgentRunner` (`forgecruise/ports.py`) plus `RunRecord` and `HandoffEnvelope` (`forgecruise/models.py`) reserve optional, read-only metadata hooks (`ade_provider`, `ade_workspace_ref`, `coding_session_ref`, `ade_session_ref`, `CodingRequest.session_ref`, and `WorkspaceSandbox.report_worktree_status`) so external Agentic Development Environment backends can attach workspace/session telemetry without altering core control-plane invariants. When unused, these fields remain `null` and are omitted from the UI.
 
 ## Single-Writer SQLite (WAL) Store & SSE Broker
 

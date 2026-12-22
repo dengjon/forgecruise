@@ -4,8 +4,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
+  FolderGit2,
   GitBranch,
   GitPullRequest,
+  Laptop,
+  Server,
   ShieldOff,
   XCircle,
 } from "lucide-react";
@@ -17,8 +21,41 @@ import { StatusBadge } from "../components/StatusBadge";
 interface RunsViewProps {
   runs: RunRecord[];
   selectedRunId: string | null;
-  onSelectRun: (runId: string) => void;
-  onSelectSpec: (specId: string) => void;
+  selectedRunProjectId?: string | null;
+  showProjectBadge?: boolean;
+  onSelectRun: (runId: string, projectId?: string | null) => void;
+  onSelectSpec: (specId: string, projectId?: string | null) => void;
+}
+
+function renderRunStageBadge(run: RunRecord) {
+  const stage = run.stage ?? "full";
+  const host = run.executor_host ?? null;
+
+  if (stage === "dispatch") {
+    return (
+      <span className="fc-pill fc-pill-blue fc-mono !text-[10px]">
+        <Laptop className="h-2.5 w-2.5" />
+        {host ? `Local Dispatch · ${host}` : "Local Dispatch"}
+      </span>
+    );
+  }
+  if (stage === "converge") {
+    return (
+      <span className="fc-pill fc-pill-accent fc-mono !text-[10px]">
+        <Server className="h-2.5 w-2.5" />
+        {host ? `Shared Converge · ${host}` : "Shared Converge"}
+      </span>
+    );
+  }
+  if (host) {
+    return (
+      <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+        <Server className="h-2.5 w-2.5" />
+        {host}
+      </span>
+    );
+  }
+  return null;
 }
 
 function renderHighlightedDiff(diffText: string) {
@@ -55,10 +92,23 @@ function renderHighlightedDiff(diffText: string) {
 export function RunsView({
   runs,
   selectedRunId,
+  selectedRunProjectId = null,
+  showProjectBadge = false,
   onSelectRun,
   onSelectSpec,
 }: RunsViewProps) {
-  const activeId = selectedRunId ?? runs[0]?.id ?? null;
+  const activeRun =
+    runs.find(
+      (r) =>
+        r.id === selectedRunId &&
+        (!selectedRunProjectId || r.project_id === selectedRunProjectId),
+    ) ??
+    runs.find((r) => r.id === selectedRunId) ??
+    runs[0] ??
+    null;
+
+  const activeId = activeRun?.id ?? null;
+  const activeProject = activeRun?.project_id ?? selectedRunProjectId ?? null;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
@@ -69,7 +119,7 @@ export function RunsView({
     }
     let cancelled = false;
     void apiClient
-      .getRun(activeId)
+      .getRun(activeId, activeProject || undefined)
       .then((data) => {
         if (!cancelled) setDetail(data);
       })
@@ -79,7 +129,7 @@ export function RunsView({
     return () => {
       cancelled = true;
     };
-  }, [activeId, runs]);
+  }, [activeId, activeProject, runs]);
 
   const toggleStep = (stepId: string) => {
     setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
@@ -88,7 +138,7 @@ export function RunsView({
   if (runs.length === 0) {
     return (
       <div className="fc-panel p-10 text-center text-xs text-[var(--fc-text-muted)]">
-        No execution runs recorded yet. Mark a Spec ready and run{" "}
+        No execution runs recorded yet for the active filter. Mark a Spec ready and run{" "}
         <code className="fc-mono">forgecruise run once</code>.
       </div>
     );
@@ -110,7 +160,9 @@ export function RunsView({
         </header>
         <div className="divide-y divide-[var(--fc-border)]">
           {runs.map((run) => {
-            const isSelected = run.id === activeId;
+            const isSelected =
+              run.id === activeId &&
+              (!activeProject || run.project_id === activeProject);
             const cMs = run.coding_ms ?? 0;
             const rMs = run.review_ms ?? 0;
             const aMs = run.autofix_ms ?? 0;
@@ -119,17 +171,24 @@ export function RunsView({
             const denom = Math.max(totalMs, 1);
             return (
               <button
-                key={run.id}
+                key={`${run.project_id ?? "default"}:${run.id}`}
                 type="button"
-                onClick={() => onSelectRun(run.id)}
+                onClick={() => onSelectRun(run.id, run.project_id)}
                 className={`flex w-full cursor-pointer flex-col gap-1.5 border-0 border-l-2 px-3.5 py-3 text-left transition-colors ${
                   isSelected
                     ? "border-l-[var(--fc-accent)] bg-[var(--fc-surface-muted)]"
                     : "border-l-transparent bg-transparent hover:bg-[var(--fc-surface-recessed)]"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="fc-mono text-xs font-semibold">{run.id}</span>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {showProjectBadge && run.project_id ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                        {run.project_id}
+                      </span>
+                    ) : null}
+                    <span className="fc-mono text-xs font-semibold">{run.id}</span>
+                  </div>
                   <StatusBadge value={run.phase} />
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-[var(--fc-text-secondary)]">
@@ -138,6 +197,11 @@ export function RunsView({
                     rounds {run.autofix_round ?? 0}/{run.max_autofix_rounds ?? 2}
                   </span>
                 </div>
+                {(run.stage && run.stage !== "full") || run.executor_host ? (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {renderRunStageBadge(run)}
+                  </div>
+                ) : null}
                 <div className="flex items-center justify-between text-[11px] text-[var(--fc-text-muted)]">
                   <span className="fc-mono truncate">{run.target_branch}</span>
                   <span className="fc-mono">{totalMs}ms</span>
@@ -193,17 +257,24 @@ export function RunsView({
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {(showProjectBadge || detail.project_id) && detail.project_id ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono">
+                        <FolderGit2 className="h-3 w-3 opacity-70" />
+                        {detail.project_id}
+                      </span>
+                    ) : null}
                     <h2 className="fc-mono m-0 text-sm font-semibold">
                       {detail.id}
                     </h2>
                     <button
                       type="button"
-                      onClick={() => onSelectSpec(detail.spec_id)}
+                      onClick={() => onSelectSpec(detail.spec_id, detail.project_id)}
                       className="fc-btn !px-2 !py-0.5 fc-mono !text-xs"
                     >
                       {detail.spec_id}
                     </button>
                     <StatusBadge value={detail.phase} />
+                    {renderRunStageBadge(detail)}
                     {detail.needs_human_gate ? (
                       <StatusBadge value={detail.needs_human_gate} variant="gate" />
                     ) : null}
@@ -226,6 +297,28 @@ export function RunsView({
                       </span>
                     ) : null}
                   </div>
+                  {(detail.ade_provider ||
+                    detail.ade_workspace_ref ||
+                    detail.coding_session_ref) && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {detail.ade_provider ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                          <Cpu className="h-2.5 w-2.5" />
+                          ADE: {detail.ade_provider}
+                        </span>
+                      ) : null}
+                      {detail.ade_workspace_ref ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                          ws: {detail.ade_workspace_ref}
+                        </span>
+                      ) : null}
+                      {detail.coding_session_ref ? (
+                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                          session: {detail.coding_session_ref}
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
 
                 {/* Segmented Stage Latency Breakdown */}

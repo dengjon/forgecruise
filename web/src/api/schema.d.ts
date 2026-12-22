@@ -72,6 +72,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Projects */
+        get: operations["listProjects"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs": {
         parameters: {
             query?: never;
@@ -408,6 +425,39 @@ export interface components {
             workspace_mode: string;
         };
         /**
+         * ProjectSummary
+         * @description Per-project telemetry summary served by `GET /api/projects`.
+         */
+        ProjectSummary: {
+            /**
+             * Active Runs Count
+             * @default 0
+             */
+            active_runs_count: number;
+            /** Default Branch */
+            default_branch: string;
+            /** Host */
+            host: string;
+            /**
+             * Needs You Count
+             * @default 0
+             */
+            needs_you_count: number;
+            /** Project Id */
+            project_id: string;
+            /** Project Name */
+            project_name: string;
+            /** Repo Url */
+            repo_url?: string | null;
+            /** Runner */
+            runner: string;
+            /**
+             * Specs Count
+             * @default 0
+             */
+            specs_count: number;
+        };
+        /**
          * ReviewFinding
          * @description Structured finding emitted by the Independent Reviewer.
          */
@@ -515,6 +565,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /**
              * Review Ms
              * @default 0
@@ -613,6 +665,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /**
              * Review Ms
              * @default 0
@@ -755,6 +809,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /** Promote From */
             promote_from?: string | null;
             /** Promotion Spec Id */
@@ -974,6 +1030,10 @@ export interface operations {
             query?: {
                 since_id?: number;
                 max_events?: number | null;
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
             };
             header?: never;
             path?: never;
@@ -1003,7 +1063,12 @@ export interface operations {
     };
     getHarness: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1017,6 +1082,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HarnessSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1043,7 +1117,12 @@ export interface operations {
     };
     getOverview: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1059,11 +1138,42 @@ export interface operations {
                     "application/json": components["schemas"]["OverviewResponse"];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    listProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSummary"][];
+                };
+            };
         };
     };
     listRuns: {
         parameters: {
             query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
                 /** @description Optional Spec ID filter */
                 spec_id?: string | null;
                 /** @description Optional Spec owner filter */
@@ -1097,7 +1207,10 @@ export interface operations {
     };
     getRun: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+            };
             header?: never;
             path: {
                 run_id: string;
@@ -1129,6 +1242,8 @@ export interface operations {
     listSpecs: {
         parameters: {
             query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
                 /** @description Optional Spec owner filter */
                 owner?: string | null;
                 /** @description Optional target_branch or promote_from branch filter */
@@ -1162,7 +1277,10 @@ export interface operations {
     };
     getSpec: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+            };
             header?: never;
             path: {
                 spec_id: string;

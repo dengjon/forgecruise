@@ -1,4 +1,11 @@
-import { Activity, BookOpen, Lightbulb, ShieldCheck } from "lucide-react";
+import {
+  Activity,
+  BookOpen,
+  FolderGit2,
+  Lightbulb,
+  ShieldCheck,
+  User,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import type { HarnessSnapshot } from "../api/client";
 import { CopyCommand } from "../components/CopyCommand";
@@ -6,6 +13,8 @@ import { StatusBadge } from "../components/StatusBadge";
 
 interface HarnessViewProps {
   harness: HarnessSnapshot | null;
+  activeProject?: string | null;
+  activeOwner?: string | null;
   onSelectSpec: (specId: string) => void;
 }
 
@@ -13,7 +22,12 @@ function formatPct(rate: number | undefined): string {
   return `${Math.round((rate ?? 0) * 100)}%`;
 }
 
-export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
+export function HarnessView({
+  harness,
+  activeProject = null,
+  activeOwner = null,
+  onSelectSpec,
+}: HarnessViewProps) {
   const [lessonFilter, setLessonFilter] = useState<string>("all");
 
   const lessons = harness?.lessons ?? [];
@@ -71,6 +85,23 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
 
   return (
     <div className="space-y-4">
+      {(activeProject || activeOwner) && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-text-secondary)]">
+          <span>Active Harness scope:</span>
+          {activeProject ? (
+            <span className="fc-pill fc-pill-neutral fc-mono">
+              <FolderGit2 className="h-3 w-3 opacity-70" />
+              {activeProject}
+            </span>
+          ) : null}
+          {activeOwner ? (
+            <span className="fc-pill fc-pill-neutral fc-mono">
+              <User className="h-3 w-3 opacity-70" />@{activeOwner}
+            </span>
+          ) : null}
+        </div>
+      )}
+
       {/* KPI Strip */}
       <section
         aria-label="Harness KPI strip"
@@ -374,8 +405,11 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
               No lessons matching filter.
             </div>
           ) : (
-            filteredLessons.map((lesson) => (
-              <article key={lesson.id} className="fc-card space-y-2.5 p-3.5">
+            filteredLessons.map((lesson, idx) => (
+              <article
+                key={`${lesson.id}-${idx}`}
+                className="fc-card space-y-2.5 p-3.5"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="fc-mono text-xs font-semibold">
@@ -436,7 +470,9 @@ export function HarnessView({ harness, onSelectSpec }: HarnessViewProps) {
 
                 {lesson.status === "candidate" && (
                   <CopyCommand
-                    command={`forgecruise lesson activate ${lesson.id}`}
+                    command={`forgecruise lesson activate ${lesson.id}${
+                      activeProject ? ` --project ${activeProject}` : ""
+                    }`}
                     compact
                   />
                 )}

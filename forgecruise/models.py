@@ -486,6 +486,7 @@ class HandoffEnvelope(BaseModel):
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
+    project_id: str | None = None
     dependents: list[str] = Field(default_factory=list)
     unmet_dependencies: list[str] = Field(default_factory=list)
     active_gate: NeedsHumanGate | None = None
@@ -591,6 +592,7 @@ class RunRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    project_id: str | None = None
     spec_id: str
     phase: RunPhase
     stage: RunStage = Field(default=RunStage.FULL)
@@ -636,6 +638,7 @@ class RuntimeEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int
+    project_id: str | None = None
     event_type: str
     spec_id: str | None = None
     run_id: str | None = None
@@ -894,6 +897,22 @@ class HarnessSnapshot(BaseModel):
     clusters: list[FailureCluster] = Field(default_factory=list)
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
+
+
+class ProjectSummary(BaseModel):
+    """Per-project telemetry summary served by `GET /api/projects`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    project_name: str
+    host: str
+    runner: str
+    default_branch: str
+    specs_count: int = 0
+    needs_you_count: int = 0
+    active_runs_count: int = 0
+    repo_url: str | None = None
 
 
 class OverviewResponse(BaseModel):

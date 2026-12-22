@@ -226,16 +226,18 @@ const MOCK_HARNESS = {
 describe("ForgeCruise 3-View Engineering Console", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.history.replaceState(null, "", "/");
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         let payload: unknown = {};
-        if (url.endsWith("/api/overview")) payload = MOCK_OVERVIEW;
-        else if (url.endsWith("/api/specs")) payload = MOCK_SPECS;
-        else if (url.endsWith("/api/runs")) payload = MOCK_RUNS;
+        if (url.startsWith("/api/projects")) payload = [];
+        else if (url.startsWith("/api/overview")) payload = MOCK_OVERVIEW;
+        else if (url.startsWith("/api/specs")) payload = MOCK_SPECS;
         else if (url.includes("/api/runs/run-001")) payload = MOCK_RUN_DETAIL;
-        else if (url.endsWith("/api/harness")) payload = MOCK_HARNESS;
+        else if (url.startsWith("/api/runs")) payload = MOCK_RUNS;
+        else if (url.startsWith("/api/harness")) payload = MOCK_HARNESS;
 
         return {
           ok: true,
@@ -451,11 +453,12 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         let payload: unknown = {};
-        if (url.endsWith("/api/overview")) payload = MOCK_OVERVIEW;
-        else if (url.endsWith("/api/specs")) payload = promoSpecs;
-        else if (url.endsWith("/api/runs")) payload = MOCK_RUNS;
+        if (url.startsWith("/api/projects")) payload = [];
+        else if (url.startsWith("/api/overview")) payload = MOCK_OVERVIEW;
+        else if (url.startsWith("/api/specs")) payload = promoSpecs;
         else if (url.includes("/api/runs/run-001")) payload = MOCK_RUN_DETAIL;
-        else if (url.endsWith("/api/harness")) payload = MOCK_HARNESS;
+        else if (url.startsWith("/api/runs")) payload = MOCK_RUNS;
+        else if (url.startsWith("/api/harness")) payload = MOCK_HARNESS;
 
         return {
           ok: true,
@@ -528,5 +531,279 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         screen.getByRole("dialog", { name: "Spec details PROMOTE-001" }),
       ).toBeInTheDocument();
     });
+  });
+
+  it("supports multi-project switching, owner filtering (All/Mine/member), and remote Dispatch failure + ADE badges", async () => {
+    const multiProjects = [
+      {
+        project_id: "alpha",
+        project_name: "alpha-service",
+        host: "github",
+        runner: "antigravity",
+        default_branch: "main",
+        specs_count: 1,
+        needs_you_count: 1,
+        active_runs_count: 0,
+        repo_url: "https://github.com/org/alpha.git",
+      },
+      {
+        project_id: "beta",
+        project_name: "beta-api",
+        host: "gitlab",
+        runner: "codex",
+        default_branch: "main",
+        specs_count: 1,
+        needs_you_count: 0,
+        active_runs_count: 1,
+        repo_url: "https://gitlab.com/org/beta.git",
+      },
+    ];
+
+    const multiSpecs = [
+      {
+        id: "FIX-101",
+        project_id: "alpha",
+        slug: "remote-laptop-failure",
+        title: "Repair auth middleware timeout",
+        kind: "fix",
+        status: "needs_human",
+        target_branch: "main",
+        owner: "alice",
+        depends_on: [],
+        spec_review: false,
+        spec_approved: false,
+        allowed_paths: ["src/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "## Goal\nFix timeout.\n",
+        file_path: "specs/active/FIX-101-remote-laptop-failure/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: [],
+        active_gate: "circuit_breaker_tripped",
+        gate_reason: "Local Dispatch verification failed after 2 autofix rounds",
+        suggested_cli: "forgecruise run retry FIX-101 --project alpha",
+        latest_run_id: "run-101",
+        latest_run_phase: "needs_human",
+        autofix_round: 2,
+        pr_number: null,
+        pr_url: null,
+        handoff_stage: "dispatch",
+        handoff_state: "needs_human",
+        executor_host: "macbook-alice",
+        dispatch_error_excerpt: "AssertionError: token refresh returned 500",
+        handoff: {
+          schema_version: "v1",
+          project_id: "alpha",
+          spec_id: "FIX-101",
+          spec_sha: "abc123",
+          owner: "alice",
+          executor_host: "macbook-alice",
+          stage: "dispatch",
+          state: "needs_human",
+          gate: "circuit_breaker_tripped",
+          reason: "Local Dispatch verification failed after 2 autofix rounds",
+          error_excerpt: "AssertionError: token refresh returned 500",
+          ade_provider: "orca",
+          ade_workspace_ref: "orca-ws-alpha",
+          ade_session_ref: "sess-alpha-01",
+        },
+      },
+      {
+        id: "FEAT-202",
+        project_id: "beta",
+        slug: "gitlab-converge-job",
+        title: "Streamline GitLab converge worker",
+        kind: "feat",
+        status: "active",
+        target_branch: "main",
+        owner: "bob",
+        depends_on: [],
+        spec_review: true,
+        spec_approved: true,
+        allowed_paths: ["pkg/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "## Goal\nConverge on shared host.\n",
+        file_path: "specs/active/FEAT-202-gitlab-converge-job/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: [],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: "run-202",
+        latest_run_phase: "in_review",
+        autofix_round: 0,
+        pr_number: 42,
+        pr_url: "https://gitlab.com/org/beta/-/merge_requests/42",
+        handoff_stage: "converge",
+        handoff_state: "converging",
+        executor_host: "ci-runner-01",
+        dispatch_error_excerpt: null,
+        handoff: null,
+      },
+    ];
+
+    const multiRuns = [
+      {
+        ...MOCK_RUNS[0],
+        id: "run-101",
+        project_id: "alpha",
+        spec_id: "FIX-101",
+        stage: "dispatch",
+        phase: "needs_human",
+        executor_host: "macbook-alice",
+        ade_provider: "orca",
+        ade_workspace_ref: "orca-ws-alpha",
+        coding_session_ref: "sess-alpha-01",
+      },
+      {
+        ...MOCK_RUNS[0],
+        id: "run-202",
+        project_id: "beta",
+        spec_id: "FEAT-202",
+        stage: "converge",
+        phase: "in_review",
+        executor_host: "ci-runner-01",
+        ade_provider: null,
+        ade_workspace_ref: null,
+        coding_session_ref: null,
+      },
+    ];
+
+    window.localStorage.setItem("fc-owner-handle", "alice");
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input), "http://localhost");
+      const proj = parsed.searchParams.get("project");
+      const owner = parsed.searchParams.get("owner");
+
+      const filterSpec = (s: (typeof multiSpecs)[number]) =>
+        (!proj || s.project_id === proj) &&
+        (!owner || (s.owner ?? "").toLowerCase() === owner.toLowerCase());
+
+      const filteredSpecs = multiSpecs.filter(filterSpec);
+      const specOwners = new Map(multiSpecs.map((s) => [`${s.project_id}:${s.id}`, s.owner]));
+      const filteredRuns = multiRuns.filter(
+        (r) =>
+          (!proj || r.project_id === proj) &&
+          (!owner ||
+            (specOwners.get(`${r.project_id}:${r.spec_id}`) ?? "").toLowerCase() ===
+              owner.toLowerCase()),
+      );
+
+      let payload: unknown = {};
+      if (parsed.pathname === "/api/projects") {
+        payload = multiProjects;
+      } else if (parsed.pathname === "/api/overview") {
+        payload = {
+          ...MOCK_OVERVIEW,
+          project_name: proj ?? "engineering-specs",
+          workspace_mode: "multi_project",
+          needs_you_count: filteredSpecs.filter((s) => s.active_gate != null).length,
+          active_runs_count: filteredRuns.filter((r) => r.phase === "in_review").length,
+        };
+      } else if (parsed.pathname === "/api/specs") {
+        payload = filteredSpecs;
+      } else if (parsed.pathname === "/api/runs") {
+        payload = filteredRuns;
+      } else if (parsed.pathname === "/api/runs/run-101") {
+        payload = { ...multiRuns[0], steps: [], findings: [] };
+      } else if (parsed.pathname === "/api/runs/run-202") {
+        payload = { ...multiRuns[1], steps: [], findings: [] };
+      } else if (parsed.pathname === "/api/harness") {
+        payload = {
+          ...MOCK_HARNESS,
+          telemetry: { ...MOCK_HARNESS.telemetry, total_runs: filteredRuns.length },
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        json: async () => payload,
+      } as Response;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // 1. All Projects view shows both projects, remote Dispatch failure banner, and ADE badges
+    const needsYouSection = await screen.findByLabelText("Needs You gates");
+    expect(within(needsYouSection).getByText("FIX-101")).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText("Local Dispatch · macbook-alice"),
+    ).toBeInTheDocument();
+    expect(
+      within(needsYouSection).getByText("AssertionError: token refresh returned 500"),
+    ).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("ADE: orca")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("ws: orca-ws-alpha")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("session: sess-alpha-01")).toBeInTheDocument();
+
+    // Shared Converge badge shown on beta's active card, without ADE badges (null)
+    const activeLane = screen.getByLabelText("Lane Active");
+    expect(within(activeLane).getByText("FEAT-202")).toBeInTheDocument();
+    expect(within(activeLane).getByText("Shared Converge · ci-runner-01")).toBeInTheDocument();
+    expect(within(activeLane).queryByText(/ADE:/)).not.toBeInTheDocument();
+
+    // Open FIX-101 drawer and verify remote Dispatch failure excerpt & ADE context
+    fireEvent.click(within(needsYouSection).getByText("FIX-101"));
+    const drawer = await screen.findByRole("dialog", { name: "Spec details FIX-101" });
+    expect(
+      within(drawer).getByText("AssertionError: token refresh returned 500"),
+    ).toBeInTheDocument();
+    expect(within(drawer).getByText("ADE: orca")).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close spec drawer" }));
+
+    // 2. Switch project to beta -> URL syncs ?project=beta and filters out alpha
+    const projectSelect = screen.getByLabelText("Filter by project");
+    fireEvent.change(projectSelect, { target: { value: "beta" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("project=beta");
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("FIX-101")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("FEAT-202")).toBeInTheDocument();
+
+    // 3. Switch back to All Projects, then select Owner = Mine (@alice from localStorage)
+    fireEvent.change(projectSelect, { target: { value: "" } });
+    await waitFor(() => {
+      expect(screen.getAllByText("FIX-101").length).toBeGreaterThanOrEqual(1);
+    });
+
+    const ownerSelect = screen.getByLabelText("Filter by owner");
+    fireEvent.change(ownerSelect, { target: { value: "__mine__" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("owner=alice");
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("FEAT-202")).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByText("FIX-101").length).toBeGreaterThanOrEqual(1);
+
+    // Switch to Runs view under Mine (@alice) -> verifies stage, executor_host, and ADE metadata
+    fireEvent.click(screen.getByRole("button", { name: /Runs/i }));
+    await waitFor(() => {
+      expect(screen.getAllByText("Local Dispatch · macbook-alice").length).toBeGreaterThanOrEqual(
+        1,
+      );
+    });
+    expect(screen.getByText("ADE: orca")).toBeInTheDocument();
+    expect(screen.getByText("session: sess-alpha-01")).toBeInTheDocument();
+
+    // Switch Owner filter to specific discovered owner @bob -> shows beta run only
+    fireEvent.change(ownerSelect, { target: { value: "bob" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("owner=bob");
+    });
+    await waitFor(() => {
+      expect(
+        screen.getAllByText("Shared Converge · ci-runner-01").length,
+      ).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText("ADE: orca")).not.toBeInTheDocument();
   });
 });

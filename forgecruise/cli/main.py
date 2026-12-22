@@ -24,7 +24,7 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from forgecruise import __version__
-from forgecruise.api.app import create_app, create_demo_workspace
+from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
 from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
@@ -94,6 +94,7 @@ from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace_daemon import WorkspaceDaemon
 
 app = typer.Typer(
     name="forgecruise",
@@ -973,6 +974,30 @@ def cmd_serve(
             fastapi_app = create_app(demo_repo)
             uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
         return
+
+    if project is None and repo is None:
+        start = (path or Path(".")).expanduser().resolve()
+        ws_root = find_workspace_root(start)
+        if ws_root is not None:
+            try:
+                resolve_workspace(
+                    start,
+                    project=None,
+                    repo_override=None,
+                    explicit_path=(path is not None),
+                )
+            except ConfigError:
+                try:
+                    fastapi_app = create_workspace_app(ws_root)
+                except ConfigError as exc:
+                    _fail(str(exc), json_mode=False, exit_code=2)
+                    return
+                console.print(
+                    f"[green]Serving ForgeCruise Workspace Console[/green] at "
+                    f"[bold]http://{host}:{port}[/bold] (workspace={ws_root}, all projects)"
+                )
+                uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+                return
 
     ctx, _spec_store, _lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=False
@@ -1930,6 +1955,36 @@ def _resolve_owner_option(
     return ctx.config.owner_filter
 
 
+def _resolve_workspace_owner_option(
+    ws_root: Path,
+    owner: str | None,
+    *,
+    json_mode: bool,
+) -> str | None:
+    if owner is not None and owner.strip():
+        raw_owner = owner.strip()
+        if raw_owner.lower() == "me":
+            env_owner = os.environ.get(ENV_OWNER, "").strip()
+            if env_owner:
+                return env_owner
+            ws_cfg = load_workspace_config(ws_root)
+            local_cfg = load_local_overrides(ws_root)
+            configured = local_cfg.owner_filter or ws_cfg.owner_filter
+            if configured:
+                return configured
+            resolved = _git_config_user_name([ws_root, Path.cwd()])
+            if not resolved:
+                _fail(
+                    f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                raise AssertionError("unreachable")
+            return resolved
+        return raw_owner
+    return None
+
+
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
@@ -1941,12 +1996,91 @@ def cmd_run_once(
         str | None,
         typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
     ] = None,
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Orchestrate all registered projects in a multi-project workspace.",
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Reconcile interrupted runs and execute one synchronous orchestration pass."""
+    if all_projects:
+        if project is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--project`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if spec is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--spec`; pass `--project <id> --spec <ID>`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if repo is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
+        try:
+            daemon = WorkspaceDaemon(ws_root, engine_factory=_build_engine)
+            tick_result = daemon.tick(
+                worker_role=role,
+                owner_filter=resolved_owner,
+                reconcile=True,
+            )
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+        except (WorkspaceError, GitHostError, HandoffError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        payload = {
+            "ok": len(tick_result.errors) == 0,
+            "all_projects": True,
+            "workspace_root": tick_result.workspace_root,
+            "role": tick_result.role,
+            "owner": tick_result.owner,
+            "control_plane_synced": tick_result.control_plane_synced,
+            "control_plane_error": tick_result.control_plane_error,
+            "projects": [p.model_dump(mode="json") for p in tick_result.projects],
+            "recovered_runs": [r.model_dump(mode="json") for r in tick_result.recovered_runs],
+            "executed_runs": [r.model_dump(mode="json") for r in tick_result.executed_runs],
+            "errors": tick_result.errors,
+        }
+        if json_mode:
+            _emit_json(payload)
+        else:
+            if tick_result.control_plane_error:
+                err_console.print(
+                    f"[yellow]Control-plane sync warning:[/yellow] "
+                    f"{tick_result.control_plane_error}"
+                )
+            for proj_id, err_msg in tick_result.errors.items():
+                err_console.print(f"[yellow][{proj_id}] Error:[/yellow] {err_msg}")
+            if not tick_result.executed_runs:
+                console.print("[dim]No dispatchable ready Specs found across workspace.[/dim]")
+            for run in tick_result.executed_runs:
+                proj_label = f"[{run.project_id}] " if run.project_id else ""
+                console.print(
+                    f"{proj_label}Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
+                    f"[cyan]{run.phase.value}[/cyan]"
+                )
+        return
+
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
@@ -1997,12 +2131,140 @@ def cmd_run_daemon(
         str | None,
         typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
     ] = None,
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Continuously orchestrate all registered projects in a multi-project workspace.",
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
     json_mode: JsonOpt = False,
 ) -> None:
     """Continuously poll and drive ready Specs as a single-writer local daemon."""
+    if all_projects:
+        if project is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--project`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if repo is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
+        try:
+            ws_cfg = load_workspace_config(ws_root)
+            daemon = WorkspaceDaemon(ws_root, engine_factory=_build_engine)
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+
+        resolved_role = role if role is not None else ws_cfg.worker_role
+        cycles = 0
+        total_executed = 0
+        last_errors: dict[str, str] = {}
+        stop_requested = False
+
+        def _handle_ws_stop(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_ws_stop)
+        prev_sigint = signal.signal(signal.SIGINT, _handle_ws_stop)
+
+        try:
+            if not json_mode:
+                owner_note = f", owner={resolved_owner}" if resolved_owner else ""
+                console.print(
+                    f"[green]Workspace daemon started[/green] (workspace={ws_root.name}, "
+                    f"role={resolved_role.value}{owner_note}, "
+                    f"max_concurrent_runs={ws_cfg.max_concurrent_runs}, interval={interval}s)"
+                )
+                sys.stdout.flush()
+
+            try:
+                recovered, rec_errors = daemon.reconcile_interrupted_runs()
+                if recovered and not json_mode:
+                    console.print(
+                        f"[cyan]Recovered {len(recovered)} interrupted run(s) "
+                        "across workspace.[/cyan]"
+                    )
+                    sys.stdout.flush()
+                for proj_id, err_msg in rec_errors.items():
+                    if not json_mode:
+                        err_console.print(
+                            f"[yellow][{proj_id}] Startup reconciliation error:[/yellow] {err_msg}"
+                        )
+            except Exception as exc:
+                if not json_mode:
+                    err_console.print(f"[yellow]Startup reconciliation error: {exc}[/yellow]")
+
+            while not stop_requested:
+                try:
+                    tick_result = daemon.tick(
+                        worker_role=resolved_role,
+                        owner_filter=resolved_owner,
+                        reconcile=False,
+                        start_index=cycles,
+                    )
+                    total_executed += len(tick_result.executed_runs)
+                    last_errors = dict(tick_result.errors)
+                    if not json_mode:
+                        if tick_result.control_plane_error:
+                            err_console.print(
+                                f"[yellow]Control-plane sync warning:[/yellow] "
+                                f"{tick_result.control_plane_error}"
+                            )
+                        for proj_id, err_msg in tick_result.errors.items():
+                            err_console.print(f"[yellow][{proj_id}] Tick error:[/yellow] {err_msg}")
+                        for run in tick_result.executed_runs:
+                            proj_label = f"[{run.project_id}] " if run.project_id else ""
+                            console.print(
+                                f"{proj_label}Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
+                                f"[cyan]{run.phase.value}[/cyan]"
+                            )
+                        if tick_result.executed_runs or tick_result.errors:
+                            sys.stdout.flush()
+                except Exception as exc:
+                    last_errors = {"_workspace": str(exc)}
+                    if not json_mode:
+                        err_console.print(f"[yellow]Workspace daemon tick error: {exc}[/yellow]")
+
+                cycles += 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    break
+
+                deadline = time.monotonic() + interval
+                while not stop_requested and time.monotonic() < deadline:
+                    time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+
+        if json_mode:
+            _emit_json(
+                {
+                    "ok": True,
+                    "all_projects": True,
+                    "cycles": cycles,
+                    "executed_runs": total_executed,
+                    "errors": last_errors,
+                }
+            )
+        else:
+            console.print(f"[green]Workspace daemon stopped[/green] after {cycles} cycle(s).")
+        return
+
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )

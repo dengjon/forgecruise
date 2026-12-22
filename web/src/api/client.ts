@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { components } from "./schema";
 
 export type OverviewResponse = components["schemas"]["OverviewResponse"];
+export type ProjectSummary = components["schemas"]["ProjectSummary"];
+export type HandoffEnvelope = components["schemas"]["HandoffEnvelope"];
 export type SpecView = components["schemas"]["SpecView"];
 export type RunRecord = components["schemas"]["RunRecord"];
 export type RunDetail = components["schemas"]["RunDetail"];
@@ -12,6 +14,22 @@ export type TelemetryReport = components["schemas"]["TelemetryReport"];
 export type FailureCluster = components["schemas"]["FailureCluster"];
 export type Suggestion = components["schemas"]["Suggestion"];
 export type Lesson = components["schemas"]["Lesson"];
+
+export interface ScopeFilters {
+  project?: string;
+  owner?: string;
+}
+
+function withQuery(basePath: string, params: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value && value.trim()) {
+      qs.set(key, value.trim());
+    }
+  }
+  const encoded = qs.toString();
+  return encoded ? `${basePath}?${encoded}` : basePath;
+}
 
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, {
@@ -25,26 +43,63 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 export const apiClient = {
-  getOverview: () => getJson<OverviewResponse>("/api/overview"),
-  listSpecs: (filters?: { owner?: string; targetBranch?: string }) => {
-    const params = new URLSearchParams();
-    if (filters?.owner) params.set("owner", filters.owner);
-    if (filters?.targetBranch) params.set("target_branch", filters.targetBranch);
-    const qs = params.toString();
-    return getJson<SpecView[]>(qs ? `/api/specs?${qs}` : "/api/specs");
-  },
-  getSpec: (specId: string) => getJson<SpecView>(`/api/specs/${encodeURIComponent(specId)}`),
-  listRuns: () => getJson<RunRecord[]>("/api/runs"),
-  getRun: (runId: string) => getJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
-  getHarness: () => getJson<HarnessSnapshot>("/api/harness"),
+  listProjects: () => getJson<ProjectSummary[]>("/api/projects"),
+  getOverview: (filters?: ScopeFilters) =>
+    getJson<OverviewResponse>(
+      withQuery("/api/overview", {
+        project: filters?.project,
+        owner: filters?.owner,
+      }),
+    ),
+  listSpecs: (filters?: ScopeFilters & { targetBranch?: string }) =>
+    getJson<SpecView[]>(
+      withQuery("/api/specs", {
+        project: filters?.project,
+        owner: filters?.owner,
+        target_branch: filters?.targetBranch,
+      }),
+    ),
+  getSpec: (specId: string, project?: string) =>
+    getJson<SpecView>(
+      withQuery(`/api/specs/${encodeURIComponent(specId)}`, {
+        project,
+      }),
+    ),
+  listRuns: (filters?: ScopeFilters & { specId?: string }) =>
+    getJson<RunRecord[]>(
+      withQuery("/api/runs", {
+        project: filters?.project,
+        owner: filters?.owner,
+        spec_id: filters?.specId,
+      }),
+    ),
+  getRun: (runId: string, project?: string) =>
+    getJson<RunDetail>(
+      withQuery(`/api/runs/${encodeURIComponent(runId)}`, {
+        project,
+      }),
+    ),
+  getHarness: (filters?: ScopeFilters) =>
+    getJson<HarnessSnapshot>(
+      withQuery("/api/harness", {
+        project: filters?.project,
+        owner: filters?.owner,
+      }),
+    ),
 };
 
 export type SseConnectionState = "connecting" | "live" | "offline";
 
-export function useLiveEvents(onEvent: () => void): SseConnectionState {
+export function useLiveEvents(
+  onEvent: () => void,
+  filters?: ScopeFilters,
+): SseConnectionState {
   const [state, setState] = useState<SseConnectionState>("connecting");
   const callbackRef = useRef(onEvent);
   callbackRef.current = onEvent;
+
+  const project = filters?.project?.trim() || "";
+  const owner = filters?.owner?.trim() || "";
 
   useEffect(() => {
     if (typeof EventSource === "undefined") {
@@ -52,7 +107,11 @@ export function useLiveEvents(onEvent: () => void): SseConnectionState {
       return;
     }
 
-    const source = new EventSource("/api/events");
+    const eventsUrl = withQuery("/api/events", {
+      project: project || undefined,
+      owner: owner || undefined,
+    });
+    const source = new EventSource(eventsUrl);
     const eventNames = [
       "spec.created",
       "spec.updated",
@@ -67,6 +126,7 @@ export function useLiveEvents(onEvent: () => void): SseConnectionState {
       "run.recovered",
       "pr.approved",
       "lesson.updated",
+      "handoff.updated",
     ];
 
     source.onopen = () => {
@@ -90,7 +150,7 @@ export function useLiveEvents(onEvent: () => void): SseConnectionState {
     return () => {
       source.close();
     };
-  }, []);
+  }, [project, owner]);
 
   return state;
 }
