@@ -478,10 +478,14 @@ class GitWorktreeSandbox:
             ["diff", "--name-only", from_sha, to_sha],
             cwd=worktree_path,
         ).stdout.splitlines()
-        changed_files = sorted(
-            {item.strip().replace("\\", "/").lstrip("./") for item in raw_names if item.strip()}
-        )
-        return diff_text, changed_files
+        changed_files_set: set[str] = set()
+        for item in raw_names:
+            cleaned = item.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            if cleaned:
+                changed_files_set.add(cleaned)
+        return diff_text, sorted(changed_files_set)
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""

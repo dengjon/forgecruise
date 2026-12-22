@@ -361,10 +361,13 @@ def test_sandbox_diff_between_and_worktree_snapshot_immutability(temp_repo: Path
         sha1 = sandbox.commit_all(wt_path, "feat: round 0")
 
         (wt_path / "app" / "one.py").write_text("X = 10\n", encoding="utf-8")
+        (wt_path / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (wt_path / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        (wt_path / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
         sha2 = sandbox.commit_all(wt_path, "fix: round 1")
 
         delta_diff, delta_files = sandbox.get_diff_between(wt_path, sha1, sha2)
-        assert delta_files == ["app/one.py"]
+        assert delta_files == [".github/workflows/ci.yml", ".gitignore", "app/one.py"]
         assert "-X = 1" in delta_diff
         assert "+X = 10" in delta_diff
         assert "app/two.py" not in delta_diff
@@ -522,5 +525,73 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
                 diff_text=full_diff_r1,
                 changed_files=["app/fix_target.py"],
             )
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_review_orchestrator_delta_verify_keeps_dotfile_regression_blocking(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-dotfile", "main")
+    try:
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 1\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+
+        (wt_path / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (wt_path / ".github" / "workflows" / "ci.yml").write_text(
+            "name: broken\n", encoding="utf-8"
+        )
+        sha_r1 = sandbox.commit_all(wt_path, "fix: touch workflow dotfile")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    findings_by_round={
+                        1: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                file_path=".github/workflows/ci.yml",
+                                line=1,
+                                title="Broken workflow trigger",
+                                detail="Workflow lacks on: trigger.",
+                            )
+                        ],
+                    }
+                )
+            }
+        )
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
+        )
+        res_r1 = orchestrator.execute_review(
+            run_id="run-dotfile",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", ".github/workflows/ci.yml"],
+            prev_head_sha=sha_r0,
+            prior_findings=[
+                _make_finding(
+                    fid="run-dotfile-r0-f1",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/fix_target.py",
+                    title="Initial issue",
+                )
+            ],
+        )
+        assert res_r1.passed is False
+        assert runner.review_calls[0].delta_changed_files == [".github/workflows/ci.yml"]
+        assert res_r1.findings[0].severity == FindingSeverity.MAJOR
+        assert res_r1.findings[0].disposition == FindingDisposition.ACTIVE
     finally:
         sandbox.cleanup_worktree(wt_path)
