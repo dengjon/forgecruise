@@ -625,7 +625,7 @@ class GitStateChannel:
             check=False,
         )
 
-    def _reset_worktree_to_remote(self) -> None:
+    def _reset_worktree_to_remote(self, *, fallback_sha: str | None = None) -> None:
         self._run_git(["rebase", "--abort"], cwd=self.worktree_path, check=False)
         if self._ref_exists(self._remote_ref()):
             self._run_git(
@@ -633,6 +633,14 @@ class GitStateChannel:
                 cwd=self.worktree_path,
                 check=True,
             )
+            self._run_git(["clean", "-fd"], cwd=self.worktree_path, check=False)
+        elif fallback_sha is not None and self._ref_exists(fallback_sha):
+            self._run_git(
+                ["reset", "--hard", fallback_sha],
+                cwd=self.worktree_path,
+                check=True,
+            )
+            self._run_git(["clean", "-fd"], cwd=self.worktree_path, check=False)
 
     def _head_sha(self) -> str:
         return self._run_git(
@@ -768,72 +776,77 @@ class GitStateChannel:
                 f"fc(state): claim {envelope.spec_id} by {envelope.executor_host} "
                 f"({envelope.stage.value}/{envelope.state.value})"
             )
-            self._write_and_commit_envelope(rel_path, envelope, commit_msg)
+            completed = False
+            try:
+                self._write_and_commit_envelope(rel_path, envelope, commit_msg)
 
-            if not has_remote:
-                return envelope
-
-            last_error = ""
-            for attempt in range(self.max_retries + 1):
-                push_proc = self._push_once()
-                if push_proc.returncode == 0:
+                if not has_remote:
+                    completed = True
                     return envelope
 
-                last_error = (
-                    push_proc.stderr.strip()
-                    or push_proc.stdout.strip()
-                    or f"exit {push_proc.returncode}"
+                last_error = ""
+                for attempt in range(self.max_retries + 1):
+                    push_proc = self._push_once()
+                    if push_proc.returncode == 0:
+                        completed = True
+                        return envelope
+
+                    last_error = (
+                        push_proc.stderr.strip()
+                        or push_proc.stdout.strip()
+                        or f"exit {push_proc.returncode}"
+                    )
+                    if attempt >= self.max_retries:
+                        break
+
+                    if not self._fetch_remote_branch():
+                        raise HandoffError(
+                            f"Failed to push claim for {envelope.spec_id} to "
+                            f"{self.remote_name}/{self.handoff_branch}: {last_error}"
+                        )
+
+                    remote_ref = self._remote_ref()
+                    remote_sha = self._rev_parse(remote_ref)
+                    if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                        base_sha = self._resolve_claim_remote_change(
+                            rel_path=rel_path,
+                            envelope=envelope,
+                            commit_msg=commit_msg,
+                            stale_after_sec=stale_after_sec,
+                            allow_same_host_reclaim=allow_same_host_reclaim,
+                        )
+                        continue
+
+                    rebase_proc = self._run_git(
+                        ["rebase", remote_ref],
+                        cwd=self.worktree_path,
+                        check=False,
+                    )
+                    if rebase_proc.returncode == 0:
+                        base_sha = remote_sha
+                        continue
+
+                    conflicts = self._conflicted_files()
+                    if rel_posix in conflicts:
+                        base_sha = self._resolve_claim_remote_change(
+                            rel_path=rel_path,
+                            envelope=envelope,
+                            commit_msg=commit_msg,
+                            stale_after_sec=stale_after_sec,
+                            allow_same_host_reclaim=allow_same_host_reclaim,
+                        )
+                        continue
+
+                    detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
+                    raise HandoffError(f"Rebase failed while claiming {envelope.spec_id}: {detail}")
+
+                raise HandoffError(
+                    f"Exhausted {self.max_retries} rebase retries pushing claim for "
+                    f"{envelope.spec_id}: {last_error}"
                 )
-                if attempt >= self.max_retries:
-                    break
-
-                if not self._fetch_remote_branch():
-                    raise HandoffError(
-                        f"Failed to push claim for {envelope.spec_id} to "
-                        f"{self.remote_name}/{self.handoff_branch}: {last_error}"
-                    )
-
-                remote_ref = self._remote_ref()
-                remote_sha = self._rev_parse(remote_ref)
-                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
-                    base_sha = self._resolve_claim_remote_change(
-                        rel_path=rel_path,
-                        envelope=envelope,
-                        commit_msg=commit_msg,
-                        stale_after_sec=stale_after_sec,
-                        allow_same_host_reclaim=allow_same_host_reclaim,
-                    )
-                    continue
-
-                rebase_proc = self._run_git(
-                    ["rebase", remote_ref],
-                    cwd=self.worktree_path,
-                    check=False,
-                )
-                if rebase_proc.returncode == 0:
-                    base_sha = remote_sha
-                    continue
-
-                conflicts = self._conflicted_files()
-                if rel_posix in conflicts:
-                    base_sha = self._resolve_claim_remote_change(
-                        rel_path=rel_path,
-                        envelope=envelope,
-                        commit_msg=commit_msg,
-                        stale_after_sec=stale_after_sec,
-                        allow_same_host_reclaim=allow_same_host_reclaim,
-                    )
-                    continue
-
-                self._reset_worktree_to_remote()
-                detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
-                raise HandoffError(f"Rebase failed while claiming {envelope.spec_id}: {detail}")
-
-            self._reset_worktree_to_remote()
-            raise HandoffError(
-                f"Exhausted {self.max_retries} rebase retries pushing claim for "
-                f"{envelope.spec_id}: {last_error}"
-            )
+            finally:
+                if not completed:
+                    self._reset_worktree_to_remote(fallback_sha=base_sha)
 
     def publish_envelope(self, envelope: HandoffEnvelope) -> HandoffEnvelope:
         """Publish an updated envelope (running, Dispatch failure, or handoff) to `fc/state`."""
@@ -850,67 +863,74 @@ class GitStateChannel:
                 f"fc(state): {envelope.spec_id} -> {envelope.stage.value}/{envelope.state.value} "
                 f"({envelope.executor_host})"
             )
-            self._write_and_commit_envelope(rel_path, envelope, commit_msg)
+            completed = False
+            try:
+                self._write_and_commit_envelope(rel_path, envelope, commit_msg)
 
-            if not has_remote:
-                return envelope
-
-            last_error = ""
-            for attempt in range(self.max_retries + 1):
-                push_proc = self._push_once()
-                if push_proc.returncode == 0:
+                if not has_remote:
+                    completed = True
                     return envelope
 
-                last_error = (
-                    push_proc.stderr.strip()
-                    or push_proc.stdout.strip()
-                    or f"exit {push_proc.returncode}"
-                )
-                if attempt >= self.max_retries:
-                    break
+                last_error = ""
+                for attempt in range(self.max_retries + 1):
+                    push_proc = self._push_once()
+                    if push_proc.returncode == 0:
+                        completed = True
+                        return envelope
 
-                if not self._fetch_remote_branch():
+                    last_error = (
+                        push_proc.stderr.strip()
+                        or push_proc.stdout.strip()
+                        or f"exit {push_proc.returncode}"
+                    )
+                    if attempt >= self.max_retries:
+                        break
+
+                    if not self._fetch_remote_branch():
+                        raise HandoffError(
+                            f"Failed to push envelope for {envelope.spec_id}: {last_error}"
+                        )
+
+                    remote_ref = self._remote_ref()
+                    remote_sha = self._rev_parse(remote_ref)
+                    if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                        base_sha = self._resolve_publish_remote_change(
+                            rel_path=rel_path,
+                            envelope=envelope,
+                            commit_msg=commit_msg,
+                        )
+                        continue
+
+                    rebase_proc = self._run_git(
+                        ["rebase", remote_ref],
+                        cwd=self.worktree_path,
+                        check=False,
+                    )
+                    if rebase_proc.returncode == 0:
+                        base_sha = remote_sha
+                        continue
+
+                    conflicts = self._conflicted_files()
+                    if rel_posix in conflicts:
+                        base_sha = self._resolve_publish_remote_change(
+                            rel_path=rel_path,
+                            envelope=envelope,
+                            commit_msg=commit_msg,
+                        )
+                        continue
+
+                    detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
                     raise HandoffError(
-                        f"Failed to push envelope for {envelope.spec_id}: {last_error}"
+                        f"Rebase failed while publishing {envelope.spec_id}: {detail}"
                     )
 
-                remote_ref = self._remote_ref()
-                remote_sha = self._rev_parse(remote_ref)
-                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
-                    base_sha = self._resolve_publish_remote_change(
-                        rel_path=rel_path,
-                        envelope=envelope,
-                        commit_msg=commit_msg,
-                    )
-                    continue
-
-                rebase_proc = self._run_git(
-                    ["rebase", remote_ref],
-                    cwd=self.worktree_path,
-                    check=False,
+                raise HandoffError(
+                    f"Exhausted {self.max_retries} rebase retries publishing {envelope.spec_id}: "
+                    f"{last_error}"
                 )
-                if rebase_proc.returncode == 0:
-                    base_sha = remote_sha
-                    continue
-
-                conflicts = self._conflicted_files()
-                if rel_posix in conflicts:
-                    base_sha = self._resolve_publish_remote_change(
-                        rel_path=rel_path,
-                        envelope=envelope,
-                        commit_msg=commit_msg,
-                    )
-                    continue
-
-                self._reset_worktree_to_remote()
-                detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
-                raise HandoffError(f"Rebase failed while publishing {envelope.spec_id}: {detail}")
-
-            self._reset_worktree_to_remote()
-            raise HandoffError(
-                f"Exhausted {self.max_retries} rebase retries publishing {envelope.spec_id}: "
-                f"{last_error}"
-            )
+            finally:
+                if not completed:
+                    self._reset_worktree_to_remote(fallback_sha=base_sha)
 
     def clear_envelope(self, project_id: str | None, spec_id: str) -> bool:
         """Remove an obsolete envelope file after terminal merge/archive; return True if removed."""
@@ -929,67 +949,77 @@ class GitStateChannel:
 
             base_sha = self._head_sha()
             commit_msg = f"fc(state): clear {clean_spec}"
-            committed = self._commit_rel_path(rel_path, commit_msg, removed=True)
-            if not committed:
-                return False
+            completed = False
+            try:
+                committed = self._commit_rel_path(rel_path, commit_msg, removed=True)
+                if not committed:
+                    completed = True
+                    return False
 
-            if not has_remote:
-                return True
-
-            last_error = ""
-            for attempt in range(self.max_retries + 1):
-                push_proc = self._push_once()
-                if push_proc.returncode == 0:
+                if not has_remote:
+                    completed = True
                     return True
 
-                last_error = (
-                    push_proc.stderr.strip()
-                    or push_proc.stdout.strip()
-                    or f"exit {push_proc.returncode}"
-                )
-                if attempt >= self.max_retries:
-                    break
+                last_error = ""
+                for attempt in range(self.max_retries + 1):
+                    push_proc = self._push_once()
+                    if push_proc.returncode == 0:
+                        completed = True
+                        return True
 
-                if not self._fetch_remote_branch():
-                    raise HandoffError(
-                        f"Failed to push envelope clear for {clean_spec}: {last_error}"
+                    last_error = (
+                        push_proc.stderr.strip()
+                        or push_proc.stdout.strip()
+                        or f"exit {push_proc.returncode}"
                     )
+                    if attempt >= self.max_retries:
+                        break
 
-                remote_ref = self._remote_ref()
-                remote_sha = self._rev_parse(remote_ref)
-                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
-                    self._reset_worktree_to_remote()
-                    base_sha = self._head_sha()
-                    if not abs_path.exists():
-                        return True
-                    self._commit_rel_path(rel_path, commit_msg, removed=True)
-                    continue
+                    if not self._fetch_remote_branch():
+                        raise HandoffError(
+                            f"Failed to push envelope clear for {clean_spec}: {last_error}"
+                        )
 
-                rebase_proc = self._run_git(
-                    ["rebase", remote_ref],
-                    cwd=self.worktree_path,
-                    check=False,
+                    remote_ref = self._remote_ref()
+                    remote_sha = self._rev_parse(remote_ref)
+                    if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                        self._reset_worktree_to_remote(fallback_sha=base_sha)
+                        base_sha = self._head_sha()
+                        if not abs_path.exists():
+                            completed = True
+                            return True
+                        self._commit_rel_path(rel_path, commit_msg, removed=True)
+                        continue
+
+                    rebase_proc = self._run_git(
+                        ["rebase", remote_ref],
+                        cwd=self.worktree_path,
+                        check=False,
+                    )
+                    if rebase_proc.returncode == 0:
+                        base_sha = remote_sha
+                        continue
+
+                    conflicts = self._conflicted_files()
+                    if rel_posix in conflicts:
+                        self._reset_worktree_to_remote(fallback_sha=base_sha)
+                        base_sha = self._head_sha()
+                        if not abs_path.exists():
+                            completed = True
+                            return True
+                        self._commit_rel_path(rel_path, commit_msg, removed=True)
+                        continue
+
+                    detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
+                    raise HandoffError(f"Rebase failed while clearing {clean_spec}: {detail}")
+
+                raise HandoffError(
+                    f"Exhausted {self.max_retries} rebase retries clearing {clean_spec}: "
+                    f"{last_error}"
                 )
-                if rebase_proc.returncode == 0:
-                    base_sha = remote_sha
-                    continue
-
-                conflicts = self._conflicted_files()
-                self._reset_worktree_to_remote()
-                if rel_posix in conflicts:
-                    base_sha = self._head_sha()
-                    if not abs_path.exists():
-                        return True
-                    self._commit_rel_path(rel_path, commit_msg, removed=True)
-                    continue
-
-                detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
-                raise HandoffError(f"Rebase failed while clearing {clean_spec}: {detail}")
-
-            self._reset_worktree_to_remote()
-            raise HandoffError(
-                f"Exhausted {self.max_retries} rebase retries clearing {clean_spec}: {last_error}"
-            )
+            finally:
+                if not completed:
+                    self._reset_worktree_to_remote(fallback_sha=base_sha)
 
 
 class ControlPlaneSyncer:
@@ -1254,6 +1284,28 @@ class ControlPlaneSyncer:
             if not clean_id:
                 raise HandoffError("spec_id cannot be empty")
 
+            has_remote = self._has_remote()
+            current_branch = self._current_branch()
+            if self.branch is not None:
+                if current_branch is None:
+                    raise HandoffError(
+                        f"Cannot commit archive for {clean_id}: control-plane repository is in "
+                        f"detached HEAD state, expected branch {self.branch!r}."
+                    )
+                if current_branch != self.branch:
+                    raise HandoffError(
+                        f"Cannot commit archive for {clean_id}: checked-out branch "
+                        f"{current_branch!r} differs from target branch {self.branch!r}."
+                    )
+                target_branch: str | None = self.branch
+            else:
+                if has_remote and current_branch is None:
+                    raise HandoffError(
+                        f"Cannot push archive for {clean_id}: detached HEAD and no branch "
+                        "configured."
+                    )
+                target_branch = current_branch
+
             effective_specs_root = (specs_root or self.specs_root).resolve()
             pathspecs = self._collect_archive_pathspecs(clean_id, effective_specs_root)
             if not pathspecs:
@@ -1302,7 +1354,7 @@ class ControlPlaneSyncer:
             )
             commit_sha = self._head_sha()
 
-            if not self._has_remote():
+            if not has_remote:
                 return ArchivePushResult(
                     spec_id=clean_id,
                     committed=True,
@@ -1312,13 +1364,7 @@ class ControlPlaneSyncer:
                     reason=f"Committed archive for {clean_id} locally (no remote configured).",
                 )
 
-            current_branch = self._current_branch()
-            target_branch = self.branch or current_branch
-            if not target_branch:
-                raise HandoffError(
-                    f"Cannot push archive for {clean_id}: detached HEAD and no branch configured."
-                )
-
+            assert target_branch is not None
             last_error = ""
             for attempt in range(self.max_retries + 1):
                 push_proc = self._run_git(

@@ -841,3 +841,138 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
     assert not isinstance(exc_info.value, ClaimConflictError)
     assert "Rebase failed while claiming FEAT-023" in str(exc_info.value)
     assert _git(ch_b.worktree_path, "status", "--porcelain").stdout.strip() == ""
+
+
+def test_failed_push_rolls_back_worktree_without_stranding_local_commits(tmp_path: Path) -> None:
+    """Every push-failure exit path across claim_spec, publish_envelope, and clear_envelope
+    must roll back local fc/state HEAD so failed mutations never leak or get silently pushed."""
+    _bare, clones = _init_bare_remote_with_clones(
+        tmp_path, clone_names=("host-a", "host-b", "observer")
+    )
+    ch_a = GitStateChannel(clones["host-a"])
+    ch_b = GitStateChannel(clones["host-b"], max_retries=0)
+    observer = GitStateChannel(clones["observer"])
+
+    def _rejected_push() -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["git", "push"],
+            returncode=1,
+            stdout="",
+            stderr="remote: permission denied",
+        )
+
+    # 1. Initial push rejected before origin/fc/state exists (_fetch_remote_branch returns False)
+    orig_push_a = ch_a._push_once
+    ch_a._push_once = _rejected_push  # type: ignore[method-assign]
+    with pytest.raises(HandoffError, match="Failed to push claim for FEAT-030"):
+        ch_a.claim_spec(_sample_envelope("FEAT-030", executor_host="laptop-a"))
+
+    assert ch_a.list_envelopes(pull_first=False) == []
+    assert _git(ch_a.worktree_path, "status", "--porcelain").stdout.strip() == ""
+
+    # 2. Retries exhausted (max_retries=0) before refs/remotes/origin/fc/state exists
+    ch_b._push_once = _rejected_push  # type: ignore[method-assign]
+    with pytest.raises(HandoffError, match="Exhausted 0 rebase retries publishing FEAT-031"):
+        ch_b.publish_envelope(_sample_envelope("FEAT-031", executor_host="laptop-b"))
+
+    assert ch_b.list_envelopes(pull_first=False) == []
+    assert _git(ch_b.worktree_path, "status", "--porcelain").stdout.strip() == ""
+
+    # Subsequent healthy claim on host-a must NOT push the previously failed FEAT-030 commit
+    ch_a._push_once = orig_push_a  # type: ignore[method-assign]
+    ch_a.claim_spec(_sample_envelope("FEAT-032", executor_host="laptop-a"))
+    assert observer.pull() is True
+    assert [env.spec_id for env in observer.list_envelopes(project_id="forgecruise")] == [
+        "FEAT-032"
+    ]
+
+    # 3. Transient network/auth failure in _fetch_remote_branch during publish_envelope
+    #    after origin/fc/state already exists must roll back to origin/fc/state
+    ch_a._push_once = _rejected_push  # type: ignore[method-assign]
+    orig_fetch_a = ch_a._fetch_remote_branch
+
+    def _failing_fetch() -> bool:
+        raise HandoffError("transient network failure on ls-remote")
+
+    ch_a._fetch_remote_branch = _failing_fetch  # type: ignore[method-assign]
+    with pytest.raises(HandoffError, match="transient network failure"):
+        ch_a.publish_envelope(
+            _sample_envelope(
+                "FEAT-032",
+                executor_host="laptop-a",
+                state=HandoffState.NEEDS_HUMAN,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason="failed push should roll back",
+            )
+        )
+
+    local_after_publish_fail = ch_a.get_envelope("forgecruise", "FEAT-032", pull_first=False)
+    assert local_after_publish_fail is not None
+    assert local_after_publish_fail.state == HandoffState.CLAIMING
+    assert local_after_publish_fail.gate is None
+
+    # 4. Transient network/auth failure in _fetch_remote_branch during clear_envelope
+    #    must roll back the local deletion commit so FEAT-032 remains visible locally
+    with pytest.raises(HandoffError, match="transient network failure"):
+        ch_a.clear_envelope("forgecruise", "FEAT-032")
+
+    local_after_clear_fail = ch_a.get_envelope("forgecruise", "FEAT-032", pull_first=False)
+    assert local_after_clear_fail is not None
+    assert local_after_clear_fail.spec_id == "FEAT-032"
+    assert _git(ch_a.worktree_path, "status", "--porcelain").stdout.strip() == ""
+
+    # Restore helpers and verify subsequent operation succeeds cleanly
+    ch_a._push_once = orig_push_a  # type: ignore[method-assign]
+    ch_a._fetch_remote_branch = orig_fetch_a  # type: ignore[method-assign]
+    assert ch_a.clear_envelope("forgecruise", "FEAT-032") is True
+    assert observer.pull() is True
+    assert observer.list_envelopes(project_id="forgecruise") == []
+
+
+def test_commit_and_push_archive_validates_branch_and_detached_head_before_commit(
+    tmp_path: Path,
+) -> None:
+    """commit_and_push_archive must reject branch mismatch or detached HEAD (when pushing)
+    BEFORE staging or committing any archive changes."""
+    _bare, clones = _init_bare_remote_with_clones(tmp_path, clone_names=("host-a", "observer"))
+    repo = clones["host-a"]
+    observer_repo = clones["observer"]
+
+    store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec = store.create_spec(kind=SpecKind.FIX, slug="branch-guard", allowed_paths=["app/"])
+    _git(repo, "add", "specs")
+    _git(repo, "commit", "-m", "chore(specs): add spec")
+    _git(repo, "push", "origin", "main")
+    main_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # 1. Checked-out branch differs from configured target branch ("main")
+    _git(repo, "checkout", "-b", "feature/wip")
+    (repo / "wip.txt").write_text("unrelated feature commit\n", encoding="utf-8")
+    _git(repo, "add", "wip.txt")
+    _git(repo, "commit", "-m", "wip: unrelated work")
+    wip_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    store.archive_spec(spec.id)
+    syncer_main = ControlPlaneSyncer(repo, specs_root=repo / "specs", branch="main")
+    with pytest.raises(HandoffError, match="differs from target branch 'main'"):
+        syncer_main.commit_and_push_archive(spec.id)
+
+    # No commit created on feature/wip, nothing staged, origin/main untouched
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == wip_sha
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == ""
+    _git(observer_repo, "fetch", "origin", "main")
+    assert _git(observer_repo, "rev-parse", "origin/main").stdout.strip() == main_sha
+
+    # 2. Detached HEAD with self.branch="main" configured
+    _git(repo, "checkout", "--detach", wip_sha)
+    with pytest.raises(HandoffError, match="detached HEAD state, expected branch 'main'"):
+        syncer_main.commit_and_push_archive(spec.id)
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == wip_sha
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == ""
+
+    # 3. Detached HEAD with self.branch=None and remote configured
+    syncer_auto = ControlPlaneSyncer(repo, specs_root=repo / "specs", branch=None)
+    with pytest.raises(HandoffError, match="detached HEAD and no branch configured"):
+        syncer_auto.commit_and_push_archive(spec.id)
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == wip_sha
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == ""
