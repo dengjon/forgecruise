@@ -1,0 +1,597 @@
+"""Unit tests for frozen-scope delta review, issue ledger, convergence guard, and sandbox hooks."""
+
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+
+import pytest
+from forgecruise.config import ReviewPolicyConfig, load_config
+from forgecruise.models import (
+    FindingDisposition,
+    FindingSeverity,
+    ReviewFinding,
+    ReviewMode,
+    ReviewRequest,
+    ReviewResult,
+    ReviewScopePolicy,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+)
+from forgecruise.review import (
+    ReadOnlyReviewViolationError,
+    ReviewOrchestrator,
+    build_issue_ledger,
+    enforce_frozen_delta_scope,
+    evaluate_convergence_progress,
+    normalize_finding_fingerprint,
+)
+from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.workspace import GitWorktreeSandbox
+
+
+def _make_finding(
+    *,
+    fid: str = "run-001-r0-f1",
+    round_num: int = 0,
+    severity: FindingSeverity = FindingSeverity.MAJOR,
+    category: str = "correctness",
+    file_path: str | None = "app/service.py",
+    line: int | None = 10,
+    title: str = "Missing null guard",
+    detail: str = "Raises AttributeError when input is None.",
+    evidence_trace: str = "",
+    spec_clause: str | None = None,
+    origin_finding_id: str | None = None,
+) -> ReviewFinding:
+    return ReviewFinding(
+        id=fid,
+        run_id="run-001",
+        round_num=round_num,
+        severity=severity,
+        category=category,
+        file_path=file_path,
+        line=line,
+        title=title,
+        detail=detail,
+        evidence_trace=evidence_trace,
+        spec_clause=spec_clause,
+        origin_finding_id=origin_finding_id,
+    )
+
+
+def _sample_spec() -> SpecContract:
+    return SpecContract(
+        id="FEAT-013",
+        slug="convergent-review",
+        title="Convergent review engine",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.ACTIVE,
+        target_branch="main",
+        allowed_paths=["app/"],
+        body_markdown="## Goal\nDeliver convergent review.\n",
+    )
+
+
+def test_normalize_finding_fingerprint_and_build_issue_ledger() -> None:
+    f1 = _make_finding(
+        fid="run-001-r0-f1",
+        file_path="./App\\Service.py",
+        category="Correctness",
+        title="Missing null-guard in parser!",
+    )
+    f2 = _make_finding(
+        fid="run-001-r1-f1",
+        round_num=1,
+        file_path="app/service.py",
+        category="correctness",
+        title="Parser in guard null missing",
+    )
+    assert normalize_finding_fingerprint(f1) == normalize_finding_fingerprint(f2)
+
+    minor = _make_finding(
+        fid="run-001-r0-f2",
+        round_num=0,
+        severity=FindingSeverity.MINOR,
+        title="Style note",
+    )
+    blocker = _make_finding(
+        fid="run-001-r0-f3",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        title="Race condition",
+    )
+    ledger = build_issue_ledger([f1, minor, blocker])
+    assert [item.id for item in ledger] == ["run-001-r0-f1", "run-001-r0-f3"]
+
+    # When multi-round findings are passed, extracts blocking findings from latest round only
+    mixed_ledger = build_issue_ledger([f1, blocker, f2])
+    assert [item.id for item in mixed_ledger] == ["run-001-r1-f1"]
+    assert build_issue_ledger([]) == []
+
+
+def test_enforce_frozen_delta_scope_keeps_ledger_and_delta_but_downgrades_untouched_files() -> None:
+    ledger = [
+        _make_finding(
+            fid="run-001-r0-f1",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            file_path="app/a.py",
+            title="Unhandled division by zero",
+        ),
+        _make_finding(
+            fid="run-001-r0-f2",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            file_path="app/b.py",
+            title="Missing lock acquisition",
+        ),
+    ]
+
+    round1_findings = [
+        # 1. Matched explicitly by origin_finding_id -> stays blocking
+        _make_finding(
+            fid="run-001-r1-f1",
+            round_num=1,
+            severity=FindingSeverity.BLOCKER,
+            file_path="app/a.py",
+            title="Still divides by zero",
+            origin_finding_id="run-001-r0-f1",
+        ),
+        # 2. Matched by normalized fingerprint -> stays blocking and gets origin_finding_id attached
+        _make_finding(
+            fid="run-001-r1-f2",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            file_path="./app/b.py",
+            title="Lock acquisition missing",
+            origin_finding_id=None,
+        ),
+        # 3. Regression in a file modified by the Auto-Fix delta -> stays blocking
+        _make_finding(
+            fid="run-001-r1-f3",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            file_path="app/delta_touched.py",
+            title="New TypeError introduced by autofix",
+        ),
+        # 4. Out-of-scope blocking finding on an untouched file -> deterministically downgraded
+        _make_finding(
+            fid="run-001-r1-f4",
+            round_num=1,
+            severity=FindingSeverity.BLOCKER,
+            file_path="app/untouched.py",
+            title="Speculative issue on untouched file",
+        ),
+        # 5. Fileless blocking finding when ledger has no fileless item -> downgraded
+        _make_finding(
+            fid="run-001-r1-f5",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            file_path=None,
+            line=None,
+            title="General architectural gripe",
+        ),
+        # 6. Already minor finding -> kept as-is with active disposition
+        _make_finding(
+            fid="run-001-r1-f6",
+            round_num=1,
+            severity=FindingSeverity.MINOR,
+            file_path="app/untouched.py",
+            title="Minor naming suggestion",
+        ),
+    ]
+
+    filtered = enforce_frozen_delta_scope(
+        round1_findings,
+        ledger=ledger,
+        delta_changed_files=["app/delta_touched.py"],
+    )
+
+    by_id = {item.id: item for item in filtered}
+    assert by_id["run-001-r1-f1"].severity == FindingSeverity.BLOCKER
+    assert by_id["run-001-r1-f1"].disposition == FindingDisposition.ACTIVE
+
+    assert by_id["run-001-r1-f2"].severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f2"].origin_finding_id == "run-001-r0-f2"
+    assert by_id["run-001-r1-f2"].disposition == FindingDisposition.ACTIVE
+
+    assert by_id["run-001-r1-f3"].severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f3"].disposition == FindingDisposition.ACTIVE
+
+    assert by_id["run-001-r1-f4"].severity == FindingSeverity.MINOR
+    assert by_id["run-001-r1-f4"].original_severity == FindingSeverity.BLOCKER
+    assert by_id["run-001-r1-f4"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+    assert "app/untouched.py" in by_id["run-001-r1-f4"].disposition_reason
+
+    assert by_id["run-001-r1-f5"].severity == FindingSeverity.MINOR
+    assert by_id["run-001-r1-f5"].original_severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f5"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+
+    assert by_id["run-001-r1-f6"].severity == FindingSeverity.MINOR
+    assert by_id["run-001-r1-f6"].original_severity is None
+    assert by_id["run-001-r1-f6"].disposition == FindingDisposition.ACTIVE
+
+    # Fileless finding stays blocking when frozen ledger already has an unresolved fileless blocker
+    fileless_ledger = [
+        _make_finding(
+            fid="run-001-r0-fileless",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            file_path=None,
+            line=None,
+            title="Missing migration step",
+        )
+    ]
+    kept_fileless = enforce_frozen_delta_scope(
+        [
+            _make_finding(
+                fid="run-001-r1-fileless",
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                file_path=None,
+                line=None,
+                title="Still missing migration step",
+            )
+        ],
+        ledger=fileless_ledger,
+        delta_changed_files=[],
+    )
+    assert kept_fileless[0].severity == FindingSeverity.MAJOR
+    assert kept_fileless[0].disposition == FindingDisposition.ACTIVE
+
+
+def test_enforce_frozen_delta_scope_evidence_trace_requirement() -> None:
+    ledger = [
+        _make_finding(
+            fid="run-001-r0-f1",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            file_path="app/a.py",
+            line=5,
+            title="Bug A",
+        )
+    ]
+    findings = [
+        # Lacks both evidence_trace and file_path:line -> downgraded when required
+        _make_finding(
+            fid="run-001-r1-f1",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            file_path="app/a.py",
+            line=None,
+            title="Bug A",
+            origin_finding_id="run-001-r0-f1",
+            evidence_trace="",
+        ),
+        # Has explicit file_path + line -> kept blocking
+        _make_finding(
+            fid="run-001-r1-f2",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            file_path="app/delta.py",
+            line=14,
+            title="Regression with line",
+            evidence_trace="",
+        ),
+        # Has non-empty evidence_trace even without line -> kept blocking
+        _make_finding(
+            fid="run-001-r1-f3",
+            round_num=1,
+            severity=FindingSeverity.BLOCKER,
+            file_path="app/delta.py",
+            line=None,
+            title="Regression with trace",
+            evidence_trace="app/delta.py:fn -> passes None -> raises TypeError",
+        ),
+    ]
+    filtered = enforce_frozen_delta_scope(
+        findings,
+        ledger=ledger,
+        delta_changed_files=["app/delta.py"],
+        require_evidence_trace=True,
+    )
+    by_id = {item.id: item for item in filtered}
+    assert by_id["run-001-r1-f1"].severity == FindingSeverity.MINOR
+    assert by_id["run-001-r1-f1"].original_severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f1"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+    assert by_id["run-001-r1-f2"].severity == FindingSeverity.MAJOR
+    assert by_id["run-001-r1-f3"].severity == FindingSeverity.BLOCKER
+
+
+def test_evaluate_convergence_progress_stagnation_and_oscillation() -> None:
+    # Single round or clean pass always converges
+    assert evaluate_convergence_progress([2], [{"a", "b"}]) == (True, "")
+    assert evaluate_convergence_progress([2, 0], [{"a", "b"}, set()]) == (True, "")
+
+    # Strictly decreasing distinct subsets converge
+    assert evaluate_convergence_progress([3, 2, 1], [{"a", "b", "c"}, {"a", "b"}, {"a"}]) == (
+        True,
+        "",
+    )
+
+    # Identical non-empty fingerprint set repeats -> immediate trip
+    ok_repeat, reason_repeat = evaluate_convergence_progress([1, 1], [{"a"}, {"a"}])
+    assert ok_repeat is False
+    assert "identical blocking finding set" in reason_repeat
+
+    # Non-decreasing count with distinct findings respects max_stagnant_rounds
+    ok_stag1, reason_stag1 = evaluate_convergence_progress(
+        [2, 2], [{"a", "b"}, {"a", "c"}], max_stagnant_rounds=1
+    )
+    assert ok_stag1 is False
+    assert "failed to decrease" in reason_stag1
+
+    assert evaluate_convergence_progress(
+        [2, 2], [{"a", "b"}, {"a", "c"}], max_stagnant_rounds=2
+    ) == (True, "")
+
+    ok_stag2, reason_stag2 = evaluate_convergence_progress(
+        [2, 2, 2], [{"a", "b"}, {"a", "c"}, {"a", "d"}], max_stagnant_rounds=2
+    )
+    assert ok_stag2 is False
+    assert "2 consecutive" in reason_stag2
+
+    # Increasing count trips
+    ok_inc, reason_inc = evaluate_convergence_progress(
+        [1, 2], [{"a"}, {"b", "c"}], max_stagnant_rounds=1
+    )
+    assert ok_inc is False
+    assert "1 -> 2" in reason_inc
+
+    # Ping-pong oscillation: finding absent in round r-1 reappears in round r even when count drops
+    ok_osc, reason_osc = evaluate_convergence_progress(
+        [3, 2, 1], [{"a", "b", "c"}, {"b", "c"}, {"a"}], max_stagnant_rounds=2
+    )
+    assert ok_osc is False
+    assert "ping-pong oscillation" in reason_osc
+
+    # Clean round followed by new regression after verify autofix is not stagnant
+    assert evaluate_convergence_progress([0, 1], [set(), {"new_bug"}]) == (True, "")
+
+
+def test_sandbox_diff_between_and_worktree_snapshot_immutability(temp_repo: Path) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt_path, base_sha = sandbox.prepare_worktree("FEAT-013", "fc/FEAT-013-test", "main")
+    try:
+        (wt_path / "app" / "one.py").write_text("X = 1\n", encoding="utf-8")
+        (wt_path / "app" / "two.py").write_text("Y = 2\n", encoding="utf-8")
+        sha1 = sandbox.commit_all(wt_path, "feat: round 0")
+
+        (wt_path / "app" / "one.py").write_text("X = 10\n", encoding="utf-8")
+        (wt_path / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (wt_path / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+        (wt_path / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        sha2 = sandbox.commit_all(wt_path, "fix: round 1")
+
+        delta_diff, delta_files = sandbox.get_diff_between(wt_path, sha1, sha2)
+        assert delta_files == [".github/workflows/ci.yml", ".gitignore", "app/one.py"]
+        assert "-X = 1" in delta_diff
+        assert "+X = 10" in delta_diff
+        assert "app/two.py" not in delta_diff
+
+        # Snapshot is deterministic across unchanged reads
+        snap_a = sandbox.snapshot_worktree_state(wt_path)
+        snap_b = sandbox.snapshot_worktree_state(wt_path)
+        assert snap_a == snap_b
+        assert len(snap_a) == 64
+
+        # Modifying a tracked file changes snapshot
+        (wt_path / "app" / "two.py").write_text("Y = 99\n", encoding="utf-8")
+        snap_modified = sandbox.snapshot_worktree_state(wt_path)
+        assert snap_modified != snap_a
+
+        # Restoring tracked file restores exact snapshot
+        (wt_path / "app" / "two.py").write_text("Y = 2\n", encoding="utf-8")
+        assert sandbox.snapshot_worktree_state(wt_path) == snap_a
+
+        # Creating an untracked file changes snapshot
+        rogue = wt_path / "app" / "rogue.tmp"
+        rogue.write_text("tamper\n", encoding="utf-8")
+        assert sandbox.snapshot_worktree_state(wt_path) != snap_a
+        rogue.unlink()
+        assert sandbox.snapshot_worktree_state(wt_path) == snap_a
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
+    temp_repo: Path,
+) -> None:
+    # Epistemic isolation: execute_review never accepts lessons
+    assert "lessons" not in inspect.signature(ReviewOrchestrator.execute_review).parameters
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-orch", "main")
+    try:
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 1\n", encoding="utf-8")
+        (wt_path / "app" / "untouched.py").write_text("OK = True\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+        full_diff_r0 = sandbox.get_diff(wt_path, base_sha)
+
+        runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    findings_by_round={
+                        0: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                file_path="app/fix_target.py",
+                                line=1,
+                                title="VAL must be positive > 1",
+                                detail="Set VAL to 2.",
+                            )
+                        ],
+                        1: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                file_path="app/untouched.py",
+                                line=1,
+                                title="Moving goalpost on untouched file",
+                                detail="Should be deterministically downgraded.",
+                            )
+                        ],
+                    }
+                )
+            }
+        )
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
+        )
+
+        # Round 0 -> FULL mode
+        res_r0 = orchestrator.execute_review(
+            run_id="run-001",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r0,
+            round_num=0,
+            diff_text=full_diff_r0,
+            changed_files=["app/fix_target.py", "app/untouched.py"],
+        )
+        assert res_r0.passed is False
+        assert runner.review_calls[0].review_mode == ReviewMode.FULL
+        assert runner.review_calls[0].prior_findings == []
+
+        # Auto-Fix modifies only app/fix_target.py
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 2\n", encoding="utf-8")
+        sha_r1 = sandbox.commit_all(wt_path, "fix: update VAL")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        # Round 1 -> DELTA_VERIFY mode downgrades untouched-file major finding -> passes!
+        res_r1 = orchestrator.execute_review(
+            run_id="run-001",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", "app/untouched.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=build_issue_ledger(res_r0.findings),
+        )
+        assert res_r1.passed is True
+        assert runner.review_calls[1].review_mode == ReviewMode.DELTA_VERIFY
+        assert runner.review_calls[1].prev_head_sha == sha_r0
+        assert runner.review_calls[1].delta_changed_files == ["app/fix_target.py"]
+        assert "-VAL = 1" in runner.review_calls[1].delta_diff_text
+        assert len(runner.review_calls[1].prior_findings) == 1
+        assert res_r1.findings[0].severity == FindingSeverity.MINOR
+        assert res_r1.findings[0].original_severity == FindingSeverity.MAJOR
+        assert res_r1.findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+
+        # With scope_policy=FULL, Round 1 stays FULL and does NOT downgrade untouched-file finding
+        res_r1_full = orchestrator.execute_review(
+            run_id="run-001",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", "app/untouched.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=build_issue_ledger(res_r0.findings),
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FULL),
+        )
+        assert res_r1_full.passed is False
+        assert runner.review_calls[2].review_mode == ReviewMode.FULL
+
+        # Read-only snapshot guard trips if a rogue reviewer writes into the worktree
+        class MutatingReviewRunner(MockRunner):
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                (request.worktree_path / "app" / "rogue_edit.py").write_text(
+                    "TAMPERED = True\n", encoding="utf-8"
+                )
+                return ReviewResult(summary="Clean", findings=[])
+
+        rogue_orch = ReviewOrchestrator(sandbox=sandbox, runner=MutatingReviewRunner())
+        with pytest.raises(ReadOnlyReviewViolationError, match="mutated read-only worktree"):
+            rogue_orch.execute_review(
+                run_id="run-002",
+                spec=spec,
+                worktree_path=wt_path,
+                base_sha=base_sha,
+                head_sha=sha_r1,
+                round_num=0,
+                diff_text=full_diff_r1,
+                changed_files=["app/fix_target.py"],
+            )
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_review_orchestrator_delta_verify_keeps_dotfile_regression_blocking(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-dotfile", "main")
+    try:
+        (wt_path / "app" / "fix_target.py").write_text("VAL = 1\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+
+        (wt_path / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (wt_path / ".github" / "workflows" / "ci.yml").write_text(
+            "name: broken\n", encoding="utf-8"
+        )
+        sha_r1 = sandbox.commit_all(wt_path, "fix: touch workflow dotfile")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    findings_by_round={
+                        1: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                file_path=".github/workflows/ci.yml",
+                                line=1,
+                                title="Broken workflow trigger",
+                                detail="Workflow lacks on: trigger.",
+                            )
+                        ],
+                    }
+                )
+            }
+        )
+        orchestrator = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FROZEN_DELTA),
+        )
+        res_r1 = orchestrator.execute_review(
+            run_id="run-dotfile",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", ".github/workflows/ci.yml"],
+            prev_head_sha=sha_r0,
+            prior_findings=[
+                _make_finding(
+                    fid="run-dotfile-r0-f1",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/fix_target.py",
+                    title="Initial issue",
+                )
+            ],
+        )
+        assert res_r1.passed is False
+        assert runner.review_calls[0].delta_changed_files == [".github/workflows/ci.yml"]
+        assert res_r1.findings[0].severity == FindingSeverity.MAJOR
+        assert res_r1.findings[0].disposition == FindingDisposition.ACTIVE
+    finally:
+        sandbox.cleanup_worktree(wt_path)

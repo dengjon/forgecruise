@@ -28,6 +28,7 @@ from forgecruise.config import (
     HostKind,
     PrCreationMode,
     ProjectConfig,
+    ReviewPolicyConfig,
     RunnerKind,
     SpecIdStrategy,
     WorkerRole,
@@ -46,11 +47,14 @@ from forgecruise.models import (
     SPEC_ID_PATTERN,
     BaseSyncStrategy,
     DispatchMode,
+    FindingDisposition,
     FindingSeverity,
     MergeStrategy,
     NeedsHumanGate,
     ReviewFinding,
+    ReviewMode,
     ReviewRequest,
+    ReviewScopePolicy,
     RunPhase,
     RunRecord,
     SpecKind,
@@ -1106,3 +1110,285 @@ def test_create_promotion_spec_auto_discovery_and_rollback(temp_repo: Path) -> N
     assert explicit_promo.integration_review is False
     assert explicit_promo.wait_for_branch_specs is False
     assert explicit_promo.spec_review is True
+
+
+def test_review_policy_config_layers_and_review_request_isolation(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    # Default policy values & validation bounds
+    default_policy = ReviewPolicyConfig()
+    assert default_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    assert default_policy.require_evidence_trace is False
+    assert default_policy.enforce_monotonic_convergence is True
+    assert default_policy.max_stagnant_rounds == 1
+
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_stagnant_rounds=0)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_stagnant_rounds=6)
+
+    # ReviewRequest strictly forbids lessons and session_ref (epistemic isolation)
+    assert "lessons" not in ReviewRequest.model_fields
+    assert "session_ref" not in ReviewRequest.model_fields
+    assert ReviewMode.DELTA_VERIFY.value == "delta_verify"
+    assert ReviewMode.SKEPTIC_VERIFY.value == "skeptic_verify"
+    assert ReviewMode.POC_GENERATION.value == "poc_generation"
+
+    # Multi-layer inheritance: workspace.yaml -> project config.yaml -> local.yaml
+    ws_root = tmp_path / "ws-review"
+    ws_cfg = WorkspaceConfig(
+        review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FULL,
+            require_evidence_trace=True,
+            enforce_monotonic_convergence=True,
+            max_stagnant_rounds=3,
+        )
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "repo_path": str(temp_repo),
+                "review_policy": {"scope_policy": "frozen_delta"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_no_local = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    assert ctx_no_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    assert ctx_no_local.config.review_policy.require_evidence_trace is True
+    assert ctx_no_local.config.review_policy.max_stagnant_rounds == 3
+
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "review_policy": {"enforce_monotonic_convergence": False},
+                "projects": {
+                    "demo": {"review_policy": {"max_stagnant_rounds": 4}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_with_local = load_workspace_project_context(ws_root, "demo", apply_overrides=True)
+    assert ctx_with_local.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    assert ctx_with_local.config.review_policy.require_evidence_trace is True
+    assert ctx_with_local.config.review_policy.enforce_monotonic_convergence is False
+    assert ctx_with_local.config.review_policy.max_stagnant_rounds == 4
+
+
+def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import resolve_workspace
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+
+    default_policy = ReviewPolicyConfig()
+    assert default_policy.skeptic_verifier_mode == "auto"
+    assert default_policy.skeptic_verifier_runner is None
+    assert default_policy.skeptic_verifier_antigravity_model is None
+    assert default_policy.shard_large_diffs is True
+    assert default_policy.shard_diff_threshold_bytes == 48 * 1024
+    assert default_policy.max_review_shards == 6
+    assert default_policy.max_parallel_shards == 3
+
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(shard_diff_threshold_bytes=600 * 1024)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_review_shards=0)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_review_shards=17)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_parallel_shards=0)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_parallel_shards=9)
+
+    # Model shapes
+    shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)
+    verdict = FindingVerificationVerdict(
+        finding_id="run-001-r0-f1",
+        confirmed=False,
+        adjusted_severity=FindingSeverity.MINOR,
+        rationale="Already guarded.",
+    )
+    res = ReviewResult(summary="ok", verdicts=[verdict])
+    assert shard.index == 1 and res.verdicts[0].finding_id == "run-001-r0-f1"
+
+    # CLI _build_engine wires dedicated skeptic_verifier_runner from review_policy
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "runner": RunnerKind.MOCK,
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.CODEX,
+                skeptic_verifier_mode="blocking_only",
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    ctx = resolve_workspace(temp_repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
+        assert isinstance(engine.review_orchestrator.skeptic_verifier_runner, CodexRunner)
+
+    # Antigravity skeptic_verifier_antigravity_model override
+    cfg_agy = cfg.model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.ANTIGRAVITY,
+                skeptic_verifier_antigravity_model="Gemini Neon (Medium)",
+            )
+        }
+    )
+    save_config(temp_repo, cfg_agy)
+    ctx_agy = resolve_workspace(temp_repo, explicit_path=True)
+    with RuntimeStore(ctx_agy.runtime_db) as store:
+        engine_agy = _build_engine(ctx_agy, spec_store, lesson_store, store)
+        assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
+        assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
+
+    # Multi-project layered merge preserves shard/skeptic fields
+    ws_root = tmp_path / "ws-skeptic"
+    ws_cfg = WorkspaceConfig(
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_runner=RunnerKind.CODEX,
+            max_review_shards=8,
+        )
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "repo_path": str(temp_repo),
+                "review_policy": {"max_parallel_shards": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
+    assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
+    assert merged_ctx.config.review_policy.max_review_shards == 8
+    assert merged_ctx.config.review_policy.max_parallel_shards == 4
+
+
+def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(
+    tmp_path: Path,
+) -> None:
+    """Opening a pre-FEAT-013 runtime.db migrates `review_findings` without data loss."""
+    db_file = tmp_path / "legacy-findings.db"
+    conn = sqlite3.connect(str(db_file))
+    with conn:
+        conn.executescript(
+            """
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                spec_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                worktree_path TEXT,
+                base_sha TEXT,
+                head_sha TEXT,
+                autofix_round INTEGER NOT NULL DEFAULT 0,
+                max_autofix_rounds INTEGER NOT NULL DEFAULT 2,
+                pr_number INTEGER,
+                pr_url TEXT,
+                pr_approved INTEGER NOT NULL DEFAULT 0,
+                merge_sha TEXT,
+                needs_human_gate TEXT,
+                status_reason TEXT NOT NULL DEFAULT '',
+                suggested_cli TEXT,
+                lessons_used_json TEXT NOT NULL DEFAULT '[]',
+                changed_files_json TEXT NOT NULL DEFAULT '[]',
+                coding_ms INTEGER NOT NULL DEFAULT 0,
+                review_ms INTEGER NOT NULL DEFAULT 0,
+                autofix_ms INTEGER NOT NULL DEFAULT 0,
+                verify_ms INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE review_findings (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                round_num INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                file_path TEXT,
+                line INTEGER,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
+            INSERT INTO runs (
+                id, spec_id, phase, branch_name, target_branch, started_at, updated_at
+            ) VALUES (
+                'run-001', 'FIX-001', 'in_review', 'fc/FIX-001-legacy', 'main',
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            );
+            INSERT INTO review_findings (
+                id, run_id, round_num, severity, category, file_path, line, title, detail
+            ) VALUES (
+                'run-001-r0-f1', 'run-001', 0, 'major', 'correctness',
+                'app/service.py', 12, 'Legacy finding', 'Pre-migration detail'
+            );
+            """
+        )
+    conn.close()
+
+    with RuntimeStore(db_file) as store:
+        legacy_rows = store.list_findings("run-001")
+        assert len(legacy_rows) == 1
+        assert legacy_rows[0].title == "Legacy finding"
+        assert legacy_rows[0].evidence_trace == ""
+        assert legacy_rows[0].spec_clause is None
+        assert legacy_rows[0].origin_finding_id is None
+        assert legacy_rows[0].original_severity is None
+        assert legacy_rows[0].disposition == FindingDisposition.ACTIVE
+        assert legacy_rows[0].disposition_reason == ""
+
+        enriched = ReviewFinding(
+            id="run-001-r1-f1",
+            run_id="run-001",
+            round_num=1,
+            severity=FindingSeverity.MINOR,
+            category="correctness",
+            file_path="app/untouched.py",
+            line=9,
+            title="Out-of-scope note",
+            detail="Downgraded by control plane.",
+            evidence_trace="app/untouched.py:9 -> branch -> note",
+            spec_clause="Goal #1",
+            origin_finding_id="run-001-r0-f1",
+            original_severity=FindingSeverity.MAJOR,
+            disposition=FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+            disposition_reason="Untouched file in delta verify.",
+        )
+        store.add_findings([enriched])
+
+    with RuntimeStore(db_file) as reopened:
+        all_rows = reopened.list_findings("run-001")
+        assert len(all_rows) == 2
+        saved = all_rows[1]
+        assert saved.evidence_trace == "app/untouched.py:9 -> branch -> note"
+        assert saved.spec_clause == "Goal #1"
+        assert saved.origin_finding_id == "run-001-r0-f1"
+        assert saved.original_severity == FindingSeverity.MAJOR
+        assert saved.disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+        assert saved.disposition_reason == "Untouched file in delta verify."

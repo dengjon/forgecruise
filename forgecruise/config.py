@@ -16,7 +16,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise.models import DispatchMode, MergeStrategy
+from forgecruise.models import DispatchMode, MergeStrategy, ReviewScopePolicy
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
@@ -64,6 +64,7 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "default_promotion_merge_strategy",
         "promotion_autofix",
         "require_checks_on_unprotected",
+        "review_policy",
     }
 )
 
@@ -86,6 +87,7 @@ _LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
     "owner_filter",
     "host_id",
     "host_auth",
+    "review_policy",
 )
 
 _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
@@ -109,6 +111,7 @@ _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
     "owner_filter",
     "host_id",
     "host_auth",
+    "review_policy",
 )
 
 
@@ -167,6 +170,32 @@ class WorkspaceMode(StrEnum):
 
     SINGLE_REPO = "single_repo"
     MULTI_PROJECT = "multi_project"
+
+
+class ReviewPolicyConfig(BaseModel):
+    """Control-plane policy governing review scoping, evidence, and convergence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope_policy: ReviewScopePolicy = Field(default=ReviewScopePolicy.FROZEN_DELTA)
+    require_evidence_trace: bool = Field(default=False)
+    enforce_monotonic_convergence: bool = Field(default=True)
+    max_stagnant_rounds: int = Field(default=1, ge=1, le=5)
+    skeptic_verifier_mode: Literal["auto", "off", "blocking_only", "all"] = Field(default="auto")
+    skeptic_verifier_runner: RunnerKind | None = Field(default=None)
+    skeptic_verifier_antigravity_model: str | None = Field(default=None)
+    shard_large_diffs: bool = Field(default=True)
+    shard_diff_threshold_bytes: int = Field(default=48 * 1024, ge=8192, le=512 * 1024)
+    max_review_shards: int = Field(default=6, ge=1, le=16)
+    max_parallel_shards: int = Field(default=3, ge=1, le=8)
+
+    @field_validator("skeptic_verifier_antigravity_model")
+    @classmethod
+    def _strip_optional_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class HostAuthConfig(BaseModel):
@@ -350,6 +379,7 @@ class ProjectConfig(BaseModel):
     default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
+    review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
 
     @field_validator("protected_paths")
     @classmethod
@@ -431,6 +461,7 @@ class WorkspaceConfig(BaseModel):
     default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
+    review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
 
     @field_validator("projects_dir")
     @classmethod
@@ -492,6 +523,7 @@ class LocalProjectOverride(BaseModel):
     owner_filter: str | None = None
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
+    review_policy: ReviewPolicyConfig | None = None
 
     @field_validator(
         "repo_path",
@@ -536,6 +568,7 @@ class LocalOverridesConfig(BaseModel):
     owner_filter: str | None = None
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
+    review_policy: ReviewPolicyConfig | None = None
     projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
 
     @field_validator(
@@ -689,6 +722,27 @@ def _merge_host_auth(base: Any, override: Any) -> Any:
     return merged
 
 
+def _merge_review_policy(base: Any, override: Any) -> Any:
+    """Merge layered `review_policy` mappings, preserving unset fields from lower layers."""
+    if override is None:
+        return base
+    if base is None:
+        if isinstance(override, BaseModel):
+            return override.model_dump(mode="python")
+        return dict(override)
+    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
+    over_dict = (
+        override.model_dump(mode="python", exclude_unset=True)
+        if isinstance(override, BaseModel)
+        else dict(override)
+    )
+    merged = dict(base_dict)
+    for key, val in over_dict.items():
+        if val is not None:
+            merged[key] = val
+    return merged
+
+
 def apply_env_overrides(
     config: ProjectConfig,
     env: Mapping[str, str] | None = None,
@@ -776,6 +830,8 @@ def load_config(
             if val is not None:
                 if global_key == "host_auth":
                     raw_data[global_key] = _merge_host_auth(raw_data.get(global_key), val)
+                elif global_key == "review_policy":
+                    raw_data[global_key] = _merge_review_policy(raw_data.get(global_key), val)
                 else:
                     raw_data[global_key] = val
     try:
@@ -1054,6 +1110,8 @@ def load_workspace_project_context(
     for key, val in proj_raw.items():
         if key == "host_auth":
             merged[key] = _merge_host_auth(merged.get(key), val)
+        elif key == "review_policy":
+            merged[key] = _merge_review_policy(merged.get(key), val)
         else:
             merged[key] = val
     repo_path_anchor = proj_dir
@@ -1066,6 +1124,8 @@ def load_workspace_project_context(
             if val is not None:
                 if global_key == "host_auth":
                     merged[global_key] = _merge_host_auth(merged.get(global_key), val)
+                elif global_key == "review_policy":
+                    merged[global_key] = _merge_review_policy(merged.get(global_key), val)
                 else:
                     merged[global_key] = val
         proj_local = local_cfg.projects.get(clean_id)
@@ -1075,6 +1135,8 @@ def load_workspace_project_context(
                 if val is not None:
                     if field_name == "host_auth":
                         merged[field_name] = _merge_host_auth(merged.get(field_name), val)
+                    elif field_name == "review_policy":
+                        merged[field_name] = _merge_review_policy(merged.get(field_name), val)
                     else:
                         merged[field_name] = val
                     if field_name == "repo_path":

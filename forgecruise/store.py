@@ -16,6 +16,7 @@ from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     DispatchMode,
+    FindingDisposition,
     FindingSeverity,
     HandoffEnvelope,
     HandoffStage,
@@ -152,7 +153,13 @@ CREATE TABLE IF NOT EXISTS review_findings (
     file_path TEXT,
     line INTEGER,
     title TEXT NOT NULL,
-    detail TEXT NOT NULL
+    detail TEXT NOT NULL,
+    evidence_trace TEXT NOT NULL DEFAULT '',
+    spec_clause TEXT,
+    origin_finding_id TEXT,
+    original_severity TEXT,
+    disposition TEXT NOT NULL DEFAULT 'active',
+    disposition_reason TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_findings_run_round ON review_findings(run_id, round_num);
@@ -249,6 +256,28 @@ class RuntimeStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
             )
+            finding_rows = self._conn.execute("PRAGMA table_info(review_findings)").fetchall()
+            existing_finding_cols = {str(row["name"]) for row in finding_rows}
+            if "evidence_trace" not in existing_finding_cols:
+                self._conn.execute(
+                    "ALTER TABLE review_findings ADD COLUMN evidence_trace TEXT NOT NULL DEFAULT ''"
+                )
+            if "spec_clause" not in existing_finding_cols:
+                self._conn.execute("ALTER TABLE review_findings ADD COLUMN spec_clause TEXT")
+            if "origin_finding_id" not in existing_finding_cols:
+                self._conn.execute("ALTER TABLE review_findings ADD COLUMN origin_finding_id TEXT")
+            if "original_severity" not in existing_finding_cols:
+                self._conn.execute("ALTER TABLE review_findings ADD COLUMN original_severity TEXT")
+            if "disposition" not in existing_finding_cols:
+                self._conn.execute(
+                    "ALTER TABLE review_findings ADD COLUMN "
+                    "disposition TEXT NOT NULL DEFAULT 'active'"
+                )
+            if "disposition_reason" not in existing_finding_cols:
+                self._conn.execute(
+                    "ALTER TABLE review_findings ADD COLUMN "
+                    "disposition_reason TEXT NOT NULL DEFAULT ''"
+                )
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -760,8 +789,10 @@ class RuntimeStore:
                 """
                 INSERT OR REPLACE INTO review_findings (
                     id, run_id, round_num, severity, category,
-                    file_path, line, title, detail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    file_path, line, title, detail,
+                    evidence_trace, spec_clause, origin_finding_id,
+                    original_severity, disposition, disposition_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -774,6 +805,12 @@ class RuntimeStore:
                         item.line,
                         item.title,
                         item.detail,
+                        item.evidence_trace,
+                        item.spec_clause,
+                        item.origin_finding_id,
+                        item.original_severity.value if item.original_severity else None,
+                        item.disposition.value,
+                        item.disposition_reason,
                     )
                     for item in findings
                 ],
@@ -781,6 +818,8 @@ class RuntimeStore:
 
     @staticmethod
     def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
+        raw_orig_severity = row["original_severity"]
+        raw_disposition = row["disposition"]
         return ReviewFinding(
             id=row["id"],
             run_id=row["run_id"],
@@ -791,6 +830,16 @@ class RuntimeStore:
             line=row["line"],
             title=row["title"],
             detail=row["detail"],
+            evidence_trace=row["evidence_trace"] or "",
+            spec_clause=row["spec_clause"],
+            origin_finding_id=row["origin_finding_id"],
+            original_severity=(FindingSeverity(raw_orig_severity) if raw_orig_severity else None),
+            disposition=(
+                FindingDisposition(raw_disposition)
+                if raw_disposition
+                else FindingDisposition.ACTIVE
+            ),
+            disposition_reason=row["disposition_reason"] or "",
         )
 
     def list_findings(self, run_id: str, *, round_num: int | None = None) -> list[ReviewFinding]:

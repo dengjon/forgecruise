@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -9,12 +10,23 @@ from forgecruise.models import (
     CodingRequest,
     CodingResult,
     FindingSeverity,
+    FindingVerificationVerdict,
     Lesson,
     ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     ReviewResult,
     SpecContract,
 )
+
+
+def _norm_rel_path(path: str | None) -> str | None:
+    if path is None:
+        return None
+    cleaned = path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned or None
 
 
 @dataclass(frozen=True)
@@ -27,6 +39,9 @@ class MockFindingSpec:
     category: str = "correctness"
     file_path: str | None = None
     line: int | None = 1
+    evidence_trace: str = ""
+    spec_clause: str | None = None
+    origin_finding_id: str | None = None
 
 
 @dataclass
@@ -36,6 +51,9 @@ class MockScenario:
     initial_files: dict[str, str] = field(default_factory=dict)
     autofix_files_by_round: dict[int, dict[str, str]] = field(default_factory=dict)
     findings_by_round: dict[int, list[MockFindingSpec]] = field(default_factory=dict)
+    verifier_verdicts_by_round: dict[int, list[FindingVerificationVerdict]] = field(
+        default_factory=dict
+    )
     coding_duration_ms: int = 45
     review_duration_ms: int = 30
 
@@ -57,6 +75,7 @@ class MockRunner:
         self.scenarios: dict[str, MockScenario] = dict(scenarios or {})
         self.coding_calls: list[tuple[CodingRequest, list[Lesson]]] = []
         self.review_calls: list[ReviewRequest] = []
+        self._lock = threading.Lock()
 
     def register_scenario(self, spec_id: str, scenario: MockScenario) -> None:
         """Register or replace a deterministic `MockScenario` for `spec_id`."""
@@ -64,7 +83,8 @@ class MockRunner:
 
     def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
         """Write deterministic file edits into `request.worktree_path`."""
-        self.coding_calls.append((request, list(lessons)))
+        with self._lock:
+            self.coding_calls.append((request, list(lessons)))
         scenario = self.scenarios.get(request.spec.id)
 
         files_to_write: dict[str, str]
@@ -114,9 +134,35 @@ class MockRunner:
         )
 
     def run_review(self, request: ReviewRequest) -> ReviewResult:
-        """Produce deterministic review findings with strictly zero lesson inputs."""
-        self.review_calls.append(request)
+        """Produce deterministic review findings or skeptic verdicts with zero lesson inputs."""
+        with self._lock:
+            self.review_calls.append(request)
         scenario = self.scenarios.get(request.spec.id)
+
+        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            if scenario is not None and request.round_num in scenario.verifier_verdicts_by_round:
+                verdicts = list(scenario.verifier_verdicts_by_round[request.round_num])
+                duration_ms = scenario.review_duration_ms
+            else:
+                verdicts = [
+                    FindingVerificationVerdict(
+                        finding_id=item.id,
+                        confirmed=True,
+                        rationale="Confirmed by MockRunner skeptic verifier.",
+                    )
+                    for item in request.prior_findings
+                ]
+                duration_ms = scenario.review_duration_ms if scenario is not None else 15
+            return ReviewResult(
+                summary=f"Skeptic verification evaluated {len(verdicts)} finding(s).",
+                findings=[],
+                verdicts=verdicts,
+                output_log=(
+                    f"MockRunner skeptic verify round {request.round_num}: "
+                    f"{len(verdicts)} verdict(s)"
+                ),
+                duration_ms=duration_ms,
+            )
 
         if scenario is None:
             return ReviewResult(
@@ -127,9 +173,28 @@ class MockRunner:
             )
 
         templates = scenario.findings_by_round.get(request.round_num, [])
+        if request.review_mode == ReviewMode.SHARD:
+            shard_files = {
+                norm for raw in request.changed_files if (norm := _norm_rel_path(raw)) is not None
+            }
+            templates = [
+                tpl
+                for tpl in templates
+                if (
+                    _norm_rel_path(tpl.file_path) in shard_files
+                    if tpl.file_path is not None
+                    else request.shard_index in (None, 1)
+                )
+            ]
+
+        shard_suffix = (
+            f"-s{request.shard_index}"
+            if request.review_mode == ReviewMode.SHARD and request.shard_index is not None
+            else ""
+        )
         findings = [
             ReviewFinding(
-                id=f"{request.run_id}-r{request.round_num}-f{idx + 1}",
+                id=f"{request.run_id}-r{request.round_num}{shard_suffix}-f{idx + 1}",
                 run_id=request.run_id,
                 round_num=request.round_num,
                 severity=tpl.severity,
@@ -138,6 +203,9 @@ class MockRunner:
                 line=tpl.line,
                 title=tpl.title,
                 detail=tpl.detail,
+                evidence_trace=tpl.evidence_trace,
+                spec_clause=tpl.spec_clause,
+                origin_finding_id=tpl.origin_finding_id,
             )
             for idx, tpl in enumerate(templates)
         ]

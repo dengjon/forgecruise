@@ -15,12 +15,15 @@ from forgecruise.models import (
     FindingSeverity,
     Lesson,
     ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     ReviewResult,
 )
 from forgecruise.runners.codex import (
     RunnerExecutionError,
     _parse_review_json,
+    _parse_skeptic_verdicts_json,
+    _verdicts_from_structured,
     build_coding_prompt,
     build_review_prompt,
 )
@@ -69,12 +72,42 @@ REVIEW_JSON_SCHEMA: str = json.dumps(
                         "line": {"type": "integer"},
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
+                        "evidence_trace": {"type": "string"},
+                        "spec_clause": {"type": "string"},
+                        "origin_finding_id": {"type": "string"},
                     },
                     "required": ["severity", "category", "title", "detail"],
                 },
             },
         },
         "required": ["summary", "findings"],
+    },
+    separators=(",", ":"),
+)
+
+SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "verdicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "finding_id": {"type": "string"},
+                        "confirmed": {"type": "boolean"},
+                        "adjusted_severity": {
+                            "type": "string",
+                            "enum": ["blocker", "major", "minor", "nit"],
+                        },
+                        "rationale": {"type": "string"},
+                    },
+                    "required": ["finding_id", "confirmed", "rationale"],
+                },
+            },
+        },
+        "required": ["summary", "verdicts"],
     },
     separators=(",", ":"),
 )
@@ -125,6 +158,18 @@ def _findings_from_structured(
         )
         line_val = item.get("line")
         line_num = int(line_val) if isinstance(line_val, int) and line_val >= 1 else None
+        raw_spec_clause = item.get("spec_clause")
+        spec_clause = (
+            str(raw_spec_clause).strip()
+            if raw_spec_clause is not None and str(raw_spec_clause).strip()
+            else None
+        )
+        raw_origin_id = item.get("origin_finding_id")
+        origin_finding_id = (
+            str(raw_origin_id).strip()
+            if raw_origin_id is not None and str(raw_origin_id).strip()
+            else None
+        )
         findings.append(
             ReviewFinding(
                 id=f"{run_id}-r{round_num}-f{idx + 1}",
@@ -136,6 +181,9 @@ def _findings_from_structured(
                 line=line_num,
                 title=str(item.get("title") or "Review finding"),
                 detail=str(item.get("detail") or ""),
+                evidence_trace=str(item.get("evidence_trace") or "").strip(),
+                spec_clause=spec_clause,
+                origin_finding_id=origin_finding_id,
             )
         )
     return summary, findings
@@ -217,11 +265,16 @@ class AntigravityRunner:
     def run_review(self, request: ReviewRequest) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons injected."""
         prompt = build_review_prompt(request)
+        schema = (
+            SKEPTIC_VERIFY_JSON_SCHEMA
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY
+            else REVIEW_JSON_SCHEMA
+        )
         argv = [
             *self._base_flags(),
             "--sandbox",
             "--json-schema",
-            REVIEW_JSON_SCHEMA,
+            schema,
             "-p",
             prompt,
         ]
@@ -233,6 +286,19 @@ class AntigravityRunner:
         )
 
         structured = envelope.get("structured_output") if envelope is not None else None
+        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            if isinstance(structured, dict):
+                summary, verdicts = _verdicts_from_structured(structured)
+            else:
+                summary, verdicts = _parse_skeptic_verdicts_json(text)
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                verdicts=verdicts,
+                output_log=text,
+                duration_ms=elapsed_ms,
+            )
+
         if isinstance(structured, dict):
             summary, findings = _findings_from_structured(
                 structured,

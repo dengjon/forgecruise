@@ -11,13 +11,14 @@ from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     CodingRequest,
+    FindingDisposition,
     Lesson,
     MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
     PullRequestState,
     ReviewFinding,
-    ReviewRequest,
+    ReviewResult,
     RunPhase,
     RunRecord,
     SpecContract,
@@ -28,6 +29,12 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.review import (
+    ReviewOrchestrator,
+    build_issue_ledger,
+    evaluate_convergence_progress,
+    normalize_finding_fingerprint,
+)
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError
@@ -61,6 +68,8 @@ class WorkflowEngine:
         host: GitHostAdapter,
         lesson_provider: LessonProvider | None = None,
         cli_project_flag: str = "",
+        review_orchestrator: ReviewOrchestrator | None = None,
+        skeptic_verifier_runner: AgentRunner | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -69,8 +78,15 @@ class WorkflowEngine:
         self.sandbox = sandbox
         self.runner = runner
         self.host = host
+        self.skeptic_verifier_runner = skeptic_verifier_runner
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
         self._cli_flag = cli_project_flag
+        self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            skeptic_verifier_runner=skeptic_verifier_runner,
+            policy=config.review_policy,
+        )
 
     def sync_specs(self) -> list[SpecContract]:
         """Synchronize filesystem Spec contracts into SQLite `specs_index`."""
@@ -522,6 +538,10 @@ class WorkflowEngine:
 
         # Bounded Review -> Auto-Fix -> Verify convergence loop
         round_num = 0
+        prev_head_sha: str | None = None
+        frozen_ledger: list[ReviewFinding] = []
+        round_blocking_counts: list[int] = []
+        round_fingerprints: list[set[str]] = []
         while True:
             # Invariant check: ensure active Spec contract frontmatter was not mutated mid-run
             self._enforce_spec_immutability(spec, original_spec_raw)
@@ -620,17 +640,17 @@ class WorkflowEngine:
                 )
             )
             try:
-                review_res = self.runner.run_review(
-                    ReviewRequest(
-                        run_id=run.id,
-                        spec=spec,
-                        worktree_path=worktree_path,
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        round_num=round_num,
-                        diff_text=diff_text,
-                        changed_files=boundary.changed_files,
-                    )
+                review_res = self._run_convergent_review(
+                    run_id=run.id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text=diff_text,
+                    changed_files=boundary.changed_files,
+                    prev_head_sha=prev_head_sha,
+                    prior_findings=frozen_ledger,
                 )
             except Exception as exc:
                 self.store.update_step(
@@ -671,8 +691,27 @@ class WorkflowEngine:
                 run.model_copy(update={"review_ms": run.review_ms + review_res.duration_ms})
             )
 
+            blocking = build_issue_ledger(review_res.findings)
+            prev_head_sha = head_sha
+            frozen_ledger = blocking
+            round_blocking_counts.append(len(blocking))
+            round_fingerprints.append({normalize_finding_fingerprint(item) for item in blocking})
+
             if not review_res.passed:
-                blocking = [f for f in review_res.findings if f.severity.blocks_merge]
+                if self.config.review_policy.enforce_monotonic_convergence:
+                    converging, convergence_reason = evaluate_convergence_progress(
+                        round_blocking_counts,
+                        round_fingerprints,
+                        max_stagnant_rounds=self.config.review_policy.max_stagnant_rounds,
+                    )
+                    if not converging:
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=convergence_reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        )
                 if round_num >= self.config.max_autofix_rounds:
                     titles = ", ".join(item.title for item in blocking[:3])
                     return self._pause_needs_human(
@@ -951,6 +990,10 @@ class WorkflowEngine:
 
         # 4. Bounded Review -> Auto-Fix -> Verify convergence loop on promote_from
         round_num = 0
+        prev_head_sha: str | None = None
+        frozen_ledger: list[ReviewFinding] = []
+        round_blocking_counts: list[int] = []
+        round_fingerprints: list[set[str]] = []
         while True:
             self._enforce_spec_immutability(spec, original_spec_raw)
 
@@ -1125,17 +1168,17 @@ class WorkflowEngine:
                     )
                 )
                 try:
-                    review_res = self.runner.run_review(
-                        ReviewRequest(
-                            run_id=run.id,
-                            spec=spec,
-                            worktree_path=worktree_path,
-                            base_sha=merge_base_sha,
-                            head_sha=head_sha,
-                            round_num=round_num,
-                            diff_text=diff_text,
-                            changed_files=boundary.changed_files,
-                        )
+                    review_res = self._run_convergent_review(
+                        run_id=run.id,
+                        spec=spec,
+                        worktree_path=worktree_path,
+                        base_sha=merge_base_sha,
+                        head_sha=head_sha,
+                        round_num=round_num,
+                        diff_text=diff_text,
+                        changed_files=boundary.changed_files,
+                        prev_head_sha=prev_head_sha,
+                        prior_findings=frozen_ledger,
                     )
                 except Exception as exc:
                     self.store.update_step(
@@ -1176,8 +1219,29 @@ class WorkflowEngine:
                     run.model_copy(update={"review_ms": run.review_ms + review_res.duration_ms})
                 )
 
+                blocking = build_issue_ledger(review_res.findings)
+                prev_head_sha = head_sha
+                frozen_ledger = blocking
+                round_blocking_counts.append(len(blocking))
+                round_fingerprints.append(
+                    {normalize_finding_fingerprint(item) for item in blocking}
+                )
+
                 if not review_res.passed:
-                    blocking = [f for f in review_res.findings if f.severity.blocks_merge]
+                    if self.config.review_policy.enforce_monotonic_convergence:
+                        converging, convergence_reason = evaluate_convergence_progress(
+                            round_blocking_counts,
+                            round_fingerprints,
+                            max_stagnant_rounds=self.config.review_policy.max_stagnant_rounds,
+                        )
+                        if not converging:
+                            return self._pause_needs_human(
+                                spec=spec,
+                                run=run,
+                                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                reason=convergence_reason,
+                                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            )
                     if not self.config.promotion_autofix or round_num >= max_rounds:
                         titles = ", ".join(item.title for item in blocking[:3])
                         return self._pause_needs_human(
@@ -1578,6 +1642,61 @@ class WorkflowEngine:
             or current.authorized_protected_paths != spec.authorized_protected_paths
         ):
             spec_path.write_text(original_raw, encoding="utf-8")
+
+    def _run_convergent_review(
+        self,
+        *,
+        run_id: str,
+        spec: SpecContract,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        round_num: int,
+        diff_text: str,
+        changed_files: list[str],
+        prev_head_sha: str | None = None,
+        prior_findings: list[ReviewFinding] | None = None,
+    ) -> ReviewResult:
+        """Delegate a 0-Lessons review round to `ReviewOrchestrator`."""
+        result = self.review_orchestrator.execute_review(
+            run_id=run_id,
+            spec=spec,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=round_num,
+            diff_text=diff_text,
+            changed_files=changed_files,
+            prev_head_sha=prev_head_sha,
+            prior_findings=prior_findings,
+        )
+        if result.verdicts or any(
+            item.disposition == FindingDisposition.REFUTED_BY_VERIFIER for item in result.findings
+        ):
+            finding_ids = {item.id for item in result.findings}
+            matched_verdicts = [v for v in result.verdicts if v.finding_id in finding_ids]
+            refuted_count = sum(
+                1
+                for item in result.findings
+                if item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+            )
+            confirmed_count = sum(1 for v in matched_verdicts if v.confirmed)
+            self.store.append_event(
+                "review.skeptic_verified",
+                (
+                    f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                    f"{confirmed_count} confirmed, {refuted_count} refuted."
+                ),
+                spec_id=spec.id,
+                run_id=run_id,
+                payload={
+                    "round": round_num,
+                    "confirmed": confirmed_count,
+                    "refuted": refuted_count,
+                    "verdicts_total": len(result.verdicts),
+                },
+            )
+        return result
 
     def _set_run_phase(self, run: RunRecord, phase: RunPhase) -> RunRecord:
         updated = self.store.update_run(run.model_copy(update={"phase": phase}))

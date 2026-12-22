@@ -144,6 +144,33 @@ class FindingSeverity(StrEnum):
         return self in {FindingSeverity.BLOCKER, FindingSeverity.MAJOR}
 
 
+class ReviewMode(StrEnum):
+    """Execution mode for an independent review round."""
+
+    FULL = "full"
+    DELTA_VERIFY = "delta_verify"
+    SHARD = "shard"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    POC_GENERATION = "poc_generation"
+
+
+class ReviewScopePolicy(StrEnum):
+    """Scope policy governing how subsequent review rounds evaluate changes."""
+
+    FROZEN_DELTA = "frozen_delta"
+    FULL = "full"
+
+
+class FindingDisposition(StrEnum):
+    """Control-plane disposition tracking for an independent review finding."""
+
+    ACTIVE = "active"
+    DOWNGRADED_OUT_OF_SCOPE = "downgraded_out_of_scope"
+    REFUTED_BY_VERIFIER = "refuted_by_verifier"
+    REFUTED_BY_POC = "refuted_by_poc"
+    CONFIRMED_BY_POC = "confirmed_by_poc"
+
+
 class StepKind(StrEnum):
     """Structured timeline step categories within a Run."""
 
@@ -517,6 +544,12 @@ class ReviewFinding(BaseModel):
     line: int | None = Field(default=None, ge=1)
     title: str = Field(min_length=1)
     detail: str = Field(default="")
+    evidence_trace: str = Field(default="")
+    spec_clause: str | None = None
+    origin_finding_id: str | None = None
+    original_severity: FindingSeverity | None = None
+    disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
+    disposition_reason: str = Field(default="")
 
 
 class TimelineStep(BaseModel):
@@ -658,6 +691,29 @@ class CodingResult(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
 
 
+class DiffShard(BaseModel):
+    """Deterministic size-bounded subset of a unified diff grouped by module affinity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int = Field(ge=1)
+    total: int = Field(ge=1)
+    files: list[str] = Field(default_factory=list)
+    diff_text: str = Field(default="")
+    byte_size: int = Field(default=0, ge=0)
+
+
+class FindingVerificationVerdict(BaseModel):
+    """Structured verdict emitted by the independent Skeptic Verifier for one finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str = Field(min_length=1)
+    confirmed: bool
+    adjusted_severity: FindingSeverity | None = None
+    rationale: str = Field(default="")
+
+
 class ReviewRequest(BaseModel):
     """Epistemically isolated input envelope for `AgentRunner.run_review` (zero lessons)."""
 
@@ -671,6 +727,13 @@ class ReviewRequest(BaseModel):
     round_num: int = Field(default=0, ge=0)
     diff_text: str
     changed_files: list[str] = Field(default_factory=list)
+    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    prev_head_sha: str | None = None
+    delta_diff_text: str = Field(default="")
+    delta_changed_files: list[str] = Field(default_factory=list)
+    prior_findings: list[ReviewFinding] = Field(default_factory=list)
+    shard_index: int | None = Field(default=None, ge=1)
+    shard_total: int | None = Field(default=None, ge=1)
 
 
 class ReviewResult(BaseModel):
@@ -680,6 +743,7 @@ class ReviewResult(BaseModel):
 
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
+    verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
 
@@ -710,6 +774,8 @@ class TelemetryReport(BaseModel):
     first_pass_review_rate: float = 0.0
     avg_autofix_rounds: float = 0.0
     human_intervention_rate: float = 0.0
+    findings_refuted_count: int = 0
+    false_positive_filter_rate: float = 0.0
     coding_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     review_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     autofix_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
