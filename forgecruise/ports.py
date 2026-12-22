@@ -77,6 +77,14 @@ class WorkspaceSandbox(Protocol):
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
         """Return unified Git diff between `base_sha` and current worktree HEAD/working tree."""
 
+    def get_diff_between(
+        self, worktree_path: Path, from_sha: str, to_sha: str
+    ) -> tuple[str, list[str]]:
+        """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
+
+    def snapshot_worktree_state(self, worktree_path: Path) -> str:
+        """Return deterministic SHA-256 digest of HEAD, status, and working-tree diff."""
+
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return current HEAD commit SHA inside `worktree_path`."""
 

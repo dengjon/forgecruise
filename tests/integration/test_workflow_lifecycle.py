@@ -9,8 +9,12 @@ from forgecruise.config import load_config, runtime_db_path, specs_root_path
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    FindingDisposition,
     FindingSeverity,
     NeedsHumanGate,
+    ReviewMode,
+    ReviewRequest,
+    ReviewResult,
     RunPhase,
     RunRecord,
     SpecKind,
@@ -155,20 +159,34 @@ def test_scenario_4_two_round_exhaustion_trips_circuit_breaker(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     _create_branch(temp_repo, "feat/breaker")
-    persistent_blocker = [
-        MockFindingSpec(
-            severity=FindingSeverity.MAJOR,
-            title="Unresolved race condition",
-            detail="Still missing lock around shared state.",
-        )
-    ]
+    bug_a = MockFindingSpec(
+        severity=FindingSeverity.MAJOR,
+        title="Unresolved race condition",
+        detail="Still missing lock around shared state.",
+        file_path="app/fc_fix_001.py",
+        line=1,
+    )
+    bug_b = MockFindingSpec(
+        severity=FindingSeverity.MAJOR,
+        title="Missing retry bound",
+        detail="Loop lacks upper retry limit.",
+        file_path="app/fc_fix_001.py",
+        line=2,
+    )
+    bug_c = MockFindingSpec(
+        severity=FindingSeverity.MAJOR,
+        title="Unclosed file handle",
+        detail="Use context manager.",
+        file_path="app/fc_fix_001.py",
+        line=3,
+    )
     runner = MockRunner(
         {
             "FIX-001": MockScenario(
                 findings_by_round={
-                    0: persistent_blocker,
-                    1: persistent_blocker,
-                    2: persistent_blocker,
+                    0: [bug_a, bug_b, bug_c],
+                    1: [bug_a, bug_b],
+                    2: [bug_a],
                 }
             )
         }
@@ -368,3 +386,222 @@ def test_scenario_8_startup_recovery_of_interrupted_runs(
     events = runtime_store.list_events()
     recovered_events = [evt for evt in events if evt.event_type == "run.recovered"]
     assert len(recovered_events) == 2
+
+
+def test_frozen_delta_downgrades_out_of_scope_finding_and_converges_cleanly(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/delta-converge")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/a.py": "def calc() -> int:\n    return 1\n",
+                    "app/b.py": "def helper() -> str:\n    return 'ok'\n",
+                },
+                autofix_files_by_round={
+                    1: {"app/a.py": "def calc() -> int:\n    return 2\n"},
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/a.py",
+                            line=2,
+                            title="Wrong constant returned in calc()",
+                            detail="Should return 2.",
+                            evidence_trace="app/a.py:2 -> calc() -> returns 1 instead of 2",
+                        )
+                    ],
+                    1: [
+                        # Reviewer tries to move goalposts on untouched app/b.py
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/b.py",
+                            line=1,
+                            title="New speculative gripe on untouched file",
+                            detail="Not in ledger and not modified by autofix delta.",
+                        )
+                    ],
+                },
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="delta-converge",
+        title="Converge despite out-of-scope reviewer finding",
+        target_branch="feat/delta-converge",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert runs[0].autofix_round == 1
+
+    # Round 0 ran FULL, Round 1 ran DELTA_VERIFY with exact delta_changed_files
+    assert len(runner.review_calls) == 2
+    assert runner.review_calls[0].review_mode == ReviewMode.FULL
+    assert runner.review_calls[1].review_mode == ReviewMode.DELTA_VERIFY
+    assert runner.review_calls[1].delta_changed_files == ["app/a.py"]
+    assert len(runner.review_calls[1].prior_findings) == 1
+
+    # Audit trail persisted in SQLite preserves original_severity and disposition
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    r1_findings = [f for f in detail.findings if f.round_num == 1]
+    assert len(r1_findings) == 1
+    assert r1_findings[0].severity == FindingSeverity.MINOR
+    assert r1_findings[0].original_severity == FindingSeverity.MAJOR
+    assert r1_findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+
+
+def test_stagnant_or_oscillating_findings_trip_circuit_breaker_early(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/early-stop")
+    persistent = [
+        MockFindingSpec(
+            severity=FindingSeverity.MAJOR,
+            file_path="app/fc_fix_001.py",
+            line=1,
+            title="Unresolved race condition",
+            detail="Still missing lock.",
+        )
+    ]
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                findings_by_round={
+                    0: persistent,
+                    1: persistent,
+                    2: persistent,
+                }
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="stagnant-loop",
+        title="Early circuit breaker on stagnant review loop",
+        target_branch="feat/early-stop",
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    # Trips immediately after round 1 without wasting autofix round 2
+    assert runs[0].autofix_round == 1
+    assert "Convergence guard tripped" in runs[0].status_reason
+    assert len(runner.review_calls) == 2
+
+
+def test_readonly_snapshot_guard_trips_circuit_breaker_on_mutating_reviewer(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/readonly-guard")
+
+    class RogueReviewRunner(MockRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            (request.worktree_path / "app" / "rogue.py").write_text("X = 1\n", encoding="utf-8")
+            return ReviewResult(summary="Looks fine", findings=[])
+
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, RogueReviewRunner())
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="rogue-reviewer",
+        title="Catch worktree mutation during review",
+        target_branch="feat/readonly-guard",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "mutated read-only worktree" in runs[0].status_reason
+
+
+def test_promotion_review_uses_frozen_delta_scope_and_converges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/promo-delta")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/part_a.py": "A = 1\n",
+                    "app/part_b.py": "B = 2\n",
+                }
+            ),
+            "PROMOTE-001": MockScenario(
+                autofix_files_by_round={1: {"app/part_a.py": "A = 10\n"}},
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/part_a.py",
+                            line=1,
+                            title="A must be >= 10",
+                            detail="Increase A.",
+                        )
+                    ],
+                    1: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/part_b.py",
+                            line=1,
+                            title="Out-of-scope promotion gripe on untouched part_b",
+                            detail="Should be downgraded by frozen-delta guard.",
+                        )
+                    ],
+                },
+            ),
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner)
+
+    member = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="promo-member",
+        title="Member change on integration branch",
+        target_branch="feat/promo-delta",
+        allowed_paths=["app/part_a.py", "app/part_b.py"],
+    )
+    spec_store.mark_ready(member.id)
+    assert engine.tick()[0].phase == RunPhase.MERGED
+
+    promo = spec_store.create_promotion_spec(
+        promote_from="feat/promo-delta",
+        target_branch="main",
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick(spec_id=promo.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert runs[0].autofix_round == 1
+
+    promo_reviews = [call for call in runner.review_calls if call.spec.id == promo.id]
+    assert len(promo_reviews) == 2
+    assert promo_reviews[0].review_mode == ReviewMode.FULL
+    assert promo_reviews[1].review_mode == ReviewMode.DELTA_VERIFY
+    assert promo_reviews[1].delta_changed_files == ["app/part_a.py"]
+
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    r1_findings = [f for f in detail.findings if f.round_num == 1]
+    assert len(r1_findings) == 1
+    assert r1_findings[0].severity == FindingSeverity.MINOR
+    assert r1_findings[0].original_severity == FindingSeverity.MAJOR
+    assert r1_findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE

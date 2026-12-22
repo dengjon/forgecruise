@@ -27,6 +27,9 @@ class MockFindingSpec:
     category: str = "correctness"
     file_path: str | None = None
     line: int | None = 1
+    evidence_trace: str = ""
+    spec_clause: str | None = None
+    origin_finding_id: str | None = None
 
 
 @dataclass
@@ -138,6 +141,9 @@ class MockRunner:
                 line=tpl.line,
                 title=tpl.title,
                 detail=tpl.detail,
+                evidence_trace=tpl.evidence_trace,
+                spec_clause=tpl.spec_clause,
+                origin_finding_id=tpl.origin_finding_id,
             )
             for idx, tpl in enumerate(templates)
         ]

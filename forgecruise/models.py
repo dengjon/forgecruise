@@ -124,6 +124,33 @@ class FindingSeverity(StrEnum):
         return self in {FindingSeverity.BLOCKER, FindingSeverity.MAJOR}
 
 
+class ReviewMode(StrEnum):
+    """Execution mode for an independent review round."""
+
+    FULL = "full"
+    DELTA_VERIFY = "delta_verify"
+    SHARD = "shard"
+    SKEPTIC_VERIFY = "skeptic_verify"
+    POC_GENERATION = "poc_generation"
+
+
+class ReviewScopePolicy(StrEnum):
+    """Scope policy governing how subsequent review rounds evaluate changes."""
+
+    FROZEN_DELTA = "frozen_delta"
+    FULL = "full"
+
+
+class FindingDisposition(StrEnum):
+    """Control-plane disposition tracking for an independent review finding."""
+
+    ACTIVE = "active"
+    DOWNGRADED_OUT_OF_SCOPE = "downgraded_out_of_scope"
+    REFUTED_BY_VERIFIER = "refuted_by_verifier"
+    REFUTED_BY_POC = "refuted_by_poc"
+    CONFIRMED_BY_POC = "confirmed_by_poc"
+
+
 class StepKind(StrEnum):
     """Structured timeline step categories within a Run."""
 
@@ -424,6 +451,12 @@ class ReviewFinding(BaseModel):
     line: int | None = Field(default=None, ge=1)
     title: str = Field(min_length=1)
     detail: str = Field(default="")
+    evidence_trace: str = Field(default="")
+    spec_clause: str | None = None
+    origin_finding_id: str | None = None
+    original_severity: FindingSeverity | None = None
+    disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
+    disposition_reason: str = Field(default="")
 
 
 class TimelineStep(BaseModel):
@@ -578,6 +611,11 @@ class ReviewRequest(BaseModel):
     round_num: int = Field(default=0, ge=0)
     diff_text: str
     changed_files: list[str] = Field(default_factory=list)
+    review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    prev_head_sha: str | None = None
+    delta_diff_text: str = Field(default="")
+    delta_changed_files: list[str] = Field(default_factory=list)
+    prior_findings: list[ReviewFinding] = Field(default_factory=list)
 
 
 class ReviewResult(BaseModel):

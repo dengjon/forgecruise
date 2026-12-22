@@ -173,6 +173,12 @@ export interface components {
             sample_reason: string;
         };
         /**
+         * FindingDisposition
+         * @description Control-plane disposition tracking for an independent review finding.
+         * @enum {string}
+         */
+        FindingDisposition: "active" | "downgraded_out_of_scope" | "refuted_by_verifier" | "refuted_by_poc" | "confirmed_by_poc";
+        /**
          * FindingSeverity
          * @description Independent code review finding severity levels.
          * @enum {string}
@@ -331,17 +337,34 @@ export interface components {
              * @default
              */
             detail: string;
+            /** @default active */
+            disposition: components["schemas"]["FindingDisposition"];
+            /**
+             * Disposition Reason
+             * @default
+             */
+            disposition_reason: string;
+            /**
+             * Evidence Trace
+             * @default
+             */
+            evidence_trace: string;
             /** File Path */
             file_path?: string | null;
             /** Id */
             id: string;
             /** Line */
             line?: number | null;
+            /** Origin Finding Id */
+            origin_finding_id?: string | null;
+            original_severity?: components["schemas"]["FindingSeverity"] | null;
             /** Round Num */
             round_num: number;
             /** Run Id */
             run_id: string;
             severity: components["schemas"]["FindingSeverity"];
+            /** Spec Clause */
+            spec_clause?: string | null;
             /** Title */
             title: string;
         };
