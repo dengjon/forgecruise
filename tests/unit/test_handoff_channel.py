@@ -5,6 +5,7 @@ from __future__ import annotations
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,12 @@ from forgecruise.models import (
 )
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+
+
+def _recent_utc_iso(offset_seconds: int = 0) -> str:
+    """Return a deterministic ISO-8601 UTC timestamp anchored to current wall-clock time."""
+    ts = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=offset_seconds)
+    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -579,12 +586,12 @@ def test_same_second_claim_race_prevents_silent_claim_theft(tmp_path: Path) -> N
             state=HandoffState.NEEDS_HUMAN,
             gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
             reason="previous failure",
-            updated_at="2026-12-22T12:00:00Z",
+            updated_at=_recent_utc_iso(-1),
         )
     )
     assert ch_b.pull() is True
 
-    same_ts = "2026-12-22T12:00:01Z"
+    same_ts = _recent_utc_iso(0)
     claim_a = _sample_envelope(
         "FEAT-020",
         executor_host="laptop-a",
@@ -664,7 +671,7 @@ def test_claim_race_re_evaluates_claimable_remote_transition(tmp_path: Path) -> 
                     stage=HandoffStage.HANDOFF,
                     state=HandoffState.READY_FOR_CONVERGE,
                     pr_number=77,
-                    updated_at="2026-12-22T12:05:00Z",
+                    updated_at=_recent_utc_iso(-1),
                 )
             )
         return orig_push_shared()
@@ -676,7 +683,7 @@ def test_claim_race_re_evaluates_claimable_remote_transition(tmp_path: Path) -> 
         stage=HandoffStage.CONVERGE,
         state=HandoffState.CONVERGING,
         pr_number=77,
-        updated_at="2026-12-22T12:05:01Z",
+        updated_at=_recent_utc_iso(0),
     )
     claimed = ch_shared.claim_spec(converge_claim)
     assert claimed.executor_host == "shared-host"
@@ -700,7 +707,7 @@ def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
     ch_b = GitStateChannel(clones["host-b"])
     observer = GitStateChannel(clones["observer"])
 
-    base_ts = "2026-12-22T12:10:00Z"
+    base_ts = _recent_utc_iso(0)
     base_env = _sample_envelope(
         "FEAT-022",
         executor_host="laptop-a",
@@ -782,7 +789,7 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
             "FEAT-023",
             executor_host="laptop-a",
             state=HandoffState.NEEDS_HUMAN,
-            updated_at="2026-12-22T12:00:00Z",
+            updated_at=_recent_utc_iso(-180),
         )
     )
     ch_a.publish_envelope(
@@ -791,7 +798,7 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
             executor_host="laptop-a",
             state=HandoffState.RUNNING,
             reason="base",
-            updated_at="2026-12-22T12:00:00Z",
+            updated_at=_recent_utc_iso(-180),
         )
     )
     assert ch_b.pull() is True
@@ -805,7 +812,7 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
             executor_host="laptop-b",
             state=HandoffState.RUNNING,
             reason="local-diverged",
-            updated_at="2026-12-22T12:01:00Z",
+            updated_at=_recent_utc_iso(-120),
         ),
         "local unpushed edit on OTHER-001",
     )
@@ -823,7 +830,7 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
                     executor_host="laptop-a",
                     state=HandoffState.RUNNING,
                     reason="remote-diverged",
-                    updated_at="2026-12-22T12:02:00Z",
+                    updated_at=_recent_utc_iso(-60),
                 )
             )
         return orig_push_b()
@@ -835,7 +842,7 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
                 "FEAT-023",
                 executor_host="laptop-b",
                 state=HandoffState.CLAIMING,
-                updated_at="2026-12-22T12:03:00Z",
+                updated_at=_recent_utc_iso(0),
             )
         )
     assert not isinstance(exc_info.value, ClaimConflictError)
