@@ -20,10 +20,28 @@ export interface ScopeFilters {
   owner?: string;
 }
 
-function withQuery(basePath: string, params: Record<string, string | undefined>): string {
+export interface ListSpecsFilters extends ScopeFilters {
+  targetBranch?: string;
+  includeBody?: boolean;
+  includeArchived?: boolean;
+}
+
+export interface ListRunsFilters extends ScopeFilters {
+  specId?: string;
+  phase?: string;
+  limit?: number;
+}
+
+type QueryValue = string | number | boolean | undefined;
+
+function withQuery(basePath: string, params: Record<string, QueryValue>): string {
   const qs = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value && value.trim()) {
+    if (typeof value === "boolean") {
+      qs.set(key, value ? "true" : "false");
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      qs.set(key, String(value));
+    } else if (typeof value === "string" && value.trim()) {
       qs.set(key, value.trim());
     }
   }
@@ -51,12 +69,14 @@ export const apiClient = {
         owner: filters?.owner,
       }),
     ),
-  listSpecs: (filters?: ScopeFilters & { targetBranch?: string }) =>
+  listSpecs: (filters?: ListSpecsFilters) =>
     getJson<SpecView[]>(
       withQuery("/api/specs", {
         project: filters?.project,
         owner: filters?.owner,
         target_branch: filters?.targetBranch,
+        include_body: filters?.includeBody,
+        include_archived: filters?.includeArchived,
       }),
     ),
   getSpec: (specId: string, project?: string) =>
@@ -65,12 +85,14 @@ export const apiClient = {
         project,
       }),
     ),
-  listRuns: (filters?: ScopeFilters & { specId?: string }) =>
+  listRuns: (filters?: ListRunsFilters) =>
     getJson<RunRecord[]>(
       withQuery("/api/runs", {
         project: filters?.project,
         owner: filters?.owner,
         spec_id: filters?.specId,
+        phase: filters?.phase,
+        limit: filters?.limit,
       }),
     ),
   getRun: (runId: string, project?: string) =>
@@ -90,8 +112,25 @@ export const apiClient = {
 
 export type SseConnectionState = "connecting" | "live" | "offline";
 
+const SSE_EVENT_NAMES = [
+  "spec.created",
+  "spec.updated",
+  "spec.approved",
+  "spec.review_required",
+  "spec.retried",
+  "run.started",
+  "run.phase_changed",
+  "run.needs_human",
+  "run.merged",
+  "run.aborted",
+  "run.recovered",
+  "pr.approved",
+  "lesson.updated",
+  "handoff.updated",
+] as const;
+
 export function useLiveEvents(
-  onEvent: () => void,
+  onEvent: (eventType: string) => void,
   filters?: ScopeFilters,
 ): SseConnectionState {
   const [state, setState] = useState<SseConnectionState>("connecting");
@@ -112,22 +151,6 @@ export function useLiveEvents(
       owner: owner || undefined,
     });
     const source = new EventSource(eventsUrl);
-    const eventNames = [
-      "spec.created",
-      "spec.updated",
-      "spec.approved",
-      "spec.review_required",
-      "spec.retried",
-      "run.started",
-      "run.phase_changed",
-      "run.needs_human",
-      "run.merged",
-      "run.aborted",
-      "run.recovered",
-      "pr.approved",
-      "lesson.updated",
-      "handoff.updated",
-    ];
 
     source.onopen = () => {
       setState("live");
@@ -137,17 +160,37 @@ export function useLiveEvents(
       setState("offline");
     };
 
-    const handleTrigger = () => {
+    const emit = (eventType: string) => {
       setState("live");
-      callbackRef.current();
+      callbackRef.current(eventType);
     };
 
-    source.onmessage = handleTrigger;
-    for (const evtName of eventNames) {
-      source.addEventListener(evtName, handleTrigger);
+    source.onmessage = (evt) => {
+      let resolvedType = "message";
+      if (typeof evt.data === "string" && evt.data.trim()) {
+        try {
+          const parsed = JSON.parse(evt.data) as { event_type?: unknown };
+          if (typeof parsed.event_type === "string" && parsed.event_type.trim()) {
+            resolvedType = parsed.event_type.trim();
+          }
+        } catch {
+          // Non-JSON payload; fall back to generic message scope
+        }
+      }
+      emit(resolvedType);
+    };
+
+    const listeners: Array<[string, EventListener]> = [];
+    for (const evtName of SSE_EVENT_NAMES) {
+      const listener: EventListener = () => emit(evtName);
+      source.addEventListener(evtName, listener);
+      listeners.push([evtName, listener]);
     }
 
     return () => {
+      for (const [evtName, listener] of listeners) {
+        source.removeEventListener(evtName, listener);
+      }
       source.close();
     };
   }, [project, owner]);

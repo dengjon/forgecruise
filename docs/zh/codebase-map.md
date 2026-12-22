@@ -32,12 +32,14 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | 模块路径 | 职责说明 |
 | --- | --- |
 | [`web/scripts/export_openapi.py`](../../web/scripts/export_openapi.py) | 从 `forgecruise.api.app` 导出确定性 OpenAPI JSON，供 `openapi-typescript` 生成 [`schema.d.ts`](../../web/src/api/schema.d.ts)。 |
-| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装（含 `listProjects()` 与 `project`/`owner` 筛选参数）及 `EventSource("/api/events")` 实时自动刷新 Hook。 |
-| [`web/src/App.tsx`](../../web/src/App.tsx) | 顶部命令栏集成 **Project 切换器（`All Projects` 或单项目）**、**Owner 筛选器（`All` / `Mine` 持久化至 `localStorage` / 团队成员）**（与 URL 查询参数 `?project=&owner=` 双向同步）及明暗主题切换。 |
-| [`web/src/views/BoardView.tsx`](../../web/src/views/BoardView.tsx) | 顶部 `Needs You` 醒目横幅（直接呈现远端本机 Dispatch 失败主机、原因与错误摘录及可选 ADE 徽章）+ 集成分支筛选与 Promotion 进度 + 五列契约流转看板 + 上下游依赖跳转胶囊。 |
+| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装（含 `listProjects()`、`project`/`owner`/`include_body`/`include_archived`/`phase`/`limit` 筛选参数）及按事件作用域分发的 `EventSource("/api/events")` 实时自动刷新 Hook。 |
+| [`web/src/App.tsx`](../../web/src/App.tsx) | 顶部命令栏集成 `Specs`/`Runs`/`Harness` 三视图导航、**Project 切换器（`All Projects` 或单项目）**、**Owner 筛选器（`All` / `Mine` 持久化至 `localStorage` / 团队成员）**、全量 URL 查询参数双向同步、防抖分作用域 SSE 刷新及明暗主题切换。 |
+| [`web/src/views/SpecsView.tsx`](../../web/src/views/SpecsView.tsx) | Live-Ops 分区 Specs 工作台：顶部 Live Ops 漏斗统计与运行中任务直跳胶囊、高对比度 `Needs You` 横幅（无待处理门控时零占位）、严格三分区（`Active Pipeline` / `Draft Pool` / `Archive`）与多维组合筛选/分组栏。 |
+| [`web/src/components/SpecTable.tsx`](../../web/src/components/SpecTable.tsx) | 默认高密度单行 Specs 表格视图：区分 `Runnable`/`Blocked` 就绪态、集成分支与 Promotion 进度条、阻塞上游跳转、PR/Run 快捷跳转与可折叠分组。 |
+| [`web/src/components/StacksDagView.tsx`](../../web/src/components/StacksDagView.tsx) | `Active Pipeline` 专属集成分支栈与左至右拓扑深度 DAG 视图：展示 Promotion 栈合并进度条，悬停节点无抖动高亮上游阻塞项与下游依赖项。 |
 | [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 多轮执行时间线、项目/阶段/执行主机与可选只读 ADE 上下文徽章、认识论隔离徽章、审查发现与日志/Diff 折叠面板。 |
 | [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 响应当前 `project`/`owner` 范围的效能指标条、阶段 `P50`/`P95` 延迟、只读改进建议卡片与 `specs/lessons/` 经验目录。 |
-| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：展示项目/负责人/执行阶段、远端 Dispatch 错误摘录、Promotion 成员互跳、上下游依赖导航、一键复制 CLI 命令与 Markdown 正文。 |
+| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：按需懒加载 `GET /api/specs/{id}` 全量契约并提供安全 Markdown `Rendered`/`Raw` 切换，展示 Owner/Reviewers/Dispatch Mode、远端 Dispatch 错误摘录、完整 Run 历史、外链 PR、Promotion 成员互跳、上下游依赖状态导航与一键复制 CLI 命令。 |
 
 ---
 

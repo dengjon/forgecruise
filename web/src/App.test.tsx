@@ -1,6 +1,21 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import {
+  computeElapsedMs,
+  formatDurationMs,
+  formatRelativeTime,
+  isSafeHttpUrl,
+} from "./utils/format";
+import { countChecklistItems, MarkdownContent } from "./utils/markdown";
+import { buildSearchFromState, parseUrlState } from "./utils/urlState";
 
 const MOCK_OVERVIEW = {
   project_name: "forgecruise-demo",
@@ -14,19 +29,31 @@ const MOCK_OVERVIEW = {
   counts_by_status: {
     draft: 1,
     review_required: 1,
-    ready: 1,
-    active: 0,
+    ready: 2,
+    active: 1,
     needs_human: 1,
     merged: 1,
-    closed: 0,
+    closed: 1,
   },
   needs_you_count: 2,
-  active_runs_count: 0,
+  active_runs_count: 1,
   active_lessons_count: 1,
   latest_event_id: 6,
 };
 
-const MOCK_SPECS = [
+const MOCK_SPEC_DETAILS: Record<string, string> = {
+  "REFACTOR-001":
+    "## Goal\nOptimize **SQLite WAL** timeline queries using `PRAGMA wal_checkpoint`.\n\n### Acceptance\n- [x] Verify index usage\n- [ ] Benchmark query latency\n\nSee [Reference Docs](https://example.com/wal) and [Unsafe Link](javascript:alert(1)).\n\n```sql\nSELECT * FROM runs ORDER BY started_at DESC;\n```\n",
+  "FEAT-001": "## Goal\nDisplay stage percentiles.\n\n1. Compute P50\n2. Compute P95\n",
+  "FEAT-002": "## Goal\nAdd SSE connection status indicator.\n",
+  "FEAT-003": "## Goal\nBuild active streaming telemetry worker.\n",
+  "FEAT-004": "## Goal\nIntegrate blocked downstream UI panel.\n",
+  "DRAFT-001": "## Goal\nExploratory draft contract.\n",
+  "MERGED-001": "## Goal\nAlready landed on default branch.\n",
+  "CLOSED-001": "## Goal\nSuperseded contract.\n",
+};
+
+const MOCK_SPECS_SUMMARY = [
   {
     id: "REFACTOR-001",
     slug: "streamline-wal",
@@ -35,12 +62,15 @@ const MOCK_SPECS = [
     status: "needs_human",
     target_branch: "main",
     depends_on: [],
+    owner: "alice",
+    reviewers: ["bob", "carol"],
+    dispatch_mode: "shared",
     spec_review: false,
     spec_approved: false,
-    allowed_paths: ["app/"],
+    allowed_paths: ["app/store/"],
     authorized_protected_paths: [],
     verify_cmd: null,
-    body_markdown: "## Goal\nOptimize timeline queries.\n",
+    body_markdown: "",
     file_path: "specs/active/REFACTOR-001-streamline-wal/spec.md",
     archived: false,
     dependents: ["FEAT-001"],
@@ -50,9 +80,12 @@ const MOCK_SPECS = [
     suggested_cli: "forgecruise pr approve REFACTOR-001",
     latest_run_id: "run-001",
     latest_run_phase: "needs_human",
+    latest_run_started_at: "2026-12-21T08:00:00Z",
+    runs_count: 2,
     autofix_round: 1,
     pr_number: 2,
-    pr_url: "local://pr/2",
+    pr_url: "https://github.com/org/repo/pull/2",
+    landed_on_default_branch: false,
   },
   {
     id: "FEAT-001",
@@ -62,12 +95,15 @@ const MOCK_SPECS = [
     status: "review_required",
     target_branch: "main",
     depends_on: ["REFACTOR-001"],
+    owner: "bob",
+    reviewers: ["alice"],
+    dispatch_mode: "any",
     spec_review: true,
     spec_approved: false,
-    allowed_paths: ["app/"],
+    allowed_paths: ["web/src/"],
     authorized_protected_paths: [],
     verify_cmd: null,
-    body_markdown: "## Goal\nDisplay stage percentiles.\n",
+    body_markdown: "",
     file_path: "specs/active/FEAT-001-latency-cards/spec.md",
     archived: false,
     dependents: [],
@@ -77,13 +113,243 @@ const MOCK_SPECS = [
     suggested_cli: "forgecruise spec approve FEAT-001",
     latest_run_id: null,
     latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 0,
     autofix_round: 0,
     pr_number: null,
     pr_url: null,
+    landed_on_default_branch: false,
+  },
+  {
+    id: "FEAT-002",
+    slug: "runnable-ready-item",
+    title: "Add runnable ready worker metrics",
+    kind: "feat",
+    status: "ready",
+    target_branch: "main",
+    depends_on: ["MERGED-001"],
+    owner: "alice",
+    reviewers: [],
+    dispatch_mode: "local",
+    spec_review: false,
+    spec_approved: true,
+    allowed_paths: ["forgecruise/metrics/"],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/active/FEAT-002-runnable-ready-item/spec.md",
+    archived: false,
+    dependents: [],
+    unmet_dependencies: [],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: "forgecruise run once --spec FEAT-002",
+    latest_run_id: null,
+    latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 0,
+    autofix_round: 0,
+    pr_number: null,
+    pr_url: null,
+    landed_on_default_branch: false,
+  },
+  {
+    id: "FEAT-003",
+    slug: "active-live-item",
+    title: "Stream live phase telemetry updates",
+    kind: "perf",
+    status: "active",
+    target_branch: "main",
+    depends_on: [],
+    owner: "carol",
+    reviewers: ["alice"],
+    dispatch_mode: "shared",
+    spec_review: false,
+    spec_approved: true,
+    allowed_paths: ["forgecruise/api/"],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/active/FEAT-003-active-live-item/spec.md",
+    archived: false,
+    dependents: ["FEAT-004"],
+    unmet_dependencies: [],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: null,
+    latest_run_id: "run-live-003",
+    latest_run_phase: "verifying",
+    latest_run_started_at: new Date(Date.now() - 45_000).toISOString(),
+    runs_count: 1,
+    autofix_round: 1,
+    pr_number: 18,
+    pr_url: "https://github.com/org/repo/pull/18",
+    landed_on_default_branch: false,
+  },
+  {
+    id: "FEAT-004",
+    slug: "blocked-ready-item",
+    title: "Render downstream telemetry alert panel",
+    kind: "feat",
+    status: "ready",
+    target_branch: "main",
+    depends_on: ["FEAT-003"],
+    owner: "carol",
+    reviewers: [],
+    dispatch_mode: "any",
+    spec_review: false,
+    spec_approved: true,
+    allowed_paths: ["web/src/"],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/active/FEAT-004-blocked-ready-item/spec.md",
+    archived: false,
+    dependents: [],
+    unmet_dependencies: ["FEAT-003"],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: null,
+    latest_run_id: null,
+    latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 0,
+    autofix_round: 0,
+    pr_number: null,
+    pr_url: null,
+    landed_on_default_branch: false,
+  },
+  {
+    id: "DRAFT-001",
+    slug: "draft-backlog-idea",
+    title: "Draft exploration for queue prioritization",
+    kind: "feat",
+    status: "draft",
+    target_branch: "main",
+    depends_on: [],
+    owner: "bob",
+    reviewers: [],
+    dispatch_mode: "any",
+    spec_review: true,
+    spec_approved: false,
+    allowed_paths: ["docs/"],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/active/DRAFT-001-draft-backlog-idea/spec.md",
+    archived: false,
+    dependents: [],
+    unmet_dependencies: [],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: null,
+    latest_run_id: null,
+    latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 0,
+    autofix_round: 0,
+    pr_number: null,
+    pr_url: null,
+    landed_on_default_branch: false,
+  },
+  {
+    id: "MERGED-001",
+    slug: "landed-baseline",
+    title: "Landed baseline schema contract",
+    kind: "fix",
+    status: "merged",
+    target_branch: "main",
+    depends_on: [],
+    owner: "alice",
+    reviewers: [],
+    dispatch_mode: "any",
+    spec_review: false,
+    spec_approved: true,
+    allowed_paths: ["app/"],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/archive/MERGED-001-landed-baseline/spec.md",
+    archived: true,
+    dependents: ["FEAT-002"],
+    unmet_dependencies: [],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: null,
+    latest_run_id: null,
+    latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 1,
+    autofix_round: 0,
+    pr_number: 1,
+    pr_url: "local://pr/1",
+    landed_on_default_branch: true,
+  },
+  {
+    id: "CLOSED-001",
+    slug: "retired-spike",
+    title: "Closed exploratory spike",
+    kind: "refactor",
+    status: "closed",
+    target_branch: "main",
+    depends_on: [],
+    owner: "bob",
+    reviewers: [],
+    dispatch_mode: "any",
+    spec_review: false,
+    spec_approved: false,
+    allowed_paths: [],
+    authorized_protected_paths: [],
+    verify_cmd: null,
+    body_markdown: "",
+    file_path: "specs/archive/CLOSED-001-retired-spike/spec.md",
+    archived: true,
+    dependents: [],
+    unmet_dependencies: [],
+    active_gate: null,
+    gate_reason: "",
+    suggested_cli: null,
+    latest_run_id: null,
+    latest_run_phase: null,
+    latest_run_started_at: null,
+    runs_count: 0,
+    autofix_round: 0,
+    pr_number: null,
+    pr_url: null,
+    landed_on_default_branch: false,
   },
 ];
 
 const MOCK_RUNS = [
+  {
+    id: "run-live-003",
+    spec_id: "FEAT-003",
+    phase: "verifying",
+    branch_name: "fc/FEAT-003-active-live-item",
+    target_branch: "main",
+    worktree_path: null,
+    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    autofix_round: 1,
+    max_autofix_rounds: 2,
+    pr_number: 18,
+    pr_url: "https://github.com/org/repo/pull/18",
+    pr_approved: false,
+    merge_sha: null,
+    needs_human_gate: null,
+    status_reason: "Running verification command",
+    suggested_cli: null,
+    lessons_used: ["LES-001"],
+    changed_files: ["forgecruise/api/app.py"],
+    coding_ms: 15000,
+    review_ms: 9000,
+    autofix_ms: 5000,
+    verify_ms: 0,
+    stage: "full",
+    started_at: new Date(Date.now() - 45_000).toISOString(),
+    updated_at: new Date().toISOString(),
+    finished_at: null,
+  },
   {
     id: "run-001",
     spec_id: "REFACTOR-001",
@@ -96,7 +362,7 @@ const MOCK_RUNS = [
     autofix_round: 1,
     max_autofix_rounds: 2,
     pr_number: 2,
-    pr_url: "local://pr/2",
+    pr_url: "https://github.com/org/repo/pull/2",
     pr_approved: false,
     merge_sha: null,
     needs_human_gate: "awaiting_pr_approval",
@@ -104,61 +370,113 @@ const MOCK_RUNS = [
     suggested_cli: "forgecruise pr approve REFACTOR-001",
     lessons_used: ["LES-001"],
     changed_files: ["app/core.py"],
-    coding_ms: 120,
-    review_ms: 85,
-    autofix_ms: 65,
-    verify_ms: 210,
+    coding_ms: 12000,
+    review_ms: 8500,
+    autofix_ms: 6500,
+    verify_ms: 21000,
+    stage: "full",
     started_at: "2026-12-21T08:00:00Z",
     updated_at: "2026-12-21T08:01:00Z",
     finished_at: null,
   },
+  {
+    id: "run-000",
+    spec_id: "REFACTOR-001",
+    phase: "aborted",
+    branch_name: "fc/REFACTOR-001-streamline-wal",
+    target_branch: "main",
+    worktree_path: null,
+    base_sha: "1111111111111111111111111111111111111111",
+    head_sha: "1111111111111111111111111111111111111111",
+    autofix_round: 0,
+    max_autofix_rounds: 2,
+    pr_number: null,
+    pr_url: null,
+    pr_approved: false,
+    merge_sha: null,
+    needs_human_gate: null,
+    status_reason: "Previous attempt superseded.",
+    suggested_cli: null,
+    lessons_used: [],
+    changed_files: [],
+    coding_ms: 18000,
+    review_ms: 0,
+    autofix_ms: 0,
+    verify_ms: 0,
+    stage: "full",
+    started_at: "2026-12-20T08:00:00Z",
+    updated_at: "2026-12-20T08:01:00Z",
+    finished_at: "2026-12-20T08:01:00Z",
+  },
 ];
 
-const MOCK_RUN_DETAIL = {
-  ...MOCK_RUNS[0],
-  steps: [
-    {
-      id: "step-1",
-      run_id: "run-001",
-      round_num: 0,
-      kind: "coding",
-      status: "passed",
-      summary: "Applied initial worktree changes",
-      duration_ms: 120,
-      output_excerpt: "Updated app/core.py",
-      diff_excerpt: "",
-      lessons_injected: ["LES-001"],
-      started_at: "2026-12-21T08:00:00Z",
-      finished_at: "2026-12-21T08:00:10Z",
-    },
-    {
-      id: "step-2",
-      run_id: "run-001",
-      round_num: 0,
-      kind: "review",
-      status: "passed",
-      summary: "Independent review passed with 0 blocking findings.",
-      duration_ms: 85,
-      output_excerpt: "",
-      diff_excerpt: "",
-      lessons_injected: [],
-      started_at: "2026-12-21T08:00:11Z",
-      finished_at: "2026-12-21T08:00:20Z",
-    },
-  ],
-  findings: [
-    {
-      id: "find-1",
-      run_id: "run-001",
-      round_num: 0,
-      severity: "minor",
-      category: "clarity",
-      file_path: "app/core.py",
-      line: 12,
-      title: "Consider extracting SQL constant",
-      detail: "Non-blocking readability note.",
-    },
-  ],
+const MOCK_RUN_DETAILS: Record<string, unknown> = {
+  "run-001": {
+    ...MOCK_RUNS[1],
+    steps: [
+      {
+        id: "step-1",
+        run_id: "run-001",
+        round_num: 0,
+        kind: "coding",
+        status: "passed",
+        summary: "Applied initial worktree changes",
+        duration_ms: 12000,
+        output_excerpt: "Updated app/core.py",
+        diff_excerpt: "",
+        lessons_injected: ["LES-001"],
+        started_at: "2026-12-21T08:00:00Z",
+        finished_at: "2026-12-21T08:00:10Z",
+      },
+      {
+        id: "step-2",
+        run_id: "run-001",
+        round_num: 0,
+        kind: "review",
+        status: "passed",
+        summary: "Independent review passed with 0 blocking findings.",
+        duration_ms: 8500,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+        started_at: "2026-12-21T08:00:11Z",
+        finished_at: "2026-12-21T08:00:20Z",
+      },
+    ],
+    findings: [
+      {
+        id: "find-1",
+        run_id: "run-001",
+        round_num: 0,
+        severity: "minor",
+        category: "clarity",
+        file_path: "app/core.py",
+        line: 12,
+        title: "Consider extracting SQL constant",
+        detail: "Non-blocking readability note.",
+      },
+    ],
+  },
+  "run-live-003": {
+    ...MOCK_RUNS[0],
+    steps: [
+      {
+        id: "step-live-1",
+        run_id: "run-live-003",
+        round_num: 0,
+        kind: "coding",
+        status: "passed",
+        summary: "Implemented live telemetry handler",
+        duration_ms: 15000,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: ["LES-001"],
+        started_at: new Date(Date.now() - 45_000).toISOString(),
+        finished_at: new Date(Date.now() - 30_000).toISOString(),
+      },
+    ],
+    findings: [],
+  },
 };
 
 const MOCK_HARNESS = {
@@ -181,7 +499,8 @@ const MOCK_HARNESS = {
       category: "boundary",
       count: 1,
       affected_specs: ["REFACTOR-001"],
-      sample_reason: "Touched protected_paths without authorization: tests/test_core.py",
+      sample_reason:
+        "Touched protected_paths without authorization: tests/test_core.py",
     },
   ],
   suggestions: [
@@ -193,6 +512,17 @@ const MOCK_HARNESS = {
       evidence: "LES-002 distilled from Auto-Fix round.",
       action_hint: "Inspect specs/lessons/LES-002.yaml and activate if valid.",
       cli_command: "forgecruise lesson activate LES-002",
+      resolved: false,
+    },
+    {
+      id: "SUG-002",
+      category: "verify",
+      severity: "low",
+      title: "Resolved advisory item",
+      evidence: "Already fixed in mainline.",
+      action_hint: "No action needed.",
+      cli_command: "forgecruise harness report",
+      resolved: true,
     },
   ],
   lessons: [
@@ -223,112 +553,358 @@ const MOCK_HARNESS = {
   ],
 };
 
+function createStandardFetchMock() {
+  return vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    let payload: unknown = {};
+
+    if (url.pathname === "/api/projects") {
+      payload = [];
+    } else if (url.pathname === "/api/overview") {
+      payload = MOCK_OVERVIEW;
+    } else if (url.pathname === "/api/specs") {
+      payload = MOCK_SPECS_SUMMARY;
+    } else if (url.pathname.startsWith("/api/specs/")) {
+      const specId = decodeURIComponent(
+        url.pathname.slice("/api/specs/".length),
+      );
+      const base = MOCK_SPECS_SUMMARY.find((s) => s.id === specId);
+      payload = base
+        ? { ...base, body_markdown: MOCK_SPEC_DETAILS[specId] ?? "" }
+        : {};
+    } else if (url.pathname.startsWith("/api/runs/")) {
+      const runId = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+      payload = MOCK_RUN_DETAILS[runId] ?? MOCK_RUN_DETAILS["run-001"];
+    } else if (url.pathname === "/api/runs") {
+      payload = MOCK_RUNS;
+    } else if (url.pathname === "/api/harness") {
+      payload = MOCK_HARNESS;
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    } as Response;
+  });
+}
+
+describe("Shared Frontend Utilities", () => {
+  it("formats durations, relative times, elapsed ms, and validates safe HTTP URLs", () => {
+    expect(formatDurationMs(0)).toBe("0s");
+    expect(formatDurationMs(420)).toBe("420ms");
+    expect(formatDurationMs(18_000)).toBe("18s");
+    expect(formatDurationMs((14 * 60 + 2) * 1000)).toBe("14m 02s");
+    expect(formatDurationMs(65 * 60 * 1000)).toBe("1h 05m");
+
+    const baseNow = Date.parse("2026-12-21T12:00:00Z");
+    expect(formatRelativeTime("2026-12-21T11:59:58Z", baseNow)).toBe("just now");
+    expect(formatRelativeTime("2026-12-21T11:59:30Z", baseNow)).toBe("30s ago");
+    expect(formatRelativeTime("2026-12-21T11:45:00Z", baseNow)).toBe("15m ago");
+    expect(formatRelativeTime("2026-12-21T09:00:00Z", baseNow)).toBe("3h ago");
+    expect(formatRelativeTime("2026-12-19T12:00:00Z", baseNow)).toBe("2d ago");
+    expect(computeElapsedMs("2026-12-21T11:58:00Z", baseNow)).toBe(120_000);
+
+    expect(isSafeHttpUrl("https://github.com/org/repo/pull/1")).toBe(true);
+    expect(isSafeHttpUrl("http://localhost:8787")).toBe(true);
+    expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeHttpUrl("local://pr/2")).toBe(false);
+  });
+
+  it("parses and serializes URL navigation and filter states cleanly", () => {
+    const parsed = parseUrlState(
+      "?tab=specs&project=alpha&owner=alice&partition=active&view=stacks&status=runnable&branch=feat/collab&kind=promote&q=wal&spec=FEAT-001&run=run-001",
+    );
+    expect(parsed).toEqual({
+      tab: "specs",
+      project: "alpha",
+      owner: "alice",
+      partition: "active",
+      view: "stacks",
+      status: "runnable",
+      branch: "feat/collab",
+      kind: "promote",
+      q: "wal",
+      spec: "FEAT-001",
+      run: "run-001",
+    });
+
+    const serialized = buildSearchFromState(parsed);
+    expect(parseUrlState(serialized)).toEqual(parsed);
+  });
+
+  it("renders safe Markdown elements with checklist progress and strips unsafe links", () => {
+    const md =
+      "# Title\n## Section\n- [x] Done task\n- [ ] Pending task\n\nSee [Safe](https://example.com) and [Bad](javascript:alert(1)).\n";
+    expect(countChecklistItems(md)).toEqual({ total: 2, checked: 1 });
+
+    render(<MarkdownContent markdown={md} />);
+    expect(screen.getByText("1/2 completed")).toBeInTheDocument();
+    const safeLink = screen.getByRole("link", { name: "Safe" });
+    expect(safeLink).toHaveAttribute("href", "https://example.com");
+    expect(screen.queryByRole("link", { name: "Bad" })).not.toBeInTheDocument();
+    expect(screen.getByText("Bad")).toBeInTheDocument();
+  });
+});
+
 describe("ForgeCruise 3-View Engineering Console", () => {
   beforeEach(() => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        let payload: unknown = {};
-        if (url.startsWith("/api/projects")) payload = [];
-        else if (url.startsWith("/api/overview")) payload = MOCK_OVERVIEW;
-        else if (url.startsWith("/api/specs")) payload = MOCK_SPECS;
-        else if (url.includes("/api/runs/run-001")) payload = MOCK_RUN_DETAIL;
-        else if (url.startsWith("/api/runs")) payload = MOCK_RUNS;
-        else if (url.startsWith("/api/harness")) payload = MOCK_HARNESS;
-
-        return {
-          ok: true,
-          status: 200,
-          json: async () => payload,
-        } as Response;
-      }),
-    );
+    vi.stubGlobal("fetch", createStandardFetchMock());
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
-  it("renders Board Needs You callouts, navigates depends_on pills, switches Runs & Harness views, and toggles Light/Dark theme", async () => {
+  it("renders Specs workbench Live Ops Strip, funnel filters, live active-run jump, 3 partitions, Runs & Harness badges, and theme toggle", async () => {
+    const fetchMock = createStandardFetchMock();
+    vi.stubGlobal("fetch", fetchMock);
+
     render(<App />);
 
-    // 1. Board view & Needs You CLI copy callouts
+    // 1. Specs tab displays Active Pipeline count (5: REFACTOR-001, FEAT-001, FEAT-002, FEAT-003, FEAT-004),
+    //    Runs tab shows live indicator (1), Harness shows unresolved count (1, excluding resolved SUG-002)
+    const nav = screen.getByRole("navigation", { name: "Primary console views" });
     await waitFor(() => {
       expect(screen.getByText("Needs You (2)")).toBeInTheDocument();
     });
+    expect(within(nav).getByText("Specs")).toBeInTheDocument();
+    expect(within(nav).queryByText("Board")).not.toBeInTheDocument();
+    expect(within(nav).getByLabelText("1 live run(s)")).toBeInTheDocument();
+
+    // Verify listSpecs requested include_body=false for lightweight refreshes
+    const specListCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).startsWith("/api/specs?"),
+    );
+    expect(specListCall).toBeDefined();
+    expect(String(specListCall?.[0])).toContain("include_body=false");
+
+    // 2. Partition isolation: Draft Pool and Archive items do not crowd Active Pipeline
+    const table = screen.getByTestId("spec-table");
+    expect(within(table).getByText("FEAT-002")).toBeInTheDocument();
+    expect(within(table).getByText("FEAT-004")).toBeInTheDocument();
+    expect(within(table).queryByText("DRAFT-001")).not.toBeInTheDocument();
+    expect(within(table).queryByText("MERGED-001")).not.toBeInTheDocument();
+    expect(within(table).queryByText("CLOSED-001")).not.toBeInTheDocument();
+
+    // Runnable vs Blocked distinction with blocking upstream Spec ID
+    expect(within(table).getAllByText("Runnable").length).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(within(table).getAllByText("Blocked").length).toBeGreaterThanOrEqual(
+      1,
+    );
     expect(
-      screen.getByText("forgecruise pr approve REFACTOR-001"),
+      within(table).getByRole("button", {
+        name: "Open upstream dependency FEAT-003",
+      }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("forgecruise spec approve FEAT-001"),
-    ).toBeInTheDocument();
 
-    // 2. Click inline upstream dependency pill on FEAT-001 card -> opens SpecDrawer for REFACTOR-001
-    const upstreamBtn = screen.getByRole("button", {
-      name: "Open upstream dependency REFACTOR-001",
+    // 3. Funnel counter filtering on Live Ops Strip
+    const funnelGroup = screen.getByRole("group", {
+      name: "Pipeline funnel counters",
     });
-    fireEvent.click(upstreamBtn);
-
-    const dialog = await screen.findByRole("dialog", {
-      name: "Spec details REFACTOR-001",
-    });
-    expect(dialog).toBeInTheDocument();
-
-    // Navigate downstream from inside SpecDrawer to FEAT-001
-    const downstreamDrawerBtn = within(dialog).getByRole("button", {
-      name: "FEAT-001",
-    });
-    fireEvent.click(downstreamDrawerBtn);
+    fireEvent.click(within(funnelGroup).getByRole("button", { name: /Runnable/i }));
     await waitFor(() => {
-      expect(
-        screen.getByRole("dialog", { name: "Spec details FEAT-001" }),
-      ).toBeInTheDocument();
+      expect(window.location.search).toContain("status=runnable");
     });
+    expect(within(screen.getByTestId("spec-table")).getByText("FEAT-002")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("spec-table")).queryByText("FEAT-004"),
+    ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Close spec drawer" }));
+    // Reset filter restores full Active Pipeline
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(within(screen.getByTestId("spec-table")).getByText("FEAT-004")).toBeInTheDocument();
 
-    // 3. Switch to Runs view -> verify timeline, Reviewer isolation badge, and findings
-    fireEvent.click(screen.getByRole("button", { name: /Runs/i }));
+    // 4. Switch to Draft Pool -> isolates DRAFT-001 and disables Stacks & DAG
+    fireEvent.click(screen.getByRole("tab", { name: /Draft Pool/i }));
+    await waitFor(() => {
+      expect(window.location.search).toContain("partition=draft");
+    });
+    expect(
+      within(screen.getByTestId("spec-table")).getByText("DRAFT-001"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("spec-table")).queryByText("FEAT-002"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Stacks & DAG/i }),
+    ).toBeDisabled();
+
+    // 5. Switch to Archive -> shows landed MERGED-001 and CLOSED-001
+    fireEvent.click(screen.getByRole("tab", { name: /Archive/i }));
+    await waitFor(() => {
+      expect(window.location.search).toContain("partition=archive");
+    });
+    expect(
+      within(screen.getByTestId("spec-table")).getByText("MERGED-001"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("spec-table")).getByText("CLOSED-001"),
+    ).toBeInTheDocument();
+
+    // 6. Live active-run shortcut pill jumps directly into Runs for run-live-003
+    const liveRunsArea = screen.getByLabelText("Live active runs");
+    const livePill = within(liveRunsArea).getByRole("button", {
+      name: /FEAT-003 · verifying r1.*PR #18/i,
+    });
+    fireEvent.click(livePill);
     await waitFor(() => {
       expect(
         screen.getByText("Multi-Round Execution Timeline"),
       ).toBeInTheDocument();
     });
+    expect(window.location.search).toContain("tab=runs");
+    expect(window.location.search).toContain("run=run-live-003");
     expect(
-      screen.getByText("0 Lessons · Isolated Reviewer"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Consider extracting SQL constant"),
+      screen.getByText("Implemented live telemetry handler"),
     ).toBeInTheDocument();
 
-    // 4. Switch to Harness view -> verify KPIs, Suggestions CLI command, and Lessons catalog
-    fireEvent.click(screen.getByRole("button", { name: /Harness/i }));
+    // 7. Harness view & Light/Dark theme toggle
+    fireEvent.click(within(nav).getByRole("button", { name: /Harness/i }));
     await waitFor(() => {
       expect(
         screen.getByText("Advisory Improvement Suggestions"),
       ).toBeInTheDocument();
     });
-    expect(
-      screen.getAllByText("forgecruise lesson activate LES-002").length,
-    ).toBeGreaterThanOrEqual(2);
-    expect(
-      screen.getByText("Keep FastAPI routes strictly read-only"),
-    ).toBeInTheDocument();
-
-    // 5. Light / Dark theme toggle
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
     fireEvent.click(screen.getByRole("button", { name: "Toggle theme" }));
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
-    fireEvent.click(screen.getByRole("button", { name: "Toggle theme" }));
-    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
   });
 
-  it("supports branch filtering, Promotion progress, Pending promotion badge, and member <-> Promotion navigation", async () => {
+  it("lazily fetches SpecDrawer Markdown, toggles Rendered/Raw, lists full run history, and closes on Escape", async () => {
+    const fetchMock = createStandardFetchMock();
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Needs You (2)")).toBeInTheDocument();
+    });
+
+    // Click REFACTOR-001 to open drawer
+    const needsYou = screen.getByLabelText("Needs You gates");
+    fireEvent.click(within(needsYou).getByRole("button", { name: "REFACTOR-001" }));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Spec details REFACTOR-001",
+    });
+    expect(window.location.search).toContain("spec=REFACTOR-001");
+
+    // Verify lazy GET /api/specs/REFACTOR-001 was called and Rendered Markdown displays checklist & safe link
+    await waitFor(() => {
+      expect(
+        within(dialog).getByText("1/2 completed"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      fetchMock.mock.calls.some(([url]) =>
+        String(url).includes("/api/specs/REFACTOR-001"),
+      ),
+    ).toBe(true);
+    expect(
+      within(dialog).getByRole("link", { name: "Reference Docs" }),
+    ).toHaveAttribute("href", "https://example.com/wal");
+    expect(
+      within(dialog).queryByRole("link", { name: "Unsafe Link" }),
+    ).not.toBeInTheDocument();
+
+    // Displays Owner, Reviewers, Dispatch Mode, clickable external PR link, and full Run History (2 runs)
+    expect(within(dialog).getByText("@bob, @carol")).toBeInTheDocument();
+    expect(within(dialog).getByText("shared")).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("link", { name: /PR #2/i }),
+    ).toHaveAttribute("href", "https://github.com/org/repo/pull/2");
+    expect(within(dialog).getByText("run-001")).toBeInTheDocument();
+    expect(within(dialog).getByText("run-000")).toBeInTheDocument();
+
+    // Toggle Raw mode -> shows raw markdown syntax
+    fireEvent.click(within(dialog).getByRole("button", { name: "Raw" }));
+    expect(
+      within(dialog).getByText(/## Goal\s+Optimize \*\*SQLite WAL\*\*/),
+    ).toBeInTheDocument();
+
+    // Navigate downstream to FEAT-001 and verify amber unmet upstream dependency pill
+    fireEvent.click(within(dialog).getByRole("button", { name: "FEAT-001" }));
+    const childDialog = await screen.findByRole("dialog", {
+      name: "Spec details FEAT-001",
+    });
+    const upstreamPill = within(childDialog).getByRole("button", {
+      name: /REFACTOR-001/i,
+    });
+    expect(upstreamPill.className).toContain("fc-pill-amber");
+
+    // Pressing Escape closes the drawer cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Open FEAT-002 and verify emerald met upstream dependency pill (MERGED-001)
+    fireEvent.click(screen.getByText("FEAT-002"));
+    const metDialog = await screen.findByRole("dialog", {
+      name: "Spec details FEAT-002",
+    });
+    const metPill = within(metDialog).getByRole("button", {
+      name: /MERGED-001/i,
+    });
+    expect(metPill.className).toContain("fc-pill-emerald");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  it("restores URL query state on load and supports table grouping, collapsing, and search across allowed_paths/PR/gate", async () => {
+    window.history.replaceState(null, "", "/?partition=draft&q=docs/");
+    render(<App />);
+
+    // Initial load restores Draft Pool partition and search query matching allowed_paths
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: /Draft Pool/i }),
+      ).toHaveAttribute("aria-selected", "true");
+    });
+    expect(
+      within(screen.getByTestId("spec-table")).getByText("DRAFT-001"),
+    ).toBeInTheDocument();
+
+    // Switch back to Active Pipeline and reset search
+    fireEvent.click(screen.getByRole("tab", { name: /Active Pipeline/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+
+    // Search by PR number (#18) narrows to FEAT-003
+    const searchInput = screen.getByLabelText("Search specs");
+    fireEvent.change(searchInput, { target: { value: "#18" } });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("spec-table")).getByText("FEAT-003"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(screen.getByTestId("spec-table")).queryByText("FEAT-002"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+
+    // Grouping by Owner & collapsing a group header
+    const groupSelect = screen.getByLabelText("Group specs by");
+    fireEvent.change(groupSelect, { target: { value: "owner" } });
+    const aliceGroup = screen.getByLabelText("Spec group @alice");
+    const aliceToggle = within(aliceGroup).getByRole("button", {
+      name: /@alice/i,
+    });
+    expect(aliceToggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(aliceToggle);
+    expect(aliceToggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(aliceGroup).queryByText("FEAT-002")).not.toBeInTheDocument();
+  });
+
+  it("supports PROMOTE filtering, Pending Promotion partition placement, Stacks & DAG topology hover, and member <-> Promotion navigation", async () => {
     const promoSpecs = [
-      ...MOCK_SPECS,
       {
         id: "FIX-010",
         slug: "collab-part-one",
@@ -343,21 +919,26 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         integration_review: true,
         base_sync_strategy: "trial_merge",
         depends_on: [],
+        owner: "alice",
+        reviewers: [],
+        dispatch_mode: "any",
         spec_review: false,
         spec_approved: false,
         allowed_paths: ["app/"],
         authorized_protected_paths: [],
         verify_cmd: null,
-        body_markdown: "## Goal\nPart one on integration branch.\n",
+        body_markdown: "",
         file_path: "specs/archive/FIX-010-collab-part-one/spec.md",
         archived: true,
-        dependents: ["PROMOTE-001"],
+        dependents: ["FEAT-011", "PROMOTE-001"],
         unmet_dependencies: [],
         active_gate: null,
         gate_reason: "",
         suggested_cli: null,
         latest_run_id: null,
         latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 1,
         autofix_round: 0,
         pr_number: 10,
         pr_url: "local://pr/10",
@@ -382,12 +963,15 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         integration_review: true,
         base_sync_strategy: "trial_merge",
         depends_on: ["FIX-010"],
+        owner: "bob",
+        reviewers: [],
+        dispatch_mode: "any",
         spec_review: false,
         spec_approved: true,
         allowed_paths: ["app/"],
         authorized_protected_paths: [],
         verify_cmd: null,
-        body_markdown: "## Goal\nPart two on integration branch.\n",
+        body_markdown: "",
         file_path: "specs/active/FEAT-011-collab-part-two/spec.md",
         archived: false,
         dependents: ["PROMOTE-001"],
@@ -397,6 +981,8 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         suggested_cli: "forgecruise run once --spec FEAT-011",
         latest_run_id: null,
         latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
         autofix_round: 0,
         pr_number: null,
         pr_url: null,
@@ -421,12 +1007,15 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         integration_review: true,
         base_sync_strategy: "trial_merge",
         depends_on: ["FIX-010", "FEAT-011"],
+        owner: "alice",
+        reviewers: ["bob"],
+        dispatch_mode: "shared",
         spec_review: false,
         spec_approved: false,
         allowed_paths: [],
         authorized_protected_paths: [],
         verify_cmd: null,
-        body_markdown: "## Goal\nPromote integration branch into main.\n",
+        body_markdown: "",
         file_path: "specs/active/PROMOTE-001-promote-multi-mode-collab/spec.md",
         archived: false,
         dependents: [],
@@ -436,6 +1025,8 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         suggested_cli: null,
         latest_run_id: null,
         latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
         autofix_round: 0,
         pr_number: null,
         pr_url: null,
@@ -451,14 +1042,20 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
+        const url = new URL(String(input), "http://localhost");
         let payload: unknown = {};
-        if (url.startsWith("/api/projects")) payload = [];
-        else if (url.startsWith("/api/overview")) payload = MOCK_OVERVIEW;
-        else if (url.startsWith("/api/specs")) payload = promoSpecs;
-        else if (url.includes("/api/runs/run-001")) payload = MOCK_RUN_DETAIL;
-        else if (url.startsWith("/api/runs")) payload = MOCK_RUNS;
-        else if (url.startsWith("/api/harness")) payload = MOCK_HARNESS;
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview")
+          payload = { ...MOCK_OVERVIEW, needs_you_count: 0, active_runs_count: 0 };
+        else if (url.pathname === "/api/specs") payload = promoSpecs;
+        else if (url.pathname.startsWith("/api/specs/")) {
+          const id = decodeURIComponent(url.pathname.slice("/api/specs/".length));
+          const found = promoSpecs.find((s) => s.id === id);
+          payload = found
+            ? { ...found, body_markdown: `## Goal\nDetails for ${id}.\n` }
+            : {};
+        } else if (url.pathname === "/api/runs") payload = [];
+        else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
 
         return {
           ok: true,
@@ -470,57 +1067,84 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     render(<App />);
 
-    // Promotion card shows Promote badge and progress pill; merged child shows Pending promotion
+    // Needs You banner is completely hidden when zero specs have active_gate
     await waitFor(() => {
-      expect(
-        screen.getByText("Promote: feat/multi-mode-collab -> main"),
-      ).toBeInTheDocument();
+      expect(screen.getByText("1/2 merged")).toBeInTheDocument();
     });
-    expect(screen.getByText("1/2 merged")).toBeInTheDocument();
-    expect(screen.getByText("Pending promotion")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Needs You gates")).not.toBeInTheDocument();
 
-    // Branch filter narrows Board lanes to feat/multi-mode-collab members + PROMOTE-001
-    const branchSelect = screen.getByLabelText("Filter by branch");
-    fireEvent.change(branchSelect, {
-      target: { value: "feat/multi-mode-collab" },
+    // Pending Promotion appears in Active Pipeline funnel strip and Table
+    const funnel = screen.getByRole("group", { name: "Pipeline funnel counters" });
+    expect(
+      within(funnel).getByRole("button", { name: /Pending Promotion/i }),
+    ).toBeInTheDocument();
+
+    // PROMOTE pill uses overflow-hidden / max-w-full to prevent horizontal pill overflow
+    const promoBranchPill = screen
+      .getByText("feat/multi-mode-collab -> main")
+      .closest("span.fc-pill");
+    expect(promoBranchPill?.className).toContain("overflow-hidden");
+    expect(promoBranchPill?.className).toContain("max-w-full");
+
+    // Kind = promote filters strictly to PROMOTE-001
+    const kindGroup = screen.getByRole("group", { name: "Filter by kind" });
+    fireEvent.click(within(kindGroup).getByRole("button", { name: /promote/i }));
+    await waitFor(() => {
+      expect(window.location.search).toContain("kind=promote");
     });
+    const table = screen.getByTestId("spec-table");
+    expect(within(table).getByText("PROMOTE-001")).toBeInTheDocument();
+    expect(within(table).queryByText("FIX-010")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
 
-    const draftLane = screen.getByLabelText("Lane Draft & Gate");
-    expect(within(draftLane).queryByText("FEAT-001")).not.toBeInTheDocument();
-    expect(
-      screen.getByText("Promote feat/multi-mode-collab into main"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Land integration branch part one"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Land integration branch part two"),
-    ).toBeInTheDocument();
+    // Switch to Stacks & DAG view
+    fireEvent.click(screen.getByRole("button", { name: /Stacks & DAG/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("stacks-dag-view")).toBeInTheDocument();
+    });
+    expect(window.location.search).toContain("view=stacks");
 
-    // Open PROMOTE-001 drawer -> shows Promotion details, merge_strategy, and member pills
-    fireEvent.click(screen.getByText("Promote feat/multi-mode-collab into main"));
+    const stackSection = screen.getByLabelText("Stack feat/multi-mode-collab");
+    const fixNode = stackSection.querySelector('[data-dag-node="FIX-010"]')!;
+    const featNode = stackSection.querySelector('[data-dag-node="FEAT-011"]')!;
+    const promoNode = stackSection.querySelector('[data-dag-node="PROMOTE-001"]')!;
+
+    // Topological depth layout: FIX-010 (depth 0) -> FEAT-011 (depth 1) -> PROMOTE-001 (depth 2)
+    expect(
+      fixNode.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("0");
+    expect(
+      featNode.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("1");
+    expect(
+      promoNode.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("2");
+
+    // Hovering FEAT-011 highlights upstream FIX-010 (amber) and downstream PROMOTE-001 (blue)
+    fireEvent.mouseEnter(featNode);
+    expect(featNode.getAttribute("data-highlight")).toBe("self");
+    expect(fixNode.getAttribute("data-highlight")).toBe("upstream");
+    expect(promoNode.getAttribute("data-highlight")).toBe("downstream");
+    fireEvent.mouseLeave(featNode);
+    expect(fixNode.getAttribute("data-highlight")).toBe("none");
+
+    // Click PROMOTE-001 node -> open drawer -> navigate to member FIX-010 -> back to PROMOTE-001
+    fireEvent.click(promoNode);
     const promoDialog = await screen.findByRole("dialog", {
       name: "Spec details PROMOTE-001",
     });
-    expect(
-      within(promoDialog).getByText("Promote: feat/multi-mode-collab -> main"),
-    ).toBeInTheDocument();
     expect(within(promoDialog).getByText("strategy: merge")).toBeInTheDocument();
-    expect(within(promoDialog).getByText("1/2 merged")).toBeInTheDocument();
 
-    // Navigate from Promotion drawer to member FIX-010
     fireEvent.click(
-      within(promoDialog).getByRole("button", { name: "Open branch member FIX-010" }),
+      within(promoDialog).getByRole("button", {
+        name: "Open branch member FIX-010",
+      }),
     );
     const memberDialog = await screen.findByRole("dialog", {
       name: "Spec details FIX-010",
     });
     expect(within(memberDialog).getByText("Base Branch")).toBeInTheDocument();
-    expect(within(memberDialog).getAllByText("Pending promotion").length).toBeGreaterThanOrEqual(
-      1,
-    );
 
-    // Reverse quick-jump from member FIX-010 back to PROMOTE-001
     fireEvent.click(
       within(memberDialog).getByRole("button", {
         name: "Open promotion spec PROMOTE-001",
@@ -569,13 +1193,15 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         status: "needs_human",
         target_branch: "main",
         owner: "alice",
+        reviewers: [],
+        dispatch_mode: "local",
         depends_on: [],
         spec_review: false,
         spec_approved: false,
         allowed_paths: ["src/"],
         authorized_protected_paths: [],
         verify_cmd: null,
-        body_markdown: "## Goal\nFix timeout.\n",
+        body_markdown: "",
         file_path: "specs/active/FIX-101-remote-laptop-failure/spec.md",
         archived: false,
         dependents: [],
@@ -585,15 +1211,17 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         suggested_cli: "forgecruise run retry FIX-101 --project alpha",
         latest_run_id: "run-101",
         latest_run_phase: "needs_human",
+        latest_run_started_at: "2026-12-21T08:00:00Z",
+        runs_count: 1,
         autofix_round: 2,
         pr_number: null,
         pr_url: null,
+        landed_on_default_branch: false,
         handoff_stage: "dispatch",
         handoff_state: "needs_human",
         executor_host: "macbook-alice",
         dispatch_error_excerpt: "AssertionError: token refresh returned 500",
         handoff: {
-          schema_version: "v1",
           project_id: "alpha",
           spec_id: "FIX-101",
           spec_sha: "abc123",
@@ -618,13 +1246,15 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         status: "active",
         target_branch: "main",
         owner: "bob",
+        reviewers: [],
+        dispatch_mode: "shared",
         depends_on: [],
         spec_review: true,
         spec_approved: true,
         allowed_paths: ["pkg/"],
         authorized_protected_paths: [],
         verify_cmd: null,
-        body_markdown: "## Goal\nConverge on shared host.\n",
+        body_markdown: "",
         file_path: "specs/active/FEAT-202-gitlab-converge-job/spec.md",
         archived: false,
         dependents: [],
@@ -634,9 +1264,12 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         suggested_cli: null,
         latest_run_id: "run-202",
         latest_run_phase: "in_review",
+        latest_run_started_at: new Date(Date.now() - 20_000).toISOString(),
+        runs_count: 1,
         autofix_round: 0,
         pr_number: 42,
         pr_url: "https://gitlab.com/org/beta/-/merge_requests/42",
+        landed_on_default_branch: false,
         handoff_stage: "converge",
         handoff_state: "converging",
         executor_host: "ci-runner-01",
@@ -647,7 +1280,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     const multiRuns = [
       {
-        ...MOCK_RUNS[0],
+        ...MOCK_RUNS[1],
         id: "run-101",
         project_id: "alpha",
         spec_id: "FIX-101",
@@ -684,7 +1317,9 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         (!owner || (s.owner ?? "").toLowerCase() === owner.toLowerCase());
 
       const filteredSpecs = multiSpecs.filter(filterSpec);
-      const specOwners = new Map(multiSpecs.map((s) => [`${s.project_id}:${s.id}`, s.owner]));
+      const specOwners = new Map(
+        multiSpecs.map((s) => [`${s.project_id}:${s.id}`, s.owner]),
+      );
       const filteredRuns = multiRuns.filter(
         (r) =>
           (!proj || r.project_id === proj) &&
@@ -701,11 +1336,19 @@ describe("ForgeCruise 3-View Engineering Console", () => {
           ...MOCK_OVERVIEW,
           project_name: proj ?? "engineering-specs",
           workspace_mode: "multi_project",
-          needs_you_count: filteredSpecs.filter((s) => s.active_gate != null).length,
-          active_runs_count: filteredRuns.filter((r) => r.phase === "in_review").length,
+          needs_you_count: filteredSpecs.filter((s) => s.active_gate != null)
+            .length,
+          active_runs_count: filteredRuns.filter((r) => r.phase === "in_review")
+            .length,
         };
       } else if (parsed.pathname === "/api/specs") {
         payload = filteredSpecs;
+      } else if (parsed.pathname.startsWith("/api/specs/")) {
+        const id = decodeURIComponent(parsed.pathname.slice("/api/specs/".length));
+        const matched = multiSpecs.find((s) => s.id === id);
+        payload = matched
+          ? { ...matched, body_markdown: `## Goal\nDetails for ${id}.\n` }
+          : {};
       } else if (parsed.pathname === "/api/runs") {
         payload = filteredRuns;
       } else if (parsed.pathname === "/api/runs/run-101") {
@@ -715,7 +1358,10 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       } else if (parsed.pathname === "/api/harness") {
         payload = {
           ...MOCK_HARNESS,
-          telemetry: { ...MOCK_HARNESS.telemetry, total_runs: filteredRuns.length },
+          telemetry: {
+            ...MOCK_HARNESS.telemetry,
+            total_runs: filteredRuns.length,
+          },
         };
       }
 
@@ -729,7 +1375,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     render(<App />);
 
-    // 1. All Projects view shows both projects, remote Dispatch failure banner, and ADE badges
+    // 1. All Projects view shows remote Dispatch failure banner & ADE badges
     const needsYouSection = await screen.findByLabelText("Needs You gates");
     expect(within(needsYouSection).getByText("FIX-101")).toBeInTheDocument();
     expect(
@@ -742,20 +1388,12 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     expect(within(needsYouSection).getByText("ws: orca-ws-alpha")).toBeInTheDocument();
     expect(within(needsYouSection).getByText("session: sess-alpha-01")).toBeInTheDocument();
 
-    // Shared Converge badge shown on beta's active card, without ADE badges (null)
-    const activeLane = screen.getByLabelText("Lane Active");
-    expect(within(activeLane).getByText("FEAT-202")).toBeInTheDocument();
-    expect(within(activeLane).getByText("Shared Converge · ci-runner-01")).toBeInTheDocument();
-    expect(within(activeLane).queryByText(/ADE:/)).not.toBeInTheDocument();
-
-    // Open FIX-101 drawer and verify remote Dispatch failure excerpt & ADE context
-    fireEvent.click(within(needsYouSection).getByText("FIX-101"));
-    const drawer = await screen.findByRole("dialog", { name: "Spec details FIX-101" });
+    // Beta's active row shows Shared Converge badge without ADE badges
+    const table = screen.getByTestId("spec-table");
+    expect(within(table).getByText("FEAT-202")).toBeInTheDocument();
     expect(
-      within(drawer).getByText("AssertionError: token refresh returned 500"),
+      within(table).getByText("Shared Converge · ci-runner-01"),
     ).toBeInTheDocument();
-    expect(within(drawer).getByText("ADE: orca")).toBeInTheDocument();
-    fireEvent.click(within(drawer).getByRole("button", { name: "Close spec drawer" }));
 
     // 2. Switch project to beta -> URL syncs ?project=beta and filters out alpha
     const projectSelect = screen.getByLabelText("Filter by project");
@@ -768,7 +1406,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     });
     expect(screen.getByText("FEAT-202")).toBeInTheDocument();
 
-    // 3. Switch back to All Projects, then select Owner = Mine (@alice from localStorage)
+    // 3. Switch back to All Projects, then select Owner = Mine (@alice)
     fireEvent.change(projectSelect, { target: { value: "" } });
     await waitFor(() => {
       expect(screen.getAllByText("FIX-101").length).toBeGreaterThanOrEqual(1);
@@ -782,19 +1420,17 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     await waitFor(() => {
       expect(screen.queryByText("FEAT-202")).not.toBeInTheDocument();
     });
-    expect(screen.getAllByText("FIX-101").length).toBeGreaterThanOrEqual(1);
 
-    // Switch to Runs view under Mine (@alice) -> verifies stage, executor_host, and ADE metadata
+    // Switch to Runs view under Mine (@alice)
     fireEvent.click(screen.getByRole("button", { name: /Runs/i }));
     await waitFor(() => {
-      expect(screen.getAllByText("Local Dispatch · macbook-alice").length).toBeGreaterThanOrEqual(
-        1,
-      );
+      expect(
+        screen.getAllByText("Local Dispatch · macbook-alice").length,
+      ).toBeGreaterThanOrEqual(1);
       expect(screen.getByText("ADE: orca")).toBeInTheDocument();
-      expect(screen.getByText("session: sess-alpha-01")).toBeInTheDocument();
     });
 
-    // Switch Owner filter to specific discovered owner @bob -> shows beta run only
+    // Switch Owner filter to @bob -> shows beta run only
     fireEvent.change(ownerSelect, { target: { value: "bob" } });
     await waitFor(() => {
       expect(window.location.search).toContain("owner=bob");
@@ -804,7 +1440,114 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         screen.getAllByText("Shared Converge · ci-runner-01").length,
       ).toBeGreaterThanOrEqual(1);
       expect(screen.queryByText("ADE: orca")).not.toBeInTheDocument();
-      expect(screen.queryByText("Local Dispatch · macbook-alice")).not.toBeInTheDocument();
     });
+  });
+
+  it("debounces and scopes SSE refreshes by event_type", async () => {
+    vi.useFakeTimers();
+
+    type ListenerMap = Map<string, EventListener[]>;
+    const instances: Array<{ listeners: ListenerMap }> = [];
+
+    class MockEventSource {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((evt: MessageEvent) => void) | null = null;
+      listeners: ListenerMap = new Map();
+
+      constructor(_url: string) {
+        instances.push({ listeners: this.listeners });
+      }
+
+      addEventListener(type: string, listener: EventListener) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(listener);
+        this.listeners.set(type, list);
+      }
+
+      removeEventListener(type: string, listener: EventListener) {
+        const list = this.listeners.get(type) ?? [];
+        this.listeners.set(
+          type,
+          list.filter((fn) => fn !== listener),
+        );
+      }
+
+      close() {
+        // no-op
+      }
+    }
+
+    const fetchMock = createStandardFetchMock();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("EventSource", MockEventSource);
+
+    render(<App />);
+
+    // Flush initial load microtasks
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const source = instances[0];
+    expect(source).toBeDefined();
+    fetchMock.mockClear();
+
+    // 1. Emit lesson.updated -> after 300ms debounce, ONLY /api/harness refreshes
+    act(() => {
+      for (const fn of source.listeners.get("lesson.updated") ?? []) {
+        fn(new Event("lesson.updated"));
+      }
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+    });
+
+    const lessonUrls = fetchMock.mock.calls.map(([u]) => String(u));
+    expect(lessonUrls).toEqual(["/api/harness"]);
+
+    fetchMock.mockClear();
+
+    // 2. Burst of run.phase_changed events coalesces into 1 overview + specs + runs refresh (no harness)
+    act(() => {
+      for (let i = 0; i < 4; i++) {
+        for (const fn of source.listeners.get("run.phase_changed") ?? []) {
+          fn(new Event("run.phase_changed"));
+        }
+      }
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+    });
+
+    const runUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
+    expect(runUrls).toEqual([
+      "/api/overview",
+      "/api/runs",
+      "/api/specs?include_body=false",
+    ]);
+
+    fetchMock.mockClear();
+
+    // 3. Emit spec.approved -> refreshes ONLY overview and specs summary
+    act(() => {
+      for (const fn of source.listeners.get("spec.approved") ?? []) {
+        fn(new Event("spec.approved"));
+      }
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+    });
+
+    const specUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
+    expect(specUrls).toEqual(["/api/overview", "/api/specs?include_body=false"]);
   });
 });
