@@ -122,12 +122,17 @@ def test_bitbucket_server_lifecycle_version_concurrency_and_human_approval(
         http_calls.append((method, url, dict(headers), parsed))
 
         repo_prs = "/rest/api/1.0/projects/ENG/repos/payments/pull-requests"
-        if url.endswith(f"{repo_prs}?state=ALL&limit=100"):
+        branch_q = "direction=OUTGOING&at=refs%2Fheads%2Ffc%2FFEAT-005-bitbucket-adapter&limit=100"
+        if f"{repo_prs}?state=OPEN&{branch_q}" in url or f"{repo_prs}?state=ALL&{branch_q}" in url:
             assert headers["Authorization"] == f"Bearer {bot_secret}"
-            return _json_resp({"values": [_pr_payload()] if state["exists"] else []})
+            return _json_resp(
+                {"values": [_pr_payload()] if state["exists"] else [], "isLastPage": True}
+            )
 
         if url.endswith(f"{repo_prs}?state=OPEN&limit=100"):
-            return _json_resp({"values": [_pr_payload()] if state["exists"] else []})
+            return _json_resp(
+                {"values": [_pr_payload()] if state["exists"] else [], "isLastPage": True}
+            )
 
         if url.endswith(repo_prs) and method == "POST":
             assert headers["Authorization"] == f"Bearer {bot_secret}"
@@ -541,3 +546,188 @@ def test_repo_manager_bitbucket_https_auth_and_error_scrubbing(tmp_path: Path) -
     assert "bbSecretPass777" not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
     assert not Path(seen_env[-1]["GIT_ASKPASS"]).exists()
+
+
+def test_bitbucket_flavor_autodetects_self_hosted_server_remote(tmp_path: Path) -> None:
+    bot_secret = "BBDC-self-hosted-token-333"
+    host_auth = HostAuthConfig(
+        provider="bitbucket",
+        token_env="BB_BOT",
+    )
+    seen_urls: list[str] = []
+
+    def fake_http(
+        method: str, url: str, headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        seen_urls.append(url)
+        assert url.startswith(
+            "https://bitbucket.corp.internal/rest/api/1.0/projects/ENG/repos/payments/"
+        )
+        assert "api.bitbucket.org" not in url
+        assert headers["Authorization"] == f"Bearer {bot_secret}"
+        return _json_resp({"values": [], "isLastPage": True})
+
+    # Self-hosted HTTPS remote without explicit flavor/project_key/api_base_url -> server
+    server_https = BitbucketAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        repo_url="https://bitbucket.corp.internal/scm/ENG/payments.git",
+        http_fn=fake_http,
+        env={"BB_BOT": bot_secret},
+    )
+    assert server_https.flavor == "server"
+    assert server_https.get_pull_request(branch_name="fc/FEAT-005") is None
+    assert len(seen_urls) >= 1
+
+    # Self-hosted SCP SSH remote -> server
+    server_ssh = BitbucketAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        repo_url="git@bitbucket.corp.internal:ENG/payments.git",
+        env={"BB_BOT": bot_secret},
+    )
+    assert server_ssh.flavor == "server"
+
+    # Public Bitbucket Cloud remote -> cloud
+    cloud_https = BitbucketAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        repo_url="https://bitbucket.org/acme-team/core-api.git",
+        env={"BB_BOT": bot_secret},
+    )
+    assert cloud_https.flavor == "cloud"
+
+
+def test_bitbucket_server_pr_lookup_filters_outgoing_branch_and_paginates(tmp_path: Path) -> None:
+    host_auth = HostAuthConfig(
+        provider="bitbucket",
+        flavor="server",
+        api_base_url="https://bitbucket.corp.internal",
+        project_key="ENG",
+        repo_slug="payments",
+        token_env="BB_BOT",
+    )
+    requested_urls: list[str] = []
+    target_branch = "fc/FEAT-005-paged"
+
+    def fake_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        requested_urls.append(url)
+        assert method == "GET"
+        if "direction=OUTGOING&at=refs%2Fheads%2Ffc%2FFEAT-005-paged" in url:
+            if "state=OPEN" in url and "&start=100" not in url:
+                return _json_resp(
+                    {
+                        "values": [
+                            {
+                                "id": 10,
+                                "state": "OPEN",
+                                "fromRef": {
+                                    "id": "refs/heads/fc/other",
+                                    "displayId": "fc/other",
+                                    "latestCommit": "aaa111",
+                                },
+                                "toRef": {"id": "refs/heads/main", "displayId": "main"},
+                            }
+                        ],
+                        "isLastPage": False,
+                        "nextPageStart": 100,
+                    }
+                )
+            if "state=OPEN" in url and "&start=100" in url:
+                return _json_resp(
+                    {
+                        "values": [
+                            {
+                                "id": 142,
+                                "state": "OPEN",
+                                "fromRef": {
+                                    "id": f"refs/heads/{target_branch}",
+                                    "displayId": target_branch,
+                                    "latestCommit": "bbb222",
+                                },
+                                "toRef": {"id": "refs/heads/main", "displayId": "main"},
+                                "reviewers": [],
+                            }
+                        ],
+                        "isLastPage": True,
+                    }
+                )
+        if url.endswith("/pull-requests/142/merge"):
+            return _json_resp({"conflicted": False, "outcome": "CLEAN"})
+        if url.endswith("/rest/build-status/1.0/commits/bbb222"):
+            return _json_resp({"values": []})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    adapter = BitbucketAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        http_fn=fake_http,
+        env={"BB_BOT": "BBDC-token-123"},
+    )
+    pr = adapter.get_pull_request(branch_name=target_branch)
+    assert pr is not None
+    assert pr.number == 142
+    assert pr.branch_name == target_branch
+    # Found on page 2 of state=OPEN without ever needing state=ALL
+    assert any("state=OPEN&direction=OUTGOING" in u and "&start=100" in u for u in requested_urls)
+    assert not any("state=ALL" in u for u in requested_urls)
+
+
+def test_repo_manager_bitbucket_host_auth_not_overridden_by_github_token_provider(
+    tmp_path: Path,
+) -> None:
+    bot_secret = "svc-bot:bbSharedPass888"
+    host_auth = HostAuthConfig(
+        provider="bitbucket",
+        flavor="server",
+        api_base_url="https://bitbucket.corp.internal",
+        project_key="ENG",
+        repo_slug="core",
+        token_env="BB_SYNC_TOKEN",
+    )
+
+    class _ExplodingGitHubProvider:
+        def get_token(self) -> str:
+            raise AssertionError("GitHubAppTokenProvider must not be called for Bitbucket projects")
+
+    ctx = WorkspaceContext(
+        mode=WorkspaceMode.MULTI_PROJECT,
+        workspace_root=tmp_path,
+        control_root=tmp_path / "projects" / "core",
+        project_id="core",
+        config=ProjectConfig(
+            project_name="core",
+            repo_url="https://bitbucket.corp.internal/scm/ENG/core.git",
+            host=HostKind.BITBUCKET,
+            host_auth=host_auth,
+        ),
+        specs_root=tmp_path / "projects" / "core" / "specs",
+        lessons_dir=tmp_path / "projects" / "core" / "specs" / "lessons",
+        state_dir=tmp_path / "state",
+        runtime_db=tmp_path / "state" / "runtime.db",
+        worktrees_dir=tmp_path / "state" / "worktrees",
+        managed_repo_dir=tmp_path / "repos" / "core",
+        target_repo=tmp_path / "repos" / "core",
+        is_managed_checkout=True,
+    )
+
+    def fake_git(
+        argv: list[str], *, env: dict[str, str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        assert "GH_TOKEN" not in env
+        assert not any("gh auth git-credential" in part for part in argv)
+        assert env.get("FC_GIT_USERNAME") == "svc-bot"
+        assert env.get("FC_GIT_PASSWORD") == "bbSharedPass888"
+        assert Path(env["GIT_ASKPASS"]).is_file()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    mgr = RepoManager(
+        token_provider=_ExplodingGitHubProvider(),  # type: ignore[arg-type]
+        host_auth=host_auth,
+        runner_fn=fake_git,
+        env={"BB_SYNC_TOKEN": bot_secret},
+    )
+    res = mgr.ensure_ready(ctx, fetch=True, run_setup=False)
+    assert res.action == "cloned"

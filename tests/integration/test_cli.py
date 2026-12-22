@@ -1215,3 +1215,37 @@ def test_cli_doctor_and_host_wiring_for_gitlab_and_bitbucket(
     mismatch_data = json.loads(bb_mismatch.stdout)
     assert mismatch_data["ok"] is False
     assert "does not match" in str(mismatch_data["host_auth_error"])
+
+
+def test_cli_github_token_provider_scoped_to_github_host_only() -> None:
+    from forgecruise.cli.main import _build_github_token_provider
+    from forgecruise.config import GitHubAppConfig, HostAuthConfig
+
+    gh_app = GitHubAppConfig(
+        app_id=12345,
+        installation_id=67890,
+        private_key_path="/tmp/nonexistent.pem",
+    )
+
+    gh_cfg = ProjectConfig(
+        project_name="gh-proj",
+        host=HostKind.GITHUB,
+        github_app=gh_app,
+    )
+    assert _build_github_token_provider(gh_cfg) is not None
+
+    gl_cfg = ProjectConfig(
+        project_name="gl-proj",
+        host=HostKind.GITLAB,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="gitlab", token_env="GL_BOT"),
+    )
+    assert _build_github_token_provider(gl_cfg) is None
+
+    bb_cfg = ProjectConfig(
+        project_name="bb-proj",
+        host=HostKind.BITBUCKET,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="server", token_env="BB_BOT"),
+    )
+    assert _build_github_token_provider(bb_cfg) is None

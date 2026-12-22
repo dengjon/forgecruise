@@ -354,11 +354,26 @@ class BitbucketAdapter:
         """Return resolved Bitbucket deployment flavor (`server` or `cloud`)."""
         if self.host_auth and self.host_auth.flavor in {"server", "cloud"}:
             return self.host_auth.flavor
-        api_raw = (self.host_auth.api_base_url or "").lower() if self.host_auth else ""
-        remote_raw = (self._effective_remote_url() or "").lower()
-        if "bitbucket.org" in api_raw or "bitbucket.org" in remote_raw:
-            return "cloud"
-        if self.host_auth and (self.host_auth.project_key or self.host_auth.api_base_url):
+        api_raw = (self.host_auth.api_base_url or "").strip() if self.host_auth else ""
+        if api_raw:
+            api_host = (urllib.parse.urlparse(api_raw).hostname or "").lower()
+            if (
+                api_host == "bitbucket.org"
+                or api_host.endswith(".bitbucket.org")
+                or (not api_host and "bitbucket.org" in api_raw.lower())
+            ):
+                return "cloud"
+            return "server"
+        remote = self._effective_remote_url()
+        if remote:
+            parsed_base, _proj, _slug = _parse_bitbucket_remote(remote)
+            if parsed_base:
+                remote_host = (urllib.parse.urlparse(parsed_base).hostname or "").lower()
+                if remote_host == "bitbucket.org" or remote_host.endswith(".bitbucket.org"):
+                    return "cloud"
+                if remote_host:
+                    return "server"
+        if self.host_auth and self.host_auth.project_key:
             return "server"
         return "cloud"
 
@@ -691,6 +706,37 @@ class BitbucketAdapter:
             mergeable=mergeable,
         )
 
+    def _server_list_prs(
+        self, query: str, *, strict: bool = False, max_pages: int = 50
+    ) -> list[dict[str, Any]]:
+        _base, _proj, _slug, repo_api = self._server_repo_prefix()
+        collected: list[dict[str, Any]] = []
+        start: int | None = None
+        seen_starts: set[int] = set()
+        for _ in range(max_pages):
+            url = f"{repo_api}/pull-requests?{query}"
+            if start is not None:
+                url = f"{url}&start={start}"
+            data = self._api_json("GET", url)
+            values = data.get("values") if isinstance(data, Mapping) else None
+            if not isinstance(values, list):
+                if strict and start is None:
+                    raise GitHostError(
+                        "Expected 'values' array from Bitbucket Server pull-requests"
+                    )
+                break
+            for item in values:
+                if isinstance(item, Mapping):
+                    collected.append(dict(item))
+            if not isinstance(data, Mapping) or data.get("isLastPage", True) is not False:
+                break
+            next_start = data.get("nextPageStart")
+            if not isinstance(next_start, int) or next_start in seen_starts:
+                break
+            seen_starts.add(next_start)
+            start = next_start
+        return collected
+
     def _server_find_raw_pr(
         self, *, branch_name: str, pr_number: int | None = None
     ) -> dict[str, Any] | None:
@@ -699,31 +745,27 @@ class BitbucketAdapter:
             data = self._api_json("GET", f"{repo_api}/pull-requests/{pr_number}", allow_404=True)
             return dict(data) if isinstance(data, Mapping) else None
 
-        data = self._api_json("GET", f"{repo_api}/pull-requests?state=ALL&limit=100")
-        values = data.get("values") if isinstance(data, Mapping) else None
-        if not isinstance(values, list):
-            return None
-
-        matched: list[dict[str, Any]] = []
-        for item in values:
-            if not isinstance(item, Mapping):
-                continue
-            from_ref = item.get("fromRef")
-            if not isinstance(from_ref, Mapping):
-                continue
-            from_name = str(
-                from_ref.get("displayId")
-                or str(from_ref.get("id") or "").removeprefix("refs/heads/")
-            )
-            if from_name == branch_name:
-                matched.append(dict(item))
-
-        if not matched:
-            return None
-        for item in matched:
-            if str(item.get("state") or "").upper() == "OPEN":
-                return item
-        return matched[0]
+        encoded_ref = urllib.parse.quote(f"refs/heads/{branch_name}", safe="")
+        for state_param in ("OPEN", "ALL"):
+            query = f"state={state_param}&direction=OUTGOING&at={encoded_ref}&limit=100"
+            items = self._server_list_prs(query)
+            matched: list[dict[str, Any]] = []
+            for item in items:
+                from_ref = item.get("fromRef")
+                if not isinstance(from_ref, Mapping):
+                    continue
+                from_name = str(
+                    from_ref.get("displayId")
+                    or str(from_ref.get("id") or "").removeprefix("refs/heads/")
+                )
+                if from_name == branch_name:
+                    matched.append(item)
+            if matched:
+                for item in matched:
+                    if str(item.get("state") or "").upper() == "OPEN":
+                        return item
+                return matched[0]
+        return None
 
     # ------------------------------------------------------------------
     # Bitbucket Cloud Helpers
@@ -863,14 +905,8 @@ class BitbucketAdapter:
         """List open Bitbucket Pull Requests whose source branch starts with `branch_prefix`."""
         results: list[PullRequestInfo] = []
         if self.flavor == "server":
-            _base, _proj, _slug, repo_api = self._server_repo_prefix()
-            data = self._api_json("GET", f"{repo_api}/pull-requests?state=OPEN&limit=100")
-            values = data.get("values") if isinstance(data, Mapping) else None
-            if not isinstance(values, list):
-                raise GitHostError("Expected 'values' array from Bitbucket Server pull-requests")
-            for item in values:
-                if not isinstance(item, Mapping):
-                    continue
+            server_items = self._server_list_prs("state=OPEN&limit=100", strict=True)
+            for item in server_items:
                 from_ref = item.get("fromRef")
                 from_name = (
                     str(

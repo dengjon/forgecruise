@@ -261,6 +261,12 @@ def _build_runner(
     return MockRunner()
 
 
+def _build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | None:
+    if cfg.host == HostKind.GITHUB and cfg.github_app:
+        return GitHubAppTokenProvider(cfg.github_app)
+    return None
+
+
 def _build_host(
     ctx: WorkspaceContext,
     store: RuntimeStore,
@@ -270,9 +276,7 @@ def _build_host(
     cfg = ctx.config
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
-            token_provider
-            if token_provider is not None
-            else (GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None)
+            token_provider if token_provider is not None else _build_github_token_provider(cfg)
         )
         return GitHubCLIAdapter(ctx.target_repo, token_provider=resolved_provider)
     if cfg.host == HostKind.GITLAB:
@@ -303,7 +307,7 @@ def _build_engine(
     ensure_repo: bool = False,
 ) -> WorkflowEngine:
     cfg = ctx.config
-    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
+    token_provider = _build_github_token_provider(cfg)
 
     if ensure_repo and ctx.is_managed_checkout:
         RepoManager(token_provider=token_provider, host_auth=cfg.host_auth).ensure_ready(
@@ -1265,9 +1269,7 @@ def cmd_project_add(
 
     sync_info: dict[str, Any] | None = None
     if sync:
-        token_provider = (
-            GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
-        )
+        token_provider = _build_github_token_provider(ctx.config)
         try:
             sync_res = RepoManager(
                 token_provider=token_provider, host_auth=ctx.config.host_auth
@@ -1322,9 +1324,7 @@ def cmd_project_sync(
         _fail(str(exc), json_mode=json_mode, exit_code=2)
         return
 
-    token_provider = (
-        GitHubAppTokenProvider(ctx.config.github_app) if ctx.config.github_app else None
-    )
+    token_provider = _build_github_token_provider(ctx.config)
     try:
         res = RepoManager(
             token_provider=token_provider, host_auth=ctx.config.host_auth
@@ -2020,7 +2020,7 @@ def cmd_run_daemon(
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
 
-    token_provider = GitHubAppTokenProvider(cfg.github_app) if cfg.github_app else None
+    token_provider = _build_github_token_provider(cfg)
     repo_manager = RepoManager(token_provider=token_provider, host_auth=cfg.host_auth)
 
     try:

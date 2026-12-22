@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -280,6 +281,9 @@ class GitLabAdapter:
         runner_fn: SubprocessFn | None = None,
         env: Mapping[str, str] | None = None,
         timeout_sec: int = 30,
+        rebase_poll_interval_sec: float = 1.0,
+        rebase_timeout_sec: float = 60.0,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.host_auth = host_auth
@@ -290,6 +294,9 @@ class GitLabAdapter:
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
         self._env_override = env
         self.timeout_sec = timeout_sec
+        self.rebase_poll_interval_sec = rebase_poll_interval_sec
+        self.rebase_timeout_sec = rebase_timeout_sec
+        self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
 
     def _env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
@@ -660,7 +667,9 @@ class GitLabAdapter:
             return None
 
         # Fetch full MR detail when list payload omits head_pipeline or conflict flags
-        if "head_pipeline" not in chosen and "has_conflicts" not in chosen:
+        if ("head_pipeline" not in chosen or "has_conflicts" not in chosen) and chosen.get(
+            "iid"
+        ) is not None:
             detail = self._api_json("GET", f"merge_requests/{int(chosen['iid'])}", allow_404=True)
             if isinstance(detail, Mapping):
                 chosen = detail
@@ -679,7 +688,14 @@ class GitLabAdapter:
             source_branch = str(item.get("source_branch") or "")
             if branch_prefix and not source_branch.startswith(branch_prefix):
                 continue
-            pr = self._hydrate_mr(item)
+            hydrated_src: Mapping[str, Any] = item
+            if ("head_pipeline" not in item or "has_conflicts" not in item) and item.get(
+                "iid"
+            ) is not None:
+                detail = self._api_json("GET", f"merge_requests/{int(item['iid'])}", allow_404=True)
+                if isinstance(detail, Mapping):
+                    hydrated_src = detail
+            pr = self._hydrate_mr(hydrated_src)
             if pr.state == PullRequestState.OPEN:
                 results.append(pr)
         results.sort(key=lambda item: item.number)
@@ -931,6 +947,51 @@ class GitLabAdapter:
             raise GitHostError(f"GitLab MR !{pr_number} not found after human approval")
         return refreshed
 
+    def _wait_for_rebase(self, pr_number: int, initial_resp: Any) -> None:
+        if not isinstance(initial_resp, Mapping):
+            return
+        initial_err = str(initial_resp.get("merge_error") or "").strip()
+        if initial_err:
+            raise GitHostError(f"GitLab MR !{pr_number} rebase failed: {self._scrub(initial_err)}")
+        if initial_resp.get("rebase_in_progress") is not True:
+            return
+
+        timeout = max(0.0, float(self.rebase_timeout_sec))
+        interval = max(0.0, float(self.rebase_poll_interval_sec))
+        start = time.monotonic()
+        waited = 0.0
+
+        while True:
+            remaining = timeout - max(time.monotonic() - start, waited)
+            if remaining <= 0:
+                raise GitHostError(
+                    f"Timed out waiting for GitLab MR !{pr_number} rebase to complete "
+                    f"after {timeout:g}s"
+                )
+            sleep_for = min(interval, remaining) if interval > 0 else 0.0
+            if sleep_for > 0:
+                self._sleep_fn(sleep_for)
+                waited += sleep_for
+            else:
+                waited = timeout
+
+            mr_data = self._api_json(
+                "GET",
+                f"merge_requests/{pr_number}?include_rebase_in_progress=true",
+            )
+            if isinstance(mr_data, Mapping):
+                merge_error = str(mr_data.get("merge_error") or "").strip()
+                if merge_error:
+                    raise GitHostError(
+                        f"GitLab MR !{pr_number} rebase failed: {self._scrub(merge_error)}"
+                    )
+                if mr_data.get("rebase_in_progress") is not True:
+                    if mr_data.get("has_conflicts") is True:
+                        raise GitHostError(
+                            f"GitLab MR !{pr_number} rebase finished with merge conflicts"
+                        )
+                    return
+
     def merge_pull_request(
         self,
         *,
@@ -941,7 +1002,8 @@ class GitLabAdapter:
     ) -> str:
         """Merge GitLab MR `!pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
         if merge_strategy == MergeStrategy.REBASE:
-            self._api_json("PUT", f"merge_requests/{pr_number}/rebase", payload={})
+            rebase_resp = self._api_json("PUT", f"merge_requests/{pr_number}/rebase", payload={})
+            self._wait_for_rebase(pr_number, rebase_resp)
             merge_payload: dict[str, Any] = {
                 "squash": False,
                 "should_remove_source_branch": True,

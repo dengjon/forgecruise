@@ -320,6 +320,7 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
         token_env="GL_TOKEN",
     )
     calls: list[tuple[str, str, Any]] = []
+    rebase_polls = {"count": 0}
 
     def fake_http(
         method: str, url: str, _headers: dict[str, str], body: bytes | None, _timeout: int
@@ -328,6 +329,13 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
         calls.append((method, url, parsed))
         if url.endswith("/rebase"):
             return _json_resp({"rebase_in_progress": True}, status=202)
+        if "include_rebase_in_progress=true" in url and method == "GET":
+            rebase_polls["count"] += 1
+            if rebase_polls["count"] == 1:
+                return _json_resp({"iid": 5, "rebase_in_progress": True, "merge_error": None})
+            return _json_resp(
+                {"iid": 5, "rebase_in_progress": False, "merge_error": None, "has_conflicts": False}
+            )
         return _json_resp({"merge_commit_sha": "cafe1234"})
 
     git_cmds: list[list[str]] = []
@@ -352,6 +360,9 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
         http_fn=fake_http,
         runner_fn=fake_git,
         env={"GL_TOKEN": "glpat-bot-token-123456"},
+        rebase_poll_interval_sec=0.1,
+        rebase_timeout_sec=1.0,
+        sleep_fn=lambda _sec: None,
     )
 
     # Atomic race-safe ensure_branch recovers remote SHA when concurrent push wins
@@ -361,7 +372,7 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
     assert "111bbb222:refs/heads/feat/collab" in push_cmd
     assert "--force" not in push_cmd and "--force-with-lease" not in push_cmd
 
-    # Rebase strategy invokes /rebase then /merge with squash=False
+    # Rebase strategy invokes /rebase, polls until rebase_in_progress=False, then calls /merge
     rebase_sha = adapter.merge_pull_request(
         pr_number=5,
         target_branch="main",
@@ -370,8 +381,14 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
     )
     assert rebase_sha == "cafe1234"
     assert calls[0][0] == "PUT" and calls[0][1].endswith("/merge_requests/5/rebase")
-    assert calls[1][0] == "PUT" and calls[1][1].endswith("/merge_requests/5/merge")
-    assert calls[1][2]["squash"] is False
+    assert calls[1][0] == "GET" and calls[1][1].endswith(
+        "/merge_requests/5?include_rebase_in_progress=true"
+    )
+    assert calls[2][0] == "GET" and calls[2][1].endswith(
+        "/merge_requests/5?include_rebase_in_progress=true"
+    )
+    assert calls[3][0] == "PUT" and calls[3][1].endswith("/merge_requests/5/merge")
+    assert calls[3][2]["squash"] is False
 
     # Merge strategy sends merge_commit_message and squash=False
     calls.clear()
@@ -562,3 +579,206 @@ def test_repo_manager_gitlab_https_auth_and_error_scrubbing(tmp_path: Path) -> N
     assert bot_secret not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
     assert not Path(seen_calls[-1][1]["GIT_ASKPASS"]).exists()
+
+
+def test_gitlab_adapter_hydrates_missing_head_pipeline_on_list_payloads(tmp_path: Path) -> None:
+    host_auth = HostAuthConfig(
+        provider="gitlab",
+        namespace="team",
+        repo_slug="svc",
+        token_env="GL_TOKEN",
+    )
+    detail_fetches: list[str] = []
+
+    def fake_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        assert method == "GET"
+        # Real GitLab list responses include `has_conflicts` while omitting `head_pipeline`
+        if "/merge_requests?source_branch=" in url or "/merge_requests?state=opened" in url:
+            return _json_resp(
+                [
+                    {
+                        "iid": 31,
+                        "state": "opened",
+                        "source_branch": "fc/FEAT-005-gl",
+                        "target_branch": "main",
+                        "sha": "deadbeef1234",
+                        "web_url": "https://gitlab.com/team/svc/-/merge_requests/31",
+                        "has_conflicts": False,
+                        "merge_status": "can_be_merged",
+                    }
+                ]
+            )
+        if url.endswith("/merge_requests/31"):
+            detail_fetches.append(url)
+            return _json_resp(
+                {
+                    "iid": 31,
+                    "state": "opened",
+                    "source_branch": "fc/FEAT-005-gl",
+                    "target_branch": "main",
+                    "sha": "deadbeef1234",
+                    "web_url": "https://gitlab.com/team/svc/-/merge_requests/31",
+                    "has_conflicts": False,
+                    "merge_status": "can_be_merged",
+                    "head_pipeline": {"id": 808, "status": "failed"},
+                }
+            )
+        if url.endswith("/merge_requests/31/approvals"):
+            return _json_resp({"approved": False, "approved_by": []})
+        if "/repository/commits/deadbeef1234/statuses" in url:
+            return _json_resp([])
+        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    adapter = GitLabAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        http_fn=fake_http,
+        env={"GL_TOKEN": "glpat-bot-token-123456"},
+    )
+
+    pr = adapter.get_pull_request(branch_name="fc/FEAT-005-gl")
+    assert pr is not None
+    assert pr.checks_status == CheckStatus.FAILED
+    assert "pipeline #808" in pr.checks_summary
+    assert len(detail_fetches) == 1
+
+    open_prs = adapter.list_open_pull_requests(branch_prefix="fc/")
+    assert len(open_prs) == 1
+    assert open_prs[0].checks_status == CheckStatus.FAILED
+    assert "pipeline #808" in open_prs[0].checks_summary
+    assert len(detail_fetches) == 2
+
+
+def test_gitlab_adapter_rebase_merge_error_and_timeout(tmp_path: Path) -> None:
+    host_auth = HostAuthConfig(
+        provider="gitlab",
+        namespace="team",
+        repo_slug="svc",
+        token_env="GL_TOKEN",
+    )
+
+    # 1. merge_error reported during polling raises GitHostError and never calls /merge
+    err_calls: list[str] = []
+
+    def err_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        err_calls.append(f"{method} {url}")
+        if url.endswith("/rebase"):
+            return _json_resp({"rebase_in_progress": True}, status=202)
+        if "include_rebase_in_progress=true" in url:
+            return _json_resp(
+                {
+                    "iid": 9,
+                    "rebase_in_progress": False,
+                    "merge_error": "Rebase failed. Please rebase locally",
+                }
+            )
+        raise AssertionError(f"Unexpected call after merge_error: {method} {url}")
+
+    adapter_err = GitLabAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        http_fn=err_http,
+        env={"GL_TOKEN": "glpat-bot-token-123456"},
+        rebase_poll_interval_sec=0.1,
+        rebase_timeout_sec=1.0,
+        sleep_fn=lambda _sec: None,
+    )
+    with pytest.raises(GitHostError, match="Rebase failed"):
+        adapter_err.merge_pull_request(
+            pr_number=9,
+            target_branch="main",
+            commit_title="feat: Rebase",
+            merge_strategy=MergeStrategy.REBASE,
+        )
+    assert not any(call.endswith("/merge") for call in err_calls)
+
+    # 2. Timeout while rebase_in_progress stays True raises GitHostError and never calls /merge
+    timeout_calls: list[str] = []
+
+    def stuck_http(
+        method: str, url: str, _headers: dict[str, str], _body: bytes | None, _timeout: int
+    ) -> HttpResponse:
+        timeout_calls.append(f"{method} {url}")
+        if url.endswith("/rebase"):
+            return _json_resp({"rebase_in_progress": True}, status=202)
+        if "include_rebase_in_progress=true" in url:
+            return _json_resp({"iid": 10, "rebase_in_progress": True, "merge_error": None})
+        raise AssertionError(f"Unexpected call after timeout: {method} {url}")
+
+    adapter_timeout = GitLabAdapter(
+        tmp_path,
+        host_auth=host_auth,
+        http_fn=stuck_http,
+        env={"GL_TOKEN": "glpat-bot-token-123456"},
+        rebase_poll_interval_sec=0.25,
+        rebase_timeout_sec=0.5,
+        sleep_fn=lambda _sec: None,
+    )
+    with pytest.raises(GitHostError, match="Timed out waiting for GitLab MR !10 rebase"):
+        adapter_timeout.merge_pull_request(
+            pr_number=10,
+            target_branch="main",
+            commit_title="feat: Rebase",
+            merge_strategy=MergeStrategy.REBASE,
+        )
+    assert not any(call.endswith("/merge") for call in timeout_calls)
+
+
+def test_repo_manager_gitlab_host_auth_not_overridden_by_github_token_provider(
+    tmp_path: Path,
+) -> None:
+    bot_secret = "glpat-shared-ws-secret-42"
+    host_auth = HostAuthConfig(
+        provider="gitlab",
+        namespace="org",
+        repo_slug="app",
+        token_env="GL_CLONE_TOKEN",
+    )
+
+    class _ExplodingGitHubProvider:
+        def get_token(self) -> str:
+            raise AssertionError("GitHubAppTokenProvider must not be called for GitLab projects")
+
+    ctx = WorkspaceContext(
+        mode=WorkspaceMode.MULTI_PROJECT,
+        workspace_root=tmp_path,
+        control_root=tmp_path / "projects" / "app",
+        project_id="app",
+        config=ProjectConfig(
+            project_name="app",
+            repo_url="https://gitlab.example.com/org/app.git",
+            host=HostKind.GITLAB,
+            host_auth=host_auth,
+        ),
+        specs_root=tmp_path / "projects" / "app" / "specs",
+        lessons_dir=tmp_path / "projects" / "app" / "specs" / "lessons",
+        state_dir=tmp_path / "state",
+        runtime_db=tmp_path / "state" / "runtime.db",
+        worktrees_dir=tmp_path / "state" / "worktrees",
+        managed_repo_dir=tmp_path / "repos" / "app",
+        target_repo=tmp_path / "repos" / "app",
+        is_managed_checkout=True,
+    )
+
+    def fake_git(
+        argv: list[str], *, env: dict[str, str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        assert "GH_TOKEN" not in env
+        assert not any("gh auth git-credential" in part for part in argv)
+        assert env.get("FC_GIT_USERNAME") == "oauth2"
+        assert env.get("FC_GIT_PASSWORD") == bot_secret
+        assert Path(env["GIT_ASKPASS"]).is_file()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    mgr = RepoManager(
+        token_provider=_ExplodingGitHubProvider(),  # type: ignore[arg-type]
+        host_auth=host_auth,
+        runner_fn=fake_git,
+        env={"GL_CLONE_TOKEN": bot_secret},
+    )
+    res = mgr.ensure_ready(ctx, fetch=True, run_setup=False)
+    assert res.action == "cloned"

@@ -95,7 +95,12 @@ class RepoManager:
         lowered = repo_url.strip().lower()
         return lowered.startswith("https://") or lowered.startswith("http://")
 
-    def _use_bot_http_auth(self, repo_url: str | None) -> bool:
+    def _use_bot_http_auth(
+        self, repo_url: str | None, host_auth: HostAuthConfig | None = None
+    ) -> bool:
+        effective_auth = host_auth if host_auth is not None else self.host_auth
+        if effective_auth is not None and effective_auth.provider in {"gitlab", "bitbucket"}:
+            return False
         return self.token_provider is not None and self._is_http_url(repo_url)
 
     def _resolve_askpass_creds(
@@ -126,18 +131,19 @@ class RepoManager:
     def _git_env_and_prefix(
         self, repo_url: str | None, host_auth: HostAuthConfig | None = None
     ) -> tuple[dict[str, str], list[str], tuple[str, ...]]:
+        effective_auth = host_auth if host_auth is not None else self.host_auth
         prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null"]
         env = dict(self._base_env())
         env.pop(ENV_GITHUB_APP_PRIVATE_KEY, None)
         env.pop(ENV_GITHUB_APP_PRIVATE_KEY_B64, None)
         env.pop(ENV_GITHUB_APP_PRIVATE_KEY_PATH, None)
-        if host_auth and host_auth.human_token_env:
-            env.pop(host_auth.human_token_env, None)
+        if effective_auth and effective_auth.human_token_env:
+            env.pop(effective_auth.human_token_env, None)
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GCM_INTERACTIVE"] = "never"
 
         secrets: list[str] = []
-        if self._use_bot_http_auth(repo_url) and self.token_provider is not None:
+        if self._use_bot_http_auth(repo_url, effective_auth) and self.token_provider is not None:
             gh_token = self.token_provider.get_token()
             env["GH_TOKEN"] = gh_token
             secrets.append(gh_token)
@@ -157,7 +163,7 @@ class RepoManager:
         env, prefix, base_secrets = self._git_env_and_prefix(repo_url, effective_auth)
         askpass = (
             None
-            if self._use_bot_http_auth(repo_url)
+            if self._use_bot_http_auth(repo_url, effective_auth)
             else self._resolve_askpass_creds(repo_url, effective_auth)
         )
 
