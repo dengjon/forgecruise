@@ -331,3 +331,151 @@ def test_harness_telemetry_refuted_count_and_false_positive_filter_rate() -> Non
     clean_report = compute_telemetry(runs[:1], [findings[4]])
     assert clean_report.findings_refuted_count == 0
     assert clean_report.false_positive_filter_rate == 0.0
+
+
+def test_harness_active_runs_sample_title_and_resolved_suggestions() -> None:
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            autofix_round=2,
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason=(
+                "Verification failed after 2 autofix rounds. Full traceback follows.\n"
+                "AssertionError: expected 200 got 500\n"
+                "  at test_api.py:42"
+            ),
+            coding_ms=200,
+            review_ms=100,
+            verify_ms=400,
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            autofix_round=0,
+            coding_ms=180,
+            review_ms=90,
+            verify_ms=300,
+        ),
+        RunRecord(
+            id="run-003",
+            spec_id="FEAT-002",
+            phase=RunPhase.CODING,
+            branch_name="fc/FEAT-002",
+            target_branch="main",
+            coding_ms=150,
+        ),
+        RunRecord(
+            id="run-004",
+            spec_id="FEAT-003",
+            phase=RunPhase.IN_REVIEW,
+            branch_name="fc/FEAT-003",
+            target_branch="main",
+            coding_ms=140,
+            review_ms=80,
+        ),
+        RunRecord(
+            id="run-005",
+            spec_id="FIX-004",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-004",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            status_reason="Touched protected_paths without authorization: " + ("x" * 160),
+        ),
+    ]
+    findings = [
+        ReviewFinding(
+            id="f-10",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="correctness",
+            title="Null dereference in cursor parser",
+            detail="Guard empty cursor string before slicing and casting to int.",
+        ),
+        ReviewFinding(
+            id="f-11",
+            run_id="run-001",
+            round_num=1,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            title="Unhandled negative cursor value",
+            detail="Clamp cursor >= 0 before issuing SQL query.",
+        ),
+    ]
+
+    # 1. Legacy behavior when resolved_spec_ids is omitted: suggestions default to resolved=False
+    legacy_snap = build_harness_snapshot(runs=runs, findings=findings, lessons=[])
+    t = legacy_snap.telemetry
+    assert t.total_runs == 5
+    assert t.merged_runs == 1
+    assert t.active_runs == 2
+    assert t.needs_human_runs == 1
+    assert t.aborted_runs == 1
+    assert t.merged_runs + t.active_runs + t.needs_human_runs + t.aborted_runs == t.total_runs
+
+    clusters_by_key = {c.cluster_key: c for c in legacy_snap.clusters}
+    verify_cluster = clusters_by_key["gate:verify_exhausted"]
+    assert verify_cluster.sample_title == "Verification failed after 2 autofix rounds."
+    assert "AssertionError: expected 200 got 500" in verify_cluster.sample_reason
+
+    review_cluster = clusters_by_key["review:correctness"]
+    assert review_cluster.sample_title == "Null dereference in cursor parser"
+    assert "Guard empty cursor string" in review_cluster.sample_reason
+
+    boundary_cluster = clusters_by_key["gate:path_boundary_violation"]
+    assert len(boundary_cluster.sample_title) <= 120
+    assert boundary_cluster.sample_title.endswith("...")
+    assert "\n" not in boundary_cluster.sample_title
+
+    legacy_conv = next(s for s in legacy_snap.suggestions if s.category == "convergence")
+    assert legacy_conv.resolved is False
+    assert legacy_conv.severity.value == "high"
+
+    # 2. When FIX-001 has since merged, convergence & review clusters for FIX-001 are resolved=True,
+    # while boundary (FIX-004) and undistilled Auto-Fix remain resolved=False
+    resolved_snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=[],
+        resolved_spec_ids={"FIX-001"},
+    )
+    by_category = {s.category: s for s in resolved_snap.suggestions}
+    assert by_category["convergence"].resolved is True
+    assert by_category["convergence"].severity.value == "low"
+    assert by_category["review_quality"].resolved is True
+    assert by_category["boundary"].resolved is False
+    assert by_category["lessons"].resolved is False
+
+    # Zero active unresolved high-severity retry alerts remain
+    active_high = [
+        s for s in resolved_snap.suggestions if not s.resolved and s.severity.value == "high"
+    ]
+    assert active_high == []
+
+    # Distilling a matching Lesson removes the undistilled Auto-Fix suggestion cleanly
+    distilled_lesson = Lesson(
+        id="LES-009",
+        title="Guard cursor parsing",
+        status=LessonStatus.ACTIVE,
+        cue="Parsing cursor inputs",
+        guidance="Validate cursor before casting.",
+        source_run_id="run-001",
+    )
+    after_lesson_snap = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=[distilled_lesson],
+        resolved_spec_ids={"FIX-001"},
+    )
+    assert not any(
+        s.category == "lessons" and "Distill candidate lesson" in s.title
+        for s in after_lesson_snap.suggestions
+    )

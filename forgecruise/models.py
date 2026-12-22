@@ -497,6 +497,9 @@ class SpecView(SpecContract):
     autofix_round: int = 0
     pr_number: int | None = None
     pr_url: str | None = None
+    updated_at: str | None = None
+    runs_count: int = 0
+    latest_run_started_at: str | None = None
     branch_member_ids: list[str] = Field(default_factory=list)
     branch_merged_count: int = 0
     branch_total_count: int = 0
@@ -849,6 +852,7 @@ class TelemetryReport(BaseModel):
 
     total_runs: int = 0
     merged_runs: int = 0
+    active_runs: int = 0
     needs_human_runs: int = 0
     aborted_runs: int = 0
     first_pass_review_rate: float = 0.0
@@ -871,6 +875,7 @@ class FailureCluster(BaseModel):
     category: str
     count: int
     affected_specs: list[str] = Field(default_factory=list)
+    sample_title: str = ""
     sample_reason: str
 
 
@@ -886,6 +891,7 @@ class Suggestion(BaseModel):
     evidence: str
     action_hint: str
     cli_command: str
+    resolved: bool = False
 
 
 class HarnessSnapshot(BaseModel):

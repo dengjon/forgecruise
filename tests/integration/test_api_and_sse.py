@@ -758,3 +758,220 @@ def test_workspace_read_only_api_filters_remote_handoff_and_aggregated_sse(
     # Direct create_workspace_app call works identically
     direct_app = create_workspace_app(ws)
     assert direct_app.state.workspace_mode == "multi_project"
+
+
+def test_batched_spec_views_lightweight_projections_run_filters_and_resolved_harness(
+    tmp_path: Path,
+) -> None:
+    demo_repo = create_demo_workspace(tmp_path)
+    cfg = load_config(demo_repo, apply_overrides=False)
+    spec_store = FilesystemSpecStore(specs_root_path(demo_repo, cfg), repo_root=demo_repo)
+
+    # Create additional specs including a previously tripped Spec that has now merged/archived
+    tripped_then_merged = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="tripped-then-merged",
+        title="Recovered retry spec that later merged",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.archive_spec(tripped_then_merged.id)
+
+    dependent_spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="depends-on-archived-spec",
+        title="Feature depending on archived spec",
+        target_branch="main",
+        depends_on=[tripped_then_merged.id],
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(dependent_spec.id)
+
+    # Create 10 more specs to verify O(1) SQLite query count in build_spec_views
+    for idx in range(10):
+        spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"scale-spec-{idx:02d}",
+            title=f"Scale check spec {idx}",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        all_specs = spec_store.list_specs(include_archived=True)
+        store.sync_specs(all_specs)
+
+        # Record 2 historical runs on tripped_then_merged (1 tripped circuit breaker, then 1 merged)
+        store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=tripped_then_merged.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{tripped_then_merged.id}",
+                target_branch="main",
+                autofix_round=2,
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason=(
+                    "Verification failed after 2 autofix rounds. See details below.\n"
+                    "FAILED tests/test_core.py::test_status"
+                ),
+                started_at="2026-12-23T01:00:00Z",
+                updated_at="2026-12-23T01:05:00Z",
+            )
+        )
+        merged_retry_run = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=tripped_then_merged.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{tripped_then_merged.id}",
+                target_branch="main",
+                autofix_round=0,
+                started_at="2026-12-23T02:00:00Z",
+                updated_at="2099-01-01T00:00:00Z",
+            )
+        )
+        # Record 2 transient live runs
+        live_coding = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=dependent_spec.id,
+                phase=RunPhase.CODING,
+                branch_name=f"fc/{dependent_spec.id}",
+                target_branch="main",
+                started_at="2026-12-23T03:00:00Z",
+                updated_at="2026-12-23T03:01:00Z",
+            )
+        )
+        live_review = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=dependent_spec.id,
+                phase=RunPhase.IN_REVIEW,
+                branch_name=f"fc/{dependent_spec.id}",
+                target_branch="main",
+                started_at="2026-12-23T04:00:00Z",
+                updated_at="2026-12-23T04:01:00Z",
+            )
+        )
+
+        # 1. Verify RuntimeStore.build_spec_views executes O(1) SQLite queries (zero N+1)
+        executed_sql: list[str] = []
+        store._conn.set_trace_callback(executed_sql.append)
+        try:
+            compact_views = store.build_spec_views(all_specs, include_body=False)
+        finally:
+            store._conn.set_trace_callback(None)
+
+        assert len(all_specs) >= 15
+        assert len(executed_sql) <= 2, f"Expected O(1) SQL queries, saw {len(executed_sql)}"
+        assert all(v.body_markdown == "" for v in compact_views)
+
+        compact_by_id = {v.id: v for v in compact_views}
+        tm_view = compact_by_id[tripped_then_merged.id]
+        assert tm_view.runs_count == 2
+        assert tm_view.latest_run_id == merged_retry_run.id
+        assert tm_view.latest_run_started_at == "2026-12-23T02:00:00Z"
+        assert tm_view.updated_at == "2099-01-01T00:00:00Z"
+
+        # 2. Verify HTTP API endpoints & strictly read-only OpenAPI schema
+        app = create_app(demo_repo, store=store)
+        schema = app.openapi()
+        for route_path, methods_map in schema.get("paths", {}).items():
+            assert {m.lower() for m in methods_map} == {"get"}, route_path
+
+        async def _verify_api_extensions() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                # Lightweight list projection: include_body=false & include_archived=false
+                full_specs = (await client.get("/api/specs")).json()
+                assert any(s["archived"] for s in full_specs)
+                assert any(s["body_markdown"] for s in full_specs)
+
+                slim_specs = (
+                    await client.get(
+                        "/api/specs",
+                        params={"include_body": "false", "include_archived": "false"},
+                    )
+                ).json()
+                assert len(slim_specs) < len(full_specs)
+                assert all(not s["archived"] for s in slim_specs)
+                assert all(s["body_markdown"] == "" for s in slim_specs)
+
+                # Dependency on archived spec remains satisfied even when include_archived=false
+                dep_item = next(s for s in slim_specs if s["id"] == dependent_spec.id)
+                assert dep_item["unmet_dependencies"] == []
+                assert dep_item["runs_count"] == 2
+                assert dep_item["latest_run_started_at"] == "2026-12-23T04:00:00Z"
+                assert dep_item["updated_at"] is not None
+
+                # Single-spec GET always returns full markdown body (even for archived specs)
+                single_dep = (await client.get(f"/api/specs/{dependent_spec.id}")).json()
+                assert single_dep["body_markdown"].strip() != ""
+                single_archived = (await client.get(f"/api/specs/{tripped_then_merged.id}")).json()
+                assert single_archived["archived"] is True
+                assert single_archived["body_markdown"].strip() != ""
+                assert single_archived["runs_count"] == 2
+                assert single_archived["updated_at"] == "2099-01-01T00:00:00Z"
+
+                # GET /api/runs?phase=live&limit=...
+                live_runs = (
+                    await client.get("/api/runs", params={"phase": "live", "limit": 10})
+                ).json()
+                assert [r["id"] for r in live_runs] == [live_review.id, live_coding.id]
+
+                limited_live = (
+                    await client.get("/api/runs", params={"phase": "live", "limit": 1})
+                ).json()
+                assert [r["id"] for r in limited_live] == [live_review.id]
+
+                multi_phase = (
+                    await client.get(
+                        "/api/runs", params={"phase": "merged,needs_human", "limit": 3}
+                    )
+                ).json()
+                assert len(multi_phase) == 3
+                assert all(r["phase"] in {"merged", "needs_human"} for r in multi_phase)
+
+                # Invalid phase values and out-of-range limits rejected cleanly with 422
+                bad_phase = await client.get("/api/runs", params={"phase": "not_a_phase"})
+                assert bad_phase.status_code == 422
+                bad_combo = await client.get("/api/runs", params={"phase": "live,bogus"})
+                assert bad_combo.status_code == 422
+                bad_limit = await client.get("/api/runs", params={"limit": 0})
+                assert bad_limit.status_code == 422
+
+                # GET /api/harness reports active_runs, sample_title, and resolved suggestions
+                harness = (await client.get("/api/harness")).json()
+                telemetry = harness["telemetry"]
+                assert telemetry["active_runs"] == 2
+                assert (
+                    telemetry["merged_runs"]
+                    + telemetry["active_runs"]
+                    + telemetry["needs_human_runs"]
+                    + telemetry["aborted_runs"]
+                    == telemetry["total_runs"]
+                )
+                assert all(c["sample_title"] for c in harness["clusters"])
+                verify_cluster = next(
+                    c for c in harness["clusters"] if c["cluster_key"] == "gate:verify_exhausted"
+                )
+                assert (
+                    verify_cluster["sample_title"] == "Verification failed after 2 autofix rounds."
+                )
+
+                # Convergence alert for tripped_then_merged is marked resolved=True
+                conv_sug = next(s for s in harness["suggestions"] if s["category"] == "convergence")
+                assert conv_sug["resolved"] is True
+                assert conv_sug["severity"] == "low"
+
+                # Boundary alert for still-paused demo spec remains resolved=False
+                boundary_sug = next(
+                    s for s in harness["suggestions"] if s["category"] == "boundary"
+                )
+                assert boundary_sug["resolved"] is False
+
+        asyncio.run(_verify_api_extensions())

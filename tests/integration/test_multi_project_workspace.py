@@ -1204,3 +1204,206 @@ def test_workspace_daemon_respects_global_cap_when_project_already_has_active_ru
         ctx = load_workspace_project_context(ws, proj_id)
         with RuntimeStore(ctx.runtime_db) as st:
             assert [r.id for r in st.list_runs()] == [f"run-{proj_id}-active"]
+
+
+def test_workspace_api_lightweight_specs_run_phase_limit_and_resolved_harness(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    import httpx
+    from forgecruise.models import RunRecord
+
+    ws = tmp_path / "scale-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+
+    for proj_id in ("alpha", "beta"):
+        repo_dir = tmp_path / f"repo-{proj_id}"
+        repo_dir.mkdir()
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": f"{proj_id}-svc",
+                    "repo_path": str(repo_dir),
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    ctx_a = load_workspace_project_context(ws, "alpha")
+    ctx_b = load_workspace_project_context(ws, "beta")
+    specs_a = FilesystemSpecStore(ctx_a.specs_root, repo_root=ctx_a.control_root)
+    specs_b = FilesystemSpecStore(ctx_b.specs_root, repo_root=ctx_b.control_root)
+    specs_a.ensure_dirs()
+    specs_b.ensure_dirs()
+
+    # Alpha: one archived merged spec that previously tripped circuit breaker + one active spec
+    a_archived = specs_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="alpha-recovered",
+        owner="alice",
+        allowed_paths=["src/"],
+    )
+    specs_a.archive_spec(a_archived.id)
+    a_active = specs_a.create_spec(
+        kind=SpecKind.FEAT,
+        slug="alpha-live-feature",
+        owner="alice",
+        depends_on=[a_archived.id],
+        allowed_paths=["src/"],
+        spec_review=False,
+    )
+    specs_a.mark_ready(a_active.id)
+
+    # Beta: one still-paused boundary spec + one live spec
+    b_paused = specs_b.create_spec(
+        kind=SpecKind.FIX,
+        slug="beta-boundary-paused",
+        owner="bob",
+        allowed_paths=["pkg/"],
+    )
+    specs_b.mark_ready(b_paused.id)
+
+    with RuntimeStore(ctx_a.runtime_db) as st_a, RuntimeStore(ctx_b.runtime_db) as st_b:
+        st_a.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=a_archived.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{a_archived.id}",
+                target_branch="main",
+                autofix_round=2,
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason="Verification failed in alpha suite.\nDetailed traceback...",
+                started_at="2026-12-23T01:00:00Z",
+                updated_at="2026-12-23T01:05:00Z",
+            )
+        )
+        st_a.create_run(
+            RunRecord(
+                id="run-002",
+                spec_id=a_archived.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{a_archived.id}",
+                target_branch="main",
+                started_at="2026-12-23T02:00:00Z",
+                updated_at="2026-12-23T02:10:00Z",
+            )
+        )
+        st_a.create_run(
+            RunRecord(
+                id="run-003",
+                spec_id=a_active.id,
+                phase=RunPhase.VERIFYING,
+                branch_name=f"fc/{a_active.id}",
+                target_branch="main",
+                started_at="2026-12-23T05:00:00Z",
+                updated_at="2026-12-23T05:01:00Z",
+            )
+        )
+        st_b.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=b_paused.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{b_paused.id}",
+                target_branch="main",
+                needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                status_reason="Touched protected_paths without authorization: tests/test_b.py",
+                started_at="2026-12-23T03:00:00Z",
+                updated_at="2026-12-23T03:05:00Z",
+            )
+        )
+        st_b.create_run(
+            RunRecord(
+                id="run-002",
+                spec_id=b_paused.id,
+                phase=RunPhase.CODING,
+                branch_name=f"fc/{b_paused.id}",
+                target_branch="main",
+                started_at="2026-12-23T04:00:00Z",
+                updated_at="2026-12-23T04:01:00Z",
+            )
+        )
+
+    ws_app = create_app(ws)
+
+    async def _exercise_workspace_extensions() -> None:
+        transport = httpx.ASGITransport(app=ws_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. GET /api/specs lightweight projection across projects
+            slim = (
+                await client.get(
+                    "/api/specs",
+                    params={"include_body": "false", "include_archived": "false"},
+                )
+            ).json()
+            assert len(slim) == 2
+            assert all(not item["archived"] for item in slim)
+            assert all(item["body_markdown"] == "" for item in slim)
+            alpha_item = next(item for item in slim if item["project_id"] == "alpha")
+            assert alpha_item["unmet_dependencies"] == []
+            assert alpha_item["runs_count"] == 1
+            assert alpha_item["latest_run_started_at"] == "2026-12-23T05:00:00Z"
+
+            # Single-spec GET still returns full body even for archived spec
+            archived_detail = (
+                await client.get(f"/api/specs/{a_archived.id}", params={"project": "alpha"})
+            ).json()
+            assert archived_detail["archived"] is True
+            assert archived_detail["body_markdown"].strip() != ""
+            assert archived_detail["runs_count"] == 2
+
+            # 2. GET /api/runs?phase=live&limit=... across projects
+            live_all = (await client.get("/api/runs", params={"phase": "live"})).json()
+            assert [(r["project_id"], r["id"]) for r in live_all] == [
+                ("alpha", "run-003"),
+                ("beta", "run-002"),
+            ]
+
+            live_top1 = (await client.get("/api/runs", params={"phase": "live", "limit": 1})).json()
+            assert [(r["project_id"], r["id"]) for r in live_top1] == [("alpha", "run-003")]
+
+            # Reject unknown phase cleanly with 422
+            bad_phase = await client.get("/api/runs", params={"phase": "invalid_phase"})
+            assert bad_phase.status_code == 422
+
+            # 3. GET /api/harness across all projects + single project
+            h_all = (await client.get("/api/harness")).json()
+            t = h_all["telemetry"]
+            assert t["total_runs"] == 5
+            assert t["merged_runs"] == 1
+            assert t["active_runs"] == 2
+            assert t["needs_human_runs"] == 2
+            assert t["aborted_runs"] == 0
+            assert all(c["sample_title"] for c in h_all["clusters"])
+
+            alpha_conv = next(
+                s
+                for s in h_all["suggestions"]
+                if s["title"].startswith("[alpha]") and s["category"] == "convergence"
+            )
+            assert alpha_conv["resolved"] is True
+            assert alpha_conv["severity"] == "low"
+
+            beta_boundary = next(
+                s
+                for s in h_all["suggestions"]
+                if s["title"].startswith("[beta]") and s["category"] == "boundary"
+            )
+            assert beta_boundary["resolved"] is False
+
+            # Single-project ?project=alpha harness matches resolved status too
+            h_alpha = (await client.get("/api/harness", params={"project": "alpha"})).json()
+            assert h_alpha["telemetry"]["active_runs"] == 1
+            alpha_single_conv = next(
+                s for s in h_alpha["suggestions"] if s["category"] == "convergence"
+            )
+            assert alpha_single_conv["resolved"] is True
+
+    asyncio.run(_exercise_workspace_extensions())

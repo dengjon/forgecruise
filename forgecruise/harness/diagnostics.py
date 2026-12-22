@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from forgecruise.harness.telemetry import compute_telemetry
@@ -18,6 +19,20 @@ from forgecruise.models import (
     TelemetryReport,
 )
 
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _summarize_gate_title(reason: str, fallback: str, *, max_len: int = 120) -> str:
+    """Return a concise single-line title from the first non-empty sentence/line of `reason`."""
+    first_line = next((line.strip() for line in reason.splitlines() if line.strip()), "")
+    if not first_line:
+        first_line = fallback
+    first_sentence = _SENTENCE_BREAK_RE.split(first_line, maxsplit=1)[0].strip()
+    cleaned = " ".join(first_sentence.split()) or fallback
+    if len(cleaned) <= max_len:
+        return cleaned
+    return f"{cleaned[: max_len - 3].rstrip()}..."
+
 
 def cluster_failures(
     runs: list[RunRecord],
@@ -29,6 +44,7 @@ def cluster_failures(
     categories: dict[str, str] = {}
     specs_by_key: dict[str, set[str]] = defaultdict(set)
     samples: dict[str, str] = {}
+    sample_titles: dict[str, str] = {}
 
     for run in runs:
         if run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
@@ -36,14 +52,24 @@ def cluster_failures(
             counts[key] += 1
             categories[key] = "boundary"
             specs_by_key[key].add(run.spec_id)
-            samples.setdefault(key, run.status_reason or "Unauthorized path modification")
+            reason = run.status_reason or "Unauthorized path modification"
+            samples.setdefault(key, reason)
+            sample_titles.setdefault(
+                key,
+                _summarize_gate_title(reason, "Unauthorized path modification"),
+            )
         elif run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED:
             is_verify = "verification failed" in run.status_reason.lower()
             key = "gate:verify_exhausted" if is_verify else "gate:circuit_breaker_tripped"
             counts[key] += 1
             categories[key] = "verification" if is_verify else "convergence"
             specs_by_key[key].add(run.spec_id)
-            samples.setdefault(key, run.status_reason or "Autofix rounds exhausted")
+            reason = run.status_reason or "Autofix rounds exhausted"
+            samples.setdefault(key, reason)
+            sample_titles.setdefault(
+                key,
+                _summarize_gate_title(reason, "Autofix rounds exhausted"),
+            )
 
     for finding in findings:
         if not finding.severity.blocks_merge:
@@ -55,6 +81,7 @@ def cluster_failures(
         if parent_run is not None:
             specs_by_key[key].add(parent_run.spec_id)
         samples.setdefault(key, f"{finding.title}: {finding.detail}".strip(": "))
+        sample_titles.setdefault(key, " ".join(finding.title.split()) or finding.category)
 
     clusters = [
         FailureCluster(
@@ -62,6 +89,7 @@ def cluster_failures(
             category=categories[key],
             count=count,
             affected_specs=sorted(specs_by_key[key]),
+            sample_title=sample_titles[key],
             sample_reason=samples[key],
         )
         for key, count in counts.items()
@@ -76,9 +104,15 @@ def generate_suggestions(
     runs: list[RunRecord],
     lessons: list[Lesson],
     cli_project_flag: str = "",
+    resolved_spec_ids: set[str] | None = None,
 ) -> list[Suggestion]:
     """Produce deterministic read-only engineering improvement suggestions."""
     suggestions: list[Suggestion] = []
+    resolved_ids = (
+        {spec_id.strip().upper() for spec_id in resolved_spec_ids if spec_id.strip()}
+        if resolved_spec_ids
+        else set()
+    )
 
     def _add(
         *,
@@ -88,6 +122,7 @@ def generate_suggestions(
         evidence: str,
         action_hint: str,
         cli_command: str,
+        resolved: bool = False,
     ) -> None:
         idx = len(suggestions) + 1
         suggestions.append(
@@ -99,16 +134,36 @@ def generate_suggestions(
                 evidence=evidence,
                 action_hint=action_hint,
                 cli_command=cli_command,
+                resolved=resolved,
             )
         )
 
     for cluster in clusters:
+        all_resolved = bool(
+            resolved_ids
+            and cluster.affected_specs
+            and all(spec_id.strip().upper() in resolved_ids for spec_id in cluster.affected_specs)
+        )
+        unresolved_specs = [
+            spec_id
+            for spec_id in cluster.affected_specs
+            if spec_id.strip().upper() not in resolved_ids
+        ]
+        target_spec = (
+            unresolved_specs[0]
+            if unresolved_specs
+            else (cluster.affected_specs[0] if cluster.affected_specs else "<ID>")
+        )
+
         if cluster.cluster_key == "gate:path_boundary_violation":
-            target_spec = cluster.affected_specs[0] if cluster.affected_specs else "<ID>"
             _add(
                 category="boundary",
                 severity=(
-                    SuggestionSeverity.HIGH if cluster.count >= 2 else SuggestionSeverity.MEDIUM
+                    SuggestionSeverity.LOW
+                    if all_resolved
+                    else (
+                        SuggestionSeverity.HIGH if cluster.count >= 2 else SuggestionSeverity.MEDIUM
+                    )
                 ),
                 title="Tighten or authorize explicit path boundaries on paused Specs",
                 evidence=(
@@ -120,12 +175,12 @@ def generate_suggestions(
                     "files in authorized_protected_paths before retrying."
                 ),
                 cli_command=f"forgecruise spec show {target_spec}{cli_project_flag}",
+                resolved=all_resolved,
             )
         elif cluster.cluster_key in {"gate:verify_exhausted", "gate:circuit_breaker_tripped"}:
-            target_spec = cluster.affected_specs[0] if cluster.affected_specs else "<ID>"
             _add(
                 category="convergence",
-                severity=SuggestionSeverity.HIGH,
+                severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.HIGH,
                 title="Decompose stalled Specs or refine acceptance criteria",
                 evidence=(
                     f"{cluster.count} run(s) tripped circuit breaker "
@@ -136,11 +191,12 @@ def generate_suggestions(
                     "or add concrete acceptance constraints before retrying."
                 ),
                 cli_command=f"forgecruise run retry {target_spec}{cli_project_flag}",
+                resolved=all_resolved,
             )
         elif cluster.cluster_key.startswith("review:") and cluster.count >= 2:
             _add(
                 category="review_quality",
-                severity=SuggestionSeverity.MEDIUM,
+                severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
                 title=f"Codify recurring '{cluster.category}' review findings into a Lesson",
                 evidence=(
                     f"{cluster.count} blocking '{cluster.category}' finding(s) recorded across "
@@ -151,6 +207,7 @@ def generate_suggestions(
                     "avoid repeating this pattern on round 0."
                 ),
                 cli_command=f"forgecruise lesson distill{cli_project_flag}",
+                resolved=all_resolved,
             )
 
     distilled_sources = {lesson.source_run_id for lesson in lessons if lesson.source_run_id}
@@ -172,6 +229,7 @@ def generate_suggestions(
                 "after engineer review."
             ),
             cli_command=f"forgecruise lesson distill --run {sample_run.id}{cli_project_flag}",
+            resolved=False,
         )
 
     candidates = [lesson for lesson in lessons if lesson.status == LessonStatus.CANDIDATE]
@@ -213,6 +271,7 @@ def build_harness_snapshot(
     findings: list[ReviewFinding],
     lessons: list[Lesson],
     cli_project_flag: str = "",
+    resolved_spec_ids: set[str] | None = None,
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
     telemetry = compute_telemetry(runs, findings)
@@ -223,6 +282,7 @@ def build_harness_snapshot(
         runs=runs,
         lessons=lessons,
         cli_project_flag=cli_project_flag,
+        resolved_spec_ids=resolved_spec_ids,
     )
     return HarnessSnapshot(
         telemetry=telemetry,

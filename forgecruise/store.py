@@ -66,6 +66,18 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _pick_newer_iso(first: str | None, second: str | None) -> str | None:
+    if not first:
+        return second
+    if not second:
+        return first
+    first_dt = _parse_iso_utc(first)
+    second_dt = _parse_iso_utc(second)
+    if first_dt is not None and second_dt is not None:
+        return second if second_dt > first_dt else first
+    return second if second > first else first
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS specs_index (
     id TEXT PRIMARY KEY,
@@ -477,6 +489,35 @@ class RuntimeStore:
                         archived=excluded.archived,
                         body_markdown=excluded.body_markdown,
                         updated_at=excluded.updated_at
+                    WHERE
+                        specs_index.slug IS NOT excluded.slug
+                        OR specs_index.title IS NOT excluded.title
+                        OR specs_index.kind IS NOT excluded.kind
+                        OR specs_index.status IS NOT excluded.status
+                        OR specs_index.target_branch IS NOT excluded.target_branch
+                        OR specs_index.base_branch IS NOT excluded.base_branch
+                        OR specs_index.promote_from IS NOT excluded.promote_from
+                        OR specs_index.wait_for_branch_specs IS NOT excluded.wait_for_branch_specs
+                        OR specs_index.merge_strategy IS NOT excluded.merge_strategy
+                        OR specs_index.integration_review IS NOT excluded.integration_review
+                        OR specs_index.base_sync_strategy IS NOT excluded.base_sync_strategy
+                        OR specs_index.spec_review IS NOT excluded.spec_review
+                        OR specs_index.spec_approved IS NOT excluded.spec_approved
+                        OR specs_index.depends_on_json IS NOT excluded.depends_on_json
+                        OR specs_index.allowed_paths_json IS NOT excluded.allowed_paths_json
+                        OR specs_index.authorized_protected_paths_json
+                            IS NOT excluded.authorized_protected_paths_json
+                        OR specs_index.verify_cmd IS NOT excluded.verify_cmd
+                        OR specs_index.owner IS NOT excluded.owner
+                        OR specs_index.reviewers_json IS NOT excluded.reviewers_json
+                        OR specs_index.dispatch_mode IS NOT excluded.dispatch_mode
+                        OR specs_index.coding_timeout_sec IS NOT excluded.coding_timeout_sec
+                        OR specs_index.review_timeout_sec IS NOT excluded.review_timeout_sec
+                        OR specs_index.max_coding_continuations
+                            IS NOT excluded.max_coding_continuations
+                        OR specs_index.file_path IS NOT excluded.file_path
+                        OR specs_index.archived IS NOT excluded.archived
+                        OR specs_index.body_markdown IS NOT excluded.body_markdown
                     """,
                     (
                         spec.id,
@@ -751,8 +792,11 @@ class RuntimeStore:
         *,
         spec_id: str | None = None,
         phases: list[RunPhase] | None = None,
+        limit: int | None = None,
     ) -> list[RunRecord]:
-        """List runs ordered newest-first, optionally filtered by `spec_id` or `phases`."""
+        """List runs newest-first, optionally filtered by `spec_id`, `phases`, or `limit`."""
+        if limit is not None and limit <= 0:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         if spec_id is not None:
@@ -764,14 +808,18 @@ class RuntimeStore:
             params.extend(phase.value for phase in phases)
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM runs {where} ORDER BY rowid DESC"
+        limit_clause = ""
+        if limit is not None:
+            limit_clause = " LIMIT ?"
+            params.append(int(limit))
+        sql = f"SELECT * FROM runs {where} ORDER BY rowid DESC{limit_clause}"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_run(row) for row in rows]
 
     def get_latest_run_for_spec(self, spec_id: str) -> RunRecord | None:
         """Return the most recent `RunRecord` for `spec_id`, or None."""
-        runs = self.list_runs(spec_id=spec_id)
+        runs = self.list_runs(spec_id=spec_id, limit=1)
         return runs[0] if runs else None
 
     def add_step(self, step: TimelineStep) -> TimelineStep:
@@ -971,12 +1019,44 @@ class RuntimeStore:
         cli_project_flag: str = "",
         default_branch: str | None = None,
         handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
+        include_body: bool = True,
     ) -> list[SpecView]:
         """Join `specs` with dependency edges, local runs, and remote `fc/state` envelopes."""
+        if not specs:
+            return []
+
         envelope_map: dict[str, HandoffEnvelope] = {}
         if handoff_envelopes:
             for key, env in handoff_envelopes.items():
                 envelope_map[key.strip().upper()] = env
+
+        latest_runs_by_spec: dict[str, RunRecord] = {}
+        run_counts_by_spec: dict[str, int] = {}
+        spec_updated_by_id: dict[str, str] = {}
+        with self._lock:
+            run_rows = self._conn.execute(
+                """
+                SELECT r.*, agg.runs_count
+                FROM (
+                    SELECT
+                        UPPER(spec_id) AS spec_key,
+                        COUNT(*) AS runs_count,
+                        MAX(rowid) AS latest_rowid
+                    FROM runs
+                    GROUP BY UPPER(spec_id)
+                ) AS agg
+                JOIN runs AS r ON r.rowid = agg.latest_rowid
+                """
+            ).fetchall()
+            spec_ts_rows = self._conn.execute("SELECT id, updated_at FROM specs_index").fetchall()
+
+        for row in run_rows:
+            run = self._row_to_run(row)
+            spec_key = run.spec_id.strip().upper()
+            latest_runs_by_spec[spec_key] = run
+            run_counts_by_spec[spec_key] = int(row["runs_count"])
+        for ts_row in spec_ts_rows:
+            spec_updated_by_id[str(ts_row["id"]).strip().upper()] = str(ts_row["updated_at"])
 
         by_id = {spec.id: spec for spec in specs}
         dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
@@ -1045,7 +1125,9 @@ class RuntimeStore:
 
         views: list[SpecView] = []
         for spec in specs:
-            latest_run = self.get_latest_run_for_spec(spec.id)
+            spec_key = spec.id.strip().upper()
+            latest_run = latest_runs_by_spec.get(spec_key)
+            runs_count = run_counts_by_spec.get(spec_key, 0)
             unmet = [
                 dep_id
                 for dep_id in spec.depends_on
@@ -1170,8 +1252,16 @@ class RuntimeStore:
             elif effective_status == SpecStatus.READY and not unmet:
                 suggested_cli = f"forgecruise run once --spec {spec.id}{cli_project_flag}"
 
+            effective_updated_at = spec_updated_by_id.get(spec_key)
+            if latest_run is not None:
+                effective_updated_at = _pick_newer_iso(effective_updated_at, latest_run.updated_at)
+            if use_handoff and envelope is not None:
+                effective_updated_at = _pick_newer_iso(effective_updated_at, envelope.updated_at)
+
             base_payload = spec.model_dump()
             base_payload["status"] = effective_status
+            if not include_body:
+                base_payload["body_markdown"] = ""
             views.append(
                 SpecView(
                     **base_payload,
@@ -1185,6 +1275,9 @@ class RuntimeStore:
                     autofix_round=autofix_round,
                     pr_number=pr_number,
                     pr_url=pr_url,
+                    updated_at=effective_updated_at,
+                    runs_count=runs_count,
+                    latest_run_started_at=latest_run.started_at if latest_run else None,
                     branch_member_ids=branch_member_ids,
                     branch_merged_count=branch_merged_count,
                     branch_total_count=branch_total_count,
