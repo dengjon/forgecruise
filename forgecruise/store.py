@@ -29,6 +29,7 @@ from forgecruise.models import (
     RunDetail,
     RunPhase,
     RunRecord,
+    RunStage,
     RuntimeEvent,
     SpecContract,
     SpecKind,
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     spec_id TEXT NOT NULL,
     phase TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'full',
     branch_name TEXT NOT NULL,
     target_branch TEXT NOT NULL,
     worktree_path TEXT,
@@ -112,6 +114,10 @@ CREATE TABLE IF NOT EXISTS runs (
     needs_human_gate TEXT,
     status_reason TEXT NOT NULL DEFAULT '',
     suggested_cli TEXT,
+    executor_host TEXT,
+    ade_provider TEXT,
+    ade_workspace_ref TEXT,
+    coding_session_ref TEXT,
     lessons_used_json TEXT NOT NULL DEFAULT '[]',
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     coding_ms INTEGER NOT NULL DEFAULT 0,
@@ -191,6 +197,16 @@ CREATE TABLE IF NOT EXISTS local_prs (
     comments_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_commit_statuses (
+    sha TEXT NOT NULL,
+    context TEXT NOT NULL,
+    state TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    target_url TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (sha, context)
 );
 """
 
@@ -278,6 +294,18 @@ class RuntimeStore:
                     "ALTER TABLE review_findings ADD COLUMN "
                     "disposition_reason TEXT NOT NULL DEFAULT ''"
                 )
+            run_rows = self._conn.execute("PRAGMA table_info(runs)").fetchall()
+            existing_run_cols = {str(row["name"]) for row in run_rows}
+            if "stage" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN stage TEXT NOT NULL DEFAULT 'full'")
+            if "executor_host" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN executor_host TEXT")
+            if "ade_provider" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_provider TEXT")
+            if "ade_workspace_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_workspace_ref TEXT")
+            if "coding_session_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN coding_session_ref TEXT")
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -521,23 +549,25 @@ class RuntimeStore:
             self._conn.execute(
                 """
                 INSERT INTO runs (
-                    id, spec_id, phase, branch_name, target_branch,
+                    id, spec_id, phase, stage, branch_name, target_branch,
                     worktree_path, base_sha, head_sha,
                     autofix_round, max_autofix_rounds,
                     pr_number, pr_url, pr_approved, merge_sha,
                     needs_human_gate, status_reason, suggested_cli,
+                    executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
                     lessons_used_json, changed_files_json,
                     coding_ms, review_ms, autofix_ms, verify_ms,
                     started_at, updated_at, finished_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
                     run.id,
                     run.spec_id,
                     run.phase.value,
+                    run.stage.value,
                     run.branch_name,
                     run.target_branch,
                     run.worktree_path,
@@ -552,6 +582,10 @@ class RuntimeStore:
                     run.needs_human_gate.value if run.needs_human_gate else None,
                     run.status_reason,
                     run.suggested_cli,
+                    run.executor_host,
+                    run.ade_provider,
+                    run.ade_workspace_ref,
+                    run.coding_session_ref,
                     json.dumps(run.lessons_used),
                     json.dumps(run.changed_files),
                     run.coding_ms,
@@ -573,6 +607,7 @@ class RuntimeStore:
                 """
                 UPDATE runs SET
                     phase=?,
+                    stage=?,
                     branch_name=?,
                     target_branch=?,
                     worktree_path=?,
@@ -587,6 +622,10 @@ class RuntimeStore:
                     needs_human_gate=?,
                     status_reason=?,
                     suggested_cli=?,
+                    executor_host=?,
+                    ade_provider=?,
+                    ade_workspace_ref=?,
+                    coding_session_ref=?,
                     lessons_used_json=?,
                     changed_files_json=?,
                     coding_ms=?,
@@ -599,6 +638,7 @@ class RuntimeStore:
                 """,
                 (
                     updated.phase.value,
+                    updated.stage.value,
                     updated.branch_name,
                     updated.target_branch,
                     updated.worktree_path,
@@ -613,6 +653,10 @@ class RuntimeStore:
                     updated.needs_human_gate.value if updated.needs_human_gate else None,
                     updated.status_reason,
                     updated.suggested_cli,
+                    updated.executor_host,
+                    updated.ade_provider,
+                    updated.ade_workspace_ref,
+                    updated.coding_session_ref,
                     json.dumps(updated.lessons_used),
                     json.dumps(updated.changed_files),
                     updated.coding_ms,
@@ -629,10 +673,12 @@ class RuntimeStore:
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> RunRecord:
         gate_raw = row["needs_human_gate"]
+        stage_raw = row["stage"]
         return RunRecord(
             id=row["id"],
             spec_id=row["spec_id"],
             phase=RunPhase(row["phase"]),
+            stage=RunStage(stage_raw) if stage_raw else RunStage.FULL,
             branch_name=row["branch_name"],
             target_branch=row["target_branch"],
             worktree_path=row["worktree_path"],
@@ -647,6 +693,10 @@ class RuntimeStore:
             needs_human_gate=NeedsHumanGate(gate_raw) if gate_raw else None,
             status_reason=row["status_reason"],
             suggested_cli=row["suggested_cli"],
+            executor_host=row["executor_host"],
+            ade_provider=row["ade_provider"],
+            ade_workspace_ref=row["ade_workspace_ref"],
+            coding_session_ref=row["coding_session_ref"],
             lessons_used=json.loads(row["lessons_used_json"]),
             changed_files=json.loads(row["changed_files_json"]),
             coding_ms=int(row["coding_ms"]),
@@ -1418,3 +1468,73 @@ class RuntimeStore:
         if row is None:
             raise KeyError(f"Local PR #{pr_number} not found")
         return self._row_to_pr(row)
+
+    def list_open_local_prs(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open offline Pull Requests whose branch starts with `branch_prefix`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM local_prs WHERE state = ? ORDER BY number ASC",
+                (PullRequestState.OPEN.value,),
+            ).fetchall()
+        prs = [self._row_to_pr(row) for row in rows]
+        if branch_prefix:
+            prs = [pr for pr in prs if pr.branch_name.startswith(branch_prefix)]
+        return prs
+
+    def set_local_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Persist or update a local commit status keyed by `(sha, context)`."""
+        clean_sha = sha.strip()
+        clean_context = context.strip()
+        clean_state = state.strip().lower()
+        if not clean_sha:
+            raise ValueError("Commit SHA cannot be empty")
+        if not clean_context:
+            raise ValueError("Commit status context cannot be empty")
+        if not clean_state:
+            raise ValueError("Commit status state cannot be empty")
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO local_commit_statuses (
+                    sha, context, state, description, target_url, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha, context) DO UPDATE SET
+                    state=excluded.state,
+                    description=excluded.description,
+                    target_url=excluded.target_url,
+                    updated_at=excluded.updated_at
+                """,
+                (clean_sha, clean_context, clean_state, description, target_url, now),
+            )
+
+    def list_local_commit_statuses(self, sha: str | None = None) -> list[dict[str, Any]]:
+        """List recorded local commit statuses, optionally filtered by commit `sha`."""
+        with self._lock:
+            if sha is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM local_commit_statuses WHERE sha = ? ORDER BY context ASC",
+                    (sha.strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM local_commit_statuses ORDER BY sha ASC, context ASC"
+                ).fetchall()
+        return [
+            {
+                "sha": str(row["sha"]),
+                "context": str(row["context"]),
+                "state": str(row["state"]),
+                "description": str(row["description"]),
+                "target_url": row["target_url"],
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]

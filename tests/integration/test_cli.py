@@ -678,3 +678,95 @@ def test_cli_integration_branch_retarget_promote_list_and_show(
     assert show_child.exit_code == 0, show_child.stdout
     assert "Base Branch: `main`" in show_child.stdout
     assert "Promotion Spec: PROMOTE-001" in show_child.stdout
+
+
+def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    from forgecruise.cli.main import (
+        _build_engine,
+        _build_host,
+        _build_runner,
+        _build_sandbox,
+    )
+    from forgecruise.config import ReviewPolicyConfig, resolve_workspace
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.hosts.github import GitHubCLIAdapter
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.runners.mock import MockRunner
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    repo = git_repo_factory(tmp_path / "factory-cli-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="factory-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.CODEX,
+            ),
+        ),
+    )
+    ctx = resolve_workspace(repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+
+    # 1. Direct factory checks
+    sandbox = _build_sandbox(ctx)
+    assert isinstance(sandbox, GitWorktreeSandbox)
+    assert sandbox.repo_root == ctx.target_repo
+
+    assert isinstance(_build_runner(RunnerKind.MOCK), MockRunner)
+    assert isinstance(_build_runner(RunnerKind.CODEX), CodexRunner)
+    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, antigravity_model="Gemini Neon (Medium)")
+    assert isinstance(agy_runner, AntigravityRunner)
+    assert agy_runner.model == "Gemini Neon (Medium)"
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        assert isinstance(_build_host(ctx, store), LocalGitAdapter)
+
+        gh_ctx = ctx.model_copy(
+            update={"config": ctx.config.model_copy(update={"host": HostKind.GITHUB})}
+        )
+        assert isinstance(_build_host(gh_ctx, store), GitHubCLIAdapter)
+
+        unsupported_ctx = ctx.model_copy(
+            update={"config": ctx.config.model_copy(update={"host": HostKind.GITLAB})}
+        )
+        with pytest.raises(GitHostError, match="not yet implemented"):
+            _build_host(unsupported_ctx, store)
+
+        # 2. _build_engine preserves explicit skeptic_verifier_runner wiring
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.sandbox, GitWorktreeSandbox)
+        assert isinstance(engine.runner, MockRunner)
+        assert isinstance(engine.host, LocalGitAdapter)
+        assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
+
+        # 3. Antigravity primary + skeptic_verifier_antigravity_model without explicit runner
+        agy_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "runner": RunnerKind.ANTIGRAVITY,
+                        "antigravity_model": "Gemini Neon (High)",
+                        "review_policy": ReviewPolicyConfig(
+                            skeptic_verifier_runner=None,
+                            skeptic_verifier_antigravity_model="Gemini Neon (Low)",
+                        ),
+                    }
+                )
+            }
+        )
+        agy_engine = _build_engine(agy_ctx, spec_store, lesson_store, store)
+        assert isinstance(agy_engine.runner, AntigravityRunner)
+        assert agy_engine.runner.model == "Gemini Neon (High)"
+        assert isinstance(agy_engine.skeptic_verifier_runner, AntigravityRunner)
+        assert agy_engine.skeptic_verifier_runner.model == "Gemini Neon (Low)"

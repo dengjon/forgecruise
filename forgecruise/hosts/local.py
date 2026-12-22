@@ -134,6 +134,33 @@ class LocalGitAdapter:
         mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
         return pr.model_copy(update={"mergeable": mergeable})
 
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open local Pull Requests matching `branch_prefix` with live mergeability."""
+        prs = self.store.list_open_local_prs(branch_prefix=branch_prefix)
+        return [
+            pr.model_copy(
+                update={"mergeable": self._is_mergeable(pr.target_branch, pr.branch_name)}
+            )
+            for pr in prs
+        ]
+
+    def set_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Persist a local commit status in SQLite WAL."""
+        self.store.set_local_commit_status(
+            sha=sha,
+            state=state,
+            context=context,
+            description=description,
+            target_url=target_url,
+        )
+
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Append a comment to the local Pull Request record."""
         self.store.append_local_pr_comment(pr_number=pr_number, body=body)

@@ -48,6 +48,14 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[Path, str]:
         """Create or reset an isolated worktree branched from `target_branch`."""
 
+    def checkout_existing_branch(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Check out an existing remote/local branch into a clean worktree."""
+
+    def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
+        """Compute merge-base SHA against `origin/<target_branch>` or `<target_branch>`."""
+
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
     ) -> tuple[Path, str, str]:
@@ -99,6 +107,28 @@ class WorkspaceSandbox(Protocol):
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
 
+    def report_worktree_status(
+        self,
+        worktree_path: Path,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        """Optional non-fatal lifecycle projection hook for ADE-backed sandboxes."""
+
+    def attach_worktree_reference(
+        self,
+        worktree_path: Path,
+        *,
+        url: str,
+        kind: str = "pull_request",
+    ) -> None:
+        """Optional non-fatal PR/MR URL attachment hook for ADE-backed sandboxes."""
+
+    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Return optional ADE metadata (`ade_provider`, `ade_workspace_ref`, etc.)."""
+
 
 @runtime_checkable
 class AgentRunner(Protocol):
@@ -134,6 +164,19 @@ class GitHostAdapter(Protocol):
         self, *, branch_name: str, pr_number: int | None = None
     ) -> PullRequestInfo | None:
         """Fetch current PR state, human approval status, and CI check rollup."""
+
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open Pull Requests whose head branch starts with `branch_prefix`."""
+
+    def set_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Publish a platform-agnostic commit status (`pending`/`success`/`failure`/`error`)."""
 
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Publish a structured review or verification comment on the PR."""

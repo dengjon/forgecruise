@@ -284,6 +284,54 @@ class GitWorktreeSandbox:
         )
         return worktree_path, base_sha
 
+    def checkout_existing_branch(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Check out an existing remote/local branch into a clean worktree."""
+        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+        # Validate target_branch before creating a worktree so errors do not leak worktrees
+        self._resolve_target_sha(target_branch)
+        branch_sha = self._resolve_target_sha(branch_name)
+        worktree_path = self.worktrees_root / spec_id.strip().upper()
+
+        if worktree_path.exists():
+            self.cleanup_worktree(worktree_path)
+
+        self._run_git(["worktree", "prune"], check=False)
+        local_proc = self._run_git(
+            ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
+            check=False,
+        )
+        if local_proc.returncode == 0 and local_proc.stdout.strip() == branch_sha:
+            self._run_git(["worktree", "add", str(worktree_path), branch_name], check=True)
+        else:
+            self._run_git(
+                ["worktree", "add", "-B", branch_name, str(worktree_path), branch_sha],
+                check=True,
+            )
+
+        merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
+        return worktree_path, merge_base_sha
+
+    def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
+        """Compute merge-base against `origin/<target_branch>` or `<target_branch>`."""
+        target_sha: str | None = None
+        for ref in (f"refs/remotes/origin/{target_branch}", f"refs/heads/{target_branch}"):
+            proc = self._run_git(["rev-parse", "--verify", ref], cwd=worktree_path, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                target_sha = proc.stdout.strip()
+                break
+        if target_sha is None:
+            raise WorkspaceError(
+                f"Target branch {target_branch!r} does not exist for worktree {worktree_path}"
+            )
+        head_sha = self.get_head_sha(worktree_path)
+        return self._run_git(
+            ["merge-base", target_sha, head_sha],
+            cwd=worktree_path,
+            check=True,
+        ).stdout.strip()
+
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
     ) -> tuple[Path, str, str]:
@@ -657,3 +705,29 @@ class GitWorktreeSandbox:
             if proc.returncode != 0 and worktree_path.exists():
                 shutil.rmtree(worktree_path, ignore_errors=True)
         self._run_git(["worktree", "prune"], check=False)
+
+    def report_worktree_status(
+        self,
+        worktree_path: Path,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        """No-op lifecycle projection hook for plain Git worktrees."""
+        _ = (worktree_path, status, comment, needs_attention)
+
+    def attach_worktree_reference(
+        self,
+        worktree_path: Path,
+        *,
+        url: str,
+        kind: str = "pull_request",
+    ) -> None:
+        """No-op PR/MR reference URL attachment hook for plain Git worktrees."""
+        _ = (worktree_path, url, kind)
+
+    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Return empty ADE metadata mapping for plain Git worktrees."""
+        _ = worktree_path
+        return {}
