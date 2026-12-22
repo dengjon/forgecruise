@@ -770,3 +770,137 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         assert agy_engine.runner.model == "Gemini Neon (High)"
         assert isinstance(agy_engine.skeptic_verifier_runner, AntigravityRunner)
         assert agy_engine.skeptic_verifier_runner.model == "Gemini Neon (Low)"
+
+        # 4. _build_engine wires converge_runner, timeouts, GitStateChannel, ControlPlaneSyncer
+        from forgecruise.config import HandoffMode
+        from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+
+        hybrid_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "runner": RunnerKind.ANTIGRAVITY,
+                        "antigravity_model": "Gemini Neon (Medium)",
+                        "converge_runner": RunnerKind.CODEX,
+                        "coding_timeout_sec": 2400,
+                        "review_timeout_sec": 1200,
+                        "handoff_mode": HandoffMode.GIT_STATE,
+                    }
+                )
+            }
+        )
+        hybrid_engine = _build_engine(hybrid_ctx, spec_store, lesson_store, store)
+        assert isinstance(hybrid_engine.runner, AntigravityRunner)
+        assert hybrid_engine.runner.coding_timeout_sec == 2400
+        assert hybrid_engine.runner.review_timeout_sec == 1200
+        assert isinstance(hybrid_engine.converge_runner, CodexRunner)
+        assert hybrid_engine.converge_runner.coding_timeout_sec == 2400
+        assert hybrid_engine.converge_runner.review_timeout_sec == 1200
+        assert isinstance(hybrid_engine.handoff_channel, GitStateChannel)
+        assert isinstance(hybrid_engine.control_plane_syncer, ControlPlaneSyncer)
+
+
+def test_cli_run_once_and_daemon_role_and_owner_routing(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    repo = git_repo_factory(tmp_path / "role-cli-repo")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/cli-role"],
+        cwd=repo,
+        check=True,
+    )
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    # Create two specs: one local owned by alice, one shared owned by bob
+    s_alice = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "alice-local",
+                "--target-branch",
+                "feat/cli-role",
+                "--owner",
+                "alice",
+                "--dispatch-mode",
+                "local",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s_bob = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "bob-shared",
+                "--target-branch",
+                "feat/cli-role",
+                "--owner",
+                "bob",
+                "--dispatch-mode",
+                "shared",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    assert cli_runner.invoke(app, ["spec", "ready", s_alice, *p_args, "--json"]).exit_code == 0
+    assert cli_runner.invoke(app, ["spec", "ready", s_bob, *p_args, "--json"]).exit_code == 0
+
+    # 1. `run once --role dispatch --owner me` with FORGECRUISE_OWNER=alice runs only s_alice
+    monkeypatch.setenv(ENV_OWNER, "alice")
+    disp_res = cli_runner.invoke(
+        app,
+        ["run", "once", "--role", "dispatch", "--owner", "me", *p_args, "--json"],
+    )
+    assert disp_res.exit_code == 0, disp_res.stdout
+    disp_data = json.loads(disp_res.stdout)
+    assert disp_data["role"] == "dispatch"
+    assert disp_data["owner"] == "alice"
+    assert [r["spec_id"] for r in disp_data["executed_runs"]] == [s_alice]
+    assert disp_data["executed_runs"][0]["stage"] == "dispatch"
+
+    # 2. `run once --role converge --owner alice` converges & merges s_alice
+    conv_res = cli_runner.invoke(
+        app,
+        ["run", "once", "--role", "converge", "--owner", "alice", *p_args, "--json"],
+    )
+    assert conv_res.exit_code == 0, conv_res.stdout
+    conv_data = json.loads(conv_res.stdout)
+    assert [r["spec_id"] for r in conv_data["executed_runs"]] == [s_alice]
+    assert conv_data["executed_runs"][0]["phase"] == "merged"
+
+    # 3. `run daemon --role all --owner bob --max-cycles 1` executes & merges s_bob
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--role",
+            "all",
+            "--owner",
+            "bob",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    daemon_data = json.loads(daemon_res.stdout)
+    assert daemon_data["ok"] is True
+    assert daemon_data["cycles"] == 1
+    assert daemon_data["executed_runs"] == 1
