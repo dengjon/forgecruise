@@ -1,29 +1,35 @@
 # Overview & First Principles
 
-ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engine designed around a clear division of responsibility: **engineers define intent, architectural boundaries, and merge sign-off; autonomous agents handle isolated coding, independent review, bounded repair, and deterministic verification.**
+ForgeCruise is a self-hosted, multi-host autonomous software engineering engine (supporting GitHub, GitLab, and Bitbucket Cloud & Server) designed around a clear division of responsibility: **engineers define intent, architectural boundaries, and merge sign-off; autonomous agents handle isolated coding, independent review, bounded repair, and deterministic verification.**
 
 ## Core Mental Model
 
 1. **One Unified Spec Contract (`1 Spec = 1 Isolated Git Worktree = 1 Pull Request`)**
-   Every unit of engineering work—whether a new capability (`feat`), defect repair (`fix`), structural cleanup (`refactor`), or optimization (`perf`)—is expressed in one unified Markdown + YAML file at `specs/active/<ID>-<slug>/spec.md`. Multi-step initiatives compose naturally through Git branches (`target_branch`) and explicit upstream edges (`depends_on`).
+   Every unit of engineering work—whether a new capability (`feat`), defect repair (`fix`), structural cleanup (`refactor`), or optimization (`perf`)—is expressed in one unified Markdown + YAML file at `specs/active/<ID>-<slug>/spec.md`. Multi-step initiatives compose naturally through Git branches (`target_branch`, `base_branch`), explicit upstream edges (`depends_on`), and **Promotion Specs** (`promote_from`) that consolidate an integration branch into `main` or `release/*`.
 2. **Minimal, High-Leverage Human-in-the-Loop (`Needs You`)**
    Routine changes on feature branches run end-to-end without manual babysitting. ForgeCruise pauses for an engineer only at four high-leverage decision points:
    - `spec_review_required`: Upfront contract sign-off before spending tokens on high-impact changes.
    - `path_boundary_violation`: Worktree diff touched unauthorized `protected_paths` or escaped `allowed_paths`.
    - `circuit_breaker_tripped`: Review findings or verification failures remained unresolved after `max_autofix_rounds` (default `2`), or a real Git merge conflict occurred.
    - `awaiting_pr_approval`: All verification checks and independent review passed on a protected branch (`main`, `master`, `release/*`), awaiting final human Pull Request approval.
-3. **Single Mutation Surface & Read-Only Precision Web Console**
-   Every state mutation happens through Git files, `forgecruise` CLI commands, or native GitHub Pull Requests. The FastAPI HTTP layer (`/api/*`) exposes `GET` and Server-Sent Events (`/api/events`) endpoints exclusively, eliminating dual-write drift, authentication form complexity, and stale browser state conflicts.
+3. **Single Mutation Surface & Read-Only Multi-Project Team Console**
+   Every state mutation happens through Git files, `forgecruise` CLI commands, or native Pull Requests / Merge Requests. The FastAPI HTTP layer (`/api/*`) exposes strictly read-only `GET` endpoints (including `GET /api/projects` and `?project=` / `?owner=` filters) and Server-Sent Events (`/api/events`), eliminating dual-write drift, authentication form complexity, and stale browser state conflicts.
 4. **Harness Advisor & Epistemically Isolated Lessons**
    ForgeCruise captures structured stage timings and failure clusters, generates read-only advisory suggestions, and curates Git-tracked lessons (`specs/lessons/*.yaml`) injected exclusively into Coding and Auto-Fix prompts—never into Independent Code Review.
+
+## Three Collaboration Modes (Solo, Shared-Host, Hybrid Split-Stage)
+
+- **Solo Mode**: One workstation runs `worker_role: all` against a single repository or local multi-project workspace.
+- **Shared-Host Mode**: One team server runs `WorkspaceDaemon` (`forgecruise run daemon --all-projects`) and the workspace-level read-only console (`forgecruise serve`) across all registered GitHub, GitLab, and Bitbucket projects with per-project isolated SQLite WAL stores and worktrees.
+- **Hybrid Split-Stage Mode (Dual Loops)**: Engineer laptops execute the fast **Dispatch** inner loop (`--role dispatch --owner me`) and coordinate with a shared **Converge** server (`--role converge --all-projects`) through platform-agnostic `fc/state` orphan-branch handoff envelopes (`handoff_mode: git_state`). Both active laptop runs and pre-PR Dispatch failures surface immediately in the Team Console's `Needs You` banner.
 
 ## Deliberate System Boundaries
 
 ForgeCruise intentionally omits heavyweight distributed machinery that adds operational friction without improving code quality:
 
 - **Flat Python package (`forgecruise/`)**: Direct `1:1` mapping between repository paths and `import forgecruise.*`.
-- **Single-writer local orchestrator**: SQLite in WAL mode with deterministic startup recovery of interrupted runs instead of distributed lease fencing.
-- **In-place isolated worktree verification**: Path guards and `verify_cmd` run directly inside the task's isolated `git worktree` with hooks disabled and sensitive environment variables scrubbed, rather than replaying patch files into a second worktree.
-- **Official CLI integration**: Thin typed adapters over `gh pr` and `codex exec --json` alongside zero-token offline `LocalGitAdapter` and `MockRunner` implementations.
+- **Per-project single-writer SQLite WAL + Git `fc/state` handoff**: Deterministic local crash recovery and optimistic Git push claims instead of external databases or message brokers.
+- **In-place isolated worktree verification & progress-aware timeouts**: Path guards and `verify_cmd` run directly inside the task's isolated `git worktree` with hooks disabled and sensitive environment variables scrubbed. Long coding runs honor configurable `coding_timeout_sec` (default `1800s`), `review_timeout_sec` (default `900s`), and `max_coding_continuations` (default `2`), resuming only when git diff progress is observed.
+- **Extensible Port Hooks & Multi-Host Adapters**: Thin typed adapters over GitHub (`gh`), GitLab REST, Bitbucket Cloud/Server REST, and offline `LocalGitAdapter`, plus reserved `WorkspaceSandbox` / `AgentRunner` port metadata (`session_ref`, `ade_provider`, `ade_workspace_ref`, `report_worktree_status`) for optional external ADE integrations.
 
 Continue to [Unified Spec Workflow & Human Gates](workflow.md) for the complete contract lifecycle.

@@ -2,11 +2,16 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Clock,
+  Cpu,
   ExternalLink,
   FileCode2,
+  FolderGit2,
   GitBranch,
   GitMerge,
+  Laptop,
+  Server,
   ShieldCheck,
+  User,
   X,
 } from "lucide-react";
 import type { SpecView } from "../api/client";
@@ -15,6 +20,7 @@ import { StatusBadge } from "./StatusBadge";
 
 interface SpecDrawerProps {
   spec: SpecView | null;
+  showProjectBadge?: boolean;
   onClose: () => void;
   onSelectSpec: (specId: string) => void;
   onOpenRun: (runId: string) => void;
@@ -22,11 +28,21 @@ interface SpecDrawerProps {
 
 export function SpecDrawer({
   spec,
+  showProjectBadge = false,
   onClose,
   onSelectSpec,
   onOpenRun,
 }: SpecDrawerProps) {
   if (!spec) return null;
+
+  const handoffStage = spec.handoff_stage ?? spec.handoff?.stage ?? null;
+  const executorHost = spec.executor_host ?? spec.handoff?.executor_host ?? null;
+  const errorExcerpt =
+    spec.dispatch_error_excerpt ?? spec.handoff?.error_excerpt ?? null;
+  const adeProvider = spec.handoff?.ade_provider ?? null;
+  const adeWorkspaceRef = spec.handoff?.ade_workspace_ref ?? null;
+  const adeSessionRef = spec.handoff?.ade_session_ref ?? null;
+  const hasAdeContext = Boolean(adeProvider || adeWorkspaceRef || adeSessionRef);
 
   return (
     <div
@@ -43,11 +59,33 @@ export function SpecDrawer({
         <div className="fc-hairline-b flex items-start justify-between gap-3 pb-4">
           <div className="min-w-0">
             <div className="mb-1.5 flex flex-wrap items-center gap-2">
+              {(showProjectBadge || spec.project_id) && spec.project_id ? (
+                <span className="fc-pill fc-pill-neutral fc-mono">
+                  <FolderGit2 className="h-3 w-3 opacity-70" />
+                  {spec.project_id}
+                </span>
+              ) : null}
               <span className="fc-mono text-sm font-semibold">{spec.id}</span>
               <StatusBadge value={spec.kind} variant="kind" />
               <StatusBadge value={spec.status} variant="status" />
+              {spec.owner ? (
+                <span className="fc-pill fc-pill-neutral fc-mono">
+                  <User className="h-3 w-3 opacity-70" />@{spec.owner}
+                </span>
+              ) : null}
               {spec.active_gate ? (
                 <StatusBadge value={spec.active_gate} variant="gate" />
+              ) : null}
+              {handoffStage === "dispatch" || handoffStage === "handoff" ? (
+                <span className="fc-pill fc-pill-blue fc-mono">
+                  <Laptop className="h-3 w-3" />
+                  {executorHost ? `Local Dispatch · ${executorHost}` : "Local Dispatch"}
+                </span>
+              ) : handoffStage === "converge" ? (
+                <span className="fc-pill fc-pill-accent fc-mono">
+                  <Server className="h-3 w-3" />
+                  {executorHost ? `Shared Converge · ${executorHost}` : "Shared Converge"}
+                </span>
               ) : null}
               {spec.status === "merged" && !spec.landed_on_default_branch ? (
                 <span className="fc-pill fc-pill-amber">
@@ -70,8 +108,8 @@ export function SpecDrawer({
           </button>
         </div>
 
-        {/* Human Gate / Suggested CLI Callout */}
-        {(spec.active_gate || spec.suggested_cli) && (
+        {/* Human Gate / Remote Dispatch Failure / Suggested CLI Callout */}
+        {(spec.active_gate || spec.suggested_cli || errorExcerpt) && (
           <div className="mt-4 space-y-2 rounded-md border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] p-3">
             {spec.active_gate ? (
               <div className="text-xs font-medium text-[var(--fc-amber)]">
@@ -82,8 +120,40 @@ export function SpecDrawer({
                 Next CLI action
               </div>
             )}
+            {executorHost ? (
+              <div className="fc-mono text-[11px] text-[var(--fc-text-secondary)]">
+                Executor host: {executorHost}
+              </div>
+            ) : null}
+            {errorExcerpt ? (
+              <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">
+                {errorExcerpt}
+              </pre>
+            ) : null}
             {spec.suggested_cli ? (
               <CopyCommand command={spec.suggested_cli} />
+            ) : null}
+          </div>
+        )}
+
+        {/* Optional Read-Only ADE Context Badges */}
+        {hasAdeContext && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            {adeProvider ? (
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                <Cpu className="h-3 w-3 opacity-70" />
+                ADE: {adeProvider}
+              </span>
+            ) : null}
+            {adeWorkspaceRef ? (
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                ws: {adeWorkspaceRef}
+              </span>
+            ) : null}
+            {adeSessionRef ? (
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                session: {adeSessionRef}
+              </span>
             ) : null}
           </div>
         )}

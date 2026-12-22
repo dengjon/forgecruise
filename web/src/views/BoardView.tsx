@@ -3,10 +3,15 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Clock,
+  Cpu,
+  FolderGit2,
   GitBranch,
   GitMerge,
   GitPullRequest,
+  Laptop,
   Search,
+  Server,
+  User,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { SpecView } from "../api/client";
@@ -15,8 +20,9 @@ import { StatusBadge } from "../components/StatusBadge";
 
 interface BoardViewProps {
   specs: SpecView[];
-  onSelectSpec: (specId: string) => void;
-  onOpenRun: (runId: string) => void;
+  showProjectBadge?: boolean;
+  onSelectSpec: (specId: string, projectId?: string | null) => void;
+  onOpenRun: (runId: string, projectId?: string | null) => void;
 }
 
 interface LaneDefinition {
@@ -65,7 +71,70 @@ const LANES: LaneDefinition[] = [
   },
 ];
 
-export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
+function renderStageBadge(spec: SpecView) {
+  const stage = spec.handoff_stage ?? spec.handoff?.stage ?? null;
+  const host = spec.executor_host ?? spec.handoff?.executor_host ?? null;
+
+  if (stage === "dispatch" || stage === "handoff") {
+    const label = host ? `Local Dispatch · ${host}` : "Local Dispatch";
+    const isFailed = spec.handoff_state === "needs_human" || spec.active_gate != null;
+    return (
+      <span
+        className={`fc-pill fc-mono ${isFailed ? "fc-pill-rose" : "fc-pill-blue"}`}
+      >
+        <Laptop className="h-3 w-3" />
+        {label}
+      </span>
+    );
+  }
+  if (stage === "converge") {
+    const label = host ? `Shared Converge · ${host}` : "Shared Converge";
+    return (
+      <span className="fc-pill fc-pill-accent fc-mono">
+        <Server className="h-3 w-3" />
+        {label}
+      </span>
+    );
+  }
+  return null;
+}
+
+function renderAdeBadges(spec: SpecView) {
+  const handoff = spec.handoff;
+  if (!handoff) return null;
+  const provider = handoff.ade_provider;
+  const workspaceRef = handoff.ade_workspace_ref;
+  const sessionRef = handoff.ade_session_ref;
+  if (!provider && !workspaceRef && !sessionRef) return null;
+
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {provider ? (
+        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+          <Cpu className="h-2.5 w-2.5" />
+          ADE: {provider}
+        </span>
+      ) : null}
+      {workspaceRef ? (
+        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+          ws: {workspaceRef}
+        </span>
+      ) : null}
+      {sessionRef ? (
+        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+          session: {sessionRef}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+export function BoardView({
+  specs,
+  showProjectBadge = false,
+  onSelectSpec,
+  onOpenRun,
+}: BoardViewProps) {
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [branchFilter, setBranchFilter] = useState<string>("all");
   const [query, setQuery] = useState<string>("");
@@ -106,7 +175,10 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
         spec.id.toLowerCase().includes(q) ||
         spec.title.toLowerCase().includes(q) ||
         spec.target_branch.toLowerCase().includes(q) ||
-        (spec.promote_from?.toLowerCase().includes(q) ?? false)
+        (spec.promote_from?.toLowerCase().includes(q) ?? false) ||
+        (spec.project_id?.toLowerCase().includes(q) ?? false) ||
+        (spec.owner?.toLowerCase().includes(q) ?? false) ||
+        (spec.executor_host?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [specs, kindFilter, branchFilter, query]);
@@ -139,9 +211,11 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
               const isDanger =
                 item.active_gate === "path_boundary_violation" ||
                 item.active_gate === "circuit_breaker_tripped";
+              const errorExcerpt =
+                item.dispatch_error_excerpt ?? item.handoff?.error_excerpt ?? null;
               return (
                 <div
-                  key={item.id}
+                  key={`${item.project_id ?? "default"}:${item.id}`}
                   className="fc-card flex flex-col justify-between gap-2.5 p-3.5"
                   style={{
                     borderLeftWidth: "3px",
@@ -153,9 +227,15 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {showProjectBadge && item.project_id ? (
+                          <span className="fc-pill fc-pill-neutral fc-mono">
+                            <FolderGit2 className="h-3 w-3 opacity-70" />
+                            {item.project_id}
+                          </span>
+                        ) : null}
                         <button
                           type="button"
-                          onClick={() => onSelectSpec(item.id)}
+                          onClick={() => onSelectSpec(item.id, item.project_id)}
                           className="fc-mono cursor-pointer border-0 bg-transparent p-0 text-xs font-semibold text-[var(--fc-text)] underline-offset-2 hover:underline"
                         >
                           {item.id}
@@ -163,11 +243,17 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                         {item.active_gate ? (
                           <StatusBadge value={item.active_gate} variant="gate" />
                         ) : null}
+                        {renderStageBadge(item)}
+                        {item.owner ? (
+                          <span className="fc-pill fc-pill-neutral fc-mono">
+                            <User className="h-3 w-3 opacity-70" />@{item.owner}
+                          </span>
+                        ) : null}
                       </div>
                       {item.latest_run_id ? (
                         <button
                           type="button"
-                          onClick={() => onOpenRun(item.latest_run_id!)}
+                          onClick={() => onOpenRun(item.latest_run_id!, item.project_id)}
                           className="fc-btn !px-2 !py-0.5 fc-mono !text-[11px]"
                         >
                           {item.latest_run_id}
@@ -180,6 +266,12 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                         {item.gate_reason}
                       </div>
                     ) : null}
+                    {errorExcerpt ? (
+                      <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">
+                        {errorExcerpt}
+                      </pre>
+                    ) : null}
+                    {renderAdeBadges(item)}
                   </div>
 
                   {item.suggested_cli ? (
@@ -242,9 +334,9 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Filter specs by ID, title, or branch..."
+              placeholder="Filter specs by ID, title, project, owner..."
               aria-label="Search specs"
-              className="w-60 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
+              className="w-64 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
             />
           </div>
         </div>
@@ -286,14 +378,21 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                 ) : (
                   laneSpecs.map((spec) => (
                     <article
-                      key={spec.id}
-                      onClick={() => onSelectSpec(spec.id)}
+                      key={`${spec.project_id ?? "default"}:${spec.id}`}
+                      onClick={() => onSelectSpec(spec.id, spec.project_id)}
                       className="fc-card fc-card-interactive space-y-2 p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="fc-mono text-xs font-semibold">
-                          {spec.id}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {showProjectBadge && spec.project_id ? (
+                            <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                              {spec.project_id}
+                            </span>
+                          ) : null}
+                          <span className="fc-mono text-xs font-semibold">
+                            {spec.id}
+                          </span>
+                        </div>
                         <div className="flex items-center gap-1">
                           <StatusBadge value={spec.kind} variant="kind" />
                           {spec.latest_run_phase && spec.status === "active" ? (
@@ -307,6 +406,20 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                       <div className="text-xs font-medium leading-snug">
                         {spec.title}
                       </div>
+
+                      {/* Stage / Owner / ADE Metadata */}
+                      {(spec.owner || spec.handoff_stage || spec.handoff?.stage) && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {spec.owner ? (
+                            <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                              @{spec.owner}
+                            </span>
+                          ) : null}
+                          {renderStageBadge(spec)}
+                        </div>
+                      )}
+
+                      {renderAdeBadges(spec)}
 
                       {spec.promote_from ? (
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -370,7 +483,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                               aria-label={`Open upstream dependency ${depId}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onSelectSpec(depId);
+                                onSelectSpec(depId, spec.project_id);
                               }}
                               className="fc-btn !px-1.5 !py-0.5 fc-mono !text-[10px]"
                               title={`Depends on ${depId}`}
@@ -386,7 +499,7 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                               aria-label={`Open downstream dependent ${childId}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onSelectSpec(childId);
+                                onSelectSpec(childId, spec.project_id);
                               }}
                               className="fc-btn !px-1.5 !py-0.5 fc-mono !text-[10px]"
                               title={`Blocks ${childId}`}

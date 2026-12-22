@@ -57,8 +57,16 @@ protected_paths:
   - .forgecruise/
 max_concurrent_runs: 2
 max_autofix_rounds: 2
+coding_timeout_sec: 1800
+review_timeout_sec: 900
+max_coding_continuations: 2
 runner: antigravity                 # mock | codex | antigravity
-host: github                        # local | github
+host: github                        # local | github | gitlab | bitbucket
+worker_role: all                    # all | dispatch | converge
+handoff_mode: git_state             # none | git_state
+handoff_branch: fc/state
+pr_creation_mode: local_bot         # local_bot | shared_bot
+default_dispatch_mode: any          # local | shared | any
 github_app:
   app_id: 123456
   installation_id: 789012
@@ -73,6 +81,33 @@ repo_url: https://github.com/org/my-service.git
 default_branch: main
 setup_cmd: "python3 -m venv $FORGECRUISE_STATE_DIR/venv && $FORGECRUISE_STATE_DIR/venv/bin/pip install -e '.[dev]'"
 default_verify_cmd: "$FORGECRUISE_STATE_DIR/venv/bin/pytest -q"
+```
+
+### Multi-Host Auth (`host_auth`) for GitLab & Bitbucket
+
+Projects targeting GitLab or Bitbucket (Cloud or Data Center / Server) configure `host` and `host_auth` in `workspace.yaml` or `projects/<id>/config.yaml` (keeping bot tokens and human approval tokens strictly separated):
+
+```yaml
+# Example GitLab project config
+project_name: payments-api
+repo_url: https://gitlab.example.com/platform/payments-api.git
+host: gitlab
+host_auth:
+  provider: gitlab
+  api_base_url: https://gitlab.example.com/api/v4
+  token_env: FORGECRUISE_GITLAB_TOKEN
+  human_token_env: FORGECRUISE_GITLAB_HUMAN_TOKEN
+
+# Example Bitbucket Server / Data Center project config
+# host: bitbucket
+# host_auth:
+#   provider: bitbucket
+#   flavor: server                    # cloud | server
+#   api_base_url: https://bitbucket.example.com
+#   project_key: PLAT
+#   repo_slug: core-engine
+#   token_env: FORGECRUISE_BITBUCKET_TOKEN
+#   human_token_env: FORGECRUISE_BITBUCKET_HUMAN_TOKEN
 ```
 
 ### Resolution Precedence & Auto-Discovery
@@ -118,11 +153,27 @@ host: local           # local | github
 | `setup_cmd` | `null` | Optional language-agnostic shell command run by `project sync` or initial managed clone. |
 | `default_verify_cmd` | `"pytest -q"` | Shell command run by the control plane during `verifying` when `spec.verify_cmd` is `null`. |
 | `prepend_worktree_pythonpath` | `false` | Prepend active worktree path to `PYTHONPATH` during `verify_cmd` (essential for Python self-hosting). |
-| `max_concurrent_runs` | `2` | Maximum simultaneous active runs dispatched per orchestration tick. |
+| `max_concurrent_runs` | `2` | Maximum simultaneous active runs dispatched per orchestration tick (also caps global concurrency in `WorkspaceDaemon`). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
+| `coding_timeout_sec` | `1800` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
+| `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
+| `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, or `antigravity`. |
-| `host` | `"local"` | Pull Request backend: `local` (offline Git two-tree squash merge) or `github` (`gh pr`). |
+| `host` | `"local"` | Pull Request backend: `local`, `github`, `gitlab`, or `bitbucket`. |
+| `host_auth` | `null` | Structured auth settings for GitLab / Bitbucket (`provider`, `flavor`, `api_base_url`, `token_env`, `token_file`, `human_token_env`). |
+| `worker_role` | `"all"` | Stage ownership: `all`, `dispatch` (local inner loop), or `converge` (shared outer loop); env: `FORGECRUISE_WORKER_ROLE`. |
+| `handoff_mode` | `"none"` | Cross-machine coordination transport: `none` or `git_state` (`fc/state` orphan branch); env: `FORGECRUISE_HANDOFF_MODE`. |
+| `handoff_branch` | `"fc/state"` | Orphan branch used by `GitStateChannel` to persist handoff envelopes. |
+| `pr_creation_mode` | `"local_bot"` | Whether PRs are opened during local Dispatch (`local_bot`) or by the shared server (`shared_bot`). |
+| `default_dispatch_mode` | `"any"` | Default Spec routing preference (`local`, `shared`, or `any`). |
+| `dispatch_verify_cmd` | `null` | Optional fast verification command used during local Dispatch rounds. |
+| `converge_verify_cmd` | `null` | Optional thorough verification command used during shared Converge rounds. |
+| `converge_runner` | `null` | Optional dedicated runner override for shared Converge review/autofix. |
+| `default_merge_strategy` | `"squash"` | Default merge strategy (`squash`, `merge`, `rebase`) for standard Specs. |
+| `default_promotion_merge_strategy` | `"merge"` | Default merge strategy for Promotion Specs (`promote_from`). |
+| `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
+| `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 
 ---
 
@@ -158,24 +209,35 @@ forgecruise bot verify [--path .] [--project <id>] [--json]
 
 > All `spec`, `run`, `pr`, `harness`, `lesson`, `bot`, and `serve` commands accept `--project <id>` (`-p`) when operating inside a multi-project workspace. Execution commands (`run`, `pr`, `project sync`, `doctor`, `serve`) also accept `--repo <dir>` to override the target repository path.
 
-### Spec Contract Authoring & Entry Gates
+### Spec Contract Authoring, Integration Branches & Entry Gates
 
 ```bash
-forgecruise spec list [--path .] [--json]
+forgecruise spec list [--owner <handle|me>] [--target-branch <branch>] [--path .] [--json]
 forgecruise spec show <ID> [--path .] [--json]
 forgecruise spec new <feat|fix|refactor|perf> <slug> \
-  [--title "..."] [--target-branch main] [--depends-on FIX-001] \
-  [--allowed-path forgecruise/api/] [--spec-review/--no-spec-review] [--json]
+  [--title "..."] [--target-branch main] [--base-branch main] [--depends-on FIX-001] \
+  [--allowed-path forgecruise/api/] [--owner <handle|me>] [--reviewer <handle>] \
+  [--dispatch-mode local|shared|any] [--spec-review/--no-spec-review] [--json]
+forgecruise spec retarget <ID...> --target-branch <branch> [--base-branch main] [--path .] [--json]
+forgecruise spec promote <source-branch> --into <target-branch> \
+  [--merge-strategy squash|merge|rebase] [--base-sync trial_merge|merge_base|none] \
+  [--integration-review/--no-integration-review] [--ready] [--path .] [--json]
 forgecruise spec check <ID> [--path .] [--json]
 forgecruise spec ready <ID> [--path .] [--json]
 forgecruise spec approve <ID> [--path .] [--json]
 ```
 
-### Autonomous Execution & Recovery
+### Autonomous Execution, Multi-Project Daemon & Recovery
 
 ```bash
-forgecruise run once [--spec <ID>] [--path .] [--json]
-forgecruise run daemon [--interval 5] [--max-cycles 10] [--path .] [--json]
+# Single-project or single-repo execution
+forgecruise run once [--spec <ID>] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+
+# Multi-project shared-host or laptop daemon across all registered projects in workspace.yaml
+forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+
 forgecruise run status [--path .] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
@@ -202,8 +264,13 @@ forgecruise lesson archive <LES-ID> [--path .] [--json]
 ### Read-Only Web Engineering Console Server
 
 ```bash
-# Serve current repository
+# Serve single-repo or single-project (`-p <id>`)
 forgecruise serve --host 127.0.0.1 --port 8787
+forgecruise serve --path /path/to/engineering-specs -p my-service --port 8787
+
+# Serve multi-project Team Console across all projects in workspace.yaml (read-only GET + SSE)
+# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Board, Runs, Harness
+forgecruise serve --path /path/to/engineering-specs --host 0.0.0.0 --port 8787
 
 # Spin up an isolated temporary repository pre-populated across all states
 forgecruise serve --demo-workspace --port 8787

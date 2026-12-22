@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -935,3 +937,270 @@ def test_multi_project_dual_loop_and_host_auth_layer_precedence(tmp_path: Path) 
     assert ctx_gl.config.host_auth.flavor is None
     assert ctx_gl.config.host_auth.project_key is None
     assert ctx_gl.config.host_auth.namespace == "eng"
+
+
+def test_workspace_daemon_orchestration_concurrency_error_isolation_and_precheck(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    from forgecruise.workspace_daemon import WorkspaceDaemon, build_project_engine
+
+    repo_a = git_repo_factory(tmp_path / "repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "repo-beta")
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    for repo in (repo_a, repo_b):
+        subprocess.run([*git_cmd, "branch", "feat/work"], cwd=repo, check=True, capture_output=True)
+
+    ws = tmp_path / "team-workspace"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=1,
+        ),
+    )
+
+    for proj_id, target_repo, owner in (
+        ("alpha", repo_a, "alice"),
+        ("beta", repo_b, "bob"),
+    ):
+        proj_dir = ws / "projects" / proj_id
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": f"{proj_id}-svc",
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
+                    "max_concurrent_runs": 2,
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        spec_store.ensure_dirs()
+        s = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-task",
+            target_branch="feat/work",
+            owner=owner,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(s.id)
+
+    # 1. Side-effect-free inspect_pending_work aggregates across projects with project_id attached
+    daemon = WorkspaceDaemon(ws, ensure_repos=False)
+    pending_all = daemon.inspect_pending_work()
+    assert len(pending_all) == 2
+    assert {item["project_id"] for item in pending_all} == {"alpha", "beta"}
+
+    pending_alice = daemon.inspect_pending_work(owner_filter="alice")
+    assert len(pending_alice) == 1
+    assert pending_alice[0]["project_id"] == "alpha"
+
+    # Verify inspect_pending_work did not execute any runs
+    for proj_id in ("alpha", "beta"):
+        ctx = load_workspace_project_context(ws, proj_id)
+        with RuntimeStore(ctx.runtime_db) as st:
+            assert st.list_runs() == []
+
+    # 2. Global concurrency cap (workspace.max_concurrent_runs=1) limits cycle 1 to 1 run total
+    cycle1 = daemon.tick()
+    assert cycle1.errors == {}
+    assert len(cycle1.executed_runs) == 1
+    assert cycle1.executed_runs[0].project_id == "alpha"
+    assert cycle1.executed_runs[0].phase == RunPhase.MERGED
+
+    # Cycle 2 picks up beta's remaining ready spec in its isolated RuntimeStore
+    cycle2 = daemon.tick(start_index=1)
+    assert cycle2.errors == {}
+    assert len(cycle2.executed_runs) == 1
+    assert cycle2.executed_runs[0].project_id == "beta"
+    assert cycle2.executed_runs[0].phase == RunPhase.MERGED
+
+    # 3. Per-project error isolation: failing alpha never stalls beta in the same cycle
+    ctx_b = load_workspace_project_context(ws, "beta")
+    spec_store_b = FilesystemSpecStore(ctx_b.specs_root, repo_root=ctx_b.control_root)
+    s_b2 = spec_store_b.create_spec(
+        kind=SpecKind.FIX,
+        slug="beta-after-alpha-boom",
+        target_branch="feat/work",
+        owner="bob",
+        allowed_paths=["app/"],
+    )
+    spec_store_b.mark_ready(s_b2.id)
+
+    def _failing_alpha_factory(
+        ctx: object,
+        spec_store: FilesystemSpecStore,
+        lesson_store: object,
+        store: RuntimeStore,
+        *,
+        ensure_repo: bool = False,
+    ) -> WorkflowEngine:
+        from forgecruise.config import WorkspaceContext as _WsCtx
+        from forgecruise.harness.lessons import FilesystemLessonStore as _LessonStore
+
+        assert isinstance(ctx, _WsCtx)
+        assert isinstance(lesson_store, _LessonStore)
+        if ctx.project_id == "alpha":
+            raise RuntimeError("Simulated transient failure in alpha")
+        return build_project_engine(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)
+
+    isolated_daemon = WorkspaceDaemon(ws, engine_factory=_failing_alpha_factory, ensure_repos=False)
+    res_iso = isolated_daemon.tick()
+    assert "alpha" in res_iso.errors
+    assert "Simulated transient failure in alpha" in res_iso.errors["alpha"]
+    assert "beta" not in res_iso.errors
+    assert len(res_iso.executed_runs) == 1
+    assert res_iso.executed_runs[0].project_id == "beta"
+    assert res_iso.executed_runs[0].spec_id == s_b2.id
+    assert res_iso.executed_runs[0].phase == RunPhase.MERGED
+
+
+def test_workspace_daemon_syncs_control_plane_once_per_cycle_in_git_state_mode(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    ws = tmp_path / "git-state-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            handoff_mode=HandoffMode.GIT_STATE,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    for proj_id in ("alpha", "beta"):
+        repo = git_repo_factory(tmp_path / f"repo-{proj_id}")
+        proj_dir = ws / "projects" / proj_id
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(repo),
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).ensure_dirs()
+
+    sync_calls = {"specs": 0, "state_pull": 0}
+
+    def _fake_sync_specs(self: ControlPlaneSyncer) -> None:
+        sync_calls["specs"] += 1
+
+    def _fake_pull(self: GitStateChannel) -> None:
+        sync_calls["state_pull"] += 1
+
+    monkeypatch.setattr(ControlPlaneSyncer, "sync_specs_branch", _fake_sync_specs)
+    monkeypatch.setattr(GitStateChannel, "pull", _fake_pull)
+
+    daemon = WorkspaceDaemon(ws, ensure_repos=False)
+    res = daemon.tick()
+    assert res.control_plane_synced is True
+    assert res.control_plane_error is None
+    assert sync_calls == {"specs": 1, "state_pull": 1}
+
+
+def test_workspace_daemon_respects_global_cap_when_project_already_has_active_runs(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """When global cap is exhausted and proj_active > 0, no new slot-consuming runs may start."""
+    from forgecruise.models import RunRecord, RunStage
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    repo_a = git_repo_factory(tmp_path / "cap-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "cap-repo-beta")
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    for repo in (repo_a, repo_b):
+        subprocess.run([*git_cmd, "branch", "feat/work"], cwd=repo, check=True, capture_output=True)
+
+    ws = tmp_path / "cap-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    for proj_id, target_repo in (("alpha", repo_a), ("beta", repo_b)):
+        proj_dir = ws / "projects" / proj_id
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
+                    "max_concurrent_runs": 2,
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        spec_store.ensure_dirs()
+
+        # Seed one already-active run in each project (total_active == 2 == ws max_concurrent_runs)
+        active_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-inflight",
+            target_branch="feat/work",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(active_spec.id)
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.sync_specs(spec_store.list_specs(include_archived=True))
+            st.create_run(
+                RunRecord(
+                    id=f"run-{proj_id}-active",
+                    spec_id=active_spec.id,
+                    phase=RunPhase.CODING,
+                    stage=RunStage.FULL,
+                    branch_name=f"fc/{active_spec.id.lower()}",
+                    target_branch="feat/work",
+                )
+            )
+
+        # Add a second ready spec per project (proj_available == 1, but remaining_global_slots == 0)
+        queued_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-queued",
+            target_branch="feat/work",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(queued_spec.id)
+
+    daemon = WorkspaceDaemon(ws, ensure_repos=False)
+    res = daemon.tick()
+    assert res.errors == {}
+    assert res.executed_runs == []
+
+    # Confirm neither project started its queued spec while global slots are full
+    for proj_id in ("alpha", "beta"):
+        ctx = load_workspace_project_context(ws, proj_id)
+        with RuntimeStore(ctx.runtime_db) as st:
+            assert [r.id for r in st.list_runs()] == [f"run-{proj_id}-active"]

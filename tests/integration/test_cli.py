@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import stat
 import sys
 from collections.abc import Callable
@@ -1249,3 +1250,270 @@ def test_cli_github_token_provider_scoped_to_github_host_only() -> None:
         host_auth=HostAuthConfig(provider="bitbucket", flavor="server", token_env="BB_BOT"),
     )
     assert _build_github_token_provider(bb_cfg) is None
+
+
+def test_cli_all_projects_run_once_daemon_and_workspace_serve(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.models import SpecKind
+    from forgecruise.specs import FilesystemSpecStore
+
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    repo_a = git_repo_factory(tmp_path / "cli-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "cli-repo-beta")
+    for r in (repo_a, repo_b):
+        subprocess.run([*git_cmd, "branch", "feat/dev"], cwd=r, check=True, capture_output=True)
+
+    ws = tmp_path / "cli-multi-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    for proj_id, target_repo, owner in (("alpha", repo_a, "alice"), ("beta", repo_b, "bob")):
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        st = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        st.ensure_dirs()
+        spec = st.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-fix",
+            target_branch="feat/dev",
+            owner=owner,
+            allowed_paths=["app/"],
+        )
+        st.mark_ready(spec.id)
+
+    # 1. Single-project `run once` at workspace root without `-p` still fails with exit code 2
+    no_proj = cli_runner.invoke(app, ["run", "once", "--path", str(ws), "--json"])
+    assert no_proj.exit_code == 2
+    assert "no project was selected" in json.loads(no_proj.stdout)["error"].lower()
+
+    # 2. Mutually exclusive `--all-projects --project alpha` fails cleanly with exit code 2
+    conflict = cli_runner.invoke(
+        app, ["run", "once", "--all-projects", "-p", "alpha", "--path", str(ws), "--json"]
+    )
+    assert conflict.exit_code == 2
+
+    # 3. `run once --all-projects --owner alice` executes only alpha's spec
+    once_alice = cli_runner.invoke(
+        app,
+        ["run", "once", "--all-projects", "--owner", "alice", "--path", str(ws), "--json"],
+    )
+    assert once_alice.exit_code == 0, once_alice.stdout
+    alice_data = json.loads(once_alice.stdout)
+    assert alice_data["ok"] is True
+    assert alice_data["all_projects"] is True
+    assert len(alice_data["executed_runs"]) == 1
+    assert alice_data["executed_runs"][0]["project_id"] == "alpha"
+    assert alice_data["executed_runs"][0]["phase"] == "merged"
+
+    # 4. `run daemon --all-projects --max-cycles 1` executes beta's remaining spec
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    daemon_data = json.loads(daemon_res.stdout)
+    assert daemon_data["ok"] is True
+    assert daemon_data["all_projects"] is True
+    assert daemon_data["cycles"] == 1
+    assert daemon_data["executed_runs"] == 1
+
+    # 5. `serve` at workspace root mounts workspace app; `-p` mounts single project
+    captured_apps: list[Any] = []
+
+    def _fake_uvicorn_run(fastapi_app: Any, **_kwargs: Any) -> None:
+        captured_apps.append(fastapi_app)
+
+    monkeypatch.setattr(sys.modules["forgecruise.cli.main"].uvicorn, "run", _fake_uvicorn_run)
+
+    serve_ws = cli_runner.invoke(app, ["serve", "--path", str(ws)])
+    assert serve_ws.exit_code == 0, serve_ws.stdout
+    assert len(captured_apps) == 1
+    assert captured_apps[0].state.workspace_root == ws.resolve()
+
+    serve_single = cli_runner.invoke(app, ["serve", "--path", str(ws), "-p", "alpha"])
+    assert serve_single.exit_code == 0, serve_single.stdout
+    assert len(captured_apps) == 2
+    assert captured_apps[1].state.workspace_context.project_id == "alpha"
+
+
+def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting `--role` on `run daemon --all-projects` preserves local/project/env role layers."""
+    import yaml
+    from forgecruise.config import (
+        ENV_WORKER_ROLE,
+        WorkerRole,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    repo_a = git_repo_factory(tmp_path / "role-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "role-repo-beta")
+    ws = tmp_path / "role-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            worker_role=WorkerRole.ALL,
+        ),
+    )
+
+    for proj_id, target_repo in (("alpha", repo_a), ("beta", repo_b)):
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).ensure_dirs()
+
+    (ws / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "worker_role": "dispatch",
+                "projects": {"beta": {"worker_role": "converge"}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    observed_roles: list[tuple[str, WorkerRole]] = []
+    seen_tick_arg: list[Any] = []
+    orig_tick = WorkspaceDaemon.tick
+
+    def _spy_tick(self: WorkspaceDaemon, **kwargs: Any) -> Any:
+        seen_tick_arg.append(kwargs.get("worker_role"))
+        return orig_tick(self, **kwargs)
+
+    orig_build_engine = sys.modules["forgecruise.cli.main"]._build_engine
+
+    def _spy_build_engine(
+        ctx: Any,
+        spec_store: Any,
+        lesson_store: Any,
+        store: Any,
+        *,
+        ensure_repo: bool = False,
+    ) -> Any:
+        engine = orig_build_engine(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)
+        orig_engine_tick = engine.tick
+
+        def _capture_engine_tick(**kwargs: Any) -> Any:
+            observed_roles.append((ctx.project_id, kwargs["worker_role"]))
+            return orig_engine_tick(**kwargs)
+
+        engine.tick = _capture_engine_tick
+        return engine
+
+    monkeypatch.setattr(WorkspaceDaemon, "tick", _spy_tick)
+    monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "_build_engine", _spy_build_engine)
+    monkeypatch.delenv(ENV_WORKER_ROLE, raising=False)
+
+    # 1. Without --role: local.yaml global (dispatch) and per-project (beta=converge) are preserved
+    res_local = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+        ],
+    )
+    assert res_local.exit_code == 0, res_local.stdout
+    assert "role=dispatch" in res_local.stdout
+    assert seen_tick_arg == [None]
+    assert dict(observed_roles) == {
+        "alpha": WorkerRole.DISPATCH,
+        "beta": WorkerRole.CONVERGE,
+    }
+
+    # 2. With FORGECRUISE_WORKER_ROLE env override: banner and projects reflect env override
+    observed_roles.clear()
+    seen_tick_arg.clear()
+    monkeypatch.setenv(ENV_WORKER_ROLE, "converge")
+
+    res_env = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+        ],
+    )
+    assert res_env.exit_code == 0, res_env.stdout
+    assert "role=converge" in res_env.stdout
+    assert seen_tick_arg == [None]
+    assert dict(observed_roles) == {
+        "alpha": WorkerRole.CONVERGE,
+        "beta": WorkerRole.CONVERGE,
+    }
