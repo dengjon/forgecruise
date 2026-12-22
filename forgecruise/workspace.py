@@ -131,12 +131,18 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out))
 
 
+def _normalize_repo_rel_path(raw: str) -> str:
+    """Normalize a repo-relative path without stripping leading dots on dotfiles/dotdirs."""
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
 def match_repo_path_rule(rel_path: str, rule: str) -> bool:
     """Return True if `rel_path` matches directory prefix, exact path, or glob `rule`."""
-    norm_path = rel_path.strip().replace("\\", "/").lstrip("./")
-    norm_rule = rule.strip().replace("\\", "/")
-    while norm_rule.startswith("./"):
-        norm_rule = norm_rule[2:]
+    norm_path = _normalize_repo_rel_path(rel_path)
+    norm_rule = _normalize_repo_rel_path(rule)
     if not norm_path or not norm_rule:
         return False
 
@@ -158,7 +164,11 @@ def evaluate_path_boundaries(
 ) -> PathBoundaryCheck:
     """Deterministically check changed files against `protected_paths` and `allowed_paths`."""
     deduped = sorted(
-        {item.strip().replace("\\", "/").lstrip("./") for item in changed_files if item.strip()}
+        {
+            norm
+            for item in changed_files
+            if item.strip() and (norm := _normalize_repo_rel_path(item))
+        }
     )
     unauthorized_protected: list[str] = []
     outside_allowed: list[str] = []
