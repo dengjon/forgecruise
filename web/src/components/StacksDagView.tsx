@@ -29,6 +29,7 @@ interface StacksDagViewProps {
 
 interface DagStack {
   key: string;
+  projectId: string | null;
   title: string;
   targetBranch: string;
   isPromotionStack: boolean;
@@ -46,30 +47,69 @@ const BUCKET_RANK: Record<string, number> = {
   pending_promotion: 4,
 };
 
+function projectScopeOf(projectId?: string | null): string {
+  return projectId ?? "default";
+}
+
+function stackMapKey(
+  projectId: string | null | undefined,
+  branch: string,
+): string {
+  return `${projectScopeOf(projectId)}\0${branch}`;
+}
+
 function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
-  const promoByBranch = new Map<string, SpecView>();
-  const stackBranches = new Set<string>();
+  interface StackEntry {
+    projectScope: string;
+    projectId: string | null;
+    branch: string;
+  }
+
+  const promoByStackKey = new Map<string, SpecView>();
+  const stackEntries = new Map<string, StackEntry>();
 
   for (const spec of specs) {
+    const projectId = spec.project_id ?? null;
+    const projectScope = projectScopeOf(projectId);
     if (spec.promote_from) {
-      promoByBranch.set(spec.promote_from, spec);
-      stackBranches.add(spec.promote_from);
+      const mapKey = stackMapKey(projectId, spec.promote_from);
+      promoByStackKey.set(mapKey, spec);
+      if (!stackEntries.has(mapKey)) {
+        stackEntries.set(mapKey, {
+          projectScope,
+          projectId,
+          branch: spec.promote_from,
+        });
+      }
     } else if (spec.target_branch && spec.target_branch !== defaultBranch) {
-      stackBranches.add(spec.target_branch);
+      const mapKey = stackMapKey(projectId, spec.target_branch);
+      if (!stackEntries.has(mapKey)) {
+        stackEntries.set(mapKey, {
+          projectScope,
+          projectId,
+          branch: spec.target_branch,
+        });
+      }
     }
   }
 
   const assignedKeys = new Set<string>();
   const stacks: DagStack[] = [];
 
-  for (const branch of Array.from(stackBranches).sort((a, b) =>
-    a.localeCompare(b),
-  )) {
-    const promo = promoByBranch.get(branch) ?? null;
+  const sortedEntries = Array.from(stackEntries.entries()).sort(([, a], [, b]) => {
+    const branchDiff = a.branch.localeCompare(b.branch);
+    if (branchDiff !== 0) return branchDiff;
+    return a.projectScope.localeCompare(b.projectScope);
+  });
+
+  for (const [mapKey, entry] of sortedEntries) {
+    const promo = promoByStackKey.get(mapKey) ?? null;
     const members = specs.filter(
       (s) =>
-        s.target_branch === branch ||
-        (promo != null && specKey(s) === specKey(promo)),
+        projectScopeOf(s.project_id) === entry.projectScope &&
+        ((!s.promote_from && s.target_branch === entry.branch) ||
+          s.promote_from === entry.branch ||
+          (promo != null && specKey(s) === specKey(promo))),
     );
     if (members.length === 0) continue;
 
@@ -86,8 +126,9 @@ function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
       : nonPromoMembers.length;
 
     stacks.push({
-      key: `stack:${branch}`,
-      title: branch,
+      key: `stack:${entry.projectScope}:${entry.branch}`,
+      projectId: entry.projectId,
+      title: entry.branch,
       targetBranch: promo?.target_branch ?? defaultBranch,
       isPromotionStack: true,
       promotionSpec: promo,
@@ -101,6 +142,7 @@ function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
   if (standalone.length > 0) {
     stacks.push({
       key: "stack:__standalone__",
+      projectId: null,
       title: `Standalone (${defaultBranch})`,
       targetBranch: defaultBranch,
       isPromotionStack: false,
@@ -115,60 +157,69 @@ function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
 }
 
 function computeTopologicalColumns(stackSpecs: SpecView[]): SpecView[][] {
-  const byId = new Map<string, SpecView>();
+  const byKey = new Map<string, SpecView>();
   for (const spec of stackSpecs) {
-    byId.set(spec.id, spec);
+    byKey.set(specKey(spec), spec);
   }
 
   const memo = new Map<string, number>();
 
-  const depthOf = (id: string, visiting: Set<string>): number => {
-    const cached = memo.get(id);
+  const depthOf = (key: string, visiting: Set<string>): number => {
+    const cached = memo.get(key);
     if (cached !== undefined) return cached;
-    if (visiting.has(id)) return 0; // cycle guard
+    if (visiting.has(key)) return 0; // cycle guard
 
-    const spec = byId.get(id);
+    const spec = byKey.get(key);
     if (!spec) return 0;
 
-    visiting.add(id);
+    visiting.add(key);
     const parents = new Set<string>();
+    const specProjectScope = projectScopeOf(spec.project_id);
     for (const dep of spec.depends_on ?? []) {
-      if (byId.has(dep) && dep !== id) {
-        parents.add(dep);
+      const depKey = specKey({ id: dep, project_id: spec.project_id });
+      if (byKey.has(depKey) && depKey !== key) {
+        parents.add(depKey);
       }
     }
     if (spec.promote_from) {
       for (const memberId of spec.branch_member_ids ?? []) {
-        if (byId.has(memberId) && memberId !== id) {
-          parents.add(memberId);
+        const memberKey = specKey({ id: memberId, project_id: spec.project_id });
+        if (byKey.has(memberKey) && memberKey !== key) {
+          parents.add(memberKey);
         }
       }
       for (const other of stackSpecs) {
-        if (other.id !== id && other.target_branch === spec.promote_from) {
-          parents.add(other.id);
+        const otherKey = specKey(other);
+        if (
+          otherKey !== key &&
+          projectScopeOf(other.project_id) === specProjectScope &&
+          !other.promote_from &&
+          other.target_branch === spec.promote_from
+        ) {
+          parents.add(otherKey);
         }
       }
     }
 
     let maxParentDepth = -1;
-    for (const parentId of parents) {
-      maxParentDepth = Math.max(maxParentDepth, depthOf(parentId, visiting));
+    for (const parentKey of parents) {
+      maxParentDepth = Math.max(maxParentDepth, depthOf(parentKey, visiting));
     }
-    visiting.delete(id);
+    visiting.delete(key);
 
     const depth = maxParentDepth + 1;
-    memo.set(id, depth);
+    memo.set(key, depth);
     return depth;
   };
 
   let maxDepth = 0;
   for (const spec of stackSpecs) {
-    maxDepth = Math.max(maxDepth, depthOf(spec.id, new Set()));
+    maxDepth = Math.max(maxDepth, depthOf(specKey(spec), new Set()));
   }
 
   const columns: SpecView[][] = Array.from({ length: maxDepth + 1 }, () => []);
   for (const spec of stackSpecs) {
-    const colIdx = memo.get(spec.id) ?? 0;
+    const colIdx = memo.get(specKey(spec)) ?? 0;
     columns[colIdx].push(spec);
   }
 
@@ -178,7 +229,11 @@ function computeTopologicalColumns(stackSpecs: SpecView[]): SpecView[][] {
         (BUCKET_RANK[classifyActiveBucket(a)] ?? 9) -
         (BUCKET_RANK[classifyActiveBucket(b)] ?? 9);
       if (rankDiff !== 0) return rankDiff;
-      return a.id.localeCompare(b.id);
+      const idDiff = a.id.localeCompare(b.id);
+      if (idDiff !== 0) return idDiff;
+      return projectScopeOf(a.project_id).localeCompare(
+        projectScopeOf(b.project_id),
+      );
     });
   }
 
@@ -223,7 +278,7 @@ export function StacksDagView({
   onSelectSpec,
   onOpenRun,
 }: StacksDagViewProps) {
-  const [hoveredSpecId, setHoveredSpecId] = useState<string | null>(null);
+  const [hoveredSpecKey, setHoveredSpecKey] = useState<string | null>(null);
 
   const stacks = useMemo(
     () => buildStacks(specs, defaultBranch),
@@ -234,28 +289,48 @@ export function StacksDagView({
     const up = new Map<string, Set<string>>();
     const down = new Map<string, Set<string>>();
 
-    const addEdge = (fromId: string, toId: string) => {
-      if (fromId === toId) return;
-      if (!up.has(toId)) up.set(toId, new Set());
-      up.get(toId)!.add(fromId);
-      if (!down.has(fromId)) down.set(fromId, new Set());
-      down.get(fromId)!.add(toId);
+    const addEdge = (fromKey: string, toKey: string) => {
+      if (fromKey === toKey) return;
+      if (!up.has(toKey)) up.set(toKey, new Set());
+      up.get(toKey)!.add(fromKey);
+      if (!down.has(fromKey)) down.set(fromKey, new Set());
+      down.get(fromKey)!.add(toKey);
     };
 
     for (const spec of specs) {
+      const currentKey = specKey(spec);
+      const specProjectScope = projectScopeOf(spec.project_id);
       for (const depId of spec.depends_on ?? []) {
-        addEdge(depId, spec.id);
+        addEdge(specKey({ id: depId, project_id: spec.project_id }), currentKey);
       }
       for (const childId of spec.dependents ?? []) {
-        addEdge(spec.id, childId);
+        addEdge(
+          currentKey,
+          specKey({ id: childId, project_id: spec.project_id }),
+        );
       }
       if (spec.promote_from) {
         for (const memberId of spec.branch_member_ids ?? []) {
-          addEdge(memberId, spec.id);
+          addEdge(
+            specKey({ id: memberId, project_id: spec.project_id }),
+            currentKey,
+          );
+        }
+        for (const other of specs) {
+          if (
+            projectScopeOf(other.project_id) === specProjectScope &&
+            !other.promote_from &&
+            other.target_branch === spec.promote_from
+          ) {
+            addEdge(specKey(other), currentKey);
+          }
         }
       }
       if (spec.promotion_spec_id) {
-        addEdge(spec.id, spec.promotion_spec_id);
+        addEdge(
+          currentKey,
+          specKey({ id: spec.promotion_spec_id, project_id: spec.project_id }),
+        );
       }
     }
 
@@ -265,7 +340,7 @@ export function StacksDagView({
   const { hoveredUpstream, hoveredDownstream } = useMemo(() => {
     const upSet = new Set<string>();
     const downSet = new Set<string>();
-    if (!hoveredSpecId) {
+    if (!hoveredSpecKey) {
       return { hoveredUpstream: upSet, hoveredDownstream: downSet };
     }
 
@@ -287,10 +362,10 @@ export function StacksDagView({
       }
     };
 
-    walk(hoveredSpecId, upstreamGraph, upSet);
-    walk(hoveredSpecId, downstreamGraph, downSet);
+    walk(hoveredSpecKey, upstreamGraph, upSet);
+    walk(hoveredSpecKey, downstreamGraph, downSet);
     return { hoveredUpstream: upSet, hoveredDownstream: downSet };
-  }, [hoveredSpecId, upstreamGraph, downstreamGraph]);
+  }, [hoveredSpecKey, upstreamGraph, downstreamGraph]);
 
   if (specs.length === 0) {
     return (
@@ -327,11 +402,21 @@ export function StacksDagView({
         return (
           <section
             key={stack.key}
-            aria-label={`Stack ${stack.title}`}
+            aria-label={
+              showProjectBadge && stack.projectId
+                ? `Stack ${stack.projectId} ${stack.title}`
+                : `Stack ${stack.title}`
+            }
             className="fc-panel overflow-hidden"
           >
             <header className="fc-hairline-b flex flex-wrap items-center justify-between gap-3 bg-[var(--fc-surface-recessed)] px-4 py-2.5">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {showProjectBadge && stack.projectId ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <FolderGit2 className="h-3 w-3 opacity-70" />
+                    {stack.projectId}
+                  </span>
+                ) : null}
                 {stack.isPromotionStack ? (
                   <span className="fc-pill fc-pill-accent fc-mono max-w-full overflow-hidden">
                     <GitMerge className="h-3 w-3 shrink-0" />
@@ -396,11 +481,12 @@ export function StacksDagView({
                     </div>
 
                     {columnSpecs.map((spec) => {
-                      const isSelf = hoveredSpecId === spec.id;
-                      const isUpstream = hoveredUpstream.has(spec.id);
-                      const isDownstream = hoveredDownstream.has(spec.id);
+                      const currentKey = specKey(spec);
+                      const isSelf = hoveredSpecKey === currentKey;
+                      const isUpstream = hoveredUpstream.has(currentKey);
+                      const isDownstream = hoveredDownstream.has(currentKey);
                       const isDimmed =
-                        hoveredSpecId !== null &&
+                        hoveredSpecKey !== null &&
                         !isSelf &&
                         !isUpstream &&
                         !isDownstream;
@@ -447,11 +533,12 @@ export function StacksDagView({
 
                       return (
                         <article
-                          key={specKey(spec)}
+                          key={currentKey}
                           data-dag-node={spec.id}
+                          data-dag-key={currentKey}
                           data-highlight={highlightState}
-                          onMouseEnter={() => setHoveredSpecId(spec.id)}
-                          onMouseLeave={() => setHoveredSpecId(null)}
+                          onMouseEnter={() => setHoveredSpecKey(currentKey)}
+                          onMouseLeave={() => setHoveredSpecKey(null)}
                           onClick={() => onSelectSpec(spec.id, spec.project_id)}
                           className="fc-card cursor-pointer space-y-2 overflow-hidden p-3 transition-[border-color,box-shadow,opacity] duration-150"
                           style={highlightStyle}

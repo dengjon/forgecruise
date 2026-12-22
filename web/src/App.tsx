@@ -441,6 +441,23 @@ export function App() {
     setTab("runs");
   };
 
+  const handleOwnerFilterChange = useCallback(
+    (nextOwner: string) => {
+      const trimmed = nextOwner.trim();
+      if (!trimmed) {
+        setOwnerMode(OWNER_ALL);
+        return;
+      }
+      const savedMine = myOwnerHandle.trim();
+      if (savedMine && trimmed.toLowerCase() === savedMine.toLowerCase()) {
+        setOwnerMode(OWNER_MINE);
+        return;
+      }
+      setOwnerMode(trimmed);
+    },
+    [myOwnerHandle],
+  );
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
   };
@@ -691,6 +708,8 @@ export function App() {
             statusFilter={statusFilter}
             branchFilter={branchFilter}
             kindFilter={kindFilter}
+            ownerFilter={effectiveOwner}
+            ownerOptions={ownerOptions}
             searchQuery={searchQuery}
             showProjectBadge={showProjectBadges}
             onPartitionChange={handlePartitionChange}
@@ -698,6 +717,7 @@ export function App() {
             onStatusFilterChange={setStatusFilter}
             onBranchFilterChange={setBranchFilter}
             onKindFilterChange={setKindFilter}
+            onOwnerFilterChange={handleOwnerFilterChange}
             onSearchQueryChange={setSearchQuery}
             onSelectSpec={handleSelectSpec}
             onOpenRun={handleOpenRun}

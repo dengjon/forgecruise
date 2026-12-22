@@ -48,6 +48,8 @@ export interface SpecsViewProps {
   statusFilter: string;
   branchFilter: string;
   kindFilter: string;
+  ownerFilter: string;
+  ownerOptions: string[];
   searchQuery: string;
   showProjectBadge?: boolean;
   onPartitionChange: (next: SpecPartition) => void;
@@ -55,6 +57,7 @@ export interface SpecsViewProps {
   onStatusFilterChange: (next: string) => void;
   onBranchFilterChange: (next: string) => void;
   onKindFilterChange: (next: string) => void;
+  onOwnerFilterChange: (next: string) => void;
   onSearchQueryChange: (next: string) => void;
   onSelectSpec: (specId: string, projectId?: string | null) => void;
   onOpenRun: (runId: string, projectId?: string | null) => void;
@@ -130,6 +133,8 @@ export function SpecsView({
   statusFilter,
   branchFilter,
   kindFilter,
+  ownerFilter,
+  ownerOptions,
   searchQuery,
   showProjectBadge = false,
   onPartitionChange,
@@ -137,12 +142,12 @@ export function SpecsView({
   onStatusFilterChange,
   onBranchFilterChange,
   onKindFilterChange,
+  onOwnerFilterChange,
   onSearchQueryChange,
   onSelectSpec,
   onOpenRun,
 }: SpecsViewProps) {
   const [groupBy, setGroupBy] = useState<SpecGroupBy>("status");
-  const [localOwnerFilter, setLocalOwnerFilter] = useState<string>("all");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const activePipelineSpecs = useMemo(
@@ -226,16 +231,32 @@ export function SpecsView({
       if (spec.target_branch) branches.add(spec.target_branch);
       if (spec.promote_from) branches.add(spec.promote_from);
     }
+    if (branchFilter.trim()) {
+      branches.add(branchFilter.trim());
+    }
     return Array.from(branches).sort((a, b) => a.localeCompare(b));
-  }, [specs]);
+  }, [specs, branchFilter]);
 
   const availableOwners = useMemo(() => {
-    const owners = new Set<string>();
-    for (const spec of specs) {
-      if (spec.owner?.trim()) owners.add(spec.owner.trim());
+    const byLower = new Map<string, string>();
+    for (const owner of ownerOptions) {
+      const trimmed = owner.trim();
+      if (trimmed && !byLower.has(trimmed.toLowerCase())) {
+        byLower.set(trimmed.toLowerCase(), trimmed);
+      }
     }
-    return Array.from(owners).sort((a, b) => a.localeCompare(b));
-  }, [specs]);
+    for (const spec of specs) {
+      const trimmed = spec.owner?.trim() ?? "";
+      if (trimmed && !byLower.has(trimmed.toLowerCase())) {
+        byLower.set(trimmed.toLowerCase(), trimmed);
+      }
+    }
+    const trimmedFilter = ownerFilter.trim();
+    if (trimmedFilter && !byLower.has(trimmedFilter.toLowerCase())) {
+      byLower.set(trimmedFilter.toLowerCase(), trimmedFilter);
+    }
+    return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b));
+  }, [ownerOptions, specs, ownerFilter]);
 
   const partitionSpecs = useMemo(() => {
     if (partition === "draft") return draftPoolSpecs;
@@ -245,6 +266,14 @@ export function SpecsView({
 
   const effectiveKind = kindFilter || "all";
   const effectiveBranch = branchFilter || "all";
+  const effectiveOwner = useMemo(() => {
+    const trimmed = ownerFilter.trim();
+    if (!trimmed) return "all";
+    const matched = availableOwners.find(
+      (owner) => owner.toLowerCase() === trimmed.toLowerCase(),
+    );
+    return matched ?? trimmed;
+  }, [ownerFilter, availableOwners]);
 
   const filteredSpecs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -265,9 +294,9 @@ export function SpecsView({
         return false;
       }
       if (
-        localOwnerFilter !== "all" &&
+        effectiveOwner !== "all" &&
         (spec.owner?.trim().toLowerCase() ?? "") !==
-          localOwnerFilter.toLowerCase()
+          effectiveOwner.toLowerCase()
       ) {
         return false;
       }
@@ -294,15 +323,15 @@ export function SpecsView({
     statusFilter,
     effectiveKind,
     effectiveBranch,
-    localOwnerFilter,
+    effectiveOwner,
     searchQuery,
   ]);
 
   const hasActiveFilters = Boolean(
     statusFilter ||
-      (effectiveBranch !== "all") ||
-      (effectiveKind !== "all") ||
-      localOwnerFilter !== "all" ||
+      effectiveBranch !== "all" ||
+      effectiveKind !== "all" ||
+      effectiveOwner !== "all" ||
       searchQuery.trim(),
   );
 
@@ -310,8 +339,8 @@ export function SpecsView({
     onStatusFilterChange("");
     onBranchFilterChange("");
     onKindFilterChange("");
+    onOwnerFilterChange("");
     onSearchQueryChange("");
-    setLocalOwnerFilter("all");
   };
 
   const handleFunnelClick = (key: PipelineFunnelKey) => {
@@ -695,8 +724,12 @@ export function SpecsView({
               <User className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
               <select
                 aria-label="Filter specs by owner"
-                value={localOwnerFilter}
-                onChange={(e) => setLocalOwnerFilter(e.target.value)}
+                value={effectiveOwner}
+                onChange={(e) =>
+                  onOwnerFilterChange(
+                    e.target.value === "all" ? "" : e.target.value,
+                  )
+                }
                 className="fc-mono cursor-pointer border-0 bg-transparent pr-1 text-xs text-[var(--fc-text)] outline-none"
               >
                 <option value="all">Any Owner</option>

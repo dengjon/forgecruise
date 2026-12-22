@@ -1441,6 +1441,493 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       ).toBeGreaterThanOrEqual(1);
       expect(screen.queryByText("ADE: orca")).not.toBeInTheDocument();
     });
+
+    // 4. SpecsView owner filter synchronizes with URL & header and never strands stale hidden filters across project/owner switches
+    fireEvent.click(screen.getByRole("button", { name: /Specs/i }));
+    const specsOwnerSelect = (await screen.findByLabelText(
+      "Filter specs by owner",
+    )) as HTMLSelectElement;
+    expect(specsOwnerSelect.value).toBe("bob");
+    expect(
+      within(screen.getByTestId("spec-table")).getByText("FEAT-202"),
+    ).toBeInTheDocument();
+
+    // Selecting @alice in SpecsView's owner dropdown updates ?owner=alice
+    fireEvent.change(specsOwnerSelect, { target: { value: "alice" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("owner=alice");
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("spec-table")).getByText("FIX-101"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(screen.getByTestId("spec-table")).queryByText("FEAT-202"),
+    ).not.toBeInTheDocument();
+
+    // Switch top-header project to beta (no @alice specs): dropdown stays visible with value="alice" and can clear back to "all"
+    fireEvent.change(projectSelect, { target: { value: "beta" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("project=beta");
+      expect(window.location.search).toContain("owner=alice");
+    });
+    const specsOwnerAfterProjectSwitch = (await screen.findByLabelText(
+      "Filter specs by owner",
+    )) as HTMLSelectElement;
+    expect(specsOwnerAfterProjectSwitch.value).toBe("alice");
+
+    // Switching top-header owner to @bob cleanly displays beta's FEAT-202 without stale local filtering
+    fireEvent.change(ownerSelect, { target: { value: "bob" } });
+    await waitFor(() => {
+      expect(window.location.search).toContain("owner=bob");
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("spec-table")).getByText("FEAT-202"),
+      ).toBeInTheDocument();
+    });
+    expect(
+      (screen.getByLabelText("Filter specs by owner") as HTMLSelectElement)
+        .value,
+    ).toBe("bob");
+
+    // Selecting "Any Owner" in SpecsView clears ?owner= from URL
+    fireEvent.change(screen.getByLabelText("Filter specs by owner"), {
+      target: { value: "all" },
+    });
+    await waitFor(() => {
+      expect(window.location.search).not.toContain("owner=");
+    });
+  });
+
+  it("isolates multi-project Stacks & DAG grouping, topological depths, and hover highlighting when projects share branch names and Spec IDs", async () => {
+    const sharedProjects = [
+      {
+        project_id: "alpha",
+        project_name: "alpha-service",
+        host: "github",
+        runner: "antigravity",
+        default_branch: "main",
+        specs_count: 4,
+        needs_you_count: 0,
+        active_runs_count: 0,
+      },
+      {
+        project_id: "beta",
+        project_name: "beta-api",
+        host: "github",
+        runner: "codex",
+        default_branch: "main",
+        specs_count: 4,
+        needs_you_count: 0,
+        active_runs_count: 0,
+      },
+    ];
+
+    const collidingSpecs = [
+      // Alpha integration stack on feat/auth
+      {
+        id: "FEAT-001",
+        project_id: "alpha",
+        slug: "alpha-auth-member",
+        title: "Alpha OAuth middleware",
+        kind: "feat",
+        status: "ready",
+        target_branch: "feat/auth",
+        promote_from: null,
+        depends_on: [],
+        owner: "alice",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["src/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-001/spec.md",
+        archived: false,
+        dependents: ["PROMOTE-001"],
+        unmet_dependencies: [],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        branch_member_ids: [],
+        branch_merged_count: 0,
+        branch_total_count: 0,
+        pending_branch_specs: [],
+        promotion_spec_id: "PROMOTE-001",
+        landed_on_default_branch: false,
+      },
+      {
+        id: "PROMOTE-001",
+        project_id: "alpha",
+        slug: "alpha-promote-auth",
+        title: "Promote alpha feat/auth to main",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: "feat/auth",
+        depends_on: ["FEAT-001"],
+        owner: "alice",
+        reviewers: [],
+        dispatch_mode: "shared",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: [],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/PROMOTE-001/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: ["FEAT-001"],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        branch_member_ids: ["FEAT-001"],
+        branch_merged_count: 0,
+        branch_total_count: 1,
+        pending_branch_specs: ["FEAT-001"],
+        promotion_spec_id: null,
+        landed_on_default_branch: false,
+      },
+      // Beta integration stack ALSO on feat/auth with same Spec IDs
+      {
+        id: "FEAT-001",
+        project_id: "beta",
+        slug: "beta-auth-member",
+        title: "Beta JWT validator",
+        kind: "feat",
+        status: "ready",
+        target_branch: "feat/auth",
+        promote_from: null,
+        depends_on: [],
+        owner: "bob",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["pkg/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-001/spec.md",
+        archived: false,
+        dependents: ["PROMOTE-001"],
+        unmet_dependencies: [],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        branch_member_ids: [],
+        branch_merged_count: 0,
+        branch_total_count: 0,
+        pending_branch_specs: [],
+        promotion_spec_id: "PROMOTE-001",
+        landed_on_default_branch: false,
+      },
+      {
+        id: "PROMOTE-001",
+        project_id: "beta",
+        slug: "beta-promote-auth",
+        title: "Promote beta feat/auth to main",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: "feat/auth",
+        depends_on: ["FEAT-001"],
+        owner: "bob",
+        reviewers: [],
+        dispatch_mode: "shared",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: [],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/PROMOTE-001/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: ["FEAT-001"],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        branch_member_ids: ["FEAT-001"],
+        branch_merged_count: 0,
+        branch_total_count: 1,
+        pending_branch_specs: ["FEAT-001"],
+        promotion_spec_id: null,
+        landed_on_default_branch: false,
+      },
+      // Standalone specs sharing FEAT-002 across alpha (depth 0 -> FEAT-003) and beta (FEAT-000 -> depth 1)
+      {
+        id: "FEAT-002",
+        project_id: "alpha",
+        slug: "alpha-root",
+        title: "Alpha standalone root",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: null,
+        depends_on: [],
+        owner: "alice",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["src/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-002/spec.md",
+        archived: false,
+        dependents: ["FEAT-003"],
+        unmet_dependencies: [],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        landed_on_default_branch: false,
+      },
+      {
+        id: "FEAT-003",
+        project_id: "alpha",
+        slug: "alpha-child",
+        title: "Alpha standalone child",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: null,
+        depends_on: ["FEAT-002"],
+        owner: "alice",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["src/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-003/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: ["FEAT-002"],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        landed_on_default_branch: false,
+      },
+      {
+        id: "FEAT-000",
+        project_id: "beta",
+        slug: "beta-prereq",
+        title: "Beta standalone prerequisite",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: null,
+        depends_on: [],
+        owner: "bob",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["pkg/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-000/spec.md",
+        archived: false,
+        dependents: ["FEAT-002"],
+        unmet_dependencies: [],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        landed_on_default_branch: false,
+      },
+      {
+        id: "FEAT-002",
+        project_id: "beta",
+        slug: "beta-dependent",
+        title: "Beta standalone dependent",
+        kind: "feat",
+        status: "ready",
+        target_branch: "main",
+        promote_from: null,
+        depends_on: ["FEAT-000"],
+        owner: "bob",
+        reviewers: [],
+        dispatch_mode: "any",
+        spec_review: false,
+        spec_approved: true,
+        allowed_paths: ["pkg/"],
+        authorized_protected_paths: [],
+        verify_cmd: null,
+        body_markdown: "",
+        file_path: "specs/active/FEAT-002/spec.md",
+        archived: false,
+        dependents: [],
+        unmet_dependencies: ["FEAT-000"],
+        active_gate: null,
+        gate_reason: "",
+        suggested_cli: null,
+        latest_run_id: null,
+        latest_run_phase: null,
+        latest_run_started_at: null,
+        runs_count: 0,
+        autofix_round: 0,
+        pr_number: null,
+        pr_url: null,
+        landed_on_default_branch: false,
+      },
+    ];
+
+    window.history.replaceState(null, "", "/?view=stacks");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = sharedProjects;
+        else if (url.pathname === "/api/overview")
+          payload = {
+            ...MOCK_OVERVIEW,
+            project_name: "engineering-specs",
+            workspace_mode: "multi_project",
+            needs_you_count: 0,
+            active_runs_count: 0,
+          };
+        else if (url.pathname === "/api/specs") payload = collidingSpecs;
+        else if (url.pathname === "/api/runs") payload = [];
+        else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("stacks-dag-view")).toBeInTheDocument();
+    });
+
+    // 1. Separate integration stacks per (project_id, branch), each showing its project badge and keeping its own promotion spec
+    const alphaStack = screen.getByLabelText("Stack alpha feat/auth");
+    const betaStack = screen.getByLabelText("Stack beta feat/auth");
+    expect(within(alphaStack).getByText("Alpha OAuth middleware")).toBeInTheDocument();
+    expect(within(alphaStack).getByText("Promote alpha feat/auth to main")).toBeInTheDocument();
+    expect(within(alphaStack).queryByText("Beta JWT validator")).not.toBeInTheDocument();
+    expect(within(betaStack).getByText("Beta JWT validator")).toBeInTheDocument();
+    expect(within(betaStack).getByText("Promote beta feat/auth to main")).toBeInTheDocument();
+    expect(within(betaStack).queryByText("Alpha OAuth middleware")).not.toBeInTheDocument();
+
+    // Neither promotion spec leaked into Standalone
+    const standaloneStack = screen.getByLabelText("Stack Standalone (main)");
+    expect(
+      standaloneStack.querySelector('[data-dag-node="PROMOTE-001"]'),
+    ).toBeNull();
+
+    // 2. Topological columns in Standalone isolate colliding FEAT-002 IDs by project
+    const alphaFeat2 = standaloneStack.querySelector(
+      '[data-dag-key="alpha:FEAT-002"]',
+    )!;
+    const alphaFeat3 = standaloneStack.querySelector(
+      '[data-dag-key="alpha:FEAT-003"]',
+    )!;
+    const betaFeat0 = standaloneStack.querySelector(
+      '[data-dag-key="beta:FEAT-000"]',
+    )!;
+    const betaFeat2 = standaloneStack.querySelector(
+      '[data-dag-key="beta:FEAT-002"]',
+    )!;
+
+    expect(
+      alphaFeat2.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("0");
+    expect(
+      alphaFeat3.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("1");
+    expect(
+      betaFeat0.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("0");
+    expect(
+      betaFeat2.closest("[data-dag-depth]")?.getAttribute("data-dag-depth"),
+    ).toBe("1");
+
+    // 3. Hovering alpha:FEAT-002 highlights ONLY alpha:FEAT-002 (self) and alpha:FEAT-003 (downstream), dimming beta:FEAT-002 and beta:FEAT-000
+    fireEvent.mouseEnter(alphaFeat2);
+    expect(alphaFeat2.getAttribute("data-highlight")).toBe("self");
+    expect(alphaFeat3.getAttribute("data-highlight")).toBe("downstream");
+    expect(betaFeat2.getAttribute("data-highlight")).toBe("dimmed");
+    expect(betaFeat0.getAttribute("data-highlight")).toBe("dimmed");
+    fireEvent.mouseLeave(alphaFeat2);
+
+    // 4. Hovering alpha:FEAT-001 highlights alpha:PROMOTE-001 (downstream) and dims beta:FEAT-001 & beta:PROMOTE-001
+    const alphaFeat1 = alphaStack.querySelector('[data-dag-key="alpha:FEAT-001"]')!;
+    const alphaPromo = alphaStack.querySelector('[data-dag-key="alpha:PROMOTE-001"]')!;
+    const betaFeat1 = betaStack.querySelector('[data-dag-key="beta:FEAT-001"]')!;
+    const betaPromo = betaStack.querySelector('[data-dag-key="beta:PROMOTE-001"]')!;
+
+    fireEvent.mouseEnter(alphaFeat1);
+    expect(alphaFeat1.getAttribute("data-highlight")).toBe("self");
+    expect(alphaPromo.getAttribute("data-highlight")).toBe("downstream");
+    expect(betaFeat1.getAttribute("data-highlight")).toBe("dimmed");
+    expect(betaPromo.getAttribute("data-highlight")).toBe("dimmed");
+    fireEvent.mouseLeave(alphaFeat1);
   });
 
   it("debounces and scopes SSE refreshes by event_type", async () => {
