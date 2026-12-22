@@ -20,8 +20,11 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners.codex import (
+    MAX_CLI_PROMPT_BYTES,
+    MAX_REVIEW_DIFF_BYTES,
     CodexRunner,
     RunnerExecutionError,
+    _truncate_utf8_bytes,
     build_coding_prompt,
     build_review_prompt,
 )
@@ -181,3 +184,130 @@ def test_codex_runner_error_handling_on_nonzero_exit_and_bad_json(tmp_path: Path
                 diff_text="+pass",
             )
         )
+
+
+def test_truncate_utf8_bytes_respects_multibyte_and_newline_boundaries() -> None:
+    text, truncated, omitted = _truncate_utf8_bytes("hello\nworld", 64)
+    assert text == "hello\nworld"
+    assert truncated is False
+    assert omitted == 0
+
+    # Prefers newline boundary when available
+    text, truncated, omitted = _truncate_utf8_bytes("first line\nsecond very long line", 22)
+    assert text == "first line"
+    assert truncated is True
+    assert omitted == len(b"\nsecond very long line")
+
+    # Never splits multi-byte UTF-8 characters (3-byte CJK & 4-byte emoji)
+    multibyte = "中" * 10 + "🚀" * 10
+    for limit in (1, 2, 3, 4, 5, 10, 31, 32, 33, 35):
+        out, was_cut, omitted_bytes = _truncate_utf8_bytes(multibyte, limit)
+        assert was_cut is True
+        encoded_out = out.encode("utf-8")
+        assert len(encoded_out) <= limit
+        assert encoded_out.decode("utf-8") == out
+        assert len(encoded_out) + omitted_bytes == len(multibyte.encode("utf-8"))
+
+
+def test_build_review_prompt_bounds_oversized_diff_and_spec_with_git_hint(tmp_path: Path) -> None:
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+    spec = _sample_spec()
+
+    # Small diff is embedded verbatim with Base/Head SHAs and no truncation footer
+    small_diff = "--- a/forgecruise/specs.py\n+++ b/forgecruise/specs.py\n@@ -1 +1 @@\n-old\n+new"
+    small_prompt = build_review_prompt(
+        ReviewRequest(
+            run_id="run-small",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=small_diff,
+            changed_files=["forgecruise/specs.py"],
+        )
+    )
+    assert f"- Base SHA: `{base_sha}`" in small_prompt
+    assert f"- Head SHA: `{head_sha}`" in small_prompt
+    assert small_diff in small_prompt
+    assert "Diff truncated" not in small_prompt
+
+    # Oversized 220 KiB multi-byte UTF-8 diff stays <= MAX_CLI_PROMPT_BYTES with git diff hint
+    huge_diff_line = "+# 中文测试行 🚀 " + ("x" * 100) + "\n"
+    huge_diff = huge_diff_line * 2000
+    assert len(huge_diff.encode("utf-8")) > 200 * 1024
+
+    bounded_prompt = build_review_prompt(
+        ReviewRequest(
+            run_id="run-big-diff",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=huge_diff,
+            changed_files=["forgecruise/specs.py"],
+        )
+    )
+    prompt_bytes = bounded_prompt.encode("utf-8")
+    assert len(prompt_bytes) <= MAX_CLI_PROMPT_BYTES
+    assert len(prompt_bytes) > MAX_REVIEW_DIFF_BYTES // 2
+    assert f"- Base SHA: `{base_sha}`" in bounded_prompt
+    assert f"- Head SHA: `{head_sha}`" in bounded_prompt
+    assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_prompt
+    assert "Respond with a JSON object matching:" in bounded_prompt
+    assert "Active Engineering Lessons" not in bounded_prompt
+    assert "lessons" not in inspect.signature(build_review_prompt).parameters
+
+    # Oversized 220 KiB Spec body + 220 KiB diff still stays <= MAX_CLI_PROMPT_BYTES
+    huge_spec = spec.model_copy(
+        update={"body_markdown": ("## Detail\n中文需求说明 " + ("s" * 100) + "\n") * 2000}
+    )
+    assert len(huge_spec.body_markdown.encode("utf-8")) > 200 * 1024
+    bounded_both = build_review_prompt(
+        ReviewRequest(
+            run_id="run-big-both",
+            spec=huge_spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=huge_diff,
+            changed_files=["forgecruise/specs.py"],
+        )
+    )
+    assert len(bounded_both.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
+    assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_both
+    assert "Respond with a JSON object matching:" in bounded_both
+
+
+def test_build_coding_prompt_bounds_oversized_verify_output_and_spec(tmp_path: Path) -> None:
+    spec = _sample_spec()
+    lesson = _sample_lesson()
+    verify_line = "FAILED tests/test_huge.py::test_case — 中文报错 💥 " + ("e" * 100) + "\n"
+    huge_verify_log = verify_line * 2000
+    assert len(huge_verify_log.encode("utf-8")) > 200 * 1024
+
+    coding_req = CodingRequest(
+        run_id="run-autofix-big",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        round_num=1,
+        is_autofix=True,
+        verify_failure_output=huge_verify_log,
+    )
+    prompt = build_coding_prompt(coding_req, [lesson])
+    assert len(prompt.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
+    assert "LES-001" in prompt
+    assert "Verification output truncated" in prompt
+    assert "Apply surgical edits directly inside the current worktree." in prompt
+
+    # Oversized spec + oversized verify output also stays strictly bounded
+    huge_spec = spec.model_copy(
+        update={"body_markdown": ("## Spec line\n" + ("m" * 120) + "\n") * 2000}
+    )
+    prompt_both = build_coding_prompt(
+        coding_req.model_copy(update={"spec": huge_spec}),
+        [lesson],
+    )
+    assert len(prompt_both.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
+    assert "Apply surgical edits directly inside the current worktree." in prompt_both

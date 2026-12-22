@@ -20,7 +20,7 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners.antigravity import REVIEW_JSON_SCHEMA, AntigravityRunner
-from forgecruise.runners.codex import RunnerExecutionError
+from forgecruise.runners.codex import MAX_CLI_PROMPT_BYTES, RunnerExecutionError
 
 
 def _sample_spec() -> SpecContract:
@@ -167,3 +167,49 @@ def test_antigravity_runner_handles_cli_and_envelope_errors(tmp_path: Path) -> N
     runner_fail = AntigravityRunner(agy_bin="agy", runner_fn=nonzero_runner)
     with pytest.raises(RunnerExecutionError, match="agy crashed"):
         runner_fail.run_coding(req, [])
+
+
+def test_antigravity_runner_bounds_oversized_review_diff_and_preserves_isolation(
+    tmp_path: Path,
+) -> None:
+    captured_argvs: list[list[str]] = []
+    spec = _sample_spec()
+    base_sha = "1" * 40
+    head_sha = "2" * 40
+    huge_diff = ("+line_with_utf8_数据_" + ("z" * 100) + "\n") * 2000
+    assert len(huge_diff.encode("utf-8")) > 200 * 1024
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_argvs.append(list(argv))
+        envelope = {
+            "conversation_id": "conv-big-rev",
+            "status": "SUCCESS",
+            "response": '{"summary":"Clean review.","findings":[]}',
+            "structured_output": {"summary": "Clean review.", "findings": []},
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=fake_runner)
+    assert "lessons" not in inspect.signature(runner.run_review).parameters
+
+    result = runner.run_review(
+        ReviewRequest(
+            run_id="run-big-rev",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=huge_diff,
+            changed_files=["forgecruise/hosts/github.py"],
+        )
+    )
+    assert result.passed is True
+    assert len(captured_argvs) == 1
+    prompt_arg = captured_argvs[0][-1]
+    assert len(prompt_arg.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
+    assert f"- Base SHA: `{base_sha}`" in prompt_arg
+    assert f"- Head SHA: `{head_sha}`" in prompt_arg
+    assert f"git diff {base_sha} {head_sha} -- <file>" in prompt_arg
+    assert "Active Engineering Lessons" not in prompt_arg
+    assert "LES-009" not in prompt_arg
