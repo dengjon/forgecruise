@@ -43,6 +43,7 @@ def compute_telemetry(
         return TelemetryReport()
 
     merged_runs = sum(1 for run in runs if run.phase == RunPhase.MERGED)
+    active_runs = sum(1 for run in runs if run.phase.is_transient)
     needs_human_runs = sum(1 for run in runs if run.phase == RunPhase.NEEDS_HUMAN)
     aborted_runs = sum(1 for run in runs if run.phase == RunPhase.ABORTED)
 
@@ -94,6 +95,7 @@ def compute_telemetry(
     return TelemetryReport(
         total_runs=total_runs,
         merged_runs=merged_runs,
+        active_runs=active_runs,
         needs_human_runs=needs_human_runs,
         aborted_runs=aborted_runs,
         first_pass_review_rate=first_pass_rate,

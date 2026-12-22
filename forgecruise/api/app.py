@@ -50,6 +50,7 @@ from forgecruise.models import (
     ProjectSummary,
     ReviewFinding,
     RunDetail,
+    RunPhase,
     RunRecord,
     RunStage,
     RuntimeEvent,
@@ -123,6 +124,42 @@ def _is_active_run(run: RunRecord) -> bool:
     if not run.phase.is_transient:
         return False
     return not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
+
+
+_TRANSIENT_PHASES: tuple[RunPhase, ...] = tuple(p for p in RunPhase if p.is_transient)
+_VALID_PHASE_NAMES: str = ", ".join(["live", *(p.value for p in RunPhase)])
+
+
+def _parse_phase_filter(phase: str | None) -> list[RunPhase] | None:
+    cleaned = _normalize_filter(phase)
+    if cleaned is None:
+        return None
+    parsed: list[RunPhase] = []
+    seen: set[RunPhase] = set()
+    for raw_token in cleaned.split(","):
+        token = raw_token.strip().lower()
+        if not token:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid run phase filter {phase!r}. Valid values: {_VALID_PHASE_NAMES}",
+            )
+        if token == "live":
+            for item in _TRANSIENT_PHASES:
+                if item not in seen:
+                    seen.add(item)
+                    parsed.append(item)
+            continue
+        try:
+            resolved = RunPhase(token)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown run phase {token!r}. Valid values: {_VALID_PHASE_NAMES}",
+            ) from exc
+        if resolved not in seen:
+            seen.add(resolved)
+            parsed.append(resolved)
+    return parsed
 
 
 def _load_handoff_envelopes_for_context(
@@ -386,6 +423,8 @@ def create_workspace_app(
     def _load_project_views(
         ctx: WorkspaceContext,
         store: RuntimeStore,
+        *,
+        include_body: bool = True,
     ) -> list[SpecView]:
         spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
         specs = spec_store.list_specs(include_archived=True)
@@ -395,6 +434,7 @@ def create_workspace_app(
             cli_project_flag=ctx.cli_project_flag,
             default_branch=ctx.config.default_branch,
             handoff_envelopes=_load_handoff_envelopes_for_context(ctx, ctx.config),
+            include_body=include_body,
         )
         return [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
 
@@ -433,8 +473,12 @@ def create_workspace_app(
         for ctx in _resolve_project_contexts(None):
             proj_id = ctx.project_id or ctx.config.project_name
             with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store)
-                active_runs = [run for run in store.list_runs() if _is_active_run(run)]
+                views = _load_project_views(ctx, store, include_body=False)
+                active_runs = [
+                    run
+                    for run in store.list_runs(phases=list(_TRANSIENT_PHASES))
+                    if _is_active_run(run)
+                ]
             summaries.append(
                 ProjectSummary(
                     project_id=proj_id,
@@ -468,7 +512,7 @@ def create_workspace_app(
         for ctx in contexts:
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
             with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store)
+                views = _load_project_views(ctx, store, include_body=False)
                 if target_owner is not None:
                     views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
                 matching_spec_ids = {v.id for v in views}
@@ -479,7 +523,7 @@ def create_workspace_app(
                 needs_you_count += sum(1 for view in views if view.active_gate is not None)
                 active_runs = [
                     run
-                    for run in store.list_runs()
+                    for run in store.list_runs(phases=list(_TRANSIENT_PHASES))
                     if _is_active_run(run)
                     and (target_owner is None or run.spec_id in matching_spec_ids)
                 ]
@@ -560,13 +604,23 @@ def create_workspace_app(
             default=None,
             description="Optional target_branch or promote_from branch filter",
         ),
+        include_body: bool = Query(
+            default=True,
+            description="Include full markdown body when true",
+        ),
+        include_archived: bool = Query(
+            default=True,
+            description="Include archived contracts when true",
+        ),
     ) -> list[SpecView]:
         target_owner = _normalize_filter(owner)
         branch_name = _normalize_filter(target_branch)
         all_views: list[SpecView] = []
         for ctx in _resolve_project_contexts(project):
             with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store)
+                views = _load_project_views(ctx, store, include_body=include_body)
+            if not include_archived:
+                views = [v for v in views if not v.archived]
             if target_owner is not None:
                 views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
             if branch_name is not None:
@@ -586,7 +640,7 @@ def create_workspace_app(
         target = spec_id.strip().upper()
         for ctx in _resolve_project_contexts(project):
             with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store)
+                views = _load_project_views(ctx, store, include_body=True)
             for view in views:
                 if view.id == target:
                     return view
@@ -597,7 +651,20 @@ def create_workspace_app(
         project: str | None = Query(default=None, description="Optional Project ID filter"),
         spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+        phase: str | None = Query(
+            default=None,
+            description=(
+                "Optional comma-separated RunPhase filter or 'live' alias for transient phases"
+            ),
+        ),
+        limit: int | None = Query(
+            default=None,
+            ge=1,
+            le=500,
+            description="Optional max runs returned (newest first)",
+        ),
     ) -> list[RunRecord]:
+        parsed_phases = _parse_phase_filter(phase)
         target_owner = _normalize_filter(owner)
         target_spec = _normalize_filter(spec_id)
         collected: list[RunRecord] = []
@@ -612,7 +679,11 @@ def create_workspace_app(
                         continue
                     if not _matches_owner_text(spec.owner, target_owner):
                         continue
-                    proj_runs = store.list_runs(spec_id=target_spec)
+                    proj_runs = store.list_runs(
+                        spec_id=target_spec,
+                        phases=parsed_phases,
+                        limit=limit,
+                    )
                 elif target_owner is not None:
                     specs = spec_store.list_specs(include_archived=True)
                     store.sync_specs(specs)
@@ -621,15 +692,23 @@ def create_workspace_app(
                     }
                     if not matching_ids:
                         continue
-                    proj_runs = [r for r in store.list_runs() if r.spec_id in matching_ids]
+                    proj_runs = [
+                        r
+                        for r in store.list_runs(phases=parsed_phases)
+                        if r.spec_id in matching_ids
+                    ]
+                    if limit is not None:
+                        proj_runs = proj_runs[:limit]
                 else:
-                    proj_runs = store.list_runs()
+                    proj_runs = store.list_runs(phases=parsed_phases, limit=limit)
 
                 collected.extend(
                     r.model_copy(update={"project_id": ctx.project_id}) for r in proj_runs
                 )
 
         collected.sort(key=lambda r: (r.started_at, r.id), reverse=True)
+        if limit is not None:
+            collected = collected[:limit]
         return collected
 
     @app.get("/api/runs/{run_id}", response_model=RunDetail, operation_id="getRun")
@@ -656,13 +735,15 @@ def create_workspace_app(
             ctx = contexts[0]
             spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            specs = spec_store.list_specs(include_archived=True)
+            resolved_spec_ids = {
+                s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            }
             with _open_project_store(ctx) as store:
                 runs = store.list_runs()
                 if target_owner is not None:
                     matching_ids = {
-                        s.id
-                        for s in spec_store.list_specs(include_archived=True)
-                        if _matches_owner_text(s.owner, target_owner)
+                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
                     }
                     runs = [r for r in runs if r.spec_id in matching_ids]
                 run_ids = {r.id for r in runs}
@@ -673,6 +754,7 @@ def create_workspace_app(
                 findings=findings,
                 lessons=lessons,
                 cli_project_flag=ctx.cli_project_flag,
+                resolved_spec_ids=resolved_spec_ids,
             )
 
         namespaced_runs: list[RunRecord] = []
@@ -685,13 +767,15 @@ def create_workspace_app(
             proj_id = ctx.project_id or ctx.config.project_name
             spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            specs = spec_store.list_specs(include_archived=True)
+            resolved_spec_ids = {
+                s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            }
             with _open_project_store(ctx) as store:
                 runs = store.list_runs()
                 if target_owner is not None:
                     matching_ids = {
-                        s.id
-                        for s in spec_store.list_specs(include_archived=True)
-                        if _matches_owner_text(s.owner, target_owner)
+                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
                     }
                     runs = [r for r in runs if r.spec_id in matching_ids]
                 run_ids = {r.id for r in runs}
@@ -711,6 +795,7 @@ def create_workspace_app(
                 findings=findings,
                 lessons=lessons,
                 cli_project_flag=ctx.cli_project_flag,
+                resolved_spec_ids=resolved_spec_ids,
             )
             for cluster in snap.clusters:
                 entry = merged_clusters.setdefault(
@@ -719,6 +804,7 @@ def create_workspace_app(
                         "category": cluster.category,
                         "count": 0,
                         "affected_specs": set(),
+                        "sample_title": cluster.sample_title,
                         "sample_reason": cluster.sample_reason,
                     },
                 )
@@ -744,6 +830,7 @@ def create_workspace_app(
                     category=str(data["category"]),
                     count=int(data["count"]),
                     affected_specs=sorted(data["affected_specs"]),
+                    sample_title=str(data["sample_title"]),
                     sample_reason=str(data["sample_reason"]),
                 )
                 for key, data in merged_clusters.items()
@@ -893,8 +980,11 @@ def create_app(
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
             handoff_envelopes=_load_handoff_envelopes(cfg),
+            include_body=False,
         )
-        active_runs = [run for run in runtime.list_runs() if _is_active_run(run)]
+        active_runs = [
+            run for run in runtime.list_runs(phases=list(_TRANSIENT_PHASES)) if _is_active_run(run)
+        ]
         return [
             ProjectSummary(
                 project_id=ctx.project_id or cfg.project_name,
@@ -925,6 +1015,7 @@ def create_app(
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
             handoff_envelopes=_load_handoff_envelopes(cfg),
+            include_body=False,
         )
         if target_owner is not None:
             views = [view for view in views if _matches_owner_text(view.owner, target_owner)]
@@ -937,7 +1028,7 @@ def create_app(
         needs_you_count = sum(1 for view in views if view.active_gate is not None)
         active_runs = [
             run
-            for run in runtime.list_runs()
+            for run in runtime.list_runs(phases=list(_TRANSIENT_PHASES))
             if _is_active_run(run) and (target_owner is None or run.spec_id in matching_spec_ids)
         ]
         active_lessons = lesson_store.list_lessons(status=LessonStatus.ACTIVE)
@@ -972,6 +1063,14 @@ def create_app(
             default=None,
             description="Optional target_branch or promote_from branch filter",
         ),
+        include_body: bool = Query(
+            default=True,
+            description="Include full markdown body when true",
+        ),
+        include_archived: bool = Query(
+            default=True,
+            description="Include archived contracts when true",
+        ),
     ) -> list[SpecView]:
         cfg = _reload_config()
         _check_project_filter(project, cfg)
@@ -982,7 +1081,10 @@ def create_app(
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
             handoff_envelopes=_load_handoff_envelopes(cfg),
+            include_body=include_body,
         )
+        if not include_archived:
+            views = [view for view in views if not view.archived]
         if ctx.project_id is not None:
             views = [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
         target_owner = _normalize_filter(owner)
@@ -1011,6 +1113,7 @@ def create_app(
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
             handoff_envelopes=_load_handoff_envelopes(cfg),
+            include_body=True,
         )
         target = spec_id.strip().upper()
         for view in views:
@@ -1025,9 +1128,22 @@ def create_app(
         project: str | None = Query(default=None, description="Optional Project ID filter"),
         spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+        phase: str | None = Query(
+            default=None,
+            description=(
+                "Optional comma-separated RunPhase filter or 'live' alias for transient phases"
+            ),
+        ),
+        limit: int | None = Query(
+            default=None,
+            ge=1,
+            le=500,
+            description="Optional max runs returned (newest first)",
+        ),
     ) -> list[RunRecord]:
         cfg = _reload_config()
         _check_project_filter(project, cfg)
+        parsed_phases = _parse_phase_filter(phase)
         target_owner = _normalize_filter(owner)
         if spec_id is not None:
             try:
@@ -1036,7 +1152,7 @@ def create_app(
                 return []
             if not _matches_owner_text(spec.owner, target_owner):
                 return []
-            runs = runtime.list_runs(spec_id=spec_id)
+            runs = runtime.list_runs(spec_id=spec_id, phases=parsed_phases, limit=limit)
         elif target_owner is not None:
             specs = spec_store.list_specs(include_archived=True)
             runtime.sync_specs(specs)
@@ -1045,9 +1161,15 @@ def create_app(
             }
             if not matching_spec_ids:
                 return []
-            runs = [run for run in runtime.list_runs() if run.spec_id in matching_spec_ids]
+            runs = [
+                run
+                for run in runtime.list_runs(phases=parsed_phases)
+                if run.spec_id in matching_spec_ids
+            ]
+            if limit is not None:
+                runs = runs[:limit]
         else:
-            runs = runtime.list_runs(spec_id=spec_id)
+            runs = runtime.list_runs(spec_id=spec_id, phases=parsed_phases, limit=limit)
 
         if ctx.project_id is not None:
             return [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
@@ -1075,9 +1197,12 @@ def create_app(
         cfg = _reload_config()
         _check_project_filter(project, cfg)
         target_owner = _normalize_filter(owner)
+        specs = spec_store.list_specs(include_archived=True)
+        resolved_spec_ids = {
+            spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+        }
         runs = runtime.list_runs()
         if target_owner is not None:
-            specs = spec_store.list_specs(include_archived=True)
             matching_spec_ids = {
                 spec.id for spec in specs if _matches_owner_text(spec.owner, target_owner)
             }
@@ -1090,6 +1215,7 @@ def create_app(
             findings=findings,
             lessons=lessons,
             cli_project_flag=cli_flag,
+            resolved_spec_ids=resolved_spec_ids,
         )
 
     @app.get("/api/events", operation_id="streamEvents")
