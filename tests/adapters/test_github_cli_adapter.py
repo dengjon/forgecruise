@@ -16,9 +16,11 @@ from forgecruise.config import (
     GitHubAppConfig,
 )
 from forgecruise.hosts.github import (
+    GH_PR_JSON_FIELDS,
     GitHostError,
     GitHubAppTokenProvider,
     GitHubCLIAdapter,
+    _parse_gh_pr_payload,
     decode_private_key_material,
 )
 from forgecruise.models import (
@@ -518,3 +520,90 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
     assert "--rebase" in rebase_cmd
     assert "--delete-branch" in rebase_cmd
     assert "--subject" not in rebase_cmd
+
+
+def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) -> None:
+    assert "latestReviews" in GH_PR_JSON_FIELDS.split(",")
+
+    base_payload: dict[str, Any] = {
+        "number": 12,
+        "url": "https://github.com/example/repo/pull/12",
+        "headRefName": "fc/FIX-002-bound-prompt",
+        "baseRefName": "master",
+        "headRefOid": "cafebabe1234",
+        "state": "OPEN",
+        "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [],
+    }
+
+    # 1. Empty reviewDecision + APPROVED in latestReviews -> approved=True
+    pr_approved = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [{"state": "APPROVED"}],
+        }
+    )
+    assert pr_approved.approved is True
+
+    # 2. Empty reviewDecision + APPROVED and CHANGES_REQUESTED -> approved=False
+    pr_mixed = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [{"state": "APPROVED"}, {"state": "CHANGES_REQUESTED"}],
+        }
+    )
+    assert pr_mixed.approved is False
+
+    # 3. Empty reviewDecision + empty latestReviews -> approved=False
+    pr_empty_reviews = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [],
+        }
+    )
+    assert pr_empty_reviews.approved is False
+
+    # 4. Empty reviewDecision + absent latestReviews (backward compatibility) -> approved=False
+    pr_no_reviews_key = _parse_gh_pr_payload({**base_payload, "reviewDecision": ""})
+    assert pr_no_reviews_key.approved is False
+
+    # 5. REVIEW_REQUIRED still rejects approval even if an older review says APPROVED
+    pr_review_required = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "REVIEW_REQUIRED",
+            "latestReviews": [{"state": "APPROVED"}],
+        }
+    )
+    assert pr_review_required.approved is False
+
+    # 6. CHANGES_REQUESTED rejects approval even if another review says APPROVED
+    pr_changes_requested = _parse_gh_pr_payload(
+        {
+            **base_payload,
+            "reviewDecision": "CHANGES_REQUESTED",
+            "latestReviews": [{"state": "APPROVED"}],
+        }
+    )
+    assert pr_changes_requested.approved is False
+
+    # 7. End-to-end get_pull_request passes latestReviews field to gh pr view
+    recorded_argvs: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_argvs.append(list(argv))
+        payload = {
+            **base_payload,
+            "reviewDecision": "",
+            "latestReviews": [{"state": "COMMENTED"}, {"state": "APPROVED"}],
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_runner)
+    pr_info = adapter.get_pull_request(branch_name="fc/FIX-002-bound-prompt")
+    assert pr_info is not None
+    assert pr_info.approved is True
+    assert recorded_argvs[0][-1] == GH_PR_JSON_FIELDS

@@ -25,84 +25,389 @@ SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
+MAX_REVIEW_DIFF_BYTES = 48 * 1024
+MAX_CLI_PROMPT_BYTES = 96 * 1024
+
 
 class RunnerExecutionError(RuntimeError):
     """Raised when `codex exec` fails or emits an unparseable response."""
 
 
-def build_coding_prompt(request: CodingRequest, lessons: list[Lesson]) -> str:
-    """Build Coding / Auto-Fix prompt including Spec boundaries and scoped active Lessons."""
-    allowed_str = ", ".join(request.spec.allowed_paths) or "(unrestricted outside protected_paths)"
-    lines: list[str] = [
-        f"# ForgeCruise Coding Task — {request.spec.id}: {request.spec.title}",
-        f"- Kind: `{request.spec.kind.value}`",
-        f"- Allowed Paths: `{allowed_str}`",
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
+    """Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting multi-byte chars.
+
+    Returns `(truncated_text, was_truncated, omitted_bytes)` and prefers cutting on a
+    newline boundary when available.
+    """
+    encoded = text.encode("utf-8")
+    total_bytes = len(encoded)
+    if max_bytes <= 0:
+        return "", total_bytes > 0, total_bytes
+    if total_bytes <= max_bytes:
+        return text, False, 0
+
+    decoded = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    kept_bytes = _utf8_len(decoded)
+    next_is_newline = kept_bytes < total_bytes and encoded[kept_bytes : kept_bytes + 1] == b"\n"
+    if not next_is_newline and not decoded.endswith("\n"):
+        last_nl = decoded.rfind("\n")
+        if last_nl > 0:
+            decoded = decoded[:last_nl]
+            kept_bytes = _utf8_len(decoded)
+
+    omitted_bytes = total_bytes - kept_bytes
+    return decoded, True, omitted_bytes
+
+
+def _truncate_section_with_note(
+    raw_text: str,
+    max_section_bytes: int,
+    note_fn: Callable[[int, int], str],
+) -> tuple[str, str | None]:
+    total_bytes = _utf8_len(raw_text)
+    if total_bytes <= max_section_bytes:
+        return raw_text, None
+
+    worst_note_bytes = _utf8_len(note_fn(total_bytes, total_bytes)) + 1
+    body_budget = max(0, max_section_bytes - worst_note_bytes)
+    truncated, _was_truncated, omitted_bytes = _truncate_utf8_bytes(raw_text, body_budget)
+    return truncated, note_fn(omitted_bytes, total_bytes)
+
+
+def _hard_bound_preserving_footer(prompt: str, footer: str, max_prompt_bytes: int) -> str:
+    if _utf8_len(prompt) <= max_prompt_bytes:
+        return prompt
+    sep_footer = f"\n\n{footer}"
+    footer_bytes = _utf8_len(sep_footer)
+    if max_prompt_bytes <= footer_bytes:
+        truncated_footer, _, _ = _truncate_utf8_bytes(footer, max_prompt_bytes)
+        return truncated_footer
+    prefix_budget = max_prompt_bytes - footer_bytes
+    prefix = prompt[: -len(sep_footer)] if prompt.endswith(sep_footer) else prompt
+    truncated_prefix, _, _ = _truncate_utf8_bytes(prefix, prefix_budget)
+    return f"{truncated_prefix}{sep_footer}"
+
+
+def _spec_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
+    return (
+        f"[Spec truncated: omitted {omitted_bytes} of {total_bytes} UTF-8 bytes "
+        "to stay within CLI argument limits.]"
+    )
+
+
+def _verify_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
+    return (
+        f"[Verification output truncated: omitted {omitted_bytes} of {total_bytes} UTF-8 bytes "
+        "to stay within CLI argument limits. Re-run verify_cmd in the worktree for full logs.]"
+    )
+
+
+def _review_diff_note(base_sha: str, head_sha: str) -> Callable[[int, int], str]:
+    def _build(omitted_bytes: int, total_bytes: int) -> str:
+        return (
+            f"[Diff truncated: omitted {omitted_bytes} of {total_bytes} UTF-8 bytes to stay "
+            f"within CLI argument limits. Inspect omitted changes inside the read-only worktree "
+            f"with: `git diff {base_sha} {head_sha} -- <file>`]"
+        )
+
+    return _build
+
+
+def _assemble_coding_prompt(
+    *,
+    header_lines: list[str],
+    spec_text: str,
+    spec_note: str | None,
+    lessons_lines: list[str],
+    autofix_header_lines: list[str],
+    has_verify_output: bool,
+    verify_text: str,
+    verify_note: str | None,
+    footer_line: str,
+) -> str:
+    lines = [
+        *header_lines,
         "",
         "## Spec Contract",
-        request.spec.body_markdown.strip(),
+        spec_text,
     ]
-
-    if lessons:
-        lines.extend(["", "## Active Engineering Lessons"])
-        for lesson in lessons:
-            lines.append(f"### {lesson.id}: {lesson.title}")
-            lines.append(f"- Cue: {lesson.cue}")
-            lines.append(f"- Guidance: {lesson.guidance}")
-            if lesson.counterexample:
-                lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
-
-    if request.is_autofix:
-        lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
-        if request.prior_findings:
-            lines.append("Resolve all blocking review findings below:")
-            for finding in request.prior_findings:
-                loc = f" ({finding.file_path}:{finding.line})" if finding.file_path else ""
-                lines.append(
-                    f"- [{finding.severity.value.upper()}] {finding.title}{loc}: {finding.detail}"
-                )
-        if request.verify_failure_output:
-            lines.extend(
-                [
-                    "Verification failed with output:",
-                    "```text",
-                    request.verify_failure_output.strip(),
-                    "```",
-                ]
-            )
-
-    lines.extend(
-        [
-            "",
-            "Apply surgical edits directly inside the current worktree. "
-            "Do not edit spec contracts or unauthorized protected paths.",
-        ]
-    )
+    if spec_note:
+        lines.append(spec_note)
+    lines.extend(lessons_lines)
+    lines.extend(autofix_header_lines)
+    if has_verify_output:
+        lines.extend(
+            [
+                "Verification failed with output:",
+                "```text",
+                verify_text,
+                "```",
+            ]
+        )
+        if verify_note:
+            lines.append(verify_note)
+    lines.extend(["", footer_line])
     return "\n".join(lines)
 
 
-def build_review_prompt(request: ReviewRequest) -> str:
-    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
-    changed_str = ", ".join(request.changed_files) or "(none)"
-    return "\n".join(
+def _assemble_review_prompt(
+    *,
+    header: str,
+    spec_text: str,
+    spec_note: str | None,
+    diff_text: str,
+    diff_note: str | None,
+    footer: str,
+) -> str:
+    lines = [
+        header,
+        "",
+        "## Spec Contract",
+        spec_text,
+    ]
+    if spec_note:
+        lines.append(spec_note)
+    lines.extend(
         [
-            f"# Independent Code Review — {request.spec.id}: {request.spec.title}",
-            "You are an independent read-only code reviewer.",
-            f"- Changed files: `{changed_str}`",
-            "",
-            "## Spec Contract",
-            request.spec.body_markdown.strip(),
             "",
             "## Unified Diff",
             "```diff",
-            request.diff_text.strip(),
+            diff_text,
             "```",
-            "",
+        ]
+    )
+    if diff_note:
+        lines.append(diff_note)
+    lines.extend(["", footer])
+    return "\n".join(lines)
+
+
+def build_coding_prompt(
+    request: CodingRequest,
+    lessons: list[Lesson],
+    *,
+    max_prompt_bytes: int = MAX_CLI_PROMPT_BYTES,
+) -> str:
+    """Build Coding / Auto-Fix prompt including Spec boundaries and scoped active Lessons."""
+    allowed_str = ", ".join(request.spec.allowed_paths) or "(unrestricted outside protected_paths)"
+    header_lines = [
+        f"# ForgeCruise Coding Task — {request.spec.id}: {request.spec.title}",
+        f"- Kind: `{request.spec.kind.value}`",
+        f"- Allowed Paths: `{allowed_str}`",
+    ]
+
+    lessons_lines: list[str] = []
+    if lessons:
+        lessons_lines.extend(["", "## Active Engineering Lessons"])
+        for lesson in lessons:
+            lessons_lines.append(f"### {lesson.id}: {lesson.title}")
+            lessons_lines.append(f"- Cue: {lesson.cue}")
+            lessons_lines.append(f"- Guidance: {lesson.guidance}")
+            if lesson.counterexample:
+                lessons_lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
+
+    autofix_header_lines: list[str] = []
+    if request.is_autofix:
+        autofix_header_lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
+        if request.prior_findings:
+            autofix_header_lines.append("Resolve all blocking review findings below:")
+            for finding in request.prior_findings:
+                loc = f" ({finding.file_path}:{finding.line})" if finding.file_path else ""
+                autofix_header_lines.append(
+                    f"- [{finding.severity.value.upper()}] {finding.title}{loc}: {finding.detail}"
+                )
+
+    has_verify_output = bool(request.is_autofix and request.verify_failure_output)
+    raw_spec = request.spec.body_markdown.strip()
+    raw_verify = request.verify_failure_output.strip() if has_verify_output else ""
+    footer_line = (
+        "Apply surgical edits directly inside the current worktree. "
+        "Do not edit spec contracts or unauthorized protected paths."
+    )
+
+    prompt = _assemble_coding_prompt(
+        header_lines=header_lines,
+        spec_text=raw_spec,
+        spec_note=None,
+        lessons_lines=lessons_lines,
+        autofix_header_lines=autofix_header_lines,
+        has_verify_output=has_verify_output,
+        verify_text=raw_verify,
+        verify_note=None,
+        footer_line=footer_line,
+    )
+    if _utf8_len(prompt) <= max_prompt_bytes:
+        return prompt
+
+    empty_overhead = _utf8_len(
+        _assemble_coding_prompt(
+            header_lines=header_lines,
+            spec_text="",
+            spec_note=None,
+            lessons_lines=lessons_lines,
+            autofix_header_lines=autofix_header_lines,
+            has_verify_output=has_verify_output,
+            verify_text="",
+            verify_note=None,
+            footer_line=footer_line,
+        )
+    )
+    remaining = max(0, max_prompt_bytes - empty_overhead)
+    raw_spec_total = _utf8_len(raw_spec)
+    raw_verify_total = _utf8_len(raw_verify)
+
+    if has_verify_output:
+        half = remaining // 2
+        if raw_spec_total <= half:
+            spec_budget = raw_spec_total
+            verify_budget = remaining - spec_budget
+        elif raw_verify_total <= half:
+            verify_budget = raw_verify_total
+            spec_budget = remaining - verify_budget
+        else:
+            spec_budget = half
+            verify_budget = remaining - spec_budget
+        spec_text, spec_note = _truncate_section_with_note(
+            raw_spec, spec_budget, _spec_truncation_note
+        )
+        verify_text, verify_note = _truncate_section_with_note(
+            raw_verify, verify_budget, _verify_truncation_note
+        )
+    else:
+        spec_text, spec_note = _truncate_section_with_note(
+            raw_spec, remaining, _spec_truncation_note
+        )
+        verify_text, verify_note = "", None
+
+    bounded = _assemble_coding_prompt(
+        header_lines=header_lines,
+        spec_text=spec_text,
+        spec_note=spec_note,
+        lessons_lines=lessons_lines,
+        autofix_header_lines=autofix_header_lines,
+        has_verify_output=has_verify_output,
+        verify_text=verify_text,
+        verify_note=verify_note,
+        footer_line=footer_line,
+    )
+    return _hard_bound_preserving_footer(bounded, footer_line, max_prompt_bytes)
+
+
+def build_review_prompt(
+    request: ReviewRequest,
+    *,
+    max_diff_bytes: int = MAX_REVIEW_DIFF_BYTES,
+    max_prompt_bytes: int = MAX_CLI_PROMPT_BYTES,
+) -> str:
+    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
+    changed_str = ", ".join(request.changed_files) or "(none)"
+
+    def _build_header(changed_display: str) -> str:
+        return "\n".join(
+            [
+                f"# Independent Code Review — {request.spec.id}: {request.spec.title}",
+                "You are an independent read-only code reviewer.",
+                f"- Base SHA: `{request.base_sha}`",
+                f"- Head SHA: `{request.head_sha}`",
+                f"- Changed files: `{changed_display}`",
+            ]
+        )
+
+    header = _build_header(changed_str)
+    footer = "\n".join(
+        [
             "Respond with a JSON object matching:",
             '{"summary": "<concise verdict>", "findings": ['
             '{"severity": "blocker|major|minor|nit", "category": "correctness|security|boundary", '
             '"file_path": "path.py", "line": 1, "title": "...", "detail": "..."}]}',
         ]
     )
+
+    raw_spec = request.spec.body_markdown.strip()
+    raw_diff = request.diff_text.strip()
+    raw_spec_total = _utf8_len(raw_spec)
+    raw_diff_total = _utf8_len(raw_diff)
+    diff_note_fn = _review_diff_note(request.base_sha, request.head_sha)
+
+    if raw_diff_total <= max_diff_bytes:
+        diff_text, diff_note = raw_diff, None
+    else:
+        diff_text, _was_truncated, diff_omitted = _truncate_utf8_bytes(raw_diff, max_diff_bytes)
+        diff_note = diff_note_fn(diff_omitted, raw_diff_total)
+
+    prompt = _assemble_review_prompt(
+        header=header,
+        spec_text=raw_spec,
+        spec_note=None,
+        diff_text=diff_text,
+        diff_note=diff_note,
+        footer=footer,
+    )
+    if _utf8_len(prompt) <= max_prompt_bytes:
+        return prompt
+
+    empty_overhead = _utf8_len(
+        _assemble_review_prompt(
+            header=header,
+            spec_text="",
+            spec_note=None,
+            diff_text="",
+            diff_note=None,
+            footer=footer,
+        )
+    )
+    if empty_overhead > max_prompt_bytes and _utf8_len(changed_str) > 128:
+        trimmed_changed, _, _ = _truncate_utf8_bytes(changed_str, 128)
+        header = _build_header(f"{trimmed_changed} ... (truncated)")
+        empty_overhead = _utf8_len(
+            _assemble_review_prompt(
+                header=header,
+                spec_text="",
+                spec_note=None,
+                diff_text="",
+                diff_note=None,
+                footer=footer,
+            )
+        )
+
+    remaining = max(0, max_prompt_bytes - empty_overhead)
+    worst_diff_note = _utf8_len(diff_note_fn(raw_diff_total, raw_diff_total)) + 1
+    diff_desired = (
+        raw_diff_total if raw_diff_total <= max_diff_bytes else max_diff_bytes + worst_diff_note
+    )
+
+    half = remaining // 2
+    if raw_spec_total <= half:
+        spec_budget = raw_spec_total
+        diff_budget = min(diff_desired, remaining - spec_budget)
+    elif diff_desired <= half:
+        diff_budget = diff_desired
+        spec_budget = remaining - diff_budget
+    else:
+        diff_budget = min(diff_desired, half)
+        spec_budget = remaining - diff_budget
+
+    spec_text, spec_note = _truncate_section_with_note(raw_spec, spec_budget, _spec_truncation_note)
+    if raw_diff_total > max_diff_bytes or raw_diff_total > diff_budget:
+        diff_body_budget = min(max_diff_bytes, max(0, diff_budget - worst_diff_note))
+        diff_text, _was_truncated, diff_omitted = _truncate_utf8_bytes(raw_diff, diff_body_budget)
+        diff_note = diff_note_fn(diff_omitted, raw_diff_total)
+    else:
+        diff_text, diff_note = raw_diff, None
+
+    bounded = _assemble_review_prompt(
+        header=header,
+        spec_text=spec_text,
+        spec_note=spec_note,
+        diff_text=diff_text,
+        diff_note=diff_note,
+        footer=footer,
+    )
+    return _hard_bound_preserving_footer(bounded, footer, max_prompt_bytes)
 
 
 def _extract_codex_text(raw_stdout: str) -> str:

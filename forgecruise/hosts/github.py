@@ -45,7 +45,7 @@ _PEM_END_RE = re.compile(r"-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}")
 
 GH_PR_JSON_FIELDS = (
     "number,url,headRefName,baseRefName,headRefOid,state,"
-    "reviewDecision,mergeStateStatus,statusCheckRollup"
+    "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
 )
 
 FAILED_CHECK_CONCLUSIONS = frozenset(
@@ -366,6 +366,31 @@ def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str
     return CheckStatus.PASSED, f"{len(items)} check(s) green"
 
 
+def _is_pr_approved(data: dict[str, Any]) -> bool:
+    review_decision = str(data.get("reviewDecision") or "").strip().upper()
+    if review_decision == "APPROVED":
+        return True
+    if review_decision in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
+        return False
+    if review_decision != "":
+        return False
+
+    raw_reviews = data.get("latestReviews")
+    if not isinstance(raw_reviews, list):
+        return False
+
+    has_approval = False
+    for review in raw_reviews:
+        if not isinstance(review, dict):
+            continue
+        review_state = str(review.get("state") or "").strip().upper()
+        if review_state == "CHANGES_REQUESTED":
+            return False
+        if review_state == "APPROVED":
+            has_approval = True
+    return has_approval
+
+
 def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
     raw_state = str(data.get("state") or "OPEN").upper()
     if raw_state == "MERGED":
@@ -375,7 +400,6 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
     else:
         state = PullRequestState.OPEN
 
-    review_decision = str(data.get("reviewDecision") or "").upper()
     merge_state = str(data.get("mergeStateStatus") or "CLEAN").upper()
     mergeable = merge_state not in {"CONFLICTING", "DIRTY"}
     checks_raw = data.get("statusCheckRollup")
@@ -389,7 +413,7 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
         target_branch=str(data.get("baseRefName") or ""),
         head_sha=str(data.get("headRefOid") or ""),
         state=state,
-        approved=(review_decision == "APPROVED"),
+        approved=_is_pr_approved(data),
         checks_status=checks_status,
         checks_summary=checks_summary,
         mergeable=mergeable,
