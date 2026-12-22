@@ -5,11 +5,20 @@ from __future__ import annotations
 import math
 
 from forgecruise.models import (
+    FindingDisposition,
     ReviewFinding,
     RunPhase,
     RunRecord,
     StageLatencyStats,
     TelemetryReport,
+)
+
+_REFUTED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
+    {
+        FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+        FindingDisposition.REFUTED_BY_VERIFIER,
+        FindingDisposition.REFUTED_BY_POC,
+    }
 )
 
 
@@ -59,6 +68,24 @@ def compute_telemetry(
     intervened = sum(1 for run in runs if run.needs_human_gate is not None)
     intervention_rate = round(intervened / total_runs, 4)
 
+    findings_refuted_count = sum(
+        1 for finding in findings if finding.disposition in _REFUTED_DISPOSITIONS
+    )
+    original_blocking = [
+        finding
+        for finding in findings
+        if (finding.original_severity or finding.severity).blocks_merge
+    ]
+    if original_blocking:
+        filtered_blocking = sum(
+            1
+            for finding in original_blocking
+            if finding.disposition in _REFUTED_DISPOSITIONS or not finding.severity.blocks_merge
+        )
+        false_positive_filter_rate = round(filtered_blocking / len(original_blocking), 4)
+    else:
+        false_positive_filter_rate = 0.0
+
     coding_samples = [run.coding_ms for run in runs if run.coding_ms > 0]
     review_samples = [run.review_ms for run in runs if run.review_ms > 0]
     autofix_samples = [run.autofix_ms for run in runs if run.autofix_ms > 0]
@@ -72,6 +99,8 @@ def compute_telemetry(
         first_pass_review_rate=first_pass_rate,
         avg_autofix_rounds=avg_autofix,
         human_intervention_rate=intervention_rate,
+        findings_refuted_count=findings_refuted_count,
+        false_positive_filter_rate=false_positive_filter_rate,
         coding_latency=compute_percentiles(coding_samples),
         review_latency=compute_percentiles(review_samples),
         autofix_latency=compute_percentiles(autofix_samples),

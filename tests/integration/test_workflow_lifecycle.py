@@ -5,12 +5,14 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from forgecruise.config import load_config, runtime_db_path, specs_root_path
+from forgecruise.config import ReviewPolicyConfig, load_config, runtime_db_path, specs_root_path
 from forgecruise.engine import WorkflowEngine
+from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     FindingDisposition,
     FindingSeverity,
+    FindingVerificationVerdict,
     NeedsHumanGate,
     ReviewMode,
     ReviewRequest,
@@ -605,3 +607,187 @@ def test_promotion_review_uses_frozen_delta_scope_and_converges(
     assert r1_findings[0].severity == FindingSeverity.MINOR
     assert r1_findings[0].original_severity == FindingSeverity.MAJOR
     assert r1_findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+
+
+def test_skeptic_verifier_refutes_false_positive_merges_cleanly_and_records_telemetry(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/skeptic-clean")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(skeptic_verifier_mode="blocking_only"),
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/parser.py": "def parse(raw: str) -> str:\n    return raw.strip()\n"
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/parser.py",
+                            line=2,
+                            title="False positive crash on None",
+                            detail="Claims raw may be None even though caller enforces str.",
+                        )
+                    ]
+                },
+                verifier_verdicts_by_round={
+                    0: [
+                        FindingVerificationVerdict(
+                            finding_id="run-001-r0-f1",
+                            confirmed=False,
+                            rationale="Signature and caller guarantee non-null str.",
+                        )
+                    ]
+                },
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="skeptic-filter",
+        title="Filter false positive blocking finding before autofix",
+        target_branch="feat/skeptic-clean",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert runs[0].autofix_round == 0
+
+    assert [c.review_mode for c in runner.review_calls] == [
+        ReviewMode.FULL,
+        ReviewMode.SKEPTIC_VERIFY,
+    ]
+
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    assert len(detail.findings) == 1
+    assert detail.findings[0].severity == FindingSeverity.MINOR
+    assert detail.findings[0].original_severity == FindingSeverity.MAJOR
+    assert detail.findings[0].disposition == FindingDisposition.REFUTED_BY_VERIFIER
+
+    events = runtime_store.list_events()
+    skeptic_events = [evt for evt in events if evt.event_type == "review.skeptic_verified"]
+    assert len(skeptic_events) == 1
+    assert skeptic_events[0].payload["confirmed"] == 0
+    assert skeptic_events[0].payload["refuted"] == 1
+
+    telemetry = compute_telemetry(
+        runtime_store.list_runs(), runtime_store.list_findings(runs[0].id)
+    )
+    assert telemetry.findings_refuted_count == 1
+    assert telemetry.false_positive_filter_rate == 1.0
+    assert telemetry.first_pass_review_rate == 1.0
+
+
+def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/sharded-r0")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                shard_large_diffs=True,
+                shard_diff_threshold_bytes=8192,
+                max_review_shards=4,
+                max_parallel_shards=2,
+            )
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    early_body = "\n".join(f"EARLY_{i} = {i}" for i in range(600)) + "\n"
+    late_body = "\n".join(f"LATE_{i} = {i}" for i in range(600)) + "\n"
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/early_mod/a.py": early_body,
+                    "app/late_mod/z.py": late_body,
+                },
+                autofix_files_by_round={
+                    1: {
+                        "app/early_mod/a.py": early_body + "FIXED_EARLY = True\n",
+                        "app/late_mod/z.py": late_body + "FIXED_LATE = True\n",
+                    }
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/early_mod/a.py",
+                            line=1,
+                            title="Bug in early module",
+                            detail="Fix early module.",
+                        ),
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/late_mod/z.py",
+                            line=1,
+                            title="Bug in late module",
+                            detail="Fix late module.",
+                        ),
+                    ],
+                    1: [],
+                },
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="sharded-large-diff",
+        title="Catch defects across early and late files in Round 0",
+        target_branch="feat/sharded-r0",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert runs[0].autofix_round == 1
+
+    r0_calls = [c for c in runner.review_calls if c.round_num == 0]
+    r1_calls = [c for c in runner.review_calls if c.round_num == 1]
+    assert len(r0_calls) == 2
+    assert all(c.review_mode == ReviewMode.SHARD for c in r0_calls)
+    assert len(r1_calls) == 1
+    assert r1_calls[0].review_mode == ReviewMode.DELTA_VERIFY
+
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    r0_files = {f.file_path for f in detail.findings if f.round_num == 0}
+    assert r0_files == {"app/early_mod/a.py", "app/late_mod/z.py"}

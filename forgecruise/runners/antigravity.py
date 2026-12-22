@@ -15,12 +15,15 @@ from forgecruise.models import (
     FindingSeverity,
     Lesson,
     ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     ReviewResult,
 )
 from forgecruise.runners.codex import (
     RunnerExecutionError,
     _parse_review_json,
+    _parse_skeptic_verdicts_json,
+    _verdicts_from_structured,
     build_coding_prompt,
     build_review_prompt,
 )
@@ -78,6 +81,33 @@ REVIEW_JSON_SCHEMA: str = json.dumps(
             },
         },
         "required": ["summary", "findings"],
+    },
+    separators=(",", ":"),
+)
+
+SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "verdicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "finding_id": {"type": "string"},
+                        "confirmed": {"type": "boolean"},
+                        "adjusted_severity": {
+                            "type": "string",
+                            "enum": ["blocker", "major", "minor", "nit"],
+                        },
+                        "rationale": {"type": "string"},
+                    },
+                    "required": ["finding_id", "confirmed", "rationale"],
+                },
+            },
+        },
+        "required": ["summary", "verdicts"],
     },
     separators=(",", ":"),
 )
@@ -235,11 +265,16 @@ class AntigravityRunner:
     def run_review(self, request: ReviewRequest) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons injected."""
         prompt = build_review_prompt(request)
+        schema = (
+            SKEPTIC_VERIFY_JSON_SCHEMA
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY
+            else REVIEW_JSON_SCHEMA
+        )
         argv = [
             *self._base_flags(),
             "--sandbox",
             "--json-schema",
-            REVIEW_JSON_SCHEMA,
+            schema,
             "-p",
             prompt,
         ]
@@ -251,6 +286,19 @@ class AntigravityRunner:
         )
 
         structured = envelope.get("structured_output") if envelope is not None else None
+        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            if isinstance(structured, dict):
+                summary, verdicts = _verdicts_from_structured(structured)
+            else:
+                summary, verdicts = _parse_skeptic_verdicts_json(text)
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                verdicts=verdicts,
+                output_log=text,
+                duration_ms=elapsed_ms,
+            )
+
         if isinstance(structured, dict):
             summary, findings = _findings_from_structured(
                 structured,

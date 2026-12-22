@@ -26,6 +26,7 @@ from forgecruise.runners.codex import (
     MAX_REVIEW_DIFF_BYTES,
     CodexRunner,
     RunnerExecutionError,
+    _parse_skeptic_verdicts_json,
     _truncate_utf8_bytes,
     build_coding_prompt,
     build_review_prompt,
@@ -392,3 +393,98 @@ def test_codex_runner_calibrated_delta_verify_prompt_and_evidence_parsing(
     assert finding.spec_clause == "Goal: Handle empty YAML safely"
     assert finding.origin_finding_id == "run-001-r0-f1"
     assert "Active Engineering Lessons" not in captured[0][-1]
+
+
+def test_codex_runner_shard_and_skeptic_verify_prompts_and_verdict_parsing(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+
+    shard_req = ReviewRequest(
+        run_id="run-shard",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        round_num=0,
+        diff_text="diff --git a/forgecruise/specs.py b/forgecruise/specs.py\n+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+        review_mode=ReviewMode.SHARD,
+        shard_index=2,
+        shard_total=4,
+    )
+    shard_prompt = build_review_prompt(shard_req)
+    assert "Shard 2/4" in shard_prompt
+    assert "Shard assigned files: `forgecruise/specs.py`" in shard_prompt
+    assert "caller, import, or type context" in shard_prompt
+    assert "Active Engineering Lessons" not in shard_prompt
+
+    candidate = ReviewFinding(
+        id="run-shard-r0-f1",
+        run_id="run-shard",
+        round_num=0,
+        severity=FindingSeverity.MAJOR,
+        category="correctness",
+        file_path="forgecruise/specs.py",
+        line=12,
+        title="Unchecked None payload",
+        detail="Claimed None causes crash.",
+        evidence_trace="forgecruise/specs.py:12 -> parse(None)",
+    )
+    skeptic_req = ReviewRequest(
+        run_id="run-shard",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        round_num=0,
+        diff_text="+if not payload:\n+    return {}\n",
+        changed_files=["forgecruise/specs.py"],
+        review_mode=ReviewMode.SKEPTIC_VERIFY,
+        prior_findings=[candidate],
+    )
+    skeptic_prompt = build_review_prompt(skeptic_req)
+    assert "adversarial false-positive verifier" in skeptic_prompt
+    assert "run-shard-r0-f1" in skeptic_prompt
+    assert '"verdicts"' in skeptic_prompt
+    assert "Active Engineering Lessons" not in skeptic_prompt
+    assert "LES-001" not in skeptic_prompt
+
+    # Reusable verdict parser handles fenced JSON & null adjusted_severity
+    parsed_summary, parsed_verdicts = _parse_skeptic_verdicts_json(
+        '```json\n{"summary":"Refuted false positive","verdicts":['
+        '{"finding_id":"run-shard-r0-f1","confirmed":false,"adjusted_severity":null,'
+        '"rationale":"Guarded on line 10."}]}\n```'
+    )
+    assert parsed_summary == "Refuted false positive"
+    assert len(parsed_verdicts) == 1
+    assert parsed_verdicts[0].finding_id == "run-shard-r0-f1"
+    assert parsed_verdicts[0].confirmed is False
+    assert parsed_verdicts[0].adjusted_severity is None
+    assert parsed_verdicts[0].rationale == "Guarded on line 10."
+
+    with pytest.raises(RunnerExecutionError, match="valid JSON verdicts"):
+        _parse_skeptic_verdicts_json("not valid json")
+
+    def fake_skeptic_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "summary": "1 finding refuted",
+            "verdicts": [
+                {
+                    "finding_id": "run-shard-r0-f1",
+                    "confirmed": False,
+                    "adjusted_severity": "minor",
+                    "rationale": "Guard already handles empty payload.",
+                }
+            ],
+        }
+        jsonl = json.dumps({"type": "message", "text": json.dumps(payload)})
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+
+    runner = CodexRunner(codex_bin="codex", runner_fn=fake_skeptic_runner)
+    res = runner.run_review(skeptic_req)
+    assert res.findings == []
+    assert len(res.verdicts) == 1
+    assert res.verdicts[0].finding_id == "run-shard-r0-f1"
+    assert res.verdicts[0].confirmed is False
+    assert res.verdicts[0].adjusted_severity == FindingSeverity.MINOR
