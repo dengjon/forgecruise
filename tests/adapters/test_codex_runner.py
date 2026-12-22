@@ -14,6 +14,8 @@ from forgecruise.models import (
     FindingSeverity,
     Lesson,
     LessonStatus,
+    ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     SpecContract,
     SpecKind,
@@ -311,3 +313,82 @@ def test_build_coding_prompt_bounds_oversized_verify_output_and_spec(tmp_path: P
     )
     assert len(prompt_both.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
     assert "Apply surgical edits directly inside the current worktree." in prompt_both
+
+
+def test_codex_runner_calibrated_delta_verify_prompt_and_evidence_parsing(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    prior_finding = ReviewFinding(
+        id="run-001-r0-f1",
+        run_id="run-001",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        category="correctness",
+        file_path="forgecruise/specs.py",
+        line=42,
+        title="Missing empty string check",
+        detail="Empty input raises KeyError.",
+        evidence_trace="forgecruise/specs.py:42 -> parse('') -> KeyError",
+    )
+
+    delta_req = ReviewRequest(
+        run_id="run-001",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        prev_head_sha="b" * 40,
+        head_sha="c" * 40,
+        round_num=1,
+        diff_text="--- full diff omitted in delta mode ---",
+        changed_files=["forgecruise/specs.py", "forgecruise/untouched.py"],
+        review_mode=ReviewMode.DELTA_VERIFY,
+        delta_diff_text=(
+            "--- a/forgecruise/specs.py\n+++ b/forgecruise/specs.py\n@@ -1 +1 @@\n-old\n+new\n"
+        ),
+        delta_changed_files=["forgecruise/specs.py"],
+        prior_findings=[prior_finding],
+    )
+    prompt = build_review_prompt(delta_req)
+    assert "findings: []" in prompt
+    assert "Objective Blocking Severity Contract" in prompt
+    assert "Frozen Issue Ledger" in prompt
+    assert "run-001-r0-f1" in prompt
+    assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
+    assert "Delta changed files: `forgecruise/specs.py`" in prompt
+    assert "--- a/forgecruise/specs.py" in prompt
+    assert "full diff omitted in delta mode" not in prompt
+    assert "Active Engineering Lessons" not in prompt
+
+    captured: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append(list(argv))
+        verdict = {
+            "summary": "Prior finding still present.",
+            "findings": [
+                {
+                    "severity": "blocker",
+                    "category": "correctness",
+                    "file_path": "forgecruise/specs.py",
+                    "line": 42,
+                    "title": "Missing empty string check",
+                    "detail": "Still unhandled.",
+                    "evidence_trace": "forgecruise/specs.py:42 -> empty str -> KeyError",
+                    "spec_clause": "Goal: Handle empty YAML safely",
+                    "origin_finding_id": "run-001-r0-f1",
+                }
+            ],
+        }
+        jsonl = json.dumps({"type": "message", "text": json.dumps(verdict)})
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+
+    runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
+    res = runner.run_review(delta_req)
+    assert res.passed is False
+    assert len(res.findings) == 1
+    finding = res.findings[0]
+    assert finding.evidence_trace == "forgecruise/specs.py:42 -> empty str -> KeyError"
+    assert finding.spec_clause == "Goal: Handle empty YAML safely"
+    assert finding.origin_finding_id == "run-001-r0-f1"
+    assert "Active Engineering Lessons" not in captured[0][-1]

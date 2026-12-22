@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -464,6 +465,67 @@ class GitWorktreeSandbox:
             ["diff", base_sha],
             cwd=worktree_path,
         ).stdout
+
+    def get_diff_between(
+        self, worktree_path: Path, from_sha: str, to_sha: str
+    ) -> tuple[str, list[str]]:
+        """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
+        diff_text = self._run_git(
+            ["diff", from_sha, to_sha],
+            cwd=worktree_path,
+        ).stdout
+        raw_names = self._run_git(
+            ["diff", "--name-only", from_sha, to_sha],
+            cwd=worktree_path,
+        ).stdout.splitlines()
+        changed_files_set: set[str] = set()
+        for item in raw_names:
+            cleaned = item.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            if cleaned:
+                changed_files_set.add(cleaned)
+        return diff_text, sorted(changed_files_set)
+
+    def snapshot_worktree_state(self, worktree_path: Path) -> str:
+        """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""
+        head_sha = self.get_head_sha(worktree_path)
+        status_out = self._run_git(
+            ["status", "--porcelain", "--untracked-files=all"],
+            cwd=worktree_path,
+        ).stdout
+        diff_head = self._run_git(["diff", "HEAD"], cwd=worktree_path).stdout
+        diff_cached = self._run_git(["diff", "--cached"], cwd=worktree_path).stdout
+        untracked = sorted(
+            line.strip()
+            for line in self._run_git(
+                ["ls-files", "--others", "--exclude-standard"],
+                cwd=worktree_path,
+            ).stdout.splitlines()
+            if line.strip()
+        )
+        hasher = hashlib.sha256()
+        for label, part in (
+            ("HEAD", head_sha),
+            ("STATUS", status_out),
+            ("DIFF_HEAD", diff_head),
+            ("DIFF_CACHED", diff_cached),
+        ):
+            hasher.update(label.encode("utf-8"))
+            hasher.update(b"\0")
+            hasher.update(part.encode("utf-8"))
+            hasher.update(b"\0")
+        for rel in untracked:
+            target = worktree_path / rel
+            hasher.update(b"UNTRACKED\0")
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\0")
+            if target.is_symlink():
+                hasher.update(os.readlink(target).encode("utf-8", errors="surrogateescape"))
+            elif target.is_file():
+                hasher.update(target.read_bytes())
+            hasher.update(b"\0")
+        return hasher.hexdigest()
 
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return full HEAD commit SHA inside `worktree_path`."""
