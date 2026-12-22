@@ -42,6 +42,18 @@ HttpGetFn = Callable[[str, dict[str, str]], dict[str, Any]]
 
 _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}")
+_ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|Bearer\s+[A-Za-z0-9._\-]{10,})"
+)
+_CI_SECTION_ANCHOR_RE = re.compile(
+    r"(?:={3,}\s*(?:FAILURES|ERRORS)\s*={3,}|short test summary info)",
+    re.IGNORECASE,
+)
+_CI_SECTION_BOUNDARY_RE = re.compile(r"={3,}\s*[A-Za-z0-9 _-]+\s*={3,}")
+_CI_TRACEBACK_ANCHOR_RE = re.compile(r"Traceback \(most recent call last\):")
+_CI_LINE_ANCHOR_RE = re.compile(r"(?:(?:^|[\s\t])FAILED\s+|##\[error\])")
 
 GH_PR_JSON_FIELDS = (
     "number,url,headRefName,baseRefName,headRefOid,state,"
@@ -341,6 +353,151 @@ class GitHubAppTokenProvider:
         )
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _tail_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    tail_bytes = encoded[-max_bytes:]
+    start = 0
+    while start < len(tail_bytes) and (tail_bytes[start] & 0xC0) == 0x80:
+        start += 1
+    decoded = tail_bytes[start:].decode("utf-8", errors="ignore")
+    nl_pos = decoded.find("\n")
+    if 0 <= nl_pos < len(decoded) // 4 and nl_pos + 1 < len(decoded):
+        return decoded[nl_pos + 1 :]
+    return decoded
+
+
+def _redact_ci_log(raw_log: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_log).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _bound_ci_log(raw_log: str, *, max_bytes: int, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Build a deterministic UTF-8 byte-bounded excerpt prioritizing failures and tail context."""
+    if max_bytes <= 0:
+        return ""
+    cleaned = _redact_ci_log(raw_log, extra_secrets=extra_secrets).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+
+    lines = cleaned.splitlines()
+    ranges: list[tuple[int, int]] = []
+    total_lines = len(lines)
+    for idx, line in enumerate(lines):
+        if _CI_SECTION_ANCHOR_RE.search(line):
+            end = min(total_lines, idx + 80)
+            for scan in range(idx + 1, end):
+                if _CI_SECTION_BOUNDARY_RE.search(lines[scan]) and not _CI_SECTION_ANCHOR_RE.search(
+                    lines[scan]
+                ):
+                    end = scan
+                    break
+            ranges.append((idx, end))
+        elif _CI_TRACEBACK_ANCHOR_RE.search(line):
+            ranges.append((max(0, idx - 1), min(total_lines, idx + 30)))
+        elif _CI_LINE_ANCHOR_RE.search(line):
+            ranges.append((max(0, idx - 2), min(total_lines, idx + 5)))
+
+    if not ranges:
+        marker = "... [truncated]\n"
+        marker_len = len(marker.encode("utf-8"))
+        if max_bytes > marker_len:
+            return marker + _tail_utf8(cleaned, max_bytes - marker_len)
+        return _tail_utf8(cleaned, max_bytes)
+
+    ranges.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    focused_blocks = ["\n".join(lines[start:end]) for start, end in merged]
+    focused_text = "\n...\n".join(focused_blocks)
+    covers_end = merged[-1][1] >= total_lines
+
+    if covers_end and len(focused_text.encode("utf-8")) <= max_bytes:
+        return focused_text
+
+    tail_sep = "\n--- [tail] ---\n"
+    tail_sep_bytes = len(tail_sep.encode("utf-8"))
+    if max_bytes <= tail_sep_bytes + 32:
+        return _truncate_utf8(focused_text, max_bytes)
+
+    tail_budget = min(max(max_bytes // 3, 256), max_bytes - tail_sep_bytes - 32)
+    focused_budget = max_bytes - tail_budget - tail_sep_bytes
+    focused_part = _truncate_utf8(focused_text, focused_budget).rstrip()
+    remaining_for_tail = max_bytes - len(focused_part.encode("utf-8")) - tail_sep_bytes
+    tail_part = _tail_utf8(cleaned, max(0, remaining_for_tail)).strip()
+
+    if not tail_part or focused_part.endswith(tail_part):
+        return _truncate_utf8(focused_part, max_bytes)
+    if not focused_part:
+        return _truncate_utf8(tail_part, max_bytes)
+    return _truncate_utf8(f"{focused_part}{tail_sep}{tail_part}", max_bytes)
+
+
+def _extract_failed_action_run_ids(
+    items: list[dict[str, Any]] | None, *, max_runs: int = 2
+) -> list[str]:
+    if not items or max_runs <= 0:
+        return []
+    run_ids: list[str] = []
+    seen_run_ids: set[str] = set()
+    seen_check_keys: set[tuple[str, str]] = set()
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        conclusion = str(item.get("conclusion") or "").upper()
+        state = str(item.get("state") or "").upper()
+        if not (conclusion in FAILED_CHECK_CONCLUSIONS or state in {"ERROR", "FAILURE"}):
+            continue
+
+        url = str(item.get("detailsUrl") or item.get("targetUrl") or "")
+        match = _ACTIONS_RUN_ID_RE.search(url)
+        if match is None:
+            continue
+
+        run_id = match.group(1)
+        if run_id in seen_run_ids:
+            continue
+
+        raw_name = str(item.get("name") or item.get("context") or "").strip()
+        workflow_name = str(item.get("workflowName") or "").strip()
+        if raw_name:
+            check_key = (workflow_name.lower(), raw_name.lower())
+            if check_key in seen_check_keys:
+                continue
+            seen_check_keys.add(check_key)
+
+        seen_run_ids.add(run_id)
+        run_ids.append(run_id)
+        if len(run_ids) >= max_runs:
+            break
+
+    return run_ids
+
+
 def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str]:
     if not items:
         return CheckStatus.PASSED, "No status checks configured"
@@ -594,6 +751,97 @@ class GitHubCLIAdapter:
         if target_url:
             cmd.extend(["-f", f"target_url={target_url}"])
         self._exec(cmd, check=True, use_bot_token=True)
+
+    def get_failed_checks_log(
+        self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+    ) -> str:
+        """Fetch bounded failed GitHub Actions logs for `pr_number`, failing safe to `""`."""
+        if max_bytes <= 0:
+            return ""
+        try:
+            proc = self._exec(
+                [
+                    self.gh_bin,
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--json",
+                    "statusCheckRollup,headRefOid",
+                ],
+                check=False,
+                use_bot_token=True,
+            )
+            if proc.returncode != 0:
+                return ""
+            payload = json.loads(proc.stdout)
+            if not isinstance(payload, dict):
+                return ""
+
+            payload_head = str(payload.get("headRefOid") or "").strip()
+            wanted_head = head_sha.strip()
+            if (
+                wanted_head
+                and payload_head
+                and not (
+                    payload_head.startswith(wanted_head) or wanted_head.startswith(payload_head)
+                )
+            ):
+                return ""
+
+            checks_raw = payload.get("statusCheckRollup")
+            checks_list = checks_raw if isinstance(checks_raw, list) else None
+            run_ids = _extract_failed_action_run_ids(checks_list, max_runs=2)
+            if not run_ids:
+                return ""
+
+            extra_secrets: tuple[str, ...] = ()
+            if self.token_provider is not None and self.token_provider._cached_token:
+                extra_secrets = (self.token_provider._cached_token,)
+
+            fetched_logs: list[tuple[str, str]] = []
+            for run_id in run_ids:
+                log_proc = self._exec(
+                    [self.gh_bin, "run", "view", run_id, "--log-failed"],
+                    check=False,
+                    use_bot_token=True,
+                )
+                if log_proc.returncode != 0:
+                    continue
+                raw_out = (log_proc.stdout or "").strip()
+                if raw_out:
+                    fetched_logs.append((run_id, raw_out))
+
+            if not fetched_logs:
+                return ""
+
+            sep = "\n\n"
+            sep_bytes = len(sep.encode("utf-8")) * (len(fetched_logs) - 1)
+            available_total = max(0, max_bytes - sep_bytes)
+            per_run_budget = available_total // len(fetched_logs)
+
+            sections: list[str] = []
+            for run_id, raw_out in fetched_logs:
+                header = f"[GitHub Actions run {run_id} failed log]\n"
+                header_bytes = len(header.encode("utf-8"))
+                body_budget = per_run_budget - header_bytes
+                if body_budget <= 0:
+                    excerpt = _bound_ci_log(
+                        raw_out, max_bytes=per_run_budget, extra_secrets=extra_secrets
+                    )
+                    if excerpt:
+                        sections.append(excerpt)
+                else:
+                    excerpt = _bound_ci_log(
+                        raw_out, max_bytes=body_budget, extra_secrets=extra_secrets
+                    )
+                    if excerpt:
+                        sections.append(f"{header}{excerpt}")
+
+            if not sections:
+                return ""
+            return _truncate_utf8(sep.join(sections), max_bytes)
+        except Exception:
+            return ""
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from forgecruise.models import MergeStrategy, PullRequestInfo, SpecContract
+from forgecruise.models import CheckStatus, MergeStrategy, PullRequestInfo, SpecContract
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import build_sanitized_env
 
@@ -160,6 +160,25 @@ class LocalGitAdapter:
             description=description,
             target_url=target_url,
         )
+
+    def get_failed_checks_log(
+        self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+    ) -> str:
+        """Return a concise local failure summary if local PR checks recorded a failure."""
+        if max_bytes <= 0:
+            return ""
+        pr = self.store.get_local_pr(pr_number=pr_number)
+        if pr is None or pr.checks_status != CheckStatus.FAILED:
+            return ""
+        if head_sha.strip() and pr.head_sha and pr.head_sha != head_sha.strip():
+            return ""
+        summary = pr.checks_summary.strip()
+        if not summary:
+            return ""
+        encoded = summary.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return summary
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Append a comment to the local Pull Request record."""

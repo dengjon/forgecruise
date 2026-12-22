@@ -178,6 +178,11 @@ class GitHostAdapter(Protocol):
     ) -> None:
         """Publish a platform-agnostic commit status (`pending`/`success`/`failure`/`error`)."""
 
+    def get_failed_checks_log(
+        self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+    ) -> str:
+        """Fetch bounded diagnostic logs for failed remote CI checks on `pr_number`."""
+
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Publish a structured review or verification comment on the PR."""
 

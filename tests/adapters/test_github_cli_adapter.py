@@ -817,3 +817,193 @@ def test_pr_metadata_comment_round_trip_and_html_comment_escaping() -> None:
     assert parse_pr_metadata_comment(combined) == updated
     assert parse_pr_metadata_comment("Plain markdown without marker") is None
     assert parse_pr_metadata_comment("") is None
+
+
+def test_github_cli_adapter_get_failed_checks_log_parses_dedups_bounds_and_redacts(
+    tmp_path: Path,
+) -> None:
+    fake_pem = tmp_path / "bot.pem"
+    fake_pem.write_text("DUMMY PEM", encoding="utf-8")
+    cfg = GitHubAppConfig(
+        app_id=100001,
+        installation_id=200002,
+        private_key_path=str(fake_pem),
+    )
+    provider = GitHubAppTokenProvider(
+        cfg,
+        sign_fn=lambda _d, _p: b"sig",
+        http_post_fn=lambda _u, _h: {"token": "ghs_live_bot_secret_token_999"},
+    )
+
+    run_view_calls: list[tuple[list[str], dict[str, str] | None]] = []
+    noisy_prefix = "\n".join(
+        f"2026-12-22T10:00:{i % 60:02d}Z pip installing pkg-{i}" for i in range(120)
+    )
+    log_run_1 = (
+        f"{noisy_prefix}\n"
+        "=== FAILURES ===\n"
+        "Traceback (most recent call last):\n"
+        "  File 'tests/test_engine.py', line 42, in test_remote_ci\n"
+        "    assert ok is True\n"
+        "AssertionError: expected True (token ghs_live_bot_secret_token_999 leaked)\n"
+        "FAILED tests/test_engine.py::test_remote_ci - AssertionError\n"
+        "##[error]Process completed with exit code 1.\n"
+        "Unicode tail marker: 中文日志✅\n"
+    )
+    log_run_2 = (
+        "lint\tstep\t2026-12-22T10:01:00Z ##[error]ruff check failed: F401 unused import\n"
+        "lint\tstep\t2026-12-22T10:01:01Z exit status 1\n"
+    )
+
+    def fake_runner(
+        argv: list[str], *, env: dict[str, str] | None = None, **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["pr", "view"]:
+            assert argv[-1] == "statusCheckRollup,headRefOid"
+            assert env is not None and env.get("GH_TOKEN") == "ghs_live_bot_secret_token_999"
+            payload = {
+                "headRefOid": "deadbeef12345678",
+                "statusCheckRollup": [
+                    # Passed check must be ignored
+                    {
+                        "name": "docs",
+                        "workflowName": "Docs",
+                        "conclusion": "SUCCESS",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/900/job/1",
+                    },
+                    # Failed CI check from pull_request event
+                    {
+                        "name": "Backend, Web Console & Repository Hygiene",
+                        "workflowName": "CI",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/1001/job/11",
+                    },
+                    # Same run_id second job -> deduplicated
+                    {
+                        "name": "Backend, Web Console & Repository Hygiene (matrix 2)",
+                        "workflowName": "CI",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/1001/job/12",
+                    },
+                    # Duplicate push+pull_request run for same (workflowName, name) -> deduplicated
+                    {
+                        "name": "Backend, Web Console & Repository Hygiene",
+                        "workflowName": "CI",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/1002/job/21",
+                    },
+                    # Second distinct failed workflow run -> included (up to max 2)
+                    {
+                        "name": "lint",
+                        "workflowName": "Lint",
+                        "state": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/2001/job/31",
+                    },
+                    # Third distinct failed workflow run -> capped at 2
+                    {
+                        "name": "security",
+                        "workflowName": "Security",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/3001/job/41",
+                    },
+                ],
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+        if argv[1:3] == ["run", "view"]:
+            run_view_calls.append((list(argv), dict(env) if env is not None else None))
+            assert "--log-failed" in argv
+            assert env is not None and env.get("GH_TOKEN") == "ghs_live_bot_secret_token_999"
+            run_id = argv[3]
+            if run_id == "1001":
+                return subprocess.CompletedProcess(argv, 0, stdout=log_run_1, stderr="")
+            if run_id == "2001":
+                return subprocess.CompletedProcess(argv, 0, stdout=log_run_2, stderr="")
+            raise AssertionError(f"Unexpected run_id fetched: {run_id}")
+
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    adapter = GitHubCLIAdapter(
+        tmp_path,
+        gh_bin="gh",
+        token_provider=provider,
+        runner_fn=fake_runner,
+    )
+
+    excerpt = adapter.get_failed_checks_log(
+        pr_number=19,
+        head_sha="deadbeef12345678",
+        max_bytes=1200,
+    )
+    # Only runs 1001 and 2001 fetched (1002 deduplicated as duplicate CI check, 3001 capped)
+    assert [argv[3] for argv, _env in run_view_calls] == ["1001", "2001"]
+    assert len(excerpt.encode("utf-8")) <= 1200
+    assert "FAILURES" in excerpt
+    assert "FAILED tests/test_engine.py::test_remote_ci" in excerpt
+    assert "##[error]ruff check failed" in excerpt
+    assert "ghs_live_bot_secret_token_999" not in excerpt
+    assert "[REDACTED]" in excerpt
+
+
+def test_github_cli_adapter_get_failed_checks_log_fails_safe_on_errors(tmp_path: Path) -> None:
+    # 1. gh pr view CLI / permission error -> ""
+    def pr_view_403(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="HTTP 403: Resource not accessible"
+        )
+
+    adapter_403 = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=pr_view_403)
+    assert adapter_403.get_failed_checks_log(pr_number=19, head_sha="abc1234") == ""
+
+    # 2. Invalid JSON from gh pr view -> ""
+    def bad_json(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="not-json", stderr="")
+
+    adapter_bad_json = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=bad_json)
+    assert adapter_bad_json.get_failed_checks_log(pr_number=19, head_sha="abc1234") == ""
+
+    # 3. gh run view --log-failed permission error -> ""
+    def run_view_403(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1:3] == ["pr", "view"]:
+            payload = {
+                "headRefOid": "abc1234",
+                "statusCheckRollup": [
+                    {
+                        "name": "verify",
+                        "conclusion": "FAILURE",
+                        "detailsUrl": "https://github.com/org/repo/actions/runs/555/job/1",
+                    }
+                ],
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="HTTP 403: Must have actions:read permission"
+        )
+
+    adapter_run_403 = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=run_view_403)
+    assert adapter_run_403.get_failed_checks_log(pr_number=19, head_sha="abc1234") == ""
+
+    # 4. Stale headRefOid mismatch -> ""
+    def stale_head(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "headRefOid": "oldcommit999",
+            "statusCheckRollup": [
+                {
+                    "name": "verify",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/555/job/1",
+                }
+            ],
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    adapter_stale = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=stale_head)
+    assert adapter_stale.get_failed_checks_log(pr_number=19, head_sha="newcommit111") == ""
+
+    # 5. Subprocess raises OSError -> ""
+    def exploding_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _ = argv
+        raise OSError("gh binary missing")
+
+    adapter_oserr = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=exploding_runner)
+    assert adapter_oserr.get_failed_checks_log(pr_number=19, head_sha="abc1234") == ""
