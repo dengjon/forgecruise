@@ -37,8 +37,9 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | [`web/src/views/SpecsView.tsx`](../../web/src/views/SpecsView.tsx) | Live-Ops 分区 Specs 工作台：顶部 Live Ops 漏斗统计与运行中任务直跳胶囊、高对比度 `Needs You` 横幅（无待处理门控时零占位）、严格三分区（`Active Pipeline` / `Draft Pool` / `Archive`）与多维组合筛选/分组栏。 |
 | [`web/src/components/SpecTable.tsx`](../../web/src/components/SpecTable.tsx) | 默认高密度单行 Specs 表格视图：区分 `Runnable`/`Blocked` 就绪态、集成分支与 Promotion 进度条、阻塞上游跳转、PR/Run 快捷跳转与可折叠分组。 |
 | [`web/src/components/StacksDagView.tsx`](../../web/src/components/StacksDagView.tsx) | `Active Pipeline` 专属集成分支栈与左至右拓扑深度 DAG 视图：展示 Promotion 栈合并进度条，悬停节点无抖动高亮上游阻塞项与下游依赖项。 |
-| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 多轮执行时间线、项目/阶段/执行主机与可选只读 ADE 上下文徽章、认识论隔离徽章、审查发现与日志/Diff 折叠面板。 |
-| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 响应当前 `project`/`owner` 范围的效能指标条、阶段 `P50`/`P95` 延迟、只读改进建议卡片与 `specs/lessons/` 经验目录。 |
+| [`web/src/utils/convergence.ts`](../../web/src/utils/convergence.ts) | 纯函数轮次归组与收敛差分工具：按 `round_num` 归组执行步骤与审查发现、区分主步骤与轻量校验微步骤（`path_check`/`pr_sync`）、计算跨轮收敛标签（`fixed`/`recurred`/`escalated`/`new`/`open`）与阶段延迟瀑布流分段。 |
+| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 实时执行监控与轮次收敛调试器：支持可搜索、按阶段筛选且限高独立滚动的 Run 侧边栏、运行中实时秒级计时器、跨轮阶段延迟瀑布流、可点击外链 PR 与 `Changed Files` 子标签页、可折叠 `Round N` 卡片、紧凑微步骤状态条以及内联挂载于审查步骤下方的跨轮收敛发现列表与日志/Diff 折叠面板。 |
+| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 高信噪比 Harness 诊断视图：默认聚焦未解决风险（支持切换查看已解决历史建议）、展示四态 `Total Runs` 分布与假阳性过滤率指标、人类可读四阶段 `P50`/`P95` 延迟、可折叠单行摘要失败聚类，以及支持全文检索与 `source_run_id` 直跳 `Runs` 的 `specs/lessons/` 经验目录。 |
 | [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：按需懒加载 `GET /api/specs/{id}` 全量契约并提供安全 Markdown `Rendered`/`Raw` 切换，展示 Owner/Reviewers/Dispatch Mode、远端 Dispatch 错误摘录、完整 Run 历史、外链 PR、Promotion 成员互跳、上下游依赖状态导航与一键复制 CLI 命令。 |
 
 ---

@@ -8,6 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import type { ReviewFinding, TimelineStep } from "./api/client";
+import {
+  annotateFindingsConvergence,
+  buildWaterfallSegments,
+  groupTimelineByRound,
+  isUnresolvedOrRecurred,
+} from "./utils/convergence";
 import {
   computeElapsedMs,
   formatDurationMs,
@@ -644,6 +651,305 @@ describe("Shared Frontend Utilities", () => {
     expect(safeLink).toHaveAttribute("href", "https://example.com");
     expect(screen.queryByRole("link", { name: "Bad" })).not.toBeInTheDocument();
     expect(screen.getByText("Bad")).toBeInTheDocument();
+  });
+
+  it("groups timeline rounds, preserves multiple coding attempts, separates micro-steps, and computes cross-round finding deltas", () => {
+    const baseNow = Date.parse("2026-12-21T12:05:00Z");
+    const steps: TimelineStep[] = [
+      {
+        id: "s-r0-code-timeout",
+        run_id: "run-conv",
+        round_num: 0,
+        kind: "coding",
+        status: "failed",
+        summary: "Timed out after partial worktree progress",
+        duration_ms: 180_000,
+        output_excerpt: "partial checkpoint saved",
+        diff_excerpt: "",
+        lessons_injected: ["LES-001"],
+        started_at: "2026-12-21T12:00:00Z",
+        finished_at: "2026-12-21T12:03:00Z",
+      },
+      {
+        id: "s-r0-code-cont",
+        run_id: "run-conv",
+        round_num: 0,
+        kind: "coding",
+        status: "passed",
+        summary: "Progress-aware continuation completed patch",
+        duration_ms: 45_000,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: ["LES-001"],
+        started_at: "2026-12-21T12:03:00Z",
+        finished_at: "2026-12-21T12:03:45Z",
+      },
+      {
+        id: "s-r0-path",
+        run_id: "run-conv",
+        round_num: 0,
+        kind: "path_check",
+        status: "passed",
+        summary: "Allowed paths verified",
+        duration_ms: 120,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+      },
+      {
+        id: "s-r0-pr",
+        run_id: "run-conv",
+        round_num: 0,
+        kind: "pr_sync",
+        status: "passed",
+        summary: "Synced PR #42",
+        duration_ms: 850,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+      },
+      {
+        id: "s-r0-review",
+        run_id: "run-conv",
+        round_num: 0,
+        kind: "review",
+        status: "failed",
+        summary: "3 active findings reported",
+        duration_ms: 14_000,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+      },
+      {
+        id: "s-r1-autofix",
+        run_id: "run-conv",
+        round_num: 1,
+        kind: "autofix",
+        status: "passed",
+        summary: "Applied autofix round 1",
+        duration_ms: 25_000,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: ["LES-001"],
+      },
+      {
+        id: "s-r1-review",
+        run_id: "run-conv",
+        round_num: 1,
+        kind: "review",
+        status: "failed",
+        summary: "Remaining issues after autofix",
+        duration_ms: 11_000,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+      },
+      {
+        id: "s-r2-verify",
+        run_id: "run-conv",
+        round_num: 2,
+        kind: "verify",
+        status: "running",
+        summary: "Running pytest suite",
+        duration_ms: 0,
+        output_excerpt: "",
+        diff_excerpt: "",
+        lessons_injected: [],
+        started_at: "2026-12-21T12:04:40Z",
+        finished_at: null,
+      },
+    ];
+
+    const findings: ReviewFinding[] = [
+      {
+        id: "f-r0-fixed",
+        run_id: "run-conv",
+        round_num: 0,
+        severity: "blocker",
+        category: "correctness",
+        file_path: "app/parser.py",
+        line: 22,
+        title: "Missing cursor digit check",
+        detail: "Guard int() conversion.",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r0-recur",
+        run_id: "run-conv",
+        round_num: 0,
+        severity: "major",
+        category: "security",
+        file_path: "app/auth.py",
+        line: 45,
+        title: "Unvalidated redirect URL target",
+        detail: "Reject javascript URLs.",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r0-escalate",
+        run_id: "run-conv",
+        round_num: 0,
+        severity: "minor",
+        category: "concurrency",
+        file_path: "app/store.py",
+        line: 90,
+        title: "Lock release race on WAL checkpoint",
+        detail: "Ensure finally unlocks.",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r1-recur",
+        run_id: "run-conv",
+        round_num: 1,
+        severity: "major",
+        category: "security",
+        file_path: "app/auth.py",
+        line: 48,
+        title: "Unvalidated redirect target scheme",
+        detail: "Still accepts unsafe protocol.",
+        origin_finding_id: "f-r0-recur",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r1-escalate",
+        run_id: "run-conv",
+        round_num: 1,
+        severity: "blocker",
+        category: "concurrency",
+        file_path: "app/store.py",
+        line: 92,
+        title: "WAL checkpoint lock release race causes deadlock",
+        detail: "Fallback match by file_path + category + tokens escalated to blocker.",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r1-new",
+        run_id: "run-conv",
+        round_num: 1,
+        severity: "major",
+        category: "typing",
+        file_path: "app/models.py",
+        line: 14,
+        title: "Nullable field lacks default guard",
+        detail: "Introduced in autofix round.",
+        disposition: "active",
+        disposition_reason: "",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r1-refuted",
+        run_id: "run-conv",
+        round_num: 1,
+        severity: "minor",
+        category: "correctness",
+        file_path: "app/utils.py",
+        line: 8,
+        title: "False positive missing import",
+        detail: "Verifier proved import exists.",
+        original_severity: "blocker",
+        disposition: "refuted_by_verifier",
+        disposition_reason: "Static symbol check confirmed helper is imported.",
+        evidence_trace: "",
+      },
+      {
+        id: "f-r1-oos",
+        run_id: "run-conv",
+        round_num: 1,
+        severity: "nit",
+        category: "style",
+        file_path: "docs/guide.md",
+        line: 3,
+        title: "Out of scope wording suggestion",
+        detail: "Outside allowed paths.",
+        original_severity: "major",
+        disposition: "downgraded_out_of_scope",
+        disposition_reason: "File outside spec allowed_paths.",
+        evidence_trace: "",
+      },
+    ];
+
+    const groups = groupTimelineByRound(steps, findings, baseNow);
+    expect(groups.map((g) => g.roundNum)).toEqual([0, 1, 2]);
+
+    // Round 0 preserves both chronological coding attempts and separates micro-steps
+    expect(groups[0].primarySteps.map((s) => s.id)).toEqual([
+      "s-r0-code-timeout",
+      "s-r0-code-cont",
+      "s-r0-review",
+    ]);
+    expect(groups[0].microSteps.map((s) => s.kind)).toEqual([
+      "path_check",
+      "pr_sync",
+    ]);
+    expect(groups[0].severityCounts).toEqual({
+      blocker: 1,
+      major: 1,
+      minor: 1,
+      nit: 0,
+      filtered: 0,
+    });
+
+    // Round 1 counts active vs filtered findings accurately
+    expect(groups[1].severityCounts).toEqual({
+      blocker: 1,
+      major: 2,
+      minor: 0,
+      nit: 0,
+      filtered: 2,
+    });
+
+    // Round 2 running verify step computes live elapsed 20_000ms (not frozen at 0ms)
+    expect(groups[2].status).toBe("running");
+    expect(groups[2].durationMs).toBe(20_000);
+
+    // Cross-round deltas
+    const annotated = annotateFindingsConvergence(findings, steps);
+    const byId = new Map(annotated.map((item) => [item.finding.id, item]));
+
+    expect(byId.get("f-r0-fixed")?.delta).toBe("fixed");
+    expect(byId.get("f-r0-recur")?.delta).toBe("recurred");
+    expect(byId.get("f-r0-escalate")?.delta).toBe("escalated");
+
+    expect(byId.get("f-r1-recur")?.delta).toBe("recurred");
+    expect(byId.get("f-r1-escalate")?.delta).toBe("escalated");
+    expect(byId.get("f-r1-escalate")?.previousSeverity).toBe("minor");
+    expect(byId.get("f-r1-new")?.delta).toBe("new");
+
+    expect(byId.get("f-r1-refuted")?.delta).toBe("filtered");
+    expect(byId.get("f-r1-refuted")?.isFiltered).toBe(true);
+    expect(byId.get("f-r1-oos")?.delta).toBe("filtered");
+
+    expect(isUnresolvedOrRecurred(byId.get("f-r0-fixed")!)).toBe(false);
+    expect(isUnresolvedOrRecurred(byId.get("f-r1-refuted")!)).toBe(false);
+    expect(isUnresolvedOrRecurred(byId.get("f-r1-recur")!)).toBe(true);
+    expect(isUnresolvedOrRecurred(byId.get("f-r1-escalate")!)).toBe(true);
+    expect(isUnresolvedOrRecurred(byId.get("f-r1-new")!)).toBe(true);
+
+    // Waterfall segments include all primary steps including running step elapsed time
+    const waterfall = buildWaterfallSegments(
+      steps,
+      { codingMs: 225_000, reviewMs: 25_000, autofixMs: 25_000, verifyMs: 0 },
+      baseNow,
+    );
+    expect(waterfall.map((seg) => seg.id)).toEqual([
+      "s-r0-code-timeout",
+      "s-r0-code-cont",
+      "s-r0-review",
+      "s-r1-autofix",
+      "s-r1-review",
+      "s-r2-verify",
+    ]);
+    expect(waterfall[waterfall.length - 1].durationMs).toBe(20_000);
   });
 });
 
@@ -2036,5 +2342,641 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     const specUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
     expect(specUrls).toEqual(["/api/overview", "/api/specs?include_body=false"]);
+  });
+
+  it("upgrades Runs view with search/phase filters, live ticking timer, stage waterfall, clickable PR, Changed Files, and round-grouped inline findings convergence", async () => {
+    const startedAgoIso = new Date(Date.now() - 200_000).toISOString();
+    const runningStepIso = new Date(Date.now() - 18_000).toISOString();
+
+    const richRuns = [
+      {
+        ...MOCK_RUNS[0],
+        id: "run-live-777",
+        spec_id: "FEAT-003",
+        phase: "verifying",
+        target_branch: "main",
+        pr_number: 77,
+        pr_url: "https://github.com/org/repo/pull/77",
+        head_sha: "abcdef1234567890abcdef1234567890abcdef12",
+        coding_ms: 95_000,
+        review_ms: 32_000,
+        autofix_ms: 48_000,
+        verify_ms: 0,
+        changed_files: [
+          "web/src/views/RunsView.tsx",
+          "web/src/utils/convergence.ts",
+        ],
+        started_at: startedAgoIso,
+        finished_at: null,
+      },
+      {
+        ...MOCK_RUNS[1],
+        id: "run-conv-200",
+        spec_id: "REFACTOR-001",
+        phase: "needs_human",
+        target_branch: "release/1.2",
+        pr_number: 200,
+        pr_url: "https://github.com/org/repo/pull/200",
+        coding_ms: 125_000,
+        review_ms: 45_000,
+        autofix_ms: 35_000,
+        verify_ms: 61_000,
+        changed_files: ["app/store.py", "app/auth.py"],
+      },
+      {
+        ...MOCK_RUNS[2],
+        id: "run-merged-100",
+        spec_id: "MERGED-001",
+        phase: "merged",
+        target_branch: "main",
+        pr_number: 100,
+        pr_url: "https://github.com/org/repo/pull/100",
+        coding_ms: 15_000,
+        review_ms: 10_000,
+        autofix_ms: 0,
+        verify_ms: 12_000,
+        changed_files: ["app/core.py"],
+      },
+      {
+        ...MOCK_RUNS[2],
+        id: "run-abort-050",
+        spec_id: "CLOSED-001",
+        phase: "aborted",
+        target_branch: "feat/old",
+        pr_number: null,
+        pr_url: null,
+        coding_ms: 18_000,
+        review_ms: 0,
+        autofix_ms: 0,
+        verify_ms: 0,
+        changed_files: [],
+      },
+    ];
+
+    const richDetails: Record<string, unknown> = {
+      "run-live-777": {
+        ...richRuns[0],
+        steps: [
+          {
+            id: "step-r0-code-1",
+            run_id: "run-live-777",
+            round_num: 0,
+            kind: "coding",
+            status: "failed",
+            summary: "First coding attempt timed out with partial progress",
+            duration_ms: 60_000,
+            output_excerpt: "partial worktree changes kept",
+            diff_excerpt: "+const keep = true;",
+            lessons_injected: ["LES-001"],
+            started_at: startedAgoIso,
+          },
+          {
+            id: "step-r0-code-2",
+            run_id: "run-live-777",
+            round_num: 0,
+            kind: "coding",
+            status: "passed",
+            summary: "Continuation attempt completed feature",
+            duration_ms: 35_000,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: ["LES-001"],
+            started_at: startedAgoIso,
+          },
+          {
+            id: "step-r0-path",
+            run_id: "run-live-777",
+            round_num: 0,
+            kind: "path_check",
+            status: "passed",
+            summary: "2 files inside allowed_paths",
+            duration_ms: 95,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: [],
+          },
+          {
+            id: "step-r0-pr",
+            run_id: "run-live-777",
+            round_num: 0,
+            kind: "pr_sync",
+            status: "passed",
+            summary: "Updated PR #77",
+            duration_ms: 1200,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: [],
+          },
+          {
+            id: "step-r0-rev",
+            run_id: "run-live-777",
+            round_num: 0,
+            kind: "review",
+            status: "failed",
+            summary: "Round 0 review found 3 issues",
+            duration_ms: 18_000,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: [],
+          },
+          {
+            id: "step-r1-fix",
+            run_id: "run-live-777",
+            round_num: 1,
+            kind: "autofix",
+            status: "passed",
+            summary: "Auto-fix addressed round 0 feedback",
+            duration_ms: 48_000,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: ["LES-001"],
+          },
+          {
+            id: "step-r1-rev",
+            run_id: "run-live-777",
+            round_num: 1,
+            kind: "review",
+            status: "failed",
+            summary: "Round 1 review found lingering & escalated issues",
+            duration_ms: 14_000,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: [],
+          },
+          {
+            id: "step-r1-verify",
+            run_id: "run-live-777",
+            round_num: 1,
+            kind: "verify",
+            status: "running",
+            summary: "Executing frontend verification build",
+            duration_ms: 0,
+            output_excerpt: "",
+            diff_excerpt: "",
+            lessons_injected: [],
+            started_at: runningStepIso,
+            finished_at: null,
+          },
+        ],
+        findings: [
+          {
+            id: "find-r0-a",
+            run_id: "run-live-777",
+            round_num: 0,
+            severity: "blocker",
+            category: "correctness",
+            file_path: "web/src/views/RunsView.tsx",
+            line: 40,
+            title: "Missing timer cleanup on unmount",
+            detail: "Clear interval inside useEffect cleanup.",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r0-b",
+            run_id: "run-live-777",
+            round_num: 0,
+            severity: "major",
+            category: "security",
+            file_path: "web/src/views/RunsView.tsx",
+            line: 88,
+            title: "Unchecked external PR URL protocol",
+            detail: "Validate http or https scheme.",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r0-c",
+            run_id: "run-live-777",
+            round_num: 0,
+            severity: "minor",
+            category: "state",
+            file_path: "web/src/utils/convergence.ts",
+            line: 120,
+            title: "Round collapse key leaks across runs",
+            detail: "Namespace collapse map by run id.",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r1-b",
+            run_id: "run-live-777",
+            round_num: 1,
+            severity: "major",
+            category: "security",
+            file_path: "web/src/views/RunsView.tsx",
+            line: 92,
+            title: "External PR link still permits non-http protocol",
+            detail: "Use isSafeHttpUrl helper.",
+            origin_finding_id: "find-r0-b",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r1-c",
+            run_id: "run-live-777",
+            round_num: 1,
+            severity: "blocker",
+            category: "state",
+            file_path: "web/src/utils/convergence.ts",
+            line: 124,
+            title: "Round collapse key leaks across runs causing stale view",
+            detail: "Escalated because switching runs hides active round.",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r1-new",
+            run_id: "run-live-777",
+            round_num: 1,
+            severity: "minor",
+            category: "a11y",
+            file_path: "web/src/views/RunsView.tsx",
+            line: 155,
+            title: "Missing aria-expanded on round toggle",
+            detail: "Add aria-expanded attribute.",
+            disposition: "active",
+            disposition_reason: "",
+            evidence_trace: "",
+          },
+          {
+            id: "find-r1-refuted",
+            run_id: "run-live-777",
+            round_num: 1,
+            severity: "minor",
+            category: "correctness",
+            file_path: "web/src/utils/convergence.ts",
+            line: 12,
+            title: "Refuted empty array crash claim",
+            detail: "Verifier proved early return guards empty array.",
+            original_severity: "blocker",
+            disposition: "refuted_by_verifier",
+            disposition_reason: "Guarded by findings.length === 0 early return.",
+            evidence_trace: "",
+          },
+        ],
+      },
+      "run-conv-200": { ...richRuns[1], steps: [], findings: [] },
+      "run-merged-100": { ...richRuns[2], steps: [], findings: [] },
+      "run-abort-050": { ...richRuns[3], steps: [], findings: [] },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview") payload = MOCK_OVERVIEW;
+        else if (url.pathname === "/api/specs") payload = MOCK_SPECS_SUMMARY;
+        else if (url.pathname === "/api/runs") payload = richRuns;
+        else if (url.pathname.startsWith("/api/runs/")) {
+          const id = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+          payload = richDetails[id] ?? richDetails["run-live-777"];
+        } else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-live-777");
+    const { container } = render(<App />);
+
+    // 1. Live execution monitor header renders human-readable durations (zero raw 4+ digit ms),
+    //    clickable external PR link, stage latency waterfall, and live elapsed timer
+    await waitFor(() => {
+      expect(screen.getByTestId("stage-latency-waterfall")).toBeInTheDocument();
+    });
+    expect(container.textContent).not.toMatch(/\b\d{4,}ms\b/);
+
+    const prLink = screen.getByRole("link", { name: /PR #77/i });
+    expect(prLink).toHaveAttribute(
+      "href",
+      "https://github.com/org/repo/pull/77",
+    );
+    expect(screen.getByTestId("run-elapsed-timer").textContent).toMatch(
+      /Live · 3m 2\ds/,
+    );
+
+    // 2. Round-grouped timeline: Round 0 preserves both chronological coding attempts,
+    //    compacts path_check/pr_sync into single strip, and binds inline findings with deltas
+    const round0 = container.querySelector('[data-round-card="0"]') as HTMLElement;
+    const round1 = container.querySelector('[data-round-card="1"]') as HTMLElement;
+    expect(round0).toBeTruthy();
+    expect(round1).toBeTruthy();
+
+    expect(
+      within(round0).getByText("First coding attempt timed out with partial progress"),
+    ).toBeInTheDocument();
+    expect(
+      within(round0).getByText("Continuation attempt completed feature"),
+    ).toBeInTheDocument();
+
+    const microStrip = within(round0).getByTestId("round-0-micro-strip");
+    expect(within(microStrip).getByText("path_check")).toBeInTheDocument();
+    expect(within(microStrip).getByText("pr_sync")).toBeInTheDocument();
+
+    expect(within(round0).getByText("Fixed in next round")).toBeInTheDocument();
+    expect(within(round1).getByText("Recurred")).toBeInTheDocument();
+    expect(within(round1).getByText("Escalated")).toBeInTheDocument();
+    expect(within(round1).getByText("New")).toBeInTheDocument();
+    expect(within(round1).getByText("Refuted by Verifier")).toBeInTheDocument();
+
+    // Expand refuted finding -> displays original_severity and disposition_reason
+    fireEvent.click(
+      within(round1).getByRole("button", {
+        name: /Refuted empty array crash claim/i,
+      }),
+    );
+    expect(
+      within(round1).getByText("Guarded by findings.length === 0 early return."),
+    ).toBeInTheDocument();
+    expect(within(round1).getByText("Original severity:")).toBeInTheDocument();
+
+    // 3. Toggle "Unresolved / Recurred only" hides Fixed and Refuted findings while keeping active deltas
+    fireEvent.click(screen.getByLabelText("Unresolved / Recurred only"));
+    expect(
+      within(round0).queryByText("Missing timer cleanup on unmount"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(round1).queryByText("Refuted empty array crash claim"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(round1).getByText("External PR link still permits non-http protocol"),
+    ).toBeInTheDocument();
+    expect(
+      within(round1).getByText(
+        "Round collapse key leaks across runs causing stale view",
+      ),
+    ).toBeInTheDocument();
+
+    // 4. Switch to Changed Files (2) sub-tab
+    fireEvent.click(screen.getByRole("tab", { name: "Changed Files (2)" }));
+    const filesPanel = screen.getByTestId("changed-files-panel");
+    expect(
+      within(filesPanel).getByText("web/src/views/RunsView.tsx"),
+    ).toBeInTheDocument();
+    expect(
+      within(filesPanel).getByText("web/src/utils/convergence.ts"),
+    ).toBeInTheDocument();
+
+    // 5. Run sidebar phase filtering and search across id/spec/branch/#PR
+    const sidebar = screen.getByRole("complementary");
+    const phaseGroup = within(sidebar).getByRole("group", {
+      name: "Filter runs by phase",
+    });
+
+    fireEvent.click(within(phaseGroup).getByRole("button", { name: "Merged" }));
+    expect(within(sidebar).getByText("run-merged-100")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("run-abort-050")).not.toBeInTheDocument();
+
+    fireEvent.click(within(phaseGroup).getByRole("button", { name: "Aborted" }));
+    expect(within(sidebar).getByText("run-abort-050")).toBeInTheDocument();
+    expect(
+      within(sidebar).queryByText("run-merged-100"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(within(phaseGroup).getByRole("button", { name: "All" }));
+    const runSearch = within(sidebar).getByLabelText("Search runs");
+    fireEvent.change(runSearch, { target: { value: "#200" } });
+    expect(within(sidebar).getByText("run-conv-200")).toBeInTheDocument();
+    expect(within(sidebar).queryByText("run-live-777")).not.toBeInTheDocument();
+
+    fireEvent.change(runSearch, { target: { value: "release/1.2" } });
+    expect(within(sidebar).getByText("run-conv-200")).toBeInTheDocument();
+  });
+
+  it("ticks elapsed duration every second for active runs and running timeline steps", async () => {
+    vi.useFakeTimers();
+    const baseTime = Date.parse("2026-12-21T12:01:00Z");
+    vi.setSystemTime(baseTime);
+
+    const liveRun = {
+      ...MOCK_RUNS[0],
+      id: "run-tick-001",
+      spec_id: "FEAT-003",
+      phase: "verifying",
+      coding_ms: 15_000,
+      review_ms: 10_000,
+      autofix_ms: 0,
+      verify_ms: 0,
+      started_at: "2026-12-21T12:00:20Z",
+      finished_at: null,
+    };
+
+    const liveDetail = {
+      ...liveRun,
+      steps: [
+        {
+          id: "step-tick-verify",
+          run_id: "run-tick-001",
+          round_num: 0,
+          kind: "verify",
+          status: "running",
+          summary: "Running live verification",
+          duration_ms: 0,
+          output_excerpt: "",
+          diff_excerpt: "",
+          lessons_injected: [],
+          started_at: "2026-12-21T12:00:50Z",
+          finished_at: null,
+        },
+      ],
+      findings: [],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview") payload = MOCK_OVERVIEW;
+        else if (url.pathname === "/api/specs") payload = MOCK_SPECS_SUMMARY;
+        else if (url.pathname === "/api/runs") payload = [liveRun];
+        else if (url.pathname.startsWith("/api/runs/")) payload = liveDetail;
+        else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-tick-001");
+    render(<App />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("run-elapsed-timer").textContent).toContain(
+      "Live · 40s",
+    );
+    expect(screen.getAllByText("10s").length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+    });
+
+    expect(screen.getByTestId("run-elapsed-timer").textContent).toContain(
+      "Live · 45s",
+    );
+    expect(screen.getAllByText("15s").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("upgrades Harness view with unresolved risk scope toggle, 4-state KPIs, human-readable 4-stage latencies, collapsible Failure Clusters, and searchable Lessons with source_run_id jump", async () => {
+    const richHarness = {
+      telemetry: {
+        total_runs: 10,
+        merged_runs: 5,
+        active_runs: 2,
+        needs_human_runs: 2,
+        aborted_runs: 1,
+        first_pass_review_rate: 0.7,
+        avg_autofix_rounds: 0.8,
+        human_intervention_rate: 0.2,
+        findings_refuted_count: 4,
+        false_positive_filter_rate: 0.25,
+        coding_latency: { p50_ms: 95_000, p95_ms: 215_000 },
+        review_latency: { p50_ms: 42_000, p95_ms: 88_000 },
+        autofix_latency: { p50_ms: 65_000, p95_ms: 140_000 },
+        verify_latency: { p50_ms: 30_000, p95_ms: 75_000 },
+      },
+      clusters: [
+        {
+          cluster_key: "gate:path_boundary_violation",
+          category: "boundary",
+          count: 3,
+          affected_specs: ["REFACTOR-001"],
+          sample_title: "Unauthorized edit to protected tests/",
+          sample_reason:
+            "Detailed diagnostic paragraph explaining why protected_paths blocked tests/test_core.py during round 0 execution.",
+        },
+        {
+          cluster_key: "review:correctness",
+          category: "correctness",
+          count: 2,
+          affected_specs: ["FEAT-001"],
+          sample_title: "",
+          sample_reason:
+            "First concise fallback sentence. Second verbose paragraph sentence that should remain collapsed until expanded.",
+        },
+      ],
+      suggestions: MOCK_HARNESS.suggestions,
+      lessons: MOCK_HARNESS.lessons,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview") payload = MOCK_OVERVIEW;
+        else if (url.pathname === "/api/specs") payload = MOCK_SPECS_SUMMARY;
+        else if (url.pathname === "/api/runs") payload = MOCK_RUNS;
+        else if (url.pathname.startsWith("/api/runs/")) {
+          const id = decodeURIComponent(url.pathname.slice("/api/runs/".length));
+          payload = MOCK_RUN_DETAILS[id] ?? MOCK_RUN_DETAILS["run-001"];
+        } else if (url.pathname === "/api/harness") payload = richHarness;
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=harness");
+    const { container } = render(<App />);
+
+    // 1. Complete 4-state Total Runs, False-Positive Filter KPI, and 4-stage human-readable latencies (zero raw 4+ digit ms)
+    await waitFor(() => {
+      expect(
+        screen.getByText("5 merged · 2 active · 2 paused · 1 aborted"),
+      ).toBeInTheDocument();
+    });
+    expect(container.textContent).not.toMatch(/\b\d{4,}ms\b/);
+    expect(screen.getByText("False-Positive Filter")).toBeInTheDocument();
+    expect(screen.getByText("25%")).toBeInTheDocument();
+    expect(screen.getByText("4 refuted findings")).toBeInTheDocument();
+
+    expect(screen.getByText("1m 35s / 3m 35s")).toBeInTheDocument();
+    expect(screen.getByText("42s / 1m 28s")).toBeInTheDocument();
+    expect(screen.getByText("1m 05s / 2m 20s")).toBeInTheDocument();
+    expect(screen.getByText("30s / 1m 15s")).toBeInTheDocument();
+
+    // 2. Unresolved Risks Only default ON hides resolved SUG-002; Include Resolved History reveals it
+    expect(
+      screen.getByText("Activate pending candidate lesson"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Resolved advisory item"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Include Resolved History" }),
+    );
+    expect(screen.getByText("Resolved advisory item")).toBeInTheDocument();
+    expect(screen.getByText("Resolved")).toBeInTheDocument();
+
+    // 3. Collapsible Failure Clusters: 1-line summary by default, full sample_reason on click
+    expect(
+      screen.getByText("Unauthorized edit to protected tests/"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Detailed diagnostic paragraph explaining/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("First concise fallback sentence."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Second verbose paragraph sentence/i),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /gate:path_boundary_violation/i }),
+    );
+    expect(
+      screen.getByText(/Detailed diagnostic paragraph explaining/i),
+    ).toBeInTheDocument();
+
+    // 4. Searchable Lessons catalog (by path_globs / cue / title) and source_run_id jump -> Runs
+    const lessonSearch = screen.getByLabelText("Search lessons");
+    fireEvent.change(lessonSearch, { target: { value: "cursor" } });
+    expect(screen.getByText("LES-002")).toBeInTheDocument();
+    expect(screen.queryByText("LES-001")).not.toBeInTheDocument();
+
+    fireEvent.change(lessonSearch, { target: { value: "forgecruise/api/**" } });
+    expect(screen.getByText("LES-001")).toBeInTheDocument();
+    expect(screen.queryByText("LES-002")).not.toBeInTheDocument();
+
+    fireEvent.change(lessonSearch, { target: { value: "" } });
+    const jumpRunBtn = screen.getByRole("button", {
+      name: "Open source run run-001",
+    });
+    fireEvent.click(jumpRunBtn);
+
+    await waitFor(() => {
+      expect(window.location.search).toContain("tab=runs");
+      expect(window.location.search).toContain("run=run-001");
+      expect(
+        screen.getByText("Applied initial worktree changes"),
+      ).toBeInTheDocument();
+    });
   });
 });
