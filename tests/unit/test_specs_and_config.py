@@ -1775,3 +1775,164 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     ):
         with pytest.raises(ConfigError):
             load_workspace_project_context(ws_root, "svc", env=bad_env)
+
+
+def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.models import PocGateMode, PocInconclusivePolicy, PocProposal, ReviewResult
+
+    default_policy = ReviewPolicyConfig()
+    assert default_policy.poc_gate_mode == PocGateMode.OFF
+    assert default_policy.poc_path_globs == ["**"]
+    assert default_policy.poc_categories == ["correctness", "boundary", "security"]
+    assert default_policy.poc_inconclusive_policy == PocInconclusivePolicy.KEEP_BLOCKING
+    assert default_policy.poc_timeout_sec == 120
+    assert default_policy.poc_max_findings_per_round == 5
+    assert default_policy.poc_test_cmd_template is None
+
+    for bad_kwargs in (
+        {"poc_timeout_sec": 9},
+        {"poc_timeout_sec": 601},
+        {"poc_max_findings_per_round": 0},
+        {"poc_max_findings_per_round": 21},
+    ):
+        with pytest.raises(ValueError):
+            ReviewPolicyConfig(**bad_kwargs)
+
+    proposal = PocProposal(
+        finding_id="run-001-r0-f1",
+        repro_possible=True,
+        rel_test_path="  tests/test_poc.py  ",
+        test_code="def test_x(): assert False\n",
+        test_cmd="   ",
+        rationale="Minimal reproducer.",
+    )
+    assert proposal.rel_test_path == "tests/test_poc.py"
+    assert proposal.test_cmd is None
+    res = ReviewResult(summary="ok", poc_proposals=[proposal])
+    assert res.poc_proposals[0].finding_id == "run-001-r0-f1"
+
+    # Multi-layer inheritance across workspace -> project -> local.yaml
+    ws_root = tmp_path / "ws-poc"
+    ws_cfg = WorkspaceConfig(
+        review_policy=ReviewPolicyConfig(
+            poc_gate_mode=PocGateMode.CORE_PATHS,
+            poc_path_globs=["forgecruise/**"],
+            poc_timeout_sec=180,
+        )
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "repo_path": str(temp_repo),
+                "review_policy": {
+                    "poc_max_findings_per_round": 8,
+                    "poc_test_cmd_template": "pytest -q {test_path}",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "projects": {
+                    "demo": {
+                        "review_policy": {
+                            "poc_inconclusive_policy": "downgrade",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "demo", env={})
+    assert ctx.config.review_policy.poc_gate_mode == PocGateMode.CORE_PATHS
+    assert ctx.config.review_policy.poc_path_globs == ["forgecruise/**"]
+    assert ctx.config.review_policy.poc_timeout_sec == 180
+    assert ctx.config.review_policy.poc_max_findings_per_round == 8
+    assert ctx.config.review_policy.poc_test_cmd_template == "pytest -q {test_path}"
+    assert ctx.config.review_policy.poc_inconclusive_policy == PocInconclusivePolicy.DOWNGRADE
+
+    # SQLite migration on pre-FEAT-015 review_findings table adds poc_status & poc_test_excerpt
+    db_file = tmp_path / "pre-feat015.db"
+    conn = sqlite3.connect(str(db_file))
+    with conn:
+        conn.executescript(
+            """
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                spec_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE review_findings (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                round_num INTEGER NOT NULL,
+                severity TEXT NOT NULL,
+                category TEXT NOT NULL,
+                file_path TEXT,
+                line INTEGER,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                evidence_trace TEXT NOT NULL DEFAULT '',
+                spec_clause TEXT,
+                origin_finding_id TEXT,
+                original_severity TEXT,
+                disposition TEXT NOT NULL DEFAULT 'active',
+                disposition_reason TEXT NOT NULL DEFAULT ''
+            );
+            INSERT INTO runs (
+                id, spec_id, phase, branch_name, target_branch, started_at, updated_at
+            ) VALUES (
+                'run-001', 'FIX-001', 'in_review', 'fc/FIX-001-legacy', 'main',
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+            );
+            INSERT INTO review_findings (
+                id, run_id, round_num, severity, category, file_path, line, title, detail
+            ) VALUES (
+                'run-001-r0-f1', 'run-001', 0, 'major', 'correctness',
+                'app/service.py', 4, 'Legacy row', 'Preserved across migration'
+            );
+            """
+        )
+    conn.close()
+
+    with RuntimeStore(db_file) as store:
+        rows = store.list_findings("run-001")
+        assert len(rows) == 1
+        assert rows[0].poc_status is None
+        assert rows[0].poc_test_excerpt == ""
+
+        poc_row = ReviewFinding(
+            id="run-001-r0-f2",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="correctness",
+            file_path="app/calc.py",
+            line=2,
+            title="Confirmed PoC bug",
+            detail="Fails repro test.",
+            disposition=FindingDisposition.CONFIRMED_BY_POC,
+            disposition_reason="Repro test exited 1.",
+            poc_status="confirmed",
+            poc_test_excerpt="Test path: `tests/test_poc.py`\nAssertionError",
+        )
+        store.add_findings([poc_row])
+
+    with RuntimeStore(db_file) as reopened:
+        saved = {row.id: row for row in reopened.list_findings("run-001")}
+        assert saved["run-001-r0-f2"].poc_status == "confirmed"
+        assert "AssertionError" in saved["run-001-r0-f2"].poc_test_excerpt
+        assert saved["run-001-r0-f2"].disposition == FindingDisposition.CONFIRMED_BY_POC

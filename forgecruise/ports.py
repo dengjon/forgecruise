@@ -104,6 +104,18 @@ class WorkspaceSandbox(Protocol):
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 
+    def run_ephemeral_poc_test(
+        self,
+        worktree_path: Path,
+        head_sha: str,
+        *,
+        rel_test_path: str,
+        test_content: str,
+        test_cmd: str,
+        timeout_sec: int = 120,
+    ) -> CommandExecutionResult:
+        """Execute a proposed PoC reproducer test inside an isolated detached scratch worktree."""
+
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
 

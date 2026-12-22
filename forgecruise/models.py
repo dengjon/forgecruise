@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -167,6 +167,21 @@ class ReviewScopePolicy(StrEnum):
 
     FROZEN_DELTA = "frozen_delta"
     FULL = "full"
+
+
+class PocGateMode(StrEnum):
+    """Execution mode for the ephemeral sandbox PoC verification gate."""
+
+    OFF = "off"
+    CORE_PATHS = "core_paths"
+    BLOCKING_ONLY = "blocking_only"
+
+
+class PocInconclusivePolicy(StrEnum):
+    """Policy governing blocking findings whose PoC test result is inconclusive."""
+
+    KEEP_BLOCKING = "keep_blocking"
+    DOWNGRADE = "downgrade"
 
 
 class FindingDisposition(StrEnum):
@@ -548,6 +563,11 @@ class CommandExecutionResult(BaseModel):
         return "\n".join(parts)
 
 
+def _omit_openapi_default(schema: dict[str, Any]) -> None:
+    """Keep additive string fields optional in generated TypeScript OpenAPI types."""
+    schema.pop("default", None)
+
+
 class ReviewFinding(BaseModel):
     """Structured finding emitted by the Independent Reviewer."""
 
@@ -568,6 +588,8 @@ class ReviewFinding(BaseModel):
     original_severity: FindingSeverity | None = None
     disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
     disposition_reason: str = Field(default="")
+    poc_status: Literal["skipped", "confirmed", "refuted", "inconclusive"] | None = None
+    poc_test_excerpt: str = Field(default="", json_schema_extra=_omit_openapi_default)
 
 
 class TimelineStep(BaseModel):
@@ -795,6 +817,27 @@ class FindingVerificationVerdict(BaseModel):
     rationale: str = Field(default="")
 
 
+class PocProposal(BaseModel):
+    """Structured minimal reproducer test proposed for a blocking review finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str = Field(min_length=1)
+    repro_possible: bool
+    rel_test_path: str | None = None
+    test_code: str = Field(default="")
+    test_cmd: str | None = None
+    rationale: str = Field(default="")
+
+    @field_validator("rel_test_path", "test_cmd")
+    @classmethod
+    def _strip_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class ReviewRequest(BaseModel):
     """Epistemically isolated input envelope for `AgentRunner.run_review` (zero lessons)."""
 
@@ -826,6 +869,7 @@ class ReviewResult(BaseModel):
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
+    poc_proposals: list[PocProposal] = Field(default_factory=list)
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
     session_ref: str | None = None

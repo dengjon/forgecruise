@@ -28,7 +28,7 @@
 | **4 High-Leverage Human Gates** | Routine feature-branch work flows zero-touch; engineers are interrupted only at four crisp `Needs You` gates (`spec_review_required`, `path_boundary_violation`, `circuit_breaker_tripped`, `awaiting_pr_approval`). |
 | **Deterministic Control-Plane Truth** | Python directly inspects `git diff` against `allowed_paths` and `protected_paths`, disables Git hooks (`-c core.hooksPath=/dev/null`), scrubs host credentials from subprocess environments, and checks real `verify_cmd` exit codes. |
 | **Single Mutation Surface** | All state mutations flow strictly through Git files, `forgecruise` CLI commands, and native Pull Requests. FastAPI exposes read-only `GET /api/*` and `/api/events` SSE exclusively. |
-| **Epistemic Reviewer Isolation** | Git-tracked engineering lessons (`specs/lessons/*.yaml`) inject into Coding and Auto-Fix runs only—never into `AgentRunner.run_review(request)` by signature construction. |
+| **Epistemic Reviewer Isolation & Convergent Review** | Git-tracked engineering lessons (`specs/lessons/*.yaml`) inject into Coding and Auto-Fix runs only—never into `AgentRunner.run_review(request)` by signature construction. A three-layer Convergent Review pipeline (frozen-delta scoping + monotonic convergence guard, sharded Round-0 review + independent Skeptic Verifier, and an optional ephemeral sandbox PoC verification gate) eliminates false-positive review churn while feeding verified failing reproducers into Auto-Fix. |
 
 ---
 

@@ -3723,7 +3723,8 @@ class WorkflowEngine:
             model_name = self.config.antigravity_model or "default"
         policy = self.config.review_policy
         return (
-            f"{runner_kind}:{model_name}:{policy.scope_policy.value}:{policy.skeptic_verifier_mode}"
+            f"{runner_kind}:{model_name}:{policy.scope_policy.value}:"
+            f"{policy.skeptic_verifier_mode}:{policy.poc_gate_mode.value}"
         )
 
     @staticmethod
@@ -4455,6 +4456,36 @@ class WorkflowEngine:
                     "confirmed": confirmed_count,
                     "refuted": refuted_count,
                     "verdicts_total": len(result.verdicts),
+                },
+            )
+        poc_evaluated = [
+            item
+            for item in result.findings
+            if item.poc_status in {"confirmed", "refuted", "inconclusive"}
+        ]
+        if result.poc_proposals or poc_evaluated:
+            poc_confirmed = sum(1 for item in result.findings if item.poc_status == "confirmed")
+            poc_refuted = sum(1 for item in result.findings if item.poc_status == "refuted")
+            poc_inconclusive = sum(
+                1 for item in result.findings if item.poc_status == "inconclusive"
+            )
+            poc_skipped = sum(1 for item in result.findings if item.poc_status == "skipped")
+            self.store.append_event(
+                "review.poc_verified",
+                (
+                    f"PoC verification gate audited round {round_num} findings for {spec.id}: "
+                    f"{poc_confirmed} confirmed, {poc_refuted} refuted, "
+                    f"{poc_inconclusive} inconclusive."
+                ),
+                spec_id=spec.id,
+                run_id=run_id,
+                payload={
+                    "round": round_num,
+                    "confirmed": poc_confirmed,
+                    "refuted": poc_refuted,
+                    "inconclusive": poc_inconclusive,
+                    "skipped": poc_skipped,
+                    "proposals_total": len(result.poc_proposals),
                 },
             )
         return result

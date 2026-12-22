@@ -498,6 +498,10 @@ export interface components {
             /** Origin Finding Id */
             origin_finding_id?: string | null;
             original_severity?: components["schemas"]["FindingSeverity"] | null;
+            /** Poc Status */
+            poc_status?: ("skipped" | "confirmed" | "refuted" | "inconclusive") | null;
+            /** Poc Test Excerpt */
+            poc_test_excerpt?: string;
             /** Round Num */
             round_num: number;
             /** Run Id */
