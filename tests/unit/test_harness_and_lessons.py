@@ -9,8 +9,10 @@ from forgecruise.config import load_config, specs_root_path
 from forgecruise.engine import WorkflowEngine
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    FindingDisposition,
     FindingSeverity,
     Lesson,
     LessonStatus,
@@ -243,3 +245,89 @@ def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
     assert activated.status == LessonStatus.ACTIVE
     archived = lesson_store.set_status(distilled.id, LessonStatus.ARCHIVED)
     assert archived.status == LessonStatus.ARCHIVED
+
+
+def test_harness_telemetry_refuted_count_and_false_positive_filter_rate() -> None:
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FEAT-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            review_ms=200,
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FEAT-002",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-002",
+            target_branch="main",
+            autofix_round=1,
+            review_ms=300,
+        ),
+    ]
+    findings = [
+        # 1. Refuted by verifier (originally MAJOR -> MINOR)
+        ReviewFinding(
+            id="f-1",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.MINOR,
+            original_severity=FindingSeverity.MAJOR,
+            disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            disposition_reason="Already guarded upstream.",
+            title="False positive null deref",
+        ),
+        # 2. Downgraded out of scope (originally BLOCKER -> MINOR)
+        ReviewFinding(
+            id="f-2",
+            run_id="run-002",
+            round_num=1,
+            severity=FindingSeverity.MINOR,
+            original_severity=FindingSeverity.BLOCKER,
+            disposition=FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+            disposition_reason="Untouched file.",
+            title="Out-of-scope gripe",
+        ),
+        # 3. Refuted by PoC (originally MAJOR -> MINOR)
+        ReviewFinding(
+            id="f-3",
+            run_id="run-002",
+            round_num=0,
+            severity=FindingSeverity.MINOR,
+            original_severity=FindingSeverity.MAJOR,
+            disposition=FindingDisposition.REFUTED_BY_POC,
+            title="PoC passed",
+        ),
+        # 4. Active blocking finding (remains MAJOR)
+        ReviewFinding(
+            id="f-4",
+            run_id="run-002",
+            round_num=0,
+            severity=FindingSeverity.MAJOR,
+            disposition=FindingDisposition.ACTIVE,
+            title="Real bug",
+        ),
+        # 5. Non-blocking nit (excluded from blocking denominator)
+        ReviewFinding(
+            id="f-5",
+            run_id="run-001",
+            round_num=0,
+            severity=FindingSeverity.NIT,
+            disposition=FindingDisposition.ACTIVE,
+            title="Style nit",
+        ),
+    ]
+
+    report = compute_telemetry(runs, findings)
+    assert report.findings_refuted_count == 3
+    # 3 filtered blocking candidates out of 4 original blocking candidates = 0.75
+    assert report.false_positive_filter_rate == 0.75
+    # run-001 had only a refuted finding in round 0, so 1 of 2 reviewed runs passed first pass
+    assert report.first_pass_review_rate == 0.5
+
+    # Zero original blocking candidates yields 0.0 cleanly
+    clean_report = compute_telemetry(runs[:1], [findings[4]])
+    assert clean_report.findings_refuted_count == 0
+    assert clean_report.false_positive_filter_rate == 0.0

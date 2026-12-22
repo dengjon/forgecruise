@@ -14,6 +14,7 @@ from forgecruise.models import (
     CodingRequest,
     CodingResult,
     FindingSeverity,
+    FindingVerificationVerdict,
     Lesson,
     ReviewFinding,
     ReviewMode,
@@ -333,6 +334,34 @@ def _format_prior_findings_ledger(prior_findings: list[ReviewFinding]) -> str:
     return "\n".join(lines)
 
 
+def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> str:
+    lines = ["## Candidate Findings to Audit"]
+    if not candidates:
+        lines.append("(none)")
+        return "\n".join(lines)
+    lines.append(
+        "Adversarially verify each candidate finding below against the read-only worktree "
+        "and the Spec Contract. Emit one verdict entry per `finding_id`:"
+    )
+    for finding in candidates:
+        loc = ""
+        if finding.file_path:
+            loc = (
+                f" ({finding.file_path}:{finding.line})"
+                if finding.line is not None
+                else f" ({finding.file_path})"
+            )
+        lines.append(
+            f"- finding_id=`{finding.id}` [{finding.severity.value.upper()}] "
+            f"[{finding.category}] {finding.title}{loc}: {finding.detail}"
+        )
+        if finding.evidence_trace:
+            lines.append(f"  Claimed evidence_trace: {finding.evidence_trace}")
+        if finding.spec_clause:
+            lines.append(f"  Claimed spec_clause: {finding.spec_clause}")
+    return "\n".join(lines)
+
+
 def build_review_prompt(
     request: ReviewRequest,
     *,
@@ -341,11 +370,40 @@ def build_review_prompt(
 ) -> str:
     """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
     is_delta = request.review_mode == ReviewMode.DELTA_VERIFY
+    is_shard = request.review_mode == ReviewMode.SHARD
+    is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
+    shard_idx = request.shard_index or 1
+    shard_tot = request.shard_total or 1
     changed_str = ", ".join(request.changed_files) or "(none)"
     delta_changed_str = ", ".join(request.delta_changed_files) or "(none)"
     prev_sha = request.prev_head_sha or request.base_sha
 
     def _build_header(changed_display: str, delta_display: str) -> str:
+        if is_skeptic:
+            return "\n".join(
+                [
+                    f"# Independent Skeptic Verifier — {request.spec.id}: {request.spec.title}",
+                    "You are an independent read-only adversarial false-positive verifier.",
+                    f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
+                    f"- Base SHA: `{request.base_sha}`",
+                    f"- Head SHA: `{request.head_sha}`",
+                    f"- Changed files: `{changed_display}`",
+                ]
+            )
+        if is_shard:
+            return "\n".join(
+                [
+                    f"# Independent Sharded Code Review (Shard {shard_idx}/{shard_tot}) — "
+                    f"{request.spec.id}: {request.spec.title}",
+                    "You are an independent read-only code reviewer inspecting "
+                    f"Shard {shard_idx}/{shard_tot}.",
+                    f"- Review Mode: `{request.review_mode.value}` "
+                    f"(Shard {shard_idx}/{shard_tot}, round {request.round_num})",
+                    f"- Base SHA: `{request.base_sha}`",
+                    f"- Head SHA: `{request.head_sha}`",
+                    f"- Shard assigned files: `{changed_display}`",
+                ]
+            )
         if is_delta:
             return "\n".join(
                 [
@@ -371,54 +429,99 @@ def build_review_prompt(
             ]
         )
 
-    rubric_lines = [
-        "## Review Rubric & Calibration",
-        "- Zero-Findings Permission: Returning `findings: []` is the expected high-signal "
-        "verdict when the diff satisfies the Spec without real defects; never invent "
-        "speculative issues or unrequested requirements outside the Spec.",
-        "- Objective Blocking Severity Contract:",
-        "  - `blocker` / `major`: restrict strictly to reproducible runtime crashes, data "
-        "corruption, security or path-boundary violations, concurrency/deadlock bugs, or "
-        "explicit Spec contract violations.",
-        "  - `minor` / `nit`: style preferences, naming suggestions, optional refactors, or "
-        "speculative defensive checks (non-blocking).",
-        "- Semi-Formal Evidence: For every `blocker` or `major` finding, populate "
-        "`evidence_trace` with `file:line` premise + execution path + failure trigger "
-        "(and `spec_clause` when citing a specific Spec requirement).",
-    ]
-    if is_delta:
-        rubric_lines.append(
-            "- Frozen-Scope Delta Policy: Verify ONLY (1) whether items in the Frozen Issue "
-            "Ledger are resolved (set `origin_finding_id` for unresolved items) and (2) whether "
-            "the Auto-Fix delta introduced new blocking regressions in `Delta changed files`. "
-            "Do NOT emit new `blocker` or `major` findings on untouched files outside the delta."
-        )
+    if is_skeptic:
+        rubric_lines = [
+            "## Adversarial False-Positive Verification Mandate",
+            "- Verify every candidate finding's factual premises directly against the actual "
+            "code lines in the read-only worktree, checking callers, upstream guards, type "
+            "invariants, and explicit Spec Contract clauses.",
+            "- Challenge speculative, unreachable, already-guarded, or out-of-spec claims: "
+            "set `confirmed: false` with concrete file:line or Spec rationale whenever a "
+            "candidate finding is a false positive or mischaracterizes the code.",
+            "- Confirm genuine defects (`confirmed: true`) only when the claimed failure path "
+            "is demonstrably real; optionally set `adjusted_severity` to a strictly lower "
+            "severity (`major|minor|nit`) if the real defect is non-blocking or overstated.",
+            "- Never escalate severity upward, never fabricate new findings, and emit one "
+            "verdict per candidate `finding_id`.",
+        ]
+    else:
+        rubric_lines = [
+            "## Review Rubric & Calibration",
+            "- Zero-Findings Permission: Returning `findings: []` is the expected high-signal "
+            "verdict when the diff satisfies the Spec without real defects; never invent "
+            "speculative issues or unrequested requirements outside the Spec.",
+            "- Objective Blocking Severity Contract:",
+            "  - `blocker` / `major`: restrict strictly to reproducible runtime crashes, data "
+            "corruption, security or path-boundary violations, concurrency/deadlock bugs, or "
+            "explicit Spec contract violations.",
+            "  - `minor` / `nit`: style preferences, naming suggestions, optional refactors, or "
+            "speculative defensive checks (non-blocking).",
+            "- Semi-Formal Evidence: For every `blocker` or `major` finding, populate "
+            "`evidence_trace` with `file:line` premise + execution path + failure trigger "
+            "(and `spec_clause` when citing a specific Spec requirement).",
+        ]
+        if is_shard:
+            rubric_lines.append(
+                f"- Shard Inspection Scope (Shard {shard_idx}/{shard_tot}): Inspect every line "
+                "of the assigned shard diff thoroughly. Consult other files in the read-only "
+                "worktree only as needed for caller, import, or type context; report findings "
+                "anchored to this shard's assigned files."
+            )
+        if is_delta:
+            rubric_lines.append(
+                "- Frozen-Scope Delta Policy: Verify ONLY (1) whether items in the Frozen Issue "
+                "Ledger are resolved (set `origin_finding_id` for unresolved items) and (2) "
+                "whether the Auto-Fix delta introduced new blocking regressions in "
+                "`Delta changed files`. Do NOT emit new `blocker` or `major` findings on "
+                "untouched files outside the delta."
+            )
     rubric = "\n".join(rubric_lines)
 
     header = _build_header(changed_str, delta_changed_str)
-    ledger_section = _format_prior_findings_ledger(request.prior_findings) if is_delta else ""
-    diff_heading = (
-        f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
-        if is_delta
-        else "## Unified Diff"
-    )
-    footer = "\n".join(
-        [
-            "Respond with a JSON object matching:",
-            '{"summary": "<concise verdict>", "findings": ['
-            '{"severity": "blocker|major|minor|nit", "category": "correctness|security|boundary", '
-            '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
-            '"evidence_trace": "path.py:1 premise -> execution path -> failure trigger", '
-            '"spec_clause": "optional spec requirement", '
-            '"origin_finding_id": "optional prior ledger finding id"}]}',
-        ]
-    )
+    if is_skeptic:
+        ledger_section = _format_candidate_findings_for_skeptic(request.prior_findings)
+    elif is_delta:
+        ledger_section = _format_prior_findings_ledger(request.prior_findings)
+    else:
+        ledger_section = ""
+
+    use_delta_diff = is_delta or (is_skeptic and bool(request.delta_diff_text.strip()))
+    if use_delta_diff:
+        diff_heading = f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
+    elif is_shard:
+        diff_heading = f"## Shard {shard_idx}/{shard_tot} Unified Diff"
+    else:
+        diff_heading = "## Unified Diff"
+
+    if is_skeptic:
+        footer = "\n".join(
+            [
+                "Respond with a JSON object matching:",
+                '{"summary": "<concise verification summary>", "verdicts": ['
+                '{"finding_id": "<candidate finding id>", "confirmed": true, '
+                '"adjusted_severity": "blocker|major|minor|nit"|null, '
+                '"rationale": "<concrete code/spec evidence for confirming or refuting>"}]}',
+            ]
+        )
+    else:
+        footer = "\n".join(
+            [
+                "Respond with a JSON object matching:",
+                '{"summary": "<concise verdict>", "findings": ['
+                '{"severity": "blocker|major|minor|nit", '
+                '"category": "correctness|security|boundary", '
+                '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
+                '"evidence_trace": "path.py:1 premise -> execution path -> failure trigger", '
+                '"spec_clause": "optional spec requirement", '
+                '"origin_finding_id": "optional prior ledger finding id"}]}',
+            ]
+        )
 
     raw_spec = request.spec.body_markdown.strip()
-    raw_diff = (request.delta_diff_text if is_delta else request.diff_text).strip()
+    raw_diff = (request.delta_diff_text if use_delta_diff else request.diff_text).strip()
     raw_spec_total = _utf8_len(raw_spec)
     raw_diff_total = _utf8_len(raw_diff)
-    diff_from_sha = prev_sha if is_delta else request.base_sha
+    diff_from_sha = prev_sha if use_delta_diff else request.base_sha
     diff_note_fn = _review_diff_note(diff_from_sha, request.head_sha)
 
     if raw_diff_total <= max_diff_bytes:
@@ -624,6 +727,80 @@ def _parse_review_json(
     return summary, findings
 
 
+def _verdicts_from_structured(
+    data: dict[str, Any],
+) -> tuple[str, list[FindingVerificationVerdict]]:
+    """Convert structured skeptic verification JSON mapping into validated verdict models."""
+    summary = str(data.get("summary") or "Skeptic verification completed")
+    raw_verdicts = data.get("verdicts")
+    if raw_verdicts is None:
+        raw_verdicts = []
+    if not isinstance(raw_verdicts, list):
+        raise RunnerExecutionError("Expected 'verdicts' array in skeptic verification JSON")
+
+    verdicts: list[FindingVerificationVerdict] = []
+    for item in raw_verdicts:
+        if not isinstance(item, dict):
+            continue
+        raw_fid = item.get("finding_id")
+        finding_id = str(raw_fid).strip() if raw_fid is not None else ""
+        if not finding_id:
+            continue
+
+        raw_confirmed = item.get("confirmed")
+        if isinstance(raw_confirmed, bool):
+            confirmed = raw_confirmed
+        elif isinstance(raw_confirmed, str):
+            confirmed = raw_confirmed.strip().lower() != "false"
+        else:
+            confirmed = True
+
+        raw_adj = item.get("adjusted_severity")
+        adjusted_severity: FindingSeverity | None = None
+        if raw_adj is not None:
+            adj_str = str(raw_adj).strip().lower()
+            if adj_str in FindingSeverity._value2member_map_:
+                adjusted_severity = FindingSeverity(adj_str)
+
+        rationale = str(item.get("rationale") or "").strip()
+        verdicts.append(
+            FindingVerificationVerdict(
+                finding_id=finding_id,
+                confirmed=confirmed,
+                adjusted_severity=adjusted_severity,
+                rationale=rationale,
+            )
+        )
+    return summary, verdicts
+
+
+def _parse_skeptic_verdicts_json(
+    text: str,
+) -> tuple[str, list[FindingVerificationVerdict]]:
+    """Parse structured Skeptic Verifier JSON verdicts from assistant response text."""
+    candidate = text.strip()
+    fenced = JSON_BLOCK_RE.search(candidate)
+    if fenced:
+        candidate = fenced.group(1)
+    else:
+        first_brace = candidate.find("{")
+        last_brace = candidate.rfind("}")
+        if first_brace != -1 and last_brace > first_brace:
+            candidate = candidate[first_brace : last_brace + 1]
+
+    try:
+        parsed: Any = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise RunnerExecutionError(
+            f"Skeptic verifier did not emit valid JSON verdicts: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise RunnerExecutionError("Expected JSON object from skeptic verifier")
+
+    return _verdicts_from_structured(parsed)
+
+
 class CodexRunner:
     """Subprocess adapter around `codex exec --json` enforcing Reviewer epistemic isolation."""
 
@@ -675,6 +852,15 @@ class CodexRunner:
         argv = [self.codex_bin, "exec", "--json", "--sandbox", "read-only", prompt]
         stdout, elapsed_ms = self._invoke(argv, cwd=request.worktree_path)
         text = _extract_codex_text(stdout)
+        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            summary, verdicts = _parse_skeptic_verdicts_json(text)
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                verdicts=verdicts,
+                output_log=text,
+                duration_ms=elapsed_ms,
+            )
         summary, findings = _parse_review_json(
             text, run_id=request.run_id, round_num=request.round_num
         )

@@ -21,7 +21,11 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
 )
-from forgecruise.runners.antigravity import REVIEW_JSON_SCHEMA, AntigravityRunner
+from forgecruise.runners.antigravity import (
+    REVIEW_JSON_SCHEMA,
+    SKEPTIC_VERIFY_JSON_SCHEMA,
+    AntigravityRunner,
+)
 from forgecruise.runners.codex import MAX_CLI_PROMPT_BYTES, RunnerExecutionError
 
 
@@ -301,3 +305,71 @@ def test_antigravity_runner_delta_verify_schema_and_evidence_fields(tmp_path: Pa
     assert "+timeout = 0" in prompt
     assert "Active Engineering Lessons" not in prompt
     assert "LES-009" not in prompt
+
+
+def test_antigravity_runner_skeptic_verify_schema_and_verdict_parsing(tmp_path: Path) -> None:
+    schema_obj = json.loads(SKEPTIC_VERIFY_JSON_SCHEMA)
+    verdict_props = schema_obj["properties"]["verdicts"]["items"]["properties"]
+    assert {"finding_id", "confirmed", "adjusted_severity", "rationale"} <= set(verdict_props)
+    assert schema_obj["required"] == ["summary", "verdicts"]
+
+    spec = _sample_spec()
+    candidate = ReviewFinding(
+        id="run-010-r0-f1",
+        run_id="run-010",
+        round_num=0,
+        severity=FindingSeverity.MAJOR,
+        category="correctness",
+        file_path="forgecruise/hosts/github.py",
+        line=88,
+        title="Speculative timeout claim",
+        detail="Claimed timeout can be negative.",
+    )
+    captured_argvs: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_argvs.append(list(argv))
+        envelope = {
+            "conversation_id": "conv-skeptic-1",
+            "status": "SUCCESS",
+            "response": "{}",
+            "structured_output": {
+                "summary": "Refuted 1 false positive.",
+                "verdicts": [
+                    {
+                        "finding_id": "run-010-r0-f1",
+                        "confirmed": False,
+                        "rationale": "Pydantic Field(ge=1) already prevents non-positive timeout.",
+                    }
+                ],
+            },
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", model="Gemini Neon (Medium)", runner_fn=fake_runner)
+    res = runner.run_review(
+        ReviewRequest(
+            run_id="run-010",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            round_num=0,
+            diff_text="+timeout = 15\n",
+            changed_files=["forgecruise/hosts/github.py"],
+            review_mode=ReviewMode.SKEPTIC_VERIFY,
+            prior_findings=[candidate],
+        )
+    )
+    assert res.findings == []
+    assert len(res.verdicts) == 1
+    assert res.verdicts[0].finding_id == "run-010-r0-f1"
+    assert res.verdicts[0].confirmed is False
+    assert "Pydantic Field(ge=1)" in res.verdicts[0].rationale
+
+    argv = captured_argvs[0]
+    assert "--sandbox" in argv
+    assert SKEPTIC_VERIFY_JSON_SCHEMA in argv
+    assert REVIEW_JSON_SCHEMA not in argv
+    assert "Active Engineering Lessons" not in argv[-1]
+    assert "LES-009" not in argv[-1]

@@ -1181,6 +1181,113 @@ def test_review_policy_config_layers_and_review_request_isolation(
     assert ctx_with_local.config.review_policy.max_stagnant_rounds == 4
 
 
+def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import resolve_workspace
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+
+    default_policy = ReviewPolicyConfig()
+    assert default_policy.skeptic_verifier_mode == "auto"
+    assert default_policy.skeptic_verifier_runner is None
+    assert default_policy.skeptic_verifier_antigravity_model is None
+    assert default_policy.shard_large_diffs is True
+    assert default_policy.shard_diff_threshold_bytes == 48 * 1024
+    assert default_policy.max_review_shards == 6
+    assert default_policy.max_parallel_shards == 3
+
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(shard_diff_threshold_bytes=600 * 1024)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_review_shards=0)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_review_shards=17)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_parallel_shards=0)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_parallel_shards=9)
+
+    # Model shapes
+    shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)
+    verdict = FindingVerificationVerdict(
+        finding_id="run-001-r0-f1",
+        confirmed=False,
+        adjusted_severity=FindingSeverity.MINOR,
+        rationale="Already guarded.",
+    )
+    res = ReviewResult(summary="ok", verdicts=[verdict])
+    assert shard.index == 1 and res.verdicts[0].finding_id == "run-001-r0-f1"
+
+    # CLI _build_engine wires dedicated skeptic_verifier_runner from review_policy
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "runner": RunnerKind.MOCK,
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.CODEX,
+                skeptic_verifier_mode="blocking_only",
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    ctx = resolve_workspace(temp_repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
+        assert isinstance(engine.review_orchestrator.skeptic_verifier_runner, CodexRunner)
+
+    # Antigravity skeptic_verifier_antigravity_model override
+    cfg_agy = cfg.model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.ANTIGRAVITY,
+                skeptic_verifier_antigravity_model="Gemini Neon (Medium)",
+            )
+        }
+    )
+    save_config(temp_repo, cfg_agy)
+    ctx_agy = resolve_workspace(temp_repo, explicit_path=True)
+    with RuntimeStore(ctx_agy.runtime_db) as store:
+        engine_agy = _build_engine(ctx_agy, spec_store, lesson_store, store)
+        assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
+        assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
+
+    # Multi-project layered merge preserves shard/skeptic fields
+    ws_root = tmp_path / "ws-skeptic"
+    ws_cfg = WorkspaceConfig(
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_runner=RunnerKind.CODEX,
+            max_review_shards=8,
+        )
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "repo_path": str(temp_repo),
+                "review_policy": {"max_parallel_shards": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+    merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
+    assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
+    assert merged_ctx.config.review_policy.max_review_shards == 8
+    assert merged_ctx.config.review_policy.max_parallel_shards == 4
+
+
 def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(
     tmp_path: Path,
 ) -> None:

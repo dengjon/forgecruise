@@ -181,6 +181,21 @@ class ReviewPolicyConfig(BaseModel):
     require_evidence_trace: bool = Field(default=False)
     enforce_monotonic_convergence: bool = Field(default=True)
     max_stagnant_rounds: int = Field(default=1, ge=1, le=5)
+    skeptic_verifier_mode: Literal["auto", "off", "blocking_only", "all"] = Field(default="auto")
+    skeptic_verifier_runner: RunnerKind | None = Field(default=None)
+    skeptic_verifier_antigravity_model: str | None = Field(default=None)
+    shard_large_diffs: bool = Field(default=True)
+    shard_diff_threshold_bytes: int = Field(default=48 * 1024, ge=8192, le=512 * 1024)
+    max_review_shards: int = Field(default=6, ge=1, le=16)
+    max_parallel_shards: int = Field(default=3, ge=1, le=8)
+
+    @field_validator("skeptic_verifier_antigravity_model")
+    @classmethod
+    def _strip_optional_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class HostAuthConfig(BaseModel):

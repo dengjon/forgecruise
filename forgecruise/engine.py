@@ -11,6 +11,7 @@ from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     CodingRequest,
+    FindingDisposition,
     Lesson,
     MergeStrategy,
     NeedsHumanGate,
@@ -68,6 +69,7 @@ class WorkflowEngine:
         lesson_provider: LessonProvider | None = None,
         cli_project_flag: str = "",
         review_orchestrator: ReviewOrchestrator | None = None,
+        skeptic_verifier_runner: AgentRunner | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -76,11 +78,13 @@ class WorkflowEngine:
         self.sandbox = sandbox
         self.runner = runner
         self.host = host
+        self.skeptic_verifier_runner = skeptic_verifier_runner
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
         self._cli_flag = cli_project_flag
         self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
             sandbox=sandbox,
             runner=runner,
+            skeptic_verifier_runner=skeptic_verifier_runner,
             policy=config.review_policy,
         )
 
@@ -1654,7 +1658,7 @@ class WorkflowEngine:
         prior_findings: list[ReviewFinding] | None = None,
     ) -> ReviewResult:
         """Delegate a 0-Lessons review round to `ReviewOrchestrator`."""
-        return self.review_orchestrator.execute_review(
+        result = self.review_orchestrator.execute_review(
             run_id=run_id,
             spec=spec,
             worktree_path=worktree_path,
@@ -1666,6 +1670,33 @@ class WorkflowEngine:
             prev_head_sha=prev_head_sha,
             prior_findings=prior_findings,
         )
+        if result.verdicts or any(
+            item.disposition == FindingDisposition.REFUTED_BY_VERIFIER for item in result.findings
+        ):
+            finding_ids = {item.id for item in result.findings}
+            matched_verdicts = [v for v in result.verdicts if v.finding_id in finding_ids]
+            refuted_count = sum(
+                1
+                for item in result.findings
+                if item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+            )
+            confirmed_count = sum(1 for v in matched_verdicts if v.confirmed)
+            self.store.append_event(
+                "review.skeptic_verified",
+                (
+                    f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                    f"{confirmed_count} confirmed, {refuted_count} refuted."
+                ),
+                spec_id=spec.id,
+                run_id=run_id,
+                payload={
+                    "round": round_num,
+                    "confirmed": confirmed_count,
+                    "refuted": refuted_count,
+                    "verdicts_total": len(result.verdicts),
+                },
+            )
+        return result
 
     def _set_run_phase(self, run: RunRecord, phase: RunPhase) -> RunRecord:
         updated = self.store.update_run(run.model_copy(update={"phase": phase}))

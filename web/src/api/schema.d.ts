@@ -746,6 +746,16 @@ export interface components {
             avg_autofix_rounds: number;
             coding_latency?: components["schemas"]["StageLatencyStats"];
             /**
+             * False Positive Filter Rate
+             * @default 0
+             */
+            false_positive_filter_rate: number;
+            /**
+             * Findings Refuted Count
+             * @default 0
+             */
+            findings_refuted_count: number;
+            /**
              * First Pass Review Rate
              * @default 0
              */

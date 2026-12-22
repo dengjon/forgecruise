@@ -247,6 +247,22 @@ def _build_engine(
     else:
         runner = MockRunner()
 
+    skeptic_verifier_runner: AgentRunner | None = None
+    review_policy = cfg.review_policy
+    if review_policy.skeptic_verifier_runner is not None:
+        if review_policy.skeptic_verifier_runner == RunnerKind.ANTIGRAVITY:
+            skeptic_verifier_runner = AntigravityRunner(
+                model=review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
+            )
+        elif review_policy.skeptic_verifier_runner == RunnerKind.CODEX:
+            skeptic_verifier_runner = CodexRunner()
+        else:
+            skeptic_verifier_runner = MockRunner()
+    elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
+        skeptic_verifier_runner = AntigravityRunner(
+            model=review_policy.skeptic_verifier_antigravity_model
+        )
+
     host: GitHostAdapter
     if cfg.host == HostKind.GITHUB:
         host = GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
@@ -267,6 +283,7 @@ def _build_engine(
         host=host,
         lesson_provider=injector.select_for_coding,
         cli_project_flag=ctx.cli_project_flag,
+        skeptic_verifier_runner=skeptic_verifier_runner,
     )
 
 
