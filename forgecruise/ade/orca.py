@@ -179,6 +179,10 @@ def _extract_error_code_and_message(
     stderr: str,
     returncode: int,
 ) -> tuple[str | None, str]:
+    explicit_error = payload is not None and payload.get("ok") is False
+    if returncode == 0 and not explicit_error:
+        return None, ""
+
     code: str | None = None
     message = ""
     if payload is not None:
@@ -446,12 +450,15 @@ class OrcaCLIClient:
                 ) from exc
 
             parsed = _parse_json_object(proc.stdout)
-            code, message = _extract_error_code_and_message(
-                parsed, proc.stdout, proc.stderr, proc.returncode
-            )
             explicit_error = parsed is not None and parsed.get("ok") is False
+            is_error = proc.returncode != 0 or explicit_error
+            code, message = (
+                _extract_error_code_and_message(parsed, proc.stdout, proc.stderr, proc.returncode)
+                if is_error
+                else (None, "")
+            )
 
-            if code == "runtime_unavailable" and attempt < self.max_retries:
+            if is_error and code == "runtime_unavailable" and attempt < self.max_retries:
                 if self.retry_delay_sec > 0:
                     self._sleep_fn(self.retry_delay_sec)
                 continue
@@ -678,7 +685,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             return self._repo_selector_cache
 
         target_resolved = self.repo_root.expanduser().resolve()
-        repos = self.client.repo_list()
+        try:
+            repos = self.client.repo_list()
+        except OrcaCLIError as exc:
+            raise WorkspaceError(
+                f"Failed to list Orca repositories for {target_resolved}: {exc}"
+            ) from exc
         for entry in repos:
             raw_path = entry.get("path") or entry.get("rootPath") or entry.get("repoPath")
             raw_id = entry.get("id")
@@ -698,7 +710,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 "`orca.auto_register_repo` is disabled."
             )
 
-        added = self.client.repo_add(target_resolved)
+        try:
+            added = self.client.repo_add(target_resolved)
+        except OrcaCLIError as exc:
+            raise WorkspaceError(
+                f"Failed to register repository {target_resolved} in Orca: {exc}"
+            ) from exc
         result = _unwrap_result(added)
         raw_repo = result.get("repo")
         repo_obj: dict[str, Any] = raw_repo if isinstance(raw_repo, dict) else result

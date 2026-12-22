@@ -38,6 +38,7 @@ from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners.codex import RunnerTimeoutError
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+from forgecruise.workspace import WorkspaceError
 
 
 def _sample_spec() -> SpecContract:
@@ -1087,3 +1088,167 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
     # PR reference attached and `--unread` triggered for awaiting_pr_approval
     assert any(c[1:3] == ["reference", "add"] for c in orca_calls)
     assert any(c[1:3] == ["worktree", "set"] and "--unread" in c for c in orca_calls)
+
+
+def test_orca_cli_client_does_not_retry_succeeded_output_mentioning_runtime_unavailable() -> None:
+    """Succeeded CLI calls whose JSON mentions `runtime_unavailable` must never be retried."""
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["agent", "read"]:
+            payload = {
+                "ok": True,
+                "result": {"lastReply": "Added guard for runtime_unavailable retry condition."},
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        if sub == ["agent", "launch"]:
+            payload = {
+                "ok": True,
+                "result": {
+                    "orcaSessionId": "orca_session_id:once",
+                    "prompt": {
+                        "requestId": "req-once",
+                        "text": "Investigate runtime_unavailable error handling",
+                    },
+                },
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        if sub == ["status", "--json"]:
+            if len(calls) == 3:
+                err = {"ok": False, "error": {"code": "runtime_unavailable", "message": "warming"}}
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(err), stderr="")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='{"ok": true, "result": {"app": {"running": true}}}', stderr=""
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_run,
+        sleep_fn=sleeps.append,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=3,
+        retry_delay_sec=0.5,
+    )
+
+    read_res = client.agent_read("orca_session_id:once")
+    assert "runtime_unavailable" in read_res["result"]["lastReply"]
+    assert len(calls) == 1
+    assert sleeps == []
+
+    launch_res = client.agent_launch(
+        agent="antigravity",
+        worktree_selector="id:repo::/tmp/wt",
+        prompt="Investigate runtime_unavailable error handling",
+    )
+    assert launch_res["result"]["orcaSessionId"] == "orca_session_id:once"
+    assert len(calls) == 2
+    assert sleeps == []
+
+    # Explicit {"ok": false} with runtime_unavailable still retries even on exit code 0
+    status_res = client.status()
+    assert status_res["result"]["app"]["running"] is True
+    assert len(calls) == 4
+    assert sleeps == [0.5]
+
+
+def test_orca_worktree_sandbox_repo_selector_errors_raise_workspace_error(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """`_resolve_repo_selector` translates `OrcaCLIError` into `WorkspaceError` cleanly."""
+
+    # 1. `repo list` failing with missing binary raises WorkspaceError across all entrypoints
+    def missing_bin(_argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("orca-ide")
+
+    missing_client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=missing_bin,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox_missing = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        orca_config=OrcaConfig(auto_register_repo=True),
+        client=missing_client,
+    )
+    with pytest.raises(WorkspaceError, match="Failed to list Orca repositories"):
+        sandbox_missing.prepare_worktree("FEAT-009", "fc/FEAT-009-missing", "main")
+    with pytest.raises(WorkspaceError, match="Failed to list Orca repositories"):
+        sandbox_missing.checkout_existing_branch("FEAT-009", "main", "main")
+    with pytest.raises(WorkspaceError, match="Failed to list Orca repositories"):
+        sandbox_missing.prepare_promotion_worktree("PROMO-009", "main", "main")
+
+    # 2. `repo add` failing after empty `repo list` raises WorkspaceError
+    def repo_add_fails(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='{"ok": true, "result": {"repos": []}}', stderr=""
+            )
+        if sub == ["repo", "add"]:
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout='{"ok": false, "error": {"code": "runtime_unavailable", "message": "down"}}',
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    add_fail_client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=repo_add_fails,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox_add_fail = OrcaWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        orca_config=OrcaConfig(auto_register_repo=True),
+        client=add_fail_client,
+    )
+    with pytest.raises(WorkspaceError, match="Failed to register repository"):
+        sandbox_add_fail.prepare_worktree("FEAT-009", "fc/FEAT-009-add-fail", "main")
+
+    # 3. WorkflowEngine.tick() catches WorkspaceError cleanly without wedging RunRecord in CODING
+    specs_root = temp_repo / "specs"
+    spec_store = FilesystemSpecStore(specs_root, repo_root=temp_repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="orca-unavailable-no-wedge",
+        target_branch="main",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(spec.id)
+    cfg = ProjectConfig(
+        project_name="orca-err-test",
+        default_branch="main",
+        protected_branches=["main"],
+        default_verify_cmd="true",
+    )
+
+    with RuntimeStore(tmp_path / "runtime-err.db") as store:
+        host = LocalGitAdapter(temp_repo, store)
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox_missing,
+            runner=OrcaAgentRunner(orca_config=OrcaConfig(), client=missing_client),
+            host=host,
+        )
+        runs = engine.tick(spec_id=spec.id)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "Failed to list Orca repositories" in runs[0].status_reason
