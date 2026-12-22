@@ -748,6 +748,9 @@ export function App() {
             activeProject={selectedProject || null}
             activeOwner={effectiveOwner || null}
             onSelectSpec={(id) => handleSelectSpec(id, selectedProject || null)}
+            onOpenRun={(runId, projectId) =>
+              handleOpenRun(runId, projectId ?? selectedProject ?? null)
+            }
           />
         )}
       </main>
