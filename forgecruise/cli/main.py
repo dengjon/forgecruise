@@ -32,9 +32,11 @@ from forgecruise.config import (
     ENV_OWNER,
     ConfigError,
     GitHubAppConfig,
+    HandoffMode,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
@@ -58,6 +60,7 @@ from forgecruise.config import (
     workspace_config_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -300,6 +303,26 @@ def _build_engine(
         review_timeout_sec=cfg.review_timeout_sec,
     )
 
+    converge_runner: AgentRunner | None = None
+    if cfg.converge_runner is not None:
+        converge_runner = _build_runner(
+            cfg.converge_runner,
+            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+        )
+    elif (
+        cfg.converge_antigravity_model
+        and cfg.converge_antigravity_model != cfg.antigravity_model
+        and cfg.runner == RunnerKind.ANTIGRAVITY
+    ):
+        converge_runner = _build_runner(
+            RunnerKind.ANTIGRAVITY,
+            antigravity_model=cfg.converge_antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+        )
+
     skeptic_verifier_runner: AgentRunner | None = None
     review_policy = cfg.review_policy
     if review_policy.skeptic_verifier_runner is not None:
@@ -319,6 +342,19 @@ def _build_engine(
             review_timeout_sec=cfg.review_timeout_sec,
         )
 
+    handoff_channel: GitStateChannel | None = None
+    control_plane_syncer: ControlPlaneSyncer | None = None
+    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+        handoff_channel = GitStateChannel(
+            ctx.workspace_root,
+            handoff_branch=cfg.handoff_branch,
+            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        )
+        control_plane_syncer = ControlPlaneSyncer(
+            ctx.workspace_root,
+            specs_root=ctx.specs_root,
+        )
+
     host = _build_host(ctx, store, token_provider=token_provider)
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
@@ -332,6 +368,10 @@ def _build_engine(
         lesson_provider=injector.select_for_coding,
         cli_project_flag=ctx.cli_project_flag,
         skeptic_verifier_runner=skeptic_verifier_runner,
+        converge_runner=converge_runner,
+        handoff_channel=handoff_channel,
+        control_plane_syncer=control_plane_syncer,
+        project_id=ctx.project_id or cfg.project_name,
     )
 
 
@@ -1781,9 +1821,39 @@ def cmd_spec_approve(
 # ----------------------------------------------------------------------
 
 
+def _resolve_owner_option(
+    ctx: WorkspaceContext,
+    owner: str | None,
+    *,
+    json_mode: bool,
+) -> str | None:
+    if owner is not None and owner.strip():
+        raw_owner = owner.strip()
+        if raw_owner.lower() == "me":
+            resolved = _resolve_current_owner(ctx)
+            if not resolved:
+                _fail(
+                    f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                raise AssertionError("unreachable")
+            return resolved
+        return raw_owner
+    return ctx.config.owner_filter
+
+
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Worker role for this pass (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1793,17 +1863,27 @@ def cmd_run_once(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+    resolved_role = role if role is not None else ctx.config.worker_role
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     try:
         with RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
+            if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
+                engine.sync_control_plane()
             recovered = engine.reconcile_interrupted_runs()
-            executed = engine.tick(spec_id=spec)
-    except (WorkspaceError, GitHostError) as exc:
+            executed = engine.tick(
+                spec_id=spec,
+                worker_role=resolved_role,
+                owner_filter=resolved_owner,
+            )
+    except (WorkspaceError, GitHostError, HandoffError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
     payload = {
         "ok": True,
+        "role": resolved_role.value,
+        "owner": resolved_owner,
         "recovered_runs": [r.model_dump(mode="json") for r in recovered],
         "executed_runs": [r.model_dump(mode="json") for r in executed],
     }
@@ -1822,6 +1902,14 @@ def cmd_run_once(
 def cmd_run_daemon(
     interval: Annotated[float, typer.Option("--interval", min=0.2)] = 5.0,
     max_cycles: Annotated[int | None, typer.Option("--max-cycles", min=1)] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Worker role for this daemon (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1832,6 +1920,8 @@ def cmd_run_daemon(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
     cfg = ctx.config
+    resolved_role = role if role is not None else cfg.worker_role
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     cycles = 0
     total_executed = 0
     stop_requested = False
@@ -1850,14 +1940,18 @@ def cmd_run_daemon(
         with RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             if not json_mode:
+                owner_note = f", owner={resolved_owner}" if resolved_owner else ""
                 console.print(
                     f"[green]Daemon started[/green] (project={cfg.project_name}, "
+                    f"role={resolved_role.value}{owner_note}, "
                     f"runner={cfg.runner.value}, host={cfg.host.value}, interval={interval}s)"
                 )
                 sys.stdout.flush()
             try:
                 if ctx.is_managed_checkout:
                     repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                    engine.sync_control_plane()
                 recovered = engine.reconcile_interrupted_runs()
                 if recovered and not json_mode:
                     console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
@@ -1872,7 +1966,12 @@ def cmd_run_daemon(
                 try:
                     if ctx.is_managed_checkout:
                         repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                    runs = engine.tick()
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                    runs = engine.tick(
+                        worker_role=resolved_role,
+                        owner_filter=resolved_owner,
+                    )
                     total_executed += len(runs)
                     if not json_mode:
                         for run in runs:
