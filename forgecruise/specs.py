@@ -4,13 +4,32 @@ from __future__ import annotations
 
 import re
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
-from forgecruise.models import SpecContract, SpecKind, SpecStatus
+from forgecruise.config import SpecIdStrategy
+from forgecruise.models import (
+    DispatchMode,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    compute_spec_sha,
+)
+
+__all__ = [
+    "FilesystemSpecStore",
+    "SpecNotFoundError",
+    "SpecValidationError",
+    "compute_spec_sha",
+    "default_spec_body",
+    "parse_spec_markdown",
+    "render_spec_markdown",
+    "slugify",
+]
 
 
 class SpecValidationError(ValueError):
@@ -95,11 +114,32 @@ def parse_spec_markdown(
         ) from exc
 
 
+def _derive_spec_scope(owner: str | None) -> str:
+    """Derive a valid `[A-Z0-9]{2,8}` scope token from `owner` initials/handle or UTC `YYMM`."""
+    if owner and owner.strip():
+        tokens: list[str] = [str(tok) for tok in re.findall(r"[A-Za-z0-9]+", owner.strip()) if tok]
+        if len(tokens) >= 2:
+            initials = "".join(tok[0] for tok in tokens).upper()[:8]
+            if len(initials) >= 2:
+                return initials
+        elif len(tokens) == 1:
+            single = tokens[0].upper()[:8]
+            if len(single) >= 2:
+                return single
+    return datetime.now(UTC).strftime("%y%m")
+
+
 def render_spec_markdown(spec: SpecContract) -> str:
     """Render a `SpecContract` back into deterministic YAML frontmatter + Markdown."""
     frontmatter_dict = spec.to_frontmatter().model_dump(mode="json")
     if not frontmatter_dict.get("spec_approved"):
         frontmatter_dict.pop("spec_approved", None)
+    if frontmatter_dict.get("owner") is None:
+        frontmatter_dict.pop("owner", None)
+    if not frontmatter_dict.get("reviewers"):
+        frontmatter_dict.pop("reviewers", None)
+    if frontmatter_dict.get("dispatch_mode") == DispatchMode.ANY.value:
+        frontmatter_dict.pop("dispatch_mode", None)
     yaml_text = yaml.safe_dump(frontmatter_dict, sort_keys=False, allow_unicode=True).strip()
     body = spec.body_markdown.strip()
     if body:
@@ -181,8 +221,16 @@ class FilesystemSpecStore:
                 return spec
         raise SpecNotFoundError(f"Spec {target!r} not found under {self.specs_root}")
 
-    def _next_spec_id(self, kind: SpecKind) -> str:
+    def _next_spec_id(
+        self,
+        kind: SpecKind,
+        *,
+        strategy: SpecIdStrategy = SpecIdStrategy.SEQUENTIAL,
+        owner: str | None = None,
+    ) -> str:
         prefix = kind.value.upper()
+        if strategy == SpecIdStrategy.SCOPED:
+            prefix = f"{prefix}-{_derive_spec_scope(owner)}"
         max_num = 0
         pattern = re.compile(rf"^{re.escape(prefix)}-(\d+)$")
         for spec in self.list_specs(include_archived=True):
@@ -208,6 +256,10 @@ class FilesystemSpecStore:
         title: str | None = None,
         target_branch: str = "main",
         spec_id: str | None = None,
+        spec_id_strategy: SpecIdStrategy | str = SpecIdStrategy.SEQUENTIAL,
+        owner: str | None = None,
+        reviewers: list[str] | None = None,
+        dispatch_mode: DispatchMode | str = DispatchMode.ANY,
         depends_on: list[str] | None = None,
         spec_review: bool | None = None,
         allowed_paths: list[str] | None = None,
@@ -218,7 +270,29 @@ class FilesystemSpecStore:
         """Create and persist a new draft Spec contract under `specs/active/`."""
         self.ensure_dirs()
         clean_slug = slugify(slug)
-        resolved_id = spec_id.strip().upper() if spec_id else self._next_spec_id(kind)
+        try:
+            resolved_strategy = (
+                spec_id_strategy
+                if isinstance(spec_id_strategy, SpecIdStrategy)
+                else SpecIdStrategy(str(spec_id_strategy).strip().lower())
+            )
+        except ValueError as exc:
+            raise SpecValidationError(f"Invalid spec_id_strategy: {spec_id_strategy!r}") from exc
+
+        try:
+            resolved_dispatch_mode = (
+                dispatch_mode
+                if isinstance(dispatch_mode, DispatchMode)
+                else DispatchMode(str(dispatch_mode).strip().lower())
+            )
+        except ValueError as exc:
+            raise SpecValidationError(f"Invalid dispatch_mode: {dispatch_mode!r}") from exc
+
+        resolved_id = (
+            spec_id.strip().upper()
+            if spec_id
+            else self._next_spec_id(kind, strategy=resolved_strategy, owner=owner)
+        )
         existing_ids = {item.id for item in self.list_specs(include_archived=True)}
         if resolved_id in existing_ids:
             raise SpecValidationError(f"Spec ID {resolved_id} already exists")
@@ -227,24 +301,30 @@ class FilesystemSpecStore:
             title.strip() if title and title.strip() else clean_slug.replace("-", " ").capitalize()
         )
         resolved_review = (kind == SpecKind.FEAT) if spec_review is None else spec_review
-        spec = SpecContract(
-            id=resolved_id,
-            slug=clean_slug,
-            title=resolved_title,
-            kind=kind,
-            status=SpecStatus.DRAFT,
-            target_branch=target_branch,
-            depends_on=depends_on or [],
-            spec_review=resolved_review,
-            spec_approved=False,
-            allowed_paths=allowed_paths or [],
-            authorized_protected_paths=authorized_protected_paths or [],
-            verify_cmd=verify_cmd,
-            body_markdown=body_markdown
-            if body_markdown is not None
-            else default_spec_body(resolved_title),
-            archived=False,
-        )
+        try:
+            spec = SpecContract(
+                id=resolved_id,
+                slug=clean_slug,
+                title=resolved_title,
+                kind=kind,
+                status=SpecStatus.DRAFT,
+                target_branch=target_branch,
+                depends_on=depends_on or [],
+                spec_review=resolved_review,
+                spec_approved=False,
+                allowed_paths=allowed_paths or [],
+                authorized_protected_paths=authorized_protected_paths or [],
+                verify_cmd=verify_cmd,
+                owner=owner,
+                reviewers=reviewers or [],
+                dispatch_mode=resolved_dispatch_mode,
+                body_markdown=body_markdown
+                if body_markdown is not None
+                else default_spec_body(resolved_title),
+                archived=False,
+            )
+        except ValidationError as exc:
+            raise SpecValidationError(f"Spec validation failed for {resolved_id}: {exc}") from exc
         return self.save_spec(spec)
 
     def save_spec(self, spec: SpecContract) -> SpecContract:

@@ -6,14 +6,17 @@ import fnmatch
 import os
 import re
 import shutil
+import socket
 import subprocess
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from forgecruise.models import DispatchMode
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
@@ -21,6 +24,10 @@ ENV_ANTIGRAVITY_MODEL = "FORGECRUISE_ANTIGRAVITY_MODEL"
 ENV_WORKSPACE = "FORGECRUISE_WORKSPACE"
 ENV_PROJECT = "FORGECRUISE_PROJECT"
 ENV_REPO_PATH = "FORGECRUISE_REPO_PATH"
+ENV_OWNER = "FORGECRUISE_OWNER"
+ENV_WORKER_ROLE = "FORGECRUISE_WORKER_ROLE"
+ENV_HOST_ID = "FORGECRUISE_HOST_ID"
+ENV_HANDOFF_MODE = "FORGECRUISE_HANDOFF_MODE"
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
 ENV_GITHUB_APP_PRIVATE_KEY_PATH = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH"
@@ -39,7 +46,65 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "host",
         "antigravity_model",
         "github_app",
+        "worker_role",
+        "handoff_mode",
+        "handoff_branch",
+        "pr_creation_mode",
+        "default_dispatch_mode",
+        "spec_id_strategy",
+        "max_dispatch_autofix_rounds",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "converge_runner",
+        "converge_antigravity_model",
+        "owner_filter",
+        "host_id",
+        "host_auth",
     }
+)
+
+_LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
+    "runner",
+    "host",
+    "antigravity_model",
+    "github_app",
+    "worker_role",
+    "handoff_mode",
+    "handoff_branch",
+    "pr_creation_mode",
+    "default_dispatch_mode",
+    "spec_id_strategy",
+    "max_dispatch_autofix_rounds",
+    "dispatch_verify_cmd",
+    "converge_verify_cmd",
+    "converge_runner",
+    "converge_antigravity_model",
+    "owner_filter",
+    "host_id",
+    "host_auth",
+)
+
+_LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
+    "repo_path",
+    "setup_cmd",
+    "default_verify_cmd",
+    "runner",
+    "host",
+    "antigravity_model",
+    "worker_role",
+    "handoff_mode",
+    "handoff_branch",
+    "pr_creation_mode",
+    "default_dispatch_mode",
+    "spec_id_strategy",
+    "max_dispatch_autofix_rounds",
+    "dispatch_verify_cmd",
+    "converge_verify_cmd",
+    "converge_runner",
+    "converge_antigravity_model",
+    "owner_filter",
+    "host_id",
+    "host_auth",
 )
 
 
@@ -60,6 +125,37 @@ class HostKind(StrEnum):
 
     LOCAL = "local"
     GITHUB = "github"
+    GITLAB = "gitlab"
+    BITBUCKET = "bitbucket"
+
+
+class WorkerRole(StrEnum):
+    """Execution stage ownership for single-host or split-stage workers."""
+
+    ALL = "all"
+    DISPATCH = "dispatch"
+    CONVERGE = "converge"
+
+
+class HandoffMode(StrEnum):
+    """Cross-machine handoff transport between dispatch and converge stages."""
+
+    NONE = "none"
+    GIT_STATE = "git_state"
+
+
+class PrCreationMode(StrEnum):
+    """Determines whether PRs are opened by the local bot or the shared converge bot."""
+
+    LOCAL_BOT = "local_bot"
+    SHARED_BOT = "shared_bot"
+
+
+class SpecIdStrategy(StrEnum):
+    """ID allocation strategy when generating new Spec identifiers."""
+
+    SEQUENTIAL = "sequential"
+    SCOPED = "scoped"
 
 
 class WorkspaceMode(StrEnum):
@@ -67,6 +163,48 @@ class WorkspaceMode(StrEnum):
 
     SINGLE_REPO = "single_repo"
     MULTI_PROJECT = "multi_project"
+
+
+class HostAuthConfig(BaseModel):
+    """Platform-agnostic Git hosting auth and repository targeting configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["github", "gitlab", "bitbucket"]
+    flavor: Literal["cloud", "server"] | None = None
+    api_base_url: str | None = None
+    project_key: str | None = None
+    repo_slug: str | None = None
+    namespace: str | None = None
+    bot_name: str | None = None
+    bot_email: str | None = None
+    token_env: str | None = None
+    token_file: str | None = None
+    human_token_env: str | None = None
+
+    @field_validator(
+        "api_base_url",
+        "project_key",
+        "repo_slug",
+        "namespace",
+        "bot_name",
+        "bot_email",
+        "token_env",
+        "token_file",
+        "human_token_env",
+    )
+    @classmethod
+    def _strip_optional_str(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    def resolved_token_file(self) -> Path | None:
+        """Expand user home directory on `token_file`, or return None when unset."""
+        if not self.token_file:
+            return None
+        return Path(self.token_file).expanduser()
 
 
 class GitHubAppConfig(BaseModel):
@@ -190,6 +328,20 @@ class ProjectConfig(BaseModel):
     host: HostKind = Field(default=HostKind.LOCAL)
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
+    worker_role: WorkerRole = Field(default=WorkerRole.ALL)
+    handoff_mode: HandoffMode = Field(default=HandoffMode.NONE)
+    handoff_branch: str = Field(default="fc/state", min_length=1)
+    pr_creation_mode: PrCreationMode = Field(default=PrCreationMode.LOCAL_BOT)
+    default_dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
+    spec_id_strategy: SpecIdStrategy = Field(default=SpecIdStrategy.SEQUENTIAL)
+    max_dispatch_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    dispatch_verify_cmd: str | None = None
+    converge_verify_cmd: str | None = None
+    converge_runner: RunnerKind | None = None
+    converge_antigravity_model: str | None = None
+    owner_filter: str | None = None
+    host_id: str | None = None
+    host_auth: HostAuthConfig | None = None
 
     @field_validator("protected_paths")
     @classmethod
@@ -201,7 +353,25 @@ class ProjectConfig(BaseModel):
     def _validate_spec_dir(cls, value: str) -> str:
         return _normalize_rel_prefix(value).rstrip("/")
 
-    @field_validator("repo_url", "repo_path", "setup_cmd")
+    @field_validator("handoff_branch")
+    @classmethod
+    def _strip_handoff_branch(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("handoff_branch cannot be empty")
+        return cleaned
+
+    @field_validator(
+        "repo_url",
+        "repo_path",
+        "setup_cmd",
+        "antigravity_model",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "converge_antigravity_model",
+        "owner_filter",
+        "host_id",
+    )
     @classmethod
     def _strip_optional_str(cls, value: str | None) -> str | None:
         if value is None:
@@ -212,6 +382,10 @@ class ProjectConfig(BaseModel):
     def is_protected_branch(self, branch: str) -> bool:
         """Return True if `branch` matches any configured protected branch pattern."""
         return any(fnmatch.fnmatchcase(branch, pattern) for pattern in self.protected_branches)
+
+    def resolved_host_id(self) -> str:
+        """Return explicit `host_id`, falling back to the local machine hostname."""
+        return self.host_id or socket.gethostname()
 
 
 class WorkspaceConfig(BaseModel):
@@ -231,6 +405,20 @@ class WorkspaceConfig(BaseModel):
     host: HostKind = Field(default=HostKind.LOCAL)
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
+    worker_role: WorkerRole = Field(default=WorkerRole.ALL)
+    handoff_mode: HandoffMode = Field(default=HandoffMode.NONE)
+    handoff_branch: str = Field(default="fc/state", min_length=1)
+    pr_creation_mode: PrCreationMode = Field(default=PrCreationMode.LOCAL_BOT)
+    default_dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
+    spec_id_strategy: SpecIdStrategy = Field(default=SpecIdStrategy.SEQUENTIAL)
+    max_dispatch_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    dispatch_verify_cmd: str | None = None
+    converge_verify_cmd: str | None = None
+    converge_runner: RunnerKind | None = None
+    converge_antigravity_model: str | None = None
+    owner_filter: str | None = None
+    host_id: str | None = None
+    host_auth: HostAuthConfig | None = None
 
     @field_validator("projects_dir")
     @classmethod
@@ -242,9 +430,25 @@ class WorkspaceConfig(BaseModel):
     def _validate_protected_paths(cls, values: list[str]) -> list[str]:
         return [_normalize_rel_prefix(item) for item in values]
 
-    @field_validator("min_engine_version")
+    @field_validator("handoff_branch")
     @classmethod
-    def _strip_min_version(cls, value: str | None) -> str | None:
+    def _strip_handoff_branch(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("handoff_branch cannot be empty")
+        return cleaned
+
+    @field_validator(
+        "min_engine_version",
+        "antigravity_model",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "converge_antigravity_model",
+        "owner_filter",
+        "host_id",
+    )
+    @classmethod
+    def _strip_optional_str(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
@@ -262,8 +466,33 @@ class LocalProjectOverride(BaseModel):
     runner: RunnerKind | None = None
     host: HostKind | None = None
     antigravity_model: str | None = None
+    worker_role: WorkerRole | None = None
+    handoff_mode: HandoffMode | None = None
+    handoff_branch: str | None = None
+    pr_creation_mode: PrCreationMode | None = None
+    default_dispatch_mode: DispatchMode | None = None
+    spec_id_strategy: SpecIdStrategy | None = None
+    max_dispatch_autofix_rounds: int | None = Field(default=None, ge=0, le=10)
+    dispatch_verify_cmd: str | None = None
+    converge_verify_cmd: str | None = None
+    converge_runner: RunnerKind | None = None
+    converge_antigravity_model: str | None = None
+    owner_filter: str | None = None
+    host_id: str | None = None
+    host_auth: HostAuthConfig | None = None
 
-    @field_validator("repo_path", "setup_cmd", "default_verify_cmd", "antigravity_model")
+    @field_validator(
+        "repo_path",
+        "setup_cmd",
+        "default_verify_cmd",
+        "antigravity_model",
+        "handoff_branch",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "converge_antigravity_model",
+        "owner_filter",
+        "host_id",
+    )
     @classmethod
     def _strip_optional(cls, value: str | None) -> str | None:
         if value is None:
@@ -281,7 +510,37 @@ class LocalOverridesConfig(BaseModel):
     host: HostKind | None = None
     antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
+    worker_role: WorkerRole | None = None
+    handoff_mode: HandoffMode | None = None
+    handoff_branch: str | None = None
+    pr_creation_mode: PrCreationMode | None = None
+    default_dispatch_mode: DispatchMode | None = None
+    spec_id_strategy: SpecIdStrategy | None = None
+    max_dispatch_autofix_rounds: int | None = Field(default=None, ge=0, le=10)
+    dispatch_verify_cmd: str | None = None
+    converge_verify_cmd: str | None = None
+    converge_runner: RunnerKind | None = None
+    converge_antigravity_model: str | None = None
+    owner_filter: str | None = None
+    host_id: str | None = None
+    host_auth: HostAuthConfig | None = None
     projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
+
+    @field_validator(
+        "antigravity_model",
+        "handoff_branch",
+        "dispatch_verify_cmd",
+        "converge_verify_cmd",
+        "converge_antigravity_model",
+        "owner_filter",
+        "host_id",
+    )
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class WorkspaceContext(BaseModel):
@@ -397,6 +656,27 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
     return dict(raw_data)
 
 
+def _merge_host_auth(base: Any, override: Any) -> Any:
+    """Merge layered `host_auth` mappings when targeting the same provider; replace otherwise."""
+    if override is None:
+        return base
+    if base is None:
+        return override
+    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
+    over_dict = (
+        override.model_dump(mode="python") if isinstance(override, BaseModel) else dict(override)
+    )
+    over_provider = over_dict.get("provider")
+    base_provider = base_dict.get("provider")
+    if over_provider and base_provider and str(over_provider) != str(base_provider):
+        return over_dict
+    merged = dict(base_dict)
+    for key, val in over_dict.items():
+        if val is not None:
+            merged[key] = val
+    return merged
+
+
 def apply_env_overrides(
     config: ProjectConfig,
     env: Mapping[str, str] | None = None,
@@ -431,6 +711,34 @@ def apply_env_overrides(
     if raw_repo_path:
         updates["repo_path"] = raw_repo_path
 
+    raw_owner = source.get(ENV_OWNER, "").strip()
+    if raw_owner:
+        updates["owner_filter"] = raw_owner
+
+    raw_worker_role = source.get(ENV_WORKER_ROLE, "").strip().lower()
+    if raw_worker_role:
+        try:
+            updates["worker_role"] = WorkerRole(raw_worker_role)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in WorkerRole)
+            raise ConfigError(
+                f"Invalid {ENV_WORKER_ROLE}={raw_worker_role!r}; expected one of: {valid}"
+            ) from exc
+
+    raw_host_id = source.get(ENV_HOST_ID, "").strip()
+    if raw_host_id:
+        updates["host_id"] = raw_host_id
+
+    raw_handoff_mode = source.get(ENV_HANDOFF_MODE, "").strip().lower()
+    if raw_handoff_mode:
+        try:
+            updates["handoff_mode"] = HandoffMode(raw_handoff_mode)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in HandoffMode)
+            raise ConfigError(
+                f"Invalid {ENV_HANDOFF_MODE}={raw_handoff_mode!r}; expected one of: {valid}"
+            ) from exc
+
     if not updates:
         return config
     return config.model_copy(update=updates)
@@ -449,6 +757,15 @@ def load_config(
             f"Configuration file not found at {cfg_path}. Run `forgecruise init` first."
         )
     raw_data = _read_yaml_mapping(cfg_path, required=True)
+    if apply_overrides:
+        local_cfg = load_local_overrides(repo_root)
+        for global_key in _LOCAL_GLOBAL_OVERRIDE_FIELDS:
+            val = getattr(local_cfg, global_key)
+            if val is not None:
+                if global_key == "host_auth":
+                    raw_data[global_key] = _merge_host_auth(raw_data.get(global_key), val)
+                else:
+                    raw_data[global_key] = val
     try:
         loaded = ProjectConfig.model_validate(raw_data)
     except ValidationError as exc:
@@ -722,29 +1039,32 @@ def load_workspace_project_context(
 
     # Layer 2: per-project config.yaml
     proj_raw = _read_yaml_mapping(proj_cfg_file, required=True)
-    merged.update(proj_raw)
+    for key, val in proj_raw.items():
+        if key == "host_auth":
+            merged[key] = _merge_host_auth(merged.get(key), val)
+        else:
+            merged[key] = val
     repo_path_anchor = proj_dir
 
     # Layer 3: optional gitignored .forgecruise/local.yaml
     if apply_overrides:
         local_cfg = load_local_overrides(ws_root)
-        for global_key in ("runner", "host", "antigravity_model", "github_app"):
+        for global_key in _LOCAL_GLOBAL_OVERRIDE_FIELDS:
             val = getattr(local_cfg, global_key)
             if val is not None:
-                merged[global_key] = val
+                if global_key == "host_auth":
+                    merged[global_key] = _merge_host_auth(merged.get(global_key), val)
+                else:
+                    merged[global_key] = val
         proj_local = local_cfg.projects.get(clean_id)
         if proj_local is not None:
-            for field_name in (
-                "repo_path",
-                "setup_cmd",
-                "default_verify_cmd",
-                "runner",
-                "host",
-                "antigravity_model",
-            ):
+            for field_name in _LOCAL_PROJECT_OVERRIDE_FIELDS:
                 val = getattr(proj_local, field_name)
                 if val is not None:
-                    merged[field_name] = val
+                    if field_name == "host_auth":
+                        merged[field_name] = _merge_host_auth(merged.get(field_name), val)
+                    else:
+                        merged[field_name] = val
                     if field_name == "repo_path":
                         repo_path_anchor = ws_root
 

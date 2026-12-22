@@ -16,11 +16,13 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_HOST,
+    ENV_OWNER,
     ENV_RUNNER,
     GitHubAppConfig,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    SpecIdStrategy,
     config_file_path,
     load_config,
     save_config,
@@ -379,3 +381,114 @@ def test_cli_single_repo_bot_setup_persists_without_leaking_env_overrides(
         load_config(repo, apply_overrides=False).github_app.private_key_path
         == "~/.config/forgecruise/bot.pem"
     )
+
+
+def test_cli_spec_new_and_list_owner_routing_and_scoped_id(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_OWNER, raising=False)
+    repo = git_repo_factory(tmp_path / "team-cli-repo")
+    p_args = ["--path", str(repo)]
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="team-cli",
+            default_branch="main",
+            spec_id_strategy=SpecIdStrategy.SCOPED,
+        ),
+    )
+
+    # 1. Explicit --owner, repeatable --reviewer, --dispatch-mode, and explicit --id
+    res_explicit = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "feat",
+            "team-auth",
+            "--title",
+            "Add team auth schema",
+            "--owner",
+            "alice",
+            "--reviewer",
+            "bob",
+            "--reviewer",
+            "carol",
+            "--dispatch-mode",
+            "local",
+            "--id",
+            "FEAT-ALICE-009",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_explicit.exit_code == 0, res_explicit.stdout
+    explicit_data = json.loads(res_explicit.stdout)
+    assert explicit_data["id"] == "FEAT-ALICE-009"
+    assert explicit_data["owner"] == "alice"
+    assert explicit_data["reviewers"] == ["bob", "carol"]
+    assert explicit_data["dispatch_mode"] == "local"
+
+    # 2. Default owner fallback to git config user.name ("ForgeCruise Test") + scoped ID
+    res_git_owner = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "git-owner-default", *p_args, "--json"],
+    )
+    assert res_git_owner.exit_code == 0, res_git_owner.stdout
+    git_data = json.loads(res_git_owner.stdout)
+    assert git_data["owner"] == "ForgeCruise Test"
+    assert git_data["id"] == "FIX-FT-001"
+    assert git_data["dispatch_mode"] == "any"
+
+    # 3. Fallback to FORGECRUISE_OWNER takes precedence over git config user.name
+    monkeypatch.setenv(ENV_OWNER, "Dennis Smith")
+    res_env_owner = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "perf",
+            "env-owner-default",
+            "--dispatch-mode",
+            "shared",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert res_env_owner.exit_code == 0, res_env_owner.stdout
+    env_data = json.loads(res_env_owner.stdout)
+    assert env_data["owner"] == "Dennis Smith"
+    assert env_data["id"] == "PERF-DS-001"
+    assert env_data["dispatch_mode"] == "shared"
+
+    # 4. `spec list --owner alice --json` filters to alice only
+    list_alice = cli_runner.invoke(app, ["spec", "list", "--owner", "alice", *p_args, "--json"])
+    assert list_alice.exit_code == 0, list_alice.stdout
+    alice_items = json.loads(list_alice.stdout)
+    assert [item["id"] for item in alice_items] == ["FEAT-ALICE-009"]
+
+    # 5. `spec list --owner me --json` resolves FORGECRUISE_OWNER ("Dennis Smith")
+    list_me_env = cli_runner.invoke(app, ["spec", "list", "--owner", "me", *p_args, "--json"])
+    assert list_me_env.exit_code == 0, list_me_env.stdout
+    me_env_items = json.loads(list_me_env.stdout)
+    assert [item["id"] for item in me_env_items] == ["PERF-DS-001"]
+
+    # 6. Clearing FORGECRUISE_OWNER makes `--owner me` fall back to git user.name
+    monkeypatch.delenv(ENV_OWNER, raising=False)
+    list_me_git = cli_runner.invoke(app, ["spec", "list", "--owner", "me", *p_args, "--json"])
+    assert list_me_git.exit_code == 0, list_me_git.stdout
+    me_git_items = json.loads(list_me_git.stdout)
+    assert [item["id"] for item in me_git_items] == ["FIX-FT-001"]
+
+    # 7. Table mode displays Owner and Dispatch columns and filters accurately
+    list_table = cli_runner.invoke(app, ["spec", "list", "--owner", "alice", *p_args])
+    assert list_table.exit_code == 0, list_table.stdout
+    assert "Owner" in list_table.stdout
+    assert "Dispatch" in list_table.stdout
+    assert "alice" in list_table.stdout
+    assert "local" in list_table.stdout
+    assert "FEAT-ALICE-009" in list_table.stdout
+    assert "PERF-DS-001" not in list_table.stdout

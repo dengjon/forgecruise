@@ -4,27 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
+import sqlite3
 from pathlib import Path
 
 import pytest
+import yaml
 from forgecruise.config import (
     ENV_ANTIGRAVITY_MODEL,
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ENV_HANDOFF_MODE,
     ENV_HOST,
+    ENV_HOST_ID,
+    ENV_OWNER,
     ENV_RUNNER,
+    ENV_WORKER_ROLE,
     ConfigError,
     GitHubAppConfig,
+    HandoffMode,
+    HostAuthConfig,
     HostKind,
+    PrCreationMode,
     ProjectConfig,
     RunnerKind,
+    SpecIdStrategy,
+    WorkerRole,
     load_config,
+    local_overrides_path,
     runtime_db_path,
     save_config,
     specs_root_path,
 )
 from forgecruise.models import (
+    SPEC_ID_PATTERN,
+    DispatchMode,
     FindingSeverity,
     NeedsHumanGate,
     ReviewFinding,
@@ -36,6 +51,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
     TimelineStep,
+    compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.specs import (
@@ -45,6 +61,7 @@ from forgecruise.specs import (
     parse_spec_markdown,
     render_spec_markdown,
 )
+from forgecruise.specs import compute_spec_sha as specs_compute_spec_sha
 from forgecruise.store import RuntimeStore
 
 
@@ -365,7 +382,34 @@ def test_config_env_overrides_runner_host_and_model_without_mutating_yaml(
         load_config(tmp_path, env={ENV_RUNNER: "unknown-runner"})
 
     with pytest.raises(ConfigError, match=ENV_HOST):
-        load_config(tmp_path, env={ENV_HOST: "gitlab"})
+        load_config(tmp_path, env={ENV_HOST: "unknown-host"})
+
+    # New multi-platform hosts & dual-loop env overrides
+    multi_env = load_config(
+        tmp_path,
+        env={
+            ENV_HOST: "gitlab",
+            ENV_OWNER: "dennis",
+            ENV_WORKER_ROLE: "dispatch",
+            ENV_HOST_ID: "laptop-01",
+            ENV_HANDOFF_MODE: "git_state",
+        },
+    )
+    assert multi_env.host == HostKind.GITLAB
+    assert multi_env.owner_filter == "dennis"
+    assert multi_env.worker_role == WorkerRole.DISPATCH
+    assert multi_env.host_id == "laptop-01"
+    assert multi_env.resolved_host_id() == "laptop-01"
+    assert multi_env.handoff_mode == HandoffMode.GIT_STATE
+
+    bb_env = load_config(tmp_path, env={ENV_HOST: "bitbucket"})
+    assert bb_env.host == HostKind.BITBUCKET
+
+    with pytest.raises(ConfigError, match=ENV_WORKER_ROLE):
+        load_config(tmp_path, env={ENV_WORKER_ROLE: "invalid-role"})
+
+    with pytest.raises(ConfigError, match=ENV_HANDOFF_MODE):
+        load_config(tmp_path, env={ENV_HANDOFF_MODE: "invalid-handoff"})
 
 
 def test_github_app_key_source_status_precedence(tmp_path: Path) -> None:
@@ -406,3 +450,258 @@ def test_github_app_key_source_status_precedence(tmp_path: Path) -> None:
     )
     assert ok_raw is True
     assert src_raw == f"env:{ENV_GITHUB_APP_PRIVATE_KEY}"
+
+
+def test_spec_ownership_scoped_ids_render_omission_and_sha_determinism(temp_repo: Path) -> None:
+    # 1. SPEC_ID_PATTERN accepts both sequential and team-scoped IDs
+    for valid_id in ("FEAT-001", "FIX-042", "FEAT-DS-001", "FEAT-2612-001", "PERF-ALICE-1234"):
+        assert SPEC_ID_PATTERN.match(valid_id), f"Expected {valid_id} to match"
+    for invalid_id in ("FEAT-1", "FEAT-X-001", "FEAT-TOOLONGSCOPE-001", "feat-001", "123-001"):
+        assert SPEC_ID_PATTERN.match(invalid_id) is None, f"Expected {invalid_id} to fail"
+
+    # 2. Legacy spec without owner/reviewers/dispatch_mode parses with defaults & clean render
+    legacy_raw = """---
+id: FEAT-001
+title: Legacy spec without routing fields
+kind: feat
+status: draft
+target_branch: main
+depends_on: []
+allowed_paths:
+  - app/
+authorized_protected_paths: []
+verify_cmd: null
+---
+
+## Goal
+Keep backward compatibility.
+"""
+    legacy_spec = parse_spec_markdown(legacy_raw, slug="legacy")
+    assert legacy_spec.owner is None
+    assert legacy_spec.reviewers == []
+    assert legacy_spec.dispatch_mode == DispatchMode.ANY
+
+    rendered_legacy = render_spec_markdown(legacy_spec)
+    assert "owner:" not in rendered_legacy
+    assert "reviewers:" not in rendered_legacy
+    assert "dispatch_mode:" not in rendered_legacy
+
+    # 3. compute_spec_sha is deterministic across CRLF, file_path, slug, archived, and re-export
+    assert compute_spec_sha is specs_compute_spec_sha
+    sha_a = compute_spec_sha(legacy_spec)
+    assert len(sha_a) == 64
+    moved_copy = legacy_spec.model_copy(
+        update={
+            "slug": "different-slug",
+            "file_path": "specs/archive/FEAT-001-legacy/spec.md",
+            "archived": True,
+            "body_markdown": legacy_spec.body_markdown.replace("\n", "\r\n") + "\n\n",
+        }
+    )
+    assert compute_spec_sha(moved_copy) == sha_a
+
+    # Explicit defaults hash identically to omitted legacy fields, while real changes alter SHA
+    explicit_defaults = legacy_spec.model_copy(
+        update={"owner": None, "reviewers": [], "dispatch_mode": DispatchMode.ANY}
+    )
+    assert compute_spec_sha(explicit_defaults) == sha_a
+
+    owned_copy = legacy_spec.model_copy(update={"owner": "dennis"})
+    assert compute_spec_sha(owned_copy) != sha_a
+
+    # 4. Scoped ID generation & explicit ownership fields in FilesystemSpecStore
+    cfg = load_config(temp_repo)
+    store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+
+    s1 = store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="first-scoped",
+        title="First scoped feature",
+        spec_id_strategy=SpecIdStrategy.SCOPED,
+        owner="Dennis Smith",
+        reviewers=["alice", "bob", "Alice"],
+        dispatch_mode=DispatchMode.LOCAL,
+    )
+    assert s1.id == "FEAT-DS-001"
+    assert s1.owner == "Dennis Smith"
+    assert s1.reviewers == ["alice", "bob"]
+    assert s1.dispatch_mode == DispatchMode.LOCAL
+
+    s1_raw = store.resolve_spec_path(s1).read_text(encoding="utf-8")
+    assert "owner: Dennis Smith" in s1_raw
+    assert "dispatch_mode: local" in s1_raw
+    assert "- alice" in s1_raw
+
+    s2 = store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="second-scoped",
+        spec_id_strategy="scoped",
+        owner="Dennis Smith",
+    )
+    assert s2.id == "FEAT-DS-002"
+
+    # Without owner, scoped strategy uses UTC YYMM date namespace (4 digits)
+    s_date = store.create_spec(
+        kind=SpecKind.FIX,
+        slug="date-scoped",
+        spec_id_strategy=SpecIdStrategy.SCOPED,
+    )
+    assert re.match(r"^FIX-\d{4}-001$", s_date.id)
+
+    # Explicit scoped ID and invalid ID validation
+    s_explicit = store.create_spec(
+        kind=SpecKind.PERF,
+        slug="explicit-scoped",
+        spec_id="PERF-2612-007",
+        owner="alice",
+        dispatch_mode="shared",
+    )
+    assert s_explicit.id == "PERF-2612-007"
+    assert s_explicit.dispatch_mode == DispatchMode.SHARED
+
+    with pytest.raises(SpecValidationError, match="Spec ID"):
+        store.create_spec(kind=SpecKind.FIX, slug="bad-id", spec_id="INVALID")
+
+
+def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: Path) -> None:
+    cfg = ProjectConfig(
+        project_name="team-repo",
+        host=HostKind.BITBUCKET,
+        worker_role=WorkerRole.DISPATCH,
+        handoff_mode=HandoffMode.GIT_STATE,
+        handoff_branch="fc/team-state",
+        pr_creation_mode=PrCreationMode.SHARED_BOT,
+        default_dispatch_mode=DispatchMode.LOCAL,
+        spec_id_strategy=SpecIdStrategy.SCOPED,
+        max_dispatch_autofix_rounds=1,
+        dispatch_verify_cmd="pytest tests/unit -q",
+        converge_verify_cmd="pytest -q",
+        converge_runner=RunnerKind.CODEX,
+        converge_antigravity_model="gemini-2.5-pro",
+        host_auth=HostAuthConfig(
+            provider="bitbucket",
+            flavor="server",
+            api_base_url="https://bitbucket.internal/rest/api/1.0",
+            project_key="ENG",
+            repo_slug="team-repo",
+            bot_name="fc-bot",
+            bot_email="fc-bot@example.com",
+            token_env="BITBUCKET_BOT_TOKEN",
+            token_file="~/.config/forgecruise/bb.token",
+            human_token_env="BITBUCKET_HUMAN_TOKEN",
+        ),
+    )
+    save_config(tmp_path, cfg)
+    reloaded = load_config(tmp_path, env={})
+    assert reloaded.host == HostKind.BITBUCKET
+    assert reloaded.worker_role == WorkerRole.DISPATCH
+    assert reloaded.handoff_mode == HandoffMode.GIT_STATE
+    assert reloaded.handoff_branch == "fc/team-state"
+    assert reloaded.pr_creation_mode == PrCreationMode.SHARED_BOT
+    assert reloaded.default_dispatch_mode == DispatchMode.LOCAL
+    assert reloaded.spec_id_strategy == SpecIdStrategy.SCOPED
+    assert reloaded.max_dispatch_autofix_rounds == 1
+    assert reloaded.dispatch_verify_cmd == "pytest tests/unit -q"
+    assert reloaded.converge_verify_cmd == "pytest -q"
+    assert reloaded.converge_runner == RunnerKind.CODEX
+    assert reloaded.converge_antigravity_model == "gemini-2.5-pro"
+    assert reloaded.resolved_host_id()  # falls back to non-empty hostname
+    assert reloaded.host_auth is not None
+    assert reloaded.host_auth.provider == "bitbucket"
+    assert reloaded.host_auth.flavor == "server"
+    assert reloaded.host_auth.project_key == "ENG"
+    assert reloaded.host_auth.repo_slug == "team-repo"
+    assert reloaded.host_auth.resolved_token_file() is not None
+    assert reloaded.host_auth.resolved_token_file().name == "bb.token"
+
+    # Machine-local `.forgecruise/local.yaml` overrides single-repo config without mutating YAML
+    local_overrides_path(tmp_path).write_text(
+        yaml.safe_dump(
+            {
+                "worker_role": "converge",
+                "owner_filter": "alice",
+                "host_id": "shared-host-01",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with_local = load_config(tmp_path, env={})
+    assert with_local.worker_role == WorkerRole.CONVERGE
+    assert with_local.owner_filter == "alice"
+    assert with_local.host_id == "shared-host-01"
+
+    # Env overrides beat local.yaml
+    with_env = load_config(
+        tmp_path,
+        env={ENV_WORKER_ROLE: "all", ENV_OWNER: "bob", ENV_HOST_ID: "env-host"},
+    )
+    assert with_env.worker_role == WorkerRole.ALL
+    assert with_env.owner_filter == "bob"
+    assert with_env.host_id == "env-host"
+
+    # apply_overrides=False ignores local.yaml and env
+    raw = load_config(tmp_path, apply_overrides=False, env={ENV_OWNER: "bob"})
+    assert raw.worker_role == WorkerRole.DISPATCH
+    assert raw.owner_filter is None
+
+
+def test_sqlite_legacy_specs_index_migration(tmp_path: Path) -> None:
+    """Opening a pre-FEAT-002 SQLite DB migrates `specs_index` without data loss."""
+    db_file = tmp_path / "legacy-runtime.db"
+    conn = sqlite3.connect(str(db_file))
+    with conn:
+        conn.executescript(
+            """
+            CREATE TABLE specs_index (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                spec_review INTEGER NOT NULL,
+                spec_approved INTEGER NOT NULL,
+                depends_on_json TEXT NOT NULL,
+                allowed_paths_json TEXT NOT NULL,
+                authorized_protected_paths_json TEXT NOT NULL,
+                verify_cmd TEXT,
+                file_path TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                body_markdown TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO specs_index (
+                id, slug, title, kind, status, target_branch,
+                spec_review, spec_approved, depends_on_json,
+                allowed_paths_json, authorized_protected_paths_json,
+                verify_cmd, file_path, archived, body_markdown, updated_at
+            ) VALUES (
+                'FIX-001', 'legacy-row', 'Legacy Row', 'fix', 'ready', 'main',
+                0, 0, '[]', '["app/"]', '[]', NULL,
+                'specs/active/FIX-001-legacy-row/spec.md', 0,
+                '## Goal\nLegacy\n', '2026-12-01T00:00:00Z'
+            );
+            """
+        )
+    conn.close()
+
+    with RuntimeStore(db_file) as store:
+        legacy = store.get_indexed_spec("FIX-001")
+        assert legacy is not None
+        assert legacy.owner is None
+        assert legacy.reviewers == []
+        assert legacy.dispatch_mode == DispatchMode.ANY
+
+        updated = legacy.model_copy(
+            update={
+                "owner": "dennis",
+                "reviewers": ["alice"],
+                "dispatch_mode": DispatchMode.LOCAL,
+            }
+        )
+        store.upsert_spec(updated)
+        reloaded = store.get_indexed_spec("FIX-001")
+        assert reloaded is not None
+        assert reloaded.owner == "dennis"
+        assert reloaded.reviewers == ["alice"]
+        assert reloaded.dispatch_mode == DispatchMode.LOCAL

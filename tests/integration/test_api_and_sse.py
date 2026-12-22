@@ -7,7 +7,17 @@ from pathlib import Path
 
 import httpx
 from forgecruise.api.app import create_app, create_demo_workspace
-from forgecruise.config import runtime_db_path
+from forgecruise.config import (
+    HandoffMode,
+    PrCreationMode,
+    WorkerRole,
+    load_config,
+    runtime_db_path,
+    save_config,
+    specs_root_path,
+)
+from forgecruise.models import DispatchMode, RunPhase, RunRecord, SpecKind
+from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 
 
@@ -120,3 +130,107 @@ def test_read_only_api_endpoints_sse_streaming_and_static_spa(tmp_path: Path) ->
                 assert "Live SSE test broadcast" in joined
 
         asyncio.run(_exercise_api())
+
+
+def test_api_overview_routing_fields_and_owner_query_filters(tmp_path: Path) -> None:
+    demo_repo = create_demo_workspace(tmp_path)
+    cfg = load_config(demo_repo, apply_overrides=False).model_copy(
+        update={
+            "worker_role": WorkerRole.DISPATCH,
+            "handoff_mode": HandoffMode.GIT_STATE,
+            "pr_creation_mode": PrCreationMode.SHARED_BOT,
+            "default_dispatch_mode": DispatchMode.LOCAL,
+        }
+    )
+    save_config(demo_repo, cfg)
+
+    spec_store = FilesystemSpecStore(specs_root_path(demo_repo, cfg), repo_root=demo_repo)
+    alice_spec = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="alice-owned-feature",
+        owner="alice",
+        reviewers=["bob"],
+        dispatch_mode=DispatchMode.LOCAL,
+        allowed_paths=["app/"],
+    )
+    bob_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bob-owned-fix",
+        owner="bob",
+        dispatch_mode=DispatchMode.SHARED,
+        allowed_paths=["app/"],
+    )
+
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        alice_run = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=alice_spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{alice_spec.id}-alice",
+                target_branch="main",
+            )
+        )
+        bob_run = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=bob_spec.id,
+                phase=RunPhase.MERGED,
+                branch_name=f"fc/{bob_spec.id}-bob",
+                target_branch="main",
+            )
+        )
+
+        app = create_app(demo_repo, store=store)
+
+        async def _verify_filters() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                overview = await client.get("/api/overview")
+                assert overview.status_code == 200
+                ov = overview.json()
+                assert ov["worker_role"] == "dispatch"
+                assert ov["handoff_mode"] == "git_state"
+                assert ov["pr_creation_mode"] == "shared_bot"
+                assert ov["default_dispatch_mode"] == "local"
+
+                # Case-insensitive owner filter on /api/specs
+                alice_specs_resp = await client.get("/api/specs", params={"owner": "Alice"})
+                assert alice_specs_resp.status_code == 200
+                alice_specs = alice_specs_resp.json()
+                assert [s["id"] for s in alice_specs] == [alice_spec.id]
+                assert alice_specs[0]["owner"] == "alice"
+                assert alice_specs[0]["reviewers"] == ["bob"]
+                assert alice_specs[0]["dispatch_mode"] == "local"
+
+                nobody_specs = await client.get("/api/specs", params={"owner": "nobody"})
+                assert nobody_specs.status_code == 200
+                assert nobody_specs.json() == []
+
+                # Owner filter on /api/runs
+                alice_runs_resp = await client.get("/api/runs", params={"owner": "alice"})
+                assert alice_runs_resp.status_code == 200
+                assert [r["id"] for r in alice_runs_resp.json()] == [alice_run.id]
+
+                bob_runs_resp = await client.get("/api/runs", params={"owner": "bob"})
+                assert bob_runs_resp.status_code == 200
+                assert [r["id"] for r in bob_runs_resp.json()] == [bob_run.id]
+
+                # Combined spec_id + owner mismatch returns empty list
+                mismatch_resp = await client.get(
+                    "/api/runs", params={"spec_id": alice_spec.id, "owner": "bob"}
+                )
+                assert mismatch_resp.status_code == 200
+                assert mismatch_resp.json() == []
+
+                # Combined spec_id + matching owner returns alice's run
+                match_resp = await client.get(
+                    "/api/runs", params={"spec_id": alice_spec.id, "owner": "alice"}
+                )
+                assert match_resp.status_code == 200
+                assert [r["id"] for r in match_resp.json()] == [alice_run.id]
+
+        asyncio.run(_verify_filters())
