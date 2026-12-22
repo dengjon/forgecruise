@@ -607,3 +607,130 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
     assert pr_info is not None
     assert pr_info.approved is True
     assert recorded_argvs[0][-1] == GH_PR_JSON_FIELDS
+
+
+def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) -> None:
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.store import RuntimeStore
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        if argv[1:3] == ["pr", "list"]:
+            payload = [
+                {
+                    "number": 101,
+                    "url": "https://github.com/example/repo/pull/101",
+                    "headRefName": "fc/FEAT-004-dual-loop",
+                    "baseRefName": "main",
+                    "headRefOid": "1111aaaa",
+                    "state": "OPEN",
+                    "reviewDecision": "REVIEW_REQUIRED",
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [],
+                    "body": 'Desc\n\n<!-- forgecruise:v1 {"spec_id":"FEAT-004"} -->',
+                },
+                {
+                    "number": 102,
+                    "url": "https://github.com/example/repo/pull/102",
+                    "headRefName": "human/manual-pr",
+                    "baseRefName": "main",
+                    "headRefOid": "2222bbbb",
+                    "state": "OPEN",
+                    "reviewDecision": "",
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [],
+                    "body": "Manual PR",
+                },
+            ]
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        if argv[1] == "api":
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_runner)
+
+    fc_prs = adapter.list_open_pull_requests(branch_prefix="fc/")
+    assert [pr.number for pr in fc_prs] == [101]
+    assert fc_prs[0].branch_name == "fc/FEAT-004-dual-loop"
+    assert "forgecruise:v1" in fc_prs[0].body
+
+    all_prs = adapter.list_open_pull_requests(branch_prefix="")
+    assert [pr.number for pr in all_prs] == [101, 102]
+
+    # set_commit_status posts via gh api and truncates description to 140 chars
+    long_desc = "x" * 200
+    adapter.set_commit_status(
+        sha="1111aaaa",
+        state="SUCCESS",
+        context="forgecruise/converge",
+        description=long_desc,
+        target_url="https://ci.example/run/1",
+    )
+    api_cmd = next(cmd for cmd in recorded_cmds if len(cmd) > 1 and cmd[1] == "api")
+    assert "repos/{owner}/{repo}/statuses/1111aaaa" in api_cmd
+    assert "state=success" in api_cmd
+    assert "context=forgecruise/converge" in api_cmd
+    assert f"description={'x' * 140}" in api_cmd
+    assert "target_url=https://ci.example/run/1" in api_cmd
+
+    with pytest.raises(GitHostError, match="Invalid commit status state"):
+        adapter.set_commit_status(
+            sha="1111aaaa",
+            state="bogus",
+            context="forgecruise/converge",
+        )
+
+    # LocalGitAdapter also implements list_open_pull_requests and set_commit_status
+    local_repo = tmp_path / "local-host-repo"
+    local_repo.mkdir()
+    subprocess.run(["/usr/bin/git", "init", "-b", "main"], cwd=local_repo, check=True)
+    subprocess.run(["/usr/bin/git", "config", "user.name", "Test"], cwd=local_repo, check=True)
+    subprocess.run(
+        ["/usr/bin/git", "config", "user.email", "t@example.com"], cwd=local_repo, check=True
+    )
+    (local_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["/usr/bin/git", "add", "."], cwd=local_repo, check=True)
+    subprocess.run(["/usr/bin/git", "commit", "-m", "init"], cwd=local_repo, check=True)
+    head_sha = subprocess.run(
+        ["/usr/bin/git", "rev-parse", "HEAD"],
+        cwd=local_repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["/usr/bin/git", "branch", "fc/FEAT-001-stream-events"], cwd=local_repo, check=True
+    )
+    subprocess.run(["/usr/bin/git", "branch", "other/manual"], cwd=local_repo, check=True)
+
+    with RuntimeStore(tmp_path / "local_host.db") as store:
+        local_adapter = LocalGitAdapter(local_repo, store)
+        local_adapter.ensure_pull_request(
+            spec=_sample_spec(),
+            branch_name="fc/FEAT-001-stream-events",
+            target_branch="main",
+            head_sha=head_sha,
+            body="body1",
+        )
+        store.upsert_local_pr(
+            spec_id="OTHER-001",
+            branch_name="other/manual",
+            target_branch="main",
+            title="Other",
+            body="body2",
+            head_sha=head_sha,
+        )
+        assert [p.branch_name for p in local_adapter.list_open_pull_requests("fc/")] == [
+            "fc/FEAT-001-stream-events"
+        ]
+        local_adapter.set_commit_status(
+            sha=head_sha,
+            state="success",
+            context="forgecruise/converge",
+            description="All green",
+        )
+        assert local_adapter.commit_statuses[(head_sha, "forgecruise/converge")]["state"] == (
+            "success"
+        )

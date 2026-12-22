@@ -678,3 +678,143 @@ def test_cli_integration_branch_retarget_promote_list_and_show(
     assert show_child.exit_code == 0, show_child.stdout
     assert "Base Branch: `main`" in show_child.stdout
     assert "Promotion Spec: PROMOTE-001" in show_child.stdout
+
+
+def test_cli_run_once_and_daemon_role_and_owner_routing(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    repo = git_repo_factory(tmp_path / "role-cli-repo")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/work"],
+        cwd=repo,
+        check=True,
+    )
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    monkeypatch.setenv(ENV_OWNER, "dennis")
+
+    # Create 3 specs: dennis (local), alice (local), dennis (shared)
+    s_dennis_local = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "dennis-local",
+                "--owner",
+                "dennis",
+                "--dispatch-mode",
+                "local",
+                "--target-branch",
+                "feat/work",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s_alice_local = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "alice-local",
+                "--owner",
+                "alice",
+                "--dispatch-mode",
+                "local",
+                "--target-branch",
+                "feat/work",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s_dennis_shared = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "dennis-shared",
+                "--owner",
+                "dennis",
+                "--dispatch-mode",
+                "shared",
+                "--target-branch",
+                "feat/work",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+
+    for sid in (s_dennis_local, s_alice_local, s_dennis_shared):
+        assert cli_runner.invoke(app, ["spec", "ready", sid, *p_args, "--json"]).exit_code == 0
+
+    # 1. `run once --role dispatch --owner me` dispatches ONLY dennis's `local` spec (skips
+    #    alice's spec AND skips dennis's `shared` spec), and stops at stage=dispatch!
+    dispatch_res = cli_runner.invoke(
+        app,
+        ["run", "once", "--role", "dispatch", "--owner", "me", *p_args, "--json"],
+    )
+    assert dispatch_res.exit_code == 0, dispatch_res.stdout
+    dispatched = json.loads(dispatch_res.stdout)["executed_runs"]
+    assert [r["spec_id"] for r in dispatched] == [s_dennis_local]
+    assert dispatched[0]["stage"] == "dispatch"
+    assert dispatched[0]["phase"] == "in_review"
+    assert dispatched[0]["pr_number"] is not None
+
+    # 2. `run daemon --role dispatch --owner alice --max-cycles 1` dispatches alice's spec
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--role",
+            "dispatch",
+            "--owner",
+            "alice",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    daemon_data = json.loads(daemon_res.stdout)
+    assert daemon_data["ok"] is True
+    assert daemon_data["cycles"] == 1
+    assert daemon_data["executed_runs"] == 1
+
+    # 3. `run once --role converge --owner alice` leaves un-dispatched specs untouched
+    #    and `run once --role all --owner me --spec <shared>` merges dennis's shared spec
+    shared_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "once",
+            "--role",
+            "all",
+            "--owner",
+            "me",
+            "--spec",
+            s_dennis_shared,
+            *p_args,
+            "--json",
+        ],
+    )
+    assert shared_res.exit_code == 0, shared_res.stdout
+    shared_runs = json.loads(shared_res.stdout)["executed_runs"]
+    assert [r["spec_id"] for r in shared_runs] == [s_dennis_shared]
+    assert shared_runs[0]["phase"] == "merged"

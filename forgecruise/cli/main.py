@@ -32,9 +32,11 @@ from forgecruise.config import (
     ENV_OWNER,
     ConfigError,
     GitHubAppConfig,
+    HandoffMode,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
@@ -58,6 +60,7 @@ from forgecruise.config import (
     workspace_config_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -81,7 +84,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
@@ -203,6 +206,58 @@ def _load_workspace(
     return ctx, spec_store, lesson_store
 
 
+def _build_sandbox(
+    ctx: WorkspaceContext,
+    *,
+    author_name: str,
+    author_email: str,
+) -> WorkspaceSandbox:
+    cfg = ctx.config
+    return GitWorktreeSandbox(
+        ctx.target_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=ctx.worktrees_dir,
+        state_dir=ctx.state_dir,
+        project_id=ctx.project_id,
+        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        author_name=author_name,
+        author_email=author_email,
+    )
+
+
+def _build_runner(
+    runner_kind: RunnerKind,
+    *,
+    antigravity_model: str | None = None,
+) -> AgentRunner:
+    if runner_kind == RunnerKind.ANTIGRAVITY:
+        return AntigravityRunner(model=antigravity_model)
+    if runner_kind == RunnerKind.CODEX:
+        return CodexRunner()
+    return MockRunner()
+
+
+def _build_host(
+    ctx: WorkspaceContext,
+    store: RuntimeStore,
+    *,
+    token_provider: GitHubAppTokenProvider | None = None,
+) -> GitHostAdapter:
+    cfg = ctx.config
+    if cfg.host == HostKind.GITHUB:
+        return GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
+    if cfg.host == HostKind.LOCAL:
+        return LocalGitAdapter(
+            ctx.target_repo,
+            store,
+            push_branch=(cfg.handoff_mode == HandoffMode.GIT_STATE),
+        )
+    raise GitHostError(
+        f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
+    )
+
+
 def _build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore,
@@ -228,34 +283,33 @@ def _build_engine(
             run_setup_on_clone=True,
         )
 
-    sandbox = GitWorktreeSandbox(
-        ctx.target_repo,
-        protected_paths=cfg.protected_paths,
-        worktrees_root=ctx.worktrees_dir,
-        state_dir=ctx.state_dir,
-        project_id=ctx.project_id,
-        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
-        author_name=author_name,
-        author_email=author_email,
-    )
-    runner: AgentRunner
-    if cfg.runner == RunnerKind.ANTIGRAVITY:
-        runner = AntigravityRunner(model=cfg.antigravity_model)
-    elif cfg.runner == RunnerKind.CODEX:
-        runner = CodexRunner()
-    else:
-        runner = MockRunner()
-
-    host: GitHostAdapter
-    if cfg.host == HostKind.GITHUB:
-        host = GitHubCLIAdapter(ctx.target_repo, token_provider=token_provider)
-    elif cfg.host == HostKind.LOCAL:
-        host = LocalGitAdapter(ctx.target_repo, store)
-    else:
-        raise GitHostError(
-            f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
+    sandbox = _build_sandbox(ctx, author_name=author_name, author_email=author_email)
+    runner = _build_runner(cfg.runner, antigravity_model=cfg.antigravity_model)
+    converge_runner: AgentRunner | None = None
+    if cfg.converge_runner is not None or cfg.converge_antigravity_model is not None:
+        converge_runner = _build_runner(
+            cfg.converge_runner or cfg.runner,
+            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
         )
+    host = _build_host(ctx, store, token_provider=token_provider)
+
+    handoff_channel: GitStateChannel | None = None
+    control_plane_syncer: ControlPlaneSyncer | None = None
+    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+        handoff_channel = GitStateChannel(
+            ctx.control_root,
+            handoff_branch=cfg.handoff_branch,
+            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+            author_name=author_name,
+            author_email=author_email,
+        )
+        control_plane_syncer = ControlPlaneSyncer(
+            ctx.control_root,
+            specs_root=ctx.specs_root,
+            author_name=author_name,
+            author_email=author_email,
+        )
+
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
@@ -264,10 +318,24 @@ def _build_engine(
         store=store,
         sandbox=sandbox,
         runner=runner,
+        converge_runner=converge_runner,
         host=host,
         lesson_provider=injector.select_for_coding,
         cli_project_flag=ctx.cli_project_flag,
+        handoff_channel=handoff_channel,
+        control_plane_syncer=control_plane_syncer,
+        project_id=ctx.project_id or cfg.project_name,
     )
+
+
+def _sync_control_plane_state(engine: WorkflowEngine) -> None:
+    """Auto-sync control-plane Spec repo and `fc/state` when `handoff_mode == git_state`."""
+    if engine.config.handoff_mode != HandoffMode.GIT_STATE:
+        return
+    if engine.control_plane_syncer is not None:
+        engine.control_plane_syncer.sync_specs_branch()
+    if engine.handoff_channel is not None:
+        engine.handoff_channel.pull()
 
 
 def _ensure_gitignore_lines(repo_root: Path, required_lines: list[str]) -> None:
@@ -1716,9 +1784,40 @@ def cmd_spec_approve(
 # ----------------------------------------------------------------------
 
 
+def _resolve_owner_option(
+    ctx: WorkspaceContext,
+    owner: str | None,
+    *,
+    json_mode: bool,
+) -> str | None:
+    """Resolve optional `--owner <name|me>` CLI option."""
+    if owner is None or not owner.strip():
+        return None
+    raw_owner = owner.strip()
+    if raw_owner.lower() == "me":
+        resolved = _resolve_current_owner(ctx)
+        if not resolved:
+            _fail(
+                f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            raise AssertionError("unreachable")
+        return resolved
+    return raw_owner
+
+
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Execution stage role override (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1728,12 +1827,18 @@ def cmd_run_once(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     try:
         with RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
+            _sync_control_plane_state(engine)
             recovered = engine.reconcile_interrupted_runs()
-            executed = engine.tick(spec_id=spec)
-    except (WorkspaceError, GitHostError) as exc:
+            executed = engine.tick(
+                spec_id=spec,
+                worker_role=role,
+                owner_filter=resolved_owner,
+            )
+    except (WorkspaceError, GitHostError, HandoffError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
@@ -1757,6 +1862,14 @@ def cmd_run_once(
 def cmd_run_daemon(
     interval: Annotated[float, typer.Option("--interval", min=0.2)] = 5.0,
     max_cycles: Annotated[int | None, typer.Option("--max-cycles", min=1)] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Execution stage role override (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1766,7 +1879,9 @@ def cmd_run_daemon(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+    resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     cfg = ctx.config
+    effective_role = role or cfg.worker_role
     cycles = 0
     total_executed = 0
     stop_requested = False
@@ -1787,12 +1902,14 @@ def cmd_run_daemon(
             if not json_mode:
                 console.print(
                     f"[green]Daemon started[/green] (project={cfg.project_name}, "
-                    f"runner={cfg.runner.value}, host={cfg.host.value}, interval={interval}s)"
+                    f"role={effective_role.value}, runner={cfg.runner.value}, "
+                    f"host={cfg.host.value}, interval={interval}s)"
                 )
                 sys.stdout.flush()
             try:
                 if ctx.is_managed_checkout:
                     repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                _sync_control_plane_state(engine)
                 recovered = engine.reconcile_interrupted_runs()
                 if recovered and not json_mode:
                     console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
@@ -1807,7 +1924,11 @@ def cmd_run_daemon(
                 try:
                     if ctx.is_managed_checkout:
                         repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                    runs = engine.tick()
+                    _sync_control_plane_state(engine)
+                    runs = engine.tick(
+                        worker_role=role,
+                        owner_filter=resolved_owner,
+                    )
                     total_executed += len(runs)
                     if not json_mode:
                         for run in runs:

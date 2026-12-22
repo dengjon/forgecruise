@@ -6,7 +6,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from forgecruise.models import MergeStrategy, PullRequestInfo, SpecContract
+from forgecruise.models import (
+    MergeStrategy,
+    PullRequestInfo,
+    PullRequestState,
+    SpecContract,
+)
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import build_sanitized_env
 
@@ -24,10 +29,13 @@ class LocalGitAdapter:
         store: RuntimeStore,
         *,
         git_bin: str = "git",
+        push_branch: bool = False,
     ) -> None:
         self.repo_root = repo_root
         self.store = store
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
+        self.push_branch = push_branch
+        self.commit_statuses: dict[tuple[str, str], dict[str, str | None]] = {}
 
     def _run_git(
         self,
@@ -49,22 +57,73 @@ class LocalGitAdapter:
             raise LocalGitError(f"Local Git operation failed ({' '.join(args)}): {detail}")
         return proc
 
-    def _is_mergeable(self, target_branch: str, branch_name: str) -> bool:
-        target_ok = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{target_branch}"],
-            check=False,
+    def _has_origin_remote(self) -> bool:
+        proc = self._run_git(["remote", "get-url", "origin"], check=False)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
+    def _resolve_ref_sha(self, branch: str, *, prefer_remote: bool = False) -> str | None:
+        refs = (
+            (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")
+            if prefer_remote
+            else (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
         )
-        head_ok = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
-            check=False,
-        )
-        if target_ok.returncode != 0 or head_ok.returncode != 0:
+        for ref in refs:
+            proc = self._run_git(["rev-parse", "--verify", ref], check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        return None
+
+    def _is_mergeable(
+        self, target_branch: str, branch_name: str, *, prefer_remote: bool = False
+    ) -> bool:
+        target_sha = self._resolve_ref_sha(target_branch, prefer_remote=prefer_remote)
+        head_sha = self._resolve_ref_sha(branch_name, prefer_remote=prefer_remote)
+        if target_sha is None or head_sha is None:
             return False
         merge_tree = self._run_git(
-            ["merge-tree", "--write-tree", target_branch, branch_name],
+            ["merge-tree", "--write-tree", target_sha, head_sha],
             check=False,
         )
         return merge_tree.returncode == 0
+
+    def _refresh_open_pr(self, pr: PullRequestInfo) -> PullRequestInfo:
+        """Refresh mergeability and live branch head SHA for an open Pull Request."""
+        if pr.state != PullRequestState.OPEN:
+            return pr
+        prefer_remote = self.push_branch and self._has_origin_remote()
+        if prefer_remote:
+            self._run_git(["fetch", "origin", pr.target_branch], check=False)
+            self._run_git(["fetch", "origin", pr.branch_name], check=False)
+        live_head = self._resolve_ref_sha(pr.branch_name, prefer_remote=prefer_remote)
+        mergeable = self._is_mergeable(
+            pr.target_branch, pr.branch_name, prefer_remote=prefer_remote
+        )
+        updates: dict[str, object] = {"mergeable": mergeable}
+        if live_head is not None and live_head != pr.head_sha:
+            updates["head_sha"] = live_head
+            updates["approved"] = False
+        return pr.model_copy(update=updates)
+
+    def push_branch_ref(
+        self,
+        *,
+        branch_name: str,
+        head_sha: str = "",
+        force_push: bool = True,
+    ) -> None:
+        """Push `branch_name` to `origin` when `push_branch=True` and remote exists."""
+        if not self.push_branch or not self._has_origin_remote():
+            return
+        if force_push:
+            self._run_git(["push", "--force-with-lease", "origin", branch_name], check=True)
+            return
+        remote_proc = self._run_git(
+            ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
+            check=False,
+        )
+        remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+        if not head_sha or remote_sha != head_sha:
+            self._run_git(["push", "origin", branch_name], check=True)
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Ensure local `branch_name` exists, creating it from `base_branch` if missing."""
@@ -96,6 +155,19 @@ class LocalGitAdapter:
             raise LocalGitError(
                 f"Failed to create local branch {branch_name!r} from {base_branch!r}: {detail}"
             )
+        if self.push_branch and self._has_origin_remote():
+            push_proc = self._run_git(
+                ["push", "origin", f"{base_sha}:refs/heads/{branch_name}"],
+                check=False,
+            )
+            if push_proc.returncode != 0:
+                self._run_git(["fetch", "origin", branch_name], check=False)
+                remote_sha = self._run_git(
+                    ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
+                    check=False,
+                )
+                if remote_sha.returncode == 0 and remote_sha.stdout.strip():
+                    return remote_sha.stdout.strip()
         return base_sha
 
     def ensure_pull_request(
@@ -109,7 +181,11 @@ class LocalGitAdapter:
         force_push: bool = True,
     ) -> PullRequestInfo:
         """Create or update a local Pull Request record and verify Git mergeability."""
-        _ = force_push
+        self.push_branch_ref(
+            branch_name=branch_name,
+            head_sha=head_sha,
+            force_push=force_push,
+        )
         title = f"{spec.id}: {spec.title}"
         pr = self.store.upsert_local_pr(
             spec_id=spec.id,
@@ -125,25 +201,49 @@ class LocalGitAdapter:
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None
     ) -> PullRequestInfo | None:
-        """Load local Pull Request status including real-time mergeability."""
+        """Load local Pull Request status including real-time head SHA and mergeability."""
         pr = self.store.get_local_pr(branch_name=branch_name, pr_number=pr_number)
         if pr is None:
             return None
-        if pr.state.value == "merged":
-            return pr
-        mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
-        return pr.model_copy(update={"mergeable": mergeable})
+        return self._refresh_open_pr(pr)
+
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open local Pull Requests whose head branch starts with `branch_prefix`."""
+        prs = self.store.list_local_prs(
+            state=PullRequestState.OPEN,
+            branch_prefix=branch_prefix,
+        )
+        return [self._refresh_open_pr(pr) for pr in prs]
 
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Append a comment to the local Pull Request record."""
         self.store.append_local_pr_comment(pr_number=pr_number, body=body)
+
+    def set_commit_status(
+        self,
+        *,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Record a deterministic local commit status entry for `(sha, context)`."""
+        self.commit_statuses[(sha, context)] = {
+            "state": state,
+            "description": description,
+            "target_url": target_url,
+        }
 
     def approve_pull_request(
         self, *, pr_number: int, approver: str = "engineer"
     ) -> PullRequestInfo:
         """Mark the local Pull Request as human-approved."""
         pr = self.store.set_local_pr_approved(pr_number=pr_number, approver=approver)
-        mergeable = self._is_mergeable(pr.target_branch, pr.branch_name)
+        prefer_remote = self.push_branch and self._has_origin_remote()
+        mergeable = self._is_mergeable(
+            pr.target_branch, pr.branch_name, prefer_remote=prefer_remote
+        )
         return pr.model_copy(update={"mergeable": mergeable})
 
     def merge_pull_request(
@@ -160,10 +260,33 @@ class LocalGitAdapter:
             raise LocalGitError(f"Local Pull Request #{pr_number} does not exist")
 
         target_ref = f"refs/heads/{target_branch}"
-        target_sha = self._run_git(["rev-parse", "--verify", target_ref]).stdout.strip()
-        source_sha = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{pr.branch_name}"]
+        prefer_remote = self.push_branch and self._has_origin_remote()
+        if prefer_remote:
+            self._run_git(["fetch", "origin", target_branch], check=False)
+            self._run_git(["fetch", "origin", pr.branch_name], check=False)
+
+        target_sha = self._resolve_ref_sha(target_branch, prefer_remote=prefer_remote)
+        if target_sha is None:
+            raise LocalGitError(
+                f"Target branch {target_branch!r} does not exist in {self.repo_root}"
+            )
+        head_symref = self._run_git(
+            ["symbolic-ref", "-q", "HEAD"],
+            check=False,
         ).stdout.strip()
+        local_target_proc = self._run_git(["rev-parse", "--verify", target_ref], check=False)
+        if local_target_proc.returncode != 0:
+            self._run_git(["update-ref", target_ref, target_sha], check=True)
+        else:
+            local_target_sha = local_target_proc.stdout.strip()
+            if local_target_sha != target_sha:
+                if head_symref == target_ref:
+                    self._run_git(["read-tree", "-u", "-m", local_target_sha, target_sha])
+                self._run_git(["update-ref", target_ref, target_sha, local_target_sha], check=True)
+
+        source_sha = self._resolve_ref_sha(pr.branch_name, prefer_remote=prefer_remote)
+        if source_sha is None:
+            raise LocalGitError(f"PR branch {pr.branch_name!r} does not exist in {self.repo_root}")
 
         if merge_strategy == MergeStrategy.REBASE:
             commits = [
@@ -262,14 +385,12 @@ class LocalGitAdapter:
                 ]
             ).stdout.strip()
 
-        head_symref = self._run_git(
-            ["symbolic-ref", "-q", "HEAD"],
-            check=False,
-        ).stdout.strip()
-
         if head_symref == target_ref:
             self._run_git(["read-tree", "-u", "-m", target_sha, merge_sha])
 
         self._run_git(["update-ref", target_ref, merge_sha, target_sha])
+        if self.push_branch and self._has_origin_remote():
+            self._run_git(["push", "origin", f"{merge_sha}:refs/heads/{target_branch}"], check=True)
+            self._run_git(["fetch", "origin", target_branch], check=False)
         self.store.set_local_pr_merged(pr_number=pr_number, merge_sha=merge_sha)
         return merge_sha

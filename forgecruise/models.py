@@ -106,6 +106,14 @@ class HandoffState(StrEnum):
     MERGED = "merged"
 
 
+class RunStage(StrEnum):
+    """Execution lifecycle stage recorded on a RunRecord."""
+
+    DISPATCH = "dispatch"
+    CONVERGE = "converge"
+    FULL = "full"
+
+
 class RunPhase(StrEnum):
     """Execution state machine phases for an autonomous run."""
 
@@ -566,6 +574,11 @@ class RunRecord(BaseModel):
     review_ms: int = Field(default=0, ge=0)
     autofix_ms: int = Field(default=0, ge=0)
     verify_ms: int = Field(default=0, ge=0)
+    stage: RunStage = Field(default=RunStage.FULL)
+    executor_host: str | None = None
+    ade_provider: str | None = None
+    ade_workspace_ref: str | None = None
+    coding_session_ref: str | None = None
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
@@ -607,6 +620,76 @@ class PullRequestInfo(BaseModel):
     checks_status: CheckStatus = CheckStatus.PASSED
     checks_summary: str = ""
     mergeable: bool = True
+    body: str = ""
+
+
+PR_METADATA_PREFIX = "<!-- forgecruise:v1 "
+PR_METADATA_SUFFIX = " -->"
+_PR_METADATA_RE = re.compile(r"<!--\s*forgecruise:v1\s+(\{.*?\})\s*-->", re.DOTALL)
+
+
+class PRMetadata(BaseModel):
+    """Deterministic PR metadata comment (`<!-- forgecruise:v1 {...} -->`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(min_length=1)
+    spec_sha: str = ""
+    owner: str | None = None
+    dispatch_host: str | None = None
+    dispatch_rounds: int = Field(default=0, ge=0)
+    coding_ms: int = Field(default=0, ge=0)
+    lessons_used: list[str] = Field(default_factory=list)
+    review_profile: str | None = None
+    verify_profile: str | None = None
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+    @field_validator("owner", "dispatch_host", "review_profile", "verify_profile")
+    @classmethod
+    def _strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+def serialize_pr_metadata(metadata: PRMetadata) -> str:
+    """Serialize `PRMetadata` into a deterministic `<!-- forgecruise:v1 {...} -->` comment."""
+    payload = metadata.model_dump(mode="json")
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return f"{PR_METADATA_PREFIX}{canonical}{PR_METADATA_SUFFIX}"
+
+
+def parse_pr_metadata(body: str | None) -> PRMetadata | None:
+    """Extract and validate a `<!-- forgecruise:v1 {...} -->` metadata block from PR `body`."""
+    if not body:
+        return None
+    match = _PR_METADATA_RE.search(body)
+    if match is None:
+        return None
+    try:
+        raw = json.loads(match.group(1))
+        return PRMetadata.model_validate(raw)
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def embed_pr_metadata(body: str, metadata: PRMetadata) -> str:
+    """Insert or replace the `<!-- forgecruise:v1 {...} -->` comment inside PR `body`."""
+    comment = serialize_pr_metadata(metadata)
+    if _PR_METADATA_RE.search(body):
+        return _PR_METADATA_RE.sub(lambda _m: comment, body, count=1)
+    trimmed = body.rstrip()
+    if not trimmed:
+        return comment
+    return f"{trimmed}\n\n{comment}"
 
 
 class Lesson(BaseModel):
@@ -646,6 +729,7 @@ class CodingRequest(BaseModel):
     is_autofix: bool = False
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
+    session_ref: str | None = None
 
 
 class CodingResult(BaseModel):
@@ -656,6 +740,7 @@ class CodingResult(BaseModel):
     summary: str
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    session_ref: str | None = None
 
 
 class ReviewRequest(BaseModel):
@@ -682,6 +767,7 @@ class ReviewResult(BaseModel):
     findings: list[ReviewFinding] = Field(default_factory=list)
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    session_ref: str | None = None
 
     @property
     def passed(self) -> bool:

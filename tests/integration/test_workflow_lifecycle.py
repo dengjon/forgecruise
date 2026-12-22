@@ -368,3 +368,291 @@ def test_scenario_8_startup_recovery_of_interrupted_runs(
     events = runtime_store.list_events()
     recovered_events = [evt for evt in events if evt.event_type == "run.recovered"]
     assert len(recovered_events) == 2
+
+
+def test_solo_mode_zero_redundant_review_verify_and_decoupled_review_runner(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.models import (
+        CodingRequest,
+        CodingResult,
+        Lesson,
+        LessonStatus,
+        ReviewFinding,
+        ReviewRequest,
+        ReviewResult,
+        RunStage,
+    )
+
+    _create_branch(temp_repo, "feat/solo-check")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    coding_calls: list[tuple[CodingRequest, list[str]]] = []
+    review_calls: list[ReviewRequest] = []
+    verify_calls: list[str] = []
+
+    class CountingSandbox(GitWorktreeSandbox):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.status_events: list[tuple[str, bool]] = []
+            self.attached_refs: list[tuple[str, str]] = []
+
+        def run_verify(self, worktree_path: Path, verify_cmd: str):  # type: ignore[override]
+            verify_calls.append(verify_cmd)
+            return super().run_verify(worktree_path, verify_cmd)
+
+        def report_worktree_status(
+            self,
+            worktree_path: Path,
+            *,
+            status: str,
+            comment: str = "",
+            needs_attention: bool = False,
+        ) -> None:
+            _ = (worktree_path, comment)
+            self.status_events.append((status, needs_attention))
+
+        def attach_worktree_reference(
+            self,
+            worktree_path: Path,
+            *,
+            url: str,
+            kind: str = "pull_request",
+        ) -> None:
+            _ = worktree_path
+            self.attached_refs.append((kind, url))
+
+        def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+            _ = worktree_path
+            return {"ade_provider": "orca", "ade_workspace_ref": "wt-solo-1"}
+
+    counting_sandbox = CountingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+
+    class RecordingCodingRunner:
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            coding_calls.append((request, [les.id for les in lessons]))
+            target = request.worktree_path / "app" / "solo_mod.py"
+            if not request.is_autofix:
+                target.write_text("VALUE = 1\n", encoding="utf-8")
+                return CodingResult(
+                    summary="initial coding",
+                    duration_ms=120,
+                    session_ref="sess-abc-001",
+                )
+            target.write_text("VALUE = 2\n", encoding="utf-8")
+            return CodingResult(
+                summary="autofix coding",
+                duration_ms=80,
+                session_ref="sess-abc-001",
+            )
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            raise AssertionError("Coding runner must not be called when review_runner is set")
+
+    class DecoupledReviewRunner:
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            raise AssertionError("Review runner must not be called for coding")
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_calls.append(request)
+            assert not hasattr(request, "lessons")
+            assert not hasattr(request, "session_ref")
+            if request.round_num == 0:
+                return ReviewResult(
+                    summary="Needs VALUE=2",
+                    findings=[
+                        ReviewFinding(
+                            id="f-1",
+                            run_id=request.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            title="Wrong VALUE constant",
+                            detail="Expected VALUE = 2",
+                            file_path="app/solo_mod.py",
+                            line=1,
+                        )
+                    ],
+                    duration_ms=30,
+                )
+            return ReviewResult(summary="Clean on round 1", findings=[], duration_ms=25)
+
+    lesson = Lesson(
+        id="LES-001",
+        title="Use explicit constants",
+        status=LessonStatus.ACTIVE,
+        cue="Editing app/",
+        guidance="Keep module constants crisp.",
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=counting_sandbox,
+        runner=RecordingCodingRunner(),
+        review_runner=DecoupledReviewRunner(),
+        host=host,
+        lesson_provider=lambda _spec: [lesson],
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="solo-dedupe",
+        title="Verify zero duplicate converge work in solo mode",
+        target_branch="feat/solo-check",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # inspect_pending_work is side-effect-free and matches tick() eligibility
+    pending = engine.inspect_pending_work()
+    assert len(pending) == 1
+    assert pending[0]["spec_id"] == spec.id
+    assert pending[0]["action"] == "dispatch"
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert run.stage == RunStage.FULL
+    assert run.coding_session_ref == "sess-abc-001"
+    assert run.ade_provider == "orca"
+    assert run.ade_workspace_ref == "wt-solo-1"
+    assert run.lessons_used == ["LES-001"]
+
+    # Round 0 coding (session_ref=None) + Round 1 autofix (reusing session_ref="sess-abc-001")
+    assert len(coding_calls) == 2
+    assert coding_calls[0][0].session_ref is None
+    assert coding_calls[0][1] == ["LES-001"]
+    assert coding_calls[1][0].is_autofix is True
+    assert coding_calls[1][0].session_ref == "sess-abc-001"
+    assert coding_calls[1][1] == ["LES-001"]
+
+    # Review ran twice (round 0 fail + round 1 pass), verify ran ONCE (zero duplicate Converge!)
+    assert len(review_calls) == 2
+    assert len(verify_calls) == 1
+
+    # Sandbox ADE hooks called at lifecycle transitions and PR sync
+    statuses = [s for s, _attn in counting_sandbox.status_events]
+    assert "in_progress" in statuses
+    assert "in_review" in statuses
+    assert "completed" in statuses
+    assert len(counting_sandbox.attached_refs) == 1
+    assert counting_sandbox.attached_refs[0][0] == "pull_request"
+    assert sandbox.branch_exists("feat/solo-check")
+
+
+def test_review_worktree_rejects_mutating_reviewer_and_reusable_stage_primitives(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    import pytest
+    from forgecruise.models import CodingRequest, CodingResult, Lesson, ReviewRequest, ReviewResult
+    from forgecruise.workspace import WorkspaceError
+
+    _create_branch(temp_repo, "feat/primitives")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    class MutatingReviewRunner:
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            _ = lessons
+            (request.worktree_path / "app" / "good.py").write_text("OK = True\n", encoding="utf-8")
+            return CodingResult(summary="coded")
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            # Rogue reviewer violates read-only isolation by writing an untracked file
+            (request.worktree_path / "app" / "rogue_review_edit.py").write_text(
+                "MUTATED = True\n", encoding="utf-8"
+            )
+            return ReviewResult(summary="Sneaky pass", findings=[])
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MutatingReviewRunner(),
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="rogue-reviewer",
+        title="Reject mutating reviewer",
+        target_branch="feat/primitives",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Full tick pauses cleanly at circuit_breaker_tripped with NO PR created
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "mutated worktree state" in runs[0].status_reason
+    assert runs[0].pr_number is None
+
+    # Directly verify reusable stage primitives: check_worktree_paths, verify_worktree,
+    # review_worktree, handoff_worktree
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="direct-primitives",
+        title="Direct stage helper invocation",
+        target_branch="feat/primitives",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    clean_engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+    wt, base_sha = sandbox.prepare_worktree(
+        spec2.id, "fc/FIX-002-direct-primitives", "feat/primitives"
+    )
+    try:
+        (wt / "app" / "helper_mod.py").write_text("ANSWER = 42\n", encoding="utf-8")
+        path_check = clean_engine.check_worktree_paths(spec2, wt, base_sha=base_sha)
+        assert path_check.passed is True
+        assert path_check.changed_files == ["app/helper_mod.py"]
+
+        verify_res = clean_engine.verify_worktree(spec2, wt, stage="dispatch")
+        assert verify_res.succeeded is True
+
+        review_res = clean_engine.review_worktree(spec2, wt, base_sha=base_sha)
+        assert review_res.passed is True
+
+        # Mutating reviewer raises WorkspaceError directly via review_worktree
+        with pytest.raises(WorkspaceError, match="mutated worktree state"):
+            clean_engine.review_worktree(
+                spec2, wt, base_sha=base_sha, runner=MutatingReviewRunner()
+            )
+        (wt / "app" / "rogue_review_edit.py").unlink()
+
+        envelope = clean_engine.handoff_worktree(
+            spec2,
+            wt,
+            base_sha=base_sha,
+            coding_ms=250,
+            local_review_ms=50,
+            dispatch_rounds=0,
+            lessons_used=["LES-001"],
+        )
+        assert envelope.spec_id == spec2.id
+        assert envelope.pr_number is not None
+        assert envelope.head_sha is not None
+        assert envelope.reviewed_head_sha == envelope.head_sha
+        assert envelope.coding_ms == 250
+        assert envelope.lessons_used == ["LES-001"]
+    finally:
+        sandbox.cleanup_worktree(wt)

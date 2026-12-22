@@ -45,8 +45,10 @@ _PEM_END_RE = re.compile(r"-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}")
 
 GH_PR_JSON_FIELDS = (
     "number,url,headRefName,baseRefName,headRefOid,state,"
-    "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
+    "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup,body"
 )
+
+VALID_COMMIT_STATUS_STATES = frozenset({"pending", "success", "failure", "error"})
 
 FAILED_CHECK_CONCLUSIONS = frozenset(
     {
@@ -417,6 +419,7 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
         checks_status=checks_status,
         checks_summary=checks_summary,
         mergeable=mergeable,
+        body=str(data.get("body") or ""),
     )
 
 
@@ -505,6 +508,85 @@ class GitHubCLIAdapter:
         if not isinstance(payload, dict):
             raise GitHostError("Expected JSON object from gh pr view")
         return _parse_gh_pr_payload(payload)
+
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open GitHub Pull Requests whose head branch starts with `branch_prefix`."""
+        proc = self._exec(
+            [
+                self.gh_bin,
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--json",
+                GH_PR_JSON_FIELDS,
+                "--limit",
+                "100",
+            ],
+            check=True,
+            use_bot_token=True,
+        )
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise GitHostError(f"Invalid JSON from gh pr list: {exc}") from exc
+
+        if not isinstance(payload, list):
+            raise GitHostError("Expected JSON array from gh pr list")
+
+        prs: list[PullRequestInfo] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            pr = _parse_gh_pr_payload(item)
+            if not branch_prefix or pr.branch_name.startswith(branch_prefix):
+                prs.append(pr)
+        return prs
+
+    def push_branch_ref(
+        self,
+        *,
+        branch_name: str,
+        head_sha: str = "",
+        force_push: bool = True,
+    ) -> None:
+        """Push `branch_name` to `origin` using Bot credentials when `push_branch=True`."""
+        if not self.push_branch:
+            return
+        if force_push:
+            self._exec(
+                [
+                    *self._git_remote_prefix(),
+                    "push",
+                    "--force-with-lease",
+                    "origin",
+                    branch_name,
+                ],
+                use_bot_token=True,
+            )
+            return
+
+        remote_proc = self._exec(
+            [
+                *self._git_remote_prefix(),
+                "rev-parse",
+                "--verify",
+                f"refs/remotes/origin/{branch_name}",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
+        remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+        if not head_sha or remote_sha != head_sha:
+            self._exec(
+                [
+                    *self._git_remote_prefix(),
+                    "push",
+                    "origin",
+                    branch_name,
+                ],
+                use_bot_token=True,
+            )
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""
@@ -614,40 +696,11 @@ class GitHubCLIAdapter:
         force_push: bool = True,
     ) -> PullRequestInfo:
         """Push `branch_name` (when enabled) and create or update the GitHub Pull Request."""
-        if self.push_branch:
-            if force_push:
-                self._exec(
-                    [
-                        *self._git_remote_prefix(),
-                        "push",
-                        "--force-with-lease",
-                        "origin",
-                        branch_name,
-                    ],
-                    use_bot_token=True,
-                )
-            else:
-                remote_proc = self._exec(
-                    [
-                        *self._git_remote_prefix(),
-                        "rev-parse",
-                        "--verify",
-                        f"refs/remotes/origin/{branch_name}",
-                    ],
-                    check=False,
-                    use_bot_token=True,
-                )
-                remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
-                if not head_sha or remote_sha != head_sha:
-                    self._exec(
-                        [
-                            *self._git_remote_prefix(),
-                            "push",
-                            "origin",
-                            branch_name,
-                        ],
-                        use_bot_token=True,
-                    )
+        self.push_branch_ref(
+            branch_name=branch_name,
+            head_sha=head_sha,
+            force_push=force_push,
+        )
 
         title = f"{spec.id}: {spec.title}"
         existing = self.get_pull_request(branch_name=branch_name)
@@ -697,6 +750,39 @@ class GitHubCLIAdapter:
             [self.gh_bin, "pr", "comment", str(pr_number), "--body", body],
             use_bot_token=True,
         )
+
+    def set_commit_status(
+        self,
+        *,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Publish a GitHub commit status on `sha` via `gh api`."""
+        normalized_state = state.strip().lower()
+        if normalized_state not in VALID_COMMIT_STATUS_STATES:
+            raise GitHostError(
+                f"Invalid commit status state {state!r}; expected one of "
+                f"{sorted(VALID_COMMIT_STATUS_STATES)}"
+            )
+        argv = [
+            self.gh_bin,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{{owner}}/{{repo}}/statuses/{sha}",
+            "-f",
+            f"state={normalized_state}",
+            "-f",
+            f"context={context}",
+            "-f",
+            f"description={description[:140]}",
+        ]
+        if target_url:
+            argv.extend(["-f", f"target_url={target_url}"])
+        self._exec(argv, use_bot_token=True)
 
     def approve_pull_request(
         self, *, pr_number: int, approver: str = "engineer"

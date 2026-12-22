@@ -435,6 +435,10 @@ export interface components {
          * @description Full Run view including ordered timeline steps and review findings.
          */
         RunDetail: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
             /**
              * Autofix Ms
              * @default 0
@@ -456,6 +460,10 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Coding Session Ref */
+            coding_session_ref?: string | null;
+            /** Executor Host */
+            executor_host?: string | null;
             /** Findings */
             findings?: components["schemas"]["ReviewFinding"][];
             /** Finished At */
@@ -491,6 +499,8 @@ export interface components {
             review_ms: number;
             /** Spec Id */
             spec_id: string;
+            /** @default full */
+            stage: components["schemas"]["RunStage"];
             /** Started At */
             started_at?: string;
             /**
@@ -525,6 +535,10 @@ export interface components {
          * @description Durable runtime summary for a Spec execution attempt.
          */
         RunRecord: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
             /**
              * Autofix Ms
              * @default 0
@@ -546,6 +560,10 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Coding Session Ref */
+            coding_session_ref?: string | null;
+            /** Executor Host */
+            executor_host?: string | null;
             /** Finished At */
             finished_at?: string | null;
             /** Head Sha */
@@ -579,6 +597,8 @@ export interface components {
             review_ms: number;
             /** Spec Id */
             spec_id: string;
+            /** @default full */
+            stage: components["schemas"]["RunStage"];
             /** Started At */
             started_at?: string;
             /**
@@ -600,6 +620,12 @@ export interface components {
             /** Worktree Path */
             worktree_path?: string | null;
         };
+        /**
+         * RunStage
+         * @description Execution lifecycle stage recorded on a RunRecord.
+         * @enum {string}
+         */
+        RunStage: "dispatch" | "converge" | "full";
         /**
          * SpecKind
          * @description Semantic classification of a unified Spec contract.

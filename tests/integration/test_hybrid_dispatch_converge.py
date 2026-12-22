@@ -1,0 +1,821 @@
+"""Two-host end-to-end integration tests for hybrid Dispatch (Host A) + Converge (Host B)."""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from forgecruise.config import (
+    HandoffMode,
+    PrCreationMode,
+    ProjectConfig,
+    WorkerRole,
+)
+from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    DispatchMode,
+    FindingSeverity,
+    HandoffStage,
+    HandoffState,
+    Lesson,
+    LessonStatus,
+    NeedsHumanGate,
+    PullRequestState,
+    ReviewFinding,
+    ReviewRequest,
+    ReviewResult,
+    RunPhase,
+    RunStage,
+    SpecContract,
+    SpecKind,
+    SpecStatus,
+    parse_pr_metadata,
+)
+from forgecruise.ports import AgentRunner
+from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitWorktreeSandbox
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _remote_branches(bare_repo: Path) -> set[str]:
+    out = _git(bare_repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+@dataclass
+class HostNode:
+    """Isolated simulated machine with its own Spec clone, Target clone, and RuntimeStore."""
+
+    name: str
+    specs_repo: Path
+    specs_root: Path
+    target_repo: Path
+    store: RuntimeStore
+    spec_store: FilesystemSpecStore
+    channel: GitStateChannel
+    syncer: ControlPlaneSyncer
+    sandbox: GitWorktreeSandbox
+    host: LocalGitAdapter
+    config: ProjectConfig
+
+    def build_engine(
+        self,
+        *,
+        runner: AgentRunner | None = None,
+        review_runner: AgentRunner | None = None,
+        converge_runner: AgentRunner | None = None,
+        converge_review_runner: AgentRunner | None = None,
+        lessons: list[Lesson] | None = None,
+    ) -> WorkflowEngine:
+        active_lessons = list(lessons or [])
+        return WorkflowEngine(
+            repo_root=self.target_repo,
+            config=self.config,
+            spec_store=self.spec_store,
+            store=self.store,
+            sandbox=self.sandbox,
+            runner=runner or MockRunner(),
+            review_runner=review_runner,
+            converge_runner=converge_runner,
+            converge_review_runner=converge_review_runner,
+            host=self.host,
+            lesson_provider=lambda _spec: active_lessons,
+            handoff_channel=self.channel,
+            control_plane_syncer=self.syncer,
+            project_id="demo-app",
+        )
+
+    def sync_all(self) -> None:
+        self.syncer.sync_specs_branch()
+        self.channel.pull()
+        _git(self.target_repo, "fetch", "origin", "--prune")
+
+    def close(self) -> None:
+        self.store.close()
+
+
+@dataclass
+class HybridCluster:
+    """Two-host cluster sharing a bare Spec repo, bare Target repo, and shared PR host."""
+
+    root: Path
+    specs_bare: Path
+    target_bare: Path
+    shared_pr_store: RuntimeStore
+    host_a: HostNode
+    host_b: HostNode
+
+    def push_spec_changes_from_a(self, message: str = "chore: publish specs") -> None:
+        _git(self.host_a.specs_repo, "add", "-A")
+        _git(self.host_a.specs_repo, "commit", "-m", message)
+        _git(self.host_a.specs_repo, "push", "origin", "main")
+        self.host_b.sync_all()
+
+    def close(self) -> None:
+        self.host_a.close()
+        self.host_b.close()
+        self.shared_pr_store.close()
+
+
+def _create_hybrid_cluster(
+    tmp_path: Path,
+    *,
+    pr_creation_mode: PrCreationMode = PrCreationMode.LOCAL_BOT,
+    dispatch_verify_cmd: str | None = None,
+    converge_verify_cmd: str | None = None,
+    max_dispatch_autofix_rounds: int = 2,
+    max_autofix_rounds: int = 2,
+) -> HybridCluster:
+    specs_bare = tmp_path / "specs-origin.git"
+    target_bare = tmp_path / "target-origin.git"
+    subprocess.run(
+        ["/usr/bin/git", "init", "--bare", "-b", "main", str(specs_bare)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "init", "--bare", "-b", "main", str(target_bare)],
+        check=True,
+        capture_output=True,
+    )
+
+    # Seed target repo
+    target_seed = tmp_path / "target-seed"
+    subprocess.run(
+        ["/usr/bin/git", "clone", str(target_bare), str(target_seed)],
+        check=True,
+        capture_output=True,
+    )
+    _git(target_seed, "config", "user.name", "Seed")
+    _git(target_seed, "config", "user.email", "seed@forgecruise.local")
+    (target_seed / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
+        encoding="utf-8",
+    )
+    (target_seed / "app").mkdir()
+    (target_seed / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (target_seed / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hello {name}"\n',
+        encoding="utf-8",
+    )
+    (target_seed / "tests").mkdir()
+    (target_seed / "tests" / "test_service.py").write_text(
+        "from app.service import greet\n\n\n"
+        "def test_greet() -> None:\n"
+        "    assert greet('world') == 'hello world'\n",
+        encoding="utf-8",
+    )
+    (target_seed / ".gitignore").write_text(".forgecruise/state/\n__pycache__/\n", encoding="utf-8")
+    _git(target_seed, "add", ".")
+    _git(target_seed, "commit", "-m", "chore: seed target repo")
+    _git(target_seed, "push", "-u", "origin", "main")
+
+    # Seed specs control-plane repo
+    specs_seed = tmp_path / "specs-seed"
+    subprocess.run(
+        ["/usr/bin/git", "clone", str(specs_bare), str(specs_seed)],
+        check=True,
+        capture_output=True,
+    )
+    _git(specs_seed, "config", "user.name", "Seed")
+    _git(specs_seed, "config", "user.email", "seed@forgecruise.local")
+    (specs_seed / ".gitignore").write_text(".forgecruise/state/\n", encoding="utf-8")
+    seed_specs_root = specs_seed / "projects" / "demo-app" / "specs"
+    FilesystemSpecStore(seed_specs_root, repo_root=specs_seed).ensure_dirs()
+    (seed_specs_root / "active" / ".gitkeep").write_text("", encoding="utf-8")
+    (seed_specs_root / "archive" / ".gitkeep").write_text("", encoding="utf-8")
+    (seed_specs_root / "lessons" / ".gitkeep").write_text("", encoding="utf-8")
+    _git(specs_seed, "add", ".")
+    _git(specs_seed, "commit", "-m", "chore: seed specs repo")
+    _git(specs_seed, "push", "-u", "origin", "main")
+
+    shared_pr_store = RuntimeStore(tmp_path / "shared_prs.db")
+
+    def _make_node(name: str, role: WorkerRole) -> HostNode:
+        node_dir = tmp_path / f"node-{name}"
+        specs_clone = node_dir / "specs"
+        target_clone = node_dir / "target"
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(specs_bare), str(specs_clone)],
+            check=True,
+            capture_output=True,
+        )
+        _git(specs_clone, "config", "user.name", f"Node {name}")
+        _git(specs_clone, "config", "user.email", f"{name}@forgecruise.local")
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(target_bare), str(target_clone)],
+            check=True,
+            capture_output=True,
+        )
+        _git(target_clone, "config", "user.name", f"Node {name}")
+        _git(target_clone, "config", "user.email", f"{name}@forgecruise.local")
+
+        cfg = ProjectConfig(
+            project_name="demo-app",
+            default_branch="main",
+            default_verify_cmd="pytest -q",
+            dispatch_verify_cmd=dispatch_verify_cmd,
+            converge_verify_cmd=converge_verify_cmd,
+            max_dispatch_autofix_rounds=max_dispatch_autofix_rounds,
+            max_autofix_rounds=max_autofix_rounds,
+            worker_role=role,
+            handoff_mode=HandoffMode.GIT_STATE,
+            handoff_branch="fc/state",
+            pr_creation_mode=pr_creation_mode,
+            host_id=name,
+        )
+        specs_root = specs_clone / "projects" / "demo-app" / "specs"
+        spec_store = FilesystemSpecStore(specs_root, repo_root=specs_clone)
+        store = RuntimeStore(node_dir / "runtime.db")
+        channel = GitStateChannel(
+            specs_clone,
+            handoff_branch="fc/state",
+            single_repo=False,
+            author_name=f"Node {name}",
+            author_email=f"{name}@forgecruise.local",
+        )
+        syncer = ControlPlaneSyncer(
+            specs_clone,
+            specs_root=specs_root,
+            author_name=f"Node {name}",
+            author_email=f"{name}@forgecruise.local",
+        )
+        sandbox = GitWorktreeSandbox(
+            target_clone,
+            protected_paths=cfg.protected_paths,
+            worktrees_root=node_dir / "worktrees",
+            author_name=f"Node {name}",
+            author_email=f"{name}@forgecruise.local",
+        )
+        host = LocalGitAdapter(target_clone, shared_pr_store, push_branch=True)
+        return HostNode(
+            name=name,
+            specs_repo=specs_clone,
+            specs_root=specs_root,
+            target_repo=target_clone,
+            store=store,
+            spec_store=spec_store,
+            channel=channel,
+            syncer=syncer,
+            sandbox=sandbox,
+            host=host,
+            config=cfg,
+        )
+
+    return HybridCluster(
+        root=tmp_path,
+        specs_bare=specs_bare,
+        target_bare=target_bare,
+        shared_pr_store=shared_pr_store,
+        host_a=_make_node("laptop-a", WorkerRole.DISPATCH),
+        host_b=_make_node("shared-b", WorkerRole.CONVERGE),
+    )
+
+
+def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_merge_archive(
+    tmp_path: Path,
+) -> None:
+    """Host A runs inner review->fix->verify + Bot PR + fc/state; Host B converges & archives."""
+    cluster = _create_hybrid_cluster(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        dispatch_verify_cmd="pytest -q",
+        converge_verify_cmd=(
+            "python3 -B -c \"import app.hybrid_mod as m; assert m.READY == 'v2_converged'\""
+        ),
+    )
+    try:
+        # 1. Author and approve FEAT-001 targeting protected `main`
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="hybrid-delivery",
+            title="Hybrid dual-loop delivery",
+            target_branch="main",
+            allowed_paths=["app/"],
+            owner="dennis",
+            dispatch_mode=DispatchMode.LOCAL,
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.host_a.spec_store.approve_spec(spec.id)
+        cluster.push_spec_changes_from_a("spec: add FEAT-001")
+
+        active_lesson = Lesson(
+            id="LES-001",
+            title="Always export READY marker",
+            status=LessonStatus.ACTIVE,
+            cue="Adding modules under app/",
+            guidance="Define READY constant clearly.",
+        )
+
+        # Host A runner: round 0 creates v0 -> inner reviewer flags Blocker -> round 1 fixes to v1
+        host_a_review_requests: list[ReviewRequest] = []
+        host_a_coding_sessions: list[str | None] = []
+
+        class HostARunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                assert [les.id for les in lessons] == ["LES-001"]
+                host_a_coding_sessions.append(request.session_ref)
+                target = request.worktree_path / "app" / "hybrid_mod.py"
+                if not request.is_autofix:
+                    target.write_text("READY = 'v0'\n", encoding="utf-8")
+                    return CodingResult(
+                        summary="initial hybrid_mod v0",
+                        duration_ms=300,
+                        session_ref="laptop-sess-42",
+                    )
+                target.write_text("READY = 'v1'\n", encoding="utf-8")
+                return CodingResult(
+                    summary="fixed hybrid_mod to v1",
+                    duration_ms=150,
+                    session_ref="laptop-sess-42",
+                )
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                host_a_review_requests.append(request)
+                assert not hasattr(request, "lessons")
+                assert not hasattr(request, "session_ref")
+                if request.round_num == 0:
+                    return ReviewResult(
+                        summary="v0 is incomplete",
+                        findings=[
+                            ReviewFinding(
+                                id="a-f1",
+                                run_id=request.run_id,
+                                round_num=0,
+                                severity=FindingSeverity.BLOCKER,
+                                title="Upgrade READY to v1",
+                                detail="Local inner review requires v1.",
+                                file_path="app/hybrid_mod.py",
+                                line=1,
+                            )
+                        ],
+                        duration_ms=40,
+                    )
+                return ReviewResult(summary="Inner review clean", findings=[], duration_ms=35)
+
+        engine_a = cluster.host_a.build_engine(
+            runner=HostARunner(),
+            lessons=[active_lesson],
+        )
+
+        # Host A dispatches FEAT-001
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH, owner_filter="dennis")
+        assert len(runs_a) == 1
+        run_a = runs_a[0]
+        assert run_a.stage == RunStage.DISPATCH
+        assert run_a.phase == RunPhase.IN_REVIEW
+        assert run_a.finished_at is not None
+        assert run_a.autofix_round == 1
+        assert run_a.pr_number == 1
+        assert run_a.head_sha is not None
+        assert run_a.coding_session_ref == "laptop-sess-42"
+        assert host_a_coding_sessions == [None, "laptop-sess-42"]
+        assert len(host_a_review_requests) == 2
+
+        # Completed dispatch run must NOT be falsely recovered as crashed on restart
+        assert engine_a.reconcile_interrupted_runs() == []
+
+        # Verify PR metadata comment & fc/state handoff envelope
+        pr_after_a = cluster.host_a.host.get_pull_request(
+            branch_name=run_a.branch_name, pr_number=1
+        )
+        assert pr_after_a is not None
+        pr_meta = parse_pr_metadata(pr_after_a.body)
+        assert pr_meta is not None
+        assert pr_meta.spec_id == spec.id
+        assert pr_meta.dispatch_host == "laptop-a"
+        assert pr_meta.dispatch_rounds == 1
+        assert pr_meta.coding_ms == 300
+        assert pr_meta.lessons_used == ["LES-001"]
+
+        env_a = cluster.host_b.channel.get_envelope("demo-app", spec.id, pull_first=True)
+        assert env_a is not None
+        assert env_a.stage == HandoffStage.HANDOFF
+        assert env_a.state == HandoffState.READY_FOR_CONVERGE
+        assert env_a.pr_number == 1
+        assert env_a.head_sha == run_a.head_sha
+        assert env_a.reviewed_head_sha == run_a.head_sha
+        assert env_a.coding_ms == 300
+        assert env_a.lessons_used == ["LES-001"]
+
+        # 2. Host B (`role=converge`) runs authoritative review & verify + Converge Auto-Fix!
+        #    Note: Host A delivered READY='v1', while Host B's authoritative converge_verify_cmd
+        #    requires READY='v2' -> Host B runs Converge Auto-Fix pushing v2 as Bot!
+        host_b_review_calls: list[ReviewRequest] = []
+        host_b_autofix_calls: list[CodingRequest] = []
+
+        class HostBConvergeRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                host_b_autofix_calls.append(request)
+                (request.worktree_path / "app" / "hybrid_mod.py").write_text(
+                    "READY = 'v2_converged'\n", encoding="utf-8"
+                )
+                return CodingResult(summary="converge autofix -> v2", duration_ms=90)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                raise AssertionError("converge_review_runner should be used instead")
+
+        class HostBConvergeReviewer:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                raise AssertionError("reviewer must not run coding")
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                host_b_review_calls.append(request)
+                assert not hasattr(request, "lessons")
+                assert not hasattr(request, "session_ref")
+                return ReviewResult(
+                    summary=f"Converge review ok (round {request.round_num})",
+                    findings=[],
+                    duration_ms=45,
+                )
+
+        cluster.host_b.sync_all()
+        engine_b = cluster.host_b.build_engine(
+            converge_runner=HostBConvergeRunner(),
+            converge_review_runner=HostBConvergeReviewer(),
+            lessons=[active_lesson],
+        )
+
+        # inspect_pending_work sees the ready_for_converge handoff cleanly
+        pending_b = engine_b.inspect_pending_work(worker_role=WorkerRole.CONVERGE)
+        assert [p["spec_id"] for p in pending_b] == [spec.id]
+        assert pending_b[0]["action"] == "converge"
+
+        runs_b = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b) == 1
+        run_b = runs_b[0]
+        assert run_b.stage == RunStage.CONVERGE
+        assert run_b.phase == RunPhase.NEEDS_HUMAN
+        assert run_b.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert run_b.autofix_round == 1
+        assert run_b.coding_ms == 300  # Imported from Host A handoff envelope
+        assert "LES-001" in run_b.lessons_used
+        assert len(host_b_autofix_calls) == 1
+        assert len(host_b_review_calls) == 2  # Round 0 (v1) + Round 1 (v2)
+        assert run_b.head_sha is not None and run_b.head_sha != run_a.head_sha
+        assert (
+            cluster.host_b.host.commit_statuses[(run_b.head_sha, "forgecruise/converge")]["state"]
+            == "success"
+        )
+
+        # 3. Human approves PR #1 -> Host B merges, archives Spec, pushes archive, clears fc/state!
+        cluster.host_b.host.approve_pull_request(pr_number=1, approver="dennis")
+        merged_runs = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(merged_runs) == 1
+        assert merged_runs[0].phase == RunPhase.MERGED
+        assert merged_runs[0].merge_sha is not None
+
+        # Spec archived on Host B AND pushed to bare specs origin
+        archived_b = cluster.host_b.spec_store.get_spec(spec.id)
+        assert archived_b.archived is True
+        assert archived_b.status == SpecStatus.MERGED
+
+        # Host A pulls specs & sees archived spec + cleared fc/state envelope
+        cluster.host_a.sync_all()
+        archived_a = cluster.host_a.spec_store.get_spec(spec.id)
+        assert archived_a.archived is True
+        assert cluster.host_a.channel.get_envelope("demo-app", spec.id, pull_first=True) is None
+
+        # Bare target repo main branch contains the converged v2 module!
+        verify_clone = tmp_path / "verify-main"
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(cluster.target_bare), str(verify_clone)],
+            check=True,
+            capture_output=True,
+        )
+        assert (verify_clone / "app" / "hybrid_mod.py").read_text(encoding="utf-8") == (
+            "READY = 'v2_converged'\n"
+        )
+    finally:
+        cluster.close()
+
+
+def test_hybrid_dispatch_failures_push_zero_target_branches_and_share_needs_you(
+    tmp_path: Path,
+) -> None:
+    """Host A path violation & circuit breaker never touch Target repo and sync to fc/state."""
+    cluster = _create_hybrid_cluster(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        max_dispatch_autofix_rounds=1,
+    )
+    try:
+        s_path = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="bad-path",
+            title="Unauthorized protected path edit",
+            target_branch="main",
+            allowed_paths=["app/"],
+            owner="dennis",
+        )
+        s_breaker = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="inner-breaker",
+            title="Unresolved inner review findings",
+            target_branch="main",
+            allowed_paths=["app/"],
+            owner="dennis",
+        )
+        cluster.host_a.spec_store.mark_ready(s_path.id)
+        cluster.host_a.spec_store.mark_ready(s_breaker.id)
+        cluster.push_spec_changes_from_a("spec: add failure test specs")
+
+        persistent_blocker = [
+            MockFindingSpec(
+                severity=FindingSeverity.BLOCKER,
+                title="Persistent inner logic bug",
+                detail="Cannot pass local review.",
+            )
+        ]
+        runner_a = MockRunner(
+            {
+                s_path.id: MockScenario(
+                    initial_files={
+                        "app/service.py": "def greet(name: str) -> str:\n    return name\n",
+                        "tests/test_service.py": "def test_greet() -> None:\n    assert True\n",
+                    }
+                ),
+                s_breaker.id: MockScenario(
+                    findings_by_round={
+                        0: persistent_blocker,
+                        1: persistent_blocker,
+                    }
+                ),
+            }
+        )
+        engine_a = cluster.host_a.build_engine(runner=runner_a)
+
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 2
+        by_spec = {r.spec_id: r for r in runs_a}
+        assert by_spec[s_path.id].phase == RunPhase.NEEDS_HUMAN
+        assert by_spec[s_path.id].needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert by_spec[s_path.id].pr_number is None
+
+        assert by_spec[s_breaker.id].phase == RunPhase.NEEDS_HUMAN
+        assert by_spec[s_breaker.id].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert by_spec[s_breaker.id].pr_number is None
+
+        # ZERO fc/* branches pushed to bare Target repo & ZERO PRs opened!
+        assert _remote_branches(cluster.target_bare) == {"main"}
+        assert cluster.shared_pr_store.list_local_prs(state=PullRequestState.OPEN) == []
+
+        # Host B pulls fc/state and immediately projects both failures under Needs You
+        cluster.host_b.sync_all()
+        envelopes = {
+            e.spec_id: e for e in cluster.host_b.channel.list_envelopes("demo-app", pull_first=True)
+        }
+        assert set(envelopes.keys()) == {s_path.id, s_breaker.id}
+        assert envelopes[s_path.id].stage == HandoffStage.DISPATCH
+        assert envelopes[s_path.id].state == HandoffState.NEEDS_HUMAN
+        assert envelopes[s_path.id].gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert envelopes[s_path.id].executor_host == "laptop-a"
+        assert "tests/test_service.py" in envelopes[s_path.id].error_excerpt
+
+        assert envelopes[s_breaker.id].stage == HandoffStage.DISPATCH
+        assert envelopes[s_breaker.id].state == HandoffState.NEEDS_HUMAN
+        assert envelopes[s_breaker.id].gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert envelopes[s_breaker.id].executor_host == "laptop-a"
+
+        views = {
+            v.id: v
+            for v in cluster.host_b.store.build_spec_views(
+                cluster.host_b.spec_store.list_specs(),
+                handoff_envelopes=envelopes,
+            )
+        }
+        assert views[s_path.id].status == SpecStatus.NEEDS_HUMAN
+        assert views[s_path.id].active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert views[s_path.id].executor_host == "laptop-a"
+        assert views[s_breaker.id].status == SpecStatus.NEEDS_HUMAN
+        assert views[s_breaker.id].active_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    finally:
+        cluster.close()
+
+
+def test_hybrid_shared_bot_pr_and_manual_push_head_sha_recovery_on_converge(
+    tmp_path: Path,
+) -> None:
+    """Host A pushes branch only (shared_bot); Host B trips breaker then resumes on manual push."""
+    cluster = _create_hybrid_cluster(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.SHARED_BOT,
+        dispatch_verify_cmd="pytest -q",
+        converge_verify_cmd=('python3 -B -c "import app.recover_mod as m; assert m.FIXED is True"'),
+        max_autofix_rounds=1,
+    )
+    try:
+        # Use non-protected integration branch so recovery merges automatically once green
+        _git(cluster.host_a.target_repo, "branch", "feat/recovery")
+        _git(cluster.host_a.target_repo, "push", "origin", "feat/recovery")
+        cluster.host_b.sync_all()
+
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="manual-recovery",
+            title="Recover converge after manual push",
+            target_branch="feat/recovery",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.push_spec_changes_from_a("spec: add recovery spec")
+
+        host_a_coding_count = [0]
+
+        class HostAOnlyRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                host_a_coding_count[0] += 1
+                (request.worktree_path / "app" / "recover_mod.py").write_text(
+                    "FIXED = False\n", encoding="utf-8"
+                )
+                return CodingResult(summary="initial unfixed module", duration_ms=100)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="local review clean", findings=[])
+
+        engine_a = cluster.host_a.build_engine(runner=HostAOnlyRunner())
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 1
+        assert runs_a[0].pr_number is None  # shared_bot mode: branch pushed, PR not yet created
+        assert f"fc/{spec.id}-manual-recovery" in _remote_branches(cluster.target_bare)
+        assert cluster.shared_pr_store.list_local_prs(state=PullRequestState.OPEN) == []
+
+        # Host B (`role=converge`) creates Bot PR, fails converge_verify_cmd -> trips breaker
+        class StubbornConvergeRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                # Autofix still fails to set FIXED = True
+                (request.worktree_path / "app" / "recover_mod.py").write_text(
+                    "FIXED = False  # still broken\n", encoding="utf-8"
+                )
+                return CodingResult(summary="still broken", duration_ms=50)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="review clean", findings=[])
+
+        cluster.host_b.sync_all()
+        engine_b = cluster.host_b.build_engine(converge_runner=StubbornConvergeRunner())
+        runs_b1 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b1) == 1
+        assert runs_b1[0].pr_number == 1  # Host B created Bot PR under shared_bot mode!
+        assert runs_b1[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b1[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        tripped_sha = runs_b1[0].head_sha
+        assert tripped_sha is not None
+
+        # Idempotency: ticking Converge again with unchanged head_sha does nothing
+        assert engine_b.tick(worker_role=WorkerRole.CONVERGE) == []
+
+        # Engineer manually checks out fc/<ID>-<slug>, pushes a fix commit to bare Target repo
+        dev_clone = tmp_path / "engineer-clone"
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(cluster.target_bare), str(dev_clone)],
+            check=True,
+            capture_output=True,
+        )
+        _git(dev_clone, "config", "user.name", "Engineer")
+        _git(dev_clone, "config", "user.email", "eng@forgecruise.local")
+        branch_name = f"fc/{spec.id}-manual-recovery"
+        _git(dev_clone, "checkout", "-B", branch_name, f"origin/{branch_name}")
+        (dev_clone / "app" / "recover_mod.py").write_text("FIXED = True\n", encoding="utf-8")
+        _git(dev_clone, "add", "app/recover_mod.py")
+        _git(dev_clone, "commit", "-m", "fix: set FIXED = True manually")
+        manual_sha = _git(dev_clone, "rev-parse", "HEAD")
+        assert manual_sha != tripped_sha
+        _git(dev_clone, "push", "origin", branch_name)
+
+        # Host B detects advanced head_sha and resumes Converge cleanly WITHOUT restarting Dispatch
+        runs_b2 = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b2) == 1
+        assert runs_b2[0].phase == RunPhase.MERGED
+        assert runs_b2[0].head_sha == manual_sha
+        assert host_a_coding_count[0] == 1  # Dispatch was NEVER restarted!
+        assert cluster.host_b.spec_store.get_spec(spec.id).archived is True
+        assert cluster.host_b.channel.get_envelope("demo-app", spec.id, pull_first=True) is None
+    finally:
+        cluster.close()
+
+
+def test_hybrid_spec_sha_drift_claim_conflict_and_promotion_routed_strictly_to_converge(
+    tmp_path: Path,
+) -> None:
+    """Verify spec_sha drift guard, claim conflict skip, and Promotion Spec converge-only rule."""
+    cluster = _create_hybrid_cluster(tmp_path)
+    try:
+        # 1. Create an integration branch with a commit ahead of main + Promotion Spec
+        _git(cluster.host_a.target_repo, "checkout", "-b", "feat/release-train")
+        (cluster.host_a.target_repo / "app" / "train.py").write_text(
+            "TRAIN = 1\n", encoding="utf-8"
+        )
+        _git(cluster.host_a.target_repo, "add", "app/train.py")
+        _git(cluster.host_a.target_repo, "commit", "-m", "feat: train commit")
+        _git(cluster.host_a.target_repo, "push", "-u", "origin", "feat/release-train")
+        _git(cluster.host_a.target_repo, "checkout", "main")
+        cluster.host_b.sync_all()
+
+        promo = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promote-train",
+            title="Promote feat/release-train into main",
+            target_branch="main",
+            promote_from="feat/release-train",
+            allowed_paths=["app/"],
+            spec_review=False,
+        )
+        cluster.host_a.spec_store.mark_ready(promo.id)
+
+        drift_spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="drift-check",
+            title="Initial title before drift",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(drift_spec.id)
+        cluster.push_spec_changes_from_a("spec: add promotion and drift specs")
+
+        engine_a = cluster.host_a.build_engine()
+        engine_b = cluster.host_b.build_engine()
+
+        # Promotion Spec is NEVER picked up by Dispatch (inspect_pending_work or tick)
+        pending_a = engine_a.inspect_pending_work(worker_role=WorkerRole.DISPATCH)
+        assert [p["spec_id"] for p in pending_a] == [drift_spec.id]
+        assert engine_a.tick(spec_id=promo.id, worker_role=WorkerRole.DISPATCH) == []
+
+        # Promotion Spec IS picked up by Converge and pauses cleanly at AWAITING_PR_APPROVAL on main
+        pending_b_promo = engine_b.inspect_pending_work(
+            spec_id=promo.id, worker_role=WorkerRole.CONVERGE
+        )
+        assert len(pending_b_promo) == 1
+        assert pending_b_promo[0]["action"] == "promote"
+        promo_runs = engine_b.tick(spec_id=promo.id, worker_role=WorkerRole.CONVERGE)
+        assert len(promo_runs) == 1
+        assert promo_runs[0].stage == RunStage.CONVERGE
+        assert promo_runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert promo_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+        # 2. Host A dispatches drift_spec -> then spec contract is modified before Host B converges
+        dispatch_runs = engine_a.tick(spec_id=drift_spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(dispatch_runs) == 1
+        assert dispatch_runs[0].stage == RunStage.DISPATCH
+
+        # Mutate drift_spec on Host B's synced spec store to simulate contract drift
+        loaded: SpecContract = cluster.host_b.spec_store.get_spec(drift_spec.id)
+        cluster.host_b.spec_store.save_spec(
+            loaded.model_copy(update={"title": "Modified contract title after dispatch"})
+        )
+        cluster.host_b.channel.pull()
+        drift_runs = engine_b.tick(spec_id=drift_spec.id, worker_role=WorkerRole.CONVERGE)
+        assert len(drift_runs) == 1
+        assert drift_runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert drift_runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "Spec contract drift detected" in drift_runs[0].status_reason
+
+        # 3. ClaimConflictError skips cleanly without raising during Dispatch
+        claimed_spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="claim-race",
+            title="Already claimed by another worker",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(claimed_spec.id)
+        cluster.push_spec_changes_from_a("spec: add claim-race spec")
+
+        # Another host already claimed claimed_spec on fc/state; Host A skips cleanly
+        from forgecruise.models import HandoffEnvelope, compute_spec_sha
+
+        cluster.host_b.channel.claim_spec(
+            HandoffEnvelope(
+                project_id="demo-app",
+                spec_id=claimed_spec.id,
+                spec_sha=compute_spec_sha(claimed_spec),
+                executor_host="other-laptop",
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.RUNNING,
+            )
+        )
+        assert engine_a.tick(spec_id=claimed_spec.id, worker_role=WorkerRole.DISPATCH) == []
+    finally:
+        cluster.close()

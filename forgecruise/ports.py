@@ -48,10 +48,43 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[Path, str]:
         """Create or reset an isolated worktree branched from `target_branch`."""
 
+    def checkout_existing_branch(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Check out an existing remote or local branch and compute merge-base against target."""
+
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
     ) -> tuple[Path, str, str]:
         """Check out existing `source_branch` without resetting to `target_branch`."""
+
+    def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
+        """Compute merge-base SHA against `origin/<target_branch>` or `<target_branch>`."""
+
+    def snapshot_worktree_state(self, worktree_path: Path) -> str:
+        """Return a deterministic digest over HEAD + status + diffs for read-only assertions."""
+
+    def report_worktree_status(
+        self,
+        worktree_path: Path,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        """Optional non-fatal lifecycle projection hook for external ADE worktrees."""
+
+    def attach_worktree_reference(
+        self,
+        worktree_path: Path,
+        *,
+        url: str,
+        kind: str = "pull_request",
+    ) -> None:
+        """Optional non-fatal PR/MR reference attachment hook for external ADE worktrees."""
+
+    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Return optional ADE metadata (`ade_provider`, `ade_workspace_ref`)."""
 
     def check_branch_mergeability(
         self, source_branch: str, target_branch: str
@@ -127,8 +160,22 @@ class GitHostAdapter(Protocol):
     ) -> PullRequestInfo | None:
         """Fetch current PR state, human approval status, and CI check rollup."""
 
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open Pull Requests whose head branch starts with `branch_prefix`."""
+
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Publish a structured review or verification comment on the PR."""
+
+    def set_commit_status(
+        self,
+        *,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Optionally publish a commit status check on `sha` (no-op when unsupported)."""
 
     def approve_pull_request(
         self, *, pr_number: int, approver: str = "engineer"

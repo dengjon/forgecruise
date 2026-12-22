@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -257,6 +258,10 @@ class GitWorktreeSandbox:
 
         raise WorkspaceError(f"Target branch {target_branch!r} does not exist in {self.repo_root}")
 
+    def _has_origin_remote(self) -> bool:
+        proc = self._run_git(["remote", "get-url", "origin"], check=False)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
     def branch_exists(self, branch: str) -> bool:
         """Return True if `branch` exists in remote-tracking or local refs."""
         for ref in (f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
@@ -282,6 +287,140 @@ class GitWorktreeSandbox:
             check=True,
         )
         return worktree_path, base_sha
+
+    def checkout_existing_branch(
+        self, spec_id: str, branch_name: str, target_branch: str
+    ) -> tuple[Path, str]:
+        """Check out an existing remote or local branch and compute merge-base against target."""
+        self.worktrees_root.mkdir(parents=True, exist_ok=True)
+        fetched_remote = False
+        if self._has_origin_remote():
+            self._run_git(["fetch", "origin", target_branch], check=False)
+            fetch_branch = self._run_git(["fetch", "origin", branch_name], check=False)
+            fetched_remote = fetch_branch.returncode == 0
+
+        branch_sha: str | None = None
+        candidate_refs = (
+            (f"refs/remotes/origin/{branch_name}", f"refs/heads/{branch_name}")
+            if fetched_remote
+            else (f"refs/heads/{branch_name}", f"refs/remotes/origin/{branch_name}")
+        )
+        for ref in candidate_refs:
+            proc = self._run_git(["rev-parse", "--verify", ref], check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                branch_sha = proc.stdout.strip()
+                break
+
+        if branch_sha is None:
+            raise WorkspaceError(
+                f"Existing branch {branch_name!r} does not exist in {self.repo_root}"
+            )
+
+        worktree_path = self.worktrees_root / spec_id.strip().upper()
+        if worktree_path.exists():
+            self.cleanup_worktree(worktree_path)
+
+        self._run_git(["worktree", "prune"], check=False)
+        self._run_git(
+            ["worktree", "add", "-B", branch_name, str(worktree_path), branch_sha],
+            check=True,
+        )
+        base_sha = self.resolve_base_sha(worktree_path, target_branch)
+        return worktree_path, base_sha
+
+    def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
+        """Compute merge-base SHA against `origin/<target_branch>` or `<target_branch>`."""
+        target_sha: str | None = None
+        for ref in (f"refs/remotes/origin/{target_branch}", f"refs/heads/{target_branch}"):
+            proc = self._run_git(
+                ["rev-parse", "--verify", ref],
+                cwd=worktree_path,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                target_sha = proc.stdout.strip()
+                break
+        if target_sha is None:
+            raise WorkspaceError(
+                f"Target branch {target_branch!r} does not exist in {worktree_path}"
+            )
+        head_sha = self.get_head_sha(worktree_path)
+        mb_proc = self._run_git(
+            ["merge-base", target_sha, head_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+            return mb_proc.stdout.strip()
+        return target_sha
+
+    def snapshot_worktree_state(self, worktree_path: Path) -> str:
+        """Return a deterministic SHA-256 digest over HEAD, status, diffs, and untracked files."""
+        hasher = hashlib.sha256()
+        head_sha = self.get_head_sha(worktree_path)
+        hasher.update(b"HEAD\0")
+        hasher.update(head_sha.encode("utf-8"))
+
+        status_out = self._run_git(
+            ["status", "--porcelain", "--untracked-files=all"],
+            cwd=worktree_path,
+        ).stdout
+        hasher.update(b"\0STATUS\0")
+        hasher.update(status_out.encode("utf-8"))
+
+        unstaged_diff = self._run_git(["diff"], cwd=worktree_path).stdout
+        hasher.update(b"\0DIFF\0")
+        hasher.update(unstaged_diff.encode("utf-8"))
+
+        staged_diff = self._run_git(["diff", "--cached"], cwd=worktree_path).stdout
+        hasher.update(b"\0CACHED\0")
+        hasher.update(staged_diff.encode("utf-8"))
+
+        untracked_out = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree_path,
+        ).stdout
+        hasher.update(b"\0UNTRACKED\0")
+        for rel_line in sorted(line.strip() for line in untracked_out.splitlines() if line.strip()):
+            hasher.update(rel_line.encode("utf-8"))
+            hasher.update(b"\0")
+            abs_path = worktree_path / rel_line
+            if abs_path.is_symlink():
+                hasher.update(b"SYMLINK:")
+                hasher.update(os.readlink(abs_path).encode("utf-8", errors="surrogateescape"))
+            elif abs_path.is_file():
+                hasher.update(b"FILE:")
+                hasher.update(abs_path.read_bytes())
+            else:
+                hasher.update(b"OTHER")
+            hasher.update(b"\0")
+        return hasher.hexdigest()
+
+    def report_worktree_status(
+        self,
+        worktree_path: Path,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        """Optional non-fatal lifecycle projection hook (default no-op in `GitWorktreeSandbox`)."""
+        _ = (worktree_path, status, comment, needs_attention)
+
+    def attach_worktree_reference(
+        self,
+        worktree_path: Path,
+        *,
+        url: str,
+        kind: str = "pull_request",
+    ) -> None:
+        """Optional non-fatal PR/MR reference hook (default no-op in `GitWorktreeSandbox`)."""
+        _ = (worktree_path, url, kind)
+
+    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Return optional ADE metadata (`ade_provider`, `ade_workspace_ref`); default `{}`."""
+        _ = worktree_path
+        return {}
 
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
@@ -459,11 +598,29 @@ class GitWorktreeSandbox:
         return self.get_head_sha(worktree_path)
 
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
-        """Return unified diff between `base_sha` and current worktree state."""
-        return self._run_git(
+        """Return unified diff between `base_sha` and worktree state including untracked files."""
+        parts: list[str] = []
+        tracked = self._run_git(
             ["diff", base_sha],
             cwd=worktree_path,
         ).stdout
+        if tracked:
+            parts.append(tracked)
+
+        untracked_out = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree_path,
+        ).stdout
+        for rel_line in sorted(line.strip() for line in untracked_out.splitlines() if line.strip()):
+            untracked_diff = self._run_git(
+                ["diff", "--no-index", "--", "/dev/null", rel_line],
+                cwd=worktree_path,
+                check=False,
+            ).stdout
+            if untracked_diff:
+                parts.append(untracked_diff)
+
+        return "\n".join(part.rstrip("\n") for part in parts if part) + ("\n" if parts else "")
 
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return full HEAD commit SHA inside `worktree_path`."""

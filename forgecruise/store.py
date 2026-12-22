@@ -28,6 +28,7 @@ from forgecruise.models import (
     RunDetail,
     RunPhase,
     RunRecord,
+    RunStage,
     RuntimeEvent,
     SpecContract,
     SpecKind,
@@ -117,6 +118,11 @@ CREATE TABLE IF NOT EXISTS runs (
     review_ms INTEGER NOT NULL DEFAULT 0,
     autofix_ms INTEGER NOT NULL DEFAULT 0,
     verify_ms INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL DEFAULT 'full',
+    executor_host TEXT,
+    ade_provider TEXT,
+    ade_workspace_ref TEXT,
+    coding_session_ref TEXT,
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     finished_at TEXT
@@ -249,6 +255,18 @@ class RuntimeStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
             )
+            run_rows = self._conn.execute("PRAGMA table_info(runs)").fetchall()
+            existing_run_cols = {str(row["name"]) for row in run_rows}
+            if "stage" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN stage TEXT NOT NULL DEFAULT 'full'")
+            if "executor_host" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN executor_host TEXT")
+            if "ade_provider" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_provider TEXT")
+            if "ade_workspace_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_workspace_ref TEXT")
+            if "coding_session_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN coding_session_ref TEXT")
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -499,10 +517,13 @@ class RuntimeStore:
                     needs_human_gate, status_reason, suggested_cli,
                     lessons_used_json, changed_files_json,
                     coding_ms, review_ms, autofix_ms, verify_ms,
+                    stage, executor_host, ade_provider,
+                    ade_workspace_ref, coding_session_ref,
                     started_at, updated_at, finished_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -529,6 +550,11 @@ class RuntimeStore:
                     run.review_ms,
                     run.autofix_ms,
                     run.verify_ms,
+                    run.stage.value,
+                    run.executor_host,
+                    run.ade_provider,
+                    run.ade_workspace_ref,
+                    run.coding_session_ref,
                     run.started_at,
                     run.updated_at,
                     run.finished_at,
@@ -564,6 +590,11 @@ class RuntimeStore:
                     review_ms=?,
                     autofix_ms=?,
                     verify_ms=?,
+                    stage=?,
+                    executor_host=?,
+                    ade_provider=?,
+                    ade_workspace_ref=?,
+                    coding_session_ref=?,
                     updated_at=?,
                     finished_at=?
                 WHERE id=?
@@ -590,6 +621,11 @@ class RuntimeStore:
                     updated.review_ms,
                     updated.autofix_ms,
                     updated.verify_ms,
+                    updated.stage.value,
+                    updated.executor_host,
+                    updated.ade_provider,
+                    updated.ade_workspace_ref,
+                    updated.coding_session_ref,
                     updated.updated_at,
                     updated.finished_at,
                     updated.id,
@@ -600,6 +636,7 @@ class RuntimeStore:
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> RunRecord:
         gate_raw = row["needs_human_gate"]
+        stage_raw = row["stage"] or RunStage.FULL.value
         return RunRecord(
             id=row["id"],
             spec_id=row["spec_id"],
@@ -624,6 +661,11 @@ class RuntimeStore:
             review_ms=int(row["review_ms"]),
             autofix_ms=int(row["autofix_ms"]),
             verify_ms=int(row["verify_ms"]),
+            stage=RunStage(stage_raw),
+            executor_host=row["executor_host"],
+            ade_provider=row["ade_provider"],
+            ade_workspace_ref=row["ade_workspace_ref"],
+            coding_session_ref=row["coding_session_ref"],
             started_at=row["started_at"],
             updated_at=row["updated_at"],
             finished_at=row["finished_at"],
@@ -1182,6 +1224,7 @@ class RuntimeStore:
             checks_status=CheckStatus(row["checks_status"]),
             checks_summary=row["checks_summary"],
             mergeable=True,
+            body=row["body"] or "",
         )
 
     def upsert_local_pr(
@@ -1306,6 +1349,29 @@ class RuntimeStore:
             else:
                 row = None
         return self._row_to_pr(row) if row else None
+
+    def list_local_prs(
+        self,
+        *,
+        state: PullRequestState | None = None,
+        branch_prefix: str = "",
+    ) -> list[PullRequestInfo]:
+        """List offline Pull Requests optionally filtered by state and branch prefix."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state.value)
+        if branch_prefix:
+            clauses.append("branch_name LIKE ?")
+            params.append(f"{branch_prefix}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM local_prs {where} ORDER BY number ASC",
+                params,
+            ).fetchall()
+        return [self._row_to_pr(row) for row in rows]
 
     def append_local_pr_comment(self, *, pr_number: int, body: str) -> None:
         """Record a review/verification comment on an offline Pull Request."""
