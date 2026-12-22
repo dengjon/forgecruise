@@ -1363,8 +1363,9 @@ class RuntimeStore:
             clauses.append("state = ?")
             params.append(state.value)
         if branch_prefix:
-            clauses.append("branch_name LIKE ?")
-            params.append(f"{branch_prefix}%")
+            escaped = branch_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("branch_name LIKE ? ESCAPE '\\'")
+            params.append(f"{escaped}%")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._conn.execute(

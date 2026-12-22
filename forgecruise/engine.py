@@ -756,7 +756,15 @@ class WorkflowEngine:
                     continue
                 if not self._is_promotion_drained(spec, specs):
                     continue
-                finished_run = self.execute_promotion(spec)
+                try:
+                    finished_run = self.execute_promotion(spec)
+                except ClaimConflictError as exc:
+                    self.store.append_event(
+                        "spec.claim_skipped",
+                        f"Skipped Promotion claim for {spec.id}: {exc}",
+                        spec_id=spec.id,
+                    )
+                    continue
                 processed.append(finished_run)
                 processed_spec_ids.add(spec.id)
                 specs = self.sync_specs()
@@ -1553,13 +1561,35 @@ class WorkflowEngine:
                     review_profile=handoff.review_profile,
                     verify_profile=handoff.verify_profile,
                 )
-                pr = self.host.ensure_pull_request(
-                    spec=spec,
-                    branch_name=branch_name,
-                    target_branch=spec.target_branch,
-                    head_sha=handoff.head_sha or "",
-                    body=pr_body,
-                )
+                try:
+                    pr = self.host.ensure_pull_request(
+                        spec=spec,
+                        branch_name=branch_name,
+                        target_branch=spec.target_branch,
+                        head_sha=handoff.head_sha or "",
+                        body=pr_body,
+                    )
+                except Exception as exc:
+                    self.store.add_step(
+                        TimelineStep(
+                            id=_step_id(),
+                            run_id=run.id,
+                            round_num=0,
+                            kind=StepKind.PR_SYNC,
+                            status=StepStatus.FAILED,
+                            summary=f"Failed to synchronize PR: {exc}",
+                            finished_at=utc_now_iso(),
+                        )
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=f"Failed to synchronize PR during Converge: {exc}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        publish_handoff_stage=HandoffStage.CONVERGE,
+                        error_excerpt=str(exc),
+                    )
                 run = self.store.update_run(
                     run.model_copy(
                         update={
@@ -2084,6 +2114,22 @@ class WorkflowEngine:
 
         self.sync_specs()
 
+        executor_host = self.config.resolved_host_id()
+        channel = self._active_handoff_channel()
+        if channel is not None:
+            channel.claim_spec(
+                HandoffEnvelope(
+                    project_id=self.project_id,
+                    spec_id=spec.id,
+                    spec_sha=compute_spec_sha(spec),
+                    owner=spec.owner,
+                    executor_host=executor_host,
+                    stage=HandoffStage.CONVERGE,
+                    state=HandoffState.CONVERGING,
+                    branch_name=source_branch,
+                )
+            )
+
         run = RunRecord(
             id=run_id,
             spec_id=spec.id,
@@ -2093,7 +2139,7 @@ class WorkflowEngine:
             max_autofix_rounds=max_rounds,
             lessons_used=[],
             stage=RunStage.CONVERGE,
-            executor_host=self.config.resolved_host_id(),
+            executor_host=executor_host,
         )
         self.store.create_run(run)
         self.store.append_event(
@@ -2945,6 +2991,8 @@ class WorkflowEngine:
             if (
                 latest is not None
                 and latest.phase == RunPhase.NEEDS_HUMAN
+                and latest.head_sha
+                and (latest.stage != RunStage.DISPATCH or latest.pr_number is not None)
                 and pr.head_sha
                 and pr.head_sha != latest.head_sha
             ):
