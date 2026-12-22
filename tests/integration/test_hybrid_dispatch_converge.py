@@ -20,6 +20,7 @@ from forgecruise.models import (
     CodingResult,
     DispatchMode,
     FindingSeverity,
+    HandoffEnvelope,
     HandoffStage,
     HandoffState,
     Lesson,
@@ -30,10 +31,12 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
     RunPhase,
+    RunRecord,
     RunStage,
     SpecContract,
     SpecKind,
     SpecStatus,
+    compute_spec_sha,
     parse_pr_metadata,
 )
 from forgecruise.ports import AgentRunner
@@ -1212,3 +1215,171 @@ def test_same_host_dispatch_then_converge_under_handoff_mode_none(
         assert spec_store.get_spec(spec_shared.id).archived is True
     finally:
         store.close()
+
+
+def test_shared_host_full_claims_converging_and_crash_recovery_updates_fc_state(
+    tmp_path: Path,
+) -> None:
+    """Shared-host `execute_spec` holds `CONVERGING` in `fc/state` and recovery clears/updates."""
+    cluster = _create_hybrid_cluster(tmp_path)
+    try:
+        # 1. Shared-host `worker_role=all` + `handoff_mode=git_state` with distinct converge runner
+        spec = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="shared-converging-lock",
+            title="Verify fc/state holds CONVERGING during shared-host Stage 2",
+            target_branch="feat/integration",
+            base_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec.id)
+        cluster.push_spec_changes_from_a("spec: add shared-converging-lock")
+
+        observed_states: list[HandoffState | None] = []
+
+        class DispatchRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = lessons
+                (request.worktree_path / "app" / "shared_lock.py").write_text(
+                    "LOCKED = True\n", encoding="utf-8"
+                )
+                return CodingResult(summary="wrote shared_lock", duration_ms=40)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="dispatch review clean", findings=[])
+
+        class InspectingConvergeRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                _ = request, lessons
+                return CodingResult(summary="unused", duration_ms=10)
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                env = cluster.host_a.channel.get_envelope("demo-app", spec.id)
+                observed_states.append(env.state if env is not None else None)
+                return ReviewResult(summary="converge review clean", findings=[])
+
+        cluster.host_a.config = cluster.host_a.config.model_copy(
+            update={"worker_role": WorkerRole.ALL}
+        )
+        engine_all = cluster.host_a.build_engine(
+            runner=DispatchRunner(),
+            converge_runner=InspectingConvergeRunner(),
+        )
+        runs = engine_all.tick(spec_id=spec.id, worker_role=WorkerRole.ALL)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.MERGED
+        assert observed_states == [HandoffState.CONVERGING]
+
+        # 2. Pre-PR CODING crash clears stale fc/state claim so Spec can re-dispatch immediately
+        spec_pre = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="pre-pr-crash",
+            title="Clear fc/state claim on pre-PR crash",
+            target_branch="feat/integration",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec_pre.id)
+        cluster.push_spec_changes_from_a("spec: add pre-pr-crash")
+        cluster.host_a.channel.claim_spec(
+            HandoffEnvelope(
+                project_id="demo-app",
+                spec_id=spec_pre.id,
+                spec_sha=compute_spec_sha(spec_pre),
+                executor_host="laptop-a",
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.RUNNING,
+                branch_name=f"fc/{spec_pre.id}-pre-pr-crash",
+            )
+        )
+        cluster.host_a.store.create_run(
+            RunRecord(
+                id=cluster.host_a.store.next_run_id(),
+                spec_id=spec_pre.id,
+                phase=RunPhase.CODING,
+                branch_name=f"fc/{spec_pre.id}-pre-pr-crash",
+                target_branch="feat/integration",
+                stage=RunStage.DISPATCH,
+                executor_host="laptop-a",
+            )
+        )
+        recovered_pre = engine_all.reconcile_interrupted_runs()
+        assert any(r.spec_id == spec_pre.id and r.phase == RunPhase.ABORTED for r in recovered_pre)
+        assert cluster.host_a.channel.get_envelope("demo-app", spec_pre.id) is None
+
+        # 3. Mid-flight Converge crash publishes NEEDS_HUMAN in fc/state
+        spec_mid = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="mid-flight-crash",
+            title="Publish NEEDS_HUMAN in fc/state on mid-flight crash",
+            target_branch="feat/integration",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec_mid.id)
+        cluster.push_spec_changes_from_a("spec: add mid-flight-crash")
+        cluster.host_a.channel.claim_spec(
+            HandoffEnvelope(
+                project_id="demo-app",
+                spec_id=spec_mid.id,
+                spec_sha=compute_spec_sha(spec_mid),
+                executor_host="laptop-a",
+                stage=HandoffStage.CONVERGE,
+                state=HandoffState.CONVERGING,
+                branch_name=f"fc/{spec_mid.id}-mid-flight-crash",
+                pr_number=99,
+            )
+        )
+        cluster.host_a.store.create_run(
+            RunRecord(
+                id=cluster.host_a.store.next_run_id(),
+                spec_id=spec_mid.id,
+                phase=RunPhase.VERIFYING,
+                branch_name=f"fc/{spec_mid.id}-mid-flight-crash",
+                target_branch="feat/integration",
+                pr_number=99,
+                stage=RunStage.CONVERGE,
+                executor_host="laptop-a",
+            )
+        )
+        recovered_mid = engine_all.reconcile_interrupted_runs()
+        assert any(
+            r.spec_id == spec_mid.id and r.phase == RunPhase.NEEDS_HUMAN for r in recovered_mid
+        )
+        mid_env = cluster.host_a.channel.get_envelope("demo-app", spec_mid.id)
+        assert mid_env is not None
+        assert mid_env.state == HandoffState.NEEDS_HUMAN
+        assert mid_env.gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    finally:
+        cluster.close()
+
+
+def test_snapshot_worktree_state_catches_binary_and_unicode_untracked_mutations(
+    tmp_path: Path,
+) -> None:
+    """`snapshot_worktree_state` detects binary tracked changes and non-ASCII untracked files."""
+    repo = tmp_path / "bin-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Tester")
+    _git(repo, "config", "user.email", "test@forgecruise.local")
+    (repo / "blob.bin").write_bytes(b"\x00\x01\x02\x03")
+    _git(repo, "add", "blob.bin")
+    _git(repo, "commit", "-m", "init binary")
+
+    sandbox = GitWorktreeSandbox(repo, protected_paths=["tests/"], worktrees_root=tmp_path / "wt")
+
+    # Mutate tracked binary file once, snapshot, then mutate its bytes again
+    (repo / "blob.bin").write_bytes(b"\x00\x01\xff\x03")
+    snap_bin_1 = sandbox.snapshot_worktree_state(repo)
+    (repo / "blob.bin").write_bytes(b"\x00\x01\xfe\x03")
+    snap_bin_2 = sandbox.snapshot_worktree_state(repo)
+    assert snap_bin_1 != snap_bin_2
+
+    # Non-ASCII untracked filename (which git C-quotes without `-z`)
+    unicode_file = repo / "笔记.txt"
+    unicode_file.write_text("v1\n", encoding="utf-8")
+    snap_uni_1 = sandbox.snapshot_worktree_state(repo)
+    unicode_file.write_text("v2\n", encoding="utf-8")
+    snap_uni_2 = sandbox.snapshot_worktree_state(repo)
+    assert snap_uni_1 != snap_uni_2

@@ -2013,7 +2013,7 @@ def cmd_run_retry(
         engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             updated = engine.retry_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
+        except (SpecNotFoundError, SpecValidationError, HandoffError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
@@ -2039,7 +2039,7 @@ def cmd_run_abort(
         engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             closed = engine.abort_spec(spec_id)
-        except (SpecNotFoundError, SpecValidationError) as exc:
+        except (SpecNotFoundError, SpecValidationError, HandoffError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
@@ -2071,7 +2071,7 @@ def cmd_pr_approve(
         engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
         try:
             updated_run = engine.approve_pr(spec_id, approver=approver)
-        except (SpecNotFoundError, ValueError, GitHostError) as exc:
+        except (SpecNotFoundError, ValueError, GitHostError, HandoffError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 

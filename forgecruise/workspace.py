@@ -367,20 +367,20 @@ class GitWorktreeSandbox:
         hasher.update(b"\0STATUS\0")
         hasher.update(status_out.encode("utf-8"))
 
-        unstaged_diff = self._run_git(["diff"], cwd=worktree_path).stdout
+        unstaged_diff = self._run_git(["diff", "--binary"], cwd=worktree_path).stdout
         hasher.update(b"\0DIFF\0")
         hasher.update(unstaged_diff.encode("utf-8"))
 
-        staged_diff = self._run_git(["diff", "--cached"], cwd=worktree_path).stdout
+        staged_diff = self._run_git(["diff", "--cached", "--binary"], cwd=worktree_path).stdout
         hasher.update(b"\0CACHED\0")
         hasher.update(staged_diff.encode("utf-8"))
 
         untracked_out = self._run_git(
-            ["ls-files", "--others", "--exclude-standard"],
+            ["ls-files", "--others", "--exclude-standard", "-z"],
             cwd=worktree_path,
         ).stdout
         hasher.update(b"\0UNTRACKED\0")
-        for rel_line in sorted(line.strip() for line in untracked_out.splitlines() if line.strip()):
+        for rel_line in sorted(item for item in untracked_out.split("\0") if item):
             hasher.update(rel_line.encode("utf-8"))
             hasher.update(b"\0")
             abs_path = worktree_path / rel_line

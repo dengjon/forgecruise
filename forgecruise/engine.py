@@ -538,6 +538,10 @@ class WorkflowEngine:
                     SpecStatus.NEEDS_HUMAN,
                 }:
                     self.spec_store.set_status(run.spec_id, SpecStatus.READY)
+                channel = self._active_handoff_channel()
+                if channel is not None:
+                    with contextlib.suppress(Exception):
+                        channel.clear_envelope(self.project_id, run.spec_id)
                 self.store.append_event(
                     "run.recovered",
                     f"Reset interrupted pre-PR run {run.id} ({run.spec_id}) to ready.",
@@ -574,6 +578,39 @@ class WorkflowEngine:
                         finished_at=now,
                     )
                 )
+                channel = self._active_handoff_channel()
+                if channel is not None:
+                    rec_stage = (
+                        HandoffStage.DISPATCH
+                        if run.stage == RunStage.DISPATCH
+                        else HandoffStage.CONVERGE
+                    )
+                    spec_sha = compute_spec_sha(existing_spec) if existing_spec is not None else ""
+                    with contextlib.suppress(Exception):
+                        channel.publish_envelope(
+                            HandoffEnvelope(
+                                project_id=self.project_id,
+                                spec_id=run.spec_id,
+                                spec_sha=spec_sha,
+                                owner=existing_spec.owner if existing_spec is not None else None,
+                                executor_host=run.executor_host or self.config.resolved_host_id(),
+                                stage=rec_stage,
+                                state=HandoffState.NEEDS_HUMAN,
+                                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                reason=reason,
+                                error_excerpt=_excerpt(reason, limit=1200),
+                                branch_name=run.branch_name,
+                                pr_number=run.pr_number,
+                                pr_url=run.pr_url,
+                                head_sha=run.head_sha,
+                                dispatch_rounds=run.autofix_round,
+                                coding_ms=run.coding_ms,
+                                lessons_used=list(run.lessons_used),
+                                ade_provider=run.ade_provider,
+                                ade_workspace_ref=run.ade_workspace_ref,
+                                ade_session_ref=run.coding_session_ref,
+                            )
+                        )
                 self.store.append_event(
                     "run.recovered",
                     reason,
@@ -643,12 +680,20 @@ class WorkflowEngine:
                     envelopes = self._read_handoff_envelopes(pull_first=False)
                 elif pr.head_sha and latest.head_sha and pr.head_sha != latest.head_sha:
                     # Manual push advanced PR while awaiting approval -> re-run Converge
-                    converged = self.converge_spec(
-                        spec,
-                        handoff=envelopes.get(spec.id),
-                        pr=pr,
-                        worker_role=effective_role,
-                    )
+                    try:
+                        converged = self.converge_spec(
+                            spec,
+                            handoff=envelopes.get(spec.id),
+                            pr=pr,
+                            worker_role=effective_role,
+                        )
+                    except ClaimConflictError as exc:
+                        self.store.append_event(
+                            "spec.claim_skipped",
+                            f"Skipped Converge claim for {spec.id}: {exc}",
+                            spec_id=spec.id,
+                        )
+                        continue
                     processed.append(converged)
                     processed_spec_ids.add(spec.id)
                     specs = self.sync_specs()
@@ -1361,9 +1406,13 @@ class WorkflowEngine:
             pr_meta.spec_sha if pr_meta and pr_meta.spec_sha else None
         )
 
-        # Claim `converging` state in `fc/state` for cross-host / standalone Converge
+        # Ignore externally closed PRs so Converge opens a clean replacement Bot PR
+        if pr is not None and pr.state == PullRequestState.CLOSED:
+            pr = None
+
+        # Claim `converging` state in `fc/state` so sibling workers cannot race on active Converge
         channel = self._active_handoff_channel()
-        if existing_run is None and channel is not None:
+        if channel is not None:
             claim_lessons = (
                 list(handoff.lessons_used)
                 if handoff and handoff.lessons_used
@@ -1398,7 +1447,8 @@ class WorkflowEngine:
                     ade_provider=handoff.ade_provider if handoff else None,
                     ade_workspace_ref=handoff.ade_workspace_ref if handoff else None,
                     ade_session_ref=handoff.ade_session_ref if handoff else None,
-                )
+                ),
+                allow_same_host_reclaim=(existing_run is not None),
             )
 
         # Reuse RunRecord on same-host `worker_role=all`, or create new Converge RunRecord
@@ -3528,7 +3578,6 @@ class WorkflowEngine:
             )
             self.sandbox.cleanup_worktree(wt)
         self.spec_store.archive_spec(spec.id)
-        self._finalize_control_plane_archive(spec.id)
         finished = self.store.update_run(
             run.model_copy(
                 update={
@@ -3543,6 +3592,7 @@ class WorkflowEngine:
             )
         )
         self.sync_specs()
+        self._finalize_control_plane_archive(spec.id)
         self.store.append_event(
             "run.merged",
             f"Observed PR #{pr.number} for {spec.id} merged into {spec.target_branch}.",
@@ -3616,7 +3666,6 @@ class WorkflowEngine:
             self.sandbox.cleanup_worktree(wt)
 
         self.spec_store.archive_spec(spec.id)
-        self._finalize_control_plane_archive(spec.id)
         finished = self.store.update_run(
             run.model_copy(
                 update={
@@ -3630,6 +3679,7 @@ class WorkflowEngine:
             )
         )
         self.sync_specs()
+        self._finalize_control_plane_archive(spec.id)
         self.store.append_event(
             "run.merged",
             f"Merged {spec.id} into {spec.target_branch} ({merge_sha[:8]}).",
