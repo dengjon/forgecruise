@@ -698,11 +698,13 @@ class ReviewOrchestrator:
         runner: AgentRunner,
         skeptic_verifier_runner: AgentRunner | None = None,
         policy: ReviewPolicyConfig | None = None,
+        review_timeout_sec: int | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.runner = runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
         self.policy = policy or ReviewPolicyConfig()
+        self.review_timeout_sec = review_timeout_sec
 
     def _select_skeptic_candidates(
         self,
@@ -775,6 +777,7 @@ class ReviewOrchestrator:
                     shards = candidate_shards
 
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+        effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None
         try:
@@ -792,6 +795,7 @@ class ReviewOrchestrator:
                         review_mode=ReviewMode.SHARD,
                         shard_index=shard.index,
                         shard_total=shard.total,
+                        timeout_sec=effective_review_timeout,
                     )
                     for shard in shards
                 ]
@@ -819,6 +823,7 @@ class ReviewOrchestrator:
                     delta_diff_text=delta_diff_text,
                     delta_changed_files=delta_changed_files,
                     prior_findings=ledger if use_delta else [],
+                    timeout_sec=effective_review_timeout,
                 )
                 raw_result = self.runner.run_review(request)
         except Exception as exc:
@@ -873,6 +878,7 @@ class ReviewOrchestrator:
                 delta_diff_text=delta_diff_text,
                 delta_changed_files=delta_changed_files,
                 prior_findings=skeptic_candidates,
+                timeout_sec=effective_review_timeout,
             )
             skeptic_before = self.sandbox.snapshot_worktree_state(worktree_path)
             skeptic_exc: Exception | None = None

@@ -29,10 +29,52 @@ JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 MAX_REVIEW_DIFF_BYTES = 48 * 1024
 MAX_CLI_PROMPT_BYTES = 96 * 1024
+DEFAULT_CODING_TIMEOUT_SEC = 1800
+DEFAULT_REVIEW_TIMEOUT_SEC = 900
 
 
 class RunnerExecutionError(RuntimeError):
     """Raised when `codex exec` fails or emits an unparseable response."""
+
+
+class RunnerTimeoutError(RunnerExecutionError):
+    """Raised when a coding or review runner invocation times out."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        timeout_sec: int,
+        elapsed_ms: int,
+        partial_output: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.timeout_sec = timeout_sec
+        self.elapsed_ms = elapsed_ms
+        self.partial_output = partial_output
+
+
+def _decode_stream_excerpt(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace").strip()
+    return raw.strip()
+
+
+def _format_timeout_partial_output(
+    stdout: str | bytes | None,
+    stderr: str | bytes | None,
+    *,
+    max_chars: int = 2400,
+) -> str:
+    parts = [
+        text for text in (_decode_stream_excerpt(stdout), _decode_stream_excerpt(stderr)) if text
+    ]
+    combined = "\n".join(parts).strip()
+    if len(combined) <= max_chars:
+        return combined
+    return f"{combined[:max_chars]}\n... [truncated]"
 
 
 def _utf8_len(text: str) -> int:
@@ -108,6 +150,35 @@ def _verify_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
     )
 
 
+def _continuation_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
+    return (
+        f"[Continuation context truncated: omitted {omitted_bytes} of {total_bytes} UTF-8 bytes "
+        "to stay within CLI argument limits. Inspect `git status` and `git diff` in the worktree.]"
+    )
+
+
+def _allocate_section_budgets(totals: list[int], remaining: int) -> list[int]:
+    """Distribute `remaining` bytes fairly across sections via water-filling."""
+    budgets = [0] * len(totals)
+    active = list(range(len(totals)))
+    left = max(0, remaining)
+    while active and left > 0:
+        share = left // len(active)
+        settled = [idx for idx in active if totals[idx] <= share]
+        if settled:
+            for idx in settled:
+                budgets[idx] = totals[idx]
+                left -= totals[idx]
+            active = [idx for idx in active if idx not in settled]
+        else:
+            rem = left % len(active)
+            for pos, idx in enumerate(active):
+                budgets[idx] = share + (1 if pos < rem else 0)
+            left = 0
+            break
+    return budgets
+
+
 def _review_diff_note(base_sha: str, head_sha: str) -> Callable[[int, int], str]:
     def _build(omitted_bytes: int, total_bytes: int) -> str:
         return (
@@ -129,6 +200,10 @@ def _assemble_coding_prompt(
     has_verify_output: bool,
     verify_text: str,
     verify_note: str | None,
+    continuation_header_lines: list[str],
+    has_continuation_context: bool,
+    continuation_text: str,
+    continuation_note: str | None,
     footer_line: str,
 ) -> str:
     lines = [
@@ -152,6 +227,11 @@ def _assemble_coding_prompt(
         )
         if verify_note:
             lines.append(verify_note)
+    lines.extend(continuation_header_lines)
+    if has_continuation_context:
+        lines.append(continuation_text)
+        if continuation_note:
+            lines.append(continuation_note)
     lines.extend(["", footer_line])
     return "\n".join(lines)
 
@@ -231,8 +311,29 @@ def build_coding_prompt(
                 )
 
     has_verify_output = bool(request.is_autofix and request.verify_failure_output)
+    has_continuation = request.continuation_attempt > 0
+    continuation_header_lines: list[str] = []
+    if has_continuation:
+        continuation_header_lines.extend(
+            [
+                "",
+                (
+                    f"## Continuation Attempt {request.continuation_attempt} "
+                    "(Previous Turn Timed Out With Progress)"
+                ),
+                (
+                    "The previous coding turn made real worktree progress before reaching "
+                    "its timeout. Preserve existing valid worktree edits, avoid redoing "
+                    "already completed files, and finish the remaining Acceptance Criteria "
+                    "and tests."
+                ),
+            ]
+        )
+
     raw_spec = request.spec.body_markdown.strip()
     raw_verify = request.verify_failure_output.strip() if has_verify_output else ""
+    raw_continuation = request.continuation_context.strip() if has_continuation else ""
+    has_continuation_context = bool(has_continuation and raw_continuation)
     footer_line = (
         "Apply surgical edits directly inside the current worktree. "
         "Do not edit spec contracts or unauthorized protected paths."
@@ -247,6 +348,10 @@ def build_coding_prompt(
         has_verify_output=has_verify_output,
         verify_text=raw_verify,
         verify_note=None,
+        continuation_header_lines=continuation_header_lines,
+        has_continuation_context=has_continuation_context,
+        continuation_text=raw_continuation,
+        continuation_note=None,
         footer_line=footer_line,
     )
     if _utf8_len(prompt) <= max_prompt_bytes:
@@ -262,35 +367,32 @@ def build_coding_prompt(
             has_verify_output=has_verify_output,
             verify_text="",
             verify_note=None,
+            continuation_header_lines=continuation_header_lines,
+            has_continuation_context=has_continuation_context,
+            continuation_text="",
+            continuation_note=None,
             footer_line=footer_line,
         )
     )
     remaining = max(0, max_prompt_bytes - empty_overhead)
-    raw_spec_total = _utf8_len(raw_spec)
-    raw_verify_total = _utf8_len(raw_verify)
 
+    section_specs: list[tuple[str, str, Callable[[int, int], str]]] = [
+        ("spec", raw_spec, _spec_truncation_note)
+    ]
     if has_verify_output:
-        half = remaining // 2
-        if raw_spec_total <= half:
-            spec_budget = raw_spec_total
-            verify_budget = remaining - spec_budget
-        elif raw_verify_total <= half:
-            verify_budget = raw_verify_total
-            spec_budget = remaining - verify_budget
-        else:
-            spec_budget = half
-            verify_budget = remaining - spec_budget
-        spec_text, spec_note = _truncate_section_with_note(
-            raw_spec, spec_budget, _spec_truncation_note
-        )
-        verify_text, verify_note = _truncate_section_with_note(
-            raw_verify, verify_budget, _verify_truncation_note
-        )
-    else:
-        spec_text, spec_note = _truncate_section_with_note(
-            raw_spec, remaining, _spec_truncation_note
-        )
-        verify_text, verify_note = "", None
+        section_specs.append(("verify", raw_verify, _verify_truncation_note))
+    if has_continuation_context:
+        section_specs.append(("continuation", raw_continuation, _continuation_truncation_note))
+
+    totals = [_utf8_len(text) for _name, text, _note_fn in section_specs]
+    budgets = _allocate_section_budgets(totals, remaining)
+    truncated_sections: dict[str, tuple[str, str | None]] = {}
+    for (name, text, note_fn), budget in zip(section_specs, budgets, strict=True):
+        truncated_sections[name] = _truncate_section_with_note(text, budget, note_fn)
+
+    spec_text, spec_note = truncated_sections["spec"]
+    verify_text, verify_note = truncated_sections.get("verify", ("", None))
+    continuation_text, continuation_note = truncated_sections.get("continuation", ("", None))
 
     bounded = _assemble_coding_prompt(
         header_lines=header_lines,
@@ -301,6 +403,10 @@ def build_coding_prompt(
         has_verify_output=has_verify_output,
         verify_text=verify_text,
         verify_note=verify_note,
+        continuation_header_lines=continuation_header_lines,
+        has_continuation_context=has_continuation_context,
+        continuation_text=continuation_text,
+        continuation_note=continuation_note,
         footer_line=footer_line,
     )
     return _hard_bound_preserving_footer(bounded, footer_line, max_prompt_bytes)
@@ -808,25 +914,53 @@ class CodexRunner:
         self,
         *,
         codex_bin: str = "codex",
-        timeout_sec: int = 900,
+        timeout_sec: int | None = None,
+        coding_timeout_sec: int | None = None,
+        review_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
     ) -> None:
         self.codex_bin = shutil.which(codex_bin) or codex_bin
-        self.timeout_sec = timeout_sec
+        self.coding_timeout_sec = (
+            coding_timeout_sec
+            if coding_timeout_sec is not None
+            else (timeout_sec if timeout_sec is not None else DEFAULT_CODING_TIMEOUT_SEC)
+        )
+        self.review_timeout_sec = (
+            review_timeout_sec
+            if review_timeout_sec is not None
+            else (timeout_sec if timeout_sec is not None else DEFAULT_REVIEW_TIMEOUT_SEC)
+        )
+        self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
 
-    def _invoke(self, argv: list[str], *, cwd: Any) -> tuple[str, int]:
+    def _invoke(
+        self,
+        argv: list[str],
+        *,
+        cwd: Any,
+        timeout_sec: int,
+    ) -> tuple[str, int]:
         start = time.monotonic()
         env = build_sanitized_env(extra_allow={"OPENAI_API_KEY", "CODEX_HOME"})
-        proc = self._runner_fn(
-            argv,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout_sec,
-            check=False,
-        )
+        try:
+            proc = self._runner_fn(
+                argv,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            partial = _format_timeout_partial_output(exc.stdout, exc.stderr)
+            raise RunnerTimeoutError(
+                f"codex exec timed out after {timeout_sec}s",
+                timeout_sec=timeout_sec,
+                elapsed_ms=elapsed_ms,
+                partial_output=partial,
+            ) from exc
         elapsed_ms = int((time.monotonic() - start) * 1000)
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -835,9 +969,14 @@ class CodexRunner:
 
     def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
         """Invoke `codex exec --json --full-auto` with active scoped lessons."""
+        effective_timeout = request.timeout_sec or self.coding_timeout_sec
         prompt = build_coding_prompt(request, lessons)
         argv = [self.codex_bin, "exec", "--json", "--full-auto", prompt]
-        stdout, elapsed_ms = self._invoke(argv, cwd=request.worktree_path)
+        stdout, elapsed_ms = self._invoke(
+            argv,
+            cwd=request.worktree_path,
+            timeout_sec=effective_timeout,
+        )
         text = _extract_codex_text(stdout)
         summary_line = text.splitlines()[0][:160] if text else "Codex coding completed"
         return CodingResult(
@@ -848,9 +987,14 @@ class CodexRunner:
 
     def run_review(self, request: ReviewRequest) -> ReviewResult:
         """Invoke `codex exec --json --sandbox read-only` with zero lessons injected."""
+        effective_timeout = request.timeout_sec or self.review_timeout_sec
         prompt = build_review_prompt(request)
         argv = [self.codex_bin, "exec", "--json", "--sandbox", "read-only", prompt]
-        stdout, elapsed_ms = self._invoke(argv, cwd=request.worktree_path)
+        stdout, elapsed_ms = self._invoke(
+            argv,
+            cwd=request.worktree_path,
+            timeout_sec=effective_timeout,
+        )
         text = _extract_codex_text(stdout)
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             summary, verdicts = _parse_skeptic_verdicts_json(text)

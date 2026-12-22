@@ -154,6 +154,12 @@ def render_spec_markdown(spec: SpecContract) -> str:
         frontmatter_dict.pop("reviewers", None)
     if frontmatter_dict.get("dispatch_mode") == DispatchMode.ANY.value:
         frontmatter_dict.pop("dispatch_mode", None)
+    if frontmatter_dict.get("coding_timeout_sec") is None:
+        frontmatter_dict.pop("coding_timeout_sec", None)
+    if frontmatter_dict.get("review_timeout_sec") is None:
+        frontmatter_dict.pop("review_timeout_sec", None)
+    if frontmatter_dict.get("max_coding_continuations") is None:
+        frontmatter_dict.pop("max_coding_continuations", None)
     yaml_text = yaml.safe_dump(frontmatter_dict, sort_keys=False, allow_unicode=True).strip()
     body = spec.body_markdown.strip()
     if body:
@@ -286,6 +292,9 @@ class FilesystemSpecStore:
         allowed_paths: list[str] | None = None,
         authorized_protected_paths: list[str] | None = None,
         verify_cmd: str | None = None,
+        coding_timeout_sec: int | None = None,
+        review_timeout_sec: int | None = None,
+        max_coding_continuations: int | None = None,
         body_markdown: str | None = None,
     ) -> SpecContract:
         """Create and persist a new draft Spec contract under `specs/active/`."""
@@ -380,6 +389,9 @@ class FilesystemSpecStore:
                 owner=owner,
                 reviewers=reviewers or [],
                 dispatch_mode=resolved_dispatch_mode,
+                coding_timeout_sec=coding_timeout_sec,
+                review_timeout_sec=review_timeout_sec,
+                max_coding_continuations=max_coding_continuations,
                 body_markdown=body_markdown
                 if body_markdown is not None
                 else default_spec_body(resolved_title),

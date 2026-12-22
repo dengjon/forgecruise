@@ -28,6 +28,9 @@ ENV_OWNER = "FORGECRUISE_OWNER"
 ENV_WORKER_ROLE = "FORGECRUISE_WORKER_ROLE"
 ENV_HOST_ID = "FORGECRUISE_HOST_ID"
 ENV_HANDOFF_MODE = "FORGECRUISE_HANDOFF_MODE"
+ENV_CODING_TIMEOUT_SEC = "FORGECRUISE_CODING_TIMEOUT_SEC"
+ENV_REVIEW_TIMEOUT_SEC = "FORGECRUISE_REVIEW_TIMEOUT_SEC"
+ENV_MAX_CODING_CONTINUATIONS = "FORGECRUISE_MAX_CODING_CONTINUATIONS"
 ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
 ENV_GITHUB_APP_PRIVATE_KEY_PATH = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH"
@@ -42,6 +45,9 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "protected_paths",
         "max_concurrent_runs",
         "max_autofix_rounds",
+        "coding_timeout_sec",
+        "review_timeout_sec",
+        "max_coding_continuations",
         "runner",
         "host",
         "antigravity_model",
@@ -88,6 +94,9 @@ _LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
     "host_id",
     "host_auth",
     "review_policy",
+    "coding_timeout_sec",
+    "review_timeout_sec",
+    "max_coding_continuations",
 )
 
 _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
@@ -112,6 +121,9 @@ _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
     "host_id",
     "host_auth",
     "review_policy",
+    "coding_timeout_sec",
+    "review_timeout_sec",
+    "max_coding_continuations",
 )
 
 
@@ -356,6 +368,9 @@ class ProjectConfig(BaseModel):
     prepend_worktree_pythonpath: bool = Field(default=False)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
+    review_timeout_sec: int = Field(default=900, ge=30, le=7200)
+    max_coding_continuations: int = Field(default=2, ge=0, le=5)
     spec_dir: str = Field(default="specs", min_length=1)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
     host: HostKind = Field(default=HostKind.LOCAL)
@@ -439,6 +454,9 @@ class WorkspaceConfig(BaseModel):
     )
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
+    review_timeout_sec: int = Field(default=900, ge=30, le=7200)
+    max_coding_continuations: int = Field(default=2, ge=0, le=5)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
     host: HostKind = Field(default=HostKind.LOCAL)
     antigravity_model: str | None = None
@@ -524,6 +542,9 @@ class LocalProjectOverride(BaseModel):
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
     review_policy: ReviewPolicyConfig | None = None
+    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
 
     @field_validator(
         "repo_path",
@@ -569,6 +590,9 @@ class LocalOverridesConfig(BaseModel):
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
     review_policy: ReviewPolicyConfig | None = None
+    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
     projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
 
     @field_validator(
@@ -804,6 +828,27 @@ def apply_env_overrides(
             raise ConfigError(
                 f"Invalid {ENV_HANDOFF_MODE}={raw_handoff_mode!r}; expected one of: {valid}"
             ) from exc
+
+    for env_key, field_name, min_val, max_val in (
+        (ENV_CODING_TIMEOUT_SEC, "coding_timeout_sec", 30, 7200),
+        (ENV_REVIEW_TIMEOUT_SEC, "review_timeout_sec", 30, 7200),
+        (ENV_MAX_CODING_CONTINUATIONS, "max_coding_continuations", 0, 5),
+    ):
+        raw_int = source.get(env_key, "").strip()
+        if raw_int:
+            try:
+                parsed_int = int(raw_int)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid {env_key}={raw_int!r}; expected an integer "
+                    f"between {min_val} and {max_val}"
+                ) from exc
+            if not (min_val <= parsed_int <= max_val):
+                raise ConfigError(
+                    f"Invalid {env_key}={raw_int!r}; expected an integer "
+                    f"between {min_val} and {max_val}"
+                )
+            updates[field_name] = parsed_int
 
     if not updates:
         return config

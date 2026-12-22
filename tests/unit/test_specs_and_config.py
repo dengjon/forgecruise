@@ -12,13 +12,16 @@ import pytest
 import yaml
 from forgecruise.config import (
     ENV_ANTIGRAVITY_MODEL,
+    ENV_CODING_TIMEOUT_SEC,
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     ENV_HANDOFF_MODE,
     ENV_HOST,
     ENV_HOST_ID,
+    ENV_MAX_CODING_CONTINUATIONS,
     ENV_OWNER,
+    ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
     ENV_WORKER_ROLE,
     ConfigError,
@@ -1392,3 +1395,247 @@ def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(
         assert saved.original_severity == FindingSeverity.MAJOR
         assert saved.disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
         assert saved.disposition_reason == "Untouched file in delta verify."
+
+
+def test_timeout_and_continuation_config_defaults_bounds_and_layer_precedence(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    # 1. Defaults on ProjectConfig and WorkspaceConfig
+    default_proj = ProjectConfig()
+    assert default_proj.coding_timeout_sec == 1800
+    assert default_proj.review_timeout_sec == 900
+    assert default_proj.max_coding_continuations == 2
+
+    default_ws = WorkspaceConfig()
+    assert default_ws.coding_timeout_sec == 1800
+    assert default_ws.review_timeout_sec == 900
+    assert default_ws.max_coding_continuations == 2
+
+    # 2. Validation bounds: 30..7200 and 0..5
+    ProjectConfig(coding_timeout_sec=30, review_timeout_sec=7200, max_coding_continuations=0)
+    ProjectConfig(coding_timeout_sec=7200, review_timeout_sec=30, max_coding_continuations=5)
+
+    for bad_kwargs in (
+        {"coding_timeout_sec": 29},
+        {"coding_timeout_sec": 7201},
+        {"review_timeout_sec": 29},
+        {"review_timeout_sec": 7201},
+        {"max_coding_continuations": -1},
+        {"max_coding_continuations": 6},
+    ):
+        with pytest.raises(ValueError):
+            ProjectConfig(**bad_kwargs)
+
+    # 3. Layered precedence: workspace -> project -> local global -> local project -> env
+    ws_root = tmp_path / "timeout-ws"
+    ws_cfg = WorkspaceConfig(
+        coding_timeout_sec=2400,
+        review_timeout_sec=1200,
+        max_coding_continuations=3,
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "coding_timeout_sec": 2100,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Workspace inherited + project override
+    ctx_base = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_base.config.coding_timeout_sec == 2100
+    assert ctx_base.config.review_timeout_sec == 1200
+    assert ctx_base.config.max_coding_continuations == 3
+
+    # Local global + local per-project override
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "coding_timeout_sec": 2600,
+                "review_timeout_sec": 600,
+                "max_coding_continuations": 4,
+                "projects": {
+                    "svc": {
+                        "review_timeout_sec": 750,
+                        "max_coding_continuations": 1,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.coding_timeout_sec == 2600
+    assert ctx_local.config.review_timeout_sec == 750
+    assert ctx_local.config.max_coding_continuations == 1
+
+    # Env vars beat local.yaml
+    ctx_env = load_workspace_project_context(
+        ws_root,
+        "svc",
+        env={
+            ENV_CODING_TIMEOUT_SEC: "3600",
+            ENV_REVIEW_TIMEOUT_SEC: "450",
+            ENV_MAX_CODING_CONTINUATIONS: "0",
+        },
+    )
+    assert ctx_env.config.coding_timeout_sec == 3600
+    assert ctx_env.config.review_timeout_sec == 450
+    assert ctx_env.config.max_coding_continuations == 0
+
+    # Invalid / out-of-range env values raise ConfigError
+    for bad_env in (
+        {ENV_CODING_TIMEOUT_SEC: "not-an-int"},
+        {ENV_CODING_TIMEOUT_SEC: "10"},
+        {ENV_CODING_TIMEOUT_SEC: "9999"},
+        {ENV_REVIEW_TIMEOUT_SEC: "abc"},
+        {ENV_REVIEW_TIMEOUT_SEC: "29"},
+        {ENV_MAX_CODING_CONTINUATIONS: "xyz"},
+        {ENV_MAX_CODING_CONTINUATIONS: "-1"},
+        {ENV_MAX_CODING_CONTINUATIONS: "6"},
+    ):
+        with pytest.raises(ConfigError):
+            load_workspace_project_context(ws_root, "svc", env=bad_env)
+
+
+def test_spec_frontmatter_timeout_overrides_clean_render_and_sqlite_migration(
+    tmp_path: Path,
+) -> None:
+    # Unset timeout fields omit cleanly when rendered
+    legacy_raw = """---
+id: FEAT-017
+title: Configurable timeouts
+kind: feat
+status: draft
+target_branch: main
+depends_on: []
+allowed_paths:
+  - forgecruise/
+authorized_protected_paths: []
+verify_cmd: null
+---
+
+## Goal
+Keep default frontmatter serialization untouched when timeout overrides are unset.
+"""
+    spec = parse_spec_markdown(legacy_raw, slug="timeouts")
+    assert spec.coding_timeout_sec is None
+    assert spec.review_timeout_sec is None
+    assert spec.max_coding_continuations is None
+
+    rendered_default = render_spec_markdown(spec)
+    assert "coding_timeout_sec:" not in rendered_default
+    assert "review_timeout_sec:" not in rendered_default
+    assert "max_coding_continuations:" not in rendered_default
+
+    # Explicit overrides (including 0) serialize and parse cleanly
+    explicit_spec = spec.model_copy(
+        update={
+            "coding_timeout_sec": 3000,
+            "review_timeout_sec": 1200,
+            "max_coding_continuations": 0,
+        }
+    )
+    rendered_explicit = render_spec_markdown(explicit_spec)
+    assert "coding_timeout_sec: 3000" in rendered_explicit
+    assert "review_timeout_sec: 1200" in rendered_explicit
+    assert "max_coding_continuations: 0" in rendered_explicit
+
+    reparsed = parse_spec_markdown(rendered_explicit, slug="timeouts")
+    assert reparsed.coding_timeout_sec == 3000
+    assert reparsed.review_timeout_sec == 1200
+    assert reparsed.max_coding_continuations == 0
+
+    # Out-of-bounds frontmatter overrides fail validation
+    with pytest.raises(SpecValidationError):
+        parse_spec_markdown(
+            legacy_raw.replace("verify_cmd: null", "verify_cmd: null\ncoding_timeout_sec: 15")
+        )
+    with pytest.raises(SpecValidationError):
+        parse_spec_markdown(
+            legacy_raw.replace("verify_cmd: null", "verify_cmd: null\nmax_coding_continuations: 9")
+        )
+
+    # ReviewRequest accepts timeout_sec and strictly forbids lessons / session_ref
+    req = ReviewRequest(
+        run_id="run-1",
+        spec=reparsed,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        timeout_sec=1200,
+    )
+    assert req.timeout_sec == 1200
+    assert "lessons" not in ReviewRequest.model_fields
+    assert "session_ref" not in ReviewRequest.model_fields
+    with pytest.raises(ValueError):
+        ReviewRequest.model_validate({**req.model_dump(), "lessons": []})
+    with pytest.raises(ValueError):
+        ReviewRequest.model_validate({**req.model_dump(), "session_ref": "sess-1"})
+
+    # SQLite legacy specs_index migration adds timeout columns without losing rows
+    db_file = tmp_path / "pre-feat017.db"
+    conn = sqlite3.connect(str(db_file))
+    with conn:
+        conn.executescript(
+            """
+            CREATE TABLE specs_index (
+                id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_branch TEXT NOT NULL,
+                spec_review INTEGER NOT NULL,
+                spec_approved INTEGER NOT NULL,
+                depends_on_json TEXT NOT NULL,
+                allowed_paths_json TEXT NOT NULL,
+                authorized_protected_paths_json TEXT NOT NULL,
+                verify_cmd TEXT,
+                file_path TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                body_markdown TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO specs_index (
+                id, slug, title, kind, status, target_branch,
+                spec_review, spec_approved, depends_on_json,
+                allowed_paths_json, authorized_protected_paths_json,
+                verify_cmd, file_path, archived, body_markdown, updated_at
+            ) VALUES (
+                'FEAT-017', 'timeouts', 'Legacy Spec', 'feat', 'ready', 'main',
+                1, 1, '[]', '["forgecruise/"]', '[]', NULL,
+                'specs/active/FEAT-017-timeouts/spec.md', 0,
+                '## Goal\nLegacy\n', '2026-12-01T00:00:00Z'
+            );
+            """
+        )
+    conn.close()
+
+    with RuntimeStore(db_file) as store:
+        migrated = store.get_indexed_spec("FEAT-017")
+        assert migrated is not None
+        assert migrated.coding_timeout_sec is None
+        assert migrated.review_timeout_sec is None
+        assert migrated.max_coding_continuations is None
+
+        store.upsert_spec(reparsed)
+        reloaded = store.get_indexed_spec("FEAT-017")
+        assert reloaded is not None
+        assert reloaded.coding_timeout_sec == 3000
+        assert reloaded.review_timeout_sec == 1200
+        assert reloaded.max_coding_continuations == 0
+
+        store.sync_specs([reparsed])
+        resynced = store.get_indexed_spec("FEAT-017")
+        assert resynced is not None
+        assert resynced.coding_timeout_sec == 3000
+        assert resynced.review_timeout_sec == 1200
+        assert resynced.max_coding_continuations == 0

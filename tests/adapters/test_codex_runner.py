@@ -26,6 +26,7 @@ from forgecruise.runners.codex import (
     MAX_REVIEW_DIFF_BYTES,
     CodexRunner,
     RunnerExecutionError,
+    RunnerTimeoutError,
     _parse_skeptic_verdicts_json,
     _truncate_utf8_bytes,
     build_coding_prompt,
@@ -488,3 +489,139 @@ def test_codex_runner_shard_and_skeptic_verify_prompts_and_verdict_parsing(
     assert res.verdicts[0].finding_id == "run-shard-r0-f1"
     assert res.verdicts[0].confirmed is False
     assert res.verdicts[0].adjusted_severity == FindingSeverity.MINOR
+
+
+def test_codex_runner_decoupled_timeouts_per_request_override_and_timeout_error(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    observed_timeouts: list[int] = []
+
+    def fake_runner(
+        argv: list[str],
+        *,
+        timeout: int,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        observed_timeouts.append(timeout)
+        if "--sandbox" in argv:
+            jsonl = json.dumps(
+                {"type": "message", "text": json.dumps({"summary": "ok", "findings": []})}
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+        jsonl = json.dumps({"type": "message", "text": "done"})
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+
+    # Default decoupled timeouts: coding=1800, review=900
+    default_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
+    assert default_runner.coding_timeout_sec == 1800
+    assert default_runner.review_timeout_sec == 900
+    assert default_runner.timeout_sec == 1800
+
+    coding_req = CodingRequest(
+        run_id="run-t",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-t",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        diff_text="+x = 1\n",
+    )
+    default_runner.run_coding(coding_req, [])
+    default_runner.run_review(review_req)
+    assert observed_timeouts == [1800, 900]
+
+    # Legacy timeout_sec acts as fallback when stage timeouts are omitted
+    legacy_runner = CodexRunner(codex_bin="codex", timeout_sec=600, runner_fn=fake_runner)
+    assert legacy_runner.coding_timeout_sec == 600
+    assert legacy_runner.review_timeout_sec == 600
+    assert legacy_runner.timeout_sec == 600
+
+    # Explicit stage timeouts & per-request overrides
+    custom_runner = CodexRunner(
+        codex_bin="codex",
+        coding_timeout_sec=2400,
+        review_timeout_sec=1200,
+        runner_fn=fake_runner,
+    )
+    observed_timeouts.clear()
+    custom_runner.run_coding(coding_req, [])
+    custom_runner.run_review(review_req)
+    custom_runner.run_coding(coding_req.model_copy(update={"timeout_sec": 300}), [])
+    custom_runner.run_review(review_req.model_copy(update={"timeout_sec": 180}))
+    assert observed_timeouts == [2400, 1200, 300, 180]
+
+    # subprocess.TimeoutExpired -> typed RunnerTimeoutError with bounded partial_output
+    def timeout_runner(argv: list[str], *, timeout: int, **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(
+            cmd=argv,
+            timeout=timeout,
+            output=b"partial stdout progress " + (b"x" * 3000),
+            stderr=b"stderr diagnostic",
+        )
+
+    runner_timeout = CodexRunner(
+        codex_bin="codex",
+        coding_timeout_sec=120,
+        runner_fn=timeout_runner,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_info:
+        runner_timeout.run_coding(coding_req, [])
+    err = exc_info.value
+    assert isinstance(err, RunnerExecutionError)
+    assert err.timeout_sec == 120
+    assert err.elapsed_ms >= 0
+    assert "partial stdout progress" in err.partial_output
+    assert "[truncated]" in err.partial_output
+
+
+def test_build_coding_prompt_continuation_section_and_strict_byte_bounding(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    lesson = _sample_lesson()
+
+    base_req = CodingRequest(
+        run_id="run-cont",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        round_num=0,
+        continuation_attempt=1,
+        continuation_context="- `forgecruise/specs.py` (+42/-5)\nPartial output excerpt",
+    )
+    prompt = build_coding_prompt(base_req, [lesson])
+    assert "## Continuation Attempt 1 (Previous Turn Timed Out With Progress)" in prompt
+    assert "Preserve existing valid worktree edits" in prompt
+    assert "forgecruise/specs.py" in prompt
+    assert "Apply surgical edits directly inside the current worktree." in prompt
+
+    # Oversized spec + verify output + continuation_context stays <= MAX_CLI_PROMPT_BYTES
+    huge_spec = spec.model_copy(
+        update={"body_markdown": ("## Requirement\n中文说明 " + ("s" * 120) + "\n") * 1500}
+    )
+    huge_verify = ("FAILED test_case — " + ("v" * 120) + "\n") * 1500
+    huge_cont = ("- `app/file.py` (+10/-2) 进展 " + ("c" * 120) + "\n") * 1500
+    bounded = build_coding_prompt(
+        CodingRequest(
+            run_id="run-cont-huge",
+            spec=huge_spec,
+            worktree_path=tmp_path,
+            base_sha="0" * 40,
+            round_num=1,
+            is_autofix=True,
+            verify_failure_output=huge_verify,
+            continuation_attempt=2,
+            continuation_context=huge_cont,
+        ),
+        [lesson],
+    )
+    assert len(bounded.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
+    assert "## Continuation Attempt 2 (Previous Turn Timed Out With Progress)" in bounded
+    assert "Continuation context truncated" in bounded
+    assert "Apply surgical edits directly inside the current worktree." in bounded
