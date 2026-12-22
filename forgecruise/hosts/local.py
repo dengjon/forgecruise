@@ -92,8 +92,22 @@ class LocalGitAdapter:
             return pr
         prefer_remote = self.push_branch and self._has_origin_remote()
         if prefer_remote:
-            self._run_git(["fetch", "origin", pr.target_branch], check=False)
-            self._run_git(["fetch", "origin", pr.branch_name], check=False)
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{pr.target_branch}:refs/remotes/origin/{pr.target_branch}",
+                ],
+                check=False,
+            )
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{pr.branch_name}:refs/remotes/origin/{pr.branch_name}",
+                ],
+                check=False,
+            )
         live_head = self._resolve_ref_sha(pr.branch_name, prefer_remote=prefer_remote)
         mergeable = self._is_mergeable(
             pr.target_branch, pr.branch_name, prefer_remote=prefer_remote
@@ -264,8 +278,22 @@ class LocalGitAdapter:
         target_ref = f"refs/heads/{target_branch}"
         prefer_remote = self.push_branch and self._has_origin_remote()
         if prefer_remote:
-            self._run_git(["fetch", "origin", target_branch], check=False)
-            self._run_git(["fetch", "origin", pr.branch_name], check=False)
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                ],
+                check=False,
+            )
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{pr.branch_name}:refs/remotes/origin/{pr.branch_name}",
+                ],
+                check=False,
+            )
 
         target_sha = self._resolve_ref_sha(target_branch, prefer_remote=prefer_remote)
         if target_sha is None:
@@ -393,6 +421,13 @@ class LocalGitAdapter:
         self._run_git(["update-ref", target_ref, merge_sha, target_sha])
         if self.push_branch and self._has_origin_remote():
             self._run_git(["push", "origin", f"{merge_sha}:refs/heads/{target_branch}"], check=True)
-            self._run_git(["fetch", "origin", target_branch], check=False)
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                ],
+                check=False,
+            )
         self.store.set_local_pr_merged(pr_number=pr_number, merge_sha=merge_sha)
         return merge_sha

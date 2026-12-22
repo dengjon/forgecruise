@@ -1468,5 +1468,44 @@ def test_converge_stale_head_mismatch_and_dirty_host_a_no_redispatch(tmp_path: P
         assert paused.phase == RunPhase.NEEDS_HUMAN
         assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
         assert "stale commit" in paused.status_reason
+
+        # 3. approve_pr() must refuse to merge if an unverified commit was pushed after verification
+        spec3 = cluster.host_a.spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="approve-head-guard",
+            title="Refuse approve_pr merge when unverified commit arrives on PR branch",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        cluster.host_a.spec_store.mark_ready(spec3.id)
+        cluster.push_spec_changes_from_a("spec: add approve-head-guard")
+
+        d3 = engine_a.tick(spec_id=spec3.id, worker_role=WorkerRole.DISPATCH)
+        assert len(d3) == 1
+        cluster.host_b.sync_all()
+        awaiting = engine_b.tick(spec_id=spec3.id, worker_role=WorkerRole.CONVERGE)
+        assert len(awaiting) == 1
+        assert awaiting[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        verified_sha = awaiting[0].head_sha
+
+        # Push an unreviewed commit to the PR branch before calling approve_pr()
+        dev_clone = tmp_path / "dev-sneak"
+        subprocess.run(
+            ["/usr/bin/git", "clone", str(cluster.target_bare), str(dev_clone)],
+            check=True,
+            capture_output=True,
+        )
+        _git(dev_clone, "config", "user.name", "Engineer")
+        _git(dev_clone, "config", "user.email", "eng@forgecruise.local")
+        _git(dev_clone, "checkout", "-B", d3[0].branch_name, f"origin/{d3[0].branch_name}")
+        (dev_clone / "app" / "sneak.py").write_text("UNREVIEWED = True\n", encoding="utf-8")
+        _git(dev_clone, "add", "app/sneak.py")
+        _git(dev_clone, "commit", "-m", "chore: unreviewed push")
+        _git(dev_clone, "push", "origin", d3[0].branch_name)
+
+        res_approve = engine_b.approve_pr(spec3.id, approver="dennis")
+        assert res_approve.phase == RunPhase.NEEDS_HUMAN
+        assert res_approve.head_sha == verified_sha
+        assert res_approve.merge_sha is None
     finally:
         cluster.close()

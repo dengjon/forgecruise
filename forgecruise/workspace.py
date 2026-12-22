@@ -295,8 +295,22 @@ class GitWorktreeSandbox:
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
         has_origin = self._has_origin_remote()
         if has_origin:
-            self._run_git(["fetch", "origin", target_branch], check=False)
-            self._run_git(["fetch", "origin", branch_name], check=False)
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                ],
+                check=False,
+            )
+            self._run_git(
+                [
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{branch_name}:refs/remotes/origin/{branch_name}",
+                ],
+                check=False,
+            )
 
         branch_sha: str | None = None
         candidate_refs = (

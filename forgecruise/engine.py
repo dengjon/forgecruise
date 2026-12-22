@@ -1661,13 +1661,6 @@ class WorkflowEngine:
         )
 
         active_lessons = self._lesson_provider(spec)
-        combined_lesson_ids = _dedupe_str_list(
-            [*run.lessons_used, *(lesson.id for lesson in active_lessons)]
-        )
-        if combined_lesson_ids != run.lessons_used:
-            run = self.store.update_run(
-                run.model_copy(update={"lessons_used": combined_lesson_ids})
-            )
 
         dispatch_host = (
             (handoff.executor_host if handoff else None)
@@ -1919,6 +1912,13 @@ class WorkflowEngine:
                         error_excerpt=titles,
                     )
                 round_num += 1
+                combined_lesson_ids = _dedupe_str_list(
+                    [*run.lessons_used, *(lesson.id for lesson in active_lessons)]
+                )
+                if combined_lesson_ids != run.lessons_used:
+                    run = self.store.update_run(
+                        run.model_copy(update={"lessons_used": combined_lesson_ids})
+                    )
                 run, ok = self._execute_autofix_round(
                     spec=spec,
                     run=run,
@@ -2032,6 +2032,13 @@ class WorkflowEngine:
                         error_excerpt=failure_log,
                     )
                 round_num += 1
+                combined_lesson_ids = _dedupe_str_list(
+                    [*run.lessons_used, *(lesson.id for lesson in active_lessons)]
+                )
+                if combined_lesson_ids != run.lessons_used:
+                    run = self.store.update_run(
+                        run.model_copy(update={"lessons_used": combined_lesson_ids})
+                    )
                 run, ok = self._execute_autofix_round(
                     spec=spec,
                     run=run,
@@ -2609,9 +2616,25 @@ class WorkflowEngine:
             run_id=run.id,
         )
 
+        head_matches = not run.head_sha or not pr.head_sha or pr.head_sha == run.head_sha
+        if not head_matches:
+            self.store.append_event(
+                "pr.head_advanced",
+                (
+                    f"PR #{pr.number} for {spec.id} advanced to {pr.head_sha[:8]} "
+                    f"(verified {run.head_sha[:8] if run.head_sha else 'unknown'}); "
+                    "re-verification required before merge."
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={"pr_head_sha": pr.head_sha, "verified_head_sha": run.head_sha},
+            )
+            return run
+
         if (
             run.phase == RunPhase.NEEDS_HUMAN
             and run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+            and pr.state == PullRequestState.OPEN
             and pr.approved
             and pr.checks_status == CheckStatus.PASSED
             and pr.mergeable
@@ -2934,6 +2957,27 @@ class WorkflowEngine:
                         (
                             f"Open PR #{pr.number} advanced to {pr.head_sha[:8]} "
                             f"(previously {(latest.head_sha or '')[:8]})."
+                        ),
+                    )
+                )
+            elif (
+                latest is None
+                and env is not None
+                and env.stage == HandoffStage.CONVERGE
+                and env.state == HandoffState.NEEDS_HUMAN
+                and env.head_sha
+                and pr.head_sha
+                and pr.head_sha != env.head_sha
+            ):
+                chosen.add(spec.id)
+                candidates.append(
+                    (
+                        spec,
+                        env,
+                        pr,
+                        (
+                            f"Open PR #{pr.number} advanced to {pr.head_sha[:8]} "
+                            f"(fc/state recorded {env.head_sha[:8]})."
                         ),
                     )
                 )

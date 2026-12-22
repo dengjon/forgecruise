@@ -663,7 +663,9 @@ class PRMetadata(BaseModel):
 def serialize_pr_metadata(metadata: PRMetadata) -> str:
     """Serialize `PRMetadata` into a deterministic `<!-- forgecruise:v1 {...} -->` comment."""
     payload = metadata.model_dump(mode="json")
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    canonical = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).replace("-->", "--\\u003e")
     return f"{PR_METADATA_PREFIX}{canonical}{PR_METADATA_SUFFIX}"
 
 
