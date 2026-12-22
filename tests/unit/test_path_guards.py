@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 from pathlib import Path
 
+import pytest
 from forgecruise.config import load_config, specs_root_path
 from forgecruise.models import SpecKind
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.workspace import (
     GitWorktreeSandbox,
+    WorkspaceError,
     build_sanitized_env,
     evaluate_path_boundaries,
     match_repo_path_rule,
@@ -177,3 +180,86 @@ def test_worktree_sandbox_disables_git_hooks_and_sanitizes_verify_env(
     finally:
         sandbox.cleanup_worktree(worktree_path)
         assert not worktree_path.exists()
+
+
+def test_worktree_sandbox_cleans_stale_internal_worktree_holding_branch(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    branch = "fc/FIX-003-stale-branch"
+
+    stale_path, _ = sandbox.prepare_worktree("FIX-OLD", branch, "main")
+    assert stale_path.exists()
+
+    # Preparing a new worktree for the same branch cleans up the stale internal one first
+    fresh_path, _ = sandbox.prepare_worktree("FIX-003", branch, "main")
+    try:
+        assert not stale_path.exists()
+        assert fresh_path.exists()
+        assert fresh_path.name == "FIX-003"
+    finally:
+        sandbox.cleanup_worktree(fresh_path)
+
+
+def test_worktree_sandbox_raises_actionable_error_for_external_branch_conflict(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    branch = "fc/FIX-003-external-conflict"
+    external_wt = tmp_path / "external-checkout"
+
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            str(external_wt),
+            "main",
+        ],
+        cwd=temp_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    try:
+        with pytest.raises(WorkspaceError) as exc_info:
+            sandbox.prepare_worktree("FIX-003", branch, "main")
+        msg = str(exc_info.value)
+        assert branch in msg
+        assert str(external_wt) in msg
+
+        with pytest.raises(WorkspaceError) as promo_exc:
+            sandbox.prepare_promotion_worktree("PROMOTE-001", branch, "main")
+        promo_msg = str(promo_exc.value)
+        assert branch in promo_msg
+        assert str(external_wt) in promo_msg
+
+        # Main repository itself holding the branch must also fail fast with actionable error
+        with pytest.raises(WorkspaceError) as main_exc:
+            sandbox.prepare_worktree("FIX-MAIN", "main", "main")
+        main_msg = str(main_exc.value)
+        assert "main" in main_msg
+        assert str(temp_repo) in main_msg
+    finally:
+        subprocess.run(
+            [
+                "/usr/bin/git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "remove",
+                "--force",
+                str(external_wt),
+            ],
+            cwd=temp_repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )

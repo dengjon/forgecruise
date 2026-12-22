@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +13,7 @@ from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     CodingRequest,
+    CommandExecutionResult,
     FindingDisposition,
     Lesson,
     MergeStrategy,
@@ -53,6 +56,68 @@ def _excerpt(text: str, *, limit: int = 2400) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return f"{cleaned[:limit]}\n... [truncated]"
+
+
+_VERIFY_ISO_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+_VERIFY_TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+_VERIFY_HEAD_SHA_RE = re.compile(r"\bhead=[0-9a-fA-F]{7,40}\b")
+_VERIFY_ACTIONS_URL_RE = re.compile(r"actions/runs/\d+(?:/job/\d+)?", re.IGNORECASE)
+_VERIFY_ACTIONS_RUN_HEADER_RE = re.compile(r"github actions run \d+", re.IGNORECASE)
+_VERIFY_TMP_PATH_RE = re.compile(r"(?:/private)?/(?:tmp|var/folders)/[^\s:'\"<>|]+")
+_VERIFY_PYTEST_TMP_RE = re.compile(r"pytest-of-[^\s/]+/pytest-\d+")
+_VERIFY_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
+_VERIFY_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min)\b")
+
+
+def _format_verify_failure(
+    cmd_res: CommandExecutionResult,
+    refreshed_pr: PullRequestInfo,
+    *,
+    remote_ci_log: str = "",
+) -> str:
+    """Assemble local verify_cmd and remote CI failure diagnostics without short-circuiting."""
+    sections: list[str] = []
+    if not cmd_res.succeeded:
+        local_header = f"[Local verify_cmd failed (exit={cmd_res.exit_code})]"
+        local_body = cmd_res.combined_output.strip()
+        sections.append(f"{local_header}\n{local_body}" if local_body else local_header)
+
+    if refreshed_pr.checks_status == CheckStatus.FAILED:
+        head_label = refreshed_pr.head_sha.strip() or "unknown"
+        remote_lines = [f"[Remote CI checks failed (PR #{refreshed_pr.number}, head={head_label})]"]
+        summary = refreshed_pr.checks_summary.strip()
+        if summary:
+            remote_lines.append(summary)
+        log_text = remote_ci_log.strip()
+        if log_text:
+            remote_lines.append(log_text)
+        sections.append("\n".join(remote_lines))
+
+    if not sections:
+        return cmd_res.combined_output.strip() or refreshed_pr.checks_summary.strip()
+    return "\n\n".join(sections)
+
+
+def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
+    """Return a deterministic SHA-256 fingerprint stripping volatile timestamps/durations/paths."""
+    text = failure_output.strip()
+    if not text:
+        return ""
+    text = _VERIFY_ISO_TS_RE.sub("<ts>", text)
+    text = _VERIFY_TIME_RE.sub("<time>", text)
+    text = _VERIFY_HEAD_SHA_RE.sub("head=<sha>", text)
+    text = _VERIFY_ACTIONS_URL_RE.sub("actions/runs/<id>", text)
+    text = _VERIFY_ACTIONS_RUN_HEADER_RE.sub("github actions run <id>", text)
+    text = _VERIFY_TMP_PATH_RE.sub("<tmp>", text)
+    text = _VERIFY_PYTEST_TMP_RE.sub("<pytest-tmp>", text)
+    text = _VERIFY_HEX_ADDR_RE.sub("<addr>", text)
+    text = _VERIFY_DURATION_RE.sub("<dur>", text)
+    normalized = re.sub(r"\s+", " ", text).strip().lower()
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 class WorkflowEngine:
@@ -504,6 +569,7 @@ class WorkflowEngine:
         frozen_ledger: list[ReviewFinding] = []
         round_blocking_counts: list[int] = []
         round_fingerprints: list[set[str]] = []
+        last_verify_failure_fingerprint: str | None = None
         while True:
             # Invariant check: ensure active Spec contract frontmatter was not mutated mid-run
             self._enforce_spec_immutability(spec, original_spec_raw)
@@ -734,6 +800,16 @@ class WorkflowEngine:
                 and refreshed_pr.checks_status != CheckStatus.FAILED
                 and refreshed_pr.mergeable
             )
+            remote_ci_log = (
+                self._fetch_remote_ci_log(refreshed_pr, fallback_head_sha=head_sha)
+                if not verify_ok
+                else ""
+            )
+            failure_log = (
+                _format_verify_failure(cmd_res, refreshed_pr, remote_ci_log=remote_ci_log)
+                if not verify_ok
+                else ""
+            )
             checks_val = refreshed_pr.checks_status.value
             verify_summary = (
                 f"Verification passed ({verify_cmd}) and host checks {checks_val}"
@@ -746,7 +822,9 @@ class WorkflowEngine:
                         "status": StepStatus.PASSED if verify_ok else StepStatus.FAILED,
                         "summary": verify_summary,
                         "duration_ms": cmd_res.duration_ms,
-                        "output_excerpt": _excerpt(cmd_res.combined_output),
+                        "output_excerpt": _excerpt(
+                            failure_log if not verify_ok else cmd_res.combined_output
+                        ),
                         "finished_at": utc_now_iso(),
                     }
                 )
@@ -773,7 +851,25 @@ class WorkflowEngine:
                 )
 
             if not verify_ok:
-                failure_log = cmd_res.combined_output or refreshed_pr.checks_summary
+                verify_fingerprint = _normalize_verify_failure_fingerprint(failure_log)
+                if (
+                    verify_fingerprint
+                    and last_verify_failure_fingerprint is not None
+                    and verify_fingerprint == last_verify_failure_fingerprint
+                ):
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            "Verify stagnation guard tripped: identical verification/CI failure "
+                            f"repeated across consecutive rounds (round {round_num}, "
+                            f"fingerprint={verify_fingerprint[:12]})."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                last_verify_failure_fingerprint = verify_fingerprint or None
+
                 if round_num >= self.config.max_autofix_rounds:
                     return self._pause_needs_human(
                         spec=spec,
@@ -786,6 +882,7 @@ class WorkflowEngine:
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
                     )
                 round_num += 1
+                before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 run, ok = self._execute_autofix_round(
                     spec=spec,
                     run=run,
@@ -799,6 +896,18 @@ class WorkflowEngine:
                 )
                 if not ok:
                     return run
+                after_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+                if after_verify_autofix_snapshot == before_verify_autofix_snapshot:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
+                            f"zero worktree changes after verification failure ({verify_cmd})."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
                 continue
 
             # All checks & independent review green -> check protected / CI checks gate
@@ -958,6 +1067,7 @@ class WorkflowEngine:
         frozen_ledger: list[ReviewFinding] = []
         round_blocking_counts: list[int] = []
         round_fingerprints: list[set[str]] = []
+        last_verify_failure_fingerprint: str | None = None
         while True:
             self._enforce_spec_immutability(spec, original_spec_raw)
 
@@ -1279,6 +1389,16 @@ class WorkflowEngine:
                 and refreshed_pr.checks_status != CheckStatus.FAILED
                 and refreshed_pr.mergeable
             )
+            remote_ci_log = (
+                self._fetch_remote_ci_log(refreshed_pr, fallback_head_sha=head_sha)
+                if not verify_ok
+                else ""
+            )
+            failure_log = (
+                _format_verify_failure(cmd_res, refreshed_pr, remote_ci_log=remote_ci_log)
+                if not verify_ok
+                else ""
+            )
             checks_val = refreshed_pr.checks_status.value
             verify_summary = (
                 f"Promotion verification passed ({verify_cmd}) and host checks {checks_val}"
@@ -1291,7 +1411,9 @@ class WorkflowEngine:
                         "status": StepStatus.PASSED if verify_ok else StepStatus.FAILED,
                         "summary": verify_summary,
                         "duration_ms": cmd_res.duration_ms,
-                        "output_excerpt": _excerpt(cmd_res.combined_output),
+                        "output_excerpt": _excerpt(
+                            failure_log if not verify_ok else cmd_res.combined_output
+                        ),
                         "finished_at": utc_now_iso(),
                     }
                 )
@@ -1318,7 +1440,25 @@ class WorkflowEngine:
                 )
 
             if not verify_ok:
-                failure_log = cmd_res.combined_output or refreshed_pr.checks_summary
+                verify_fingerprint = _normalize_verify_failure_fingerprint(failure_log)
+                if (
+                    verify_fingerprint
+                    and last_verify_failure_fingerprint is not None
+                    and verify_fingerprint == last_verify_failure_fingerprint
+                ):
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            "Promotion verify stagnation guard tripped: identical "
+                            f"verification/CI failure repeated across consecutive rounds "
+                            f"(round {round_num}, fingerprint={verify_fingerprint[:12]})."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
+                last_verify_failure_fingerprint = verify_fingerprint or None
+
                 if not self.config.promotion_autofix or round_num >= max_rounds:
                     return self._pause_needs_human(
                         spec=spec,
@@ -1332,6 +1472,7 @@ class WorkflowEngine:
                     )
                 round_num += 1
                 run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
+                before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 run, ok = self._execute_autofix_round(
                     spec=envelope_spec,
                     run=run,
@@ -1346,6 +1487,19 @@ class WorkflowEngine:
                 )
                 if not ok:
                     return run
+                after_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+                if after_verify_autofix_snapshot == before_verify_autofix_snapshot:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=(
+                            f"Promotion verify stagnation guard tripped: Auto-Fix round "
+                            f"{round_num} made zero worktree changes after verification "
+                            f"failure ({verify_cmd})."
+                        ),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    )
                 continue
 
             # Green -> enforce Gate #4 on protected branches (or checks on unprotected)
@@ -1461,6 +1615,22 @@ class WorkflowEngine:
     # ------------------------------------------------------------------
     # Internal State Transition Helpers
     # ------------------------------------------------------------------
+
+    def _fetch_remote_ci_log(self, pr: PullRequestInfo, *, fallback_head_sha: str) -> str:
+        """Defensively fetch bounded failed CI logs when host checks failed."""
+        if pr.checks_status != CheckStatus.FAILED:
+            return ""
+        getter = getattr(self.host, "get_failed_checks_log", None)
+        if not callable(getter):
+            return ""
+        try:
+            result = getter(
+                pr_number=pr.number,
+                head_sha=pr.head_sha or fallback_head_sha,
+            )
+        except Exception:
+            return ""
+        return result if isinstance(result, str) else ""
 
     def _is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
         if not pr.mergeable:

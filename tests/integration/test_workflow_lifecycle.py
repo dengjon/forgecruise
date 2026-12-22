@@ -10,10 +10,15 @@ from forgecruise.engine import WorkflowEngine
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    CheckStatus,
+    CodingRequest,
+    CodingResult,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
+    Lesson,
     NeedsHumanGate,
+    PullRequestInfo,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
@@ -22,6 +27,7 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
     StepKind,
+    StepStatus,
 )
 from forgecruise.runners.codex import RunnerExecutionError
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
@@ -1191,3 +1197,256 @@ def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_
     for req in runner.review_calls:
         assert not hasattr(req, "lessons")
         assert not hasattr(req, "session_ref")
+
+
+def test_remote_ci_failure_with_passing_local_verify_forwards_logs_to_autofix_and_step(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/remote-ci-logs")
+
+    class _RemoteCIFailOnceHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.pr_views = 0
+            self.log_calls: list[tuple[int, str]] = []
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            self.pr_views += 1
+            if self.pr_views == 1:
+                return pr.model_copy(
+                    update={
+                        "checks_status": CheckStatus.FAILED,
+                        "checks_summary": (
+                            "Failed checks: Backend, Web Console & Repository Hygiene"
+                        ),
+                    }
+                )
+            return pr.model_copy(
+                update={
+                    "checks_status": CheckStatus.PASSED,
+                    "checks_summary": "1 check(s) green",
+                }
+            )
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            _ = max_bytes
+            self.log_calls.append((pr_number, head_sha))
+            return (
+                "[GitHub Actions run 4242 failed log]\n"
+                "FAILED tests/test_ci.py::test_git_256 - exit status 128\n"
+                "##[error]Process completed with exit code 1."
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"default_verify_cmd": "python3 -c \"print('137 passed in 1.23s')\""}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RemoteCIFailOnceHost(temp_repo, runtime_store)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/feature.py": "VAL = 1\n"},
+                autofix_files_by_round={1: {"app/feature.py": "VAL = 2\n"}},
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-ci-surface",
+        title="Surface remote CI failure logs even when local verify passes",
+        target_branch="feat/remote-ci-logs",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert runs[0].autofix_round == 1
+    assert len(host.log_calls) == 1
+
+    # Verify step 0 excerpt carries remote CI failure details instead of passing local stdout
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    failed_verify_steps = [
+        s for s in detail.steps if s.kind == StepKind.VERIFY and s.status == StepStatus.FAILED
+    ]
+    assert len(failed_verify_steps) == 1
+    excerpt = failed_verify_steps[0].output_excerpt
+    assert "[Remote CI checks failed" in excerpt
+    assert "Failed checks: Backend, Web Console & Repository Hygiene" in excerpt
+    assert "FAILED tests/test_ci.py::test_git_256" in excerpt
+    assert "137 passed" not in excerpt
+
+    # Auto-Fix round 1 received remote CI failure summary + log in verify_failure_output
+    autofix_reqs = [req for req, _ in runner.coding_calls if req.is_autofix]
+    assert len(autofix_reqs) == 1
+    assert "[Remote CI checks failed" in autofix_reqs[0].verify_failure_output
+    assert "FAILED tests/test_ci.py::test_git_256" in autofix_reqs[0].verify_failure_output
+    assert "137 passed" not in autofix_reqs[0].verify_failure_output
+
+
+def test_verify_autofix_zero_worktree_changes_trips_gate3_immediately(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/verify-zero-diff")
+
+    class _NoOpVerifyAutofixRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            if request.is_autofix:
+                self.coding_calls.append((request, list(lessons)))
+                return CodingResult(
+                    summary="No changes made during autofix",
+                    output_log="Could not reproduce locally",
+                    duration_ms=25,
+                )
+            return super().run_coding(request, lessons)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_autofix_rounds": 3,
+            "default_verify_cmd": "python3 -c \"import sys; print('FAILED test_a'); sys.exit(1)\"",
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = _NoOpVerifyAutofixRunner(
+        {"FIX-001": MockScenario(initial_files={"app/mod.py": "X = 1\n"})}
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="zero-diff-autofix",
+        title="Zero-diff verify autofix must trip Gate 3 immediately",
+        target_branch="feat/verify-zero-diff",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert run.autofix_round == 1
+    assert "zero worktree changes" in run.status_reason.lower()
+    # Initial coding + 1 autofix only (never burned rounds 2 or 3)
+    assert len(runner.coding_calls) == 2
+
+
+def test_identical_repeated_verify_ci_failure_trips_gate3_early(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/verify-repeat-fp")
+
+    class _AlwaysFailingRemoteCIHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.calls = 0
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            return pr.model_copy(
+                update={
+                    "checks_status": CheckStatus.FAILED,
+                    "checks_summary": "Failed checks: verify",
+                }
+            )
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            _ = (pr_number, head_sha, max_bytes)
+            self.calls += 1
+            # Volatile timestamp, run ID, duration, and tmp path differ each round,
+            # while the underlying failure is identical.
+            return (
+                f"[GitHub Actions run {5000 + self.calls} failed log]\n"
+                f"2026-12-22T12:0{self.calls}:00.123456Z "
+                f"FAILED tests/test_stable.py::test_invariant in {self.calls}.42s "
+                f"(/tmp/pytest-of-ci/pytest-{self.calls}/test_invariant0)\n"
+                "AssertionError: mismatch"
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_autofix_rounds": 3,
+            "default_verify_cmd": "python3 -c \"print('local ok')\"",
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _AlwaysFailingRemoteCIHost(temp_repo, runtime_store)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/mod.py": "V = 0\n"},
+                autofix_files_by_round={
+                    1: {"app/mod.py": "V = 1\n"},
+                    2: {"app/mod.py": "V = 2\n"},
+                    3: {"app/mod.py": "V = 3\n"},
+                },
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="repeat-verify-fp",
+        title="Repeated identical verify/CI failure trips Gate 3 early",
+        target_branch="feat/verify-repeat-fp",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    # Trips at round 1 (after round 0 and round 1 produced identical failure fingerprint)
+    assert run.autofix_round == 1
+    assert "identical verification/ci failure repeated" in run.status_reason.lower()
+    # Initial coding + 1 autofix round only (rounds 2 and 3 avoided)
+    assert len(runner.coding_calls) == 2
