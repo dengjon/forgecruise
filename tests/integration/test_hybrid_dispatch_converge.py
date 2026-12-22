@@ -1037,3 +1037,178 @@ def test_checkout_existing_branch_prefers_origin_ref_when_sandbox_fetch_fails(
         assert (wt / "app.txt").read_text(encoding="utf-8") == "v2-fresh-origin\n"
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_same_host_dispatch_then_converge_under_handoff_mode_none(
+    tmp_path: Path,
+) -> None:
+    """Under handoff_mode=none, same-host DISPATCH runs are picked up by converge and all."""
+    repo = tmp_path / "solo-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Solo")
+    _git(repo, "config", "user.email", "solo@forgecruise.local")
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
+        encoding="utf-8",
+    )
+    (repo / "app").mkdir()
+    (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hello {name}"\n',
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_service.py").write_text(
+        "from app.service import greet\n\n\n"
+        "def test_greet() -> None:\n"
+        "    assert greet('world') == 'hello world'\n",
+        encoding="utf-8",
+    )
+    (repo / ".gitignore").write_text(".forgecruise/state/\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "chore: seed solo repo")
+    _git(repo, "branch", "feat/integration")
+
+    active_lesson = Lesson(
+        id="LES-001",
+        title="Export marker cleanly",
+        status=LessonStatus.ACTIVE,
+        cue="Editing app/",
+        guidance="Keep app/ modules clean.",
+    )
+
+    # Case 1: `pr_creation_mode=local_bot` -> `role=dispatch` followed by `role=converge`
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    store = RuntimeStore(tmp_path / "runtime-local.db")
+    try:
+        cfg_local = ProjectConfig(
+            project_name="solo-app",
+            default_branch="main",
+            default_verify_cmd="pytest -q",
+            worker_role=WorkerRole.ALL,
+            handoff_mode=HandoffMode.NONE,
+            pr_creation_mode=PrCreationMode.LOCAL_BOT,
+            host_id="solo-host",
+        )
+        sandbox = GitWorktreeSandbox(
+            repo,
+            protected_paths=cfg_local.protected_paths,
+            worktrees_root=tmp_path / "wt-local",
+        )
+        host = LocalGitAdapter(repo, store, push_branch=False)
+
+        class TimedRunner:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                assert [les.id for les in lessons] == ["LES-001"]
+                (request.worktree_path / "app" / f"{request.spec.slug}.py").write_text(
+                    "VALUE = 1\n", encoding="utf-8"
+                )
+                return CodingResult(
+                    summary="wrote module",
+                    duration_ms=250,
+                    session_ref="solo-sess-1",
+                )
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                _ = request
+                return ReviewResult(summary="clean review", findings=[], duration_ms=20)
+
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg_local,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=TimedRunner(),
+            host=host,
+            lesson_provider=lambda _spec: [active_lesson],
+            project_id="solo-app",
+        )
+
+        spec_local = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="local_bot_mod",
+            title="Same-host local_bot dispatch then converge",
+            target_branch="feat/integration",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec_local.id)
+
+        dispatched = engine.tick(spec_id=spec_local.id, worker_role=WorkerRole.DISPATCH)
+        assert len(dispatched) == 1
+        assert dispatched[0].stage == RunStage.DISPATCH
+        assert dispatched[0].phase == RunPhase.IN_REVIEW
+        assert dispatched[0].finished_at is not None
+        assert dispatched[0].pr_number == 1
+
+        # Re-ticking Dispatch does not re-dispatch; Converge & All both see it as converge work
+        assert engine.tick(spec_id=spec_local.id, worker_role=WorkerRole.DISPATCH) == []
+        for role in (WorkerRole.CONVERGE, WorkerRole.ALL):
+            pending = engine.inspect_pending_work(spec_id=spec_local.id, worker_role=role)
+            assert len(pending) == 1
+            assert pending[0]["action"] == "converge"
+            assert pending[0]["pr_number"] == 1
+            assert pending[0]["head_sha"] == dispatched[0].head_sha
+
+        converged = engine.tick(spec_id=spec_local.id, worker_role=WorkerRole.CONVERGE)
+        assert len(converged) == 1
+        assert converged[0].stage == RunStage.CONVERGE
+        assert converged[0].phase == RunPhase.MERGED
+        assert converged[0].coding_ms == 250
+        assert "LES-001" in converged[0].lessons_used
+        assert converged[0].coding_session_ref == "solo-sess-1"
+        assert spec_store.get_spec(spec_local.id).archived is True
+        # Subsequent tick is idempotent
+        assert engine.tick(spec_id=spec_local.id, worker_role=WorkerRole.CONVERGE) == []
+
+        # Case 2: `pr_creation_mode=shared_bot` (no PR yet!) -> `role=dispatch` then `role=all`
+        cfg_shared = cfg_local.model_copy(update={"pr_creation_mode": PrCreationMode.SHARED_BOT})
+        engine_shared = WorkflowEngine(
+            repo_root=repo,
+            config=cfg_shared,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=TimedRunner(),
+            host=host,
+            lesson_provider=lambda _spec: [active_lesson],
+            project_id="solo-app",
+        )
+        spec_shared = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="shared_bot_mod",
+            title="Same-host shared_bot dispatch then all",
+            target_branch="feat/integration",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec_shared.id)
+
+        dispatched_shared = engine_shared.tick(
+            spec_id=spec_shared.id, worker_role=WorkerRole.DISPATCH
+        )
+        assert len(dispatched_shared) == 1
+        assert dispatched_shared[0].stage == RunStage.DISPATCH
+        assert dispatched_shared[0].phase == RunPhase.IN_REVIEW
+        assert dispatched_shared[0].finished_at is not None
+        assert dispatched_shared[0].pr_number is None
+
+        pending_all = engine_shared.inspect_pending_work(
+            spec_id=spec_shared.id, worker_role=WorkerRole.ALL
+        )
+        assert len(pending_all) == 1
+        assert pending_all[0]["action"] == "converge"
+        assert pending_all[0]["pr_number"] is None
+        assert pending_all[0]["head_sha"] == dispatched_shared[0].head_sha
+
+        converged_all = engine_shared.tick(spec_id=spec_shared.id, worker_role=WorkerRole.ALL)
+        assert len(converged_all) == 1
+        assert converged_all[0].stage == RunStage.CONVERGE
+        assert converged_all[0].phase == RunPhase.MERGED
+        assert converged_all[0].pr_number == 2
+        assert converged_all[0].coding_ms == 250
+        assert "LES-001" in converged_all[0].lessons_used
+        assert spec_store.get_spec(spec_shared.id).archived is True
+    finally:
+        store.close()

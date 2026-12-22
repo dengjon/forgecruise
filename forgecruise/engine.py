@@ -2754,7 +2754,62 @@ class WorkflowEngine:
                 (spec, env, None, f"Handoff ready_for_converge from {env.executor_host}.")
             )
 
-        # 2. Open PRs whose `head_sha` advanced after a circuit breaker / `needs_human`
+        # 2. Same-host completed `RunStage.DISPATCH` runs when `handoff_mode != git_state`
+        if self.config.handoff_mode != HandoffMode.GIT_STATE:
+            for spec in specs:
+                if spec.id in chosen or spec.is_promotion:
+                    continue
+                if not self._matches_scope(spec, target_spec_id, effective_owner):
+                    continue
+                if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                    continue
+                latest = self.store.get_latest_run_for_spec(spec.id)
+                if (
+                    latest is None
+                    or latest.stage != RunStage.DISPATCH
+                    or latest.phase != RunPhase.IN_REVIEW
+                    or latest.finished_at is None
+                ):
+                    continue
+                pr = self._safe_get_pr(latest.branch_name, latest.pr_number)
+                pr_meta = parse_pr_metadata(pr.body) if pr is not None else None
+                local_env = HandoffEnvelope(
+                    project_id=self.project_id,
+                    spec_id=spec.id,
+                    spec_sha=pr_meta.spec_sha if pr_meta else "",
+                    owner=spec.owner,
+                    executor_host=latest.executor_host or self.config.resolved_host_id(),
+                    stage=HandoffStage.HANDOFF,
+                    state=HandoffState.READY_FOR_CONVERGE,
+                    branch_name=latest.branch_name,
+                    pr_number=pr.number if pr is not None else latest.pr_number,
+                    pr_url=pr.url if pr is not None else latest.pr_url,
+                    head_sha=(pr.head_sha if pr and pr.head_sha else None) or latest.head_sha,
+                    reviewed_head_sha=latest.head_sha,
+                    review_profile=pr_meta.review_profile if pr_meta else None,
+                    verify_profile=pr_meta.verify_profile if pr_meta else None,
+                    dispatch_rounds=latest.autofix_round,
+                    coding_ms=latest.coding_ms,
+                    local_review_ms=latest.review_ms,
+                    lessons_used=list(latest.lessons_used),
+                    ade_provider=latest.ade_provider,
+                    ade_workspace_ref=latest.ade_workspace_ref,
+                    ade_session_ref=latest.coding_session_ref,
+                )
+                chosen.add(spec.id)
+                candidates.append(
+                    (
+                        spec,
+                        local_env,
+                        pr,
+                        (
+                            f"Same-host Dispatch run {latest.id} ready for Converge "
+                            f"at {(local_env.head_sha or '')[:8]}."
+                        ),
+                    )
+                )
+
+        # 3. Open PRs whose `head_sha` advanced after a circuit breaker / `needs_human`
         try:
             open_prs = self.host.list_open_pull_requests(branch_prefix="fc/")
         except Exception:
