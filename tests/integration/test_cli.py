@@ -492,3 +492,189 @@ def test_cli_spec_new_and_list_owner_routing_and_scoped_id(
     assert "local" in list_table.stdout
     assert "FEAT-ALICE-009" in list_table.stdout
     assert "PERF-DS-001" not in list_table.stdout
+
+
+def test_cli_integration_branch_retarget_promote_list_and_show(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    from forgecruise.config import runtime_db_path
+    from forgecruise.models import RunPhase, RunRecord
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "promo-cli-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    # 1. `spec new --base-branch` persists base_branch
+    s1_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "feat",
+            "collab-foundation",
+            "--target-branch",
+            "feat/collab",
+            "--base-branch",
+            "main",
+            "--no-spec-review",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert s1_res.exit_code == 0, s1_res.stdout
+    s1_data = json.loads(s1_res.stdout)
+    assert s1_data["target_branch"] == "feat/collab"
+    assert s1_data["base_branch"] == "main"
+    s1_id = s1_data["id"]
+
+    # 2. Create two main specs (s3 depends on s2) and retarget them onto feat/collab
+    s2_res = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "collab-step-a", *p_args, "--json"],
+    )
+    s2_id = json.loads(s2_res.stdout)["id"]
+    s3_res = cli_runner.invoke(
+        app,
+        ["spec", "new", "fix", "collab-step-b", "--depends-on", s2_id, *p_args, "--json"],
+    )
+    s3_id = json.loads(s3_res.stdout)["id"]
+
+    # Retargeting only s2 fails atomically (s3 still on main depends on s2)
+    bad_retarget = cli_runner.invoke(
+        app,
+        ["spec", "retarget", s2_id, "--target-branch", "feat/collab", *p_args, "--json"],
+    )
+    assert bad_retarget.exit_code == 1
+    assert "incompatible branch lineage" in json.loads(bad_retarget.stdout)["error"]
+
+    # Retargeting both s2 and s3 together succeeds
+    ok_retarget = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "retarget",
+            s2_id,
+            s3_id,
+            "--target-branch",
+            "feat/collab",
+            "--base-branch",
+            "main",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert ok_retarget.exit_code == 0, ok_retarget.stdout
+    retargeted = json.loads(ok_retarget.stdout)
+    assert [item["id"] for item in retargeted] == [s2_id, s3_id]
+    assert all(item["target_branch"] == "feat/collab" for item in retargeted)
+
+    # 3. Runtime SQLite guard blocks retarget when an active transient run or PR exists
+    s_blocked_run = json.loads(
+        cli_runner.invoke(app, ["spec", "new", "fix", "running-spec", *p_args, "--json"]).stdout
+    )["id"]
+    s_blocked_pr = json.loads(
+        cli_runner.invoke(app, ["spec", "new", "fix", "pr-spec", *p_args, "--json"]).stdout
+    )["id"]
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=s_blocked_run,
+                phase=RunPhase.CODING,
+                branch_name=f"fc/{s_blocked_run}-running",
+                target_branch="main",
+            )
+        )
+        store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=s_blocked_pr,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{s_blocked_pr}-pr",
+                target_branch="main",
+                pr_number=7,
+                pr_url="local://pr/7",
+            )
+        )
+
+    blocked_run_res = cli_runner.invoke(
+        app,
+        ["spec", "retarget", s_blocked_run, "--target-branch", "feat/collab", *p_args, "--json"],
+    )
+    assert blocked_run_res.exit_code == 1
+    assert "active run" in json.loads(blocked_run_res.stdout)["error"]
+
+    blocked_pr_res = cli_runner.invoke(
+        app,
+        ["spec", "retarget", s_blocked_pr, "--target-branch", "feat/collab", *p_args, "--json"],
+    )
+    assert blocked_pr_res.exit_code == 1
+    assert "PR #7" in json.loads(blocked_pr_res.stdout)["error"]
+
+    # 4. `spec promote <branch> --into main --ready` creates Promotion Spec and passes `spec check`
+    promote_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "promote",
+            "feat/collab",
+            "--into",
+            "main",
+            "--merge-strategy",
+            "merge",
+            "--base-sync",
+            "merge_base",
+            "--verify-cmd",
+            "pytest -q",
+            "--ready",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert promote_res.exit_code == 0, promote_res.stdout
+    promo_data = json.loads(promote_res.stdout)
+    promo_id = promo_data["id"]
+    assert promo_id == "PROMOTE-001"
+    assert promo_data["promote_from"] == "feat/collab"
+    assert promo_data["target_branch"] == "main"
+    assert promo_data["status"] == "ready"
+    assert promo_data["merge_strategy"] == "merge"
+    assert promo_data["base_sync_strategy"] == "merge_base"
+    assert promo_data["verify_cmd"] == "pytest -q"
+    assert promo_data["depends_on"] == sorted([s1_id, s2_id, s3_id])
+
+    check_res = cli_runner.invoke(app, ["spec", "check", promo_id, *p_args, "--json"])
+    assert check_res.exit_code == 0, check_res.stdout
+    assert json.loads(check_res.stdout)["ok"] is True
+
+    # 5. `spec list --target-branch feat/collab` includes children and Promotion Spec
+    list_json = cli_runner.invoke(
+        app, ["spec", "list", "--target-branch", "feat/collab", *p_args, "--json"]
+    )
+    assert list_json.exit_code == 0, list_json.stdout
+    listed_ids = {item["id"] for item in json.loads(list_json.stdout)}
+    assert listed_ids == {s1_id, s2_id, s3_id, promo_id}
+
+    list_table = cli_runner.invoke(
+        app,
+        ["spec", "list", "--target-branch", "feat/collab", *p_args],
+        env={"COLUMNS": "160"},
+    )
+    assert list_table.exit_code == 0, list_table.stdout
+    assert "PROMOTE-001" in list_table.stdout
+    assert "feat/collab" in list_table.stdout
+    assert "0/3" in list_table.stdout
+
+    # 6. `spec show` renders Promotion details on Promotion Spec and promotion_spec_id on child
+    show_promo = cli_runner.invoke(app, ["spec", "show", promo_id, *p_args], env={"COLUMNS": "160"})
+    assert show_promo.exit_code == 0, show_promo.stdout
+    assert "feat/collab" in show_promo.stdout
+    assert "0/3 merged" in show_promo.stdout
+    assert "Merge Strategy: merge" in show_promo.stdout
+
+    show_child = cli_runner.invoke(app, ["spec", "show", s1_id, *p_args], env={"COLUMNS": "160"})
+    assert show_child.exit_code == 0, show_child.stdout
+    assert "Base Branch: `main`" in show_child.stdout
+    assert "Promotion Spec: PROMOTE-001" in show_child.stdout

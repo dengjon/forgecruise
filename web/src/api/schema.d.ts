@@ -556,6 +556,18 @@ export interface components {
              * @default
              */
             body_markdown: string;
+            /** Branch Member Ids */
+            branch_member_ids?: string[];
+            /**
+             * Branch Merged Count
+             * @default 0
+             */
+            branch_merged_count: number;
+            /**
+             * Branch Total Count
+             * @default 0
+             */
+            branch_total_count: number;
             /** Dependents */
             dependents?: string[];
             /** Depends On */
@@ -581,18 +593,27 @@ export interface components {
             integration_review: boolean;
             /** @default feat */
             kind: components["schemas"]["SpecKind"];
+            /**
+             * Landed On Default Branch
+             * @default false
+             */
+            landed_on_default_branch: boolean;
             /** Latest Run Id */
             latest_run_id?: string | null;
             latest_run_phase?: components["schemas"]["RunPhase"] | null;
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
             /** Owner */
             owner?: string | null;
+            /** Pending Branch Specs */
+            pending_branch_specs?: string[];
             /** Pr Number */
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
             /** Promote From */
             promote_from?: string | null;
+            /** Promotion Spec Id */
+            promotion_spec_id?: string | null;
             /** Reviewers */
             reviewers?: string[];
             /**
@@ -953,6 +974,8 @@ export interface operations {
             query?: {
                 /** @description Optional Spec owner filter */
                 owner?: string | null;
+                /** @description Optional target_branch or promote_from branch filter */
+                target_branch?: string | null;
             };
             header?: never;
             path?: never;

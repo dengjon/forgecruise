@@ -367,6 +367,12 @@ class SpecView(SpecContract):
     autofix_round: int = 0
     pr_number: int | None = None
     pr_url: str | None = None
+    branch_member_ids: list[str] = Field(default_factory=list)
+    branch_merged_count: int = 0
+    branch_total_count: int = 0
+    pending_branch_specs: list[str] = Field(default_factory=list)
+    promotion_spec_id: str | None = None
+    landed_on_default_branch: bool = False
 
 
 class PathBoundaryCheck(BaseModel):

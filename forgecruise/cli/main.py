@@ -73,7 +73,14 @@ from forgecruise.hosts.github import (
     decode_private_key_material,
 )
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import DispatchMode, LessonStatus, SpecKind
+from forgecruise.models import (
+    BaseSyncStrategy,
+    DispatchMode,
+    LessonStatus,
+    MergeStrategy,
+    SpecKind,
+    SpecStatus,
+)
 from forgecruise.ports import AgentRunner, GitHostAdapter
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
@@ -1200,6 +1207,13 @@ def cmd_spec_list(
         str | None,
         typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
     ] = None,
+    target_branch: Annotated[
+        str | None,
+        typer.Option(
+            "--target-branch",
+            help="Filter specs by target_branch (or promote_from for Promotion Specs).",
+        ),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     json_mode: JsonOpt = False,
@@ -1209,7 +1223,11 @@ def cmd_spec_list(
     specs = spec_store.list_specs(include_archived=True)
     with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(specs)
-        views = store.build_spec_views(specs, cli_project_flag=ctx.cli_project_flag)
+        views = store.build_spec_views(
+            specs,
+            cli_project_flag=ctx.cli_project_flag,
+            default_branch=ctx.config.default_branch,
+        )
 
     if owner is not None and owner.strip():
         raw_owner = owner.strip()
@@ -1231,6 +1249,14 @@ def cmd_spec_list(
             if view.owner is not None and view.owner.strip().lower() == target_owner
         ]
 
+    if target_branch is not None and target_branch.strip():
+        branch_name = target_branch.strip()
+        views = [
+            view
+            for view in views
+            if view.target_branch == branch_name or view.promote_from == branch_name
+        ]
+
     if json_mode:
         _emit_json([view.model_dump(mode="json") for view in views])
         return
@@ -1245,13 +1271,20 @@ def cmd_spec_list(
     table.add_column("Gate")
     table.add_column("Title")
     for view in views:
+        if view.promote_from:
+            target_display = (
+                f"promote:{view.promote_from} -> {view.target_branch} "
+                f"({view.branch_merged_count}/{view.branch_total_count})"
+            )
+        else:
+            target_display = view.target_branch
         table.add_row(
             view.id,
             view.kind.value,
             view.status.value,
             view.owner or "-",
             view.dispatch_mode.value,
-            view.target_branch,
+            target_display,
             view.active_gate.value if view.active_gate else "-",
             view.title,
         )
@@ -1277,7 +1310,12 @@ def cmd_spec_show(
     with RuntimeStore(ctx.runtime_db) as store:
         store.sync_specs(specs)
         views = {
-            v.id: v for v in store.build_spec_views(specs, cli_project_flag=ctx.cli_project_flag)
+            v.id: v
+            for v in store.build_spec_views(
+                specs,
+                cli_project_flag=ctx.cli_project_flag,
+                default_branch=ctx.config.default_branch,
+            )
         }
     view = views[target.id]
 
@@ -1291,6 +1329,30 @@ def cmd_spec_show(
         f"Owner: {view.owner or '-'} | Dispatch: {view.dispatch_mode.value} | "
         f"Target: `{view.target_branch}` | File: `{view.file_path}`"
     )
+    if view.promote_from:
+        promo_parts = [
+            f"Promote: `{view.promote_from}` -> `{view.target_branch}`",
+            f"Progress: {view.branch_merged_count}/{view.branch_total_count} merged",
+        ]
+        if view.merge_strategy:
+            promo_parts.append(f"Merge Strategy: {view.merge_strategy.value}")
+        console.print(" | ".join(promo_parts))
+        if view.branch_member_ids:
+            console.print(f"Members: {', '.join(view.branch_member_ids)}")
+        if view.pending_branch_specs:
+            console.print(f"Pending Branch Specs: {', '.join(view.pending_branch_specs)}")
+    else:
+        meta_parts: list[str] = []
+        if view.base_branch:
+            meta_parts.append(f"Base Branch: `{view.base_branch}`")
+        if view.merge_strategy:
+            meta_parts.append(f"Merge Strategy: {view.merge_strategy.value}")
+        if view.promotion_spec_id:
+            meta_parts.append(f"Promotion Spec: {view.promotion_spec_id}")
+        if view.status == SpecStatus.MERGED and not view.landed_on_default_branch:
+            meta_parts.append("Pending promotion")
+        if meta_parts:
+            console.print(" | ".join(meta_parts))
     if view.reviewers:
         console.print(f"Reviewers: {', '.join(view.reviewers)}")
     if view.active_gate:
@@ -1306,6 +1368,13 @@ def cmd_spec_new(
     slug: str,
     title: Annotated[str | None, typer.Option("--title")] = None,
     target_branch: Annotated[str | None, typer.Option("--target-branch")] = None,
+    base_branch: Annotated[
+        str | None,
+        typer.Option(
+            "--base-branch",
+            help="Base branch to provision target_branch from when starting an integration branch.",
+        ),
+    ] = None,
     depends_on: Annotated[list[str] | None, typer.Option("--depends-on")] = None,
     allowed_path: Annotated[list[str] | None, typer.Option("--allowed-path")] = None,
     spec_review: Annotated[bool | None, typer.Option("--spec-review/--no-spec-review")] = None,
@@ -1345,6 +1414,7 @@ def cmd_spec_new(
             slug=slug,
             title=title,
             target_branch=target_branch or ctx.config.default_branch,
+            base_branch=base_branch,
             spec_id=spec_id,
             spec_id_strategy=ctx.config.spec_id_strategy,
             owner=resolved_owner,
@@ -1368,6 +1438,187 @@ def cmd_spec_new(
         _emit_json(created.model_dump(mode="json"))
     else:
         console.print(f"[green]Created[/green] [bold]{created.id}[/bold] at `{created.file_path}`")
+
+
+@spec_app.command("retarget")
+def cmd_spec_retarget(
+    spec_ids: Annotated[
+        list[str],
+        typer.Argument(help="One or more Spec IDs to retarget onto `--target-branch`."),
+    ],
+    target_branch: Annotated[
+        str,
+        typer.Option("--target-branch", help="Destination target branch for the selected Specs."),
+    ],
+    base_branch: Annotated[
+        str | None,
+        typer.Option(
+            "--base-branch",
+            help="Optional base branch used to provision `--target-branch`.",
+        ),
+    ] = None,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Atomically retarget mutable pre-execution Specs onto a shared development branch."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    normalized_ids = list(dict.fromkeys(sid.strip().upper() for sid in spec_ids if sid.strip()))
+    if not normalized_ids:
+        _fail("Provide at least one Spec ID to retarget.", json_mode=json_mode, exit_code=1)
+        return
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        for sid in normalized_ids:
+            for run in store.list_runs(spec_id=sid):
+                if run.phase.is_transient:
+                    _fail(
+                        f"Cannot retarget {sid}: active run {run.id} is in phase "
+                        f"{run.phase.value!r}.",
+                        json_mode=json_mode,
+                        exit_code=1,
+                    )
+                    return
+                if run.pr_number is not None:
+                    _fail(
+                        f"Cannot retarget {sid}: run {run.id} already has PR #{run.pr_number}.",
+                        json_mode=json_mode,
+                        exit_code=1,
+                    )
+                    return
+
+        try:
+            updated = spec_store.retarget_specs(
+                normalized_ids,
+                target_branch=target_branch,
+                base_branch=base_branch,
+            )
+        except (SpecNotFoundError, SpecValidationError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        for spec in updated:
+            store.append_event(
+                "spec.updated",
+                f"Retargeted {spec.id} to target_branch={spec.target_branch!r}.",
+                spec_id=spec.id,
+                payload={
+                    "target_branch": spec.target_branch,
+                    "base_branch": spec.base_branch,
+                },
+            )
+
+    if json_mode:
+        _emit_json([spec.model_dump(mode="json") for spec in updated])
+    else:
+        for spec in updated:
+            base_note = f" (base: `{spec.base_branch}`)" if spec.base_branch else ""
+            console.print(
+                f"[green]Retargeted[/green] [bold]{spec.id}[/bold] -> "
+                f"`{spec.target_branch}`{base_note}"
+            )
+
+
+@spec_app.command("promote")
+def cmd_spec_promote(
+    source_branch: Annotated[
+        str,
+        typer.Argument(help="Integration branch to promote (`promote_from`)."),
+    ],
+    into: Annotated[
+        str,
+        typer.Option("--into", help="Destination target branch to promote into."),
+    ],
+    title: Annotated[str | None, typer.Option("--title")] = None,
+    slug: Annotated[str | None, typer.Option("--slug")] = None,
+    kind: Annotated[SpecKind, typer.Option("--kind")] = SpecKind.FEAT,
+    spec_id: Annotated[str | None, typer.Option("--id")] = None,
+    merge_strategy: Annotated[
+        MergeStrategy | None,
+        typer.Option("--merge-strategy", help="PR merge strategy (squash, merge, rebase)."),
+    ] = None,
+    base_sync: Annotated[
+        BaseSyncStrategy,
+        typer.Option(
+            "--base-sync",
+            help="Target-branch drift verification strategy (trial_merge, merge_base, none).",
+        ),
+    ] = BaseSyncStrategy.TRIAL_MERGE,
+    verify_cmd: Annotated[str | None, typer.Option("--verify-cmd")] = None,
+    integration_review: Annotated[
+        bool,
+        typer.Option(
+            "--integration-review/--no-integration-review",
+            help="Run holistic 0-lessons Independent Review before Promotion merge.",
+        ),
+    ] = True,
+    wait_for_branch_specs: Annotated[
+        bool,
+        typer.Option(
+            "--wait-for-branch-specs/--no-wait-for-branch-specs",
+            help="Wait for all non-closed Specs targeting source_branch to merge first.",
+        ),
+    ] = True,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Spec owner handle (defaults to FORGECRUISE_OWNER or git)."),
+    ] = None,
+    ready: Annotated[
+        bool,
+        typer.Option("--ready", help="Immediately mark the Promotion Spec ready."),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Create a Promotion Spec consolidating an integration branch into `--into`."""
+    ctx, spec_store, _lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
+    if owner is None or owner.strip().lower() == "me":
+        resolved_owner = _resolve_current_owner(ctx)
+    else:
+        resolved_owner = owner.strip() or None
+
+    try:
+        created = spec_store.create_promotion_spec(
+            promote_from=source_branch,
+            target_branch=into,
+            kind=kind,
+            title=title,
+            slug=slug,
+            spec_id=spec_id,
+            merge_strategy=merge_strategy,
+            integration_review=integration_review,
+            wait_for_branch_specs=wait_for_branch_specs,
+            base_sync_strategy=base_sync,
+            verify_cmd=verify_cmd,
+            owner=resolved_owner,
+            dispatch_mode=ctx.config.default_dispatch_mode,
+        )
+        if ready:
+            created = spec_store.mark_ready(created.id)
+    except (SpecNotFoundError, SpecValidationError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        store.sync_specs(spec_store.list_specs(include_archived=True))
+        store.append_event(
+            "spec.created",
+            f"Created Promotion Spec {created.id} ({created.promote_from} -> "
+            f"{created.target_branch}).",
+            spec_id=created.id,
+        )
+
+    if json_mode:
+        _emit_json(created.model_dump(mode="json"))
+    else:
+        console.print(
+            f"[green]Created Promotion Spec[/green] [bold]{created.id}[/bold] "
+            f"(`{created.promote_from}` -> `{created.target_branch}`, "
+            f"status={created.status.value}, members={len(created.depends_on)}) "
+            f"at `{created.file_path}`"
+        )
 
 
 @spec_app.command("check")

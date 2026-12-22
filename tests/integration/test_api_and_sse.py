@@ -234,3 +234,121 @@ def test_api_overview_routing_fields_and_owner_query_filters(tmp_path: Path) -> 
                 assert [r["id"] for r in match_resp.json()] == [alice_run.id]
 
         asyncio.run(_verify_filters())
+
+
+def test_api_target_branch_filter_and_promotion_spec_views(tmp_path: Path) -> None:
+    demo_repo = create_demo_workspace(tmp_path)
+    cfg = load_config(demo_repo, apply_overrides=False)
+    spec_store = FilesystemSpecStore(specs_root_path(demo_repo, cfg), repo_root=demo_repo)
+
+    # Create two child specs targeting a shared dev branch + a Promotion Spec into main
+    child_merged = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="collab-merged-part",
+        target_branch="feat/multi-mode-collab",
+        base_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.archive_spec(child_merged.id)
+
+    child_ready = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="collab-pending-part",
+        target_branch="feat/multi-mode-collab",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(child_ready.id)
+
+    promo = spec_store.create_promotion_spec(
+        promote_from="feat/multi-mode-collab",
+        target_branch="main",
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Add a third child spec AFTER promotion creation (not in depends_on, still drained)
+    child_late = spec_store.create_spec(
+        kind=SpecKind.PERF,
+        slug="collab-late-part",
+        target_branch="feat/multi-mode-collab",
+        allowed_paths=["app/"],
+    )
+
+    main_merged = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="direct-main-fix",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.archive_spec(main_merged.id)
+
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        app = create_app(demo_repo, store=store)
+
+        # OpenAPI remains strictly read-only GET endpoints
+        schema = app.openapi()
+        for route_path, methods_map in schema.get("paths", {}).items():
+            assert {m.lower() for m in methods_map} == {"get"}, route_path
+
+        async def _verify_promotion_api() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                filtered = await client.get(
+                    "/api/specs", params={"target_branch": "feat/multi-mode-collab"}
+                )
+                assert filtered.status_code == 200
+                items = filtered.json()
+                by_id = {item["id"]: item for item in items}
+
+                # Matches all 3 child specs AND the Promotion Spec promoting that branch
+                assert set(by_id.keys()) == {
+                    child_merged.id,
+                    child_ready.id,
+                    child_late.id,
+                    promo.id,
+                }
+
+                promo_view = by_id[promo.id]
+                assert promo_view["promote_from"] == "feat/multi-mode-collab"
+                assert promo_view["branch_member_ids"] == sorted(
+                    [child_merged.id, child_ready.id, child_late.id]
+                )
+                assert promo_view["branch_merged_count"] == 1
+                assert promo_view["branch_total_count"] == 3
+                assert promo_view["pending_branch_specs"] == sorted([child_ready.id, child_late.id])
+                # wait_for_branch_specs=True includes late child in unmet_dependencies too
+                assert child_ready.id in promo_view["unmet_dependencies"]
+                assert child_late.id in promo_view["unmet_dependencies"]
+                assert promo_view["landed_on_default_branch"] is False
+
+                # Merged child on non-default branch before Promotion lands -> not landed
+                merged_child_view = by_id[child_merged.id]
+                assert merged_child_view["promotion_spec_id"] == promo.id
+                assert merged_child_view["landed_on_default_branch"] is False
+
+                # Direct main merged spec has landed_on_default_branch == True
+                direct_resp = await client.get(f"/api/specs/{main_merged.id}")
+                assert direct_resp.status_code == 200
+                assert direct_resp.json()["landed_on_default_branch"] is True
+                assert direct_resp.json()["promotion_spec_id"] is None
+
+                # Once Promotion Spec merges into main, child_merged lands on default branch
+                spec_store.archive_spec(child_ready.id)
+                spec_store.archive_spec(child_late.id)
+                spec_store.archive_spec(promo.id)
+
+                after_child = await client.get(f"/api/specs/{child_merged.id}")
+                assert after_child.status_code == 200
+                assert after_child.json()["landed_on_default_branch"] is True
+
+                after_promo = await client.get(f"/api/specs/{promo.id}")
+                assert after_promo.status_code == 200
+                promo_after = after_promo.json()
+                assert promo_after["branch_merged_count"] == 3
+                assert promo_after["branch_total_count"] == 3
+                assert promo_after["pending_branch_specs"] == []
+                assert promo_after["landed_on_default_branch"] is True
+
+        asyncio.run(_verify_promotion_api())
