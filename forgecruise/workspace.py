@@ -276,6 +276,50 @@ class GitWorktreeSandbox:
                 return True
         return False
 
+    def _resolve_branch_worktree_conflict(self, branch_name: str, target_worktree: Path) -> None:
+        """Clean stale internal worktrees holding `branch_name` or fail fast on external ones."""
+        proc = self._run_git(["worktree", "list", "--porcelain"], check=False)
+        if proc.returncode != 0:
+            return
+
+        target_ref = f"refs/heads/{branch_name}"
+        entries: list[tuple[Path, str | None]] = []
+        current_path: Path | None = None
+        current_branch: str | None = None
+
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if current_path is not None:
+                    entries.append((current_path, current_branch))
+                    current_path = None
+                    current_branch = None
+                continue
+            if line.startswith("worktree "):
+                if current_path is not None:
+                    entries.append((current_path, current_branch))
+                current_path = Path(line[len("worktree ") :].strip())
+                current_branch = None
+            elif line.startswith("branch "):
+                current_branch = line[len("branch ") :].strip()
+
+        if current_path is not None:
+            entries.append((current_path, current_branch))
+
+        resolved_root = self.worktrees_root.resolve()
+        for wt_path, branch_ref in entries:
+            if branch_ref != target_ref:
+                continue
+            resolved_wt = wt_path.resolve()
+            if resolved_wt != resolved_root and resolved_wt.is_relative_to(resolved_root):
+                self.cleanup_worktree(wt_path)
+            else:
+                raise WorkspaceError(
+                    f"Cannot prepare worktree {target_worktree} for branch {branch_name!r}: "
+                    f"branch is already checked out in worktree {wt_path}. "
+                    "Switch or detach that worktree before retrying."
+                )
+
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
@@ -288,6 +332,7 @@ class GitWorktreeSandbox:
             self.cleanup_worktree(worktree_path)
 
         self._run_git(["worktree", "prune"], check=False)
+        self._resolve_branch_worktree_conflict(branch_name, worktree_path)
         self._run_git(
             ["worktree", "add", "-B", branch_name, str(worktree_path), base_sha],
             check=True,
@@ -307,6 +352,7 @@ class GitWorktreeSandbox:
             self.cleanup_worktree(worktree_path)
 
         self._run_git(["worktree", "prune"], check=False)
+        self._resolve_branch_worktree_conflict(source_branch, worktree_path)
         local_proc = self._run_git(
             ["rev-parse", "--verify", f"refs/heads/{source_branch}"], check=False
         )
