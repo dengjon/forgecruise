@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -16,7 +17,18 @@ from forgecruise.config import (
     save_config,
     specs_root_path,
 )
-from forgecruise.models import DispatchMode, RunPhase, RunRecord, SpecKind
+from forgecruise.handoff import GitStateChannel, handoff_worktree_path
+from forgecruise.models import (
+    DispatchMode,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
+    NeedsHumanGate,
+    RunPhase,
+    RunRecord,
+    SpecKind,
+    compute_spec_sha,
+)
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 
@@ -352,3 +364,118 @@ def test_api_target_branch_filter_and_promotion_spec_views(tmp_path: Path) -> No
                 assert promo_after["landed_on_default_branch"] is True
 
         asyncio.run(_verify_promotion_api())
+
+
+def test_api_surfaces_remote_fc_state_dispatch_failure_read_only(tmp_path: Path) -> None:
+    demo_repo = create_demo_workspace(tmp_path)
+    cfg = load_config(demo_repo, apply_overrides=False).model_copy(
+        update={"handoff_mode": HandoffMode.GIT_STATE}
+    )
+    save_config(demo_repo, cfg)
+
+    spec_store = FilesystemSpecStore(specs_root_path(demo_repo, cfg), repo_root=demo_repo)
+    remote_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-laptop-dispatch-failure",
+        target_branch="main",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(remote_spec.id)
+    spec_file = demo_repo / remote_spec.file_path
+    spec_before = spec_file.read_text(encoding="utf-8")
+
+    # Push demo_repo to a bare remote, publish a remote Dispatch failure (pr_number=None)
+    # from a second clone, and fetch ONLY refs/remotes/origin/fc/state into demo_repo
+    # (leaving handoff-worktree unmaterialized to prove GET never mutates Git).
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    bare = tmp_path / "control-plane.git"
+    bare.mkdir()
+    subprocess.run([*git_cmd, "init", "--bare", "-b", "main"], cwd=bare, check=True)
+    remote_url = f"file://{bare}"
+    subprocess.run(
+        [*git_cmd, "add", ".forgecruise/config.yaml", "specs"], cwd=demo_repo, check=True
+    )
+    subprocess.run(
+        [*git_cmd, "commit", "-m", "chore: track remote handoff test spec"],
+        cwd=demo_repo,
+        check=True,
+    )
+    subprocess.run([*git_cmd, "remote", "add", "origin", remote_url], cwd=demo_repo, check=True)
+    subprocess.run([*git_cmd, "push", "-u", "origin", "main"], cwd=demo_repo, check=True)
+
+    laptop_clone = tmp_path / "laptop-clone"
+    subprocess.run([*git_cmd, "clone", remote_url, str(laptop_clone)], cwd=tmp_path, check=True)
+    laptop_channel = GitStateChannel(laptop_clone, single_repo=True)
+    laptop_channel.publish_envelope(
+        HandoffEnvelope(
+            project_id=cfg.project_name,
+            spec_id=remote_spec.id,
+            spec_sha=compute_spec_sha(remote_spec),
+            owner="alice",
+            executor_host="macbook-alice",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason="Local Dispatch verification failed after 2 autofix rounds",
+            error_excerpt="AssertionError: expected status 200, got 500",
+            pr_number=None,
+            pr_url=None,
+            ade_provider="orca",
+            ade_workspace_ref="orca-ws-remote",
+        )
+    )
+
+    subprocess.run(
+        [*git_cmd, "fetch", "origin", "+refs/heads/fc/state:refs/remotes/origin/fc/state"],
+        cwd=demo_repo,
+        check=True,
+    )
+    assert not handoff_worktree_path(demo_repo).exists()
+
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        app = create_app(demo_repo, store=store)
+
+        # OpenAPI schema remains strictly read-only GET endpoints
+        schema = app.openapi()
+        for route_path, methods_map in schema.get("paths", {}).items():
+            assert {m.lower() for m in methods_map} == {"get"}, route_path
+
+        async def _verify_remote_failure_api() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                specs_resp = await client.get("/api/specs")
+                assert specs_resp.status_code == 200
+                by_id = {item["id"]: item for item in specs_resp.json()}
+                view = by_id[remote_spec.id]
+                assert view["status"] == "needs_human"
+                assert view["active_gate"] == "circuit_breaker_tripped"
+                assert "Local Dispatch verification failed" in view["gate_reason"]
+                assert (
+                    view["dispatch_error_excerpt"] == "AssertionError: expected status 200, got 500"
+                )
+                assert view["executor_host"] == "macbook-alice"
+                assert view["handoff_stage"] == "dispatch"
+                assert view["handoff_state"] == "needs_human"
+                assert view["pr_number"] is None
+                assert view["handoff"]["ade_provider"] == "orca"
+                assert view["handoff"]["ade_workspace_ref"] == "orca-ws-remote"
+
+                single_resp = await client.get(f"/api/specs/{remote_spec.id}")
+                assert single_resp.status_code == 200
+                assert single_resp.json()["active_gate"] == "circuit_breaker_tripped"
+                assert single_resp.json()["executor_host"] == "macbook-alice"
+
+                overview_resp = await client.get("/api/overview")
+                assert overview_resp.status_code == 200
+                overview = overview_resp.json()
+                assert overview["handoff_mode"] == "git_state"
+                assert overview["needs_you_count"] >= 3
+
+        asyncio.run(_verify_remote_failure_api())
+
+    # HTTP GET must never mutate Git worktrees or spec.md on disk
+    assert not handoff_worktree_path(demo_repo).exists()
+    assert spec_file.read_text(encoding="utf-8") == spec_before
