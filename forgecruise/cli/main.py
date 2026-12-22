@@ -235,11 +235,20 @@ def _build_runner(
     runner_kind: RunnerKind,
     *,
     antigravity_model: str | None = None,
+    coding_timeout_sec: int | None = None,
+    review_timeout_sec: int | None = None,
 ) -> AgentRunner:
     if runner_kind == RunnerKind.ANTIGRAVITY:
-        return AntigravityRunner(model=antigravity_model)
+        return AntigravityRunner(
+            model=antigravity_model,
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+        )
     if runner_kind == RunnerKind.CODEX:
-        return CodexRunner()
+        return CodexRunner(
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+        )
     return MockRunner()
 
 
@@ -284,7 +293,12 @@ def _build_engine(
         )
 
     sandbox = _build_sandbox(ctx)
-    runner = _build_runner(cfg.runner, antigravity_model=cfg.antigravity_model)
+    runner = _build_runner(
+        cfg.runner,
+        antigravity_model=cfg.antigravity_model,
+        coding_timeout_sec=cfg.coding_timeout_sec,
+        review_timeout_sec=cfg.review_timeout_sec,
+    )
 
     skeptic_verifier_runner: AgentRunner | None = None
     review_policy = cfg.review_policy
@@ -294,11 +308,15 @@ def _build_engine(
             antigravity_model=(
                 review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
             ),
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
         )
     elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
         skeptic_verifier_runner = _build_runner(
             RunnerKind.ANTIGRAVITY,
             antigravity_model=review_policy.skeptic_verifier_antigravity_model,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
         )
 
     host = _build_host(ctx, store, token_provider=token_provider)

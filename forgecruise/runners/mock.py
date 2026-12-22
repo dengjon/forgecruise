@@ -18,6 +18,7 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+from forgecruise.runners.codex import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
 
 
 def _norm_rel_path(path: str | None) -> str | None:
@@ -56,6 +57,10 @@ class MockScenario:
     )
     coding_duration_ms: int = 45
     review_duration_ms: int = 30
+    coding_timeouts_before_success: int = 0
+    coding_timeout_writes_progress: bool = True
+    coding_timeout_violates_boundary_path: str | None = None
+    autofix_timeouts_by_round: dict[int, int] = field(default_factory=dict)
 
 
 def _default_target_file(spec: SpecContract) -> str:
@@ -86,6 +91,61 @@ class MockRunner:
         with self._lock:
             self.coding_calls.append((request, list(lessons)))
         scenario = self.scenarios.get(request.spec.id)
+
+        if scenario is not None:
+            required_timeouts = (
+                scenario.autofix_timeouts_by_round.get(request.round_num, 0)
+                if request.is_autofix
+                else scenario.coding_timeouts_before_success
+            )
+            if request.continuation_attempt < required_timeouts:
+                if scenario.coding_timeout_violates_boundary_path:
+                    violating = (
+                        request.worktree_path / scenario.coding_timeout_violates_boundary_path
+                    )
+                    violating.parent.mkdir(parents=True, exist_ok=True)
+                    violating.write_text(
+                        (
+                            "# unauthorized edit during timeout attempt "
+                            f"{request.continuation_attempt}\n"
+                        ),
+                        encoding="utf-8",
+                    )
+                elif scenario.coding_timeout_writes_progress:
+                    candidate_files = (
+                        scenario.autofix_files_by_round.get(request.round_num, {})
+                        if request.is_autofix
+                        else scenario.initial_files
+                    )
+                    target_rel = (
+                        next(iter(sorted(candidate_files)))
+                        if candidate_files
+                        else _default_target_file(request.spec)
+                    )
+                    dest = request.worktree_path / target_rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(
+                        (
+                            f'"""Partial progress for {request.spec.id} '
+                            f"(round {request.round_num}, "
+                            f'attempt {request.continuation_attempt})."""\n'
+                            f"ROUND = {request.round_num}\n"
+                            f"PARTIAL_ATTEMPT = {request.continuation_attempt}\n"
+                        ),
+                        encoding="utf-8",
+                    )
+                effective_timeout = request.timeout_sec or DEFAULT_CODING_TIMEOUT_SEC
+                stage = f"autofix round {request.round_num}" if request.is_autofix else "coding"
+                raise RunnerTimeoutError(
+                    f"MockRunner {stage} timed out after {effective_timeout}s "
+                    f"(attempt {request.continuation_attempt})",
+                    timeout_sec=effective_timeout,
+                    elapsed_ms=scenario.coding_duration_ms,
+                    partial_output=(
+                        f"MockRunner partial output during {stage} "
+                        f"attempt {request.continuation_attempt} for {request.spec.id}"
+                    ),
+                )
 
         files_to_write: dict[str, str]
         if scenario is not None:

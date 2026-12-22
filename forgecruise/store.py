@@ -89,6 +89,9 @@ CREATE TABLE IF NOT EXISTS specs_index (
     owner TEXT,
     reviewers_json TEXT NOT NULL DEFAULT '[]',
     dispatch_mode TEXT NOT NULL DEFAULT 'any',
+    coding_timeout_sec INTEGER,
+    review_timeout_sec INTEGER,
+    max_coding_continuations INTEGER,
     file_path TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     body_markdown TEXT NOT NULL,
@@ -269,6 +272,14 @@ class RuntimeStore:
                     "ALTER TABLE specs_index ADD COLUMN "
                     "base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge'"
                 )
+            if "coding_timeout_sec" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN coding_timeout_sec INTEGER")
+            if "review_timeout_sec" not in existing_cols:
+                self._conn.execute("ALTER TABLE specs_index ADD COLUMN review_timeout_sec INTEGER")
+            if "max_coding_continuations" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE specs_index ADD COLUMN max_coding_continuations INTEGER"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
             )
@@ -341,8 +352,12 @@ class RuntimeStore:
                     spec_review, spec_approved, depends_on_json,
                     allowed_paths_json, authorized_protected_paths_json,
                     verify_cmd, owner, reviewers_json, dispatch_mode,
+                    coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                     file_path, archived, body_markdown, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
                     title=excluded.title,
@@ -364,6 +379,9 @@ class RuntimeStore:
                     owner=excluded.owner,
                     reviewers_json=excluded.reviewers_json,
                     dispatch_mode=excluded.dispatch_mode,
+                    coding_timeout_sec=excluded.coding_timeout_sec,
+                    review_timeout_sec=excluded.review_timeout_sec,
+                    max_coding_continuations=excluded.max_coding_continuations,
                     file_path=excluded.file_path,
                     archived=excluded.archived,
                     body_markdown=excluded.body_markdown,
@@ -391,6 +409,9 @@ class RuntimeStore:
                     spec.owner,
                     json.dumps(spec.reviewers),
                     spec.dispatch_mode.value,
+                    spec.coding_timeout_sec,
+                    spec.review_timeout_sec,
+                    spec.max_coding_continuations,
                     spec.file_path,
                     int(spec.archived),
                     spec.body_markdown,
@@ -422,9 +443,11 @@ class RuntimeStore:
                         spec_review, spec_approved, depends_on_json,
                         allowed_paths_json, authorized_protected_paths_json,
                         verify_cmd, owner, reviewers_json, dispatch_mode,
+                        coding_timeout_sec, review_timeout_sec, max_coding_continuations,
                         file_path, archived, body_markdown, updated_at
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
@@ -447,6 +470,9 @@ class RuntimeStore:
                         owner=excluded.owner,
                         reviewers_json=excluded.reviewers_json,
                         dispatch_mode=excluded.dispatch_mode,
+                        coding_timeout_sec=excluded.coding_timeout_sec,
+                        review_timeout_sec=excluded.review_timeout_sec,
+                        max_coding_continuations=excluded.max_coding_continuations,
                         file_path=excluded.file_path,
                         archived=excluded.archived,
                         body_markdown=excluded.body_markdown,
@@ -474,6 +500,9 @@ class RuntimeStore:
                         spec.owner,
                         json.dumps(spec.reviewers),
                         spec.dispatch_mode.value,
+                        spec.coding_timeout_sec,
+                        spec.review_timeout_sec,
+                        spec.max_coding_continuations,
                         spec.file_path,
                         int(spec.archived),
                         spec.body_markdown,
@@ -508,6 +537,9 @@ class RuntimeStore:
             owner=row["owner"],
             reviewers=json.loads(row["reviewers_json"] or "[]"),
             dispatch_mode=DispatchMode(row["dispatch_mode"] or DispatchMode.ANY.value),
+            coding_timeout_sec=row["coding_timeout_sec"],
+            review_timeout_sec=row["review_timeout_sec"],
+            max_coding_continuations=row["max_coding_continuations"],
             file_path=row["file_path"],
             archived=bool(row["archived"]),
             body_markdown=row["body_markdown"],

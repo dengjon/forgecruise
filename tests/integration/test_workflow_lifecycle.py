@@ -23,6 +23,7 @@ from forgecruise.models import (
     SpecStatus,
     StepKind,
 )
+from forgecruise.runners.codex import RunnerExecutionError
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -791,3 +792,402 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
     assert detail is not None
     r0_files = {f.file_path for f in detail.findings if f.round_num == 0}
     assert r0_files == {"app/early_mod/a.py", "app/late_mod/z.py"}
+
+
+def test_coding_timeout_with_progress_continues_accumulates_ms_and_merges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/timeout-progress")
+    cfg = load_config(temp_repo).model_copy(
+        update={"coding_timeout_sec": 1800, "max_coding_continuations": 2}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/feature.py": "def value() -> int:\n    return 42\n"},
+                coding_duration_ms=75,
+                coding_timeouts_before_success=1,
+                coding_timeout_writes_progress=True,
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="timeout-with-progress",
+        title="Continue after coding timeout with worktree progress",
+        target_branch="feat/timeout-progress",
+        allowed_paths=["app/"],
+        coding_timeout_sec=1200,
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    # Attempt 0 (timed out, 75ms) + Attempt 1 (succeeded, 75ms)
+    assert run.coding_ms == 150
+    assert len(runner.coding_calls) == 2
+
+    req0, _ = runner.coding_calls[0]
+    req1, _ = runner.coding_calls[1]
+    assert req0.timeout_sec == 1200
+    assert req0.continuation_attempt == 0
+    assert req0.continuation_context == ""
+    assert req1.timeout_sec == 1200
+    assert req1.continuation_attempt == 1
+    assert "app/feature.py" in req1.continuation_context
+
+    cont_events = [
+        ev
+        for ev in runtime_store.list_events(since_id=0)
+        if ev.event_type == "run.coding_continuation"
+    ]
+    assert len(cont_events) == 1
+    assert cont_events[0].payload["continuation_attempt"] == 1
+    assert cont_events[0].payload["max_continuations"] == 2
+    assert cont_events[0].payload["timeout_sec"] == 1200
+    assert cont_events[0].payload["changed_files_count"] == 1
+
+
+def test_coding_timeout_zero_progress_stalls_immediately_to_gate3(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/timeout-stalled")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                coding_duration_ms=60,
+                coding_timeouts_before_success=2,
+                coding_timeout_writes_progress=False,
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="timeout-stalled",
+        title="Stalled agent must fail fast without continuation",
+        target_branch="feat/timeout-stalled",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "stalled" in run.status_reason.lower()
+    assert run.coding_ms == 60
+    assert len(runner.coding_calls) == 1
+    assert not any(
+        ev.event_type == "run.coding_continuation" for ev in runtime_store.list_events(since_id=0)
+    )
+
+
+def test_coding_timeout_after_boundary_violation_triggers_gate2_without_continuation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/timeout-boundary")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                coding_duration_ms=55,
+                coding_timeouts_before_success=2,
+                coding_timeout_violates_boundary_path="tests/unauthorized.py",
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="timeout-boundary",
+        title="Boundary violation on timed-out turn halts at Gate 2",
+        target_branch="feat/timeout-boundary",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert "tests/unauthorized.py" in run.status_reason
+    assert len(runner.coding_calls) == 1
+    assert not any(
+        ev.event_type == "run.coding_continuation" for ev in runtime_store.list_events(since_id=0)
+    )
+
+
+def test_coding_timeout_budget_exhausted_and_zero_continuations_pause_cleanly(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/timeout-exhausted")
+    cfg = load_config(temp_repo).model_copy(update={"max_coding_continuations": 1})
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/slow.py": "X = 1\n"},
+                coding_duration_ms=50,
+                coding_timeouts_before_success=5,
+                coding_timeout_writes_progress=True,
+            ),
+            "FIX-002": MockScenario(
+                initial_files={"app/no_cont.py": "Y = 2\n"},
+                coding_duration_ms=50,
+                coding_timeouts_before_success=2,
+                coding_timeout_writes_progress=True,
+            ),
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="budget-exhausted",
+        title="Exhaust continuation budget",
+        target_branch="feat/timeout-exhausted",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec1.id)
+
+    runs1 = engine.tick(spec_id=spec1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs1[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "2 attempt(s)" in runs1[0].status_reason
+    assert "1 changed file(s) preserved" in runs1[0].status_reason
+    assert runs1[0].coding_ms == 100
+    assert len([c for c in runner.coding_calls if c[0].spec.id == "FIX-001"]) == 2
+
+    # Per-Spec override max_coding_continuations=0 restores single-turn fail-fast
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="zero-continuations",
+        title="Disable continuation via per-Spec override",
+        target_branch="feat/timeout-exhausted",
+        allowed_paths=["app/"],
+        max_coding_continuations=0,
+    )
+    spec_store.mark_ready(spec2.id)
+
+    runs2 = engine.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs2[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "1 attempt(s)" in runs2[0].status_reason
+    assert len([c for c in runner.coding_calls if c[0].spec.id == "FIX-002"]) == 1
+
+
+def test_autofix_timeout_with_progress_continues_accumulates_autofix_ms_and_merges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/autofix-timeout")
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"
+                },
+                autofix_files_by_round={
+                    1: {"app/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"}
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            file_path="app/calc.py",
+                            line=2,
+                            title="Wrong operator",
+                            detail="Should add, not subtract.",
+                        )
+                    ],
+                    1: [],
+                },
+                coding_duration_ms=80,
+                autofix_timeouts_by_round={1: 1},
+                coding_timeout_writes_progress=True,
+            )
+        }
+    )
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="autofix-timeout-progress",
+        title="Auto-fix timeout with progress continues and merges",
+        target_branch="feat/autofix-timeout",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert run.autofix_round == 1
+    assert run.coding_ms == 80
+    # Auto-fix attempt 0 (timed out, 80ms) + attempt 1 (succeeded, 80ms)
+    assert run.autofix_ms == 160
+    autofix_calls = [req for req, _ in runner.coding_calls if req.is_autofix]
+    assert [req.continuation_attempt for req in autofix_calls] == [0, 1]
+    assert "app/calc.py" in autofix_calls[1].continuation_context
+
+
+def test_non_timeout_coding_error_does_not_continue(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/non-timeout-error")
+
+    class _ExplodingRunner(MockRunner):
+        def run_coding(self, request, lessons):  # type: ignore[override]
+            self.coding_calls.append((request, list(lessons)))
+            target = request.worktree_path / "app/partial.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("X = 1\n", encoding="utf-8")
+            raise RunnerExecutionError("missing API credentials")
+
+    runner = _ExplodingRunner()
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store, runner=runner)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="non-timeout-error",
+        title="Non-timeout error never continues",
+        target_branch="feat/non-timeout-error",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "missing API credentials" in runs[0].status_reason
+    assert len(runner.coding_calls) == 1
+    assert not any(
+        ev.event_type == "run.coding_continuation" for ev in runtime_store.list_events(since_id=0)
+    )
+
+
+def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_isolation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/review-timeout-prop")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "review_timeout_sec": 600,
+            "review_policy": ReviewPolicyConfig(
+                shard_large_diffs=True,
+                shard_diff_threshold_bytes=8192,
+                max_review_shards=4,
+                max_parallel_shards=2,
+                skeptic_verifier_mode="blocking_only",
+            ),
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    big_a = "\n".join(f"VAL_A_{i} = 'payload_a_{i:04d}'" for i in range(240)) + "\n"
+    big_b = "\n".join(f"VAL_B_{i} = 'payload_b_{i:04d}'" for i in range(240)) + "\n"
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/mod_a/a.py": big_a, "app/mod_b/b.py": big_b},
+                autofix_files_by_round={1: {"app/mod_a/a.py": big_a + "FIXED = True\n"}},
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.MAJOR,
+                            file_path="app/mod_a/a.py",
+                            line=1,
+                            title="Real issue in mod_a",
+                            detail="Needs fix.",
+                        )
+                    ],
+                    1: [],
+                },
+            ),
+            "FIX-002": MockScenario(
+                initial_files={"app/small.py": "X = 1\n"},
+                findings_by_round={0: []},
+            ),
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    # Spec 1 exercises SHARD + SKEPTIC_VERIFY (round 0) and DELTA_VERIFY (round 1) with override
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="review-timeout-sharded",
+        title="Propagate per-spec review timeout across SHARD, SKEPTIC_VERIFY, DELTA_VERIFY",
+        target_branch="feat/review-timeout-prop",
+        allowed_paths=["app/"],
+        review_timeout_sec=1350,
+    )
+    spec_store.mark_ready(spec1.id)
+    runs1 = engine.tick(spec_id=spec1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.MERGED
+
+    spec1_calls = [c for c in runner.review_calls if c.spec.id == "FIX-001"]
+    modes_seen = {c.review_mode for c in spec1_calls}
+    assert {ReviewMode.SHARD, ReviewMode.SKEPTIC_VERIFY, ReviewMode.DELTA_VERIFY} <= modes_seen
+    assert all(c.timeout_sec == 1350 for c in spec1_calls)
+
+    # Spec 2 exercises FULL review falling back to config.review_timeout_sec (600)
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="review-timeout-full",
+        title="Propagate config review timeout into FULL review",
+        target_branch="feat/review-timeout-prop",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    runs2 = engine.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+
+    spec2_calls = [c for c in runner.review_calls if c.spec.id == "FIX-002"]
+    assert len(spec2_calls) == 1
+    assert spec2_calls[0].review_mode == ReviewMode.FULL
+    assert spec2_calls[0].timeout_sec == 600
+
+    # Strict Epistemic Isolation invariant across every captured ReviewRequest
+    for req in runner.review_calls:
+        assert not hasattr(req, "lessons")
+        assert not hasattr(req, "session_ref")

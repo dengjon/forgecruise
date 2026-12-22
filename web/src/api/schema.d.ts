@@ -702,6 +702,8 @@ export interface components {
              * @default 0
              */
             branch_total_count: number;
+            /** Coding Timeout Sec */
+            coding_timeout_sec?: number | null;
             /** Dependents */
             dependents?: string[];
             /** Depends On */
@@ -742,6 +744,8 @@ export interface components {
             /** Latest Run Id */
             latest_run_id?: string | null;
             latest_run_phase?: components["schemas"]["RunPhase"] | null;
+            /** Max Coding Continuations */
+            max_coding_continuations?: number | null;
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
             /** Owner */
             owner?: string | null;
@@ -755,6 +759,8 @@ export interface components {
             promote_from?: string | null;
             /** Promotion Spec Id */
             promotion_spec_id?: string | null;
+            /** Review Timeout Sec */
+            review_timeout_sec?: number | null;
             /** Reviewers */
             reviewers?: string[];
             /**

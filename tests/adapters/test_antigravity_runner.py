@@ -26,7 +26,11 @@ from forgecruise.runners.antigravity import (
     SKEPTIC_VERIFY_JSON_SCHEMA,
     AntigravityRunner,
 )
-from forgecruise.runners.codex import MAX_CLI_PROMPT_BYTES, RunnerExecutionError
+from forgecruise.runners.codex import (
+    MAX_CLI_PROMPT_BYTES,
+    RunnerExecutionError,
+    RunnerTimeoutError,
+)
 
 
 def _sample_spec() -> SpecContract:
@@ -373,3 +377,149 @@ def test_antigravity_runner_skeptic_verify_schema_and_verdict_parsing(tmp_path: 
     assert REVIEW_JSON_SCHEMA not in argv
     assert "Active Engineering Lessons" not in argv[-1]
     assert "LES-009" not in argv[-1]
+
+
+def test_antigravity_runner_decoupled_timeouts_and_typed_timeout_classification(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    captured: list[tuple[list[str], int]] = []
+
+    def ok_runner(
+        argv: list[str],
+        *,
+        timeout: int,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(argv), timeout))
+        if "--sandbox" in argv:
+            envelope = {
+                "status": "SUCCESS",
+                "response": "{}",
+                "structured_output": {"summary": "Clean", "findings": []},
+            }
+        else:
+            envelope = {"status": "SUCCESS", "response": "Done"}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+
+    # Defaults: coding=1800s, review=900s, subprocess timeout = effective + 30
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=ok_runner)
+    assert runner.coding_timeout_sec == 1800
+    assert runner.review_timeout_sec == 900
+
+    coding_req = CodingRequest(
+        run_id="run-agy-t",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-agy-t",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        diff_text="+x = 1\n",
+    )
+    runner.run_coding(coding_req, [])
+    runner.run_review(review_req)
+    runner.run_coding(coding_req.model_copy(update={"timeout_sec": 2400}), [])
+    runner.run_review(review_req.model_copy(update={"timeout_sec": 420}))
+
+    def _print_timeout_flag(argv: list[str]) -> str:
+        idx = argv.index("--print-timeout")
+        return argv[idx + 1]
+
+    assert [_print_timeout_flag(argv) for argv, _ in captured] == [
+        "1800s",
+        "900s",
+        "2400s",
+        "420s",
+    ]
+    assert [sub_timeout for _, sub_timeout in captured] == [1830, 930, 2430, 450]
+
+    # Legacy timeout_sec acts as fallback when stage timeouts are omitted
+    legacy = AntigravityRunner(agy_bin="agy", timeout_sec=600, runner_fn=ok_runner)
+    assert legacy.coding_timeout_sec == 600
+    assert legacy.review_timeout_sec == 600
+    assert legacy.timeout_sec == 600
+
+    # 1. agy non-zero exit with "print timeout after ..." -> RunnerTimeoutError
+    def agy_print_timeout_nonzero(
+        argv: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": "print timeout after 900s",
+                    "response": "Edited 2 files before hitting print timeout",
+                }
+            ),
+            stderr="",
+        )
+
+    runner_print_to = AntigravityRunner(
+        agy_bin="agy",
+        coding_timeout_sec=900,
+        runner_fn=agy_print_timeout_nonzero,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_nonzero:
+        runner_print_to.run_coding(coding_req, [])
+    assert exc_nonzero.value.timeout_sec == 900
+    assert "Edited 2 files" in exc_nonzero.value.partial_output
+
+    # 2. agy exit 0 with status == "ERROR" and timeout diagnostic -> RunnerTimeoutError
+    def agy_envelope_timeout(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": "DEADLINE_EXCEEDED: agent turn timed out",
+                    "response": "Partial worktree edits complete",
+                }
+            ),
+            stderr="",
+        )
+
+    runner_env_to = AntigravityRunner(
+        agy_bin="agy",
+        coding_timeout_sec=600,
+        runner_fn=agy_envelope_timeout,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_env:
+        runner_env_to.run_coding(coding_req, [])
+    assert exc_env.value.timeout_sec == 600
+    assert "Partial worktree edits" in exc_env.value.partial_output
+
+    # 3. subprocess.TimeoutExpired -> RunnerTimeoutError
+    def subprocess_timeout(argv: list[str], *, timeout: int, **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(
+            cmd=argv,
+            timeout=timeout,
+            output="stdout partial line",
+            stderr="",
+        )
+
+    runner_sub_to = AntigravityRunner(
+        agy_bin="agy",
+        coding_timeout_sec=300,
+        runner_fn=subprocess_timeout,
+    )
+    with pytest.raises(RunnerTimeoutError) as exc_sub:
+        runner_sub_to.run_coding(coding_req, [])
+    assert exc_sub.value.timeout_sec == 300
+    assert "stdout partial line" in exc_sub.value.partial_output
+
+    # 4. Non-timeout CLI failure remains plain RunnerExecutionError (NOT RunnerTimeoutError)
+    def non_timeout_err(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="authentication failed")
+
+    runner_auth = AntigravityRunner(agy_bin="agy", runner_fn=non_timeout_err)
+    with pytest.raises(RunnerExecutionError) as exc_auth:
+        runner_auth.run_coding(coding_req, [])
+    assert not isinstance(exc_auth.value, RunnerTimeoutError)
