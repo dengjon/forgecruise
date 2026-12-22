@@ -169,7 +169,13 @@ class LocalGitAdapter:
             commits = [
                 line.strip()
                 for line in self._run_git(
-                    ["rev-list", "--reverse", "--no-merges", f"{target_sha}..{source_sha}"]
+                    [
+                        "rev-list",
+                        "--reverse",
+                        "--topo-order",
+                        "--no-merges",
+                        f"{target_sha}..{source_sha}",
+                    ]
                 ).stdout.splitlines()
                 if line.strip()
             ]
@@ -228,7 +234,7 @@ class LocalGitAdapter:
             merge_sha = current_tip
         else:
             merge_tree = self._run_git(
-                ["merge-tree", "--write-tree", target_branch, pr.branch_name],
+                ["merge-tree", "--write-tree", target_sha, source_sha],
                 check=False,
             )
             if merge_tree.returncode != 0:
@@ -239,7 +245,7 @@ class LocalGitAdapter:
             tree_sha = merge_tree.stdout.splitlines()[0].strip()
 
             parent_args = ["-p", target_sha]
-            if merge_strategy == MergeStrategy.MERGE:
+            if merge_strategy == MergeStrategy.MERGE and source_sha != target_sha:
                 parent_args.extend(["-p", source_sha])
 
             merge_sha = self._run_git(

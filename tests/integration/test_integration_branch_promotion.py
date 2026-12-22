@@ -634,3 +634,80 @@ def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotect
     host.checks_status = CheckStatus.PASSED
     resumed = engine.tick(spec_id=spec.id)[0]
     assert resumed.phase == RunPhase.MERGED
+
+
+def test_pre_pr_promotion_recovery_does_not_match_prior_merged_pr_on_reused_branch(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Interrupted pre-PR Promotion on a reused branch resets to ready instead of false-merging."""
+    engine, spec_store, runner, _sb = _build_engine(temp_repo, runtime_store)
+    dev_branch = "feat/reused-train"
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-one",
+        target_branch=dev_branch,
+        base_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s1.id)
+    runner.scenarios[s1.id] = MockScenario(initial_files={"app/w1.py": "W1 = 1\n"})
+    assert engine.tick(spec_id=s1.id)[0].phase == RunPhase.MERGED
+
+    p1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-wave-one",
+        promote_from=dev_branch,
+        target_branch="main",
+        depends_on=[s1.id],
+        integration_review=False,
+    )
+    spec_store.mark_ready(p1.id)
+    assert engine.tick(spec_id=p1.id)[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(p1.id).phase == RunPhase.MERGED
+
+    # Second wave on the same integration branch: simulate crash during VERIFYING before PR opens
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="wave-two",
+        target_branch=dev_branch,
+        base_branch="main",
+        depends_on=[s1.id],
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s2.id)
+    runner.scenarios[s2.id] = MockScenario(initial_files={"app/w2.py": "W2 = 2\n"})
+    assert engine.tick(spec_id=s2.id)[0].phase == RunPhase.MERGED
+
+    p2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-wave-two",
+        promote_from=dev_branch,
+        target_branch="main",
+        depends_on=[s2.id],
+        integration_review=False,
+    )
+    spec_store.mark_ready(p2.id)
+    crashed_run = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=p2.id,
+        phase=RunPhase.VERIFYING,
+        branch_name=dev_branch,
+        target_branch="main",
+        pr_number=None,
+    )
+    runtime_store.create_run(crashed_run)
+
+    recovered = engine.reconcile_interrupted_runs()
+    assert len(recovered) == 1
+    assert recovered[0].id == crashed_run.id
+    assert recovered[0].phase == RunPhase.ABORTED
+    refreshed_p2 = spec_store.get_spec(p2.id)
+    assert refreshed_p2.status == SpecStatus.READY
+    assert refreshed_p2.archived is False
+
+    # Subsequent tick actually promotes wave two through Gate #4 and merges cleanly
+    p2_run = engine.tick(spec_id=p2.id)[0]
+    assert p2_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert engine.approve_pr(p2.id).phase == RunPhase.MERGED
+    assert (temp_repo / "app" / "w2.py").is_file()

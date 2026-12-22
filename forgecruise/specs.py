@@ -428,6 +428,16 @@ class FilesystemSpecStore:
             else:
                 parent_of[target_branch] = distinct_bases[0]
 
+        # Prefer active (non-archived, non-merged) Promotion Specs before historical archived ones
+        for spec in all_specs:
+            if (
+                spec.is_promotion
+                and spec.promote_from is not None
+                and not spec.archived
+                and spec.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                parent_of.setdefault(spec.promote_from, spec.target_branch)
+
         for spec in all_specs:
             if spec.status == SpecStatus.CLOSED:
                 continue

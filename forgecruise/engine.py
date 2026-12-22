@@ -90,20 +90,24 @@ class WorkflowEngine:
         recovered: list[RunRecord] = []
 
         for run in interrupted:
-            pr: PullRequestInfo | None = None
-            try:
-                pr = self.host.get_pull_request(
-                    branch_name=run.branch_name,
-                    pr_number=run.pr_number,
-                )
-            except Exception:
-                pr = None
-
             existing_spec: SpecContract | None = None
             try:
                 existing_spec = self.spec_store.get_spec(run.spec_id)
             except Exception:
                 existing_spec = None
+
+            is_pre_pr_promotion = (
+                run.pr_number is None and existing_spec is not None and existing_spec.is_promotion
+            )
+            pr: PullRequestInfo | None = None
+            if not is_pre_pr_promotion:
+                try:
+                    pr = self.host.get_pull_request(
+                        branch_name=run.branch_name,
+                        pr_number=run.pr_number,
+                    )
+                except Exception:
+                    pr = None
 
             now = utc_now_iso()
             if pr is not None and pr.state == PullRequestState.MERGED:
@@ -831,8 +835,6 @@ class WorkflowEngine:
         target_branch = spec.target_branch
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
         run_id = self.store.next_run_id()
-        active_lessons = self._lesson_provider(spec)
-        lesson_ids = [lesson.id for lesson in active_lessons]
         max_rounds = self.config.max_autofix_rounds if self.config.promotion_autofix else 0
 
         self.sync_specs()
@@ -943,6 +945,8 @@ class WorkflowEngine:
             key=lambda item: item.id,
         )
         envelope_spec = self._build_promotion_envelope(spec, merged_members)
+        active_lessons = self._lesson_provider(envelope_spec)
+        lesson_ids = [lesson.id for lesson in active_lessons]
         pr_body = self._render_promotion_pr_body(spec, merged_members)
 
         # 4. Bounded Review -> Auto-Fix -> Verify convergence loop on promote_from
@@ -1015,6 +1019,25 @@ class WorkflowEngine:
                     run = self.store.update_run(
                         run.model_copy(update={"changed_files": boundary.changed_files})
                     )
+                    if not boundary.passed:
+                        self.store.add_step(
+                            TimelineStep(
+                                id=_step_id(),
+                                run_id=run.id,
+                                round_num=round_num,
+                                kind=StepKind.PATH_CHECK,
+                                status=StepStatus.FAILED,
+                                summary=boundary.reason,
+                                finished_at=utc_now_iso(),
+                            )
+                        )
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                            reason=boundary.reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        )
 
             # Commit autofix edits (round > 0) and open/update ONE consolidated Promotion PR
             if round_num > 0:
@@ -1026,14 +1049,34 @@ class WorkflowEngine:
                 head_sha = self.sandbox.get_head_sha(worktree_path)
 
             diff_text = self.sandbox.get_diff(worktree_path, merge_base_sha)
-            pr = self.host.ensure_pull_request(
-                spec=spec,
-                branch_name=source_branch,
-                target_branch=target_branch,
-                head_sha=head_sha,
-                body=pr_body,
-                force_push=False,
-            )
+            try:
+                pr = self.host.ensure_pull_request(
+                    spec=spec,
+                    branch_name=source_branch,
+                    target_branch=target_branch,
+                    head_sha=head_sha,
+                    body=pr_body,
+                    force_push=False,
+                )
+            except Exception as exc:
+                self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=round_num,
+                        kind=StepKind.PR_SYNC,
+                        status=StepStatus.FAILED,
+                        summary=f"Failed to synchronize Promotion PR: {exc}",
+                        finished_at=utc_now_iso(),
+                    )
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=f"Failed to synchronize Promotion PR: {exc}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
             self.store.add_step(
                 TimelineStep(
                     id=_step_id(),
@@ -1417,6 +1460,15 @@ class WorkflowEngine:
                 continue
             if other.target_branch == spec.target_branch and other.base_branch:
                 return other.base_branch
+        # Prefer active (non-archived, non-merged) Promotion Specs before historical archived ones
+        for other in all_specs:
+            if (
+                other.is_promotion
+                and other.promote_from == spec.target_branch
+                and not other.archived
+                and other.status not in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            ):
+                return other.target_branch
         for other in all_specs:
             if other.status == SpecStatus.CLOSED:
                 continue

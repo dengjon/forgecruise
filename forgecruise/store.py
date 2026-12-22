@@ -1027,31 +1027,66 @@ class RuntimeStore:
                     ),
                 )
             else:
-                # Reset approval if a new commit was pushed to the PR branch
-                keep_approved = int(existing["approved"]) if existing["head_sha"] == head_sha else 0
-                self._conn.execute(
-                    """
-                    UPDATE local_prs SET
-                        target_branch=?,
-                        title=?,
-                        body=?,
-                        head_sha=?,
-                        state=?,
-                        approved=?,
-                        updated_at=?
-                    WHERE branch_name=?
-                    """,
-                    (
-                        target_branch,
-                        title,
-                        body,
-                        head_sha,
-                        PullRequestState.OPEN.value,
-                        keep_approved,
-                        now,
-                        branch_name,
-                    ),
+                reopening_for_new_cycle = (
+                    existing["state"] != PullRequestState.OPEN.value
+                    or existing["spec_id"] != spec_id
                 )
+                if reopening_for_new_cycle:
+                    self._conn.execute(
+                        """
+                        UPDATE local_prs SET
+                            spec_id=?,
+                            target_branch=?,
+                            title=?,
+                            body=?,
+                            head_sha=?,
+                            state=?,
+                            approved=0,
+                            approver=NULL,
+                            merge_sha=NULL,
+                            comments_json='[]',
+                            updated_at=?
+                        WHERE branch_name=?
+                        """,
+                        (
+                            spec_id,
+                            target_branch,
+                            title,
+                            body,
+                            head_sha,
+                            PullRequestState.OPEN.value,
+                            now,
+                            branch_name,
+                        ),
+                    )
+                else:
+                    # Reset approval if a new commit was pushed to the PR branch
+                    keep_approved = (
+                        int(existing["approved"]) if existing["head_sha"] == head_sha else 0
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE local_prs SET
+                            target_branch=?,
+                            title=?,
+                            body=?,
+                            head_sha=?,
+                            state=?,
+                            approved=?,
+                            updated_at=?
+                        WHERE branch_name=?
+                        """,
+                        (
+                            target_branch,
+                            title,
+                            body,
+                            head_sha,
+                            PullRequestState.OPEN.value,
+                            keep_approved,
+                            now,
+                            branch_name,
+                        ),
+                    )
             row = self._conn.execute(
                 "SELECT * FROM local_prs WHERE branch_name = ?",
                 (branch_name,),
