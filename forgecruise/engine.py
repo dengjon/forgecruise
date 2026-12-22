@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -12,6 +13,9 @@ from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import (
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     HandoffMode,
     PrCreationMode,
     ProjectConfig,
@@ -66,7 +70,7 @@ from forgecruise.review import (
 )
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError, build_sanitized_env
+from forgecruise.workspace import WorkspaceError
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
 
@@ -78,6 +82,23 @@ _ACTIVE_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
         HandoffState.READY_FOR_CONVERGE,
     }
 )
+
+
+def _remote_git_env() -> dict[str, str]:
+    """Build a non-interactive remote Git environment preserving SSH/HTTPS auth."""
+    env = dict(os.environ)
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        ENV_GITHUB_APP_PRIVATE_KEY,
+        ENV_GITHUB_APP_PRIVATE_KEY_B64,
+        ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+    ):
+        env.pop(key, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("LANG", "C.UTF-8")
+    return env
 
 
 def _step_id() -> str:
@@ -305,6 +326,8 @@ class WorkflowEngine:
         reviewed_head_sha: str | None = None,
         review_profile: str | None = None,
         verify_profile: str | None = None,
+        handoff_stage: HandoffStage = HandoffStage.HANDOFF,
+        handoff_state: HandoffState = HandoffState.READY_FOR_CONVERGE,
     ) -> HandoffEnvelope:
         """Check paths, commit, push/open Bot PR, attach reference, and publish `fc/state`."""
         resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
@@ -326,9 +349,9 @@ class WorkflowEngine:
         executor_host = self.config.resolved_host_id()
         spec_sha = compute_spec_sha(spec)
         resolved_lessons = list(lessons_used or [])
-        resolved_review_profile = review_profile or self._resolve_review_profile(stage="dispatch")
-        resolved_verify_profile = verify_profile or self._resolve_verify_cmd(spec, stage="dispatch")
-        resolved_reviewed_head = reviewed_head_sha or head_sha
+        resolved_review_profile = review_profile
+        resolved_verify_profile = verify_profile
+        resolved_reviewed_head = reviewed_head_sha
 
         pr_metadata = PullRequestMetadata(
             spec_id=spec.id,
@@ -365,8 +388,8 @@ class WorkflowEngine:
             spec_sha=spec_sha,
             owner=spec.owner,
             executor_host=executor_host,
-            stage=HandoffStage.HANDOFF,
-            state=HandoffState.READY_FOR_CONVERGE,
+            stage=handoff_stage,
+            state=handoff_state,
             branch_name=resolved_branch,
             pr_number=pr.number if pr is not None else None,
             pr_url=pr.url if pr is not None else None,
@@ -601,7 +624,7 @@ class WorkflowEngine:
                 if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                     continue
                 latest = self.store.get_latest_run_for_spec(spec.id)
-                item = self._check_awaiting_approval_item(spec, latest)
+                item = self._check_awaiting_approval_item(spec, latest, all_specs=specs)
                 if item is None:
                     continue
                 assert latest is not None and item.pr is not None
@@ -615,6 +638,14 @@ class WorkflowEngine:
                 elif item.action == "merge_approved":
                     merged_run = self._complete_merge(spec, latest, item.pr)
                     processed.append(merged_run)
+                    handled_spec_ids.add(spec.id)
+                    specs = self.sync_specs()
+                    by_id = {entry.id: entry for entry in specs}
+                    envelopes = self._read_handoff_envelopes(pull_first=False)
+                elif item.action == "promotion_resume":
+                    self._supersede_run_for_new_head(latest, item.pr.head_sha)
+                    resumed_promo = self.execute_promotion(spec)
+                    processed.append(resumed_promo)
                     handled_spec_ids.add(spec.id)
                     specs = self.sync_specs()
                     by_id = {entry.id: entry for entry in specs}
@@ -1419,6 +1450,14 @@ class WorkflowEngine:
                     reviewed_head_sha=head_sha,
                     review_profile=dispatch_review_profile,
                     verify_profile=dispatch_verify_cmd,
+                    handoff_stage=(
+                        HandoffStage.HANDOFF if finalize_dispatch_only else HandoffStage.CONVERGE
+                    ),
+                    handoff_state=(
+                        HandoffState.READY_FOR_CONVERGE
+                        if finalize_dispatch_only
+                        else HandoffState.CONVERGING
+                    ),
                 )
             except WorkspaceError as exc:
                 return (
@@ -1596,9 +1635,16 @@ class WorkflowEngine:
 
         # Claim Converge ownership on fc/state when taking over from Dispatch or manual push
         is_same_host_continuation = existing_run is not None
+        already_claimed_converging = (
+            is_same_host_continuation
+            and resolved_envelope is not None
+            and resolved_envelope.executor_host == executor_host
+            and resolved_envelope.stage == HandoffStage.CONVERGE
+            and resolved_envelope.state == HandoffState.CONVERGING
+        )
         if (
             self._handoff_enabled()
-            and not is_same_host_continuation
+            and not already_claimed_converging
             and (
                 resolved_envelope is None
                 or not resolved_envelope.spec_sha
@@ -1847,14 +1893,25 @@ class WorkflowEngine:
                     return self._complete_merge(spec, run, refreshed_pr)
 
         # Authoritative Converge execution: fetch branch into fresh worktree
-        self._fetch_origin_branches([spec.target_branch, branch_name])
-
         if is_same_host_continuation and run.worktree_path and Path(run.worktree_path).is_dir():
             worktree_path = Path(run.worktree_path)
             base_sha = run.base_sha or self.sandbox.resolve_base_sha(
                 worktree_path, spec.target_branch
             )
         else:
+            if not (isinstance(self.host, LocalGitAdapter) and not self._handoff_enabled()):
+                try:
+                    self._fetch_origin_branches([spec.target_branch, branch_name])
+                except WorkspaceError as exc:
+                    return self._pause_converge_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=str(exc),
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        envelope=resolved_envelope,
+                        spec_sha=current_spec_sha,
+                    )
             try:
                 worktree_path, base_sha = self.sandbox.checkout_existing_branch(
                     spec.id, branch_name, spec.target_branch
@@ -2000,7 +2057,18 @@ class WorkflowEngine:
                     and self._handoff_enabled()
                     and isinstance(self.host, LocalGitAdapter)
                 ):
-                    self._push_branch_to_origin(worktree_path, branch_name, force=True)
+                    try:
+                        self._push_branch_to_origin(worktree_path, branch_name, force=True)
+                    except WorkspaceError as exc:
+                        return self._pause_converge_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=str(exc),
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            envelope=resolved_envelope,
+                            spec_sha=current_spec_sha,
+                        )
                 self._safe_attach_worktree_reference(
                     worktree_path, url=resolved_pr.url, kind="pull_request"
                 )
@@ -2346,7 +2414,19 @@ class WorkflowEngine:
             payload={"branch": source_branch, "target_branch": target_branch, "promotion": True},
         )
 
-        # 1. Check branch mergeability & commits ahead before opening PR
+        # 1. Fetch latest remote branches & check branch mergeability before opening PR
+        if not (isinstance(self.host, LocalGitAdapter) and not self._handoff_enabled()):
+            try:
+                self._fetch_origin_branches([target_branch, source_branch])
+            except WorkspaceError as exc:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=str(exc),
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                )
+
         try:
             mergeable, conflict_files, commits_ahead = self.sandbox.check_branch_mergeability(
                 source_branch, target_branch
@@ -3522,6 +3602,8 @@ class WorkflowEngine:
         self,
         spec: SpecContract,
         latest: RunRecord | None,
+        *,
+        all_specs: list[SpecContract] | None = None,
     ) -> _PendingWorkItem | None:
         if (
             latest is None
@@ -3550,6 +3632,22 @@ class WorkflowEngine:
             and pr.head_sha
             and pr.head_sha != latest.head_sha
         ):
+            if spec.is_promotion:
+                resolved_specs = (
+                    all_specs
+                    if all_specs is not None
+                    else self.spec_store.list_specs(include_archived=True)
+                )
+                if not self._is_promotion_drained(spec, resolved_specs):
+                    return None
+                return _PendingWorkItem(
+                    spec=spec,
+                    action="promotion_resume",
+                    stage="converge",
+                    pr=pr,
+                    latest_run=latest,
+                    reason=f"Promotion PR #{pr.number} head_sha advanced to {pr.head_sha[:8]}.",
+                )
             return _PendingWorkItem(
                 spec=spec,
                 action="converge_resume",
@@ -3823,7 +3921,7 @@ class WorkflowEngine:
                 if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                     continue
                 latest = self.store.get_latest_run_for_spec(spec.id)
-                approval_item = self._check_awaiting_approval_item(spec, latest)
+                approval_item = self._check_awaiting_approval_item(spec, latest, all_specs=specs)
                 if approval_item is not None:
                     items.append(approval_item)
                     seen_ids.add(spec.id)
@@ -4253,7 +4351,7 @@ class WorkflowEngine:
         proc = subprocess.run(
             [git_bin, "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"],
             cwd=self.repo_root,
-            env=build_sanitized_env(),
+            env=_remote_git_env(),
             capture_output=True,
             text=True,
             check=False,
@@ -4270,7 +4368,7 @@ class WorkflowEngine:
         if not self._has_origin_remote():
             return
         git_bin = shutil.which("git") or "/usr/bin/git"
-        env = build_sanitized_env()
+        env = _remote_git_env()
         # Fetch remote branch first so --force-with-lease has fresh tracking info
         if force:
             subprocess.run(
@@ -4308,14 +4406,14 @@ class WorkflowEngine:
         if not self._has_origin_remote():
             return
         git_bin = shutil.which("git") or "/usr/bin/git"
-        env = build_sanitized_env()
+        env = _remote_git_env()
         seen: set[str] = set()
         for branch in branches:
             clean = branch.strip()
             if not clean or clean in seen:
                 continue
             seen.add(clean)
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     git_bin,
                     "-c",
@@ -4330,3 +4428,6 @@ class WorkflowEngine:
                 text=True,
                 check=False,
             )
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise WorkspaceError(f"Failed to fetch branch {clean!r} from origin: {detail}")

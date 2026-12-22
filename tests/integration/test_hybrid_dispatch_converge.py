@@ -5,8 +5,13 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+import pytest
 from forgecruise.config import (
+    ENV_GITHUB_APP_PRIVATE_KEY,
+    ENV_GITHUB_APP_PRIVATE_KEY_B64,
+    ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     HandoffMode,
     PrCreationMode,
     ProjectConfig,
@@ -14,12 +19,13 @@ from forgecruise.config import (
     WorkerRole,
     save_config,
 )
-from forgecruise.engine import WorkflowEngine
-from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+from forgecruise.engine import WorkflowEngine, _remote_git_env
+from forgecruise.handoff import ClaimConflictError, ControlPlaneSyncer, GitStateChannel
 from forgecruise.models import (
     CheckStatus,
     DispatchMode,
     FindingSeverity,
+    HandoffEnvelope,
     HandoffStage,
     HandoffState,
     Lesson,
@@ -39,7 +45,7 @@ from forgecruise.models import (
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -77,6 +83,7 @@ class _SharedRemoteGitHost:
         self._next_number = 1
         self._prs: dict[int, _SharedPRRecord] = {}
         self.statuses: list[tuple[str, str, str, str]] = []
+        self.ensure_pr_calls: list[tuple[str, bool]] = []
 
     def bind(self, local_clone: Path) -> _BoundSharedHost:
         return _BoundSharedHost(self, local_clone)
@@ -130,6 +137,7 @@ class _SharedRemoteGitHost:
         body: str,
         force_push: bool = True,
     ) -> PullRequestInfo:
+        self.ensure_pr_calls.append((branch_name, force_push))
         args = ["push"]
         if force_push:
             args.append("--force")
@@ -921,6 +929,415 @@ def test_shared_bot_pr_creation_spec_sha_drift_and_owner_dispatch_mode_routing(
         assert len(conv_runs) == 1
         assert conv_runs[0].phase == RunPhase.MERGED
         assert conv_runs[0].pr_number == 1  # Converge created the Bot PR in shared_bot mode
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_direct_handoff_worktree_omits_unverified_profiles_and_runs_converge_gates(
+    tmp_path: Path,
+) -> None:
+    repos = _init_two_host_repos(tmp_path)
+    hub = _SharedRemoteGitHost(repos["target_bare"])
+
+    _git(repos["host_a_target"], "checkout", "-b", "feat/direct-handoff")
+    _git(repos["host_a_target"], "push", "origin", "feat/direct-handoff")
+
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            file_path="app/direct.py",
+                            line=1,
+                            title="Must not bypass Converge review",
+                            detail="Direct handoff_worktree caller never ran review or verify.",
+                        )
+                    ],
+                },
+            )
+        }
+    )
+    engine, spec_store, store, _channel = _make_host_engine(
+        spec_clone=repos["host_a_spec"],
+        target_clone=repos["host_a_target"],
+        db_path=tmp_path / "direct.db",
+        worktrees_dir=tmp_path / "direct_wt",
+        host_hub=hub,
+        host_id="solo-host",
+        worker_role=WorkerRole.ALL,
+        runner=runner,
+        max_autofix_rounds=0,
+        dispatch_verify_cmd="python3 -c 'import sys; sys.exit(1)'",
+        converge_verify_cmd="python3 -c 'import sys; sys.exit(1)'",
+    )
+
+    try:
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="direct-primitive-handoff",
+            title="Direct handoff_worktree without review or verify",
+            target_branch="feat/direct-handoff",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec.id)
+        _commit_and_push_specs(repos["host_a_spec"], "feat: add direct handoff spec")
+
+        branch_name = f"fc/{spec.id}-{spec.slug}"
+        worktree_path, base_sha = engine.sandbox.prepare_worktree(
+            spec.id, branch_name, spec.target_branch
+        )
+        (worktree_path / "app" / "direct.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        # Direct FEAT-009 primitive call WITHOUT reviewed_head_sha / review_profile / verify_profile
+        envelope = engine.handoff_worktree(
+            spec,
+            worktree_path,
+            base_sha=base_sha,
+            branch_name=branch_name,
+        )
+        assert envelope.reviewed_head_sha is None
+        assert envelope.review_profile is None
+        assert envelope.verify_profile is None
+        assert envelope.pr_number == 1
+
+        parsed_meta = parse_pr_metadata_comment(hub._prs[1].body)
+        assert parsed_meta is not None
+        assert parsed_meta.review_profile is None
+        assert parsed_meta.verify_profile is None
+
+        # Same-host role=all Converge MUST NOT skip Independent Review or verify_cmd
+        converged = engine.converge_spec(spec, envelope=envelope, worker_role=WorkerRole.ALL)
+        assert converged is not None
+        assert converged.phase == RunPhase.NEEDS_HUMAN
+        assert converged.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert len(runner.review_calls) == 1
+    finally:
+        store.close()
+
+
+def test_updated_awaiting_approval_promotion_pr_routes_through_execute_promotion(
+    tmp_path: Path,
+) -> None:
+    repos = _init_two_host_repos(tmp_path)
+    hub = _SharedRemoteGitHost(repos["target_bare"])
+
+    # Create integration branch with a commit touching app/ (allowed by merged member, not promo)
+    _git(repos["host_a_target"], "checkout", "-b", "feat/promo-train")
+    (repos["host_a_target"] / "app" / "member_part.py").write_text("PART = 1\n", encoding="utf-8")
+    _git(repos["host_a_target"], "add", "app/member_part.py")
+    _git(repos["host_a_target"], "commit", "-m", "feat: member change")
+    _git(repos["host_a_target"], "push", "origin", "feat/promo-train")
+    _git(repos["host_a_target"], "checkout", "main")
+
+    engine, spec_store, store, _channel = _make_host_engine(
+        spec_clone=repos["host_a_spec"],
+        target_clone=repos["host_a_target"],
+        db_path=tmp_path / "promo.db",
+        worktrees_dir=tmp_path / "promo_wt",
+        host_hub=hub,
+        host_id="shared-converge",
+        worker_role=WorkerRole.CONVERGE,
+        runner=MockRunner(),
+    )
+
+    try:
+        # Merged member Spec owns `app/`
+        member = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="member-app",
+            title="Merged member owning app/",
+            target_branch="feat/promo-train",
+            allowed_paths=["app/"],
+        )
+        spec_store.archive_spec(member.id)
+
+        # Promotion Spec itself only declares `docs/` so bare path check would fail on `app/`
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promote-train",
+            title="Promote train to main",
+            target_branch="main",
+            promote_from="feat/promo-train",
+            allowed_paths=["docs/"],
+            integration_review=True,
+        )
+        spec_store.approve_spec(promo.id)
+        _commit_and_push_specs(repos["host_a_spec"], "feat: add promotion spec")
+
+        # 1. Initial promotion run pauses at Gate #4 awaiting approval on protected `main`
+        runs1 = engine.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs1) == 1
+        assert runs1[0].spec_id == promo.id
+        assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs1[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        first_head = runs1[0].head_sha
+        assert first_head is not None
+        assert hub._prs[1].body.startswith("Consolidated Promotion Pull Request")
+
+        # 2. Push a new commit to feat/promo-train from Host B touching `app/extra.py`
+        _git(repos["host_b_target"], "fetch", "origin", "feat/promo-train")
+        _git(
+            repos["host_b_target"],
+            "checkout",
+            "-B",
+            "feat/promo-train",
+            "origin/feat/promo-train",
+        )
+        (repos["host_b_target"] / "app" / "extra.py").write_text("EXTRA = 2\n", encoding="utf-8")
+        _git(repos["host_b_target"], "add", "app/extra.py")
+        _git(repos["host_b_target"], "commit", "-m", "feat: follow-up on promo train")
+        _git(repos["host_b_target"], "push", "origin", "feat/promo-train")
+        second_head = _git(repos["host_b_target"], "rev-parse", "HEAD")
+        assert second_head != first_head
+
+        # 3. With an unmerged active member targeting feat/promo-train, Branch Drain Guard blocks it
+        blocking_member = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="pending-member",
+            title="Unmerged member still on train",
+            target_branch="feat/promo-train",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(blocking_member.id)
+        _commit_and_push_specs(repos["host_a_spec"], "feat: add unmerged member")
+
+        assert engine.inspect_pending_work(worker_role=WorkerRole.CONVERGE) == []
+        assert engine.tick(worker_role=WorkerRole.CONVERGE) == []
+
+        # 4. Close the blocking member -> drain guard clears -> resumes via execute_promotion()
+        spec_store.set_status(blocking_member.id, SpecStatus.CLOSED)
+        _commit_and_push_specs(repos["host_a_spec"], "chore: close blocking member")
+
+        pending = engine.inspect_pending_work(worker_role=WorkerRole.CONVERGE)
+        assert [item["action"] for item in pending] == ["promotion_resume"]
+
+        runs2 = engine.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs2) == 1
+        assert runs2[0].spec_id == promo.id
+        assert runs2[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert runs2[0].head_sha == second_head
+        assert hub._prs[1].body.startswith("Consolidated Promotion Pull Request")
+        # Promotion NEVER force-pushes shared integration branch
+        promo_push_flags = [
+            force for branch, force in hub.ensure_pr_calls if branch == "feat/promo-train"
+        ]
+        assert promo_push_flags
+        assert all(force is False for force in promo_push_flags)
+    finally:
+        store.close()
+
+
+def test_same_host_full_continuation_holds_converging_lock_against_remote_takeover(
+    tmp_path: Path,
+) -> None:
+    repos = _init_two_host_repos(tmp_path)
+    hub = _SharedRemoteGitHost(repos["target_bare"])
+
+    _git(repos["host_a_target"], "checkout", "-b", "feat/full-lock")
+    _git(repos["host_a_target"], "push", "origin", "feat/full-lock")
+    _git(repos["host_b_target"], "fetch", "origin")
+
+    engine_a, spec_store_a, store_a, _channel_a = _make_host_engine(
+        spec_clone=repos["host_a_spec"],
+        target_clone=repos["host_a_target"],
+        db_path=tmp_path / "lock_a.db",
+        worktrees_dir=tmp_path / "lock_wt_a",
+        host_hub=hub,
+        host_id="shared-all-host",
+        worker_role=WorkerRole.ALL,
+        runner=MockRunner(),
+        dispatch_verify_cmd="python3 -c 'import sys; sys.exit(0)'",
+        converge_verify_cmd="python3 -c 'assert 1 + 1 == 2'",
+    )
+    engine_b, _spec_store_b, store_b, channel_b = _make_host_engine(
+        spec_clone=repos["host_b_spec"],
+        target_clone=repos["host_b_target"],
+        db_path=tmp_path / "lock_b.db",
+        worktrees_dir=tmp_path / "lock_wt_b",
+        host_hub=hub,
+        host_id="remote-converge-host",
+        worker_role=WorkerRole.CONVERGE,
+        runner=MockRunner(),
+    )
+
+    try:
+        spec = spec_store_a.create_spec(
+            kind=SpecKind.FIX,
+            slug="full-lock-test",
+            title="Ensure RunStage.FULL holds CONVERGING lock on fc/state",
+            target_branch="feat/full-lock",
+            allowed_paths=["app/"],
+        )
+        spec_store_a.mark_ready(spec.id)
+        _commit_and_push_specs(repos["host_a_spec"], "feat: add full lock spec")
+
+        observed_states: list[tuple[HandoffStage, HandoffState, str]] = []
+        remote_takeover_runs: list[int] = []
+        claim_conflict_seen: list[bool] = []
+
+        orig_verify = engine_a.verify_worktree
+
+        def spy_verify(
+            target_spec: SpecContract,
+            worktree_path: Path,
+            *,
+            stage: str = "dispatch",
+            verify_cmd: str | None = None,
+        ) -> Any:
+            if stage == "converge":
+                env_seen = channel_b.get_envelope("demo", target_spec.id, pull_first=True)
+                assert env_seen is not None
+                observed_states.append((env_seen.stage, env_seen.state, env_seen.executor_host))
+                # Concurrent remote Converge worker MUST fail to claim or take over the Spec
+                remote_takeover_runs.append(len(engine_b.tick(worker_role=WorkerRole.CONVERGE)))
+                try:
+                    channel_b.claim_spec(
+                        HandoffEnvelope(
+                            project_id="demo",
+                            spec_id=target_spec.id,
+                            spec_sha=env_seen.spec_sha,
+                            executor_host="remote-converge-host",
+                            stage=HandoffStage.CONVERGE,
+                            state=HandoffState.CONVERGING,
+                        )
+                    )
+                except ClaimConflictError:
+                    claim_conflict_seen.append(True)
+            return orig_verify(target_spec, worktree_path, stage=stage, verify_cmd=verify_cmd)
+
+        engine_a.verify_worktree = spy_verify  # type: ignore[method-assign]
+
+        runs_a = engine_a.tick(worker_role=WorkerRole.ALL)
+        assert len(runs_a) == 1
+        assert runs_a[0].phase == RunPhase.MERGED
+        assert observed_states == [
+            (HandoffStage.CONVERGE, HandoffState.CONVERGING, "shared-all-host")
+        ]
+        assert remote_takeover_runs == [0]
+        assert claim_conflict_seen == [True]
+    finally:
+        store_a.close()
+        store_b.close()
+
+
+def test_remote_git_helpers_preserve_auth_env_and_surface_fetch_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with monkeypatch.context() as mp:
+        mp.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+        mp.setenv("SSH_AGENT_PID", "4242")
+        mp.setenv("GIT_SSH_COMMAND", "ssh -i /tmp/id_ed25519")
+        mp.setenv("GIT_ASKPASS", "/usr/bin/true")
+        mp.setenv("GH_TOKEN", "ghs_test_token")
+        mp.setenv("GITHUB_TOKEN", "ghp_test_token")
+        mp.setenv("GITLAB_TOKEN", "glpat_test_token")
+        mp.setenv("GH_ENTERPRISE_TOKEN", "ghe_test_token")
+        mp.setenv("GIT_DIR", "/tmp/bad-git-dir")
+        mp.setenv("GIT_WORK_TREE", "/tmp/bad-worktree")
+        mp.setenv("GIT_INDEX_FILE", "/tmp/bad-index")
+        mp.setenv(ENV_GITHUB_APP_PRIVATE_KEY, "secret-pem")
+        mp.setenv(ENV_GITHUB_APP_PRIVATE_KEY_B64, "c2VjcmV0")
+        mp.setenv(ENV_GITHUB_APP_PRIVATE_KEY_PATH, "/tmp/secret.pem")
+
+        env = _remote_git_env()
+        assert env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+        assert env["SSH_AGENT_PID"] == "4242"
+        assert env["GIT_SSH_COMMAND"] == "ssh -i /tmp/id_ed25519"
+        assert env["GIT_ASKPASS"] == "/usr/bin/true"
+        assert env["GH_TOKEN"] == "ghs_test_token"
+        assert env["GITHUB_TOKEN"] == "ghp_test_token"
+        assert env["GITLAB_TOKEN"] == "glpat_test_token"
+        assert env["GH_ENTERPRISE_TOKEN"] == "ghe_test_token"
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        for stripped in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            ENV_GITHUB_APP_PRIVATE_KEY,
+            ENV_GITHUB_APP_PRIVATE_KEY_B64,
+            ENV_GITHUB_APP_PRIVATE_KEY_PATH,
+        ):
+            assert stripped not in env
+
+    repos = _init_two_host_repos(tmp_path)
+    hub = _SharedRemoteGitHost(repos["target_bare"])
+    engine_a, spec_store_a, store_a, _channel_a = _make_host_engine(
+        spec_clone=repos["host_a_spec"],
+        target_clone=repos["host_a_target"],
+        db_path=tmp_path / "auth_a.db",
+        worktrees_dir=tmp_path / "auth_wt_a",
+        host_hub=hub,
+        host_id="laptop-alice",
+        worker_role=WorkerRole.DISPATCH,
+        runner=MockRunner(),
+    )
+    engine_b, _spec_store_b, store_b, _channel_b = _make_host_engine(
+        spec_clone=repos["host_b_spec"],
+        target_clone=repos["host_b_target"],
+        db_path=tmp_path / "auth_b.db",
+        worktrees_dir=tmp_path / "auth_wt_b",
+        host_hub=hub,
+        host_id="shared-converge",
+        worker_role=WorkerRole.CONVERGE,
+        runner=MockRunner(),
+    )
+
+    try:
+        # Verify _fetch_origin_branches & _push_branch_to_origin preserve auth env in subprocesses
+        captured_envs: list[tuple[list[str], dict[str, str]]] = []
+        orig_run = subprocess.run
+
+        def spy_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and "env" in kwargs and isinstance(kwargs["env"], dict):
+                captured_envs.append((list(cmd), dict(kwargs["env"])))
+            return orig_run(cmd, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+            mp.setenv("GH_TOKEN", "ghs_test_token")
+            mp.setenv(ENV_GITHUB_APP_PRIVATE_KEY, "secret-pem")
+            mp.setattr("forgecruise.engine.subprocess.run", spy_run)
+            engine_b._fetch_origin_branches(["main"])
+            engine_a._push_branch_to_origin(repos["host_a_target"], "main", force=False)
+
+        fetch_envs = [env for cmd, env in captured_envs if "fetch" in cmd]
+        push_envs = [env for cmd, env in captured_envs if "push" in cmd]
+        assert fetch_envs and push_envs
+        for sub_env in (*fetch_envs, *push_envs):
+            assert sub_env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+            assert sub_env["GH_TOKEN"] == "ghs_test_token"
+            assert ENV_GITHUB_APP_PRIVATE_KEY not in sub_env
+
+        # _fetch_origin_branches raises WorkspaceError on non-zero exit instead of silent ignore
+        with pytest.raises(WorkspaceError, match="Failed to fetch branch"):
+            engine_b._fetch_origin_branches(["nonexistent-remote-branch"])
+
+        spec = spec_store_a.create_spec(
+            kind=SpecKind.FIX,
+            slug="fetch-failure-surface",
+            title="Surface remote fetch failures in converge_spec",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec_store_a.mark_ready(spec.id)
+        _commit_and_push_specs(repos["host_a_spec"], "feat: add fetch failure spec")
+
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 1
+
+        # Break Host B's target origin URL so remote fetch fails cleanly
+        _git(repos["host_b_target"], "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+
+        runs_b = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b) == 1
+        assert runs_b[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs_b[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "Failed to fetch branch" in runs_b[0].status_reason
     finally:
         store_a.close()
         store_b.close()
