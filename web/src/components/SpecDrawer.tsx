@@ -1,9 +1,11 @@
 import {
   ArrowDownRight,
   ArrowUpRight,
+  Clock,
   ExternalLink,
   FileCode2,
   GitBranch,
+  GitMerge,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -46,6 +48,12 @@ export function SpecDrawer({
               <StatusBadge value={spec.status} variant="status" />
               {spec.active_gate ? (
                 <StatusBadge value={spec.active_gate} variant="gate" />
+              ) : null}
+              {spec.status === "merged" && !spec.landed_on_default_branch ? (
+                <span className="fc-pill fc-pill-amber">
+                  <Clock className="h-3 w-3" />
+                  Pending promotion
+                </span>
               ) : null}
             </div>
             <h2 className="m-0 text-base font-semibold leading-snug">
@@ -141,7 +149,126 @@ export function SpecDrawer({
               ) : null}
             </div>
           </div>
+
+          {spec.base_branch ? (
+            <div className="fc-panel-muted p-2.5">
+              <div className="mb-1 text-[11px] text-[var(--fc-text-muted)]">
+                Base Branch
+              </div>
+              <div className="fc-mono flex items-center gap-1.5 font-medium">
+                <GitBranch className="h-3.5 w-3.5 opacity-70" />
+                <span>{spec.base_branch}</span>
+              </div>
+            </div>
+          ) : null}
+
+          {spec.merge_strategy ? (
+            <div className="fc-panel-muted p-2.5">
+              <div className="mb-1 text-[11px] text-[var(--fc-text-muted)]">
+                Merge Strategy
+              </div>
+              <div className="fc-mono font-medium uppercase">
+                {spec.merge_strategy}
+              </div>
+            </div>
+          ) : null}
+
+          {spec.promotion_spec_id ? (
+            <div className="fc-panel-muted col-span-2 p-2.5">
+              <div className="mb-1 text-[11px] text-[var(--fc-text-muted)]">
+                Promotion Spec
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  aria-label={`Open promotion spec ${spec.promotion_spec_id}`}
+                  onClick={() => onSelectSpec(spec.promotion_spec_id!)}
+                  className="fc-btn !px-2 !py-0.5 fc-mono !text-xs"
+                >
+                  <GitMerge className="h-3 w-3 opacity-70" />
+                  <span>{spec.promotion_spec_id}</span>
+                </button>
+                {spec.status === "merged" && !spec.landed_on_default_branch ? (
+                  <span className="fc-pill fc-pill-amber !text-[10px]">
+                    Pending promotion
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
         </div>
+
+        {/* Promotion Integration Details */}
+        {spec.promote_from ? (
+          <div className="mt-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--fc-text-muted)]">
+                Integration Promotion
+              </div>
+              <span
+                className={`fc-pill fc-mono ${
+                  spec.branch_total_count > 0 &&
+                  spec.branch_merged_count >= spec.branch_total_count
+                    ? "fc-pill-emerald"
+                    : "fc-pill-blue"
+                }`}
+              >
+                {spec.branch_merged_count}/{spec.branch_total_count} merged
+              </span>
+            </div>
+            <div className="fc-panel-muted space-y-2.5 p-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="fc-pill fc-pill-accent fc-mono">
+                  <GitMerge className="h-3 w-3" />
+                  Promote: {spec.promote_from} -&gt; {spec.target_branch}
+                </span>
+                {spec.merge_strategy ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    strategy: {spec.merge_strategy}
+                  </span>
+                ) : null}
+              </div>
+              <div>
+                <div className="mb-1.5 text-[11px] text-[var(--fc-text-muted)]">
+                  Branch Member Specs ({spec.branch_merged_count}/{spec.branch_total_count} merged)
+                </div>
+                {spec.branch_member_ids && spec.branch_member_ids.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {spec.branch_member_ids.map((memberId) => {
+                      const isPending = spec.pending_branch_specs?.includes(memberId);
+                      return (
+                        <button
+                          key={memberId}
+                          type="button"
+                          aria-label={`Open branch member ${memberId}`}
+                          onClick={() => onSelectSpec(memberId)}
+                          className={`fc-btn !px-2 !py-0.5 fc-mono !text-xs ${
+                            isPending ? "border-[var(--fc-amber-border)]" : ""
+                          }`}
+                        >
+                          <span>{memberId}</span>
+                          {isPending ? (
+                            <span className="text-[10px] text-[var(--fc-amber)]">
+                              pending
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-[var(--fc-emerald)]">
+                              merged
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <span className="text-xs text-[var(--fc-text-muted)]">
+                    No member specs targeting {spec.promote_from}.
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {/* Dependency Navigation Pills */}
         <div className="mt-4 space-y-2.5">

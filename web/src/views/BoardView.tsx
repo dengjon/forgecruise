@@ -2,7 +2,9 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Clock,
   GitBranch,
+  GitMerge,
   GitPullRequest,
   Search,
 } from "lucide-react";
@@ -65,6 +67,7 @@ const LANES: LaneDefinition[] = [
 
 export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
   const [kindFilter, setKindFilter] = useState<string>("all");
+  const [branchFilter, setBranchFilter] = useState<string>("all");
   const [query, setQuery] = useState<string>("");
 
   const needsYouSpecs = useMemo(
@@ -72,20 +75,41 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
     [specs],
   );
 
+  const availableBranches = useMemo(() => {
+    const branches = new Set<string>();
+    for (const spec of specs) {
+      if (spec.target_branch) {
+        branches.add(spec.target_branch);
+      }
+      if (spec.promote_from) {
+        branches.add(spec.promote_from);
+      }
+    }
+    return Array.from(branches).sort((a, b) => a.localeCompare(b));
+  }, [specs]);
+
   const filteredSpecs = useMemo(() => {
     const q = query.trim().toLowerCase();
     return specs.filter((spec) => {
       if (kindFilter !== "all" && spec.kind !== kindFilter) {
         return false;
       }
+      if (
+        branchFilter !== "all" &&
+        spec.target_branch !== branchFilter &&
+        spec.promote_from !== branchFilter
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         spec.id.toLowerCase().includes(q) ||
         spec.title.toLowerCase().includes(q) ||
-        spec.target_branch.toLowerCase().includes(q)
+        spec.target_branch.toLowerCase().includes(q) ||
+        (spec.promote_from?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [specs, kindFilter, query]);
+  }, [specs, kindFilter, branchFilter, query]);
 
   return (
     <div className="space-y-4">
@@ -194,16 +218,35 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
           })}
         </div>
 
-        <div className="fc-panel flex items-center gap-2 px-3 py-1.5">
-          <Search className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter specs by ID, title, or branch..."
-            aria-label="Search specs"
-            className="w-60 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
-          />
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="fc-panel flex items-center gap-1.5 px-2.5 py-1.5 text-xs">
+            <GitBranch className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
+            <select
+              aria-label="Filter by branch"
+              value={branchFilter}
+              onChange={(e) => setBranchFilter(e.target.value)}
+              className="fc-mono cursor-pointer border-0 bg-transparent pr-1 text-xs text-[var(--fc-text)] outline-none"
+            >
+              <option value="all">All Branches</option>
+              {availableBranches.map((branch) => (
+                <option key={branch} value={branch}>
+                  {branch}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="fc-panel flex items-center gap-2 px-3 py-1.5">
+            <Search className="h-3.5 w-3.5 text-[var(--fc-text-muted)]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter specs by ID, title, or branch..."
+              aria-label="Search specs"
+              className="w-60 border-0 bg-transparent text-xs text-[var(--fc-text)] outline-none placeholder:text-[var(--fc-text-muted)]"
+            />
+          </div>
         </div>
       </div>
 
@@ -264,6 +307,34 @@ export function BoardView({ specs, onSelectSpec, onOpenRun }: BoardViewProps) {
                       <div className="text-xs font-medium leading-snug">
                         {spec.title}
                       </div>
+
+                      {spec.promote_from ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="fc-pill fc-pill-accent fc-mono">
+                            <GitMerge className="h-3 w-3" />
+                            Promote: {spec.promote_from} -&gt; {spec.target_branch}
+                          </span>
+                          <span
+                            className={`fc-pill fc-mono ${
+                              spec.branch_total_count > 0 &&
+                              spec.branch_merged_count >= spec.branch_total_count
+                                ? "fc-pill-emerald"
+                                : "fc-pill-blue"
+                            }`}
+                          >
+                            {spec.branch_merged_count}/{spec.branch_total_count} merged
+                          </span>
+                        </div>
+                      ) : null}
+
+                      {spec.status === "merged" && !spec.landed_on_default_branch ? (
+                        <div>
+                          <span className="fc-pill fc-pill-amber">
+                            <Clock className="h-3 w-3" />
+                            Pending promotion
+                          </span>
+                        </div>
+                      ) : null}
 
                       {spec.active_gate ? (
                         <div>

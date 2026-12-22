@@ -119,7 +119,11 @@ def create_app(
         cfg = _reload_config()
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
+        views = runtime.build_spec_views(
+            specs,
+            cli_project_flag=cli_flag,
+            default_branch=cfg.default_branch,
+        )
 
         counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
         for view in views:
@@ -154,10 +158,19 @@ def create_app(
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
     def list_specs(
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+        target_branch: str | None = Query(
+            default=None,
+            description="Optional target_branch or promote_from branch filter",
+        ),
     ) -> list[SpecView]:
+        cfg = _reload_config()
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
+        views = runtime.build_spec_views(
+            specs,
+            cli_project_flag=cli_flag,
+            default_branch=cfg.default_branch,
+        )
         if owner is not None and owner.strip():
             target_owner = owner.strip().lower()
             views = [
@@ -165,13 +178,25 @@ def create_app(
                 for view in views
                 if view.owner is not None and view.owner.strip().lower() == target_owner
             ]
+        if target_branch is not None and target_branch.strip():
+            branch_name = target_branch.strip()
+            views = [
+                view
+                for view in views
+                if view.target_branch == branch_name or view.promote_from == branch_name
+            ]
         return views
 
     @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
     def get_spec(spec_id: str) -> SpecView:
+        cfg = _reload_config()
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
-        views = runtime.build_spec_views(specs, cli_project_flag=cli_flag)
+        views = runtime.build_spec_views(
+            specs,
+            cli_project_flag=cli_flag,
+            default_branch=cfg.default_branch,
+        )
         target = spec_id.strip().upper()
         for view in views:
             if view.id == target:

@@ -399,6 +399,185 @@ class FilesystemSpecStore:
         dest_file.write_text(render_spec_markdown(updated), encoding="utf-8")
         return updated.model_copy(update={"file_path": self._rel_path(dest_file)})
 
+    def retarget_specs(
+        self,
+        spec_ids: list[str],
+        *,
+        target_branch: str,
+        base_branch: str | None = None,
+    ) -> list[SpecContract]:
+        """Atomically retarget mutable pre-execution Specs onto `target_branch`."""
+        if not spec_ids:
+            raise SpecValidationError("Provide at least one Spec ID to retarget")
+
+        clean_target = target_branch.strip()
+        if not clean_target:
+            raise SpecValidationError("target_branch cannot be empty")
+        clean_base = (
+            base_branch.strip() if base_branch is not None and base_branch.strip() else None
+        )
+
+        normalized_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_id in spec_ids:
+            cleaned = raw_id.strip().upper()
+            if not cleaned:
+                raise SpecValidationError("Spec ID cannot be empty")
+            if cleaned not in seen_ids:
+                seen_ids.add(cleaned)
+                normalized_ids.append(cleaned)
+
+        all_specs = self.list_specs(include_archived=True)
+        by_id = {item.id: item for item in all_specs}
+        mutable_statuses = {
+            SpecStatus.DRAFT,
+            SpecStatus.REVIEW_REQUIRED,
+            SpecStatus.READY,
+            SpecStatus.NEEDS_HUMAN,
+        }
+
+        updated_by_id: dict[str, SpecContract] = {}
+        for target_id in normalized_ids:
+            spec = by_id.get(target_id)
+            if spec is None:
+                raise SpecNotFoundError(f"Spec {target_id!r} not found under {self.specs_root}")
+            if spec.is_promotion:
+                raise SpecValidationError(
+                    f"Cannot retarget Promotion Spec {spec.id} (promote_from={spec.promote_from!r})"
+                )
+            if spec.archived or spec.status not in mutable_statuses:
+                raise SpecValidationError(
+                    f"Cannot retarget Spec {spec.id} in status {spec.status.value!r}"
+                )
+
+            payload = spec.model_dump()
+            payload["target_branch"] = clean_target
+            if base_branch is not None:
+                payload["base_branch"] = clean_base
+            elif spec.base_branch == clean_target:
+                payload["base_branch"] = None
+            try:
+                candidate = SpecContract.model_validate(payload)
+            except ValidationError as exc:
+                raise SpecValidationError(f"Spec validation failed for {spec.id}: {exc}") from exc
+            updated_by_id[spec.id] = candidate
+
+        candidate_all = [updated_by_id.get(item.id, item) for item in all_specs]
+        graph_errors = self.validate_dependency_graph(candidate_all)
+        if graph_errors:
+            raise SpecValidationError("; ".join(graph_errors))
+
+        originals: dict[Path, str] = {}
+        saved: list[SpecContract] = []
+        try:
+            for target_id in normalized_ids:
+                updated_spec = updated_by_id[target_id]
+                dest_file = self._spec_file_for(updated_spec)
+                if dest_file.is_file():
+                    originals[dest_file] = dest_file.read_text(encoding="utf-8")
+                saved.append(self.save_spec(updated_spec))
+        except Exception:
+            for path, raw_text in originals.items():
+                path.write_text(raw_text, encoding="utf-8")
+            raise
+        return saved
+
+    def create_promotion_spec(
+        self,
+        *,
+        promote_from: str,
+        target_branch: str,
+        kind: SpecKind = SpecKind.FEAT,
+        title: str | None = None,
+        slug: str | None = None,
+        spec_id: str | None = None,
+        depends_on: list[str] | None = None,
+        merge_strategy: MergeStrategy | str | None = None,
+        integration_review: bool = True,
+        wait_for_branch_specs: bool = True,
+        base_sync_strategy: BaseSyncStrategy | str = BaseSyncStrategy.TRIAL_MERGE,
+        verify_cmd: str | None = None,
+        owner: str | None = None,
+        reviewers: list[str] | None = None,
+        dispatch_mode: DispatchMode | str = DispatchMode.ANY,
+        spec_review: bool | None = None,
+        spec_id_strategy: SpecIdStrategy | str = SpecIdStrategy.SEQUENTIAL,
+        body_markdown: str | None = None,
+    ) -> SpecContract:
+        """Create and persist a validated Promotion Spec for `promote_from` -> `target_branch`."""
+        clean_promote_from = promote_from.strip()
+        clean_target = target_branch.strip()
+        if not clean_promote_from:
+            raise SpecValidationError("promote_from cannot be empty")
+        if not clean_target:
+            raise SpecValidationError("target_branch cannot be empty")
+        if clean_promote_from == clean_target:
+            raise SpecValidationError(
+                f"promote_from ({clean_promote_from!r}) "
+                f"cannot equal target_branch ({clean_target!r})"
+            )
+
+        existing_specs = self.list_specs(include_archived=True)
+        if depends_on is None:
+            resolved_depends_on = sorted(
+                item.id
+                for item in existing_specs
+                if item.target_branch == clean_promote_from and item.status != SpecStatus.CLOSED
+            )
+        else:
+            resolved_depends_on = list(depends_on)
+
+        resolved_title = (
+            title.strip()
+            if title and title.strip()
+            else f"Promote {clean_promote_from} into {clean_target}"
+        )
+        resolved_slug = (
+            slugify(slug)
+            if slug and slug.strip()
+            else slugify(f"promote-{clean_promote_from}-to-{clean_target}")
+        )
+        resolved_body = (
+            body_markdown
+            if body_markdown is not None
+            else (
+                "## Goal\n"
+                f"Promote integration branch `{clean_promote_from}` into `{clean_target}`.\n\n"
+                "## Scope & Non-Goals\n"
+                f"- In scope: Consolidate and verify changes merged into `{clean_promote_from}`.\n"
+                "- Out of scope: Unrelated changes outside the integration branch.\n\n"
+                "## Acceptance Criteria\n"
+                f"- [ ] All member Specs targeting `{clean_promote_from}` are merged.\n"
+                "- [ ] Holistic integration review and verification pass with exit code 0.\n"
+            )
+        )
+
+        created = self.create_spec(
+            kind=kind,
+            slug=resolved_slug,
+            title=resolved_title,
+            target_branch=clean_target,
+            promote_from=clean_promote_from,
+            wait_for_branch_specs=wait_for_branch_specs,
+            merge_strategy=merge_strategy,
+            integration_review=integration_review,
+            base_sync_strategy=base_sync_strategy,
+            spec_id=spec_id,
+            spec_id_strategy=spec_id_strategy,
+            owner=owner,
+            reviewers=reviewers,
+            dispatch_mode=dispatch_mode,
+            depends_on=resolved_depends_on,
+            spec_review=spec_review,
+            verify_cmd=verify_cmd,
+            body_markdown=resolved_body,
+        )
+        graph_errors = self.validate_dependency_graph()
+        if graph_errors:
+            shutil.rmtree(self._spec_file_for(created).parent, ignore_errors=True)
+            raise SpecValidationError("; ".join(graph_errors))
+        return created
+
     def validate_dependency_graph(self, specs: list[SpecContract] | None = None) -> list[str]:
         """Validate `depends_on` references, branch lineage, promotions, and dependency cycles."""
         all_specs = specs if specs is not None else self.list_specs(include_archived=True)

@@ -940,3 +940,169 @@ def test_branch_lineage_dag_validation_rules(temp_repo: Path) -> None:
     # Archiving/merging the first Promotion Spec allows the second to be the sole active one
     spec_store.archive_spec(promo.id)
     assert spec_store.validate_dependency_graph() == []
+
+
+def test_retarget_specs_validation_and_atomic_rollback(temp_repo: Path) -> None:
+    spec_store = FilesystemSpecStore(
+        specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
+    )
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="collab-base",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="collab-child",
+        target_branch="main",
+        depends_on=[s1.id],
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s1.id)  # review_required
+    spec_store.mark_ready(s2.id)  # ready
+
+    # 1. Partial retarget breaks dependency lineage (s2 on main cannot depend on s1 on feat/collab)
+    with pytest.raises(SpecValidationError, match="incompatible branch lineage"):
+        spec_store.retarget_specs([s1.id], target_branch="feat/collab", base_branch="main")
+    # Zero partial writes on disk
+    assert spec_store.get_spec(s1.id).target_branch == "main"
+    assert spec_store.get_spec(s1.id).base_branch is None
+
+    # 2. Retargeting both together succeeds atomically
+    retargeted = spec_store.retarget_specs(
+        [s1.id, s2.id],
+        target_branch="feat/collab",
+        base_branch="main",
+    )
+    assert [s.id for s in retargeted] == [s1.id, s2.id]
+    assert spec_store.get_spec(s1.id).target_branch == "feat/collab"
+    assert spec_store.get_spec(s1.id).base_branch == "main"
+    assert spec_store.get_spec(s2.id).target_branch == "feat/collab"
+    assert spec_store.get_spec(s2.id).base_branch == "main"
+    assert spec_store.validate_dependency_graph() == []
+
+    # 3. Retargeting back to main clears matching base_branch automatically
+    back = spec_store.retarget_specs([s1.id, s2.id], target_branch="main")
+    assert all(s.target_branch == "main" and s.base_branch is None for s in back)
+
+    # 4. Reject active, merged, closed, unknown, or Promotion specs without partial writes
+    s_active = spec_store.create_spec(kind=SpecKind.FIX, slug="active-spec", target_branch="main")
+    spec_store.set_status(s_active.id, SpecStatus.ACTIVE)
+
+    s_closed = spec_store.create_spec(kind=SpecKind.FIX, slug="closed-spec", target_branch="main")
+    spec_store.set_status(s_closed.id, SpecStatus.CLOSED)
+
+    s_merged = spec_store.create_spec(kind=SpecKind.FIX, slug="merged-spec", target_branch="main")
+    spec_store.archive_spec(s_merged.id)
+
+    promo = spec_store.create_promotion_spec(
+        promote_from="feat/collab",
+        target_branch="main",
+    )
+
+    with pytest.raises(SpecNotFoundError):
+        spec_store.retarget_specs([s1.id, "FIX-999"], target_branch="feat/collab")
+    assert spec_store.get_spec(s1.id).target_branch == "main"
+
+    for bad_spec in (s_active, s_closed, s_merged, promo):
+        with pytest.raises(SpecValidationError):
+            spec_store.retarget_specs([s1.id, bad_spec.id], target_branch="feat/collab")
+        assert spec_store.get_spec(s1.id).target_branch == "main"
+
+    # 5. Conflicting base_branch against another spec on the same target_branch is rejected
+    s_other = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="existing-collab",
+        target_branch="feat/collab",
+        base_branch="main",
+    )
+    assert s_other.base_branch == "main"
+    with pytest.raises(SpecValidationError, match="Conflicting base_branch"):
+        spec_store.retarget_specs(
+            [s1.id, s2.id], target_branch="feat/collab", base_branch="develop"
+        )
+    assert spec_store.get_spec(s1.id).target_branch == "main"
+    assert spec_store.get_spec(s2.id).target_branch == "main"
+
+
+def test_create_promotion_spec_auto_discovery_and_rollback(temp_repo: Path) -> None:
+    spec_store = FilesystemSpecStore(
+        specs_root_path(temp_repo, load_config(temp_repo)), repo_root=temp_repo
+    )
+
+    m1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="branch-part-1",
+        target_branch="feat/multi-mode",
+        base_branch="main",
+    )
+    m2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="branch-part-2",
+        target_branch="feat/multi-mode",
+        depends_on=[m1.id],
+    )
+    m_closed = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="branch-closed",
+        target_branch="feat/multi-mode",
+    )
+    spec_store.set_status(m_closed.id, SpecStatus.CLOSED)
+    _unrelated = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unrelated-main",
+        target_branch="main",
+    )
+
+    promo = spec_store.create_promotion_spec(
+        promote_from="feat/multi-mode",
+        target_branch="main",
+        merge_strategy=MergeStrategy.MERGE,
+        base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+        verify_cmd="pytest -q",
+        owner="dennis",
+    )
+    assert promo.id == "PROMOTE-001"
+    assert promo.is_promotion is True
+    assert promo.promote_from == "feat/multi-mode"
+    assert promo.target_branch == "main"
+    assert promo.depends_on == sorted([m1.id, m2.id])
+    assert promo.merge_strategy == MergeStrategy.MERGE
+    assert promo.base_sync_strategy == BaseSyncStrategy.MERGE_BASE
+    assert promo.verify_cmd == "pytest -q"
+    assert promo.owner == "dennis"
+    assert promo.spec_review is False
+    assert spec_store.validate_dependency_graph() == []
+
+    # Duplicate active Promotion Spec for same branch pair is rejected and rolled back cleanly
+    with pytest.raises(SpecValidationError, match="Duplicate active Promotion Specs"):
+        spec_store.create_promotion_spec(
+            promote_from="feat/multi-mode",
+            target_branch="main",
+        )
+    all_ids = [item.id for item in spec_store.list_specs(include_archived=True)]
+    assert "PROMOTE-002" not in all_ids
+
+    # Explicit depends_on and explicit spec_id are respected
+    other_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="other-branch-task",
+        target_branch="feat/other",
+        base_branch="main",
+    )
+    explicit_promo = spec_store.create_promotion_spec(
+        promote_from="feat/other",
+        target_branch="main",
+        spec_id="PROMOTE-099",
+        depends_on=[other_spec.id],
+        integration_review=False,
+        wait_for_branch_specs=False,
+        spec_review=True,
+    )
+    assert explicit_promo.id == "PROMOTE-099"
+    assert explicit_promo.depends_on == [other_spec.id]
+    assert explicit_promo.integration_review is False
+    assert explicit_promo.wait_for_branch_specs is False
+    assert explicit_promo.spec_review is True

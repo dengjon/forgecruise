@@ -26,7 +26,13 @@ async function getJson<T>(path: string): Promise<T> {
 
 export const apiClient = {
   getOverview: () => getJson<OverviewResponse>("/api/overview"),
-  listSpecs: () => getJson<SpecView[]>("/api/specs"),
+  listSpecs: (filters?: { owner?: string; targetBranch?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.owner) params.set("owner", filters.owner);
+    if (filters?.targetBranch) params.set("target_branch", filters.targetBranch);
+    const qs = params.toString();
+    return getJson<SpecView[]>(qs ? `/api/specs?${qs}` : "/api/specs");
+  },
   getSpec: (specId: string) => getJson<SpecView>(`/api/specs/${encodeURIComponent(specId)}`),
   listRuns: () => getJson<RunRecord[]>("/api/runs"),
   getRun: (runId: string) => getJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),

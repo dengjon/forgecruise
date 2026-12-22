@@ -809,14 +809,73 @@ class RuntimeStore:
         specs: list[SpecContract],
         *,
         cli_project_flag: str = "",
+        default_branch: str | None = None,
     ) -> list[SpecView]:
         """Join `specs` with dependency edges and latest run state into `SpecView` records."""
         by_id = {spec.id: spec for spec in specs}
         dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
+        promos_by_source: dict[str, list[SpecContract]] = {}
+        members_by_branch: dict[str, list[SpecContract]] = {}
         for spec in specs:
             for dep_id in spec.depends_on:
                 if dep_id in dependents_map:
                     dependents_map[dep_id].append(spec.id)
+            if spec.status != SpecStatus.CLOSED:
+                members_by_branch.setdefault(spec.target_branch, []).append(spec)
+                if spec.is_promotion and spec.promote_from is not None:
+                    promos_by_source.setdefault(spec.promote_from, []).append(spec)
+
+        def _match_promotion(item: SpecContract) -> SpecContract | None:
+            candidates = [
+                promo
+                for promo in promos_by_source.get(item.target_branch, [])
+                if promo.id != item.id
+            ]
+            if not candidates:
+                return None
+            if len(candidates) == 1:
+                return candidates[0]
+
+            active_candidates = [
+                promo
+                for promo in candidates
+                if not promo.archived and promo.status != SpecStatus.MERGED
+            ]
+            merged_candidates = [promo for promo in candidates if promo.status == SpecStatus.MERGED]
+            if item.status == SpecStatus.MERGED:
+                for promo in merged_candidates:
+                    if item.id in promo.depends_on:
+                        return promo
+                for promo in active_candidates:
+                    if item.id in promo.depends_on:
+                        return promo
+                if active_candidates:
+                    return active_candidates[-1]
+                if merged_candidates:
+                    return merged_candidates[-1]
+            else:
+                for promo in active_candidates:
+                    if item.id in promo.depends_on:
+                        return promo
+                if active_candidates:
+                    return active_candidates[-1]
+            return candidates[-1]
+
+        def _has_landed_on_default(item: SpecContract, visited: set[str] | None = None) -> bool:
+            if item.status != SpecStatus.MERGED:
+                return False
+            if default_branch is not None and item.target_branch == default_branch:
+                return True
+            seen = set(visited) if visited is not None else set()
+            if item.id in seen:
+                return False
+            seen.add(item.id)
+            promo = _match_promotion(item)
+            if promo is None or promo.status != SpecStatus.MERGED:
+                return False
+            if default_branch is None:
+                return True
+            return _has_landed_on_default(promo, seen)
 
         views: list[SpecView] = []
         for spec in specs:
@@ -827,6 +886,35 @@ class RuntimeStore:
                 if dep_id not in by_id or by_id[dep_id].status != SpecStatus.MERGED
             ]
 
+            branch_member_ids: list[str] = []
+            branch_merged_count = 0
+            branch_total_count = 0
+            pending_branch_specs: list[str] = []
+            if spec.is_promotion and spec.promote_from is not None:
+                members = sorted(
+                    (
+                        member
+                        for member in members_by_branch.get(spec.promote_from, [])
+                        if member.id != spec.id
+                    ),
+                    key=lambda member: member.id,
+                )
+                branch_member_ids = [member.id for member in members]
+                branch_total_count = len(members)
+                branch_merged_count = sum(
+                    1 for member in members if member.status == SpecStatus.MERGED
+                )
+                pending_branch_specs = [
+                    member.id for member in members if member.status != SpecStatus.MERGED
+                ]
+                if spec.wait_for_branch_specs:
+                    for pending_id in pending_branch_specs:
+                        if pending_id not in unmet:
+                            unmet.append(pending_id)
+
+            matching_promo = _match_promotion(spec)
+            promotion_spec_id = matching_promo.id if matching_promo is not None else None
+
             # Project transient runtime status from SQLite without mutating `spec.md` on disk
             if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                 effective_status = spec.status
@@ -836,6 +924,10 @@ class RuntimeStore:
                 effective_status = SpecStatus.NEEDS_HUMAN
             else:
                 effective_status = spec.status
+
+            landed_on_default_branch = (
+                effective_status == SpecStatus.MERGED and _has_landed_on_default(spec)
+            )
 
             active_gate: NeedsHumanGate | None = None
             gate_reason = ""
@@ -869,6 +961,12 @@ class RuntimeStore:
                     autofix_round=latest_run.autofix_round if latest_run else 0,
                     pr_number=latest_run.pr_number if latest_run else None,
                     pr_url=latest_run.pr_url if latest_run else None,
+                    branch_member_ids=branch_member_ids,
+                    branch_merged_count=branch_merged_count,
+                    branch_total_count=branch_total_count,
+                    pending_branch_specs=pending_branch_specs,
+                    promotion_spec_id=promotion_spec_id,
+                    landed_on_default_branch=landed_on_default_branch,
                 )
             )
         return views
