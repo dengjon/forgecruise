@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,9 @@ from forgecruise.models import (
     CheckStatus,
     DispatchMode,
     FindingSeverity,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
@@ -34,6 +38,31 @@ from forgecruise.models import (
     TimelineStep,
     utc_now_iso,
 )
+
+_ACTIVE_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
+    {
+        HandoffState.CLAIMING,
+        HandoffState.RUNNING,
+        HandoffState.CONVERGING,
+        HandoffState.READY_FOR_CONVERGE,
+    }
+)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS specs_index (
@@ -810,8 +839,14 @@ class RuntimeStore:
         *,
         cli_project_flag: str = "",
         default_branch: str | None = None,
+        handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     ) -> list[SpecView]:
-        """Join `specs` with dependency edges and latest run state into `SpecView` records."""
+        """Join `specs` with dependency edges, local runs, and remote `fc/state` envelopes."""
+        envelope_map: dict[str, HandoffEnvelope] = {}
+        if handoff_envelopes:
+            for key, env in handoff_envelopes.items():
+                envelope_map[key.strip().upper()] = env
+
         by_id = {spec.id: spec for spec in specs}
         dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
         promos_by_source: dict[str, list[SpecContract]] = {}
@@ -914,16 +949,42 @@ class RuntimeStore:
 
             matching_promo = _match_promotion(spec)
             promotion_spec_id = matching_promo.id if matching_promo is not None else None
+            envelope = envelope_map.get(spec.id.upper())
 
-            # Project transient runtime status from SQLite without mutating `spec.md` on disk
+            # Project transient runtime status from SQLite and remote `fc/state` without
+            # mutating `spec.md` on disk
+            use_handoff = False
             if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                 effective_status = spec.status
-            elif latest_run is not None and latest_run.phase.is_transient:
-                effective_status = SpecStatus.ACTIVE
-            elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
-                effective_status = SpecStatus.NEEDS_HUMAN
             else:
-                effective_status = spec.status
+                local_has_projection = latest_run is not None and (
+                    latest_run.phase.is_transient or latest_run.phase == RunPhase.NEEDS_HUMAN
+                )
+                if envelope is not None:
+                    if not local_has_projection:
+                        use_handoff = True
+                    else:
+                        assert latest_run is not None
+                        run_dt = _parse_iso_utc(latest_run.updated_at)
+                        env_dt = _parse_iso_utc(envelope.updated_at)
+                        if run_dt is not None and env_dt is not None:
+                            use_handoff = env_dt > run_dt
+                        else:
+                            use_handoff = envelope.updated_at > latest_run.updated_at
+
+                if use_handoff and envelope is not None:
+                    if envelope.state in _ACTIVE_HANDOFF_STATES:
+                        effective_status = SpecStatus.ACTIVE
+                    elif envelope.state == HandoffState.NEEDS_HUMAN:
+                        effective_status = SpecStatus.NEEDS_HUMAN
+                    else:
+                        effective_status = spec.status
+                elif latest_run is not None and latest_run.phase.is_transient:
+                    effective_status = SpecStatus.ACTIVE
+                elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
+                    effective_status = SpecStatus.NEEDS_HUMAN
+                else:
+                    effective_status = spec.status
 
             landed_on_default_branch = (
                 effective_status == SpecStatus.MERGED and _has_landed_on_default(spec)
@@ -932,15 +993,47 @@ class RuntimeStore:
             active_gate: NeedsHumanGate | None = None
             gate_reason = ""
             suggested_cli: str | None = None
+            handoff_stage: HandoffStage | None = None
+            handoff_state: HandoffState | None = None
+            executor_host: str | None = None
+            dispatch_error_excerpt: str | None = None
+            projected_handoff: HandoffEnvelope | None = None
+            pr_number = latest_run.pr_number if latest_run else None
+            pr_url = latest_run.pr_url if latest_run else None
+            autofix_round = latest_run.autofix_round if latest_run else 0
+
+            if use_handoff and envelope is not None:
+                handoff_stage = envelope.stage
+                handoff_state = envelope.state
+                executor_host = envelope.executor_host
+                dispatch_error_excerpt = envelope.error_excerpt or None
+                projected_handoff = envelope
+                pr_number = envelope.pr_number
+                pr_url = envelope.pr_url
+                autofix_round = envelope.dispatch_rounds
 
             if effective_status == SpecStatus.REVIEW_REQUIRED:
                 active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
                 gate_reason = "Spec contract requires human approval before autonomous dispatch."
                 suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
-            elif effective_status == SpecStatus.NEEDS_HUMAN and latest_run is not None:
-                active_gate = latest_run.needs_human_gate
-                gate_reason = latest_run.status_reason
-                suggested_cli = latest_run.suggested_cli
+            elif effective_status == SpecStatus.NEEDS_HUMAN:
+                if (
+                    use_handoff
+                    and envelope is not None
+                    and envelope.state == HandoffState.NEEDS_HUMAN
+                ):
+                    active_gate = envelope.gate
+                    gate_reason = envelope.reason
+                    if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                        suggested_cli = f"forgecruise pr approve {spec.id}{cli_project_flag}"
+                    elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
+                        suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
+                    else:
+                        suggested_cli = f"forgecruise run retry {spec.id}{cli_project_flag}"
+                elif latest_run is not None:
+                    active_gate = latest_run.needs_human_gate
+                    gate_reason = latest_run.status_reason
+                    suggested_cli = latest_run.suggested_cli
             elif effective_status == SpecStatus.DRAFT:
                 suggested_cli = f"forgecruise spec ready {spec.id}{cli_project_flag}"
             elif effective_status == SpecStatus.READY and not unmet:
@@ -958,15 +1051,20 @@ class RuntimeStore:
                     suggested_cli=suggested_cli,
                     latest_run_id=latest_run.id if latest_run else None,
                     latest_run_phase=latest_run.phase if latest_run else None,
-                    autofix_round=latest_run.autofix_round if latest_run else 0,
-                    pr_number=latest_run.pr_number if latest_run else None,
-                    pr_url=latest_run.pr_url if latest_run else None,
+                    autofix_round=autofix_round,
+                    pr_number=pr_number,
+                    pr_url=pr_url,
                     branch_member_ids=branch_member_ids,
                     branch_merged_count=branch_merged_count,
                     branch_total_count=branch_total_count,
                     pending_branch_specs=pending_branch_specs,
                     promotion_spec_id=promotion_spec_id,
                     landed_on_default_branch=landed_on_default_branch,
+                    handoff_stage=handoff_stage,
+                    handoff_state=handoff_state,
+                    executor_host=executor_host,
+                    dispatch_error_excerpt=dispatch_error_excerpt,
+                    handoff=projected_handoff,
                 )
             )
         return views

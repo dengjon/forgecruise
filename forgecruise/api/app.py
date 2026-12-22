@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from forgecruise import __version__
 from forgecruise.config import (
+    HandoffMode,
     ProjectConfig,
     WorkspaceContext,
     WorkspaceMode,
@@ -25,11 +26,13 @@ from forgecruise.config import (
     specs_root_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     FindingSeverity,
+    HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
     LessonStatus,
@@ -95,6 +98,22 @@ def create_app(
             ).config
         return load_config(ctx.control_root)
 
+    def _load_handoff_envelopes(cfg: ProjectConfig) -> dict[str, HandoffEnvelope]:
+        """Read cached/local `fc/state` envelopes strictly read-only (zero Git mutations)."""
+        if cfg.handoff_mode != HandoffMode.GIT_STATE:
+            return {}
+        channel = GitStateChannel(
+            ctx.control_root,
+            handoff_branch=cfg.handoff_branch,
+            single_repo=False,
+        )
+        project_filter = ctx.project_id if ctx.mode == WorkspaceMode.MULTI_PROJECT else None
+        try:
+            envelopes = channel.list_envelopes(project_id=project_filter, pull_first=False)
+        except HandoffError:
+            return {}
+        return {item.spec_id.upper(): item for item in envelopes}
+
     app = FastAPI(
         title="ForgeCruise Engineering Console API",
         version=__version__,
@@ -123,6 +142,7 @@ def create_app(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
 
         counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
@@ -170,6 +190,7 @@ def create_app(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
         if owner is not None and owner.strip():
             target_owner = owner.strip().lower()
@@ -196,6 +217,7 @@ def create_app(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
         target = spec_id.strip().upper()
         for view in views:

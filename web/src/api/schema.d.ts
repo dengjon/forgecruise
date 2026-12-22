@@ -184,6 +184,91 @@ export interface components {
             detail?: components["schemas"]["ValidationError"][];
         };
         /**
+         * HandoffEnvelope
+         * @description Platform-agnostic cross-machine coordination record persisted on `fc/state`.
+         */
+        HandoffEnvelope: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Session Ref */
+            ade_session_ref?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
+            /** Branch Name */
+            branch_name?: string | null;
+            /**
+             * Coding Ms
+             * @default 0
+             */
+            coding_ms: number;
+            /**
+             * Dispatch Rounds
+             * @default 0
+             */
+            dispatch_rounds: number;
+            /**
+             * Error Excerpt
+             * @default
+             */
+            error_excerpt: string;
+            /** Executor Host */
+            executor_host: string;
+            gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Lessons Used */
+            lessons_used?: string[];
+            /**
+             * Local Review Ms
+             * @default 0
+             */
+            local_review_ms: number;
+            /** Owner */
+            owner?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Pr Url */
+            pr_url?: string | null;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Review Profile */
+            review_profile?: string | null;
+            /** Reviewed Head Sha */
+            reviewed_head_sha?: string | null;
+            /**
+             * Schema Version
+             * @default v1
+             */
+            schema_version: string;
+            /** Spec Id */
+            spec_id: string;
+            /** Spec Sha */
+            spec_sha: string;
+            stage: components["schemas"]["HandoffStage"];
+            state: components["schemas"]["HandoffState"];
+            /** Updated At */
+            updated_at?: string;
+            /** Verify Profile */
+            verify_profile?: string | null;
+        };
+        /**
+         * HandoffStage
+         * @description Cross-machine workflow stage recorded in `fc/state` handoff envelopes.
+         * @enum {string}
+         */
+        HandoffStage: "dispatch" | "handoff" | "converge" | "done";
+        /**
+         * HandoffState
+         * @description Cross-machine execution state recorded in `fc/state` handoff envelopes.
+         * @enum {string}
+         */
+        HandoffState: "claiming" | "running" | "ready_for_converge" | "converging" | "needs_human" | "merged";
+        /**
          * HarnessSnapshot
          * @description Combined read-only Harness payload for CLI and `/api/harness`.
          */
@@ -572,8 +657,12 @@ export interface components {
             dependents?: string[];
             /** Depends On */
             depends_on?: string[];
+            /** Dispatch Error Excerpt */
+            dispatch_error_excerpt?: string | null;
             /** @default any */
             dispatch_mode: components["schemas"]["DispatchMode"];
+            /** Executor Host */
+            executor_host?: string | null;
             /**
              * File Path
              * @default
@@ -584,6 +673,9 @@ export interface components {
              * @default
              */
             gate_reason: string;
+            handoff?: components["schemas"]["HandoffEnvelope"] | null;
+            handoff_stage?: components["schemas"]["HandoffStage"] | null;
+            handoff_state?: components["schemas"]["HandoffState"] | null;
             /** Id */
             id: string;
             /**

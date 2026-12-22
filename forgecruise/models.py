@@ -86,6 +86,26 @@ class NeedsHumanGate(StrEnum):
     AWAITING_PR_APPROVAL = "awaiting_pr_approval"
 
 
+class HandoffStage(StrEnum):
+    """Cross-machine workflow stage recorded in `fc/state` handoff envelopes."""
+
+    DISPATCH = "dispatch"
+    HANDOFF = "handoff"
+    CONVERGE = "converge"
+    DONE = "done"
+
+
+class HandoffState(StrEnum):
+    """Cross-machine execution state recorded in `fc/state` handoff envelopes."""
+
+    CLAIMING = "claiming"
+    RUNNING = "running"
+    READY_FOR_CONVERGE = "ready_for_converge"
+    CONVERGING = "converging"
+    NEEDS_HUMAN = "needs_human"
+    MERGED = "merged"
+
+
 class RunPhase(StrEnum):
     """Execution state machine phases for an autonomous run."""
 
@@ -354,6 +374,74 @@ def compute_spec_sha(spec: SpecContract) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+class HandoffEnvelope(BaseModel):
+    """Platform-agnostic cross-machine coordination record persisted on `fc/state`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "v1"
+    project_id: str
+    spec_id: str = Field(min_length=1)
+    spec_sha: str
+    owner: str | None = None
+    executor_host: str = Field(min_length=1)
+    stage: HandoffStage
+    state: HandoffState
+    gate: NeedsHumanGate | None = None
+    reason: str = ""
+    error_excerpt: str = ""
+    branch_name: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    head_sha: str | None = None
+    reviewed_head_sha: str | None = None
+    review_profile: str | None = None
+    verify_profile: str | None = None
+    dispatch_rounds: int = Field(default=0, ge=0)
+    coding_ms: int = Field(default=0, ge=0)
+    local_review_ms: int = Field(default=0, ge=0)
+    lessons_used: list[str] = Field(default_factory=list)
+    ade_provider: str | None = None
+    ade_workspace_ref: str | None = None
+    ade_session_ref: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+    @field_validator("executor_host")
+    @classmethod
+    def _strip_executor_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("executor_host cannot be empty")
+        return cleaned
+
+    @field_validator(
+        "owner",
+        "branch_name",
+        "pr_url",
+        "head_sha",
+        "reviewed_head_sha",
+        "review_profile",
+        "verify_profile",
+        "ade_provider",
+        "ade_workspace_ref",
+        "ade_session_ref",
+    )
+    @classmethod
+    def _strip_optional_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
@@ -373,6 +461,11 @@ class SpecView(SpecContract):
     pending_branch_specs: list[str] = Field(default_factory=list)
     promotion_spec_id: str | None = None
     landed_on_default_branch: bool = False
+    handoff_stage: HandoffStage | None = None
+    handoff_state: HandoffState | None = None
+    executor_host: str | None = None
+    dispatch_error_excerpt: str | None = None
+    handoff: HandoffEnvelope | None = None
 
 
 class PathBoundaryCheck(BaseModel):
