@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -14,10 +17,16 @@ from pydantic import BaseModel, ConfigDict
 
 from forgecruise import __version__
 from forgecruise.config import (
+    ConfigError,
+    HandoffMode,
     ProjectConfig,
     WorkspaceContext,
     WorkspaceMode,
+    find_workspace_root,
+    list_workspace_projects,
     load_config,
+    load_local_overrides,
+    load_workspace_config,
     load_workspace_project_context,
     resolve_workspace,
     runtime_db_path,
@@ -25,22 +34,29 @@ from forgecruise.config import (
     specs_root_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    FailureCluster,
     FindingSeverity,
+    HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
     LessonStatus,
     OverviewResponse,
+    ProjectSummary,
+    ReviewFinding,
     RunDetail,
-    RunPhase,
     RunRecord,
+    RunStage,
     RuntimeEvent,
     SpecKind,
     SpecStatus,
     SpecView,
+    Suggestion,
     utc_now_iso,
 )
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
@@ -68,6 +84,742 @@ def _format_sse(event: RuntimeEvent) -> str:
     return f"id: {event.id}\nevent: {event.event_type}\ndata: {data_json}\n\n"
 
 
+def _mount_static_spa(app: FastAPI, web_dist_dir: Path | None) -> None:
+    dist_dir = web_dist_dir if web_dist_dir is not None else _default_web_dist()
+    index_html = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_html.is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def serve_spa_root() -> FileResponse:
+            return FileResponse(index_html)
+
+        @app.get("/{spa_path:path}", include_in_schema=False)
+        def serve_spa_fallback(spa_path: str) -> FileResponse:
+            if spa_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            candidate = (dist_dir / spa_path).resolve()
+            if candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(index_html)
+
+
+def _normalize_filter(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _matches_owner_text(spec_owner: str | None, target_owner: str | None) -> bool:
+    if target_owner is None:
+        return True
+    return spec_owner is not None and spec_owner.strip().lower() == target_owner.lower()
+
+
+def _is_active_run(run: RunRecord) -> bool:
+    if not run.phase.is_transient:
+        return False
+    return not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
+
+
+def _load_handoff_envelopes_for_context(
+    ctx: WorkspaceContext,
+    cfg: ProjectConfig,
+) -> dict[str, HandoffEnvelope]:
+    """Read cached/local `fc/state` envelopes strictly read-only (zero Git mutations)."""
+    if cfg.handoff_mode != HandoffMode.GIT_STATE:
+        return {}
+    channel = GitStateChannel(
+        ctx.workspace_root,
+        handoff_branch=cfg.handoff_branch,
+        single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+    )
+    project_filter = ctx.project_id if ctx.mode == WorkspaceMode.MULTI_PROJECT else None
+    try:
+        envelopes = channel.list_envelopes(project_id=project_filter, pull_first=False)
+    except HandoffError:
+        return {}
+    return {item.spec_id.upper(): item for item in envelopes}
+
+
+def _envelope_fingerprint(env: HandoffEnvelope) -> tuple[Any, ...]:
+    return (
+        env.updated_at,
+        env.stage.value,
+        env.state.value,
+        env.gate.value if env.gate else None,
+        env.head_sha,
+        env.pr_number,
+        env.reason,
+        env.error_excerpt,
+        env.executor_host,
+        env.owner,
+    )
+
+
+class _WorkspaceEventHub:
+    """Monotonic in-memory ledger aggregating SQLite WAL and `fc/state` updates across projects."""
+
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        stores: Mapping[str, RuntimeStore] | None = None,
+        max_buffer: int = 2000,
+    ) -> None:
+        self._workspace_root = workspace_root
+        self._injected_stores = dict(stores) if stores is not None else {}
+        self._max_buffer = max_buffer
+        self._lock = threading.RLock()
+        self._next_id = 1
+        self._events: list[RuntimeEvent] = []
+        self._last_raw_id: dict[str, int] = {}
+        self._handoff_fingerprints: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._initialized = False
+
+    @contextmanager
+    def _open_store(self, ctx: WorkspaceContext) -> Iterator[RuntimeStore]:
+        proj_id = ctx.project_id or ctx.config.project_name
+        injected = self._injected_stores.get(proj_id)
+        if injected is not None:
+            yield injected
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            yield store
+
+    def _append_locked(self, event: RuntimeEvent) -> None:
+        assigned = event.model_copy(update={"id": self._next_id})
+        self._next_id += 1
+        self._events.append(assigned)
+        if len(self._events) > self._max_buffer:
+            self._events = self._events[-self._max_buffer :]
+
+    def sync(self) -> None:
+        """Poll all registered projects' SQLite WAL and `fc/state` envelopes read-only."""
+        with self._lock:
+            proj_ids = list_workspace_projects(self._workspace_root)
+            pending_wal: list[tuple[str, str, int, RuntimeEvent]] = []
+            pending_handoff: list[RuntimeEvent] = []
+
+            for proj_id in proj_ids:
+                try:
+                    ctx = load_workspace_project_context(self._workspace_root, proj_id)
+                except ConfigError:
+                    continue
+
+                # 1. Poll SQLite WAL events for this project
+                if proj_id in self._injected_stores or ctx.runtime_db.is_file():
+                    try:
+                        with self._open_store(ctx) as store:
+                            last_id = self._last_raw_id.get(proj_id, 0)
+                            batch = store.list_events(since_id=last_id, limit=500)
+                            for ev in batch:
+                                if ev.id > last_id:
+                                    last_id = ev.id
+                                pending_wal.append(
+                                    (
+                                        ev.created_at,
+                                        proj_id,
+                                        ev.id,
+                                        ev.model_copy(update={"project_id": proj_id}),
+                                    )
+                                )
+                            self._last_raw_id[proj_id] = last_id
+                    except Exception:
+                        pass
+
+                # 2. Poll read-only `fc/state` envelopes for this project
+                envelopes = _load_handoff_envelopes_for_context(ctx, ctx.config)
+                for spec_id, env in envelopes.items():
+                    key = (proj_id, spec_id)
+                    fp = _envelope_fingerprint(env)
+                    prev = self._handoff_fingerprints.get(key)
+                    if prev is None:
+                        self._handoff_fingerprints[key] = fp
+                        if self._initialized:
+                            pending_handoff.append(
+                                RuntimeEvent(
+                                    id=0,
+                                    project_id=proj_id,
+                                    event_type="handoff.updated",
+                                    spec_id=env.spec_id,
+                                    message=(
+                                        f"Remote {env.stage.value} ({env.state.value}) "
+                                        f"on {env.executor_host}"
+                                        + (f": {env.reason}" if env.reason else "")
+                                    ),
+                                    payload={
+                                        "stage": env.stage.value,
+                                        "state": env.state.value,
+                                        "executor_host": env.executor_host,
+                                        "gate": env.gate.value if env.gate else None,
+                                        "owner": env.owner,
+                                        "error_excerpt": env.error_excerpt,
+                                    },
+                                    created_at=env.updated_at,
+                                )
+                            )
+                    elif prev != fp:
+                        self._handoff_fingerprints[key] = fp
+                        pending_handoff.append(
+                            RuntimeEvent(
+                                id=0,
+                                project_id=proj_id,
+                                event_type="handoff.updated",
+                                spec_id=env.spec_id,
+                                message=(
+                                    f"Remote {env.stage.value} ({env.state.value}) "
+                                    f"on {env.executor_host}"
+                                    + (f": {env.reason}" if env.reason else "")
+                                ),
+                                payload={
+                                    "stage": env.stage.value,
+                                    "state": env.state.value,
+                                    "executor_host": env.executor_host,
+                                    "gate": env.gate.value if env.gate else None,
+                                    "owner": env.owner,
+                                    "error_excerpt": env.error_excerpt,
+                                },
+                                created_at=env.updated_at,
+                            )
+                        )
+
+            pending_wal.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _ts, _pid, _raw_id, ev in pending_wal:
+                self._append_locked(ev)
+            for ev in pending_handoff:
+                self._append_locked(ev)
+            self._initialized = True
+
+    def latest_event_id(self) -> int:
+        self.sync()
+        with self._lock:
+            return self._next_id - 1
+
+    def list_events(
+        self,
+        *,
+        since_id: int = 0,
+        limit: int = 200,
+        project: str | None = None,
+        owner: str | None = None,
+        owner_specs: set[tuple[str, str]] | None = None,
+    ) -> list[RuntimeEvent]:
+        self.sync()
+        proj_norm = project.strip().lower() if project else None
+        owner_norm = owner.strip().lower() if owner else None
+        with self._lock:
+            matched: list[RuntimeEvent] = []
+            for ev in self._events:
+                if ev.id <= since_id:
+                    continue
+                if proj_norm is not None and (ev.project_id or "").lower() != proj_norm:
+                    continue
+                if owner_norm is not None:
+                    payload_owner = ev.payload.get("owner")
+                    matches_payload = (
+                        isinstance(payload_owner, str)
+                        and payload_owner.strip().lower() == owner_norm
+                    )
+                    matches_spec = (
+                        owner_specs is not None
+                        and ev.project_id is not None
+                        and ev.spec_id is not None
+                        and (ev.project_id, ev.spec_id.upper()) in owner_specs
+                    )
+                    if not (matches_payload or matches_spec):
+                        continue
+                matched.append(ev)
+                if len(matched) >= limit:
+                    break
+            return matched
+
+
+def create_workspace_app(
+    workspace_root: Path,
+    *,
+    stores: Mapping[str, RuntimeStore] | None = None,
+    web_dist_dir: Path | None = None,
+) -> FastAPI:
+    """Create a workspace-level strictly read-only FastAPI app across all registered projects."""
+    ws_root = workspace_root.expanduser().resolve()
+    load_workspace_config(ws_root)
+    injected_stores = dict(stores) if stores is not None else {}
+    event_hub = _WorkspaceEventHub(ws_root, stores=injected_stores)
+
+    @contextmanager
+    def _open_project_store(ctx: WorkspaceContext) -> Iterator[RuntimeStore]:
+        proj_id = ctx.project_id or ctx.config.project_name
+        injected = injected_stores.get(proj_id)
+        if injected is not None:
+            yield injected
+            return
+        with RuntimeStore(ctx.runtime_db) as store:
+            yield store
+
+    def _resolve_project_contexts(project: str | None = None) -> list[WorkspaceContext]:
+        proj_ids = list_workspace_projects(ws_root)
+        target_project = _normalize_filter(project)
+        if target_project is not None:
+            matched = next(
+                (pid for pid in proj_ids if pid.lower() == target_project.lower()),
+                None,
+            )
+            if matched is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Project {target_project!r} not found in workspace",
+                )
+            return [load_workspace_project_context(ws_root, matched)]
+
+        contexts: list[WorkspaceContext] = []
+        for pid in proj_ids:
+            try:
+                contexts.append(load_workspace_project_context(ws_root, pid))
+            except ConfigError:
+                continue
+        return contexts
+
+    def _load_project_views(
+        ctx: WorkspaceContext,
+        store: RuntimeStore,
+    ) -> list[SpecView]:
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        specs = spec_store.list_specs(include_archived=True)
+        store.sync_specs(specs)
+        views = store.build_spec_views(
+            specs,
+            cli_project_flag=ctx.cli_project_flag,
+            default_branch=ctx.config.default_branch,
+            handoff_envelopes=_load_handoff_envelopes_for_context(ctx, ctx.config),
+        )
+        return [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
+
+    def _owner_spec_keys(project: str | None, owner: str | None) -> set[tuple[str, str]] | None:
+        target_owner = _normalize_filter(owner)
+        if target_owner is None:
+            return None
+        keys: set[tuple[str, str]] = set()
+        for ctx in _resolve_project_contexts(project):
+            proj_id = ctx.project_id or ctx.config.project_name
+            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            for spec in spec_store.list_specs(include_archived=True):
+                if _matches_owner_text(spec.owner, target_owner):
+                    keys.add((proj_id, spec.id.upper()))
+        return keys
+
+    app = FastAPI(
+        title="ForgeCruise Engineering Console API",
+        version=__version__,
+        description="Read-only telemetry, Spec board, Run timeline, Harness advisor, and SSE.",
+    )
+    app.state.workspace_root = ws_root
+    app.state.workspace_mode = WorkspaceMode.MULTI_PROJECT.value
+
+    @app.get("/api/health", response_model=HealthResponse, operation_id="getHealth")
+    def get_health() -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            version=__version__,
+            project_name=ws_root.name or "workspace",
+        )
+
+    @app.get("/api/projects", response_model=list[ProjectSummary], operation_id="listProjects")
+    def list_projects() -> list[ProjectSummary]:
+        summaries: list[ProjectSummary] = []
+        for ctx in _resolve_project_contexts(None):
+            proj_id = ctx.project_id or ctx.config.project_name
+            with _open_project_store(ctx) as store:
+                views = _load_project_views(ctx, store)
+                active_runs = [run for run in store.list_runs() if _is_active_run(run)]
+            summaries.append(
+                ProjectSummary(
+                    project_id=proj_id,
+                    project_name=ctx.config.project_name,
+                    host=ctx.config.host.value,
+                    runner=ctx.config.runner.value,
+                    default_branch=ctx.config.default_branch,
+                    specs_count=len(views),
+                    needs_you_count=sum(1 for v in views if v.active_gate is not None),
+                    active_runs_count=len(active_runs),
+                    repo_url=ctx.config.repo_url,
+                )
+            )
+        return summaries
+
+    @app.get("/api/overview", response_model=OverviewResponse, operation_id="getOverview")
+    def get_overview(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> OverviewResponse:
+        target_owner = _normalize_filter(owner)
+        contexts = _resolve_project_contexts(project)
+        ws_cfg = load_workspace_config(ws_root)
+        local_cfg = load_local_overrides(ws_root)
+
+        counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
+        needs_you_count = 0
+        active_runs_count = 0
+        active_lessons_count = 0
+
+        for ctx in contexts:
+            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            with _open_project_store(ctx) as store:
+                views = _load_project_views(ctx, store)
+                if target_owner is not None:
+                    views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
+                matching_spec_ids = {v.id for v in views}
+                for view in views:
+                    counts_by_status[view.status.value] = (
+                        counts_by_status.get(view.status.value, 0) + 1
+                    )
+                needs_you_count += sum(1 for view in views if view.active_gate is not None)
+                active_runs = [
+                    run
+                    for run in store.list_runs()
+                    if _is_active_run(run)
+                    and (target_owner is None or run.spec_id in matching_spec_ids)
+                ]
+                active_runs_count += len(active_runs)
+            active_lessons_count += len(lesson_store.list_lessons(status=LessonStatus.ACTIVE))
+
+        if project is not None and contexts:
+            cfg = contexts[0].config
+            return OverviewResponse(
+                project_name=cfg.project_name,
+                workspace_mode=WorkspaceMode.MULTI_PROJECT.value,
+                repo_url=cfg.repo_url,
+                default_branch=cfg.default_branch,
+                protected_branches=cfg.protected_branches,
+                protected_paths=cfg.protected_paths,
+                runner=cfg.runner.value,
+                host=cfg.host.value,
+                worker_role=cfg.worker_role.value,
+                handoff_mode=cfg.handoff_mode.value,
+                pr_creation_mode=cfg.pr_creation_mode.value,
+                default_dispatch_mode=cfg.default_dispatch_mode.value,
+                max_concurrent_runs=cfg.max_concurrent_runs,
+                max_autofix_rounds=cfg.max_autofix_rounds,
+                counts_by_status=counts_by_status,
+                needs_you_count=needs_you_count,
+                active_runs_count=active_runs_count,
+                active_lessons_count=active_lessons_count,
+                latest_event_id=event_hub.latest_event_id(),
+            )
+
+        distinct_branches = {ctx.config.default_branch for ctx in contexts}
+        distinct_hosts = {ctx.config.host.value for ctx in contexts}
+        distinct_runners = {ctx.config.runner.value for ctx in contexts}
+        default_branch = next(iter(distinct_branches)) if len(distinct_branches) == 1 else "multi"
+        host_label = (
+            next(iter(distinct_hosts))
+            if len(distinct_hosts) == 1
+            else ("multi" if distinct_hosts else (local_cfg.host or ws_cfg.host).value)
+        )
+        runner_label = (
+            next(iter(distinct_runners))
+            if len(distinct_runners) == 1
+            else ("multi" if distinct_runners else (local_cfg.runner or ws_cfg.runner).value)
+        )
+        effective_handoff = local_cfg.handoff_mode or ws_cfg.handoff_mode
+        if any(ctx.config.handoff_mode == HandoffMode.GIT_STATE for ctx in contexts):
+            effective_handoff = HandoffMode.GIT_STATE
+
+        return OverviewResponse(
+            project_name=ws_root.name or "workspace",
+            workspace_mode=WorkspaceMode.MULTI_PROJECT.value,
+            repo_url=None,
+            default_branch=default_branch,
+            protected_branches=ws_cfg.protected_branches,
+            protected_paths=ws_cfg.protected_paths,
+            runner=runner_label,
+            host=host_label,
+            worker_role=(local_cfg.worker_role or ws_cfg.worker_role).value,
+            handoff_mode=effective_handoff.value,
+            pr_creation_mode=(local_cfg.pr_creation_mode or ws_cfg.pr_creation_mode).value,
+            default_dispatch_mode=(
+                local_cfg.default_dispatch_mode or ws_cfg.default_dispatch_mode
+            ).value,
+            max_concurrent_runs=ws_cfg.max_concurrent_runs,
+            max_autofix_rounds=ws_cfg.max_autofix_rounds,
+            counts_by_status=counts_by_status,
+            needs_you_count=needs_you_count,
+            active_runs_count=active_runs_count,
+            active_lessons_count=active_lessons_count,
+            latest_event_id=event_hub.latest_event_id(),
+        )
+
+    @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
+    def list_specs(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+        target_branch: str | None = Query(
+            default=None,
+            description="Optional target_branch or promote_from branch filter",
+        ),
+    ) -> list[SpecView]:
+        target_owner = _normalize_filter(owner)
+        branch_name = _normalize_filter(target_branch)
+        all_views: list[SpecView] = []
+        for ctx in _resolve_project_contexts(project):
+            with _open_project_store(ctx) as store:
+                views = _load_project_views(ctx, store)
+            if target_owner is not None:
+                views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
+            if branch_name is not None:
+                views = [
+                    v
+                    for v in views
+                    if v.target_branch == branch_name or v.promote_from == branch_name
+                ]
+            all_views.extend(views)
+        return all_views
+
+    @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
+    def get_spec(
+        spec_id: str,
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+    ) -> SpecView:
+        target = spec_id.strip().upper()
+        for ctx in _resolve_project_contexts(project):
+            with _open_project_store(ctx) as store:
+                views = _load_project_views(ctx, store)
+            for view in views:
+                if view.id == target:
+                    return view
+        raise HTTPException(status_code=404, detail=f"Spec {target!r} not found")
+
+    @app.get("/api/runs", response_model=list[RunRecord], operation_id="listRuns")
+    def list_runs(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> list[RunRecord]:
+        target_owner = _normalize_filter(owner)
+        target_spec = _normalize_filter(spec_id)
+        collected: list[RunRecord] = []
+
+        for ctx in _resolve_project_contexts(project):
+            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            with _open_project_store(ctx) as store:
+                if target_spec is not None:
+                    try:
+                        spec = spec_store.get_spec(target_spec)
+                    except SpecNotFoundError:
+                        continue
+                    if not _matches_owner_text(spec.owner, target_owner):
+                        continue
+                    proj_runs = store.list_runs(spec_id=target_spec)
+                elif target_owner is not None:
+                    specs = spec_store.list_specs(include_archived=True)
+                    store.sync_specs(specs)
+                    matching_ids = {
+                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
+                    }
+                    if not matching_ids:
+                        continue
+                    proj_runs = [r for r in store.list_runs() if r.spec_id in matching_ids]
+                else:
+                    proj_runs = store.list_runs()
+
+                collected.extend(
+                    r.model_copy(update={"project_id": ctx.project_id}) for r in proj_runs
+                )
+
+        collected.sort(key=lambda r: (r.started_at, r.id), reverse=True)
+        return collected
+
+    @app.get("/api/runs/{run_id}", response_model=RunDetail, operation_id="getRun")
+    def get_run(
+        run_id: str,
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+    ) -> RunDetail:
+        for ctx in _resolve_project_contexts(project):
+            with _open_project_store(ctx) as store:
+                detail = store.get_run_detail(run_id)
+            if detail is not None:
+                return detail.model_copy(update={"project_id": ctx.project_id})
+        raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+
+    @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
+    def get_harness(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> HarnessSnapshot:
+        target_owner = _normalize_filter(owner)
+        contexts = _resolve_project_contexts(project)
+
+        if len(contexts) == 1:
+            ctx = contexts[0]
+            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            with _open_project_store(ctx) as store:
+                runs = store.list_runs()
+                if target_owner is not None:
+                    matching_ids = {
+                        s.id
+                        for s in spec_store.list_specs(include_archived=True)
+                        if _matches_owner_text(s.owner, target_owner)
+                    }
+                    runs = [r for r in runs if r.spec_id in matching_ids]
+                run_ids = {r.id for r in runs}
+                findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
+            lessons = lesson_store.list_lessons()
+            return build_harness_snapshot(
+                runs=runs,
+                findings=findings,
+                lessons=lessons,
+                cli_project_flag=ctx.cli_project_flag,
+            )
+
+        namespaced_runs: list[RunRecord] = []
+        namespaced_findings: list[ReviewFinding] = []
+        merged_clusters: dict[str, dict[str, Any]] = {}
+        merged_suggestions: list[Suggestion] = []
+        all_lessons: list[Lesson] = []
+
+        for ctx in contexts:
+            proj_id = ctx.project_id or ctx.config.project_name
+            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+            with _open_project_store(ctx) as store:
+                runs = store.list_runs()
+                if target_owner is not None:
+                    matching_ids = {
+                        s.id
+                        for s in spec_store.list_specs(include_archived=True)
+                        if _matches_owner_text(s.owner, target_owner)
+                    }
+                    runs = [r for r in runs if r.spec_id in matching_ids]
+                run_ids = {r.id for r in runs}
+                findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
+            lessons = lesson_store.list_lessons()
+            all_lessons.extend(lessons)
+
+            for run in runs:
+                namespaced_runs.append(run.model_copy(update={"id": f"{proj_id}:{run.id}"}))
+            for finding in findings:
+                namespaced_findings.append(
+                    finding.model_copy(update={"run_id": f"{proj_id}:{finding.run_id}"})
+                )
+
+            snap = build_harness_snapshot(
+                runs=runs,
+                findings=findings,
+                lessons=lessons,
+                cli_project_flag=ctx.cli_project_flag,
+            )
+            for cluster in snap.clusters:
+                entry = merged_clusters.setdefault(
+                    cluster.cluster_key,
+                    {
+                        "category": cluster.category,
+                        "count": 0,
+                        "affected_specs": set(),
+                        "sample_reason": cluster.sample_reason,
+                    },
+                )
+                entry["count"] += cluster.count
+                entry["affected_specs"].update(cluster.affected_specs)
+
+            for sug in snap.suggestions:
+                idx = len(merged_suggestions) + 1
+                merged_suggestions.append(
+                    sug.model_copy(
+                        update={
+                            "id": f"SUG-{idx:03d}",
+                            "title": f"[{proj_id}] {sug.title}",
+                        }
+                    )
+                )
+
+        telemetry = compute_telemetry(namespaced_runs, namespaced_findings)
+        clusters = sorted(
+            [
+                FailureCluster(
+                    cluster_key=key,
+                    category=str(data["category"]),
+                    count=int(data["count"]),
+                    affected_specs=sorted(data["affected_specs"]),
+                    sample_reason=str(data["sample_reason"]),
+                )
+                for key, data in merged_clusters.items()
+            ],
+            key=lambda item: (-item.count, item.cluster_key),
+        )
+        return HarnessSnapshot(
+            telemetry=telemetry,
+            clusters=clusters,
+            suggestions=merged_suggestions,
+            lessons=all_lessons,
+        )
+
+    @app.get("/api/events", operation_id="streamEvents")
+    async def stream_events(
+        request: Request,
+        since_id: int = Query(default=0, ge=0),
+        max_events: int | None = Query(default=None, ge=1),
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> StreamingResponse:
+        target_project = _normalize_filter(project)
+        target_owner = _normalize_filter(owner)
+        if target_project is not None:
+            # Validate project exists eagerly so invalid ?project= returns 404
+            _resolve_project_contexts(target_project)
+
+        header_last_id = request.headers.get("last-event-id", "").strip()
+        cursor = int(header_last_id) if header_last_id.isdigit() else since_id
+
+        async def _event_generator() -> AsyncIterator[str]:
+            nonlocal cursor
+            emitted_count = 0
+            idle_ticks = 0
+            yield ": connected\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    return
+                owner_specs = _owner_spec_keys(target_project, target_owner)
+                batch = event_hub.list_events(
+                    since_id=cursor,
+                    limit=200,
+                    project=target_project,
+                    owner=target_owner,
+                    owner_specs=owner_specs,
+                )
+                if batch:
+                    idle_ticks = 0
+                    for item in batch:
+                        cursor = max(cursor, item.id)
+                        yield _format_sse(item)
+                        emitted_count += 1
+                        if max_events is not None and emitted_count >= max_events:
+                            return
+                else:
+                    idle_ticks += 1
+                    if idle_ticks >= 10:
+                        idle_ticks = 0
+                        yield ": heartbeat\n\n"
+                    await asyncio.sleep(0.15)
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    _mount_static_spa(app, web_dist_dir)
+    return app
+
+
 def create_app(
     repo_root: Path | WorkspaceContext,
     *,
@@ -78,7 +830,13 @@ def create_app(
     if isinstance(repo_root, WorkspaceContext):
         ctx = repo_root
     else:
-        ctx = resolve_workspace(repo_root, explicit_path=True)
+        try:
+            ctx = resolve_workspace(repo_root, explicit_path=True)
+        except ConfigError:
+            ws_root = find_workspace_root(repo_root)
+            if ws_root is not None and store is None:
+                return create_workspace_app(ws_root, web_dist_dir=web_dist_dir)
+            raise
 
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
@@ -94,6 +852,17 @@ def create_app(
                 repo_override=None if ctx.is_managed_checkout else ctx.target_repo,
             ).config
         return load_config(ctx.control_root)
+
+    def _check_project_filter(project: str | None, cfg: ProjectConfig) -> None:
+        target = _normalize_filter(project)
+        if target is None:
+            return
+        current_id = ctx.project_id or cfg.project_name
+        if target.lower() != current_id.lower():
+            raise HTTPException(status_code=404, detail=f"Project {target!r} not found")
+
+    def _load_handoff_envelopes(cfg: ProjectConfig) -> dict[str, HandoffEnvelope]:
+        return _load_handoff_envelopes_for_context(ctx, cfg)
 
     app = FastAPI(
         title="ForgeCruise Engineering Console API",
@@ -114,8 +883,8 @@ def create_app(
             project_name=cfg.project_name,
         )
 
-    @app.get("/api/overview", response_model=OverviewResponse, operation_id="getOverview")
-    def get_overview() -> OverviewResponse:
+    @app.get("/api/projects", response_model=list[ProjectSummary], operation_id="listProjects")
+    def list_projects() -> list[ProjectSummary]:
         cfg = _reload_config()
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
@@ -123,14 +892,54 @@ def create_app(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
+        active_runs = [run for run in runtime.list_runs() if _is_active_run(run)]
+        return [
+            ProjectSummary(
+                project_id=ctx.project_id or cfg.project_name,
+                project_name=cfg.project_name,
+                host=cfg.host.value,
+                runner=cfg.runner.value,
+                default_branch=cfg.default_branch,
+                specs_count=len(views),
+                needs_you_count=sum(1 for view in views if view.active_gate is not None),
+                active_runs_count=len(active_runs),
+                repo_url=cfg.repo_url,
+            )
+        ]
+
+    @app.get("/api/overview", response_model=OverviewResponse, operation_id="getOverview")
+    def get_overview(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> OverviewResponse:
+        cfg = _reload_config()
+        _check_project_filter(project, cfg)
+        target_owner = _normalize_filter(owner)
+
+        specs = spec_store.list_specs(include_archived=True)
+        runtime.sync_specs(specs)
+        views = runtime.build_spec_views(
+            specs,
+            cli_project_flag=cli_flag,
+            default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
+        )
+        if target_owner is not None:
+            views = [view for view in views if _matches_owner_text(view.owner, target_owner)]
+        matching_spec_ids = {view.id for view in views}
 
         counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
         for view in views:
             counts_by_status[view.status.value] = counts_by_status.get(view.status.value, 0) + 1
 
         needs_you_count = sum(1 for view in views if view.active_gate is not None)
-        active_runs = runtime.list_runs(phases=[p for p in RunPhase if p.is_transient])
+        active_runs = [
+            run
+            for run in runtime.list_runs()
+            if _is_active_run(run) and (target_owner is None or run.spec_id in matching_spec_ids)
+        ]
         active_lessons = lesson_store.list_lessons(status=LessonStatus.ACTIVE)
 
         return OverviewResponse(
@@ -157,6 +966,7 @@ def create_app(
 
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
     def list_specs(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
         target_branch: str | None = Query(
             default=None,
@@ -164,22 +974,22 @@ def create_app(
         ),
     ) -> list[SpecView]:
         cfg = _reload_config()
+        _check_project_filter(project, cfg)
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
         views = runtime.build_spec_views(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
-        if owner is not None and owner.strip():
-            target_owner = owner.strip().lower()
-            views = [
-                view
-                for view in views
-                if view.owner is not None and view.owner.strip().lower() == target_owner
-            ]
-        if target_branch is not None and target_branch.strip():
-            branch_name = target_branch.strip()
+        if ctx.project_id is not None:
+            views = [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
+        target_owner = _normalize_filter(owner)
+        if target_owner is not None:
+            views = [view for view in views if _matches_owner_text(view.owner, target_owner)]
+        branch_name = _normalize_filter(target_branch)
+        if branch_name is not None:
             views = [
                 view
                 for view in views
@@ -188,63 +998,92 @@ def create_app(
         return views
 
     @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
-    def get_spec(spec_id: str) -> SpecView:
+    def get_spec(
+        spec_id: str,
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+    ) -> SpecView:
         cfg = _reload_config()
+        _check_project_filter(project, cfg)
         specs = spec_store.list_specs(include_archived=True)
         runtime.sync_specs(specs)
         views = runtime.build_spec_views(
             specs,
             cli_project_flag=cli_flag,
             default_branch=cfg.default_branch,
+            handoff_envelopes=_load_handoff_envelopes(cfg),
         )
         target = spec_id.strip().upper()
         for view in views:
             if view.id == target:
+                if ctx.project_id is not None:
+                    return view.model_copy(update={"project_id": ctx.project_id})
                 return view
         raise HTTPException(status_code=404, detail=f"Spec {target!r} not found")
 
     @app.get("/api/runs", response_model=list[RunRecord], operation_id="listRuns")
     def list_runs(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
         spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
     ) -> list[RunRecord]:
-        target_owner = owner.strip().lower() if owner is not None and owner.strip() else None
+        cfg = _reload_config()
+        _check_project_filter(project, cfg)
+        target_owner = _normalize_filter(owner)
         if spec_id is not None:
             try:
                 spec = spec_store.get_spec(spec_id)
             except SpecNotFoundError:
                 return []
-            if target_owner is not None and (
-                spec.owner is None or spec.owner.strip().lower() != target_owner
-            ):
+            if not _matches_owner_text(spec.owner, target_owner):
                 return []
-            return runtime.list_runs(spec_id=spec_id)
-
-        if target_owner is not None:
+            runs = runtime.list_runs(spec_id=spec_id)
+        elif target_owner is not None:
             specs = spec_store.list_specs(include_archived=True)
             runtime.sync_specs(specs)
             matching_spec_ids = {
-                spec.id
-                for spec in specs
-                if spec.owner is not None and spec.owner.strip().lower() == target_owner
+                spec.id for spec in specs if _matches_owner_text(spec.owner, target_owner)
             }
             if not matching_spec_ids:
                 return []
-            return [run for run in runtime.list_runs() if run.spec_id in matching_spec_ids]
+            runs = [run for run in runtime.list_runs() if run.spec_id in matching_spec_ids]
+        else:
+            runs = runtime.list_runs(spec_id=spec_id)
 
-        return runtime.list_runs(spec_id=spec_id)
+        if ctx.project_id is not None:
+            return [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
+        return runs
 
     @app.get("/api/runs/{run_id}", response_model=RunDetail, operation_id="getRun")
-    def get_run(run_id: str) -> RunDetail:
+    def get_run(
+        run_id: str,
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+    ) -> RunDetail:
+        cfg = _reload_config()
+        _check_project_filter(project, cfg)
         detail = runtime.get_run_detail(run_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+        if ctx.project_id is not None:
+            return detail.model_copy(update={"project_id": ctx.project_id})
         return detail
 
     @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
-    def get_harness() -> HarnessSnapshot:
+    def get_harness(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
+    ) -> HarnessSnapshot:
+        cfg = _reload_config()
+        _check_project_filter(project, cfg)
+        target_owner = _normalize_filter(owner)
         runs = runtime.list_runs()
-        findings = runtime.list_all_findings()
+        if target_owner is not None:
+            specs = spec_store.list_specs(include_archived=True)
+            matching_spec_ids = {
+                spec.id for spec in specs if _matches_owner_text(spec.owner, target_owner)
+            }
+            runs = [run for run in runs if run.spec_id in matching_spec_ids]
+        run_ids = {run.id for run in runs}
+        findings = [f for f in runtime.list_all_findings() if f.run_id in run_ids]
         lessons = lesson_store.list_lessons()
         return build_harness_snapshot(
             runs=runs,
@@ -258,9 +1097,34 @@ def create_app(
         request: Request,
         since_id: int = Query(default=0, ge=0),
         max_events: int | None = Query(default=None, ge=1),
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
     ) -> StreamingResponse:
+        cfg = _reload_config()
+        _check_project_filter(project, cfg)
+        target_owner = _normalize_filter(owner)
+
         header_last_id = request.headers.get("last-event-id", "").strip()
         cursor = int(header_last_id) if header_last_id.isdigit() else since_id
+
+        def _matches_event(item: RuntimeEvent) -> bool:
+            if target_owner is None:
+                return True
+            payload_owner = item.payload.get("owner")
+            if isinstance(payload_owner, str) and _matches_owner_text(payload_owner, target_owner):
+                return True
+            if item.spec_id is None:
+                return False
+            try:
+                spec = spec_store.get_spec(item.spec_id)
+            except SpecNotFoundError:
+                return False
+            return _matches_owner_text(spec.owner, target_owner)
+
+        def _tag_event(item: RuntimeEvent) -> RuntimeEvent:
+            if ctx.project_id is not None and item.project_id is None:
+                return item.model_copy(update={"project_id": ctx.project_id})
+            return item
 
         async def _event_generator() -> AsyncIterator[str]:
             nonlocal cursor
@@ -271,7 +1135,9 @@ def create_app(
                 backlog = runtime.list_events(since_id=cursor, limit=200)
                 for item in backlog:
                     cursor = max(cursor, item.id)
-                    yield _format_sse(item)
+                    if not _matches_event(item):
+                        continue
+                    yield _format_sse(_tag_event(item))
                     emitted_count += 1
                     if max_events is not None and emitted_count >= max_events:
                         return
@@ -283,7 +1149,9 @@ def create_app(
                         live = await asyncio.wait_for(queue.get(), timeout=1.0)
                         if live.id > cursor:
                             cursor = live.id
-                            yield _format_sse(live)
+                            if not _matches_event(live):
+                                continue
+                            yield _format_sse(_tag_event(live))
                             emitted_count += 1
                             if max_events is not None and emitted_count >= max_events:
                                 return
@@ -293,7 +1161,9 @@ def create_app(
                         if polled:
                             for item in polled:
                                 cursor = max(cursor, item.id)
-                                yield _format_sse(item)
+                                if not _matches_event(item):
+                                    continue
+                                yield _format_sse(_tag_event(item))
                                 emitted_count += 1
                                 if max_events is not None and emitted_count >= max_events:
                                     return
@@ -310,26 +1180,7 @@ def create_app(
             },
         )
 
-    dist_dir = web_dist_dir if web_dist_dir is not None else _default_web_dist()
-    index_html = dist_dir / "index.html"
-    if dist_dir.is_dir() and index_html.is_file():
-        assets_dir = dist_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-        @app.get("/", include_in_schema=False)
-        def serve_spa_root() -> FileResponse:
-            return FileResponse(index_html)
-
-        @app.get("/{spa_path:path}", include_in_schema=False)
-        def serve_spa_fallback(spa_path: str) -> FileResponse:
-            if spa_path.startswith("api/"):
-                raise HTTPException(status_code=404, detail="API endpoint not found")
-            candidate = (dist_dir / spa_path).resolve()
-            if candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(index_html)
-
+    _mount_static_spa(app, web_dist_dir)
     return app
 
 

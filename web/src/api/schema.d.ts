@@ -72,6 +72,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Projects */
+        get: operations["listProjects"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs": {
         parameters: {
             query?: never;
@@ -189,6 +206,91 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /**
+         * HandoffEnvelope
+         * @description Platform-agnostic cross-machine coordination record persisted on `fc/state`.
+         */
+        HandoffEnvelope: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Session Ref */
+            ade_session_ref?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
+            /** Branch Name */
+            branch_name?: string | null;
+            /**
+             * Coding Ms
+             * @default 0
+             */
+            coding_ms: number;
+            /**
+             * Dispatch Rounds
+             * @default 0
+             */
+            dispatch_rounds: number;
+            /**
+             * Error Excerpt
+             * @default
+             */
+            error_excerpt: string;
+            /** Executor Host */
+            executor_host: string;
+            gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Lessons Used */
+            lessons_used?: string[];
+            /**
+             * Local Review Ms
+             * @default 0
+             */
+            local_review_ms: number;
+            /** Owner */
+            owner?: string | null;
+            /** Pr Number */
+            pr_number?: number | null;
+            /** Pr Url */
+            pr_url?: string | null;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Review Profile */
+            review_profile?: string | null;
+            /** Reviewed Head Sha */
+            reviewed_head_sha?: string | null;
+            /**
+             * Schema Version
+             * @default v1
+             */
+            schema_version: string;
+            /** Spec Id */
+            spec_id: string;
+            /** Spec Sha */
+            spec_sha: string;
+            stage: components["schemas"]["HandoffStage"];
+            state: components["schemas"]["HandoffState"];
+            /** Updated At */
+            updated_at?: string;
+            /** Verify Profile */
+            verify_profile?: string | null;
+        };
+        /**
+         * HandoffStage
+         * @description Cross-machine workflow stage recorded in `fc/state` handoff envelopes.
+         * @enum {string}
+         */
+        HandoffStage: "dispatch" | "handoff" | "converge" | "done";
+        /**
+         * HandoffState
+         * @description Cross-machine execution state recorded in `fc/state` handoff envelopes.
+         * @enum {string}
+         */
+        HandoffState: "claiming" | "running" | "ready_for_converge" | "converging" | "needs_human" | "merged";
         /**
          * HarnessSnapshot
          * @description Combined read-only Harness payload for CLI and `/api/harness`.
@@ -323,6 +425,39 @@ export interface components {
             workspace_mode: string;
         };
         /**
+         * ProjectSummary
+         * @description Per-project telemetry summary served by `GET /api/projects`.
+         */
+        ProjectSummary: {
+            /**
+             * Active Runs Count
+             * @default 0
+             */
+            active_runs_count: number;
+            /** Default Branch */
+            default_branch: string;
+            /** Host */
+            host: string;
+            /**
+             * Needs You Count
+             * @default 0
+             */
+            needs_you_count: number;
+            /** Project Id */
+            project_id: string;
+            /** Project Name */
+            project_name: string;
+            /** Repo Url */
+            repo_url?: string | null;
+            /** Runner */
+            runner: string;
+            /**
+             * Specs Count
+             * @default 0
+             */
+            specs_count: number;
+        };
+        /**
          * ReviewFinding
          * @description Structured finding emitted by the Independent Reviewer.
          */
@@ -373,6 +508,10 @@ export interface components {
          * @description Full Run view including ordered timeline steps and review findings.
          */
         RunDetail: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
             /**
              * Autofix Ms
              * @default 0
@@ -394,6 +533,10 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Coding Session Ref */
+            coding_session_ref?: string | null;
+            /** Executor Host */
+            executor_host?: string | null;
             /** Findings */
             findings?: components["schemas"]["ReviewFinding"][];
             /** Finished At */
@@ -422,6 +565,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /**
              * Review Ms
              * @default 0
@@ -429,6 +574,8 @@ export interface components {
             review_ms: number;
             /** Spec Id */
             spec_id: string;
+            /** @default full */
+            stage: components["schemas"]["RunStage"];
             /** Started At */
             started_at?: string;
             /**
@@ -463,6 +610,10 @@ export interface components {
          * @description Durable runtime summary for a Spec execution attempt.
          */
         RunRecord: {
+            /** Ade Provider */
+            ade_provider?: string | null;
+            /** Ade Workspace Ref */
+            ade_workspace_ref?: string | null;
             /**
              * Autofix Ms
              * @default 0
@@ -484,6 +635,10 @@ export interface components {
              * @default 0
              */
             coding_ms: number;
+            /** Coding Session Ref */
+            coding_session_ref?: string | null;
+            /** Executor Host */
+            executor_host?: string | null;
             /** Finished At */
             finished_at?: string | null;
             /** Head Sha */
@@ -510,6 +665,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /**
              * Review Ms
              * @default 0
@@ -517,6 +674,8 @@ export interface components {
             review_ms: number;
             /** Spec Id */
             spec_id: string;
+            /** @default full */
+            stage: components["schemas"]["RunStage"];
             /** Started At */
             started_at?: string;
             /**
@@ -538,6 +697,12 @@ export interface components {
             /** Worktree Path */
             worktree_path?: string | null;
         };
+        /**
+         * RunStage
+         * @description Execution loop stage recorded on a `RunRecord`.
+         * @enum {string}
+         */
+        RunStage: "dispatch" | "converge" | "full";
         /**
          * SpecKind
          * @description Semantic classification of a unified Spec contract.
@@ -597,8 +762,12 @@ export interface components {
             dependents?: string[];
             /** Depends On */
             depends_on?: string[];
+            /** Dispatch Error Excerpt */
+            dispatch_error_excerpt?: string | null;
             /** @default any */
             dispatch_mode: components["schemas"]["DispatchMode"];
+            /** Executor Host */
+            executor_host?: string | null;
             /**
              * File Path
              * @default
@@ -609,6 +778,9 @@ export interface components {
              * @default
              */
             gate_reason: string;
+            handoff?: components["schemas"]["HandoffEnvelope"] | null;
+            handoff_stage?: components["schemas"]["HandoffStage"] | null;
+            handoff_state?: components["schemas"]["HandoffState"] | null;
             /** Id */
             id: string;
             /**
@@ -637,6 +809,8 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Id */
+            project_id?: string | null;
             /** Promote From */
             promote_from?: string | null;
             /** Promotion Spec Id */
@@ -856,6 +1030,10 @@ export interface operations {
             query?: {
                 since_id?: number;
                 max_events?: number | null;
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
             };
             header?: never;
             path?: never;
@@ -885,7 +1063,12 @@ export interface operations {
     };
     getHarness: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -899,6 +1082,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HarnessSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -925,7 +1117,12 @@ export interface operations {
     };
     getOverview: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+                /** @description Optional Spec owner filter */
+                owner?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -941,11 +1138,42 @@ export interface operations {
                     "application/json": components["schemas"]["OverviewResponse"];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    listProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSummary"][];
+                };
+            };
         };
     };
     listRuns: {
         parameters: {
             query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
                 /** @description Optional Spec ID filter */
                 spec_id?: string | null;
                 /** @description Optional Spec owner filter */
@@ -979,7 +1207,10 @@ export interface operations {
     };
     getRun: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+            };
             header?: never;
             path: {
                 run_id: string;
@@ -1011,6 +1242,8 @@ export interface operations {
     listSpecs: {
         parameters: {
             query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
                 /** @description Optional Spec owner filter */
                 owner?: string | null;
                 /** @description Optional target_branch or promote_from branch filter */
@@ -1044,7 +1277,10 @@ export interface operations {
     };
     getSpec: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+            };
             header?: never;
             path: {
                 spec_id: string;

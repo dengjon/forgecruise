@@ -18,7 +18,7 @@
 
 ---
 
-**ForgeCruise** is a self-hosted, GitHub-first autonomous software engineering engine built on **Python 3.12** and a read-only **React 19 + TypeScript** console. Engineers author a concise Markdown + YAML `Spec` contract under `specs/active/<ID>-<slug>/spec.md` and mark it `ready`. ForgeCruise claims an isolated Git worktree, drives a Coding Agent to open or update a Pull Request, dispatches an epistemically isolated Independent Reviewer, runs bounded Auto-Fix rounds, verifies path boundaries and test commands deterministically, and lands the Pull Request via squash-merge.
+**ForgeCruise** is a self-hosted, multi-host autonomous software engineering engine built on **Python 3.12** and a read-only **React 19 + TypeScript** console supporting **GitHub**, **GitLab**, and **Bitbucket (Cloud & Server)**. Engineers author a concise Markdown + YAML `Spec` contract under `specs/active/<ID>-<slug>/spec.md` and mark it `ready`. ForgeCruise claims an isolated Git worktree, drives a Coding Agent (with configurable timeouts and progress-aware coding continuation) to open or update a Pull Request, dispatches an epistemically isolated Independent Reviewer, runs bounded Auto-Fix rounds, verifies path boundaries and test commands deterministically, and lands the Pull Request cleanly.
 
 ## First-Principles Invariants
 
@@ -72,7 +72,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 | Surface | Mode | What You Get |
 | --- | --- | --- |
-| **Live Engineering Console** (`forgecruise serve --demo-workspace`) | Live SSE + SQLite WAL | Real-time `Board` (5 flow lanes + `Needs You` banner), `Runs` (vertical timeline, latency split, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog). |
+| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Board` (5 flow lanes, `Needs You` banner with remote laptop Dispatch failure callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
 | **Static Interactive Showcase** ([`docs/showcase.html`](docs/showcase.html)) | 100% Air-Gapped HTML | Single-file, zero-external-URL architecture showcase featuring an interactive system panorama, SVG state machine sandbox, 4-layer cross-section map, 4-gate pipeline simulator, and live lesson routing lab. |
 
 ---
@@ -120,12 +120,28 @@ forgecruise workspace init --runner antigravity --host github \
 # 2. Or configure github_app + install the chmod 600 private key in one step
 forgecruise bot setup --app-id 123456 --installation-id 789012 --key-file /path/to/app.pem
 
-# 3. Register a target repository and run the autonomous loop
+# 3. Register target repositories and run single-project or multi-project loops
 forgecruise project add my-service --repo-url https://github.com/org/my-service.git --sync
 forgecruise spec new fix tighten-timeout-handling -p my-service --allowed-path app/
 forgecruise spec ready FIX-001 -p my-service
 forgecruise run once -p my-service --spec FIX-001
+
+# 4. Run one shared-host daemon + read-only Team Console across all projects
+forgecruise run daemon --all-projects
+forgecruise serve --host 0.0.0.0 --port 8787
 ```
+
+### Collaboration Modes: Solo, Shared-Host & Hybrid Split-Stage
+
+ForgeCruise scales seamlessly across three deployment topologies without changing Spec authoring:
+
+| Mode | Topology | Typical Commands |
+| --- | --- | --- |
+| **Solo** | Single developer machine running `worker_role: all` (single-repo or local control-plane). | `forgecruise run once` / `forgecruise run daemon` |
+| **Shared-Host** | Central team server coordinating multiple GitHub / GitLab / Bitbucket repos from one `engineering-specs` workspace behind a reverse proxy / SSO. | `forgecruise run daemon --all-projects` + `forgecruise serve` |
+| **Hybrid Split-Stage** | Engineer laptops run fast **Local Dispatch** (`--role dispatch --owner me`), push branches & publish platform-agnostic `fc/state` handoff envelopes; the shared server runs **Shared Converge** (`--role converge --all-projects`) for independent review, full CI verification, and merge. | Laptop: `forgecruise run daemon --all-projects --role dispatch --owner me`<br>Server: `forgecruise run daemon --all-projects --role converge` |
+
+Multi-Spec initiatives targeting a shared integration branch compose via `base_branch`, `forgecruise spec retarget`, and `forgecruise spec promote <branch> --into main` (creating a Promotion Spec with configurable `merge_strategy` and holistic integration review). See [Unified Spec Workflow](docs/workflow.md) and [CLI & Config](docs/cli-and-config.md) for full references.
 
 Canonical Spec control-plane layout:
 

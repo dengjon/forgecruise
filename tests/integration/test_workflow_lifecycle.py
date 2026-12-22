@@ -1450,3 +1450,75 @@ def test_identical_repeated_verify_ci_failure_trips_gate3_early(
     assert "identical verification/ci failure repeated" in run.status_reason.lower()
     # Initial coding + 1 autofix round only (rounds 2 and 3 avoided)
     assert len(runner.coding_calls) == 2
+
+
+def test_solo_mode_skips_duplicate_review_and_verify_when_profiles_match(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/solo-zero-dup")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = MockRunner()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="solo-fast-path",
+        title="Zero duplicate review or verify on same commit in solo mode",
+        target_branch="feat/solo-zero-dup",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert len(runner.review_calls) == 1
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    assert sum(1 for step in detail.steps if step.kind == StepKind.REVIEW) == 1
+    assert sum(1 for step in detail.steps if step.kind == StepKind.VERIFY) == 1
+
+    # Distinct converge_verify_cmd triggers authoritative Converge review & verify
+    cfg_distinct = cfg.model_copy(
+        update={
+            "dispatch_verify_cmd": "python3 -c \"print('dispatch-fast')\"",
+            "converge_verify_cmd": "pytest -q",
+        }
+    )
+    runner2 = MockRunner()
+    engine2 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg_distinct,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner2,
+        host=host,
+    )
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="distinct-converge-verify",
+        title="Run authoritative converge when verify profile differs",
+        target_branch="feat/solo-zero-dup",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+
+    runs2 = engine2.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+    assert len(runner2.review_calls) == 2
+    detail2 = runtime_store.get_run_detail(runs2[0].id)
+    assert detail2 is not None
+    assert sum(1 for step in detail2.steps if step.kind == StepKind.VERIFY) == 2

@@ -11,13 +11,25 @@ title: Add structured run timeline endpoint
 kind: feat                  # feat | fix | refactor | perf
 status: draft               # draft | review_required | ready | active | needs_human | merged | closed
 target_branch: main
+base_branch: null           # optional base branch to provision target_branch from
+promote_from: null          # optional integration branch for Promotion Specs
+wait_for_branch_specs: true # Promotion Specs wait until member Specs on promote_from merge
+merge_strategy: null        # optional override: squash | merge | rebase
+integration_review: true    # holistic 0-lessons review before Promotion merge
+base_sync_strategy: trial_merge  # trial_merge | merge_base | none
 depends_on: []              # e.g. ["FIX-001"]
-spec_review: true           # defaults to true for kind=feat, false otherwise
+spec_review: true           # defaults to true for kind=feat, false otherwise (false for Promotion)
 allowed_paths:              # optional; empty list allows all non-protected paths
   - forgecruise/api/
   - forgecruise/models.py
 authorized_protected_paths: []  # explicit human opt-in for specific protected files
 verify_cmd: null            # optional override for ProjectConfig.default_verify_cmd
+owner: null                 # optional engineer handle for team filtering / --owner me
+reviewers: []               # optional reviewer handles requested on PRs
+dispatch_mode: any          # local | shared | any
+coding_timeout_sec: null    # optional override (default 1800s)
+review_timeout_sec: null    # optional override (default 900s)
+max_coding_continuations: null  # optional override (default 2)
 ---
 
 ## Goal
@@ -35,7 +47,10 @@ Describe the problem and intended engineering outcome concisely.
 ### Key Contract Fields
 
 - **`kind`**: Semantic tag (`feat`, `fix`, `refactor`, `perf`). By default, `feat` sets `spec_review: true` while `fix`, `refactor`, and `perf` default to `spec_review: false`. Engineers can override `spec_review` explicitly on any Spec.
-- **`target_branch` & `depends_on`**: Multi-part work chains cleanly by pointing `depends_on` at upstream Spec IDs. The dispatcher holds a `ready` Spec until every ID in `depends_on` reaches `merged`.
+- **`target_branch`, `base_branch`, & `depends_on`**: Multi-part work chains cleanly by pointing `depends_on` at upstream Spec IDs and targeting either `main` or a shared integration branch (setting `base_branch` auto-provisions a missing integration branch on the remote). Use `forgecruise spec retarget <ID...> --target-branch <branch> [--base-branch main]` to move mutable pre-execution Specs onto a shared integration branch atomically.
+- **Integration Branches & Promotion Specs (`promote_from`)**: Create a Promotion Spec with `forgecruise spec promote <integration-branch> --into main [--merge-strategy merge]`. While `wait_for_branch_specs: true`, the Promotion Spec automatically drains all non-closed member Specs targeting `promote_from`, validates target-branch drift (`base_sync_strategy: trial_merge | merge_base | none`), runs an optional holistic zero-lessons `integration_review`, verifies the consolidated branch, and lands via `merge_strategy` (default `merge` for Promotion Specs, `squash` for normal Specs).
+- **Team Routing (`owner`, `reviewers`, `dispatch_mode`)**: Assign `owner` (auto-populated from `FORGECRUISE_OWNER` or `git config user.name`), requested `reviewers`, and `dispatch_mode` (`local`, `shared`, or `any`) so engineer laptops (`--role dispatch --owner me`) and shared servers (`--role converge`) claim the exact Specs they own.
+- **Timeouts & Progress-Aware Coding Continuation**: Coding defaults to `coding_timeout_sec: 1800` (30 min), Independent Review to `review_timeout_sec: 900` (15 min), and `max_coding_continuations: 2`. When a coding step hits its timeout after making real worktree diff progress, the control plane automatically invokes a bounded continuation prompt referencing the modified files (up to `max_coding_continuations`); zero-progress timeouts fail fast into bounded Auto-Fix or `circuit_breaker_tripped`.
 - **`allowed_paths` & `authorized_protected_paths`**:
   - Project-wide `protected_paths` (default: `tests/`, `.github/`, `.forgecruise/`) are blocked from autonomous modification unless a specific file or prefix is listed in `authorized_protected_paths`.
   - When `allowed_paths` is non-empty, every touched file must match `allowed_paths` or `authorized_protected_paths`.
@@ -54,7 +69,9 @@ Describe the problem and intended engineering outcome concisely.
 
 1. **Author & Validate**: `forgecruise spec new fix guard-empty-yaml --allowed-path forgecruise/specs.py` followed by `forgecruise spec check FIX-002`.
 2. **Entry Gate**: `forgecruise spec ready FIX-002` transitions straight to `ready` (or `review_required` if `spec_review: true`).
-3. **Isolated Coding**: `WorkflowEngine` creates `.forgecruise/state/worktrees/<ID>` on branch `fc/<ID>-<slug>`, injects matching `active` lessons from `specs/lessons/`, and invokes `AgentRunner.run_coding`.
+3. **Isolated Coding (or Split-Stage Dispatch -> Converge)**:
+   - In **Solo / Shared-Host** (`worker_role: all`), `WorkflowEngine` creates `.forgecruise/state/worktrees/<ID>` on branch `fc/<ID>-<slug>`, injects matching `active` lessons from `specs/lessons/`, and invokes `AgentRunner.run_coding` (with progress-aware coding continuation when long runs make incremental diff progress).
+   - In **Hybrid Split-Stage**, an engineer's laptop (`--role dispatch --owner me`) runs the fast inner **Dispatch** loop (coding, path guards, fast local verify/review, branch push, and `fc/state` handoff `ready_for_converge`), while the shared host (`--role converge --all-projects`) runs the **Converge** outer loop (independent review, full `converge_verify_cmd`, CI checks, and merge).
 4. **Pre-PR Path Verification**: `GitWorktreeSandbox.check_path_boundaries` inspects committed, staged, unstaged, and untracked files before committing or pushing.
 5. **Independent Review & Bounded Auto-Fix**: `AgentRunner.run_review` evaluates the unified diff in read-only mode with zero lessons injected. Any `Blocker` or `Major` finding triggers up to `max_autofix_rounds` repair cycles.
-6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status. Non-protected branches squash-merge immediately; protected branches pause at `awaiting_pr_approval` until approved, then squash-merge and archive the Spec to `specs/archive/`.
+6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.

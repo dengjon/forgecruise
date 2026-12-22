@@ -663,6 +663,95 @@ class GitHubCLIAdapter:
             raise GitHostError("Expected JSON object from gh pr view")
         return _parse_gh_pr_payload(payload)
 
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open GitHub Pull Requests whose head branch starts with `branch_prefix`."""
+        proc = self._exec(
+            [
+                self.gh_bin,
+                "pr",
+                "list",
+                "--state",
+                "open",
+                "--limit",
+                "100",
+                "--json",
+                GH_PR_JSON_FIELDS,
+            ],
+            check=True,
+            use_bot_token=True,
+        )
+        try:
+            payload = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise GitHostError(f"Invalid JSON from gh pr list: {exc}") from exc
+
+        if not isinstance(payload, list):
+            raise GitHostError("Expected JSON array from gh pr list")
+
+        results: list[PullRequestInfo] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            pr = _parse_gh_pr_payload(item)
+            if pr.state != PullRequestState.OPEN:
+                continue
+            if branch_prefix and not pr.branch_name.startswith(branch_prefix):
+                continue
+            results.append(pr)
+        results.sort(key=lambda item: item.number)
+        return results
+
+    def set_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Publish a GitHub commit status via `gh api repos/{owner}/{repo}/statuses/{sha}`."""
+        clean_sha = sha.strip()
+        clean_context = context.strip()
+        if not clean_sha:
+            raise GitHostError("Commit SHA cannot be empty when setting commit status")
+        if not clean_context:
+            raise GitHostError("Commit status context cannot be empty")
+
+        state_map = {
+            "success": "success",
+            "passed": "success",
+            "pass": "success",
+            "failure": "failure",
+            "failed": "failure",
+            "fail": "failure",
+            "error": "error",
+            "pending": "pending",
+            "running": "pending",
+        }
+        gh_state = state_map.get(state.strip().lower())
+        if gh_state is None:
+            raise GitHostError(
+                f"Unsupported commit status state {state!r}; "
+                "expected pending, success, failure, or error"
+            )
+
+        cmd = [
+            self.gh_bin,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{{owner}}/{{repo}}/statuses/{clean_sha}",
+            "-f",
+            f"state={gh_state}",
+            "-f",
+            f"context={clean_context}",
+        ]
+        if description:
+            cmd.extend(["-f", f"description={description[:140]}"])
+        if target_url:
+            cmd.extend(["-f", f"target_url={target_url}"])
+        self._exec(cmd, check=True, use_bot_token=True)
+
     def get_failed_checks_log(
         self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
     ) -> str:

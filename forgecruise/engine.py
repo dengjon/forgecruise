@@ -1,34 +1,64 @@
-"""Autonomous workflow state machine, dependency gating, bounded autofix, and crash recovery."""
+"""Autonomous workflow state machine, Dispatch/Converge loops, bounded autofix, and recovery."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
+import shutil
+import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from forgecruise.config import ProjectConfig
+from forgecruise.config import (
+    HandoffMode,
+    PrCreationMode,
+    ProjectConfig,
+    WorkerRole,
+)
+from forgecruise.handoff import (
+    ClaimConflictError,
+    ControlPlaneSyncer,
+    GitStateChannel,
+    HandoffError,
+    _git_subprocess_env,
+    _is_envelope_expired,
+)
+from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     CodingRequest,
     CommandExecutionResult,
+    DispatchMode,
     FindingDisposition,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     Lesson,
     MergeStrategy,
     NeedsHumanGate,
+    PathBoundaryCheck,
     PullRequestInfo,
+    PullRequestMetadata,
     PullRequestState,
     ReviewFinding,
+    ReviewMode,
     ReviewResult,
+    ReviewScopePolicy,
     RunPhase,
     RunRecord,
+    RunStage,
     SpecContract,
     SpecStatus,
     StepKind,
     StepStatus,
     TimelineStep,
+    compute_spec_sha,
+    render_pr_metadata_comment,
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
@@ -45,6 +75,38 @@ from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
+
+DEFAULT_CLAIM_STALE_AFTER_SEC = 7200
+
+
+class PathBoundaryViolationError(WorkspaceError):
+    """Raised when `handoff_worktree` detects unauthorized or out-of-scope edits."""
+
+    def __init__(self, boundary: PathBoundaryCheck) -> None:
+        super().__init__(boundary.reason or "Path boundary violation")
+        self.boundary = boundary
+
+
+@dataclass(frozen=True)
+class _DispatchOutcome:
+    run: RunRecord
+    envelope: HandoffEnvelope | None = None
+    pr: PullRequestInfo | None = None
+    worktree_path: Path | None = None
+    base_sha: str | None = None
+    reviewed_head_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class _PendingWorkItem:
+    spec: SpecContract
+    action: str
+    stage: str
+    reason: str
+    latest_run: RunRecord | None = None
+    pr: PullRequestInfo | None = None
+    handoff: HandoffEnvelope | None = None
+    head_sha: str | None = None
 
 
 def _step_id() -> str:
@@ -100,6 +162,13 @@ def _format_verify_failure(
     return "\n\n".join(sections)
 
 
+def _format_local_verify_failure(cmd_res: CommandExecutionResult) -> str:
+    """Assemble local verify_cmd failure diagnostics before a PR exists."""
+    local_header = f"[Local verify_cmd failed (exit={cmd_res.exit_code})]"
+    local_body = cmd_res.combined_output.strip()
+    return f"{local_header}\n{local_body}" if local_body else local_header
+
+
 def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
     """Return a deterministic SHA-256 fingerprint stripping volatile timestamps/durations/paths."""
     text = failure_output.strip()
@@ -120,8 +189,27 @@ def _normalize_verify_failure_fingerprint(failure_output: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def _normalize_worker_role(
+    worker_role: WorkerRole | str | None,
+    default: WorkerRole,
+) -> WorkerRole:
+    if worker_role is None:
+        return default
+    if isinstance(worker_role, WorkerRole):
+        return worker_role
+    return WorkerRole(worker_role.strip().lower())
+
+
+def _matches_owner(spec: SpecContract, owner_filter: str | None) -> bool:
+    if owner_filter is None or not owner_filter.strip():
+        return True
+    if spec.owner is None or not spec.owner.strip():
+        return False
+    return spec.owner.strip().lower() == owner_filter.strip().lower()
+
+
 class WorkflowEngine:
-    """Single-writer orchestrator driving Specs from `ready` through verified merge."""
+    """Single-writer orchestrator splitting execution into Dispatch (Stage 1) and Converge (2)."""
 
     def __init__(
         self,
@@ -137,6 +225,12 @@ class WorkflowEngine:
         cli_project_flag: str = "",
         review_orchestrator: ReviewOrchestrator | None = None,
         skeptic_verifier_runner: AgentRunner | None = None,
+        review_runner: AgentRunner | None = None,
+        converge_runner: AgentRunner | None = None,
+        converge_review_runner: AgentRunner | None = None,
+        handoff_channel: GitStateChannel | None = None,
+        control_plane_syncer: ControlPlaneSyncer | None = None,
+        project_id: str | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -146,11 +240,20 @@ class WorkflowEngine:
         self.runner = runner
         self.host = host
         self.skeptic_verifier_runner = skeptic_verifier_runner
+        self.review_runner = review_runner or runner
+        self.converge_runner = converge_runner or runner
+        self.converge_review_runner = (
+            converge_review_runner or converge_runner or self.review_runner
+        )
+        self.handoff_channel = handoff_channel
+        self.control_plane_syncer = control_plane_syncer
+        self.project_id = (project_id or config.project_name).strip() or config.project_name
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
         self._cli_flag = cli_project_flag
+        self._git_bin = shutil.which("git") or "/usr/bin/git"
         self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
             sandbox=sandbox,
-            runner=runner,
+            runner=self.review_runner,
             skeptic_verifier_runner=skeptic_verifier_runner,
             policy=config.review_policy,
             review_timeout_sec=config.review_timeout_sec,
@@ -162,6 +265,303 @@ class WorkflowEngine:
         self.store.sync_specs(specs)
         return specs
 
+    def sync_control_plane(self) -> None:
+        """Best-effort fast-forward Spec repo and pull `fc/state` when `git_state` is enabled."""
+        if self.control_plane_syncer is not None:
+            self.control_plane_syncer.sync_specs_branch()
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            self.handoff_channel.pull()
+
+    def _handoff_enabled(self) -> bool:
+        return (
+            self.config.handoff_mode == HandoffMode.GIT_STATE and self.handoff_channel is not None
+        )
+
+    def _channel_project_id(self) -> str | None:
+        if self.handoff_channel is not None and self.handoff_channel.single_repo:
+            return None
+        return self.project_id
+
+    def _read_handoff_envelopes(self, *, pull_first: bool = False) -> dict[str, HandoffEnvelope]:
+        if not self._handoff_enabled():
+            return {}
+        assert self.handoff_channel is not None
+        try:
+            envelopes = self.handoff_channel.list_envelopes(
+                project_id=self._channel_project_id(),
+                pull_first=pull_first,
+            )
+        except HandoffError:
+            return {}
+        return {item.spec_id.upper(): item for item in envelopes}
+
+    # ------------------------------------------------------------------
+    # Reusable Control-Plane Stage Primitives
+    # ------------------------------------------------------------------
+
+    def check_worktree_paths(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        base_sha: str | None = None,
+    ) -> PathBoundaryCheck:
+        """Deterministically verify worktree edits against `allowed_paths` and `protected_paths`."""
+        resolved_base = base_sha or self.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+        return self.sandbox.check_path_boundaries(worktree_path, resolved_base, spec)
+
+    def verify_worktree(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        stage: str = "dispatch",
+        verify_cmd: str | None = None,
+    ) -> CommandExecutionResult:
+        """Execute deterministic stage-appropriate verification inside `worktree_path`."""
+        resolved_cmd = verify_cmd or self._resolve_verify_cmd(spec, stage=stage)
+        return self.sandbox.run_verify(worktree_path, resolved_cmd)
+
+    def review_worktree(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        base_sha: str | None = None,
+        round_num: int = 0,
+        run_id: str | None = None,
+        runner: AgentRunner | None = None,
+        prev_head_sha: str | None = None,
+        prior_findings: list[ReviewFinding] | None = None,
+        review_mode: ReviewMode | None = None,
+    ) -> ReviewResult:
+        """Execute 0-Lessons independent review over `worktree_path` via `ReviewOrchestrator`."""
+        resolved_base = base_sha or self.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+        head_sha = self.sandbox.get_head_sha(worktree_path)
+        diff_text = self.sandbox.get_diff(worktree_path, resolved_base)
+        boundary = self.sandbox.check_path_boundaries(worktree_path, resolved_base, spec)
+        resolved_run_id = run_id or f"review-{uuid4().hex[:8]}"
+
+        effective_policy = self.config.review_policy
+        effective_round = round_num
+        if review_mode == ReviewMode.FULL:
+            effective_policy = effective_policy.model_copy(
+                update={
+                    "scope_policy": ReviewScopePolicy.FULL,
+                    "shard_large_diffs": False,
+                }
+            )
+        elif review_mode == ReviewMode.DELTA_VERIFY:
+            effective_policy = effective_policy.model_copy(
+                update={"scope_policy": ReviewScopePolicy.FROZEN_DELTA}
+            )
+            if prev_head_sha is not None and effective_round < 1:
+                effective_round = 1
+        elif review_mode == ReviewMode.SHARD:
+            effective_policy = effective_policy.model_copy(update={"shard_large_diffs": True})
+
+        return self._run_convergent_review(
+            run_id=resolved_run_id,
+            spec=spec,
+            worktree_path=worktree_path,
+            base_sha=resolved_base,
+            head_sha=head_sha,
+            round_num=effective_round,
+            diff_text=diff_text,
+            changed_files=boundary.changed_files,
+            prev_head_sha=prev_head_sha,
+            prior_findings=prior_findings,
+            runner=runner,
+            policy=effective_policy,
+        )
+
+    def handoff_worktree(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        base_sha: str | None = None,
+        branch_name: str | None = None,
+        commit_message: str | None = None,
+        coding_ms: int = 0,
+        local_review_ms: int = 0,
+        dispatch_rounds: int = 0,
+        lessons_used: list[str] | None = None,
+        ade_provider: str | None = None,
+        ade_workspace_ref: str | None = None,
+        ade_session_ref: str | None = None,
+        reviewed_head_sha: str | None = None,
+        review_profile: str | None = None,
+        verify_profile: str | None = None,
+    ) -> HandoffEnvelope:
+        """Verify paths, commit, push/open Bot PR, attach ref, and publish `ready_for_converge`."""
+        envelope, _pr = self._handoff_worktree_with_pr(
+            spec,
+            worktree_path,
+            base_sha=base_sha,
+            branch_name=branch_name,
+            commit_message=commit_message,
+            coding_ms=coding_ms,
+            local_review_ms=local_review_ms,
+            dispatch_rounds=dispatch_rounds,
+            lessons_used=lessons_used,
+            ade_provider=ade_provider,
+            ade_workspace_ref=ade_workspace_ref,
+            ade_session_ref=ade_session_ref,
+            reviewed_head_sha=reviewed_head_sha,
+            review_profile=review_profile,
+            verify_profile=verify_profile,
+        )
+        return envelope
+
+    def _handoff_worktree_with_pr(
+        self,
+        spec: SpecContract,
+        worktree_path: Path,
+        *,
+        base_sha: str | None = None,
+        branch_name: str | None = None,
+        commit_message: str | None = None,
+        coding_ms: int = 0,
+        local_review_ms: int = 0,
+        dispatch_rounds: int = 0,
+        lessons_used: list[str] | None = None,
+        ade_provider: str | None = None,
+        ade_workspace_ref: str | None = None,
+        ade_session_ref: str | None = None,
+        reviewed_head_sha: str | None = None,
+        review_profile: str | None = None,
+        verify_profile: str | None = None,
+    ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
+        resolved_base = base_sha or self.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+        boundary = self.check_worktree_paths(spec, worktree_path, base_sha=resolved_base)
+        if not boundary.passed:
+            raise PathBoundaryViolationError(boundary)
+
+        resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
+        resolved_commit_msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
+        head_sha = self.sandbox.commit_all(worktree_path, resolved_commit_msg)
+
+        spec_sha = compute_spec_sha(spec)
+        executor_host = self.config.resolved_host_id()
+        eff_lessons = list(dict.fromkeys(lessons_used or []))
+        eff_review_profile = review_profile or self._resolve_review_profile(stage="dispatch")
+        eff_verify_profile = verify_profile or self._resolve_verify_profile(spec, stage="dispatch")
+        wt_meta = self._safe_get_worktree_metadata(worktree_path)
+        eff_ade_provider = ade_provider or wt_meta.get("ade_provider")
+        eff_ade_workspace_ref = ade_workspace_ref or wt_meta.get("ade_workspace_ref")
+        eff_ade_session_ref = ade_session_ref or wt_meta.get("ade_session_ref")
+
+        pr_meta = PullRequestMetadata(
+            spec_id=spec.id,
+            spec_sha=spec_sha,
+            owner=spec.owner,
+            dispatch_host=executor_host,
+            dispatch_rounds=dispatch_rounds,
+            coding_ms=coding_ms,
+            lessons_used=eff_lessons,
+            review_profile=eff_review_profile,
+            verify_profile=eff_verify_profile,
+        )
+        pr_body = self._render_pr_body(spec, pr_meta)
+
+        pr_info: PullRequestInfo | None = None
+        pr_number: int | None = None
+        pr_url: str | None = None
+        if self.config.pr_creation_mode == PrCreationMode.LOCAL_BOT:
+            pr_info = self.host.ensure_pull_request(
+                spec=spec,
+                branch_name=resolved_branch,
+                target_branch=spec.target_branch,
+                head_sha=head_sha,
+                body=pr_body,
+            )
+            pr_number = pr_info.number
+            pr_url = pr_info.url
+            self._safe_attach_worktree_reference(worktree_path, url=pr_info.url)
+            if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
+                self._push_target_branch_to_origin(worktree_path, resolved_branch, force=True)
+        else:
+            # shared_bot: push branch only; Converge host opens/updates Bot PR
+            self._push_target_branch_to_origin(worktree_path, resolved_branch, force=True)
+
+        envelope = HandoffEnvelope(
+            project_id=self.project_id,
+            spec_id=spec.id,
+            spec_sha=spec_sha,
+            owner=spec.owner,
+            executor_host=executor_host,
+            stage=HandoffStage.HANDOFF,
+            state=HandoffState.READY_FOR_CONVERGE,
+            branch_name=resolved_branch,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            head_sha=head_sha,
+            reviewed_head_sha=reviewed_head_sha,
+            review_profile=eff_review_profile,
+            verify_profile=eff_verify_profile,
+            dispatch_rounds=dispatch_rounds,
+            coding_ms=coding_ms,
+            local_review_ms=local_review_ms,
+            lessons_used=eff_lessons,
+            ade_provider=eff_ade_provider,
+            ade_workspace_ref=eff_ade_workspace_ref,
+            ade_session_ref=eff_ade_session_ref,
+        )
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            envelope = self.handoff_channel.publish_envelope(envelope)
+        return envelope, pr_info
+
+    def inspect_pending_work(
+        self,
+        *,
+        spec_id: str | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Side-effect-free eligibility check mirroring `tick()`'s exact routing rules."""
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        effective_owner = (
+            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
+        )
+        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
+
+        specs = self.spec_store.list_specs(include_archived=True)
+        envelopes = self._read_handoff_envelopes(pull_first=False)
+        pending = self._collect_pending_work(
+            specs=specs,
+            envelopes_by_id=envelopes,
+            effective_role=effective_role,
+            effective_owner=effective_owner,
+            normalized_spec_id=normalized_spec_id,
+        )
+        return [
+            {
+                "spec_id": item.spec.id,
+                "title": item.spec.title,
+                "kind": item.spec.kind.value,
+                "action": item.action,
+                "stage": item.stage,
+                "target_branch": item.spec.target_branch,
+                "owner": item.spec.owner,
+                "dispatch_mode": item.spec.dispatch_mode.value,
+                "pr_number": (
+                    item.pr.number
+                    if item.pr is not None
+                    else (
+                        item.handoff.pr_number
+                        if item.handoff is not None
+                        else (item.latest_run.pr_number if item.latest_run is not None else None)
+                    )
+                ),
+                "head_sha": item.head_sha,
+                "reason": item.reason,
+            }
+            for item in pending
+        ]
+
     # ------------------------------------------------------------------
     # Startup Crash Recovery
     # ------------------------------------------------------------------
@@ -170,7 +570,11 @@ class WorkflowEngine:
         """Reconcile transient in-flight runs left behind by an interrupted process."""
         self.sync_specs()
         transient_phases = [phase for phase in RunPhase if phase.is_transient]
-        interrupted = self.store.list_runs(phases=transient_phases)
+        interrupted = [
+            run
+            for run in self.store.list_runs(phases=transient_phases)
+            if not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
+        ]
         recovered: list[RunRecord] = []
 
         for run in interrupted:
@@ -217,8 +621,14 @@ class WorkflowEngine:
                     )
                 )
                 if run.worktree_path:
+                    self._safe_report_worktree_status(
+                        run.worktree_path,
+                        status="completed",
+                        comment="Recovered already-merged PR on startup.",
+                    )
                     self.sandbox.cleanup_worktree(Path(run.worktree_path))
                 self.spec_store.archive_spec(run.spec_id)
+                self._finalize_archived_spec(run.spec_id)
                 self.store.append_event(
                     "run.recovered",
                     f"Recovered merged run {run.id} for {run.spec_id}.",
@@ -260,6 +670,24 @@ class WorkflowEngine:
                     SpecStatus.NEEDS_HUMAN,
                 }:
                     self.spec_store.set_status(run.spec_id, SpecStatus.READY)
+                if self._handoff_enabled():
+                    assert self.handoff_channel is not None
+                    with contextlib.suppress(HandoffError):
+                        envelope = self.handoff_channel.get_envelope(
+                            self._channel_project_id(),
+                            run.spec_id,
+                            pull_first=True,
+                        )
+                        if (
+                            envelope is not None
+                            and envelope.executor_host == self.config.resolved_host_id()
+                            and envelope.state
+                            not in {HandoffState.MERGED, HandoffState.READY_FOR_CONVERGE}
+                        ):
+                            self.handoff_channel.clear_envelope(
+                                self._channel_project_id(),
+                                run.spec_id,
+                            )
                 self.store.append_event(
                     "run.recovered",
                     f"Reset interrupted pre-PR run {run.id} ({run.spec_id}) to ready.",
@@ -285,6 +713,64 @@ class WorkflowEngine:
                         }
                     )
                 )
+                self._safe_report_worktree_status(
+                    run.worktree_path,
+                    status="needs_human",
+                    comment=reason,
+                    needs_attention=True,
+                )
+                if self._handoff_enabled():
+                    assert self.handoff_channel is not None
+                    with contextlib.suppress(HandoffError):
+                        envelope = self.handoff_channel.get_envelope(
+                            self._channel_project_id(),
+                            run.spec_id,
+                            pull_first=True,
+                        )
+                        if (
+                            envelope is None
+                            or envelope.executor_host == self.config.resolved_host_id()
+                        ):
+                            if run.stage == RunStage.CONVERGE or (
+                                existing_spec is not None and existing_spec.is_promotion
+                            ):
+                                recovery_stage = HandoffStage.CONVERGE
+                            elif run.stage == RunStage.DISPATCH:
+                                recovery_stage = HandoffStage.DISPATCH
+                            elif envelope is not None and envelope.stage in {
+                                HandoffStage.DISPATCH,
+                                HandoffStage.CONVERGE,
+                            }:
+                                recovery_stage = envelope.stage
+                            else:
+                                recovery_stage = (
+                                    HandoffStage.CONVERGE
+                                    if run.pr_number is not None
+                                    else HandoffStage.DISPATCH
+                                )
+                            if existing_spec is not None:
+                                self._publish_handoff_state(
+                                    spec=existing_spec,
+                                    run=updated,
+                                    stage=recovery_stage,
+                                    state=HandoffState.NEEDS_HUMAN,
+                                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                    reason=reason,
+                                    error_excerpt=reason,
+                                )
+                            elif envelope is not None:
+                                self.handoff_channel.publish_envelope(
+                                    envelope.model_copy(
+                                        update={
+                                            "stage": recovery_stage,
+                                            "state": HandoffState.NEEDS_HUMAN,
+                                            "gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                            "reason": reason,
+                                            "error_excerpt": reason,
+                                            "updated_at": utc_now_iso(),
+                                        }
+                                    )
+                                )
                 self.store.add_step(
                     TimelineStep(
                         id=_step_id(),
@@ -311,76 +797,438 @@ class WorkflowEngine:
         return recovered
 
     # ------------------------------------------------------------------
-    # Orchestration Tick & Dispatch
+    # Orchestration Tick & Role/Owner Routing
     # ------------------------------------------------------------------
 
-    def tick(self, *, spec_id: str | None = None) -> list[RunRecord]:
-        """Run one orchestration cycle: resume approved PRs and dispatch ready Specs."""
+    def tick(
+        self,
+        *,
+        spec_id: str | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+    ) -> list[RunRecord]:
+        """Run one orchestration cycle honoring `worker_role`, `dispatch_mode`, and `owner`."""
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        effective_owner = (
+            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
+        )
+        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
+
+        if self._handoff_enabled():
+            self.sync_control_plane()
+            self._fetch_target_origin()
+
         specs = self.sync_specs()
-        by_id = {spec.id: spec for spec in specs}
         processed: list[RunRecord] = []
 
-        # 1. Check Specs waiting on protected-branch human PR approval
+        # Defense-in-depth Gate #1 transition before checking pending work
         for spec in specs:
-            if spec_id and spec.id != spec_id.strip().upper():
+            if normalized_spec_id and spec.id != normalized_spec_id:
                 continue
-            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
-                continue
-            latest = self.store.get_latest_run_for_spec(spec.id)
-            if (
-                latest is None
-                or latest.phase != RunPhase.NEEDS_HUMAN
-                or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
-            ):
-                continue
-
-            pr = self.host.get_pull_request(
-                branch_name=latest.branch_name,
-                pr_number=latest.pr_number,
-            )
-            if pr is None:
-                continue
-            if pr.state == PullRequestState.MERGED:
-                merged_run = self._record_external_merge(spec, latest, pr)
-                processed.append(merged_run)
-                specs = self.sync_specs()
-                by_id = {item.id: item for item in specs}
-            elif self._is_pr_ready_to_merge(spec.target_branch, pr):
-                merged_run = self._complete_merge(spec, latest, pr)
-                processed.append(merged_run)
-                specs = self.sync_specs()
-                by_id = {item.id: item for item in specs}
-
-        # 2. Dispatch ready Specs whose dependencies are all merged
-        active_count = len(
-            self.store.list_runs(phases=[phase for phase in RunPhase if phase.is_transient])
-        )
-        available_slots = max(0, self.config.max_concurrent_runs - active_count)
-
-        for spec in specs:
-            if available_slots <= 0 and spec_id is None:
-                break
-            if spec_id and spec.id != spec_id.strip().upper():
+            if not _matches_owner(spec, effective_owner):
                 continue
             if spec.archived or spec.status != SpecStatus.READY:
                 continue
-
-            # Skip Specs whose latest runtime state is already active or paused on human gate
+            if spec.is_promotion and effective_role == WorkerRole.DISPATCH:
+                continue
+            if not spec.is_promotion and not self._matches_dispatch_mode(spec, effective_role):
+                continue
             latest = self.store.get_latest_run_for_spec(spec.id)
             if latest is not None and (
                 latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN
             ):
                 continue
-
-            # Defense-in-depth Gate #1 check before spending agent tokens
             if spec.spec_review and not spec.spec_approved:
                 self.spec_store.set_status(spec.id, SpecStatus.REVIEW_REQUIRED)
-                self.sync_specs()
                 self.store.append_event(
                     "spec.review_required",
                     f"Spec {spec.id} requires human spec approval before execution.",
                     spec_id=spec.id,
                 )
+        specs = self.sync_specs()
+
+        envelopes = self._read_handoff_envelopes(pull_first=False)
+        pending = self._collect_pending_work(
+            specs=specs,
+            envelopes_by_id=envelopes,
+            effective_role=effective_role,
+            effective_owner=effective_owner,
+            normalized_spec_id=normalized_spec_id,
+        )
+
+        # 1. Complete merge/external-merge items first (do not consume execution slots)
+        merge_actions = {"record_external_merge", "complete_merge"}
+        for item in pending:
+            if item.action not in merge_actions:
+                continue
+            assert item.latest_run is not None and item.pr is not None
+            if item.action == "record_external_merge":
+                merged_run = self._record_external_merge(item.spec, item.latest_run, item.pr)
+            else:
+                merged_run = self._complete_merge(item.spec, item.latest_run, item.pr)
+            processed.append(merged_run)
+
+        if processed:
+            specs = self.sync_specs()
+            envelopes = self._read_handoff_envelopes(pull_first=False)
+            pending = self._collect_pending_work(
+                specs=specs,
+                envelopes_by_id=envelopes,
+                effective_role=effective_role,
+                effective_owner=effective_owner,
+                normalized_spec_id=normalized_spec_id,
+            )
+
+        # 2. Execute dispatch / converge / promotion items within concurrency budget
+        active_count = len(
+            [
+                run
+                for run in self.store.list_runs(
+                    phases=[phase for phase in RunPhase if phase.is_transient]
+                )
+                if not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
+            ]
+        )
+        available_slots = max(0, self.config.max_concurrent_runs - active_count)
+        handled_ids: set[str] = {r.spec_id for r in processed}
+
+        while available_slots > 0 or normalized_spec_id is not None:
+            executable = [
+                item
+                for item in pending
+                if item.action not in merge_actions and item.spec.id not in handled_ids
+            ]
+            if not executable:
+                break
+
+            executed_any = False
+            for item in executable:
+                if available_slots <= 0 and normalized_spec_id is None:
+                    break
+
+                # Re-read fresh spec and re-verify dependencies before executing
+                fresh_specs = self.sync_specs()
+                fresh_by_id = {s.id: s for s in fresh_specs}
+                fresh_spec = fresh_by_id.get(item.spec.id)
+                if fresh_spec is None or fresh_spec.archived:
+                    continue
+                if fresh_spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                    continue
+
+                if item.action in {"dispatch", "execute", "promotion"}:
+                    deps_merged = all(
+                        dep_id in fresh_by_id and fresh_by_id[dep_id].status == SpecStatus.MERGED
+                        for dep_id in fresh_spec.depends_on
+                    )
+                    if not deps_merged:
+                        continue
+                    if item.action == "promotion" and not self._is_promotion_drained(
+                        fresh_spec, fresh_specs
+                    ):
+                        continue
+
+                try:
+                    if item.action == "promotion":
+                        finished_run = self.execute_promotion(fresh_spec)
+                    elif item.action == "converge":
+                        finished_run = self.converge_spec(
+                            fresh_spec,
+                            handoff=item.handoff,
+                            pr=item.pr,
+                            worker_role=effective_role,
+                        )
+                    elif item.action == "dispatch":
+                        finished_run = self.dispatch_spec(fresh_spec)
+                    else:
+                        finished_run = self.execute_spec(fresh_spec, worker_role=effective_role)
+                except ClaimConflictError:
+                    # Another worker atomically claimed this Spec on fc/state; skip cleanly
+                    handled_ids.add(fresh_spec.id)
+                    continue
+
+                processed.append(finished_run)
+                handled_ids.add(fresh_spec.id)
+                available_slots = max(0, available_slots - 1)
+                executed_any = True
+                break
+
+            if not executed_any or normalized_spec_id is not None:
+                break
+
+            specs = self.sync_specs()
+            envelopes = self._read_handoff_envelopes(pull_first=False)
+            pending = self._collect_pending_work(
+                specs=specs,
+                envelopes_by_id=envelopes,
+                effective_role=effective_role,
+                effective_owner=effective_owner,
+                normalized_spec_id=normalized_spec_id,
+            )
+
+        return processed
+
+    def _matches_dispatch_mode(self, spec: SpecContract, effective_role: WorkerRole) -> bool:
+        if effective_role == WorkerRole.CONVERGE:
+            return False
+        if effective_role == WorkerRole.DISPATCH:
+            return spec.dispatch_mode in {DispatchMode.LOCAL, DispatchMode.ANY}
+        if self.config.handoff_mode == HandoffMode.GIT_STATE:
+            return spec.dispatch_mode in {DispatchMode.SHARED, DispatchMode.ANY}
+        return True
+
+    def _collect_pending_work(
+        self,
+        *,
+        specs: list[SpecContract],
+        envelopes_by_id: dict[str, HandoffEnvelope],
+        effective_role: WorkerRole,
+        effective_owner: str | None,
+        normalized_spec_id: str | None,
+    ) -> list[_PendingWorkItem]:
+        by_id = {spec.id: spec for spec in specs}
+        items: list[_PendingWorkItem] = []
+        queued_ids: set[str] = set()
+
+        # Phase 1: Converge-owned items (approvals, manual-push resumes, ready_for_converge)
+        if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
+            for spec in specs:
+                if normalized_spec_id and spec.id != normalized_spec_id:
+                    continue
+                if not _matches_owner(spec, effective_owner):
+                    continue
+                if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                    continue
+
+                latest = self.store.get_latest_run_for_spec(spec.id)
+                envelope = envelopes_by_id.get(spec.id.upper())
+
+                # 1a. Awaiting PR approval (both regular and Promotion Specs)
+                if (
+                    latest is not None
+                    and latest.phase == RunPhase.NEEDS_HUMAN
+                    and latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+                ):
+                    pr = self.host.get_pull_request(
+                        branch_name=latest.branch_name,
+                        pr_number=latest.pr_number,
+                    )
+                    if pr is None:
+                        continue
+                    if pr.state == PullRequestState.MERGED:
+                        items.append(
+                            _PendingWorkItem(
+                                spec=spec,
+                                action="record_external_merge",
+                                stage="converge",
+                                reason=f"PR #{pr.number} was merged externally.",
+                                latest_run=latest,
+                                pr=pr,
+                                handoff=envelope,
+                                head_sha=pr.head_sha,
+                            )
+                        )
+                        queued_ids.add(spec.id)
+                    elif (
+                        not spec.is_promotion
+                        and pr.state == PullRequestState.OPEN
+                        and latest.head_sha
+                        and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
+                        and live_sha != latest.head_sha
+                    ):
+                        items.append(
+                            _PendingWorkItem(
+                                spec=spec,
+                                action="converge",
+                                stage="converge",
+                                reason=(
+                                    f"PR #{pr.number} head_sha advanced "
+                                    f"({latest.head_sha[:8]} -> {live_sha[:8]})."
+                                ),
+                                latest_run=latest,
+                                pr=pr,
+                                handoff=envelope,
+                                head_sha=live_sha,
+                            )
+                        )
+                        queued_ids.add(spec.id)
+                    elif self._is_pr_ready_to_merge(spec.target_branch, pr):
+                        items.append(
+                            _PendingWorkItem(
+                                spec=spec,
+                                action="complete_merge",
+                                stage="converge",
+                                reason=f"PR #{pr.number} is approved and checks are green.",
+                                latest_run=latest,
+                                pr=pr,
+                                handoff=envelope,
+                                head_sha=pr.head_sha,
+                            )
+                        )
+                        queued_ids.add(spec.id)
+                    continue
+
+                if spec.is_promotion:
+                    continue
+
+                # 1b. Paused Converge/Full run with open PR whose head_sha advanced after push
+                if (
+                    latest is not None
+                    and latest.phase == RunPhase.NEEDS_HUMAN
+                    and latest.pr_number is not None
+                ):
+                    pr = self.host.get_pull_request(
+                        branch_name=latest.branch_name,
+                        pr_number=latest.pr_number,
+                    )
+                    if pr is None:
+                        continue
+                    if pr.state == PullRequestState.MERGED:
+                        items.append(
+                            _PendingWorkItem(
+                                spec=spec,
+                                action="record_external_merge",
+                                stage="converge",
+                                reason=f"PR #{pr.number} was merged externally.",
+                                latest_run=latest,
+                                pr=pr,
+                                handoff=envelope,
+                                head_sha=pr.head_sha,
+                            )
+                        )
+                        queued_ids.add(spec.id)
+                        continue
+                    if pr.state == PullRequestState.OPEN and latest.head_sha:
+                        live_sha = self._resolve_live_pr_head_sha(latest.branch_name, pr)
+                        if live_sha and live_sha != latest.head_sha:
+                            items.append(
+                                _PendingWorkItem(
+                                    spec=spec,
+                                    action="converge",
+                                    stage="converge",
+                                    reason=(
+                                        f"Detected manual push on PR #{pr.number} "
+                                        f"({latest.head_sha[:8]} -> {live_sha[:8]})."
+                                    ),
+                                    latest_run=latest,
+                                    pr=pr,
+                                    handoff=envelope,
+                                    head_sha=live_sha,
+                                )
+                            )
+                            queued_ids.add(spec.id)
+                    continue
+
+                # 1c. Handoff envelope marked ready_for_converge on fc/state
+                if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:
+                    in_flight = (
+                        latest is not None
+                        and latest.phase.is_transient
+                        and not (
+                            latest.stage == RunStage.DISPATCH and latest.finished_at is not None
+                        )
+                    )
+                    already_paused_same_head = (
+                        latest is not None
+                        and latest.phase == RunPhase.NEEDS_HUMAN
+                        and latest.head_sha is not None
+                        and envelope.head_sha is not None
+                        and latest.head_sha == envelope.head_sha
+                    )
+                    if not in_flight and not already_paused_same_head:
+                        items.append(
+                            _PendingWorkItem(
+                                spec=spec,
+                                action="converge",
+                                stage="converge",
+                                reason=(
+                                    f"Handoff ready_for_converge from {envelope.executor_host}."
+                                ),
+                                latest_run=latest,
+                                handoff=envelope,
+                                head_sha=envelope.head_sha,
+                            )
+                        )
+                        queued_ids.add(spec.id)
+                    continue
+
+                # 1d. Completed same-host Dispatch waiting for Converge (non-git_state mode)
+                if (
+                    not self._handoff_enabled()
+                    and latest is not None
+                    and latest.stage == RunStage.DISPATCH
+                    and latest.finished_at is not None
+                    and latest.phase.is_transient
+                ):
+                    items.append(
+                        _PendingWorkItem(
+                            spec=spec,
+                            action="converge",
+                            stage="converge",
+                            reason="Completed same-host dispatch waiting for converge.",
+                            latest_run=latest,
+                            handoff=envelope,
+                            head_sha=latest.head_sha,
+                        )
+                    )
+                    queued_ids.add(spec.id)
+                    continue
+
+                # 1e. Dedicated converge host picking up an open fc/<ID>-<slug> PR without fc/state
+                if (
+                    effective_role == WorkerRole.CONVERGE
+                    and latest is None
+                    and envelope is None
+                    and spec.status == SpecStatus.READY
+                    and not (spec.spec_review and not spec.spec_approved)
+                ):
+                    branch_name = f"fc/{spec.id}-{spec.slug}"
+                    pr = self.host.get_pull_request(branch_name=branch_name)
+                    if pr is not None and pr.state == PullRequestState.OPEN:
+                        deps_merged = all(
+                            dep_id in by_id and by_id[dep_id].status == SpecStatus.MERGED
+                            for dep_id in spec.depends_on
+                        )
+                        if deps_merged:
+                            items.append(
+                                _PendingWorkItem(
+                                    spec=spec,
+                                    action="converge",
+                                    stage="converge",
+                                    reason=f"Open PR #{pr.number} awaiting converge.",
+                                    pr=pr,
+                                    head_sha=pr.head_sha,
+                                )
+                            )
+                            queued_ids.add(spec.id)
+
+        # Phase 2: Ready Specs eligible for Promotion, Dispatch, or Solo Full Execution
+        for spec in specs:
+            if spec.id in queued_ids:
+                continue
+            if normalized_spec_id and spec.id != normalized_spec_id:
+                continue
+            if not _matches_owner(spec, effective_owner):
+                continue
+            if spec.archived or spec.status != SpecStatus.READY:
+                continue
+
+            envelope = envelopes_by_id.get(spec.id.upper())
+            latest = self.store.get_latest_run_for_spec(spec.id)
+            completed_dispatch_cleared_on_state = (
+                self._handoff_enabled()
+                and envelope is None
+                and latest is not None
+                and latest.stage == RunStage.DISPATCH
+                and latest.finished_at is not None
+            )
+            if (
+                latest is not None
+                and not completed_dispatch_cleared_on_state
+                and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN)
+            ):
+                continue
+
+            if spec.spec_review and not spec.spec_approved:
                 continue
 
             deps_merged = all(
@@ -391,32 +1239,110 @@ class WorkflowEngine:
                 continue
 
             if spec.is_promotion:
+                if effective_role not in {WorkerRole.ALL, WorkerRole.CONVERGE}:
+                    continue
                 if not self._is_promotion_drained(spec, specs):
                     continue
-                finished_run = self.execute_promotion(spec)
-            else:
-                finished_run = self.execute_spec(spec)
-            processed.append(finished_run)
-            available_slots = max(0, available_slots - 1)
-            specs = self.sync_specs()
-            by_id = {item.id: item for item in specs}
+                items.append(
+                    _PendingWorkItem(
+                        spec=spec,
+                        action="promotion",
+                        stage="converge",
+                        reason=(
+                            f"Promotion branch {spec.promote_from!r} drained and ready for "
+                            f"promotion into {spec.target_branch!r}."
+                        ),
+                    )
+                )
+                queued_ids.add(spec.id)
+                continue
 
-        return processed
+            if not self._matches_dispatch_mode(spec, effective_role):
+                continue
+
+            if envelope is not None:
+                if envelope.state in {
+                    HandoffState.NEEDS_HUMAN,
+                    HandoffState.READY_FOR_CONVERGE,
+                    HandoffState.MERGED,
+                }:
+                    continue
+                if envelope.state in {
+                    HandoffState.CLAIMING,
+                    HandoffState.RUNNING,
+                    HandoffState.CONVERGING,
+                } and not _is_envelope_expired(
+                    envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC
+                ):
+                    continue
+
+            action = "dispatch" if effective_role == WorkerRole.DISPATCH else "execute"
+            reason = (
+                f"Ready for local dispatch ({spec.dispatch_mode.value})."
+                if action == "dispatch"
+                else f"Ready for full autonomous execution ({spec.dispatch_mode.value})."
+            )
+            items.append(
+                _PendingWorkItem(
+                    spec=spec,
+                    action=action,
+                    stage="dispatch",
+                    reason=reason,
+                )
+            )
+            queued_ids.add(spec.id)
+
+        return items
 
     # ------------------------------------------------------------------
-    # Single-Spec Execution State Machine
+    # Stage 1: Dispatch Inner Producer Loop
     # ------------------------------------------------------------------
 
-    def execute_spec(self, spec: SpecContract) -> RunRecord:
-        """Execute Coding -> Review -> Bounded Auto-Fix -> Verify -> Merge for `spec`."""
+    def dispatch_spec(self, spec: SpecContract) -> RunRecord:
+        """Execute Stage 1 inner quality loop (Code -> Review -> Verify -> Fix -> Handoff)."""
+        return self._dispatch_spec_internal(
+            spec,
+            run_stage=RunStage.DISPATCH,
+            keep_worktree_on_success=False,
+        ).run
+
+    def _dispatch_spec_internal(
+        self,
+        spec: SpecContract,
+        *,
+        run_stage: RunStage,
+        keep_worktree_on_success: bool,
+    ) -> _DispatchOutcome:
         if spec.is_promotion:
-            return self.execute_promotion(spec)
+            raise ValueError(
+                f"Spec {spec.id} is a Promotion Spec and must execute on Converge, not Dispatch."
+            )
+
+        spec_sha = compute_spec_sha(spec)
+        branch_name = f"fc/{spec.id}-{spec.slug}"
+        executor_host = self.config.resolved_host_id()
+        handoff_stage = HandoffStage.DISPATCH
+
+        # Atomic fc/state claim BEFORE touching target repo or creating local run
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            claim_env = HandoffEnvelope(
+                project_id=self.project_id,
+                spec_id=spec.id,
+                spec_sha=spec_sha,
+                owner=spec.owner,
+                executor_host=executor_host,
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.CLAIMING,
+                branch_name=branch_name,
+            )
+            self.handoff_channel.claim_spec(claim_env)
 
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
-        branch_name = f"fc/{spec.id}-{spec.slug}"
         run_id = self.store.next_run_id()
         active_lessons = self._lesson_provider(spec)
         lesson_ids = [lesson.id for lesson in active_lessons]
+        max_dispatch_rounds = self.config.max_dispatch_autofix_rounds
 
         self.sync_specs()
 
@@ -424,9 +1350,15 @@ class WorkflowEngine:
             id=run_id,
             spec_id=spec.id,
             phase=RunPhase.CODING,
+            stage=run_stage,
             branch_name=branch_name,
             target_branch=spec.target_branch,
-            max_autofix_rounds=self.config.max_autofix_rounds,
+            max_autofix_rounds=(
+                max_dispatch_rounds
+                if run_stage == RunStage.DISPATCH
+                else self.config.max_autofix_rounds
+            ),
+            executor_host=executor_host,
             lessons_used=lesson_ids,
         )
         self.store.create_run(run)
@@ -435,8 +1367,21 @@ class WorkflowEngine:
             f"Started autonomous run {run.id} for {spec.id}.",
             spec_id=spec.id,
             run_id=run.id,
-            payload={"branch": branch_name, "lessons": lesson_ids},
+            payload={
+                "stage": run_stage.value,
+                "branch": branch_name,
+                "lessons": lesson_ids,
+                "executor_host": executor_host,
+            },
         )
+
+        if self._handoff_enabled():
+            self._publish_handoff_state(
+                spec=spec,
+                run=run,
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.RUNNING,
+            )
 
         # Lazy integration branch provisioning & cross-branch dependency ancestor check
         all_specs = self.spec_store.list_specs(include_archived=True)
@@ -453,7 +1398,7 @@ class WorkflowEngine:
                         base_branch=effective_base,
                     )
                 except Exception as exc:
-                    return self._pause_needs_human(
+                    paused = self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
@@ -462,7 +1407,10 @@ class WorkflowEngine:
                             f"from {effective_base!r}: {exc}"
                         ),
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(str(exc)),
                     )
+                    return _DispatchOutcome(run=paused)
                 self.store.append_event(
                     "branch.provisioned",
                     (
@@ -488,13 +1436,16 @@ class WorkflowEngine:
                         f"Target branch {spec.target_branch!r} does not exist and has no "
                         "base_branch or active Promotion Spec to provision from."
                     )
-                return self._pause_needs_human(
+                paused = self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=reason,
                 )
+                return _DispatchOutcome(run=paused)
 
         parent_branch = effective_base or self._resolve_branch_parent(spec, all_specs)
         if parent_branch is not None and spec.target_branch != parent_branch:
@@ -512,39 +1463,55 @@ class WorkflowEngine:
                         and dep_sha != "merged"
                         and not self.sandbox.is_ancestor(dep_sha, spec.target_branch)
                     ):
-                        return self._pause_needs_human(
+                        reason = (
+                            f"Integration branch {spec.target_branch!r} does not contain "
+                            f"merged dependency {dep_id} ({dep_sha[:8]}) from "
+                            f"{parent_branch!r}; sync {parent_branch!r} into "
+                            f"{spec.target_branch!r} before retrying."
+                        )
+                        paused = self._pause_needs_human(
                             spec=spec,
                             run=run,
                             gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                            reason=(
-                                f"Integration branch {spec.target_branch!r} does not contain "
-                                f"merged dependency {dep_id} ({dep_sha[:8]}) from "
-                                f"{parent_branch!r}; sync {parent_branch!r} into "
-                                f"{spec.target_branch!r} before retrying."
-                            ),
+                            reason=reason,
                             suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=reason,
                         )
+                        return _DispatchOutcome(run=paused)
 
         try:
             worktree_path, base_sha = self.sandbox.prepare_worktree(
                 spec.id, branch_name, spec.target_branch
             )
         except WorkspaceError as exc:
-            return self._pause_needs_human(
+            paused = self._pause_needs_human(
                 spec=spec,
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=str(exc),
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(str(exc)),
             )
+            return _DispatchOutcome(run=paused)
 
+        wt_meta = self._safe_get_worktree_metadata(worktree_path)
         run = self.store.update_run(
             run.model_copy(
                 update={
                     "worktree_path": str(worktree_path),
                     "base_sha": base_sha,
+                    "ade_provider": wt_meta.get("ade_provider") or run.ade_provider,
+                    "ade_workspace_ref": wt_meta.get("ade_workspace_ref") or run.ade_workspace_ref,
+                    "coding_session_ref": wt_meta.get("ade_session_ref") or run.coding_session_ref,
                 }
             )
+        )
+        self._safe_report_worktree_status(
+            worktree_path,
+            status="in_progress",
+            comment=f"Dispatch coding started for {spec.id}.",
         )
 
         # Initial coding pass (round 0) with progress-aware bounded continuation
@@ -559,23 +1526,28 @@ class WorkflowEngine:
             prior_findings=[],
             verify_failure_output="",
             original_spec_raw=original_spec_raw,
+            runner=self.runner,
+            session_ref=run.coding_session_ref,
+            handoff_stage=handoff_stage,
         )
         if not coding_ok:
-            return run
+            return _DispatchOutcome(run=run)
 
-        # Bounded Review -> Auto-Fix -> Verify convergence loop
+        # Bounded inner quality loop: Path Check -> Local Commit -> 0-Lessons Review -> Local Verify
         round_num = 0
         prev_head_sha: str | None = None
         frozen_ledger: list[ReviewFinding] = []
         round_blocking_counts: list[int] = []
         round_fingerprints: list[set[str]] = []
         last_verify_failure_fingerprint: str | None = None
+        dispatch_verify_cmd = self._resolve_verify_cmd(spec, stage="dispatch")
+        last_diff_text = ""
+
         while True:
-            # Invariant check: ensure active Spec contract frontmatter was not mutated mid-run
             self._enforce_spec_immutability(spec, original_spec_raw)
 
-            # 1. Control-plane path boundary check BEFORE committing or opening PR
-            boundary = self.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
+            # 1. Control-plane path boundary check BEFORE committing anything
+            boundary = self.check_worktree_paths(spec, worktree_path, base_sha=base_sha)
             path_step_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
             self.store.add_step(
                 TimelineStep(
@@ -596,66 +1568,34 @@ class WorkflowEngine:
                 run.model_copy(update={"changed_files": boundary.changed_files})
             )
             if not boundary.passed:
-                return self._pause_needs_human(
+                paused = self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=boundary.reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=boundary.reason,
                 )
+                return _DispatchOutcome(run=paused)
 
-            # 2. Commit & synchronize Pull Request
+            # 2. Local worktree commit only (no PR opened or pushed until inner quality loop passes)
             commit_msg = (
                 f"{spec.kind.value}: {spec.title} ({spec.id})"
                 if round_num == 0
-                else f"fix: address review and verification feedback (round {round_num})"
+                else f"fix: address dispatch review and verification feedback (round {round_num})"
             )
             head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
-            diff_text = self.sandbox.get_diff(worktree_path, base_sha)
-            pr_body = (
-                f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
-                f"Target branch: `{spec.target_branch}`"
-            )
-            pr = self.host.ensure_pull_request(
-                spec=spec,
-                branch_name=branch_name,
-                target_branch=spec.target_branch,
-                head_sha=head_sha,
-                body=pr_body,
-            )
-            self.store.add_step(
-                TimelineStep(
-                    id=_step_id(),
-                    run_id=run.id,
-                    round_num=round_num,
-                    kind=StepKind.PR_SYNC,
-                    status=StepStatus.PASSED if pr.mergeable else StepStatus.FAILED,
-                    summary=f"Synchronized PR #{pr.number} at {head_sha[:8]}",
-                    diff_excerpt=_excerpt(diff_text),
-                    finished_at=utc_now_iso(),
-                )
-            )
-            run = self.store.update_run(
-                run.model_copy(
-                    update={
-                        "head_sha": head_sha,
-                        "pr_number": pr.number,
-                        "pr_url": pr.url,
-                        "pr_approved": pr.approved,
-                    }
-                )
-            )
-            if not pr.mergeable:
-                return self._pause_needs_human(
-                    spec=spec,
-                    run=run,
-                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                    reason=f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}.",
-                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-                )
+            last_diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+            run = self.store.update_run(run.model_copy(update={"head_sha": head_sha}))
 
-            # 3. Epistemically Isolated Independent Code Review (ZERO lessons injected)
+            # 3. Epistemically Isolated Independent Review (ZERO lessons, ZERO session_ref)
             run = self._set_run_phase(run, RunPhase.IN_REVIEW)
+            self._safe_report_worktree_status(
+                worktree_path,
+                status="in_review",
+                comment=f"Dispatch independent review round {round_num}.",
+            )
             review_step = self.store.add_step(
                 TimelineStep(
                     id=_step_id(),
@@ -675,10 +1615,11 @@ class WorkflowEngine:
                     base_sha=base_sha,
                     head_sha=head_sha,
                     round_num=round_num,
-                    diff_text=diff_text,
+                    diff_text=last_diff_text,
                     changed_files=boundary.changed_files,
                     prev_head_sha=prev_head_sha,
                     prior_findings=frozen_ledger,
+                    runner=self.review_runner,
                 )
             except Exception as exc:
                 self.store.update_step(
@@ -690,19 +1631,18 @@ class WorkflowEngine:
                         }
                     )
                 )
-                return self._pause_needs_human(
+                paused = self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=f"Independent review failed: {exc}",
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(str(exc)),
                 )
+                return _DispatchOutcome(run=paused)
 
             self.store.add_findings(review_res.findings)
-            self.host.post_comment(
-                pr_number=pr.number,
-                body=f"[Round {round_num} Independent Review] {review_res.summary}",
-            )
             self.store.update_step(
                 review_step.model_copy(
                     update={
@@ -733,25 +1673,38 @@ class WorkflowEngine:
                         max_stagnant_rounds=self.config.review_policy.max_stagnant_rounds,
                     )
                     if not converging:
-                        return self._pause_needs_human(
+                        paused = self._pause_needs_human(
                             spec=spec,
                             run=run,
                             gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                             reason=convergence_reason,
                             suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(
+                                "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+                                or convergence_reason
+                            ),
                         )
-                if round_num >= self.config.max_autofix_rounds:
+                        return _DispatchOutcome(run=paused)
+                if round_num >= max_dispatch_rounds:
                     titles = ", ".join(item.title for item in blocking[:3])
-                    return self._pause_needs_human(
+                    reason = (
+                        f"Circuit breaker tripped after {round_num} autofix round(s); "
+                        f"unresolved review findings: {titles}"
+                    )
+                    paused = self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Circuit breaker tripped after {round_num} autofix round(s); "
-                            f"unresolved review findings: {titles}"
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(
+                            "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+                            or reason
+                        ),
                     )
+                    return _DispatchOutcome(run=paused)
                 round_num += 1
                 run, ok = self._execute_autofix_round(
                     spec=spec,
@@ -763,24 +1716,29 @@ class WorkflowEngine:
                     prior_findings=blocking,
                     verify_failure_output="",
                     original_spec_raw=original_spec_raw,
+                    runner=self.runner,
+                    session_ref=run.coding_session_ref,
+                    handoff_stage=handoff_stage,
                 )
                 if not ok:
-                    return run
+                    return _DispatchOutcome(run=run)
                 continue
 
-            # 4. Deterministic Control-Plane Verification
+            # 4. Deterministic Local Verification
             run = self._set_run_phase(run, RunPhase.VERIFYING)
-            recheck = self.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
+            recheck = self.check_worktree_paths(spec, worktree_path, base_sha=base_sha)
             if not recheck.passed:
-                return self._pause_needs_human(
+                paused = self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=recheck.reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=recheck.reason,
                 )
+                return _DispatchOutcome(run=paused)
 
-            verify_cmd = spec.verify_cmd or self.config.default_verify_cmd
             verify_step = self.store.add_step(
                 TimelineStep(
                     id=_step_id(),
@@ -788,13 +1746,993 @@ class WorkflowEngine:
                     round_num=round_num,
                     kind=StepKind.VERIFY,
                     status=StepStatus.RUNNING,
-                    summary=f"Executing verify_cmd: {verify_cmd}",
+                    summary=f"Executing verify_cmd: {dispatch_verify_cmd}",
                 )
             )
-            cmd_res = self.sandbox.run_verify(worktree_path, verify_cmd)
-            refreshed_pr = (
-                self.host.get_pull_request(branch_name=branch_name, pr_number=pr.number) or pr
+            cmd_res = self.verify_worktree(
+                spec,
+                worktree_path,
+                stage="dispatch",
+                verify_cmd=dispatch_verify_cmd,
             )
+            failure_log = _format_local_verify_failure(cmd_res) if not cmd_res.succeeded else ""
+            verify_summary = (
+                f"Local verification passed ({dispatch_verify_cmd})"
+                if cmd_res.succeeded
+                else f"Local verification failed (exit={cmd_res.exit_code})"
+            )
+            self.store.update_step(
+                verify_step.model_copy(
+                    update={
+                        "status": StepStatus.PASSED if cmd_res.succeeded else StepStatus.FAILED,
+                        "summary": verify_summary,
+                        "duration_ms": cmd_res.duration_ms,
+                        "output_excerpt": _excerpt(
+                            failure_log if not cmd_res.succeeded else cmd_res.combined_output
+                        ),
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+            )
+            run = self.store.update_run(
+                run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+            )
+
+            if not cmd_res.succeeded:
+                verify_fingerprint = _normalize_verify_failure_fingerprint(failure_log)
+                if (
+                    verify_fingerprint
+                    and last_verify_failure_fingerprint is not None
+                    and verify_fingerprint == last_verify_failure_fingerprint
+                ):
+                    reason = (
+                        "Verify stagnation guard tripped: identical verification/CI failure "
+                        f"repeated across consecutive rounds (round {round_num}, "
+                        f"fingerprint={verify_fingerprint[:12]})."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
+                    )
+                    return _DispatchOutcome(run=paused)
+                last_verify_failure_fingerprint = verify_fingerprint or None
+
+                if round_num >= max_dispatch_rounds:
+                    reason = (
+                        f"Circuit breaker tripped: verification failed after "
+                        f"{round_num} autofix round(s) ({dispatch_verify_cmd})."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
+                    )
+                    return _DispatchOutcome(run=paused)
+
+                round_num += 1
+                before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+                run, ok = self._execute_autofix_round(
+                    spec=spec,
+                    run=run,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    round_num=round_num,
+                    active_lessons=active_lessons,
+                    prior_findings=[],
+                    verify_failure_output=failure_log,
+                    original_spec_raw=original_spec_raw,
+                    runner=self.runner,
+                    session_ref=run.coding_session_ref,
+                    handoff_stage=handoff_stage,
+                )
+                if not ok:
+                    return _DispatchOutcome(run=run)
+                after_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+                if after_verify_autofix_snapshot == before_verify_autofix_snapshot:
+                    reason = (
+                        f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
+                        f"zero worktree changes after verification failure ({dispatch_verify_cmd})."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
+                    )
+                    return _DispatchOutcome(run=paused)
+                continue
+
+            # Inner loop passed cleanly!
+            reviewed_head_sha = head_sha
+            break
+
+        # 5. Deterministic Handoff: path check -> commit -> push/PR -> fc/state ready_for_converge
+        try:
+            envelope, pr_info = self._handoff_worktree_with_pr(
+                spec,
+                worktree_path,
+                base_sha=base_sha,
+                branch_name=branch_name,
+                commit_message=f"{spec.kind.value}: {spec.title} ({spec.id})",
+                coding_ms=run.coding_ms + run.autofix_ms,
+                local_review_ms=run.review_ms,
+                dispatch_rounds=round_num,
+                lessons_used=lesson_ids,
+                ade_provider=run.ade_provider,
+                ade_workspace_ref=run.ade_workspace_ref,
+                ade_session_ref=run.coding_session_ref,
+                reviewed_head_sha=reviewed_head_sha,
+                review_profile=self._resolve_review_profile(stage="dispatch"),
+                verify_profile=self._resolve_verify_profile(spec, stage="dispatch"),
+            )
+        except PathBoundaryViolationError as exc:
+            paused = self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                reason=str(exc),
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(str(exc)),
+            )
+            return _DispatchOutcome(run=paused)
+        except Exception as exc:
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=round_num,
+                    kind=StepKind.PR_SYNC,
+                    status=StepStatus.FAILED,
+                    summary=f"Handoff / PR sync failed: {exc}",
+                    finished_at=utc_now_iso(),
+                )
+            )
+            paused = self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=f"Handoff / PR sync failed: {exc}",
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(str(exc)),
+            )
+            return _DispatchOutcome(run=paused)
+
+        final_head_sha = envelope.head_sha or reviewed_head_sha
+
+        pr_mergeable = pr_info.mergeable if pr_info is not None else True
+        pr_sync_summary = (
+            f"Synchronized PR #{envelope.pr_number} at {final_head_sha[:8]}"
+            if envelope.pr_number is not None
+            else f"Pushed branch {branch_name} at {final_head_sha[:8]} for shared Bot PR"
+        )
+        self.store.add_step(
+            TimelineStep(
+                id=_step_id(),
+                run_id=run.id,
+                round_num=round_num,
+                kind=StepKind.PR_SYNC,
+                status=StepStatus.PASSED if pr_mergeable else StepStatus.FAILED,
+                summary=pr_sync_summary,
+                diff_excerpt=_excerpt(last_diff_text),
+                finished_at=utc_now_iso(),
+            )
+        )
+        run = self.store.update_run(
+            run.model_copy(
+                update={
+                    "head_sha": final_head_sha,
+                    "pr_number": envelope.pr_number,
+                    "pr_url": envelope.pr_url,
+                    "pr_approved": pr_info.approved if pr_info is not None else False,
+                }
+            )
+        )
+
+        if not pr_mergeable and pr_info is not None:
+            reason = f"PR #{pr_info.number} has a Git merge conflict with {spec.target_branch}."
+            paused = self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=reason,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=reason,
+            )
+            return _DispatchOutcome(run=paused)
+
+        if run_stage == RunStage.DISPATCH:
+            run = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "status_reason": "Dispatched and handed off to Converge.",
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+            )
+            self._safe_report_worktree_status(
+                worktree_path,
+                status="in_review",
+                comment="Handed off to Converge (ready_for_converge).",
+            )
+            self.store.append_event(
+                "run.handed_off",
+                f"Dispatched {spec.id} and handed off to Converge ({final_head_sha[:8]}).",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "branch": branch_name,
+                    "head_sha": final_head_sha,
+                    "pr_number": envelope.pr_number,
+                    "pr_url": envelope.pr_url,
+                    "state": HandoffState.READY_FOR_CONVERGE.value,
+                },
+            )
+            if not keep_worktree_on_success:
+                self.sandbox.cleanup_worktree(worktree_path)
+
+        return _DispatchOutcome(
+            run=run,
+            envelope=envelope,
+            pr=pr_info,
+            worktree_path=worktree_path if keep_worktree_on_success else None,
+            base_sha=base_sha if keep_worktree_on_success else None,
+            reviewed_head_sha=reviewed_head_sha,
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 2: Converge Outer Integration & Governance Loop
+    # ------------------------------------------------------------------
+
+    def converge_spec(
+        self,
+        spec: SpecContract,
+        *,
+        handoff: HandoffEnvelope | None = None,
+        pr: PullRequestInfo | None = None,
+        worker_role: WorkerRole | str | None = None,
+        _existing_run: RunRecord | None = None,
+        _existing_worktree: Path | None = None,
+        _existing_base_sha: str | None = None,
+        _existing_reviewed_head_sha: str | None = None,
+    ) -> RunRecord:
+        """Execute Stage 2 outer governance loop (Verify/Review -> CI -> Approval -> Merge)."""
+        if spec.is_promotion:
+            return self.execute_promotion(spec)
+
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        executor_host = self.config.resolved_host_id()
+        handoff_stage = HandoffStage.CONVERGE
+
+        resolved_handoff = handoff
+        if resolved_handoff is None and self._handoff_enabled():
+            assert self.handoff_channel is not None
+            try:
+                resolved_handoff = self.handoff_channel.get_envelope(
+                    self._channel_project_id(),
+                    spec.id,
+                    pull_first=False,
+                )
+            except HandoffError:
+                resolved_handoff = None
+
+        branch_name = (
+            resolved_handoff.branch_name
+            if resolved_handoff is not None and resolved_handoff.branch_name
+            else (pr.branch_name if pr is not None else f"fc/{spec.id}-{spec.slug}")
+        )
+        original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
+        current_spec_sha = compute_spec_sha(spec)
+        active_lessons = self._lesson_provider(spec)
+
+        if _existing_run is not None:
+            run = _existing_run
+        else:
+            imported_coding_ms = resolved_handoff.coding_ms if resolved_handoff is not None else 0
+            imported_lessons = list(
+                dict.fromkeys(
+                    [
+                        *(resolved_handoff.lessons_used if resolved_handoff is not None else []),
+                        *[lesson.id for lesson in active_lessons],
+                    ]
+                )
+            )
+            run = RunRecord(
+                id=self.store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.IN_REVIEW,
+                stage=RunStage.CONVERGE,
+                branch_name=branch_name,
+                target_branch=spec.target_branch,
+                pr_number=(
+                    pr.number
+                    if pr is not None
+                    else (resolved_handoff.pr_number if resolved_handoff is not None else None)
+                ),
+                pr_url=(
+                    pr.url
+                    if pr is not None
+                    else (resolved_handoff.pr_url if resolved_handoff is not None else None)
+                ),
+                head_sha=(
+                    pr.head_sha
+                    if pr is not None
+                    else (resolved_handoff.head_sha if resolved_handoff is not None else None)
+                ),
+                max_autofix_rounds=self.config.max_autofix_rounds,
+                executor_host=executor_host,
+                ade_provider=resolved_handoff.ade_provider if resolved_handoff else None,
+                ade_workspace_ref=(
+                    resolved_handoff.ade_workspace_ref if resolved_handoff else None
+                ),
+                coding_session_ref=(resolved_handoff.ade_session_ref if resolved_handoff else None),
+                lessons_used=imported_lessons,
+                coding_ms=imported_coding_ms,
+            )
+            self.store.create_run(run)
+            self.store.append_event(
+                "run.started",
+                f"Started converge run {run.id} for {spec.id}.",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "stage": RunStage.CONVERGE.value,
+                    "branch": branch_name,
+                    "pr_number": run.pr_number,
+                    "executor_host": executor_host,
+                    "imported_coding_ms": imported_coding_ms,
+                    "lessons": imported_lessons,
+                },
+            )
+
+        # 1. Verify spec_sha matches synced Spec contract (halt cleanly on contract drift)
+        if (
+            resolved_handoff is not None
+            and resolved_handoff.spec_sha
+            and resolved_handoff.spec_sha != current_spec_sha
+        ):
+            drift_reason = (
+                f"Spec contract drift detected before converge for {spec.id}: "
+                f"handoff spec_sha ({resolved_handoff.spec_sha[:12]}) does not match "
+                f"synced Spec contract ({current_spec_sha[:12]})."
+            )
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=drift_reason,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=drift_reason,
+            )
+
+        # 2. Claim Converge ownership on fc/state when enabled
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            converge_claim = HandoffEnvelope(
+                project_id=self.project_id,
+                spec_id=spec.id,
+                spec_sha=current_spec_sha,
+                owner=spec.owner,
+                executor_host=executor_host,
+                stage=HandoffStage.CONVERGE,
+                state=HandoffState.CONVERGING,
+                branch_name=branch_name,
+                pr_number=run.pr_number,
+                pr_url=run.pr_url,
+                head_sha=run.head_sha,
+                reviewed_head_sha=(
+                    resolved_handoff.reviewed_head_sha if resolved_handoff is not None else None
+                ),
+                review_profile=(
+                    resolved_handoff.review_profile if resolved_handoff is not None else None
+                ),
+                verify_profile=(
+                    resolved_handoff.verify_profile if resolved_handoff is not None else None
+                ),
+                dispatch_rounds=(
+                    resolved_handoff.dispatch_rounds if resolved_handoff is not None else 0
+                ),
+                coding_ms=run.coding_ms,
+                local_review_ms=(
+                    resolved_handoff.local_review_ms if resolved_handoff is not None else 0
+                ),
+                lessons_used=list(run.lessons_used),
+                ade_provider=run.ade_provider,
+                ade_workspace_ref=run.ade_workspace_ref,
+                ade_session_ref=run.coding_session_ref,
+            )
+            try:
+                self.handoff_channel.claim_spec(converge_claim, allow_same_host_reclaim=True)
+            except ClaimConflictError:
+                if _existing_worktree is not None:
+                    self.sandbox.cleanup_worktree(_existing_worktree)
+                if _existing_run is None:
+                    self.store.update_run(
+                        run.model_copy(
+                            update={
+                                "phase": RunPhase.ABORTED,
+                                "status_reason": "Skipped converge due to concurrent claim.",
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                else:
+                    self.store.update_run(
+                        run.model_copy(
+                            update={
+                                "stage": RunStage.DISPATCH,
+                                "status_reason": (
+                                    "Dispatched and handed off to concurrent Converge worker."
+                                ),
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                    self.store.append_event(
+                        "run.handed_off",
+                        (
+                            f"Dispatched {spec.id} and handed off to concurrent Converge worker "
+                            f"({run.head_sha[:8] if run.head_sha else 'unknown'})."
+                        ),
+                        spec_id=spec.id,
+                        run_id=run.id,
+                        payload={
+                            "branch": branch_name,
+                            "head_sha": run.head_sha,
+                            "pr_number": run.pr_number,
+                            "pr_url": run.pr_url,
+                        },
+                    )
+                raise
+
+        # 3. Checkout fc/<ID>-<slug> into a fresh worktree (or reuse same-host worktree)
+        if _existing_worktree is not None and _existing_base_sha is not None:
+            worktree_path = _existing_worktree
+            base_sha = _existing_base_sha
+            head_sha = self.sandbox.get_head_sha(worktree_path)
+            checked_out_fresh = False
+        else:
+            self._fetch_target_origin()
+            self._sync_local_target_branch_from_origin(spec.target_branch)
+            try:
+                worktree_path, base_sha = self.sandbox.checkout_existing_branch(
+                    spec.id, branch_name, spec.target_branch
+                )
+            except WorkspaceError as exc:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=str(exc),
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(str(exc)),
+                )
+            head_sha = self.sandbox.get_head_sha(worktree_path)
+            wt_meta = self._safe_get_worktree_metadata(worktree_path)
+            run = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "worktree_path": str(worktree_path),
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "ade_provider": run.ade_provider or wt_meta.get("ade_provider"),
+                        "ade_workspace_ref": (
+                            run.ade_workspace_ref or wt_meta.get("ade_workspace_ref")
+                        ),
+                        "coding_session_ref": (
+                            run.coding_session_ref or wt_meta.get("ade_session_ref")
+                        ),
+                    }
+                )
+            )
+            checked_out_fresh = True
+
+        # 4. Zero-trust path boundary check on checked-out branch
+        boundary = self.check_worktree_paths(spec, worktree_path, base_sha=base_sha)
+        if checked_out_fresh or not boundary.passed:
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=run.autofix_round,
+                    kind=StepKind.PATH_CHECK,
+                    status=StepStatus.PASSED if boundary.passed else StepStatus.FAILED,
+                    summary=(
+                        f"Converge path check clean ({len(boundary.changed_files)} file(s))"
+                        if boundary.passed
+                        else boundary.reason
+                    ),
+                    finished_at=utc_now_iso(),
+                )
+            )
+        run = self.store.update_run(
+            run.model_copy(update={"changed_files": boundary.changed_files})
+        )
+        if not boundary.passed:
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                reason=boundary.reason,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=boundary.reason,
+            )
+
+        # 5. Ensure Bot PR exists (critical for `shared_bot` mode and resumed manual pushes)
+        current_pr = (
+            (
+                self.host.get_pull_request(
+                    branch_name=branch_name,
+                    pr_number=pr.number if pr is not None else run.pr_number,
+                )
+                if checked_out_fresh
+                else None
+            )
+            or pr
+            or self.host.get_pull_request(
+                branch_name=branch_name,
+                pr_number=run.pr_number,
+            )
+        )
+        if current_pr is not None and current_pr.state == PullRequestState.MERGED:
+            return self._record_external_merge(spec, run, current_pr)
+
+        if current_pr is None or current_pr.head_sha != head_sha:
+            pr_meta = PullRequestMetadata(
+                spec_id=spec.id,
+                spec_sha=current_spec_sha,
+                owner=spec.owner,
+                dispatch_host=(
+                    resolved_handoff.executor_host
+                    if resolved_handoff is not None
+                    else executor_host
+                ),
+                dispatch_rounds=(
+                    resolved_handoff.dispatch_rounds if resolved_handoff is not None else 0
+                ),
+                coding_ms=run.coding_ms,
+                lessons_used=list(run.lessons_used),
+                review_profile=self._resolve_review_profile(stage="converge"),
+                verify_profile=self._resolve_verify_profile(spec, stage="converge"),
+            )
+            pr_body = self._render_pr_body(spec, pr_meta)
+            diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+            try:
+                current_pr = self.host.ensure_pull_request(
+                    spec=spec,
+                    branch_name=branch_name,
+                    target_branch=spec.target_branch,
+                    head_sha=head_sha,
+                    body=pr_body,
+                )
+            except Exception as exc:
+                self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=run.autofix_round,
+                        kind=StepKind.PR_SYNC,
+                        status=StepStatus.FAILED,
+                        summary=f"Failed to synchronize Converge PR: {exc}",
+                        finished_at=utc_now_iso(),
+                    )
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=f"Failed to synchronize Converge PR: {exc}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(str(exc)),
+                )
+            self._safe_attach_worktree_reference(worktree_path, url=current_pr.url)
+            self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=run.autofix_round,
+                    kind=StepKind.PR_SYNC,
+                    status=StepStatus.PASSED if current_pr.mergeable else StepStatus.FAILED,
+                    summary=f"Synchronized PR #{current_pr.number} at {head_sha[:8]}",
+                    diff_excerpt=_excerpt(diff_text),
+                    finished_at=utc_now_iso(),
+                )
+            )
+        else:
+            self._safe_attach_worktree_reference(worktree_path, url=current_pr.url)
+
+        run = self.store.update_run(
+            run.model_copy(
+                update={
+                    "head_sha": head_sha,
+                    "pr_number": current_pr.number,
+                    "pr_url": current_pr.url,
+                    "pr_approved": current_pr.approved,
+                }
+            )
+        )
+        if not current_pr.mergeable:
+            conflict_msg = (
+                f"PR #{current_pr.number} has a Git merge conflict with {spec.target_branch}."
+            )
+            return self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=conflict_msg,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=conflict_msg,
+            )
+
+        # 6. Zero redundant work in single-host mode when head & stage profiles match
+        converge_review_profile = self._resolve_review_profile(stage="converge")
+        converge_verify_profile = self._resolve_verify_profile(spec, stage="converge")
+        same_host_verified = (
+            effective_role == WorkerRole.ALL
+            and resolved_handoff is not None
+            and resolved_handoff.executor_host == executor_host
+            and resolved_handoff.reviewed_head_sha is not None
+            and resolved_handoff.reviewed_head_sha == head_sha
+            and resolved_handoff.review_profile == converge_review_profile
+            and resolved_handoff.verify_profile == converge_verify_profile
+            and self.converge_review_runner is self.review_runner
+        )
+
+        # 7. Bounded Outer Converge Loop: Authoritative Review -> Authoritative Verify + CI -> Merge
+        converge_round = 0
+        step_round = run.autofix_round
+        prev_head_sha: str | None = _existing_reviewed_head_sha if same_host_verified else None
+        frozen_ledger: list[ReviewFinding] = []
+        round_blocking_counts: list[int] = []
+        round_fingerprints: list[set[str]] = []
+        last_verify_failure_fingerprint: str | None = None
+        converge_verify_cmd = self._resolve_verify_cmd(spec, stage="converge")
+        skip_local_review_and_verify = same_host_verified
+
+        while True:
+            self._enforce_spec_immutability(spec, original_spec_raw)
+
+            if converge_round > 0:
+                skip_local_review_and_verify = False
+                boundary = self.check_worktree_paths(spec, worktree_path, base_sha=base_sha)
+                self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=step_round,
+                        kind=StepKind.PATH_CHECK,
+                        status=StepStatus.PASSED if boundary.passed else StepStatus.FAILED,
+                        summary=(
+                            f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
+                            if boundary.passed
+                            else boundary.reason
+                        ),
+                        finished_at=utc_now_iso(),
+                    )
+                )
+                run = self.store.update_run(
+                    run.model_copy(update={"changed_files": boundary.changed_files})
+                )
+                if not boundary.passed:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                        reason=boundary.reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=boundary.reason,
+                    )
+
+                commit_msg = (
+                    f"fix: address converge review and verification feedback "
+                    f"(round {converge_round})"
+                )
+                head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
+                diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+                pr_meta = PullRequestMetadata(
+                    spec_id=spec.id,
+                    spec_sha=current_spec_sha,
+                    owner=spec.owner,
+                    dispatch_host=(
+                        resolved_handoff.executor_host
+                        if resolved_handoff is not None
+                        else executor_host
+                    ),
+                    dispatch_rounds=(
+                        resolved_handoff.dispatch_rounds if resolved_handoff is not None else 0
+                    ),
+                    coding_ms=run.coding_ms,
+                    lessons_used=list(run.lessons_used),
+                    review_profile=converge_review_profile,
+                    verify_profile=converge_verify_profile,
+                )
+                try:
+                    current_pr = self.host.ensure_pull_request(
+                        spec=spec,
+                        branch_name=branch_name,
+                        target_branch=spec.target_branch,
+                        head_sha=head_sha,
+                        body=self._render_pr_body(spec, pr_meta),
+                    )
+                    if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
+                        self._push_target_branch_to_origin(worktree_path, branch_name, force=True)
+                except Exception as exc:
+                    self.store.add_step(
+                        TimelineStep(
+                            id=_step_id(),
+                            run_id=run.id,
+                            round_num=step_round,
+                            kind=StepKind.PR_SYNC,
+                            status=StepStatus.FAILED,
+                            summary=f"Failed to synchronize Converge PR: {exc}",
+                            finished_at=utc_now_iso(),
+                        )
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=f"Failed to synchronize Converge PR: {exc}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(str(exc)),
+                    )
+                self._safe_attach_worktree_reference(worktree_path, url=current_pr.url)
+                self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=step_round,
+                        kind=StepKind.PR_SYNC,
+                        status=StepStatus.PASSED if current_pr.mergeable else StepStatus.FAILED,
+                        summary=f"Synchronized PR #{current_pr.number} at {head_sha[:8]}",
+                        diff_excerpt=_excerpt(diff_text),
+                        finished_at=utc_now_iso(),
+                    )
+                )
+                run = self.store.update_run(
+                    run.model_copy(
+                        update={
+                            "head_sha": head_sha,
+                            "pr_number": current_pr.number,
+                            "pr_url": current_pr.url,
+                            "pr_approved": current_pr.approved,
+                        }
+                    )
+                )
+                if not current_pr.mergeable:
+                    conflict_msg = (
+                        f"PR #{current_pr.number} has a Git merge conflict "
+                        f"with {spec.target_branch}."
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=conflict_msg,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=conflict_msg,
+                    )
+
+            # Authoritative 0-Lessons Review (skipped ONLY on verified same-host fast path)
+            if not skip_local_review_and_verify:
+                run = self._set_run_phase(run, RunPhase.IN_REVIEW)
+                self._safe_report_worktree_status(
+                    worktree_path,
+                    status="in_review",
+                    comment=f"Converge authoritative review round {converge_round}.",
+                )
+                review_step = self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=step_round,
+                        kind=StepKind.REVIEW,
+                        status=StepStatus.RUNNING,
+                        summary=f"Dispatching Independent Reviewer (round {converge_round})",
+                        lessons_injected=[],
+                    )
+                )
+                diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+                try:
+                    review_res = self._run_convergent_review(
+                        run_id=run.id,
+                        spec=spec,
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        round_num=converge_round,
+                        diff_text=diff_text,
+                        changed_files=boundary.changed_files,
+                        prev_head_sha=prev_head_sha,
+                        prior_findings=frozen_ledger,
+                        runner=self.converge_review_runner,
+                    )
+                except Exception as exc:
+                    self.store.update_step(
+                        review_step.model_copy(
+                            update={
+                                "status": StepStatus.FAILED,
+                                "summary": f"Independent review failed: {exc}",
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=f"Independent review failed: {exc}",
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(str(exc)),
+                    )
+
+                persisted_findings = (
+                    [
+                        item.model_copy(
+                            update={
+                                "id": f"{run.id}-c{converge_round}-f{idx}",
+                                "round_num": step_round,
+                            }
+                        )
+                        for idx, item in enumerate(review_res.findings, start=1)
+                    ]
+                    if step_round != converge_round
+                    else review_res.findings
+                )
+                self.store.add_findings(persisted_findings)
+                self.host.post_comment(
+                    pr_number=current_pr.number,
+                    body=f"[Round {converge_round} Independent Review] {review_res.summary}",
+                )
+                self.store.update_step(
+                    review_step.model_copy(
+                        update={
+                            "status": StepStatus.PASSED if review_res.passed else StepStatus.FAILED,
+                            "summary": review_res.summary,
+                            "duration_ms": review_res.duration_ms,
+                            "output_excerpt": _excerpt(review_res.output_log),
+                            "lessons_injected": [],
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                run = self.store.update_run(
+                    run.model_copy(update={"review_ms": run.review_ms + review_res.duration_ms})
+                )
+
+                blocking = build_issue_ledger(persisted_findings)
+                prev_head_sha = head_sha
+                frozen_ledger = blocking
+                round_blocking_counts.append(len(blocking))
+                round_fingerprints.append(
+                    {normalize_finding_fingerprint(item) for item in blocking}
+                )
+
+                if not review_res.passed:
+                    if self.config.review_policy.enforce_monotonic_convergence:
+                        converging, convergence_reason = evaluate_convergence_progress(
+                            round_blocking_counts,
+                            round_fingerprints,
+                            max_stagnant_rounds=self.config.review_policy.max_stagnant_rounds,
+                        )
+                        if not converging:
+                            return self._pause_needs_human(
+                                spec=spec,
+                                run=run,
+                                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                reason=convergence_reason,
+                                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                                handoff_stage=handoff_stage,
+                                error_excerpt=_excerpt(convergence_reason),
+                            )
+                    if converge_round >= self.config.max_autofix_rounds:
+                        titles = ", ".join(item.title for item in blocking[:3])
+                        reason = (
+                            f"Circuit breaker tripped after {converge_round} autofix round(s); "
+                            f"unresolved review findings: {titles}"
+                        )
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(reason),
+                        )
+                    converge_round += 1
+                    step_round += 1
+                    run, ok = self._execute_autofix_round(
+                        spec=spec,
+                        run=run,
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
+                        round_num=step_round,
+                        active_lessons=active_lessons,
+                        prior_findings=blocking,
+                        verify_failure_output="",
+                        original_spec_raw=original_spec_raw,
+                        runner=self.converge_runner,
+                        session_ref=run.coding_session_ref,
+                        handoff_stage=handoff_stage,
+                    )
+                    if not ok:
+                        return run
+                    continue
+
+            # Authoritative Verification + Host CI Check Rollup
+            run = self._set_run_phase(run, RunPhase.VERIFYING)
+            verify_step: TimelineStep | None = None
+            if skip_local_review_and_verify:
+                cmd_res = CommandExecutionResult(
+                    command=converge_verify_cmd,
+                    exit_code=0,
+                    stdout="",
+                    stderr="",
+                    duration_ms=0,
+                )
+            else:
+                recheck = self.check_worktree_paths(spec, worktree_path, base_sha=base_sha)
+                if not recheck.passed:
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                        reason=recheck.reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=recheck.reason,
+                    )
+                verify_step = self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=step_round,
+                        kind=StepKind.VERIFY,
+                        status=StepStatus.RUNNING,
+                        summary=f"Executing verify_cmd: {converge_verify_cmd}",
+                    )
+                )
+                cmd_res = self.verify_worktree(
+                    spec,
+                    worktree_path,
+                    stage="converge",
+                    verify_cmd=converge_verify_cmd,
+                )
+
+            refreshed_pr = (
+                self.host.get_pull_request(
+                    branch_name=branch_name,
+                    pr_number=current_pr.number,
+                )
+                or current_pr
+            )
+            if refreshed_pr.state == PullRequestState.MERGED:
+                return self._record_external_merge(spec, run, refreshed_pr)
+
             verify_ok = (
                 cmd_res.succeeded
                 and refreshed_pr.checks_status != CheckStatus.FAILED
@@ -812,23 +2750,42 @@ class WorkflowEngine:
             )
             checks_val = refreshed_pr.checks_status.value
             verify_summary = (
-                f"Verification passed ({verify_cmd}) and host checks {checks_val}"
+                f"Verification passed ({converge_verify_cmd}) and host checks {checks_val}"
                 if verify_ok
                 else f"Verification failed (exit={cmd_res.exit_code}, checks={checks_val})"
             )
-            self.store.update_step(
-                verify_step.model_copy(
-                    update={
-                        "status": StepStatus.PASSED if verify_ok else StepStatus.FAILED,
-                        "summary": verify_summary,
-                        "duration_ms": cmd_res.duration_ms,
-                        "output_excerpt": _excerpt(
-                            failure_log if not verify_ok else cmd_res.combined_output
-                        ),
-                        "finished_at": utc_now_iso(),
-                    }
+            if verify_step is not None:
+                self.store.update_step(
+                    verify_step.model_copy(
+                        update={
+                            "status": StepStatus.PASSED if verify_ok else StepStatus.FAILED,
+                            "summary": verify_summary,
+                            "duration_ms": cmd_res.duration_ms,
+                            "output_excerpt": _excerpt(
+                                failure_log if not verify_ok else cmd_res.combined_output
+                            ),
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
                 )
-            )
+            elif not verify_ok:
+                # Same-host local verify was already green, but remote CI checks failed
+                now_ts = utc_now_iso()
+                self.store.add_step(
+                    TimelineStep(
+                        id=_step_id(),
+                        run_id=run.id,
+                        round_num=step_round,
+                        kind=StepKind.VERIFY,
+                        status=StepStatus.FAILED,
+                        summary=verify_summary,
+                        duration_ms=0,
+                        output_excerpt=_excerpt(failure_log),
+                        started_at=now_ts,
+                        finished_at=now_ts,
+                    )
+                )
+
             run = self.store.update_run(
                 run.model_copy(
                     update={
@@ -848,6 +2805,8 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=conflict_msg,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=conflict_msg,
                 )
 
             if not verify_ok:
@@ -857,60 +2816,73 @@ class WorkflowEngine:
                     and last_verify_failure_fingerprint is not None
                     and verify_fingerprint == last_verify_failure_fingerprint
                 ):
+                    reason = (
+                        "Verify stagnation guard tripped: identical verification/CI failure "
+                        f"repeated across consecutive rounds (round {converge_round}, "
+                        f"fingerprint={verify_fingerprint[:12]})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            "Verify stagnation guard tripped: identical verification/CI failure "
-                            f"repeated across consecutive rounds (round {round_num}, "
-                            f"fingerprint={verify_fingerprint[:12]})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
                 last_verify_failure_fingerprint = verify_fingerprint or None
 
-                if round_num >= self.config.max_autofix_rounds:
+                if converge_round >= self.config.max_autofix_rounds:
+                    reason = (
+                        f"Circuit breaker tripped: verification failed after "
+                        f"{converge_round} autofix round(s) ({converge_verify_cmd})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Circuit breaker tripped: verification failed after "
-                            f"{round_num} autofix round(s) ({verify_cmd})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
-                round_num += 1
+                converge_round += 1
+                step_round += 1
                 before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 run, ok = self._execute_autofix_round(
                     spec=spec,
                     run=run,
                     worktree_path=worktree_path,
                     base_sha=base_sha,
-                    round_num=round_num,
+                    round_num=step_round,
                     active_lessons=active_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
                     original_spec_raw=original_spec_raw,
+                    runner=self.converge_runner,
+                    session_ref=run.coding_session_ref,
+                    handoff_stage=handoff_stage,
                 )
                 if not ok:
                     return run
                 after_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 if after_verify_autofix_snapshot == before_verify_autofix_snapshot:
+                    reason = (
+                        f"Verify stagnation guard tripped: Auto-Fix round {converge_round} made "
+                        f"zero worktree changes after verification failure ({converge_verify_cmd})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
-                            f"zero worktree changes after verification failure ({verify_cmd})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
                 continue
 
-            # All checks & independent review green -> check protected / CI checks gate
+            # All checks & independent review green -> enforce Gate #4 / CI checks gate
             if not self._is_pr_ready_to_merge(spec.target_branch, refreshed_pr):
                 if self.config.is_protected_branch(spec.target_branch):
                     reason = (
@@ -930,12 +2902,47 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
                     reason=reason,
                     suggested_cli=suggested_cli,
+                    handoff_stage=handoff_stage,
                 )
 
             return self._complete_merge(spec, run, refreshed_pr)
 
     # ------------------------------------------------------------------
-    # Promotion Spec Execution State Machine
+    # Single-Spec Full Execution (Dispatch -> Converge)
+    # ------------------------------------------------------------------
+
+    def execute_spec(
+        self,
+        spec: SpecContract,
+        *,
+        worker_role: WorkerRole | str | None = None,
+    ) -> RunRecord:
+        """Execute full Dispatch -> Converge lifecycle for `spec` (single-host or solo mode)."""
+        if spec.is_promotion:
+            return self.execute_promotion(spec)
+
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        outcome = self._dispatch_spec_internal(
+            spec,
+            run_stage=RunStage.FULL,
+            keep_worktree_on_success=True,
+        )
+        if outcome.envelope is None:
+            return outcome.run
+
+        return self.converge_spec(
+            spec,
+            handoff=outcome.envelope,
+            pr=outcome.pr,
+            worker_role=effective_role,
+            _existing_run=outcome.run,
+            _existing_worktree=outcome.worktree_path,
+            _existing_base_sha=outcome.base_sha,
+            _existing_reviewed_head_sha=outcome.reviewed_head_sha,
+        )
+
+    # ------------------------------------------------------------------
+    # Promotion Spec Execution State Machine (Converge-Only)
     # ------------------------------------------------------------------
 
     def execute_promotion(self, spec: SpecContract) -> RunRecord:
@@ -948,6 +2955,8 @@ class WorkflowEngine:
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
         run_id = self.store.next_run_id()
         max_rounds = self.config.max_autofix_rounds if self.config.promotion_autofix else 0
+        executor_host = self.config.resolved_host_id()
+        handoff_stage = HandoffStage.CONVERGE
 
         self.sync_specs()
 
@@ -955,9 +2964,11 @@ class WorkflowEngine:
             id=run_id,
             spec_id=spec.id,
             phase=RunPhase.VERIFYING,
+            stage=RunStage.CONVERGE,
             branch_name=source_branch,
             target_branch=target_branch,
             max_autofix_rounds=max_rounds,
+            executor_host=executor_host,
             lessons_used=[],
         )
         self.store.create_run(run)
@@ -981,18 +2992,23 @@ class WorkflowEngine:
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=str(exc),
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(str(exc)),
             )
 
         if commits_ahead == 0:
+            reason = (
+                f"Promotion branch {source_branch!r} has 0 commits ahead of "
+                f"{target_branch!r}; nothing to promote."
+            )
             return self._pause_needs_human(
                 spec=spec,
                 run=run,
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                reason=(
-                    f"Promotion branch {source_branch!r} has 0 commits ahead of "
-                    f"{target_branch!r}; nothing to promote."
-                ),
+                reason=reason,
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=reason,
             )
 
         if not mergeable:
@@ -1018,6 +3034,8 @@ class WorkflowEngine:
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=conflict_reason,
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=conflict_reason,
             )
 
         # 2. Prepare non-destructive promotion worktree checking out existing source_branch
@@ -1032,16 +3050,27 @@ class WorkflowEngine:
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=str(exc),
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(str(exc)),
             )
 
+        wt_meta = self._safe_get_worktree_metadata(worktree_path)
         run = self.store.update_run(
             run.model_copy(
                 update={
                     "worktree_path": str(worktree_path),
                     "base_sha": merge_base_sha,
                     "head_sha": head_sha,
+                    "ade_provider": wt_meta.get("ade_provider") or run.ade_provider,
+                    "ade_workspace_ref": wt_meta.get("ade_workspace_ref") or run.ade_workspace_ref,
+                    "coding_session_ref": wt_meta.get("ade_session_ref") or run.coding_session_ref,
                 }
             )
+        )
+        self._safe_report_worktree_status(
+            worktree_path,
+            status="in_progress",
+            comment=f"Promotion started for {spec.id} ({source_branch} -> {target_branch}).",
         )
 
         # 3. Compute Aggregate Path Boundary Envelope & Promotion PR rollup body
@@ -1101,6 +3130,8 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=boundary.reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=boundary.reason,
                 )
 
             # Optional base_sync_strategy == merge_base: merge target_branch into promote_from
@@ -1109,15 +3140,18 @@ class WorkflowEngine:
                     worktree_path, target_branch
                 )
                 if not sync_ok:
+                    reason = (
+                        f"Failed to merge {target_branch!r} into {source_branch!r} "
+                        "during base_sync_strategy=merge_base."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Failed to merge {target_branch!r} into {source_branch!r} "
-                            "during base_sync_strategy=merge_base."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=reason,
                     )
                 if new_head_sha != head_sha or new_base_sha != merge_base_sha:
                     merge_base_sha = new_base_sha
@@ -1154,6 +3188,8 @@ class WorkflowEngine:
                             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                             reason=boundary.reason,
                             suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=boundary.reason,
                         )
 
             # Commit autofix edits (round > 0) and open/update ONE consolidated Promotion PR
@@ -1193,7 +3229,10 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=f"Failed to synchronize Promotion PR: {exc}",
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(str(exc)),
                 )
+            self._safe_attach_worktree_reference(worktree_path, url=pr.url)
             self.store.add_step(
                 TimelineStep(
                     id=_step_id(),
@@ -1217,19 +3256,27 @@ class WorkflowEngine:
                 )
             )
             if not pr.mergeable:
+                conflict_reason = (
+                    f"Promotion PR #{pr.number} has a Git merge conflict with {target_branch}."
+                )
                 return self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                    reason=(
-                        f"Promotion PR #{pr.number} has a Git merge conflict with {target_branch}."
-                    ),
+                    reason=conflict_reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=conflict_reason,
                 )
 
             # Holistic 0-Lessons Independent Review (when integration_review is enabled)
             if spec.integration_review:
                 run = self._set_run_phase(run, RunPhase.IN_REVIEW)
+                self._safe_report_worktree_status(
+                    worktree_path,
+                    status="in_review",
+                    comment=f"Holistic promotion review round {round_num}.",
+                )
                 review_step = self.store.add_step(
                     TimelineStep(
                         id=_step_id(),
@@ -1253,6 +3300,7 @@ class WorkflowEngine:
                         changed_files=boundary.changed_files,
                         prev_head_sha=prev_head_sha,
                         prior_findings=frozen_ledger,
+                        runner=self.converge_review_runner,
                     )
                 except Exception as exc:
                     self.store.update_step(
@@ -1270,6 +3318,8 @@ class WorkflowEngine:
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                         reason=f"Holistic independent review failed: {exc}",
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(str(exc)),
                     )
 
                 self.store.add_findings(review_res.findings)
@@ -1315,18 +3365,23 @@ class WorkflowEngine:
                                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                                 reason=convergence_reason,
                                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                                handoff_stage=handoff_stage,
+                                error_excerpt=_excerpt(convergence_reason),
                             )
                     if not self.config.promotion_autofix or round_num >= max_rounds:
                         titles = ", ".join(item.title for item in blocking[:3])
+                        reason = (
+                            f"Promotion circuit breaker tripped after {round_num} autofix "
+                            f"round(s); unresolved review findings: {titles}"
+                        )
                         return self._pause_needs_human(
                             spec=spec,
                             run=run,
                             gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                            reason=(
-                                f"Promotion circuit breaker tripped after {round_num} autofix "
-                                f"round(s); unresolved review findings: {titles}"
-                            ),
+                            reason=reason,
                             suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(reason),
                         )
                     round_num += 1
                     run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
@@ -1341,6 +3396,9 @@ class WorkflowEngine:
                         verify_failure_output="",
                         original_spec_raw=original_spec_raw,
                         immutability_spec=spec,
+                        runner=self.converge_runner,
+                        session_ref=run.coding_session_ref,
+                        handoff_stage=handoff_stage,
                     )
                     if not ok:
                         return run
@@ -1358,9 +3416,11 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                     reason=recheck.reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=recheck.reason,
                 )
 
-            verify_cmd = spec.verify_cmd or self.config.default_verify_cmd
+            verify_cmd = self._resolve_verify_cmd(spec, stage="converge")
             verify_step = self.store.add_step(
                 TimelineStep(
                     id=_step_id(),
@@ -1428,15 +3488,17 @@ class WorkflowEngine:
             )
 
             if not refreshed_pr.mergeable:
+                conflict_reason = (
+                    f"Promotion PR #{refreshed_pr.number} has merge conflicts with {target_branch}."
+                )
                 return self._pause_needs_human(
                     spec=spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                    reason=(
-                        f"Promotion PR #{refreshed_pr.number} has merge conflicts with "
-                        f"{target_branch}."
-                    ),
+                    reason=conflict_reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=conflict_reason,
                 )
 
             if not verify_ok:
@@ -1446,29 +3508,35 @@ class WorkflowEngine:
                     and last_verify_failure_fingerprint is not None
                     and verify_fingerprint == last_verify_failure_fingerprint
                 ):
+                    reason = (
+                        "Promotion verify stagnation guard tripped: identical "
+                        f"verification/CI failure repeated across consecutive rounds "
+                        f"(round {round_num}, fingerprint={verify_fingerprint[:12]})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            "Promotion verify stagnation guard tripped: identical "
-                            f"verification/CI failure repeated across consecutive rounds "
-                            f"(round {round_num}, fingerprint={verify_fingerprint[:12]})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
                 last_verify_failure_fingerprint = verify_fingerprint or None
 
                 if not self.config.promotion_autofix or round_num >= max_rounds:
+                    reason = (
+                        f"Promotion circuit breaker tripped: verification failed after "
+                        f"{round_num} autofix round(s) ({verify_cmd})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Promotion circuit breaker tripped: verification failed after "
-                            f"{round_num} autofix round(s) ({verify_cmd})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
                 round_num += 1
                 run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
@@ -1484,21 +3552,27 @@ class WorkflowEngine:
                     verify_failure_output=failure_log,
                     original_spec_raw=original_spec_raw,
                     immutability_spec=spec,
+                    runner=self.converge_runner,
+                    session_ref=run.coding_session_ref,
+                    handoff_stage=handoff_stage,
                 )
                 if not ok:
                     return run
                 after_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 if after_verify_autofix_snapshot == before_verify_autofix_snapshot:
+                    reason = (
+                        f"Promotion verify stagnation guard tripped: Auto-Fix round "
+                        f"{round_num} made zero worktree changes after verification "
+                        f"failure ({verify_cmd})."
+                    )
                     return self._pause_needs_human(
                         spec=spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
-                            f"Promotion verify stagnation guard tripped: Auto-Fix round "
-                            f"{round_num} made zero worktree changes after verification "
-                            f"failure ({verify_cmd})."
-                        ),
+                        reason=reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log),
                     )
                 continue
 
@@ -1523,6 +3597,7 @@ class WorkflowEngine:
                     gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
                     reason=reason,
                     suggested_cli=suggested_cli,
+                    handoff_stage=handoff_stage,
                 )
 
             return self._complete_merge(spec, run, refreshed_pr)
@@ -1561,7 +3636,10 @@ class WorkflowEngine:
         """Reset a `needs_human` Spec back to `ready` and abort the paused run."""
         spec = self.spec_store.get_spec(spec_id)
         latest = self.store.get_latest_run_for_spec(spec.id)
-        if latest is not None and latest.phase == RunPhase.NEEDS_HUMAN:
+        if latest is not None and (
+            latest.phase == RunPhase.NEEDS_HUMAN
+            or (latest.stage == RunStage.DISPATCH and latest.finished_at is not None)
+        ):
             if latest.worktree_path:
                 self.sandbox.cleanup_worktree(Path(latest.worktree_path))
             self.store.update_run(
@@ -1573,6 +3651,10 @@ class WorkflowEngine:
                     }
                 )
             )
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                self.handoff_channel.clear_envelope(self._channel_project_id(), spec.id)
         updated_spec = (
             self.spec_store.set_status(spec.id, SpecStatus.READY)
             if spec.status != SpecStatus.READY
@@ -1602,6 +3684,10 @@ class WorkflowEngine:
                     }
                 )
             )
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                self.handoff_channel.clear_envelope(self._channel_project_id(), spec.id)
         updated_spec = self.spec_store.set_status(spec.id, SpecStatus.CLOSED)
         self.sync_specs()
         self.store.append_event(
@@ -1611,6 +3697,223 @@ class WorkflowEngine:
             run_id=latest.id if latest else None,
         )
         return updated_spec
+
+    # ------------------------------------------------------------------
+    # Internal Stage Profile, Git Remote & Sandbox Hook Helpers
+    # ------------------------------------------------------------------
+
+    def _resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
+        if spec.verify_cmd:
+            return spec.verify_cmd
+        if stage == "converge":
+            return self.config.converge_verify_cmd or self.config.default_verify_cmd
+        return self.config.dispatch_verify_cmd or self.config.default_verify_cmd
+
+    def _resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
+        return self._resolve_verify_cmd(spec, stage=stage)
+
+    def _resolve_review_profile(self, *, stage: str) -> str:
+        if stage == "converge":
+            runner_kind = (self.config.converge_runner or self.config.runner).value
+            model_name = (
+                self.config.converge_antigravity_model or self.config.antigravity_model or "default"
+            )
+        else:
+            runner_kind = self.config.runner.value
+            model_name = self.config.antigravity_model or "default"
+        policy = self.config.review_policy
+        return (
+            f"{runner_kind}:{model_name}:{policy.scope_policy.value}:{policy.skeptic_verifier_mode}"
+        )
+
+    @staticmethod
+    def _render_pr_body(spec: SpecContract, metadata: PullRequestMetadata) -> str:
+        return (
+            f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
+            f"Target branch: `{spec.target_branch}`\n\n"
+            f"{render_pr_metadata_comment(metadata)}"
+        )
+
+    def _run_target_git(
+        self,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [self._git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd or self.repo_root,
+            env=_git_subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check and proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise WorkspaceError(f"Target Git command failed ({' '.join(args[:3])}): {detail}")
+        return proc
+
+    def _has_target_origin(self) -> bool:
+        proc = self._run_target_git(["remote", "get-url", "origin"], check=False)
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
+    def _fetch_target_origin(self) -> None:
+        if not self._has_target_origin():
+            return
+        self._run_target_git(["fetch", "origin", "--prune"], check=False)
+
+    def _sync_local_target_branch_from_origin(self, target_branch: str) -> None:
+        """Keep local `refs/heads/<target_branch>` aligned with `origin/<target_branch>`."""
+        if not self._has_target_origin():
+            return
+        remote_ref = f"refs/remotes/origin/{target_branch}"
+        remote_proc = self._run_target_git(["rev-parse", "--verify", remote_ref], check=False)
+        if remote_proc.returncode != 0 or not remote_proc.stdout.strip():
+            return
+        remote_sha = remote_proc.stdout.strip()
+
+        local_ref = f"refs/heads/{target_branch}"
+        local_proc = self._run_target_git(["rev-parse", "--verify", local_ref], check=False)
+        if local_proc.returncode == 0 and local_proc.stdout.strip() == remote_sha:
+            return
+
+        head_branch_proc = self._run_target_git(["symbolic-ref", "--short", "HEAD"], check=False)
+        checked_out = head_branch_proc.stdout.strip() if head_branch_proc.returncode == 0 else None
+        if checked_out == target_branch:
+            status_proc = self._run_target_git(["status", "--porcelain"], check=False)
+            if status_proc.returncode == 0 and not status_proc.stdout.strip():
+                self._run_target_git(["merge", "--ff-only", remote_ref], check=False)
+        else:
+            self._run_target_git(["update-ref", local_ref, remote_sha], check=False)
+
+    def _push_target_branch_to_origin(
+        self,
+        cwd: Path,
+        branch_name: str,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not self._has_target_origin():
+            return
+        args = ["push"]
+        if force:
+            args.append("--force")
+        args.extend(["origin", f"refs/heads/{branch_name}:refs/heads/{branch_name}"])
+        self._run_target_git(args, cwd=cwd, check=True)
+
+    def _resolve_live_pr_head_sha(self, branch_name: str, pr: PullRequestInfo) -> str | None:
+        """Return live branch HEAD SHA (detecting manual pushes on remote/local refs)."""
+        live_sha = pr.head_sha.strip() if pr.head_sha else ""
+        if isinstance(self.host, LocalGitAdapter):
+            for ref in (f"refs/remotes/origin/{branch_name}", f"refs/heads/{branch_name}"):
+                proc = self._run_target_git(["rev-parse", "--verify", ref], check=False)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout.strip()
+        return live_sha or None
+
+    def _safe_get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        getter = getattr(self.sandbox, "get_worktree_metadata", None)
+        if not callable(getter):
+            return {}
+        try:
+            meta = getter(worktree_path)
+        except Exception:
+            return {}
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    def _safe_report_worktree_status(
+        self,
+        worktree_path: Path | str | None,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        if not worktree_path:
+            return
+        reporter = getattr(self.sandbox, "report_worktree_status", None)
+        if not callable(reporter):
+            return
+        try:
+            reporter(
+                Path(worktree_path),
+                status=status,
+                comment=comment,
+                needs_attention=needs_attention,
+            )
+        except Exception:
+            return
+
+    def _safe_attach_worktree_reference(
+        self,
+        worktree_path: Path | str | None,
+        *,
+        url: str | None,
+        kind: str = "pull_request",
+    ) -> None:
+        if not worktree_path or not url:
+            return
+        attacher = getattr(self.sandbox, "attach_worktree_reference", None)
+        if not callable(attacher):
+            return
+        try:
+            attacher(Path(worktree_path), url=url, kind=kind)
+        except Exception:
+            return
+
+    def _publish_handoff_state(
+        self,
+        *,
+        spec: SpecContract,
+        run: RunRecord,
+        stage: HandoffStage,
+        state: HandoffState,
+        gate: NeedsHumanGate | None = None,
+        reason: str = "",
+        error_excerpt: str = "",
+    ) -> None:
+        if not self._handoff_enabled():
+            return
+        assert self.handoff_channel is not None
+        envelope = HandoffEnvelope(
+            project_id=self.project_id,
+            spec_id=spec.id,
+            spec_sha=compute_spec_sha(spec),
+            owner=spec.owner,
+            executor_host=self.config.resolved_host_id(),
+            stage=stage,
+            state=state,
+            gate=gate,
+            reason=reason,
+            error_excerpt=error_excerpt,
+            branch_name=run.branch_name,
+            pr_number=run.pr_number,
+            pr_url=run.pr_url,
+            head_sha=run.head_sha,
+            dispatch_rounds=run.autofix_round,
+            coding_ms=run.coding_ms + run.autofix_ms,
+            local_review_ms=run.review_ms,
+            lessons_used=list(run.lessons_used),
+            ade_provider=run.ade_provider,
+            ade_workspace_ref=run.ade_workspace_ref,
+            ade_session_ref=run.coding_session_ref,
+        )
+        self.handoff_channel.publish_envelope(envelope)
+
+    def _finalize_archived_spec(self, spec_id: str) -> None:
+        """Clear `fc/state` envelope and push archived Spec commit when enabled."""
+        if self._handoff_enabled():
+            assert self.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                self.handoff_channel.clear_envelope(self._channel_project_id(), spec_id)
+        if self.control_plane_syncer is not None:
+            with contextlib.suppress(HandoffError):
+                self.control_plane_syncer.commit_and_push_archive(
+                    spec_id,
+                    specs_root=self.spec_store.specs_root,
+                )
 
     # ------------------------------------------------------------------
     # Internal State Transition Helpers
@@ -1847,7 +4150,12 @@ class WorkflowEngine:
         verify_failure_output: str,
         original_spec_raw: str | None = None,
         immutability_spec: SpecContract | None = None,
+        runner: AgentRunner | None = None,
+        session_ref: str | None = None,
+        handoff_stage: HandoffStage | None = None,
     ) -> tuple[RunRecord, bool]:
+        effective_runner = runner or self.runner
+        active_session_ref = session_ref if session_ref is not None else run.coding_session_ref
         lesson_ids = [lesson.id for lesson in active_lessons]
         effective_timeout = spec.coding_timeout_sec or self.config.coding_timeout_sec
         effective_max_continuations = (
@@ -1893,7 +4201,7 @@ class WorkflowEngine:
             before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
 
             try:
-                coding_res = self.runner.run_coding(
+                coding_res = effective_runner.run_coding(
                     CodingRequest(
                         run_id=run.id,
                         spec=spec,
@@ -1903,6 +4211,7 @@ class WorkflowEngine:
                         is_autofix=is_autofix,
                         prior_findings=prior_findings,
                         verify_failure_output=verify_failure_output,
+                        session_ref=active_session_ref,
                         timeout_sec=effective_timeout,
                         continuation_attempt=attempt,
                         continuation_context=continuation_context,
@@ -1961,11 +4270,13 @@ class WorkflowEngine:
                         )
                     )
                     paused = self._pause_needs_human(
-                        spec=spec,
+                        spec=immutability_spec or spec,
                         run=run,
                         gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                         reason=violation_reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=violation_reason,
                     )
                     return paused, False
 
@@ -1977,11 +4288,13 @@ class WorkflowEngine:
                         f"with zero worktree progress (attempt {attempt + 1})."
                     )
                     paused = self._pause_needs_human(
-                        spec=spec,
+                        spec=immutability_spec or spec,
                         run=run,
                         gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                         reason=stalled_reason,
                         suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(exc.partial_output or stalled_reason),
                     )
                     return paused, False
 
@@ -2026,11 +4339,13 @@ class WorkflowEngine:
                     "preserved in worktree)."
                 )
                 paused = self._pause_needs_human(
-                    spec=spec,
+                    spec=immutability_spec or spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=exhausted_reason,
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(exc.partial_output or exhausted_reason),
                 )
                 return paused, False
 
@@ -2045,11 +4360,13 @@ class WorkflowEngine:
                     )
                 )
                 paused = self._pause_needs_human(
-                    spec=spec,
+                    spec=immutability_spec or spec,
                     run=run,
                     gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                     reason=f"{stage_label} failed: {exc}",
                     suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(str(exc)),
                 )
                 return paused, False
 
@@ -2065,10 +4382,23 @@ class WorkflowEngine:
                 )
             )
             current_ms = run.autofix_ms if is_autofix else run.coding_ms
-            run = self.store.update_run(
-                run.model_copy(update={duration_field: current_ms + coding_res.duration_ms})
-            )
+            run_updates: dict[str, Any] = {duration_field: current_ms + coding_res.duration_ms}
+            if coding_res.session_ref:
+                active_session_ref = coding_res.session_ref
+                run_updates["coding_session_ref"] = coding_res.session_ref
+            run = self.store.update_run(run.model_copy(update=run_updates))
             return run, True
+
+    def _get_review_orchestrator(self, runner: AgentRunner | None = None) -> ReviewOrchestrator:
+        if runner is None or runner is self.review_orchestrator.runner:
+            return self.review_orchestrator
+        return ReviewOrchestrator(
+            sandbox=self.sandbox,
+            runner=runner,
+            skeptic_verifier_runner=self.skeptic_verifier_runner,
+            policy=self.config.review_policy,
+            review_timeout_sec=self.config.review_timeout_sec,
+        )
 
     def _run_convergent_review(
         self,
@@ -2083,9 +4413,12 @@ class WorkflowEngine:
         changed_files: list[str],
         prev_head_sha: str | None = None,
         prior_findings: list[ReviewFinding] | None = None,
+        runner: AgentRunner | None = None,
+        policy: Any | None = None,
     ) -> ReviewResult:
         """Delegate a 0-Lessons review round to `ReviewOrchestrator`."""
-        result = self.review_orchestrator.execute_review(
+        orchestrator = self._get_review_orchestrator(runner)
+        result = orchestrator.execute_review(
             run_id=run_id,
             spec=spec,
             worktree_path=worktree_path,
@@ -2096,6 +4429,7 @@ class WorkflowEngine:
             changed_files=changed_files,
             prev_head_sha=prev_head_sha,
             prior_findings=prior_findings,
+            policy=policy,
         )
         if result.verdicts or any(
             item.disposition == FindingDisposition.REFUTED_BY_VERIFIER for item in result.findings
@@ -2149,6 +4483,9 @@ class WorkflowEngine:
         verify_failure_output: str,
         original_spec_raw: str | None = None,
         immutability_spec: SpecContract | None = None,
+        runner: AgentRunner | None = None,
+        session_ref: str | None = None,
+        handoff_stage: HandoffStage | None = None,
     ) -> tuple[RunRecord, bool]:
         run = self.store.update_run(
             run.model_copy(
@@ -2178,6 +4515,9 @@ class WorkflowEngine:
             verify_failure_output=verify_failure_output,
             original_spec_raw=original_spec_raw,
             immutability_spec=immutability_spec,
+            runner=runner,
+            session_ref=session_ref,
+            handoff_stage=handoff_stage,
         )
 
     def _pause_needs_human(
@@ -2188,6 +4528,8 @@ class WorkflowEngine:
         gate: NeedsHumanGate,
         reason: str,
         suggested_cli: str,
+        handoff_stage: HandoffStage | None = None,
+        error_excerpt: str = "",
     ) -> RunRecord:
         paused = self.store.update_run(
             run.model_copy(
@@ -2199,6 +4541,22 @@ class WorkflowEngine:
                 }
             )
         )
+        self._safe_report_worktree_status(
+            paused.worktree_path,
+            status="needs_human",
+            comment=reason,
+            needs_attention=True,
+        )
+        if handoff_stage is not None and self._handoff_enabled():
+            self._publish_handoff_state(
+                spec=spec,
+                run=paused,
+                stage=handoff_stage,
+                state=HandoffState.NEEDS_HUMAN,
+                gate=gate,
+                reason=reason,
+                error_excerpt=error_excerpt or reason,
+            )
         self.sync_specs()
         self.store.append_event(
             "run.needs_human",
@@ -2230,8 +4588,14 @@ class WorkflowEngine:
             )
         )
         if run.worktree_path:
+            self._safe_report_worktree_status(
+                run.worktree_path,
+                status="completed",
+                comment=f"PR #{pr.number} merged into {spec.target_branch}.",
+            )
             self.sandbox.cleanup_worktree(Path(run.worktree_path))
         self.spec_store.archive_spec(spec.id)
+        self._finalize_archived_spec(spec.id)
         finished = self.store.update_run(
             run.model_copy(
                 update={
@@ -2299,7 +4663,13 @@ class WorkflowEngine:
                 gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
                 reason=f"Failed to {merge_strategy.value}-merge PR #{pr.number}: {exc}",
                 suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=HandoffStage.CONVERGE,
+                error_excerpt=_excerpt(str(exc)),
             )
+
+        if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
+            with contextlib.suppress(WorkspaceError):
+                self._push_target_branch_to_origin(self.repo_root, spec.target_branch, force=False)
 
         merged_summary = f"Merged PR #{pr.number} into {spec.target_branch} ({merge_sha[:8]})"
         self.store.update_step(
@@ -2312,9 +4682,15 @@ class WorkflowEngine:
             )
         )
         if run.worktree_path:
+            self._safe_report_worktree_status(
+                run.worktree_path,
+                status="completed",
+                comment=merged_summary,
+            )
             self.sandbox.cleanup_worktree(Path(run.worktree_path))
 
         self.spec_store.archive_spec(spec.id)
+        self._finalize_archived_spec(spec.id)
         finished = self.store.update_run(
             run.model_copy(
                 update={

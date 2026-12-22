@@ -23,14 +23,20 @@ from forgecruise.hosts.github import (
     _parse_gh_pr_payload,
     decode_private_key_material,
 )
+from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
+    PullRequestMetadata,
     PullRequestState,
     SpecContract,
     SpecKind,
     SpecStatus,
+    parse_pr_metadata_comment,
+    render_pr_metadata_comment,
 )
+from forgecruise.ports import GitHostAdapter
+from forgecruise.store import RuntimeStore
 
 
 def _dummy_pem() -> str:
@@ -607,6 +613,210 @@ def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) ->
     assert pr_info is not None
     assert pr_info.approved is True
     assert recorded_argvs[0][-1] == GH_PR_JSON_FIELDS
+
+
+def test_github_cli_adapter_list_open_prs_and_set_commit_status(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        if argv[1:3] == ["pr", "list"]:
+            payload = [
+                {
+                    "number": 21,
+                    "url": "https://github.com/example/repo/pull/21",
+                    "headRefName": "fc/FEAT-002-second",
+                    "baseRefName": "main",
+                    "headRefOid": "bbbb2222",
+                    "state": "OPEN",
+                    "reviewDecision": "",
+                    "latestReviews": [],
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [],
+                },
+                {
+                    "number": 15,
+                    "url": "https://github.com/example/repo/pull/15",
+                    "headRefName": "feat/human-branch",
+                    "baseRefName": "main",
+                    "headRefOid": "cccc3333",
+                    "state": "OPEN",
+                    "reviewDecision": "APPROVED",
+                    "latestReviews": [],
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [],
+                },
+                {
+                    "number": 10,
+                    "url": "https://github.com/example/repo/pull/10",
+                    "headRefName": "fc/FEAT-001-first",
+                    "baseRefName": "main",
+                    "headRefOid": "aaaa1111",
+                    "state": "OPEN",
+                    "reviewDecision": "APPROVED",
+                    "latestReviews": [],
+                    "mergeStateStatus": "CLEAN",
+                    "statusCheckRollup": [],
+                },
+            ]
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+    adapter = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=fake_runner)
+    assert isinstance(adapter, GitHostAdapter)
+
+    # 1. Default prefix "fc/" filters out non-fc/ branches and sorts deterministically by number
+    fc_prs = adapter.list_open_pull_requests()
+    assert [pr.number for pr in fc_prs] == [10, 21]
+    assert [pr.branch_name for pr in fc_prs] == ["fc/FEAT-001-first", "fc/FEAT-002-second"]
+    list_cmd = recorded_cmds[0]
+    assert list_cmd[:5] == [adapter.gh_bin, "pr", "list", "--state", "open"]
+    assert "--label" not in list_cmd
+    assert "--draft" not in list_cmd
+
+    # 2. Empty prefix returns all open PRs
+    all_prs = adapter.list_open_pull_requests(branch_prefix="")
+    assert [pr.number for pr in all_prs] == [10, 15, 21]
+
+    # 3. set_commit_status invokes gh api POST repos/{owner}/{repo}/statuses/{sha}
+    recorded_cmds.clear()
+    long_desc = "x" * 200
+    adapter.set_commit_status(
+        sha="deadbeef1234",
+        state="passed",
+        context="forgecruise/converge",
+        description=long_desc,
+        target_url="https://ci.example.test/runs/1",
+    )
+    status_cmd = recorded_cmds[0]
+    assert status_cmd[:4] == [adapter.gh_bin, "api", "--method", "POST"]
+    assert "repos/{owner}/{repo}/statuses/deadbeef1234" in status_cmd
+    assert "state=success" in status_cmd
+    assert "context=forgecruise/converge" in status_cmd
+    assert f"description={'x' * 140}" in status_cmd
+    assert "target_url=https://ci.example.test/runs/1" in status_cmd
+
+    # 4. Invalid state and empty sha raise GitHostError
+    with pytest.raises(GitHostError, match="Unsupported commit status state"):
+        adapter.set_commit_status(sha="deadbeef1234", state="bogus", context="forgecruise/verify")
+    with pytest.raises(GitHostError, match="Commit SHA cannot be empty"):
+        adapter.set_commit_status(sha="  ", state="success", context="forgecruise/verify")
+
+
+def test_local_git_adapter_list_open_prs_and_commit_statuses(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    adapter = LocalGitAdapter(temp_repo, runtime_store)
+    assert isinstance(adapter, GitHostAdapter)
+
+    spec_a = _sample_spec()
+    spec_b = spec_a.model_copy(update={"id": "FEAT-002", "slug": "other", "title": "Other"})
+    spec_c = spec_a.model_copy(update={"id": "FEAT-003", "slug": "merged", "title": "Merged"})
+
+    sha_a = adapter.ensure_branch(branch_name="fc/FEAT-001-stream-events", base_branch="main")
+    sha_b = adapter.ensure_branch(branch_name="feat/manual-branch", base_branch="main")
+    sha_c = adapter.ensure_branch(branch_name="fc/FEAT-003-merged", base_branch="main")
+
+    pr_a = adapter.ensure_pull_request(
+        spec=spec_a,
+        branch_name="fc/FEAT-001-stream-events",
+        target_branch="main",
+        head_sha=sha_a,
+        body="PR A",
+    )
+    adapter.ensure_pull_request(
+        spec=spec_b,
+        branch_name="feat/manual-branch",
+        target_branch="main",
+        head_sha=sha_b,
+        body="PR B",
+    )
+    pr_c = adapter.ensure_pull_request(
+        spec=spec_c,
+        branch_name="fc/FEAT-003-merged",
+        target_branch="main",
+        head_sha=sha_c,
+        body="PR C",
+    )
+    runtime_store.set_local_pr_merged(pr_number=pr_c.number, merge_sha="11112222")
+
+    open_fc = adapter.list_open_pull_requests()
+    assert [pr.number for pr in open_fc] == [pr_a.number]
+    assert open_fc[0].mergeable is True
+
+    open_all = adapter.list_open_pull_requests(branch_prefix="")
+    assert len(open_all) == 2
+
+    adapter.set_commit_status(
+        sha=sha_a,
+        state="pending",
+        context="forgecruise/verify",
+        description="Running tests",
+    )
+    adapter.set_commit_status(
+        sha=sha_a,
+        state="SUCCESS",
+        context="forgecruise/verify",
+        description="All green",
+        target_url="local://run/run-001",
+    )
+    adapter.set_commit_status(
+        sha=sha_a,
+        state="success",
+        context="forgecruise/review",
+        description="0 blockers",
+    )
+
+    statuses = runtime_store.list_local_commit_statuses(sha=sha_a)
+    assert [item["context"] for item in statuses] == ["forgecruise/review", "forgecruise/verify"]
+    verify_status = next(item for item in statuses if item["context"] == "forgecruise/verify")
+    assert verify_status["state"] == "success"
+    assert verify_status["description"] == "All green"
+    assert verify_status["target_url"] == "local://run/run-001"
+
+
+def test_pr_metadata_comment_round_trip_and_html_comment_escaping() -> None:
+    meta = PullRequestMetadata(
+        spec_id="FEAT-004",
+        spec_sha="a" * 64,
+        owner="alice --> <!-- <script> -- \\--",
+        dispatch_host="workstation-01--gpu",
+        dispatch_rounds=2,
+        coding_ms=14500,
+        lessons_used=["LES-001", "LES-002"],
+        review_profile="strict --> v2",
+        verify_profile="pytest -q <fast>",
+    )
+    rendered = render_pr_metadata_comment(meta)
+    assert rendered.startswith("<!-- forgecruise:v1 {")
+    assert rendered.endswith("} -->")
+    # Inner payload must never contain unescaped comment-breaking tokens
+    inner = rendered[len("<!-- forgecruise:v1 ") : -len(" -->")]
+    assert "-->" not in inner
+    assert "<!--" not in inner
+    assert "--" not in inner
+    assert "<" not in inner
+    assert ">" not in inner
+
+    # Deterministic rendering
+    assert render_pr_metadata_comment(meta) == rendered
+
+    # Round-trip inside surrounding PR markdown
+    pr_body = f"## Summary\nAutomated change.\n\n{rendered}\n"
+    parsed = parse_pr_metadata_comment(pr_body)
+    assert parsed == meta
+
+    # Latest valid metadata wins if multiple comments exist and malformed blocks are ignored
+    updated = meta.model_copy(update={"dispatch_rounds": 3, "coding_ms": 22000})
+    combined = (
+        f"{rendered}\n"
+        "<!-- forgecruise:v1 {not-json} -->\n"
+        f"{render_pr_metadata_comment(updated)}\n"
+        '<!-- forgecruise:v1 {"unknown_field": 1} -->\n'
+    )
+    assert parse_pr_metadata_comment(combined) == updated
+    assert parse_pr_metadata_comment("Plain markdown without marker") is None
+    assert parse_pr_metadata_comment("") is None
 
 
 def test_github_cli_adapter_get_failed_checks_log_parses_dedups_bounds_and_redacts(

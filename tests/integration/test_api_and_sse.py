@@ -3,20 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from pathlib import Path
 
 import httpx
-from forgecruise.api.app import create_app, create_demo_workspace
+import yaml
+from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
 from forgecruise.config import (
     HandoffMode,
+    HostKind,
     PrCreationMode,
+    RunnerKind,
     WorkerRole,
+    WorkspaceConfig,
     load_config,
+    load_workspace_project_context,
     runtime_db_path,
     save_config,
+    save_workspace_config,
     specs_root_path,
 )
-from forgecruise.models import DispatchMode, RunPhase, RunRecord, SpecKind
+from forgecruise.handoff import GitStateChannel, handoff_worktree_path
+from forgecruise.models import (
+    DispatchMode,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
+    NeedsHumanGate,
+    RunPhase,
+    RunRecord,
+    SpecKind,
+    compute_spec_sha,
+)
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 
@@ -352,3 +370,391 @@ def test_api_target_branch_filter_and_promotion_spec_views(tmp_path: Path) -> No
                 assert promo_after["landed_on_default_branch"] is True
 
         asyncio.run(_verify_promotion_api())
+
+
+def test_api_surfaces_remote_fc_state_dispatch_failure_read_only(tmp_path: Path) -> None:
+    demo_repo = create_demo_workspace(tmp_path)
+    cfg = load_config(demo_repo, apply_overrides=False).model_copy(
+        update={"handoff_mode": HandoffMode.GIT_STATE}
+    )
+    save_config(demo_repo, cfg)
+
+    spec_store = FilesystemSpecStore(specs_root_path(demo_repo, cfg), repo_root=demo_repo)
+    remote_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-laptop-dispatch-failure",
+        target_branch="main",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(remote_spec.id)
+    spec_file = demo_repo / remote_spec.file_path
+    spec_before = spec_file.read_text(encoding="utf-8")
+
+    # Push demo_repo to a bare remote, publish a remote Dispatch failure (pr_number=None)
+    # from a second clone, and fetch ONLY refs/remotes/origin/fc/state into demo_repo
+    # (leaving handoff-worktree unmaterialized to prove GET never mutates Git).
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    bare = tmp_path / "control-plane.git"
+    bare.mkdir()
+    subprocess.run([*git_cmd, "init", "--bare", "-b", "main"], cwd=bare, check=True)
+    remote_url = f"file://{bare}"
+    subprocess.run(
+        [*git_cmd, "add", ".forgecruise/config.yaml", "specs"], cwd=demo_repo, check=True
+    )
+    subprocess.run(
+        [*git_cmd, "commit", "-m", "chore: track remote handoff test spec"],
+        cwd=demo_repo,
+        check=True,
+    )
+    subprocess.run([*git_cmd, "remote", "add", "origin", remote_url], cwd=demo_repo, check=True)
+    subprocess.run([*git_cmd, "push", "-u", "origin", "main"], cwd=demo_repo, check=True)
+
+    laptop_clone = tmp_path / "laptop-clone"
+    subprocess.run([*git_cmd, "clone", remote_url, str(laptop_clone)], cwd=tmp_path, check=True)
+    laptop_channel = GitStateChannel(laptop_clone, single_repo=True)
+    laptop_channel.publish_envelope(
+        HandoffEnvelope(
+            project_id=cfg.project_name,
+            spec_id=remote_spec.id,
+            spec_sha=compute_spec_sha(remote_spec),
+            owner="alice",
+            executor_host="macbook-alice",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason="Local Dispatch verification failed after 2 autofix rounds",
+            error_excerpt="AssertionError: expected status 200, got 500",
+            pr_number=None,
+            pr_url=None,
+            ade_provider="orca",
+            ade_workspace_ref="orca-ws-remote",
+        )
+    )
+
+    subprocess.run(
+        [*git_cmd, "fetch", "origin", "+refs/heads/fc/state:refs/remotes/origin/fc/state"],
+        cwd=demo_repo,
+        check=True,
+    )
+    assert not handoff_worktree_path(demo_repo).exists()
+
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        app = create_app(demo_repo, store=store)
+
+        # OpenAPI schema remains strictly read-only GET endpoints
+        schema = app.openapi()
+        for route_path, methods_map in schema.get("paths", {}).items():
+            assert {m.lower() for m in methods_map} == {"get"}, route_path
+
+        async def _verify_remote_failure_api() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                specs_resp = await client.get("/api/specs")
+                assert specs_resp.status_code == 200
+                by_id = {item["id"]: item for item in specs_resp.json()}
+                view = by_id[remote_spec.id]
+                assert view["status"] == "needs_human"
+                assert view["active_gate"] == "circuit_breaker_tripped"
+                assert "Local Dispatch verification failed" in view["gate_reason"]
+                assert (
+                    view["dispatch_error_excerpt"] == "AssertionError: expected status 200, got 500"
+                )
+                assert view["executor_host"] == "macbook-alice"
+                assert view["handoff_stage"] == "dispatch"
+                assert view["handoff_state"] == "needs_human"
+                assert view["pr_number"] is None
+                assert view["handoff"]["ade_provider"] == "orca"
+                assert view["handoff"]["ade_workspace_ref"] == "orca-ws-remote"
+
+                single_resp = await client.get(f"/api/specs/{remote_spec.id}")
+                assert single_resp.status_code == 200
+                assert single_resp.json()["active_gate"] == "circuit_breaker_tripped"
+                assert single_resp.json()["executor_host"] == "macbook-alice"
+
+                overview_resp = await client.get("/api/overview")
+                assert overview_resp.status_code == 200
+                overview = overview_resp.json()
+                assert overview["handoff_mode"] == "git_state"
+                assert overview["needs_you_count"] >= 3
+
+        asyncio.run(_verify_remote_failure_api())
+
+    # HTTP GET must never mutate Git worktrees or spec.md on disk
+    assert not handoff_worktree_path(demo_repo).exists()
+    assert spec_file.read_text(encoding="utf-8") == spec_before
+
+
+def test_workspace_read_only_api_filters_remote_handoff_and_aggregated_sse(
+    tmp_path: Path,
+) -> None:
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+
+    # Initialize a multi-project workspace git repo with a bare remote for fc/state testing
+    ws = tmp_path / "team-workspace"
+    ws.mkdir()
+    subprocess.run([*git_cmd, "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    subprocess.run([*git_cmd, "config", "user.name", "ForgeCruise Test"], cwd=ws, check=True)
+    subprocess.run([*git_cmd, "config", "user.email", "test@forgecruise.local"], cwd=ws, check=True)
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            handoff_mode=HandoffMode.GIT_STATE,
+        ),
+    )
+
+    repo_a = tmp_path / "repo-alpha"
+    repo_b = tmp_path / "repo-beta"
+    for r in (repo_a, repo_b):
+        r.mkdir()
+
+    for proj_id, repo_dir, host_val, runner_val, repo_url in (
+        ("alpha", repo_a, "local", "mock", "https://github.com/org/alpha.git"),
+        ("beta", repo_b, "local", "codex", "https://gitlab.com/org/beta.git"),
+    ):
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": f"{proj_id}-service",
+                    "repo_path": str(repo_dir),
+                    "repo_url": repo_url,
+                    "host": host_val,
+                    "runner": runner_val,
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+    ctx_a = load_workspace_project_context(ws, "alpha")
+    ctx_b = load_workspace_project_context(ws, "beta")
+    specs_a = FilesystemSpecStore(ctx_a.specs_root, repo_root=ctx_a.control_root)
+    specs_b = FilesystemSpecStore(ctx_b.specs_root, repo_root=ctx_b.control_root)
+    specs_a.ensure_dirs()
+    specs_b.ensure_dirs()
+
+    s_alpha = specs_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="alpha-remote-fail",
+        owner="alice",
+        allowed_paths=["src/"],
+        spec_review=False,
+    )
+    specs_a.mark_ready(s_alpha.id)
+
+    s_beta = specs_b.create_spec(
+        kind=SpecKind.FIX,
+        slug="beta-active-fix",
+        owner="bob",
+        allowed_paths=["pkg/"],
+        spec_review=False,
+    )
+    specs_b.mark_ready(s_beta.id)
+
+    s_beta_gate = specs_b.create_spec(
+        kind=SpecKind.FEAT,
+        slug="beta-feature-gate",
+        owner="bob",
+        allowed_paths=["pkg/"],
+        spec_review=True,
+    )
+    specs_b.mark_ready(s_beta_gate.id)
+
+    # Seed isolated per-project runs (both using 'run-001' to prove zero collision)
+    with RuntimeStore(ctx_a.runtime_db) as st_a, RuntimeStore(ctx_b.runtime_db) as st_b:
+        st_a.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=s_alpha.id,
+                phase=RunPhase.MERGED,
+                branch_name="fc/alpha-1",
+                target_branch="main",
+                review_ms=50,
+            )
+        )
+        st_b.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=s_beta.id,
+                phase=RunPhase.CODING,
+                branch_name="fc/beta-1",
+                target_branch="main",
+                coding_ms=120,
+            )
+        )
+
+    # Commit workspace & push to a bare remote so a laptop clone can publish fc/state envelopes
+    (ws / ".gitignore").write_text(".forgecruise/state/\n", encoding="utf-8")
+    subprocess.run(
+        [*git_cmd, "add", ".gitignore", ".forgecruise/workspace.yaml", "projects"],
+        cwd=ws,
+        check=True,
+    )
+    subprocess.run([*git_cmd, "commit", "-m", "chore: init team workspace"], cwd=ws, check=True)
+
+    bare = tmp_path / "team-workspace.git"
+    bare.mkdir()
+    subprocess.run([*git_cmd, "init", "--bare", "-b", "main"], cwd=bare, check=True)
+    remote_url = f"file://{bare}"
+    subprocess.run([*git_cmd, "remote", "add", "origin", remote_url], cwd=ws, check=True)
+    subprocess.run([*git_cmd, "push", "-u", "origin", "main"], cwd=ws, check=True)
+
+    laptop_clone = tmp_path / "laptop-ws"
+    subprocess.run([*git_cmd, "clone", remote_url, str(laptop_clone)], cwd=tmp_path, check=True)
+    laptop_channel = GitStateChannel(laptop_clone, single_repo=False)
+    laptop_channel.publish_envelope(
+        HandoffEnvelope(
+            project_id="alpha",
+            spec_id=s_alpha.id,
+            spec_sha=compute_spec_sha(s_alpha),
+            owner="alice",
+            executor_host="macbook-alice",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason="Laptop dispatch verify failed",
+            error_excerpt="AssertionError: bad payload",
+            ade_provider="orca",
+            ade_workspace_ref="orca-alpha",
+        )
+    )
+    subprocess.run(
+        [*git_cmd, "fetch", "origin", "+refs/heads/fc/state:refs/remotes/origin/fc/state"],
+        cwd=ws,
+        check=True,
+    )
+
+    # create_app(ws) at multi-project workspace root delegates to workspace app cleanly
+    ws_app = create_app(ws)
+
+    # Verify zero mutation routes in workspace OpenAPI schema
+    schema = ws_app.openapi()
+    assert "/api/projects" in schema["paths"]
+    for route_path, methods_map in schema["paths"].items():
+        assert {m.lower() for m in methods_map} == {"get"}, route_path
+
+    async def _verify_workspace_api() -> None:
+        transport = httpx.ASGITransport(app=ws_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. GET /api/projects summary telemetry
+            proj_resp = await client.get("/api/projects")
+            assert proj_resp.status_code == 200
+            projects_by_id = {p["project_id"]: p for p in proj_resp.json()}
+            assert set(projects_by_id.keys()) == {"alpha", "beta"}
+            assert projects_by_id["alpha"]["specs_count"] == 1
+            assert projects_by_id["alpha"]["needs_you_count"] == 1
+            assert projects_by_id["alpha"]["active_runs_count"] == 0
+            assert projects_by_id["beta"]["specs_count"] == 2
+            assert projects_by_id["beta"]["needs_you_count"] == 1
+            assert projects_by_id["beta"]["active_runs_count"] == 1
+
+            # 2. Aggregated /api/overview + ?project= & ?owner= filtering
+            ov_all = (await client.get("/api/overview")).json()
+            assert ov_all["workspace_mode"] == "multi_project"
+            assert ov_all["needs_you_count"] == 2
+            assert ov_all["active_runs_count"] == 1
+            latest_id = ov_all["latest_event_id"]
+
+            ov_alice = (await client.get("/api/overview", params={"owner": "alice"})).json()
+            assert ov_alice["needs_you_count"] == 1
+            assert ov_alice["active_runs_count"] == 0
+
+            ov_beta = (await client.get("/api/overview", params={"project": "beta"})).json()
+            assert ov_beta["project_name"] == "beta-service"
+            assert ov_beta["active_runs_count"] == 1
+
+            # Unknown project returns 404
+            missing_proj = await client.get("/api/overview", params={"project": "nope"})
+            assert missing_proj.status_code == 404
+
+            # 3. /api/specs across projects with project_id + remote Dispatch failure
+            all_specs = (await client.get("/api/specs")).json()
+            assert len(all_specs) == 3
+            alpha_view = next(item for item in all_specs if item["project_id"] == "alpha")
+            assert alpha_view["active_gate"] == "circuit_breaker_tripped"
+            assert alpha_view["executor_host"] == "macbook-alice"
+            assert alpha_view["dispatch_error_excerpt"] == "AssertionError: bad payload"
+            assert alpha_view["handoff"]["ade_provider"] == "orca"
+
+            beta_specs = (await client.get("/api/specs", params={"project": "beta"})).json()
+            assert len(beta_specs) == 2
+            assert all(s["project_id"] == "beta" and s["owner"] == "bob" for s in beta_specs)
+
+            # 4. /api/runs + /api/runs/{run_id}?project= disambiguates shared run-001
+            all_runs = (await client.get("/api/runs")).json()
+            assert len(all_runs) == 2
+            assert {r["project_id"] for r in all_runs} == {"alpha", "beta"}
+
+            run_b = (await client.get("/api/runs/run-001", params={"project": "beta"})).json()
+            assert run_b["project_id"] == "beta"
+            assert run_b["spec_id"] == s_beta.id
+
+            # 5. /api/harness respects project & owner filters
+            h_all = (await client.get("/api/harness")).json()
+            assert h_all["telemetry"]["total_runs"] == 2
+            h_alice = (await client.get("/api/harness", params={"owner": "alice"})).json()
+            assert h_alice["telemetry"]["total_runs"] == 1
+
+            # 6. Aggregated SSE streams BOTH cross-project WAL events AND live fc/state updates
+            async def _emit_wal_and_handoff() -> None:
+                await asyncio.sleep(0.05)
+                with RuntimeStore(ctx_b.runtime_db) as st_b_live:
+                    st_b_live.append_event(
+                        "spec.updated",
+                        "Beta live WAL update",
+                        spec_id=s_beta.id,
+                    )
+                await asyncio.sleep(0.05)
+                laptop_channel.publish_envelope(
+                    HandoffEnvelope(
+                        project_id="alpha",
+                        spec_id=s_alpha.id,
+                        spec_sha=compute_spec_sha(s_alpha),
+                        owner="alice",
+                        executor_host="macbook-alice",
+                        stage=HandoffStage.HANDOFF,
+                        state=HandoffState.READY_FOR_CONVERGE,
+                        reason="Laptop dispatch ready for converge",
+                    )
+                )
+                subprocess.run(
+                    [
+                        *git_cmd,
+                        "fetch",
+                        "origin",
+                        "+refs/heads/fc/state:refs/remotes/origin/fc/state",
+                    ],
+                    cwd=ws,
+                    check=True,
+                )
+
+            emitter = asyncio.create_task(_emit_wal_and_handoff())
+            chunks: list[str] = []
+            async with client.stream(
+                "GET", f"/api/events?since_id={latest_id}&max_events=2"
+            ) as sse_resp:
+                assert sse_resp.status_code == 200
+                async for line in sse_resp.aiter_lines():
+                    chunks.append(line)
+            await emitter
+
+            joined = "\n".join(chunks)
+            assert "Beta live WAL update" in joined
+            assert "event: handoff.updated" in joined
+            assert "Laptop dispatch ready for converge" in joined
+
+    asyncio.run(_verify_workspace_api())
+
+    # Strictly read-only: handoff-worktree was never created by HTTP GETs
+    assert not handoff_worktree_path(ws).exists()
+
+    # Direct create_workspace_app call works identically
+    direct_app = create_workspace_app(ws)
+    assert direct_app.state.workspace_mode == "multi_project"

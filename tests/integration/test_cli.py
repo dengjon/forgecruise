@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import stat
 import sys
 from collections.abc import Callable
@@ -678,3 +679,841 @@ def test_cli_integration_branch_retarget_promote_list_and_show(
     assert show_child.exit_code == 0, show_child.stdout
     assert "Base Branch: `main`" in show_child.stdout
     assert "Promotion Spec: PROMOTE-001" in show_child.stdout
+
+
+def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    from forgecruise.cli.main import (
+        _build_engine,
+        _build_host,
+        _build_runner,
+        _build_sandbox,
+    )
+    from forgecruise.config import HostAuthConfig, ReviewPolicyConfig, resolve_workspace
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.hosts.bitbucket import BitbucketAdapter
+    from forgecruise.hosts.github import GitHubCLIAdapter
+    from forgecruise.hosts.gitlab import GitLabAdapter
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.runners.mock import MockRunner
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    repo = git_repo_factory(tmp_path / "factory-cli-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="factory-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.CODEX,
+            ),
+        ),
+    )
+    ctx = resolve_workspace(repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+
+    # 1. Direct factory checks
+    sandbox = _build_sandbox(ctx)
+    assert isinstance(sandbox, GitWorktreeSandbox)
+    assert sandbox.repo_root == ctx.target_repo
+
+    assert isinstance(_build_runner(RunnerKind.MOCK), MockRunner)
+    assert isinstance(_build_runner(RunnerKind.CODEX), CodexRunner)
+    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, antigravity_model="Gemini Neon (Medium)")
+    assert isinstance(agy_runner, AntigravityRunner)
+    assert agy_runner.model == "Gemini Neon (Medium)"
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        assert isinstance(_build_host(ctx, store), LocalGitAdapter)
+
+        gh_ctx = ctx.model_copy(
+            update={"config": ctx.config.model_copy(update={"host": HostKind.GITHUB})}
+        )
+        assert isinstance(_build_host(gh_ctx, store), GitHubCLIAdapter)
+
+        gl_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "host": HostKind.GITLAB,
+                        "host_auth": HostAuthConfig(
+                            provider="gitlab",
+                            namespace="org",
+                            repo_slug="app",
+                            token_env="GL_BOT_TOKEN",
+                        ),
+                    }
+                )
+            }
+        )
+        gl_host = _build_host(gl_ctx, store)
+        assert isinstance(gl_host, GitLabAdapter)
+
+        bb_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "host": HostKind.BITBUCKET,
+                        "host_auth": HostAuthConfig(
+                            provider="bitbucket",
+                            flavor="server",
+                            api_base_url="https://bitbucket.example.com",
+                            project_key="ENG",
+                            repo_slug="app",
+                            token_env="BB_BOT_TOKEN",
+                        ),
+                    }
+                )
+            }
+        )
+        bb_host = _build_host(bb_ctx, store)
+        assert isinstance(bb_host, BitbucketAdapter)
+        assert bb_host.flavor == "server"
+
+        # 2. _build_engine preserves explicit skeptic_verifier_runner wiring
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.sandbox, GitWorktreeSandbox)
+        assert isinstance(engine.runner, MockRunner)
+        assert isinstance(engine.host, LocalGitAdapter)
+        assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
+
+        # 3. Antigravity primary + skeptic_verifier_antigravity_model without explicit runner
+        agy_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "runner": RunnerKind.ANTIGRAVITY,
+                        "antigravity_model": "Gemini Neon (High)",
+                        "review_policy": ReviewPolicyConfig(
+                            skeptic_verifier_runner=None,
+                            skeptic_verifier_antigravity_model="Gemini Neon (Low)",
+                        ),
+                    }
+                )
+            }
+        )
+        agy_engine = _build_engine(agy_ctx, spec_store, lesson_store, store)
+        assert isinstance(agy_engine.runner, AntigravityRunner)
+        assert agy_engine.runner.model == "Gemini Neon (High)"
+        assert isinstance(agy_engine.skeptic_verifier_runner, AntigravityRunner)
+        assert agy_engine.skeptic_verifier_runner.model == "Gemini Neon (Low)"
+
+        # 4. _build_engine wires converge_runner, timeouts, GitStateChannel, ControlPlaneSyncer
+        from forgecruise.config import HandoffMode
+        from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+
+        hybrid_ctx = ctx.model_copy(
+            update={
+                "config": ctx.config.model_copy(
+                    update={
+                        "runner": RunnerKind.ANTIGRAVITY,
+                        "antigravity_model": "Gemini Neon (Medium)",
+                        "converge_runner": RunnerKind.CODEX,
+                        "coding_timeout_sec": 2400,
+                        "review_timeout_sec": 1200,
+                        "handoff_mode": HandoffMode.GIT_STATE,
+                    }
+                )
+            }
+        )
+        hybrid_engine = _build_engine(hybrid_ctx, spec_store, lesson_store, store)
+        assert isinstance(hybrid_engine.runner, AntigravityRunner)
+        assert hybrid_engine.runner.coding_timeout_sec == 2400
+        assert hybrid_engine.runner.review_timeout_sec == 1200
+        assert isinstance(hybrid_engine.converge_runner, CodexRunner)
+        assert hybrid_engine.converge_runner.coding_timeout_sec == 2400
+        assert hybrid_engine.converge_runner.review_timeout_sec == 1200
+        assert isinstance(hybrid_engine.handoff_channel, GitStateChannel)
+        assert isinstance(hybrid_engine.control_plane_syncer, ControlPlaneSyncer)
+
+
+def test_cli_run_once_and_daemon_role_and_owner_routing(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    repo = git_repo_factory(tmp_path / "role-cli-repo")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/cli-role"],
+        cwd=repo,
+        check=True,
+    )
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    # Create two specs: one local owned by alice, one shared owned by bob
+    s_alice = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "alice-local",
+                "--target-branch",
+                "feat/cli-role",
+                "--owner",
+                "alice",
+                "--dispatch-mode",
+                "local",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s_bob = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "bob-shared",
+                "--target-branch",
+                "feat/cli-role",
+                "--owner",
+                "bob",
+                "--dispatch-mode",
+                "shared",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    assert cli_runner.invoke(app, ["spec", "ready", s_alice, *p_args, "--json"]).exit_code == 0
+    assert cli_runner.invoke(app, ["spec", "ready", s_bob, *p_args, "--json"]).exit_code == 0
+
+    # 1. `run once --role dispatch --owner me` with FORGECRUISE_OWNER=alice runs only s_alice
+    monkeypatch.setenv(ENV_OWNER, "alice")
+    disp_res = cli_runner.invoke(
+        app,
+        ["run", "once", "--role", "dispatch", "--owner", "me", *p_args, "--json"],
+    )
+    assert disp_res.exit_code == 0, disp_res.stdout
+    disp_data = json.loads(disp_res.stdout)
+    assert disp_data["role"] == "dispatch"
+    assert disp_data["owner"] == "alice"
+    assert [r["spec_id"] for r in disp_data["executed_runs"]] == [s_alice]
+    assert disp_data["executed_runs"][0]["stage"] == "dispatch"
+
+    # 2. `run once --role converge --owner alice` converges & merges s_alice
+    conv_res = cli_runner.invoke(
+        app,
+        ["run", "once", "--role", "converge", "--owner", "alice", *p_args, "--json"],
+    )
+    assert conv_res.exit_code == 0, conv_res.stdout
+    conv_data = json.loads(conv_res.stdout)
+    assert [r["spec_id"] for r in conv_data["executed_runs"]] == [s_alice]
+    assert conv_data["executed_runs"][0]["phase"] == "merged"
+
+    # 3. `run daemon --role all --owner bob --max-cycles 1` executes & merges s_bob
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--role",
+            "all",
+            "--owner",
+            "bob",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    daemon_data = json.loads(daemon_res.stdout)
+    assert daemon_data["ok"] is True
+    assert daemon_data["cycles"] == 1
+    assert daemon_data["executed_runs"] == 1
+
+
+def test_build_engine_multi_project_handoff_uses_workspace_root(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Multi-project `git_state` binds GitStateChannel and ControlPlaneSyncer to workspace_root."""
+    import subprocess
+
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import HandoffMode, resolve_workspace
+    from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    ws_bare = tmp_path / "ws-origin.git"
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "init", "--bare", str(ws_bare)],
+        check=True,
+    )
+    ws_root = tmp_path / "control-workspace"
+    ws_root.mkdir()
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "init", "-b", "main"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.name", "Test"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.email", "t@local"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "remote", "add", "origin", str(ws_bare)],
+        cwd=ws_root,
+        check=True,
+    )
+
+    repo_alpha = git_repo_factory(tmp_path / "target-alpha")
+    repo_beta = git_repo_factory(tmp_path / "target-beta")
+
+    assert cli_runner.invoke(app, ["workspace", "init", "--path", str(ws_root)]).exit_code == 0
+    assert (
+        cli_runner.invoke(
+            app,
+            [
+                "project",
+                "add",
+                "alpha",
+                "--repo-path",
+                str(repo_alpha),
+                "--path",
+                str(ws_root),
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        cli_runner.invoke(
+            app,
+            [
+                "project",
+                "add",
+                "beta",
+                "--repo-path",
+                str(repo_beta),
+                "--path",
+                str(ws_root),
+            ],
+        ).exit_code
+        == 0
+    )
+
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "add", "-A"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "init multi-project ws"],
+        cwd=ws_root,
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "push", "-u", "origin", "main"],
+        cwd=ws_root,
+        check=True,
+    )
+
+    ctx_alpha = resolve_workspace(ws_root, project="alpha")
+    ctx_beta = resolve_workspace(ws_root, project="beta")
+    ctx_alpha = ctx_alpha.model_copy(
+        update={
+            "config": ctx_alpha.config.model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+        }
+    )
+    ctx_beta = ctx_beta.model_copy(
+        update={
+            "config": ctx_beta.config.model_copy(update={"handoff_mode": HandoffMode.GIT_STATE})
+        }
+    )
+
+    with (
+        RuntimeStore(ctx_alpha.runtime_db) as store_a,
+        RuntimeStore(ctx_beta.runtime_db) as store_b,
+    ):
+        engine_a = _build_engine(
+            ctx_alpha,
+            FilesystemSpecStore(ctx_alpha.specs_root, repo_root=ctx_alpha.control_root),
+            FilesystemLessonStore(ctx_alpha.lessons_dir),
+            store_a,
+        )
+        engine_b = _build_engine(
+            ctx_beta,
+            FilesystemSpecStore(ctx_beta.specs_root, repo_root=ctx_beta.control_root),
+            FilesystemLessonStore(ctx_beta.lessons_dir),
+            store_b,
+        )
+
+        assert isinstance(engine_a.handoff_channel, GitStateChannel)
+        assert isinstance(engine_a.control_plane_syncer, ControlPlaneSyncer)
+        assert isinstance(engine_b.handoff_channel, GitStateChannel)
+        assert isinstance(engine_b.control_plane_syncer, ControlPlaneSyncer)
+
+        assert engine_a.handoff_channel.control_root == ws_root.resolve()
+        assert engine_a.control_plane_syncer.control_root == ws_root.resolve()
+        assert engine_b.handoff_channel.control_root == ws_root.resolve()
+        assert engine_b.control_plane_syncer.control_root == ws_root.resolve()
+
+        # Both projects share the workspace-level fc/state worktree cleanly without crashing or
+        # making the workspace repo dirty.
+        engine_a.sync_control_plane()
+        engine_b.sync_control_plane()
+        sync_a = engine_a.control_plane_syncer.sync_specs_branch()
+        sync_b = engine_b.control_plane_syncer.sync_specs_branch()
+        assert sync_a.status != "skipped_dirty"
+        assert sync_b.status != "skipped_dirty"
+        assert engine_a.handoff_channel.worktree_path == engine_b.handoff_channel.worktree_path
+        assert engine_a.handoff_channel.worktree_path.is_dir()
+
+
+def test_cli_doctor_and_host_wiring_for_gitlab_and_bitbucket(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forgecruise.config import HostAuthConfig
+
+    gl_bot_secret = "glpat-doctor-secret-value-12345"
+    gl_human_secret = "glpat-doctor-human-value-67890"
+    bb_bot_secret = "BBDC-doctor-secret-value-54321"
+
+    # 1. GitLab config with token_env + human_token_env
+    gl_repo = git_repo_factory(tmp_path / "gl-doctor-repo")
+    save_config(
+        gl_repo,
+        ProjectConfig(
+            project_name="gl-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.GITLAB,
+            host_auth=HostAuthConfig(
+                provider="gitlab",
+                api_base_url="https://gitlab.example.com",
+                namespace="eng",
+                repo_slug="gl-demo",
+                bot_name="fc-gitlab-bot",
+                bot_email="fc-gitlab-bot@example.com",
+                token_env="TEST_GL_BOT_TOKEN",
+                human_token_env="TEST_GL_HUMAN_TOKEN",
+            ),
+        ),
+    )
+
+    monkeypatch.delenv("TEST_GL_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TEST_GL_HUMAN_TOKEN", raising=False)
+
+    # Missing Bot token -> doctor exits 1 with clear error
+    gl_missing = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo), "--json"])
+    assert gl_missing.exit_code == 1
+    gl_missing_data = json.loads(gl_missing.stdout)
+    assert gl_missing_data["ok"] is False
+    assert gl_missing_data["host"] == "gitlab"
+    assert gl_missing_data["host_auth_configured"] is True
+    assert gl_missing_data["host_auth_token_ok"] is False
+    assert gl_missing_data["host_auth_token_source"] == "env:TEST_GL_BOT_TOKEN"
+    assert gl_missing_data["host_auth_error"] is not None
+
+    # Present Bot & Human tokens -> doctor passes in JSON and table modes without secrets
+    monkeypatch.setenv("TEST_GL_BOT_TOKEN", gl_bot_secret)
+    monkeypatch.setenv("TEST_GL_HUMAN_TOKEN", gl_human_secret)
+
+    gl_ok_json = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo), "--json"])
+    assert gl_ok_json.exit_code == 0, gl_ok_json.stdout
+    assert gl_bot_secret not in gl_ok_json.stdout
+    assert gl_human_secret not in gl_ok_json.stdout
+    gl_data = json.loads(gl_ok_json.stdout)
+    assert gl_data["ok"] is True
+    assert gl_data["host_auth_provider"] == "gitlab"
+    assert gl_data["host_auth_token_ok"] is True
+    assert gl_data["host_auth_token_source"] == "env:TEST_GL_BOT_TOKEN"
+    assert gl_data["host_auth_human_token_ok"] is True
+    assert gl_data["host_auth_human_token_source"] == "env:TEST_GL_HUMAN_TOKEN"
+
+    gl_ok_table = cli_runner.invoke(app, ["doctor", "--path", str(gl_repo)], env={"COLUMNS": "160"})
+    assert gl_ok_table.exit_code == 0, gl_ok_table.stdout
+    assert "Host Auth" in gl_ok_table.stdout
+    assert "env:TEST_GL_BOT_TOKEN" in gl_ok_table.stdout
+    assert "env:TEST_GL_HUMAN_TOKEN" in gl_ok_table.stdout
+    assert gl_bot_secret not in gl_ok_table.stdout
+    assert gl_human_secret not in gl_ok_table.stdout
+
+    # 2. Bitbucket Server config using token_file
+    bb_token_file = tmp_path / "bb_bot.token"
+    bb_token_file.write_text(f"{bb_bot_secret}\n", encoding="utf-8")
+    bb_repo = git_repo_factory(tmp_path / "bb-doctor-repo")
+    save_config(
+        bb_repo,
+        ProjectConfig(
+            project_name="bb-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.BITBUCKET,
+            host_auth=HostAuthConfig(
+                provider="bitbucket",
+                flavor="server",
+                api_base_url="https://bitbucket.corp.internal",
+                project_key="ENG",
+                repo_slug="bb-demo",
+                token_file=str(bb_token_file),
+            ),
+        ),
+    )
+
+    bb_ok_json = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo), "--json"])
+    assert bb_ok_json.exit_code == 0, bb_ok_json.stdout
+    assert bb_bot_secret not in bb_ok_json.stdout
+    bb_data = json.loads(bb_ok_json.stdout)
+    assert bb_data["ok"] is True
+    assert bb_data["host"] == "bitbucket"
+    assert bb_data["host_auth_provider"] == "bitbucket"
+    assert bb_data["host_auth_flavor"] == "server"
+    assert bb_data["host_auth_token_ok"] is True
+    assert bb_data["host_auth_token_source"] == f"file:{bb_token_file}"
+    assert bb_data["host_auth_human_token_ok"] is False
+
+    bb_ok_table = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo)], env={"COLUMNS": "160"})
+    assert bb_ok_table.exit_code == 0, bb_ok_table.stdout
+    assert "provider=bitbucket, flavor=server" in bb_ok_table.stdout
+    assert bb_bot_secret not in bb_ok_table.stdout
+
+    # 3. Provider mismatch in host_auth fails doctor cleanly
+    save_config(
+        bb_repo,
+        ProjectConfig(
+            project_name="bb-demo",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.BITBUCKET,
+            host_auth=HostAuthConfig(
+                provider="gitlab",
+                token_file=str(bb_token_file),
+            ),
+        ),
+    )
+    bb_mismatch = cli_runner.invoke(app, ["doctor", "--path", str(bb_repo), "--json"])
+    assert bb_mismatch.exit_code == 1
+    mismatch_data = json.loads(bb_mismatch.stdout)
+    assert mismatch_data["ok"] is False
+    assert "does not match" in str(mismatch_data["host_auth_error"])
+
+
+def test_cli_github_token_provider_scoped_to_github_host_only() -> None:
+    from forgecruise.cli.main import _build_github_token_provider
+    from forgecruise.config import GitHubAppConfig, HostAuthConfig
+
+    gh_app = GitHubAppConfig(
+        app_id=12345,
+        installation_id=67890,
+        private_key_path="/tmp/nonexistent.pem",
+    )
+
+    gh_cfg = ProjectConfig(
+        project_name="gh-proj",
+        host=HostKind.GITHUB,
+        github_app=gh_app,
+    )
+    assert _build_github_token_provider(gh_cfg) is not None
+
+    gl_cfg = ProjectConfig(
+        project_name="gl-proj",
+        host=HostKind.GITLAB,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="gitlab", token_env="GL_BOT"),
+    )
+    assert _build_github_token_provider(gl_cfg) is None
+
+    bb_cfg = ProjectConfig(
+        project_name="bb-proj",
+        host=HostKind.BITBUCKET,
+        github_app=gh_app,
+        host_auth=HostAuthConfig(provider="bitbucket", flavor="server", token_env="BB_BOT"),
+    )
+    assert _build_github_token_provider(bb_cfg) is None
+
+
+def test_cli_all_projects_run_once_daemon_and_workspace_serve(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    import yaml
+    from forgecruise.config import (
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.models import SpecKind
+    from forgecruise.specs import FilesystemSpecStore
+
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    repo_a = git_repo_factory(tmp_path / "cli-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "cli-repo-beta")
+    for r in (repo_a, repo_b):
+        subprocess.run([*git_cmd, "branch", "feat/dev"], cwd=r, check=True, capture_output=True)
+
+    ws = tmp_path / "cli-multi-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    for proj_id, target_repo, owner in (("alpha", repo_a, "alice"), ("beta", repo_b, "bob")):
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        st = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        st.ensure_dirs()
+        spec = st.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-fix",
+            target_branch="feat/dev",
+            owner=owner,
+            allowed_paths=["app/"],
+        )
+        st.mark_ready(spec.id)
+
+    # 1. Single-project `run once` at workspace root without `-p` still fails with exit code 2
+    no_proj = cli_runner.invoke(app, ["run", "once", "--path", str(ws), "--json"])
+    assert no_proj.exit_code == 2
+    assert "no project was selected" in json.loads(no_proj.stdout)["error"].lower()
+
+    # 2. Mutually exclusive `--all-projects --project alpha` fails cleanly with exit code 2
+    conflict = cli_runner.invoke(
+        app, ["run", "once", "--all-projects", "-p", "alpha", "--path", str(ws), "--json"]
+    )
+    assert conflict.exit_code == 2
+
+    # 3. `run once --all-projects --owner alice` executes only alpha's spec
+    once_alice = cli_runner.invoke(
+        app,
+        ["run", "once", "--all-projects", "--owner", "alice", "--path", str(ws), "--json"],
+    )
+    assert once_alice.exit_code == 0, once_alice.stdout
+    alice_data = json.loads(once_alice.stdout)
+    assert alice_data["ok"] is True
+    assert alice_data["all_projects"] is True
+    assert len(alice_data["executed_runs"]) == 1
+    assert alice_data["executed_runs"][0]["project_id"] == "alpha"
+    assert alice_data["executed_runs"][0]["phase"] == "merged"
+
+    # 4. `run daemon --all-projects --max-cycles 1` executes beta's remaining spec
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 0, daemon_res.stdout
+    daemon_data = json.loads(daemon_res.stdout)
+    assert daemon_data["ok"] is True
+    assert daemon_data["all_projects"] is True
+    assert daemon_data["cycles"] == 1
+    assert daemon_data["executed_runs"] == 1
+
+    # 5. `serve` at workspace root mounts workspace app; `-p` mounts single project
+    captured_apps: list[Any] = []
+
+    def _fake_uvicorn_run(fastapi_app: Any, **_kwargs: Any) -> None:
+        captured_apps.append(fastapi_app)
+
+    monkeypatch.setattr(sys.modules["forgecruise.cli.main"].uvicorn, "run", _fake_uvicorn_run)
+
+    serve_ws = cli_runner.invoke(app, ["serve", "--path", str(ws)])
+    assert serve_ws.exit_code == 0, serve_ws.stdout
+    assert len(captured_apps) == 1
+    assert captured_apps[0].state.workspace_root == ws.resolve()
+
+    serve_single = cli_runner.invoke(app, ["serve", "--path", str(ws), "-p", "alpha"])
+    assert serve_single.exit_code == 0, serve_single.stdout
+    assert len(captured_apps) == 2
+    assert captured_apps[1].state.workspace_context.project_id == "alpha"
+
+
+def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitting `--role` on `run daemon --all-projects` preserves local/project/env role layers."""
+    import yaml
+    from forgecruise.config import (
+        ENV_WORKER_ROLE,
+        WorkerRole,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    repo_a = git_repo_factory(tmp_path / "role-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "role-repo-beta")
+    ws = tmp_path / "role-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            worker_role=WorkerRole.ALL,
+        ),
+    )
+
+    for proj_id, target_repo in (("alpha", repo_a), ("beta", repo_b)):
+        p_dir = ws / "projects" / proj_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).ensure_dirs()
+
+    (ws / ".forgecruise" / "local.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "worker_role": "dispatch",
+                "projects": {"beta": {"worker_role": "converge"}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    observed_roles: list[tuple[str, WorkerRole]] = []
+    seen_tick_arg: list[Any] = []
+    orig_tick = WorkspaceDaemon.tick
+
+    def _spy_tick(self: WorkspaceDaemon, **kwargs: Any) -> Any:
+        seen_tick_arg.append(kwargs.get("worker_role"))
+        return orig_tick(self, **kwargs)
+
+    orig_build_engine = sys.modules["forgecruise.cli.main"]._build_engine
+
+    def _spy_build_engine(
+        ctx: Any,
+        spec_store: Any,
+        lesson_store: Any,
+        store: Any,
+        *,
+        ensure_repo: bool = False,
+    ) -> Any:
+        engine = orig_build_engine(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)
+        orig_engine_tick = engine.tick
+
+        def _capture_engine_tick(**kwargs: Any) -> Any:
+            observed_roles.append((ctx.project_id, kwargs["worker_role"]))
+            return orig_engine_tick(**kwargs)
+
+        engine.tick = _capture_engine_tick
+        return engine
+
+    monkeypatch.setattr(WorkspaceDaemon, "tick", _spy_tick)
+    monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "_build_engine", _spy_build_engine)
+    monkeypatch.delenv(ENV_WORKER_ROLE, raising=False)
+
+    # 1. Without --role: local.yaml global (dispatch) and per-project (beta=converge) are preserved
+    res_local = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+        ],
+    )
+    assert res_local.exit_code == 0, res_local.stdout
+    assert "role=dispatch" in res_local.stdout
+    assert seen_tick_arg == [None]
+    assert dict(observed_roles) == {
+        "alpha": WorkerRole.DISPATCH,
+        "beta": WorkerRole.CONVERGE,
+    }
+
+    # 2. With FORGECRUISE_WORKER_ROLE env override: banner and projects reflect env override
+    observed_roles.clear()
+    seen_tick_arg.clear()
+    monkeypatch.setenv(ENV_WORKER_ROLE, "converge")
+
+    res_env = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+        ],
+    )
+    assert res_env.exit_code == 0, res_env.stdout
+    assert "role=converge" in res_env.stdout
+    assert seen_tick_arg == [None]
+    assert dict(observed_roles) == {
+        "alpha": WorkerRole.CONVERGE,
+        "beta": WorkerRole.CONVERGE,
+    }

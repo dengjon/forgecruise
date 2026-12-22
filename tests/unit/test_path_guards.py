@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 from forgecruise.config import load_config, specs_root_path
-from forgecruise.models import SpecKind
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    ReviewRequest,
+    ReviewResult,
+    RunPhase,
+    RunRecord,
+    RunStage,
+    SpecContract,
+    SpecKind,
+)
+from forgecruise.ports import WorkspaceSandbox
 from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
     GitWorktreeSandbox,
     WorkspaceError,
@@ -18,6 +31,7 @@ from forgecruise.workspace import (
     evaluate_path_boundaries,
     match_repo_path_rule,
 )
+from pydantic import ValidationError
 
 
 def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
@@ -180,6 +194,211 @@ def test_worktree_sandbox_disables_git_hooks_and_sanitizes_verify_env(
     finally:
         sandbox.cleanup_worktree(worktree_path)
         assert not worktree_path.exists()
+
+
+def _git_no_hooks(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def test_sandbox_checkout_existing_branch_resolve_base_sha_and_ade_hooks(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    assert isinstance(sandbox, WorkspaceSandbox)
+
+    # Create a dispatch branch with a commit and simulate origin/<branch> ahead of local
+    branch_name = "fc/FEAT-004-existing-branch"
+    initial_wt, initial_base = sandbox.prepare_worktree("FEAT-004-INIT", branch_name, "main")
+    try:
+        (initial_wt / "app" / "stage1.py").write_text("STAGE = 1\n", encoding="utf-8")
+        commit1 = sandbox.commit_all(initial_wt, "feat: stage 1")
+        (initial_wt / "app" / "stage2.py").write_text("STAGE = 2\n", encoding="utf-8")
+        commit2 = sandbox.commit_all(initial_wt, "feat: stage 2")
+
+        # Verify get_diff_between and snapshot_worktree_state remain intact
+        delta_diff, delta_files = sandbox.get_diff_between(initial_wt, commit1, commit2)
+        assert delta_files == ["app/stage2.py"]
+        assert "STAGE = 2" in delta_diff
+        snap1 = sandbox.snapshot_worktree_state(initial_wt)
+        assert len(snap1) == 64
+    finally:
+        sandbox.cleanup_worktree(initial_wt)
+
+    # Point origin/<branch> at commit2 and rewind local branch to commit1 (simulating remote fetch)
+    _git_no_hooks(temp_repo, "update-ref", f"refs/remotes/origin/{branch_name}", commit2)
+    _git_no_hooks(temp_repo, "branch", "-f", branch_name, commit1)
+
+    # Advance main so target_branch moves ahead, while merge-base stays initial_base
+    (temp_repo / "app" / "main_advance.py").write_text("MAIN = True\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", "app/main_advance.py")
+    _git_no_hooks(temp_repo, "commit", "-m", "chore: advance main")
+
+    wt_path, merge_base = sandbox.checkout_existing_branch("FEAT-004", branch_name, "main")
+    try:
+        assert merge_base == initial_base
+        assert sandbox.get_head_sha(wt_path) == commit2
+        assert (wt_path / "app" / "stage2.py").is_file()
+        assert sandbox.resolve_base_sha(wt_path, "main") == initial_base
+
+        # Also works when origin/main exists
+        main_sha = _git_no_hooks(temp_repo, "rev-parse", "refs/heads/main")
+        _git_no_hooks(temp_repo, "update-ref", "refs/remotes/origin/main", main_sha)
+        assert sandbox.resolve_base_sha(wt_path, "main") == initial_base
+
+        # Optional ADE no-op hooks
+        sandbox.report_worktree_status(
+            wt_path, status="in_review", comment="Checking diff", needs_attention=False
+        )
+        sandbox.attach_worktree_reference(
+            wt_path, url="https://example.test/pr/42", kind="pull_request"
+        )
+        assert sandbox.get_worktree_metadata(wt_path) == {}
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+    # Nonexistent branch fails cleanly without creating a worktree
+    with pytest.raises(WorkspaceError):
+        sandbox.checkout_existing_branch("FEAT-999", "fc/DOES-NOT-EXIST", "main")
+    assert not (sandbox.worktrees_root / "FEAT-999").exists()
+
+
+def test_run_record_sqlite_migration_and_session_ref_isolation(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_runtime.db"
+    # Build a legacy `runs` table without FEAT-004 columns
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY,
+            spec_id TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            target_branch TEXT NOT NULL,
+            worktree_path TEXT,
+            base_sha TEXT,
+            head_sha TEXT,
+            autofix_round INTEGER NOT NULL DEFAULT 0,
+            max_autofix_rounds INTEGER NOT NULL DEFAULT 2,
+            pr_number INTEGER,
+            pr_url TEXT,
+            pr_approved INTEGER NOT NULL DEFAULT 0,
+            merge_sha TEXT,
+            needs_human_gate TEXT,
+            status_reason TEXT NOT NULL DEFAULT '',
+            suggested_cli TEXT,
+            lessons_used_json TEXT NOT NULL DEFAULT '[]',
+            changed_files_json TEXT NOT NULL DEFAULT '[]',
+            coding_ms INTEGER NOT NULL DEFAULT 0,
+            review_ms INTEGER NOT NULL DEFAULT 0,
+            autofix_ms INTEGER NOT NULL DEFAULT 0,
+            verify_ms INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        INSERT INTO runs (
+            id, spec_id, phase, branch_name, target_branch, started_at, updated_at
+        ) VALUES (
+            'run-001', 'FEAT-001', 'merged', 'fc/FEAT-001-legacy', 'main',
+            '2026-12-20T00:00:00Z', '2026-12-20T00:05:00Z'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening RuntimeStore twice proves idempotent ALTER TABLE migration
+    with RuntimeStore(db_path) as store:
+        legacy = store.get_run("run-001")
+        assert legacy is not None
+        assert legacy.stage == RunStage.FULL
+        assert legacy.executor_host is None
+        assert legacy.ade_provider is None
+        assert legacy.ade_workspace_ref is None
+        assert legacy.coding_session_ref is None
+
+        new_run = RunRecord(
+            id="run-002",
+            spec_id="FEAT-004",
+            phase=RunPhase.CODING,
+            stage=RunStage.DISPATCH,
+            branch_name="fc/FEAT-004-dual-loop",
+            target_branch="main",
+            executor_host="gpu-box-01",
+            ade_provider="orca",
+            ade_workspace_ref="orca-wt-42",
+            coding_session_ref="sess-abc-123",
+        )
+        store.create_run(new_run)
+        loaded = store.get_run("run-002")
+        assert loaded is not None
+        assert loaded.stage == RunStage.DISPATCH
+        assert loaded.executor_host == "gpu-box-01"
+        assert loaded.ade_provider == "orca"
+        assert loaded.ade_workspace_ref == "orca-wt-42"
+        assert loaded.coding_session_ref == "sess-abc-123"
+
+        updated = store.update_run(
+            loaded.model_copy(
+                update={"stage": RunStage.CONVERGE, "coding_session_ref": "sess-xyz-999"}
+            )
+        )
+        assert updated.stage == RunStage.CONVERGE
+        reloaded = store.get_run("run-002")
+        assert reloaded is not None
+        assert reloaded.stage == RunStage.CONVERGE
+        assert reloaded.coding_session_ref == "sess-xyz-999"
+
+    # Re-opening migrated DB must be idempotent
+    with RuntimeStore(db_path) as reopened:
+        assert reopened.get_run("run-002") is not None
+
+    # CodingRequest / CodingResult / ReviewResult accept session_ref
+    spec = SpecContract(id="FEAT-004", slug="dual-loop", title="Dual loop", kind=SpecKind.FEAT)
+    coding_req = CodingRequest(
+        run_id="run-002",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        session_ref="sess-abc-123",
+    )
+    coding_res = CodingResult(summary="ok", session_ref="sess-abc-123")
+    review_res = ReviewResult(summary="clean", session_ref="rev-sess-1")
+    assert coding_req.session_ref == "sess-abc-123"
+    assert coding_res.session_ref == "sess-abc-123"
+    assert review_res.session_ref == "rev-sess-1"
+
+    # Epistemic Reviewer Isolation: ReviewRequest MUST forbid session_ref and lessons
+    assert "session_ref" not in ReviewRequest.model_fields
+    assert "lessons" not in ReviewRequest.model_fields
+    with pytest.raises(ValidationError):
+        ReviewRequest(
+            run_id="run-002",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="",
+            session_ref="forbidden",  # type: ignore[call-arg]
+        )
+    with pytest.raises(ValidationError):
+        ReviewRequest(
+            run_id="run-002",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="",
+            lessons=[],  # type: ignore[call-arg]
+        )
 
 
 def test_worktree_sandbox_cleans_stale_internal_worktree_holding_branch(

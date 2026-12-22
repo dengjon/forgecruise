@@ -86,6 +86,34 @@ class NeedsHumanGate(StrEnum):
     AWAITING_PR_APPROVAL = "awaiting_pr_approval"
 
 
+class HandoffStage(StrEnum):
+    """Cross-machine workflow stage recorded in `fc/state` handoff envelopes."""
+
+    DISPATCH = "dispatch"
+    HANDOFF = "handoff"
+    CONVERGE = "converge"
+    DONE = "done"
+
+
+class HandoffState(StrEnum):
+    """Cross-machine execution state recorded in `fc/state` handoff envelopes."""
+
+    CLAIMING = "claiming"
+    RUNNING = "running"
+    READY_FOR_CONVERGE = "ready_for_converge"
+    CONVERGING = "converging"
+    NEEDS_HUMAN = "needs_human"
+    MERGED = "merged"
+
+
+class RunStage(StrEnum):
+    """Execution loop stage recorded on a `RunRecord`."""
+
+    DISPATCH = "dispatch"
+    CONVERGE = "converge"
+    FULL = "full"
+
+
 class RunPhase(StrEnum):
     """Execution state machine phases for an autonomous run."""
 
@@ -387,9 +415,78 @@ def compute_spec_sha(spec: SpecContract) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+class HandoffEnvelope(BaseModel):
+    """Platform-agnostic cross-machine coordination record persisted on `fc/state`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = "v1"
+    project_id: str
+    spec_id: str = Field(min_length=1)
+    spec_sha: str
+    owner: str | None = None
+    executor_host: str = Field(min_length=1)
+    stage: HandoffStage
+    state: HandoffState
+    gate: NeedsHumanGate | None = None
+    reason: str = ""
+    error_excerpt: str = ""
+    branch_name: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    head_sha: str | None = None
+    reviewed_head_sha: str | None = None
+    review_profile: str | None = None
+    verify_profile: str | None = None
+    dispatch_rounds: int = Field(default=0, ge=0)
+    coding_ms: int = Field(default=0, ge=0)
+    local_review_ms: int = Field(default=0, ge=0)
+    lessons_used: list[str] = Field(default_factory=list)
+    ade_provider: str | None = None
+    ade_workspace_ref: str | None = None
+    ade_session_ref: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+    @field_validator("executor_host")
+    @classmethod
+    def _strip_executor_host(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("executor_host cannot be empty")
+        return cleaned
+
+    @field_validator(
+        "owner",
+        "branch_name",
+        "pr_url",
+        "head_sha",
+        "reviewed_head_sha",
+        "review_profile",
+        "verify_profile",
+        "ade_provider",
+        "ade_workspace_ref",
+        "ade_session_ref",
+    )
+    @classmethod
+    def _strip_optional_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
+    project_id: str | None = None
     dependents: list[str] = Field(default_factory=list)
     unmet_dependencies: list[str] = Field(default_factory=list)
     active_gate: NeedsHumanGate | None = None
@@ -406,6 +503,11 @@ class SpecView(SpecContract):
     pending_branch_specs: list[str] = Field(default_factory=list)
     promotion_spec_id: str | None = None
     landed_on_default_branch: bool = False
+    handoff_stage: HandoffStage | None = None
+    handoff_state: HandoffState | None = None
+    executor_host: str | None = None
+    dispatch_error_excerpt: str | None = None
+    handoff: HandoffEnvelope | None = None
 
 
 class PathBoundaryCheck(BaseModel):
@@ -490,8 +592,10 @@ class RunRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    project_id: str | None = None
     spec_id: str
     phase: RunPhase
+    stage: RunStage = Field(default=RunStage.FULL)
     branch_name: str
     target_branch: str
     worktree_path: str | None = None
@@ -506,6 +610,10 @@ class RunRecord(BaseModel):
     needs_human_gate: NeedsHumanGate | None = None
     status_reason: str = ""
     suggested_cli: str | None = None
+    executor_host: str | None = None
+    ade_provider: str | None = None
+    ade_workspace_ref: str | None = None
+    coding_session_ref: str | None = None
     lessons_used: list[str] = Field(default_factory=list)
     changed_files: list[str] = Field(default_factory=list)
     coding_ms: int = Field(default=0, ge=0)
@@ -530,6 +638,7 @@ class RuntimeEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: int
+    project_id: str | None = None
     event_type: str
     spec_id: str | None = None
     run_id: str | None = None
@@ -553,6 +662,57 @@ class PullRequestInfo(BaseModel):
     checks_status: CheckStatus = CheckStatus.PASSED
     checks_summary: str = ""
     mergeable: bool = True
+
+
+PR_METADATA_COMMENT_RE = re.compile(
+    r"<!--\s*forgecruise:v1\s+(\{.*?\})\s*-->",
+    re.DOTALL,
+)
+
+
+class PullRequestMetadata(BaseModel):
+    """Deterministic cross-host PR handoff metadata embedded in HTML comments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(min_length=1)
+    spec_sha: str = Field(default="")
+    owner: str | None = None
+    dispatch_host: str | None = None
+    dispatch_rounds: int = Field(default=0, ge=0)
+    coding_ms: int = Field(default=0, ge=0)
+    lessons_used: list[str] = Field(default_factory=list)
+    review_profile: str | None = None
+    verify_profile: str | None = None
+
+
+def render_pr_metadata_comment(metadata: PullRequestMetadata) -> str:
+    """Render deterministic `<!-- forgecruise:v1 {...} -->` with HTML-comment-safe escaping."""
+    raw_json = json.dumps(
+        metadata.model_dump(mode="json"),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    escaped = (
+        raw_json.replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e")
+    )
+    return f"<!-- forgecruise:v1 {escaped} -->"
+
+
+def parse_pr_metadata_comment(text: str) -> PullRequestMetadata | None:
+    """Extract and validate the latest `<!-- forgecruise:v1 {...} -->` comment from `text`."""
+    if not text:
+        return None
+    matches = list(PR_METADATA_COMMENT_RE.finditer(text))
+    for match in reversed(matches):
+        try:
+            data = json.loads(match.group(1))
+            if isinstance(data, dict):
+                return PullRequestMetadata.model_validate(data)
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return None
 
 
 class Lesson(BaseModel):
@@ -592,6 +752,7 @@ class CodingRequest(BaseModel):
     is_autofix: bool = False
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     verify_failure_output: str = ""
+    session_ref: str | None = None
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     continuation_attempt: int = Field(default=0, ge=0)
     continuation_context: str = Field(default="")
@@ -605,6 +766,7 @@ class CodingResult(BaseModel):
     summary: str
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    session_ref: str | None = None
 
 
 class DiffShard(BaseModel):
@@ -663,6 +825,7 @@ class ReviewResult(BaseModel):
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    session_ref: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -734,6 +897,22 @@ class HarnessSnapshot(BaseModel):
     clusters: list[FailureCluster] = Field(default_factory=list)
     suggestions: list[Suggestion] = Field(default_factory=list)
     lessons: list[Lesson] = Field(default_factory=list)
+
+
+class ProjectSummary(BaseModel):
+    """Per-project telemetry summary served by `GET /api/projects`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    project_name: str
+    host: str
+    runner: str
+    default_branch: str
+    specs_count: int = 0
+    needs_you_count: int = 0
+    active_runs_count: int = 0
+    repo_url: str | None = None
 
 
 class OverviewResponse(BaseModel):

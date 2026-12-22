@@ -8,6 +8,7 @@ import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,9 @@ from forgecruise.models import (
     DispatchMode,
     FindingDisposition,
     FindingSeverity,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     MergeStrategy,
     NeedsHumanGate,
     PullRequestInfo,
@@ -25,6 +29,7 @@ from forgecruise.models import (
     RunDetail,
     RunPhase,
     RunRecord,
+    RunStage,
     RuntimeEvent,
     SpecContract,
     SpecKind,
@@ -35,6 +40,31 @@ from forgecruise.models import (
     TimelineStep,
     utc_now_iso,
 )
+
+_ACTIVE_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
+    {
+        HandoffState.CLAIMING,
+        HandoffState.RUNNING,
+        HandoffState.CONVERGING,
+        HandoffState.READY_FOR_CONVERGE,
+    }
+)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS specs_index (
@@ -72,6 +102,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     spec_id TEXT NOT NULL,
     phase TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'full',
     branch_name TEXT NOT NULL,
     target_branch TEXT NOT NULL,
     worktree_path TEXT,
@@ -86,6 +117,10 @@ CREATE TABLE IF NOT EXISTS runs (
     needs_human_gate TEXT,
     status_reason TEXT NOT NULL DEFAULT '',
     suggested_cli TEXT,
+    executor_host TEXT,
+    ade_provider TEXT,
+    ade_workspace_ref TEXT,
+    coding_session_ref TEXT,
     lessons_used_json TEXT NOT NULL DEFAULT '[]',
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     coding_ms INTEGER NOT NULL DEFAULT 0,
@@ -165,6 +200,16 @@ CREATE TABLE IF NOT EXISTS local_prs (
     comments_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_commit_statuses (
+    sha TEXT NOT NULL,
+    context TEXT NOT NULL,
+    state TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    target_url TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (sha, context)
 );
 """
 
@@ -260,6 +305,18 @@ class RuntimeStore:
                     "ALTER TABLE review_findings ADD COLUMN "
                     "disposition_reason TEXT NOT NULL DEFAULT ''"
                 )
+            run_rows = self._conn.execute("PRAGMA table_info(runs)").fetchall()
+            existing_run_cols = {str(row["name"]) for row in run_rows}
+            if "stage" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN stage TEXT NOT NULL DEFAULT 'full'")
+            if "executor_host" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN executor_host TEXT")
+            if "ade_provider" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_provider TEXT")
+            if "ade_workspace_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_workspace_ref TEXT")
+            if "coding_session_ref" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN coding_session_ref TEXT")
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -524,23 +581,25 @@ class RuntimeStore:
             self._conn.execute(
                 """
                 INSERT INTO runs (
-                    id, spec_id, phase, branch_name, target_branch,
+                    id, spec_id, phase, stage, branch_name, target_branch,
                     worktree_path, base_sha, head_sha,
                     autofix_round, max_autofix_rounds,
                     pr_number, pr_url, pr_approved, merge_sha,
                     needs_human_gate, status_reason, suggested_cli,
+                    executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
                     lessons_used_json, changed_files_json,
                     coding_ms, review_ms, autofix_ms, verify_ms,
                     started_at, updated_at, finished_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
                     run.id,
                     run.spec_id,
                     run.phase.value,
+                    run.stage.value,
                     run.branch_name,
                     run.target_branch,
                     run.worktree_path,
@@ -555,6 +614,10 @@ class RuntimeStore:
                     run.needs_human_gate.value if run.needs_human_gate else None,
                     run.status_reason,
                     run.suggested_cli,
+                    run.executor_host,
+                    run.ade_provider,
+                    run.ade_workspace_ref,
+                    run.coding_session_ref,
                     json.dumps(run.lessons_used),
                     json.dumps(run.changed_files),
                     run.coding_ms,
@@ -576,6 +639,7 @@ class RuntimeStore:
                 """
                 UPDATE runs SET
                     phase=?,
+                    stage=?,
                     branch_name=?,
                     target_branch=?,
                     worktree_path=?,
@@ -590,6 +654,10 @@ class RuntimeStore:
                     needs_human_gate=?,
                     status_reason=?,
                     suggested_cli=?,
+                    executor_host=?,
+                    ade_provider=?,
+                    ade_workspace_ref=?,
+                    coding_session_ref=?,
                     lessons_used_json=?,
                     changed_files_json=?,
                     coding_ms=?,
@@ -602,6 +670,7 @@ class RuntimeStore:
                 """,
                 (
                     updated.phase.value,
+                    updated.stage.value,
                     updated.branch_name,
                     updated.target_branch,
                     updated.worktree_path,
@@ -616,6 +685,10 @@ class RuntimeStore:
                     updated.needs_human_gate.value if updated.needs_human_gate else None,
                     updated.status_reason,
                     updated.suggested_cli,
+                    updated.executor_host,
+                    updated.ade_provider,
+                    updated.ade_workspace_ref,
+                    updated.coding_session_ref,
                     json.dumps(updated.lessons_used),
                     json.dumps(updated.changed_files),
                     updated.coding_ms,
@@ -632,10 +705,12 @@ class RuntimeStore:
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> RunRecord:
         gate_raw = row["needs_human_gate"]
+        stage_raw = row["stage"]
         return RunRecord(
             id=row["id"],
             spec_id=row["spec_id"],
             phase=RunPhase(row["phase"]),
+            stage=RunStage(stage_raw) if stage_raw else RunStage.FULL,
             branch_name=row["branch_name"],
             target_branch=row["target_branch"],
             worktree_path=row["worktree_path"],
@@ -650,6 +725,10 @@ class RuntimeStore:
             needs_human_gate=NeedsHumanGate(gate_raw) if gate_raw else None,
             status_reason=row["status_reason"],
             suggested_cli=row["suggested_cli"],
+            executor_host=row["executor_host"],
+            ade_provider=row["ade_provider"],
+            ade_workspace_ref=row["ade_workspace_ref"],
+            coding_session_ref=row["coding_session_ref"],
             lessons_used=json.loads(row["lessons_used_json"]),
             changed_files=json.loads(row["changed_files_json"]),
             coding_ms=int(row["coding_ms"]),
@@ -891,8 +970,14 @@ class RuntimeStore:
         *,
         cli_project_flag: str = "",
         default_branch: str | None = None,
+        handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     ) -> list[SpecView]:
-        """Join `specs` with dependency edges and latest run state into `SpecView` records."""
+        """Join `specs` with dependency edges, local runs, and remote `fc/state` envelopes."""
+        envelope_map: dict[str, HandoffEnvelope] = {}
+        if handoff_envelopes:
+            for key, env in handoff_envelopes.items():
+                envelope_map[key.strip().upper()] = env
+
         by_id = {spec.id: spec for spec in specs}
         dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
         promos_by_source: dict[str, list[SpecContract]] = {}
@@ -995,16 +1080,42 @@ class RuntimeStore:
 
             matching_promo = _match_promotion(spec)
             promotion_spec_id = matching_promo.id if matching_promo is not None else None
+            envelope = envelope_map.get(spec.id.upper())
 
-            # Project transient runtime status from SQLite without mutating `spec.md` on disk
+            # Project transient runtime status from SQLite and remote `fc/state` without
+            # mutating `spec.md` on disk
+            use_handoff = False
             if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
                 effective_status = spec.status
-            elif latest_run is not None and latest_run.phase.is_transient:
-                effective_status = SpecStatus.ACTIVE
-            elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
-                effective_status = SpecStatus.NEEDS_HUMAN
             else:
-                effective_status = spec.status
+                local_has_projection = latest_run is not None and (
+                    latest_run.phase.is_transient or latest_run.phase == RunPhase.NEEDS_HUMAN
+                )
+                if envelope is not None:
+                    if not local_has_projection:
+                        use_handoff = True
+                    else:
+                        assert latest_run is not None
+                        run_dt = _parse_iso_utc(latest_run.updated_at)
+                        env_dt = _parse_iso_utc(envelope.updated_at)
+                        if run_dt is not None and env_dt is not None:
+                            use_handoff = env_dt > run_dt
+                        else:
+                            use_handoff = envelope.updated_at > latest_run.updated_at
+
+                if use_handoff and envelope is not None:
+                    if envelope.state in _ACTIVE_HANDOFF_STATES:
+                        effective_status = SpecStatus.ACTIVE
+                    elif envelope.state == HandoffState.NEEDS_HUMAN:
+                        effective_status = SpecStatus.NEEDS_HUMAN
+                    else:
+                        effective_status = spec.status
+                elif latest_run is not None and latest_run.phase.is_transient:
+                    effective_status = SpecStatus.ACTIVE
+                elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
+                    effective_status = SpecStatus.NEEDS_HUMAN
+                else:
+                    effective_status = spec.status
 
             landed_on_default_branch = (
                 effective_status == SpecStatus.MERGED and _has_landed_on_default(spec)
@@ -1013,15 +1124,47 @@ class RuntimeStore:
             active_gate: NeedsHumanGate | None = None
             gate_reason = ""
             suggested_cli: str | None = None
+            handoff_stage: HandoffStage | None = None
+            handoff_state: HandoffState | None = None
+            executor_host: str | None = None
+            dispatch_error_excerpt: str | None = None
+            projected_handoff: HandoffEnvelope | None = None
+            pr_number = latest_run.pr_number if latest_run else None
+            pr_url = latest_run.pr_url if latest_run else None
+            autofix_round = latest_run.autofix_round if latest_run else 0
+
+            if use_handoff and envelope is not None:
+                handoff_stage = envelope.stage
+                handoff_state = envelope.state
+                executor_host = envelope.executor_host
+                dispatch_error_excerpt = envelope.error_excerpt or None
+                projected_handoff = envelope
+                pr_number = envelope.pr_number
+                pr_url = envelope.pr_url
+                autofix_round = envelope.dispatch_rounds
 
             if effective_status == SpecStatus.REVIEW_REQUIRED:
                 active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
                 gate_reason = "Spec contract requires human approval before autonomous dispatch."
                 suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
-            elif effective_status == SpecStatus.NEEDS_HUMAN and latest_run is not None:
-                active_gate = latest_run.needs_human_gate
-                gate_reason = latest_run.status_reason
-                suggested_cli = latest_run.suggested_cli
+            elif effective_status == SpecStatus.NEEDS_HUMAN:
+                if (
+                    use_handoff
+                    and envelope is not None
+                    and envelope.state == HandoffState.NEEDS_HUMAN
+                ):
+                    active_gate = envelope.gate
+                    gate_reason = envelope.reason
+                    if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                        suggested_cli = f"forgecruise pr approve {spec.id}{cli_project_flag}"
+                    elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
+                        suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
+                    else:
+                        suggested_cli = f"forgecruise run retry {spec.id}{cli_project_flag}"
+                elif latest_run is not None:
+                    active_gate = latest_run.needs_human_gate
+                    gate_reason = latest_run.status_reason
+                    suggested_cli = latest_run.suggested_cli
             elif effective_status == SpecStatus.DRAFT:
                 suggested_cli = f"forgecruise spec ready {spec.id}{cli_project_flag}"
             elif effective_status == SpecStatus.READY and not unmet:
@@ -1039,15 +1182,20 @@ class RuntimeStore:
                     suggested_cli=suggested_cli,
                     latest_run_id=latest_run.id if latest_run else None,
                     latest_run_phase=latest_run.phase if latest_run else None,
-                    autofix_round=latest_run.autofix_round if latest_run else 0,
-                    pr_number=latest_run.pr_number if latest_run else None,
-                    pr_url=latest_run.pr_url if latest_run else None,
+                    autofix_round=autofix_round,
+                    pr_number=pr_number,
+                    pr_url=pr_url,
                     branch_member_ids=branch_member_ids,
                     branch_merged_count=branch_merged_count,
                     branch_total_count=branch_total_count,
                     pending_branch_specs=pending_branch_specs,
                     promotion_spec_id=promotion_spec_id,
                     landed_on_default_branch=landed_on_default_branch,
+                    handoff_stage=handoff_stage,
+                    handoff_state=handoff_state,
+                    executor_host=executor_host,
+                    dispatch_error_excerpt=dispatch_error_excerpt,
+                    handoff=projected_handoff,
                 )
             )
         return views
@@ -1352,3 +1500,73 @@ class RuntimeStore:
         if row is None:
             raise KeyError(f"Local PR #{pr_number} not found")
         return self._row_to_pr(row)
+
+    def list_open_local_prs(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        """List open offline Pull Requests whose branch starts with `branch_prefix`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM local_prs WHERE state = ? ORDER BY number ASC",
+                (PullRequestState.OPEN.value,),
+            ).fetchall()
+        prs = [self._row_to_pr(row) for row in rows]
+        if branch_prefix:
+            prs = [pr for pr in prs if pr.branch_name.startswith(branch_prefix)]
+        return prs
+
+    def set_local_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        """Persist or update a local commit status keyed by `(sha, context)`."""
+        clean_sha = sha.strip()
+        clean_context = context.strip()
+        clean_state = state.strip().lower()
+        if not clean_sha:
+            raise ValueError("Commit SHA cannot be empty")
+        if not clean_context:
+            raise ValueError("Commit status context cannot be empty")
+        if not clean_state:
+            raise ValueError("Commit status state cannot be empty")
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO local_commit_statuses (
+                    sha, context, state, description, target_url, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha, context) DO UPDATE SET
+                    state=excluded.state,
+                    description=excluded.description,
+                    target_url=excluded.target_url,
+                    updated_at=excluded.updated_at
+                """,
+                (clean_sha, clean_context, clean_state, description, target_url, now),
+            )
+
+    def list_local_commit_statuses(self, sha: str | None = None) -> list[dict[str, Any]]:
+        """List recorded local commit statuses, optionally filtered by commit `sha`."""
+        with self._lock:
+            if sha is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM local_commit_statuses WHERE sha = ? ORDER BY context ASC",
+                    (sha.strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM local_commit_statuses ORDER BY sha ASC, context ASC"
+                ).fetchall()
+        return [
+            {
+                "sha": str(row["sha"]),
+                "context": str(row["context"]),
+                "state": str(row["state"]),
+                "description": str(row["description"]),
+                "target_url": row["target_url"],
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
