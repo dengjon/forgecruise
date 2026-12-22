@@ -109,22 +109,28 @@ export function RunsView({
 
   const activeId = activeRun?.id ?? null;
   const activeProject = activeRun?.project_id ?? selectedRunProjectId ?? null;
-  const [detail, setDetail] = useState<RunDetail | null>(null);
+  const [rawDetail, setRawDetail] = useState<RunDetail | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const detail =
+    rawDetail &&
+    rawDetail.id === activeId &&
+    (!activeProject || rawDetail.project_id === activeProject)
+      ? rawDetail
+      : null;
 
   useEffect(() => {
     if (!activeId) {
-      setDetail(null);
+      setRawDetail(null);
       return;
     }
     let cancelled = false;
     void apiClient
       .getRun(activeId, activeProject || undefined)
       .then((data) => {
-        if (!cancelled) setDetail(data);
+        if (!cancelled) setRawDetail(data);
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
+        if (!cancelled) setRawDetail(null);
       });
     return () => {
       cancelled = true;

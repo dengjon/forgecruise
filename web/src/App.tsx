@@ -9,7 +9,7 @@ import {
   Sun,
   User,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   apiClient,
   useLiveEvents,
@@ -189,7 +189,10 @@ export function App() {
     }
   }, [selectedProject, effectiveOwner]);
 
+  const requestSeqRef = useRef(0);
+
   const refreshAll = useCallback(async () => {
+    const reqSeq = ++requestSeqRef.current;
     try {
       const [projList, ov, sp, rn, hs] = await Promise.all([
         apiClient.listProjects().catch(() => [] as ProjectSummary[]),
@@ -198,6 +201,9 @@ export function App() {
         apiClient.listRuns(activeFilters),
         apiClient.getHarness(activeFilters),
       ]);
+      if (reqSeq !== requestSeqRef.current) {
+        return;
+      }
       const normalizedProjects = Array.isArray(projList) ? projList : [];
       setProjects(normalizedProjects);
       setOverview(ov);
@@ -216,6 +222,9 @@ export function App() {
       });
       setError(null);
     } catch (err) {
+      if (reqSeq !== requestSeqRef.current) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load console data");
     }
   }, [activeFilters]);

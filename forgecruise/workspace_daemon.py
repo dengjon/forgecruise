@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise.config import (
+    ENV_OWNER,
+    ENV_WORKER_ROLE,
     HandoffMode,
     HostKind,
+    LocalOverridesConfig,
     ProjectConfig,
     RunnerKind,
     WorkerRole,
@@ -441,6 +445,25 @@ class WorkspaceDaemon:
                 errors[proj_id] = str(exc)
         return recovered_all, errors
 
+    def _resolve_workspace_default_role(
+        self,
+        ws_cfg: WorkspaceConfig,
+        local_cfg: LocalOverridesConfig,
+        worker_role: WorkerRole | str | None,
+    ) -> WorkerRole:
+        if worker_role is not None:
+            return _normalize_role(worker_role, ws_cfg.worker_role)
+        source_env = os.environ if self._env is None else self._env
+        raw_env = source_env.get(ENV_WORKER_ROLE, "").strip().lower()
+        if raw_env:
+            try:
+                return WorkerRole(raw_env)
+            except ValueError:
+                pass
+        if local_cfg.worker_role is not None:
+            return local_cfg.worker_role
+        return ws_cfg.worker_role
+
     def tick(
         self,
         *,
@@ -451,11 +474,19 @@ class WorkspaceDaemon:
     ) -> WorkspaceTickResult:
         """Execute one isolated multi-project cycle respecting global and per-project caps."""
         ws_cfg = self._load_workspace_defaults()
+        local_cfg = load_local_overrides(self.workspace_root)
         contexts, errors = self._discover_project_contexts()
 
-        effective_ws_role = _normalize_role(worker_role, ws_cfg.worker_role)
+        effective_ws_role = self._resolve_workspace_default_role(ws_cfg, local_cfg, worker_role)
+        source_env = os.environ if self._env is None else self._env
         normalized_owner = (
-            owner_filter.strip() or None if owner_filter is not None else ws_cfg.owner_filter
+            owner_filter.strip() or None
+            if owner_filter is not None
+            else (
+                source_env.get(ENV_OWNER, "").strip()
+                or local_cfg.owner_filter
+                or ws_cfg.owner_filter
+            )
         )
 
         # 1. Sync Spec control-plane `main` and `fc/state` once per cycle
@@ -559,7 +590,7 @@ class WorkspaceDaemon:
 
                     # Clamp per-project concurrency budget to remaining global workspace budget
                     effective_ctx = ctx
-                    if allowed_new_runs > 0:
+                    if allowed_new_runs > 0 or proj_active > 0:
                         capped_limit = max(1, proj_active + allowed_new_runs)
                         if capped_limit != ctx.config.max_concurrent_runs:
                             effective_ctx = ctx.model_copy(
@@ -593,13 +624,13 @@ class WorkspaceDaemon:
                         engine.sync_control_plane = lambda: None  # type: ignore[method-assign]
 
                     try:
-                        if allowed_new_runs > 0 or proj_active > 0:
+                        if allowed_new_runs > 0:
                             executed = engine.tick(
                                 worker_role=proj_role,
                                 owner_filter=proj_owner,
                             )
                         else:
-                            # Global budget exhausted: still allow non-slot merge completions
+                            # Global/project budget exhausted: allow merge completions only
                             executed = []
                             pending_items = engine.inspect_pending_work(
                                 worker_role=proj_role,

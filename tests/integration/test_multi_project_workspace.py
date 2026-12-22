@@ -1115,3 +1115,90 @@ def test_workspace_daemon_syncs_control_plane_once_per_cycle_in_git_state_mode(
     assert res.control_plane_synced is True
     assert res.control_plane_error is None
     assert sync_calls == {"specs": 1, "state_pull": 1}
+
+
+def test_workspace_daemon_respects_global_cap_when_project_already_has_active_runs(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """When global cap is exhausted and proj_active > 0, no new slot-consuming runs may start."""
+    from forgecruise.models import RunRecord, RunStage
+    from forgecruise.workspace_daemon import WorkspaceDaemon
+
+    repo_a = git_repo_factory(tmp_path / "cap-repo-alpha")
+    repo_b = git_repo_factory(tmp_path / "cap-repo-beta")
+    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+    for repo in (repo_a, repo_b):
+        subprocess.run([*git_cmd, "branch", "feat/work"], cwd=repo, check=True, capture_output=True)
+
+    ws = tmp_path / "cap-ws"
+    ws.mkdir()
+    save_workspace_config(
+        ws,
+        WorkspaceConfig(
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+            max_concurrent_runs=2,
+        ),
+    )
+
+    for proj_id, target_repo in (("alpha", repo_a), ("beta", repo_b)):
+        proj_dir = ws / "projects" / proj_id
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "project_name": proj_id,
+                    "repo_path": str(target_repo),
+                    "default_branch": "main",
+                    "default_verify_cmd": "pytest -q",
+                    "max_concurrent_runs": 2,
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, proj_id)
+        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        spec_store.ensure_dirs()
+
+        # Seed one already-active run in each project (total_active == 2 == ws max_concurrent_runs)
+        active_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-inflight",
+            target_branch="feat/work",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(active_spec.id)
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.sync_specs(spec_store.list_specs(include_archived=True))
+            st.create_run(
+                RunRecord(
+                    id=f"run-{proj_id}-active",
+                    spec_id=active_spec.id,
+                    phase=RunPhase.CODING,
+                    stage=RunStage.FULL,
+                    branch_name=f"fc/{active_spec.id.lower()}",
+                    target_branch="feat/work",
+                )
+            )
+
+        # Add a second ready spec per project (proj_available == 1, but remaining_global_slots == 0)
+        queued_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"{proj_id}-queued",
+            target_branch="feat/work",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(queued_spec.id)
+
+    daemon = WorkspaceDaemon(ws, ensure_repos=False)
+    res = daemon.tick()
+    assert res.errors == {}
+    assert res.executed_runs == []
+
+    # Confirm neither project started its queued spec while global slots are full
+    for proj_id in ("alpha", "beta"):
+        ctx = load_workspace_project_context(ws, proj_id)
+        with RuntimeStore(ctx.runtime_db) as st:
+            assert [r.id for r in st.list_runs()] == [f"run-{proj_id}-active"]

@@ -790,9 +790,9 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       expect(screen.getAllByText("Local Dispatch · macbook-alice").length).toBeGreaterThanOrEqual(
         1,
       );
+      expect(screen.getByText("ADE: orca")).toBeInTheDocument();
+      expect(screen.getByText("session: sess-alpha-01")).toBeInTheDocument();
     });
-    expect(screen.getByText("ADE: orca")).toBeInTheDocument();
-    expect(screen.getByText("session: sess-alpha-01")).toBeInTheDocument();
 
     // Switch Owner filter to specific discovered owner @bob -> shows beta run only
     fireEvent.change(ownerSelect, { target: { value: "bob" } });
@@ -803,7 +803,8 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       expect(
         screen.getAllByText("Shared Converge · ci-runner-01").length,
       ).toBeGreaterThanOrEqual(1);
+      expect(screen.queryByText("ADE: orca")).not.toBeInTheDocument();
+      expect(screen.queryByText("Local Dispatch · macbook-alice")).not.toBeInTheDocument();
     });
-    expect(screen.queryByText("ADE: orca")).not.toBeInTheDocument();
   });
 });

@@ -30,10 +30,12 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     ENV_OWNER,
+    ENV_WORKER_ROLE,
     ConfigError,
     GitHubAppConfig,
     HandoffMode,
     HostKind,
+    LocalOverridesConfig,
     ProjectConfig,
     RunnerKind,
     WorkerRole,
@@ -1955,6 +1957,28 @@ def _resolve_owner_option(
     return ctx.config.owner_filter
 
 
+def _resolve_workspace_banner_role(
+    ws_cfg: WorkspaceConfig,
+    local_cfg: LocalOverridesConfig,
+    cli_role: WorkerRole | None,
+) -> WorkerRole:
+    """Resolve effective workspace default role for startup banner display."""
+    if cli_role is not None:
+        return cli_role
+    raw_env = os.environ.get(ENV_WORKER_ROLE, "").strip().lower()
+    if raw_env:
+        try:
+            return WorkerRole(raw_env)
+        except ValueError as exc:
+            valid = ", ".join(item.value for item in WorkerRole)
+            raise ConfigError(
+                f"Invalid {ENV_WORKER_ROLE}={raw_env!r}; expected one of: {valid}"
+            ) from exc
+    if local_cfg.worker_role is not None:
+        return local_cfg.worker_role
+    return ws_cfg.worker_role
+
+
 def _resolve_workspace_owner_option(
     ws_root: Path,
     owner: str | None,
@@ -2164,12 +2188,13 @@ def cmd_run_daemon(
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
             ws_cfg = load_workspace_config(ws_root)
+            local_cfg = load_local_overrides(ws_root)
+            banner_role = _resolve_workspace_banner_role(ws_cfg, local_cfg, role)
             daemon = WorkspaceDaemon(ws_root, engine_factory=_build_engine)
         except ConfigError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=2)
             return
 
-        resolved_role = role if role is not None else ws_cfg.worker_role
         cycles = 0
         total_executed = 0
         last_errors: dict[str, str] = {}
@@ -2187,7 +2212,7 @@ def cmd_run_daemon(
                 owner_note = f", owner={resolved_owner}" if resolved_owner else ""
                 console.print(
                     f"[green]Workspace daemon started[/green] (workspace={ws_root.name}, "
-                    f"role={resolved_role.value}{owner_note}, "
+                    f"role={banner_role.value}{owner_note}, "
                     f"max_concurrent_runs={ws_cfg.max_concurrent_runs}, interval={interval}s)"
                 )
                 sys.stdout.flush()
@@ -2212,7 +2237,7 @@ def cmd_run_daemon(
             while not stop_requested:
                 try:
                     tick_result = daemon.tick(
-                        worker_role=resolved_role,
+                        worker_role=role,
                         owner_filter=resolved_owner,
                         reconcile=False,
                         start_index=cycles,
