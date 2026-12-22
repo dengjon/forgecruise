@@ -188,6 +188,11 @@ export interface components {
             count: number;
             /** Sample Reason */
             sample_reason: string;
+            /**
+             * Sample Title
+             * @default
+             */
+            sample_title: string;
         };
         /**
          * FindingDisposition
@@ -798,6 +803,8 @@ export interface components {
             /** Latest Run Id */
             latest_run_id?: string | null;
             latest_run_phase?: components["schemas"]["RunPhase"] | null;
+            /** Latest Run Started At */
+            latest_run_started_at?: string | null;
             /** Max Coding Continuations */
             max_coding_continuations?: number | null;
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
@@ -819,6 +826,11 @@ export interface components {
             review_timeout_sec?: number | null;
             /** Reviewers */
             reviewers?: string[];
+            /**
+             * Runs Count
+             * @default 0
+             */
+            runs_count: number;
             /**
              * Slug
              * @default
@@ -847,6 +859,8 @@ export interface components {
             title: string;
             /** Unmet Dependencies */
             unmet_dependencies?: string[];
+            /** Updated At */
+            updated_at?: string | null;
             /** Verify Cmd */
             verify_cmd?: string | null;
             /**
@@ -898,6 +912,11 @@ export interface components {
             evidence: string;
             /** Id */
             id: string;
+            /**
+             * Resolved
+             * @default false
+             */
+            resolved: boolean;
             severity: components["schemas"]["SuggestionSeverity"];
             /** Title */
             title: string;
@@ -918,6 +937,11 @@ export interface components {
              * @default 0
              */
             aborted_runs: number;
+            /**
+             * Active Runs
+             * @default 0
+             */
+            active_runs: number;
             autofix_latency?: components["schemas"]["StageLatencyStats"];
             /**
              * Avg Autofix Rounds
@@ -1178,6 +1202,10 @@ export interface operations {
                 spec_id?: string | null;
                 /** @description Optional Spec owner filter */
                 owner?: string | null;
+                /** @description Optional comma-separated RunPhase filter or 'live' alias for transient phases */
+                phase?: string | null;
+                /** @description Optional max runs returned (newest first) */
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -1248,6 +1276,10 @@ export interface operations {
                 owner?: string | null;
                 /** @description Optional target_branch or promote_from branch filter */
                 target_branch?: string | null;
+                /** @description Include full markdown body when true */
+                include_body?: boolean;
+                /** @description Include archived contracts when true */
+                include_archived?: boolean;
             };
             header?: never;
             path?: never;
