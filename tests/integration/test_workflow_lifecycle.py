@@ -791,3 +791,282 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
     assert detail is not None
     r0_files = {f.file_path for f in detail.findings if f.round_num == 0}
     assert r0_files == {"app/early_mod/a.py", "app/late_mod/z.py"}
+
+
+def test_solo_mode_skips_redundant_converge_review_and_verify(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    _create_branch(temp_repo, "feat/solo-fast")
+    engine, spec_store, runner = _build_engine(temp_repo, runtime_store)
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="solo-no-dup",
+        title="Solo mode avoids duplicate review and verify passes",
+        target_branch="feat/solo-fast",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert len(runner.review_calls) == 1
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    assert sum(1 for step in detail.steps if step.kind == StepKind.REVIEW) == 1
+    assert sum(1 for step in detail.steps if step.kind == StepKind.VERIFY) == 1
+
+
+def test_decoupled_runners_session_continuity_ade_hooks_and_stage_primitives(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import WorkerRole
+    from forgecruise.models import (
+        CodingRequest,
+        CodingResult,
+        Lesson,
+        LessonStatus,
+        ReviewFinding,
+        RunStage,
+    )
+    from forgecruise.review import ReadOnlyReviewViolationError
+
+    _create_branch(temp_repo, "feat/ade-hooks")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+
+    status_events: list[tuple[str, bool]] = []
+    attached_refs: list[tuple[str, str]] = []
+
+    class TrackingSandbox(GitWorktreeSandbox):
+        def report_worktree_status(
+            self,
+            worktree_path: Path,
+            *,
+            status: str,
+            comment: str = "",
+            needs_attention: bool = False,
+        ) -> None:
+            status_events.append((status, needs_attention))
+
+        def attach_worktree_reference(
+            self,
+            worktree_path: Path,
+            *,
+            url: str,
+            kind: str = "pull_request",
+        ) -> None:
+            attached_refs.append((kind, url))
+
+        def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+            return {
+                "ade_provider": "orca",
+                "ade_workspace_ref": f"repo::{worktree_path.name}",
+            }
+
+    coding_sessions: list[str | None] = []
+    review_calls_seen: list[ReviewRequest] = []
+
+    class SessionCodingRunner:
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            coding_sessions.append(request.session_ref)
+            target = request.worktree_path / "app" / "feature.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if request.round_num == 0:
+                target.write_text("VALUE = 1\n", encoding="utf-8")
+                return CodingResult(summary="Initial coding", session_ref="sess-coding-1")
+            target.write_text("VALUE = 2\n", encoding="utf-8")
+            return CodingResult(summary="Fixed coding", session_ref="sess-coding-1")
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            raise AssertionError("Primary coding runner must not be called for review")
+
+    class DedicatedReviewRunner:
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            raise AssertionError("Dedicated review runner must not be called for coding")
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_calls_seen.append(request)
+            assert not hasattr(request, "session_ref")
+            assert not hasattr(request, "lessons")
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+                return ReviewResult(
+                    summary="Confirmed blocker",
+                    verdicts=[
+                        FindingVerificationVerdict(
+                            finding_id=item.id,
+                            confirmed=True,
+                            rationale="VALUE is indeed 1.",
+                        )
+                        for item in request.prior_findings
+                    ],
+                )
+            if request.round_num == 0:
+                return ReviewResult(
+                    summary="Round 0 blocker",
+                    findings=[
+                        ReviewFinding(
+                            id=f"{request.run_id}-r0-f1",
+                            run_id=request.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.BLOCKER,
+                            category="correctness",
+                            file_path="app/feature.py",
+                            line=1,
+                            title="VALUE should be 2",
+                            detail="Update VALUE to 2.",
+                        )
+                    ],
+                )
+            return ReviewResult(summary="Review passed", findings=[])
+
+    lesson = Lesson(
+        id="LES-001",
+        title="Always set VALUE=2",
+        status=LessonStatus.ACTIVE,
+        cue="feature value",
+        guidance="Prefer VALUE=2.",
+    )
+    sandbox = TrackingSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=SessionCodingRunner(),
+        review_runner=DedicatedReviewRunner(),
+        host=host,
+        lesson_provider=lambda _spec: [lesson],
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="session-hooks",
+        title="Verify session continuity and ADE hooks",
+        target_branch="feat/ade-hooks",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # inspect_pending_work is side-effect-free and sees ready work for dispatch/all
+    pending_all = engine.inspect_pending_work(worker_role=WorkerRole.ALL)
+    assert len(pending_all) == 1
+    assert pending_all[0]["spec_id"] == spec.id
+    assert pending_all[0]["action"] == "dispatch"
+    assert runtime_store.list_runs() == []
+
+    runs = engine.tick(worker_role=WorkerRole.ALL)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert run.stage == RunStage.FULL
+    assert run.coding_session_ref == "sess-coding-1"
+    assert run.ade_provider == "orca"
+    assert run.ade_workspace_ref is not None and run.ade_workspace_ref.startswith("repo::")
+    assert coding_sessions == [None, "sess-coding-1"]
+    # Round 0 review + Round 0 skeptic verify + Round 1 delta review
+    assert len(review_calls_seen) == 3
+    assert [c.review_mode for c in review_calls_seen] == [
+        ReviewMode.FULL,
+        ReviewMode.SKEPTIC_VERIFY,
+        ReviewMode.DELTA_VERIFY,
+    ]
+    assert any(status == "in_progress" for status, _ in status_events)
+    assert any(status == "in_review" for status, _ in status_events)
+    assert any(status == "completed" for status, _ in status_events)
+    assert len(attached_refs) == 1 and attached_refs[0][0] == "pull_request"
+
+    # Reusable stage helpers on an external worktree + read-only worktree invariant
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="helper-check",
+        title="Test reusable stage helpers",
+        target_branch="feat/ade-hooks",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    wt_path, base_sha = sandbox.prepare_worktree(
+        spec2.id, f"fc/{spec2.id}-{spec2.slug}", "feat/ade-hooks"
+    )
+    try:
+        (wt_path / "app" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+        path_check = engine.check_worktree_paths(spec2, wt_path, base_sha=base_sha)
+        assert path_check.passed is True
+        assert "app/helper.py" in path_check.changed_files
+
+        verify_res = engine.verify_worktree(spec2, wt_path, verify_cmd="python3 -c 'print(1)'")
+        assert verify_res.succeeded is True
+
+        sandbox.commit_all(wt_path, "fix: helper")
+        clean_review = engine.review_worktree(
+            spec2,
+            wt_path,
+            base_sha=base_sha,
+            runner=MockRunner(),
+            review_mode=ReviewMode.FULL,
+        )
+        assert clean_review.passed is True
+
+        class MutatingReviewer:
+            def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+                raise AssertionError("not used")
+
+            def run_review(self, request: ReviewRequest) -> ReviewResult:
+                (request.worktree_path / "app" / "helper.py").write_text("MUTATED\n")
+                return ReviewResult(summary="mutated", findings=[])
+
+        try:
+            engine.review_worktree(spec2, wt_path, base_sha=base_sha, runner=MutatingReviewer())
+        except ReadOnlyReviewViolationError:
+            pass
+        else:
+            raise AssertionError("Expected ReadOnlyReviewViolationError")
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_promotion_specs_routed_only_to_converge_and_skipped_on_dispatch_nodes(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import WorkerRole
+
+    _create_branch(temp_repo, "feat/promo-routing")
+    engine, spec_store, _ = _build_engine(temp_repo, runtime_store)
+
+    member = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="member-one",
+        title="Member task on integration branch",
+        target_branch="feat/promo-routing",
+        base_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(member.id)
+    merged = engine.tick(worker_role=WorkerRole.ALL)
+    assert len(merged) == 1 and merged[0].phase == RunPhase.MERGED
+
+    promo = spec_store.create_promotion_spec(
+        promote_from="feat/promo-routing",
+        target_branch="main",
+        depends_on=[member.id],
+    )
+    spec_store.mark_ready(promo.id)
+
+    # Dispatch-only node MUST skip Promotion Spec
+    assert engine.inspect_pending_work(worker_role=WorkerRole.DISPATCH) == []
+    assert engine.tick(worker_role=WorkerRole.DISPATCH) == []
+
+    # Converge node picks up Promotion Spec and runs through protected-branch Gate #4
+    pending_conv = engine.inspect_pending_work(worker_role=WorkerRole.CONVERGE)
+    assert len(pending_conv) == 1
+    assert pending_conv[0]["spec_id"] == promo.id
+    assert pending_conv[0]["action"] == "promotion"
+
+    conv_runs = engine.tick(worker_role=WorkerRole.CONVERGE)
+    assert len(conv_runs) == 1
+    assert conv_runs[0].spec_id == promo.id
+    assert conv_runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert conv_runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL

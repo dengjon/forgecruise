@@ -32,9 +32,11 @@ from forgecruise.config import (
     ENV_OWNER,
     ConfigError,
     GitHubAppConfig,
+    HandoffMode,
     HostKind,
     ProjectConfig,
     RunnerKind,
+    WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
@@ -58,6 +60,7 @@ from forgecruise.config import (
     workspace_config_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import (
     FilesystemLessonStore,
@@ -301,6 +304,31 @@ def _build_engine(
             antigravity_model=review_policy.skeptic_verifier_antigravity_model,
         )
 
+    converge_runner: AgentRunner | None = None
+    if cfg.converge_runner is not None:
+        converge_runner = _build_runner(
+            cfg.converge_runner,
+            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
+        )
+    elif cfg.converge_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
+        converge_runner = _build_runner(
+            RunnerKind.ANTIGRAVITY,
+            antigravity_model=cfg.converge_antigravity_model,
+        )
+
+    handoff_channel: GitStateChannel | None = None
+    control_plane_syncer: ControlPlaneSyncer | None = None
+    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+        handoff_channel = GitStateChannel(
+            ctx.control_root,
+            handoff_branch=cfg.handoff_branch,
+            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        )
+        control_plane_syncer = ControlPlaneSyncer(
+            ctx.control_root,
+            specs_root=ctx.specs_root,
+        )
+
     host = _build_host(ctx, store, token_provider=token_provider)
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
@@ -314,6 +342,10 @@ def _build_engine(
         lesson_provider=injector.select_for_coding,
         cli_project_flag=ctx.cli_project_flag,
         skeptic_verifier_runner=skeptic_verifier_runner,
+        converge_runner=converge_runner,
+        handoff_channel=handoff_channel,
+        control_plane_syncer=control_plane_syncer,
+        project_id=ctx.project_id,
     )
 
 
@@ -1763,9 +1795,41 @@ def cmd_spec_approve(
 # ----------------------------------------------------------------------
 
 
+def _resolve_owner_filter_option(
+    ctx: WorkspaceContext,
+    owner: str | None,
+    *,
+    json_mode: bool,
+) -> str | None:
+    if owner is None:
+        return ctx.config.owner_filter
+    cleaned = owner.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower() == "me":
+        resolved = _resolve_current_owner(ctx)
+        if not resolved:
+            _fail(
+                f"Cannot resolve `--owner me`: set `{ENV_OWNER}` or `git config user.name`.",
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            raise AssertionError("unreachable")
+        return resolved
+    return cleaned
+
+
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Execution role override (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1775,17 +1839,26 @@ def cmd_run_once(
     ctx, spec_store, lesson_store = _load_workspace(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
+    effective_role = role if role is not None else ctx.config.worker_role
+    effective_owner = _resolve_owner_filter_option(ctx, owner, json_mode=json_mode)
     try:
         with RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
+            engine.sync_control_plane()
             recovered = engine.reconcile_interrupted_runs()
-            executed = engine.tick(spec_id=spec)
-    except (WorkspaceError, GitHostError) as exc:
+            executed = engine.tick(
+                spec_id=spec,
+                worker_role=effective_role,
+                owner_filter=effective_owner,
+            )
+    except (WorkspaceError, GitHostError, HandoffError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
     payload = {
         "ok": True,
+        "role": effective_role.value,
+        "owner_filter": effective_owner,
         "recovered_runs": [r.model_dump(mode="json") for r in recovered],
         "executed_runs": [r.model_dump(mode="json") for r in executed],
     }
@@ -1804,6 +1877,14 @@ def cmd_run_once(
 def cmd_run_daemon(
     interval: Annotated[float, typer.Option("--interval", min=0.2)] = 5.0,
     max_cycles: Annotated[int | None, typer.Option("--max-cycles", min=1)] = None,
+    role: Annotated[
+        WorkerRole | None,
+        typer.Option("--role", help="Execution role override (all, dispatch, converge)."),
+    ] = None,
+    owner: Annotated[
+        str | None,
+        typer.Option("--owner", help="Filter specs by owner handle (or 'me')."),
+    ] = None,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -1814,6 +1895,8 @@ def cmd_run_daemon(
         path, project=project, repo_override=repo, json_mode=json_mode
     )
     cfg = ctx.config
+    effective_role = role if role is not None else cfg.worker_role
+    effective_owner = _resolve_owner_filter_option(ctx, owner, json_mode=json_mode)
     cycles = 0
     total_executed = 0
     stop_requested = False
@@ -1832,14 +1915,17 @@ def cmd_run_daemon(
         with RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             if not json_mode:
+                owner_note = f", owner={effective_owner}" if effective_owner else ""
                 console.print(
                     f"[green]Daemon started[/green] (project={cfg.project_name}, "
+                    f"role={effective_role.value}{owner_note}, "
                     f"runner={cfg.runner.value}, host={cfg.host.value}, interval={interval}s)"
                 )
                 sys.stdout.flush()
             try:
                 if ctx.is_managed_checkout:
                     repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                engine.sync_control_plane()
                 recovered = engine.reconcile_interrupted_runs()
                 if recovered and not json_mode:
                     console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
@@ -1854,7 +1940,10 @@ def cmd_run_daemon(
                 try:
                     if ctx.is_managed_checkout:
                         repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                    runs = engine.tick()
+                    runs = engine.tick(
+                        worker_role=effective_role,
+                        owner_filter=effective_owner,
+                    )
                     total_executed += len(runs)
                     if not json_mode:
                         for run in runs:
@@ -1882,7 +1971,15 @@ def cmd_run_daemon(
         signal.signal(signal.SIGINT, prev_sigint)
 
     if json_mode:
-        _emit_json({"ok": True, "cycles": cycles, "executed_runs": total_executed})
+        _emit_json(
+            {
+                "ok": True,
+                "role": effective_role.value,
+                "owner_filter": effective_owner,
+                "cycles": cycles,
+                "executed_runs": total_executed,
+            }
+        )
     else:
         console.print(f"[green]Daemon stopped[/green] after {cycles} cycle(s).")
 

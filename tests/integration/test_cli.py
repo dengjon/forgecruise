@@ -770,3 +770,163 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         assert agy_engine.runner.model == "Gemini Neon (High)"
         assert isinstance(agy_engine.skeptic_verifier_runner, AntigravityRunner)
         assert agy_engine.skeptic_verifier_runner.model == "Gemini Neon (Low)"
+
+
+def test_cli_run_once_and_daemon_role_owner_flags_and_converge_wiring(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    import subprocess
+
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import HandoffMode, WorkerRole, resolve_workspace
+    from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "cli-role-owner-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="role-demo",
+            default_branch="main",
+            protected_branches=["main"],
+            runner=RunnerKind.MOCK,
+            converge_runner=RunnerKind.CODEX,
+            handoff_mode=HandoffMode.GIT_STATE,
+            host=HostKind.LOCAL,
+            default_verify_cmd="python3 -c 'print(1)'",
+        ),
+    )
+
+    # 1. Verify _build_engine wires converge_runner, handoff_channel, and control_plane_syncer
+    ctx = resolve_workspace(repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.converge_runner, CodexRunner)
+        assert isinstance(engine.handoff_channel, GitStateChannel)
+        assert isinstance(engine.control_plane_syncer, ControlPlaneSyncer)
+
+    # 2. Create two specs owned by alice and bob on an unprotected feature branch
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/cli-roles"],
+        cwd=repo,
+        check=True,
+    )
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="role-demo",
+            default_branch="main",
+            protected_branches=["main"],
+            runner=RunnerKind.MOCK,
+            handoff_mode=HandoffMode.NONE,
+            host=HostKind.LOCAL,
+            default_verify_cmd="python3 -c 'print(1)'",
+        ),
+    )
+
+    res_alice = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "alice-cli",
+            "--title",
+            "Alice CLI task",
+            "--target-branch",
+            "feat/cli-roles",
+            "--owner",
+            "alice",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert res_alice.exit_code == 0, res_alice.stdout
+    alice_id = json.loads(res_alice.stdout)["id"]
+
+    res_bob = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "bob-cli",
+            "--title",
+            "Bob CLI task",
+            "--target-branch",
+            "feat/cli-roles",
+            "--owner",
+            "bob",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert res_bob.exit_code == 0, res_bob.stdout
+    bob_id = json.loads(res_bob.stdout)["id"]
+
+    for sid in (alice_id, bob_id):
+        r = cli_runner.invoke(app, ["spec", "ready", sid, "--path", str(repo), "--json"])
+        assert r.exit_code == 0, r.stdout
+
+    # 3. `run once --role dispatch --owner me` (FORGECRUISE_OWNER=alice) runs ONLY alice's spec
+    run_once = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "once",
+            "--role",
+            WorkerRole.DISPATCH.value,
+            "--owner",
+            "me",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+        env={"FORGECRUISE_OWNER": "alice"},
+    )
+    assert run_once.exit_code == 0, run_once.stdout
+    once_payload = json.loads(run_once.stdout)
+    assert once_payload["ok"] is True
+    assert once_payload["role"] == "dispatch"
+    assert once_payload["owner_filter"] == "alice"
+    assert [r["spec_id"] for r in once_payload["executed_runs"]] == [alice_id]
+    assert once_payload["executed_runs"][0]["stage"] == "dispatch"
+
+    # 4. `run daemon --role converge --owner alice --max-cycles 1` converges alice's PR cleanly
+    run_daemon = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--role",
+            WorkerRole.CONVERGE.value,
+            "--owner",
+            "alice",
+            "--interval",
+            "0.2",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert run_daemon.exit_code == 0, run_daemon.stdout
+    daemon_payload = json.loads(run_daemon.stdout)
+    assert daemon_payload["ok"] is True
+    assert daemon_payload["role"] == "converge"
+    assert daemon_payload["owner_filter"] == "alice"
+    assert daemon_payload["executed_runs"] == 1
+
+    # Bob's spec remains untouched in ready status
+    bob_show = cli_runner.invoke(app, ["spec", "show", bob_id, "--path", str(repo), "--json"])
+    assert bob_show.exit_code == 0
+    assert json.loads(bob_show.stdout)["status"] == "ready"
