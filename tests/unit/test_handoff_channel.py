@@ -12,6 +12,7 @@ from forgecruise.handoff import (
     ClaimConflictError,
     ControlPlaneSyncer,
     GitStateChannel,
+    HandoffError,
     handoff_worktree_path,
 )
 from forgecruise.models import (
@@ -558,3 +559,285 @@ def test_build_spec_views_remote_handoff_projection_and_local_precedence(tmp_pat
 
         # Archived spec stays MERGED despite stale envelope
         assert views[s_archived.id].status == SpecStatus.MERGED
+
+
+def test_same_second_claim_race_prevents_silent_claim_theft(tmp_path: Path) -> None:
+    """Two hosts racing to claim an existing NEEDS_HUMAN envelope within the same second
+    must never trigger a clean 3-way merge that lets host-b steal host-a's active claim."""
+    _bare, clones = _init_bare_remote_with_clones(
+        tmp_path, clone_names=("host-a", "host-b", "observer")
+    )
+    ch_a = GitStateChannel(clones["host-a"])
+    ch_b = GitStateChannel(clones["host-b"])
+
+    # Seed existing NEEDS_HUMAN envelope owned by laptop-a
+    ch_a.publish_envelope(
+        _sample_envelope(
+            "FEAT-020",
+            executor_host="laptop-a",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason="previous failure",
+            updated_at="2026-12-22T12:00:00Z",
+        )
+    )
+    assert ch_b.pull() is True
+
+    same_ts = "2026-12-22T12:00:01Z"
+    claim_a = _sample_envelope(
+        "FEAT-020",
+        executor_host="laptop-a",
+        stage=HandoffStage.DISPATCH,
+        state=HandoffState.CLAIMING,
+        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        reason="previous failure",
+        updated_at=same_ts,
+    )
+    claim_b = _sample_envelope(
+        "FEAT-020",
+        executor_host="laptop-b",
+        stage=HandoffStage.DISPATCH,
+        state=HandoffState.CLAIMING,
+        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        reason="previous failure",
+        updated_at=same_ts,
+    )
+
+    orig_push_b = ch_b._push_once
+    raced = {"done": False}
+
+    def _race_same_second() -> subprocess.CompletedProcess[str]:
+        if not raced["done"]:
+            raced["done"] = True
+            # laptop-a pushes first (modifies only state + updated_at relative to base)
+            ch_a.claim_spec(claim_a)
+        return orig_push_b()
+
+    ch_b._push_once = _race_same_second  # type: ignore[method-assign]
+    with pytest.raises(ClaimConflictError) as exc_info:
+        ch_b.claim_spec(claim_b)
+    assert exc_info.value.spec_id == "FEAT-020"
+    assert exc_info.value.owner_host == "laptop-a"
+
+    # Remote must preserve laptop-a's active claim cleanly
+    observer = GitStateChannel(clones["observer"])
+    assert observer.pull() is True
+    remote_env = observer.get_envelope("forgecruise", "FEAT-020")
+    assert remote_env is not None
+    assert remote_env.executor_host == "laptop-a"
+    assert remote_env.state == HandoffState.CLAIMING
+
+
+def test_claim_race_re_evaluates_claimable_remote_transition(tmp_path: Path) -> None:
+    """When remote concurrently transitions an envelope to a claimable state (e.g.
+    READY_FOR_CONVERGE for a CONVERGE claim), claim_spec must re-evaluate `_can_claim_over`
+    and commit cleanly instead of misclassifying as ClaimConflictError."""
+    _bare, clones = _init_bare_remote_with_clones(
+        tmp_path, clone_names=("laptop", "shared", "observer")
+    )
+    ch_laptop = GitStateChannel(clones["laptop"])
+    ch_shared = GitStateChannel(clones["shared"])
+
+    # Seed an expired envelope so shared's initial pre-commit check passes
+    ch_laptop.publish_envelope(
+        _sample_envelope(
+            "FEAT-021",
+            executor_host="laptop-a",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.RUNNING,
+            updated_at="2020-01-01T00:00:00Z",
+        )
+    )
+    assert ch_shared.pull() is True
+
+    orig_push_shared = ch_shared._push_once
+    raced = {"done": False}
+
+    def _laptop_publishes_handoff_first() -> subprocess.CompletedProcess[str]:
+        if not raced["done"]:
+            raced["done"] = True
+            ch_laptop.publish_envelope(
+                _sample_envelope(
+                    "FEAT-021",
+                    executor_host="laptop-a",
+                    stage=HandoffStage.HANDOFF,
+                    state=HandoffState.READY_FOR_CONVERGE,
+                    pr_number=77,
+                    updated_at="2026-12-22T12:05:00Z",
+                )
+            )
+        return orig_push_shared()
+
+    ch_shared._push_once = _laptop_publishes_handoff_first  # type: ignore[method-assign]
+    converge_claim = _sample_envelope(
+        "FEAT-021",
+        executor_host="shared-host",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.CONVERGING,
+        pr_number=77,
+        updated_at="2026-12-22T12:05:01Z",
+    )
+    claimed = ch_shared.claim_spec(converge_claim)
+    assert claimed.executor_host == "shared-host"
+    assert claimed.stage == HandoffStage.CONVERGE
+
+    observer = GitStateChannel(clones["observer"])
+    observer.pull()
+    remote_env = observer.get_envelope("forgecruise", "FEAT-021")
+    assert remote_env == converge_claim
+
+
+def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
+    tmp_path: Path,
+) -> None:
+    """Non-overlapping JSON field edits in publish_envelope must never 3-way merge into
+    a hybrid JSON or bypass host ownership."""
+    _bare, clones = _init_bare_remote_with_clones(
+        tmp_path, clone_names=("host-a", "host-b", "observer")
+    )
+    ch_a = GitStateChannel(clones["host-a"])
+    ch_b = GitStateChannel(clones["host-b"])
+    observer = GitStateChannel(clones["observer"])
+
+    base_ts = "2026-12-22T12:10:00Z"
+    base_env = _sample_envelope(
+        "FEAT-022",
+        executor_host="laptop-a",
+        stage=HandoffStage.DISPATCH,
+        state=HandoffState.RUNNING,
+        pr_number=None,
+        updated_at=base_ts,
+    )
+    ch_a.claim_spec(base_env)
+    assert ch_b.pull() is True
+
+    # 1. Cross-host non-overlapping edit: host-b takes over (edits executor_host on line 9)
+    # while host-a publishes a non-overlapping field change (coding_ms on line 5).
+    orig_push_a = ch_a._push_once
+    raced_cross = {"done": False}
+
+    def _host_b_takes_over_first() -> subprocess.CompletedProcess[str]:
+        if not raced_cross["done"]:
+            raced_cross["done"] = True
+            ch_b.publish_envelope(
+                base_env.model_copy(update={"executor_host": "laptop-b", "updated_at": base_ts})
+            )
+        return orig_push_a()
+
+    ch_a._push_once = _host_b_takes_over_first  # type: ignore[method-assign]
+    with pytest.raises(ClaimConflictError) as cross_exc:
+        ch_a.publish_envelope(base_env.model_copy(update={"coding_ms": 5000}))
+    assert cross_exc.value.spec_id == "FEAT-022"
+    assert cross_exc.value.owner_host == "laptop-b"
+
+    observer.pull()
+    after_cross = observer.get_envelope("forgecruise", "FEAT-022")
+    assert after_cross is not None
+    assert after_cross.executor_host == "laptop-b"
+    assert after_cross.coding_ms == 0
+
+    # 2. Same-host non-overlapping edit: host-b publishes coding_ms=9000 (pr_number=None)
+    # while another writer for laptop-b concurrently pushes pr_number=42.
+    # Remote must match the returned envelope verbatim, never a hybrid merge.
+    ch_a._push_once = orig_push_a  # type: ignore[method-assign]
+    assert ch_a.pull() is True
+    assert ch_b.pull() is True
+
+    orig_push_b = ch_b._push_once
+    raced_same = {"done": False}
+
+    def _same_host_pr_update_first() -> subprocess.CompletedProcess[str]:
+        if not raced_same["done"]:
+            raced_same["done"] = True
+            ch_a.publish_envelope(
+                after_cross.model_copy(
+                    update={"pr_number": 42, "pr_url": "https://example.invalid/pr/42"}
+                )
+            )
+        return orig_push_b()
+
+    ch_b._push_once = _same_host_pr_update_first  # type: ignore[method-assign]
+    desired = after_cross.model_copy(update={"coding_ms": 9000, "pr_number": None, "pr_url": None})
+    returned = ch_b.publish_envelope(desired)
+    assert returned == desired
+
+    observer.pull()
+    after_same = observer.get_envelope("forgecruise", "FEAT-022")
+    assert after_same == desired
+    assert after_same.coding_ms == 9000
+    assert after_same.pr_number is None
+
+
+def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path) -> None:
+    """An unrelated rebase conflict on another file must raise HandoffError rather than
+    misclassifying as ClaimConflictError just because the target envelope already exists."""
+    _bare, clones = _init_bare_remote_with_clones(tmp_path, clone_names=("host-a", "host-b"))
+    ch_a = GitStateChannel(clones["host-a"])
+    ch_b = GitStateChannel(clones["host-b"])
+
+    # Seed an existing claimable envelope (NEEDS_HUMAN) for FEAT-023 and a peer envelope OTHER-001
+    ch_a.publish_envelope(
+        _sample_envelope(
+            "FEAT-023",
+            executor_host="laptop-a",
+            state=HandoffState.NEEDS_HUMAN,
+            updated_at="2026-12-22T12:00:00Z",
+        )
+    )
+    ch_a.publish_envelope(
+        _sample_envelope(
+            "OTHER-001",
+            executor_host="laptop-a",
+            state=HandoffState.RUNNING,
+            reason="base",
+            updated_at="2026-12-22T12:00:00Z",
+        )
+    )
+    assert ch_b.pull() is True
+
+    # Create a local unpushed commit on host-b touching ONLY OTHER-001
+    other_rel = ch_b.envelope_rel_path("forgecruise", "OTHER-001")
+    ch_b._write_and_commit_envelope(
+        other_rel,
+        _sample_envelope(
+            "OTHER-001",
+            executor_host="laptop-b",
+            state=HandoffState.RUNNING,
+            reason="local-diverged",
+            updated_at="2026-12-22T12:01:00Z",
+        ),
+        "local unpushed edit on OTHER-001",
+    )
+
+    # During host-b's claim of FEAT-023, host-a pushes a conflicting edit to OTHER-001 ONLY
+    orig_push_b = ch_b._push_once
+    raced = {"done": False}
+
+    def _conflict_on_other_file() -> subprocess.CompletedProcess[str]:
+        if not raced["done"]:
+            raced["done"] = True
+            ch_a.publish_envelope(
+                _sample_envelope(
+                    "OTHER-001",
+                    executor_host="laptop-a",
+                    state=HandoffState.RUNNING,
+                    reason="remote-diverged",
+                    updated_at="2026-12-22T12:02:00Z",
+                )
+            )
+        return orig_push_b()
+
+    ch_b._push_once = _conflict_on_other_file  # type: ignore[method-assign]
+    with pytest.raises(HandoffError) as exc_info:
+        ch_b.claim_spec(
+            _sample_envelope(
+                "FEAT-023",
+                executor_host="laptop-b",
+                state=HandoffState.CLAIMING,
+                updated_at="2026-12-22T12:03:00Z",
+            )
+        )
+    assert not isinstance(exc_info.value, ClaimConflictError)
+    assert "Rebase failed while claiming FEAT-023" in str(exc_info.value)
+    assert _git(ch_b.worktree_path, "status", "--porcelain").stdout.strip() == ""

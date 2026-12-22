@@ -173,6 +173,21 @@ def _can_claim_over(
     return bool(allow_same_host_reclaim and existing.executor_host == incoming.executor_host)
 
 
+def _can_publish_over(
+    existing: HandoffEnvelope | None,
+    incoming: HandoffEnvelope,
+) -> bool:
+    """Return True if `incoming` is permitted to overwrite a concurrently updated `existing`."""
+    if existing is None:
+        return True
+    if existing.executor_host == incoming.executor_host:
+        return True
+    return existing.state == HandoffState.READY_FOR_CONVERGE and incoming.stage in {
+        HandoffStage.CONVERGE,
+        HandoffStage.DONE,
+    }
+
+
 def _render_envelope_json(envelope: HandoffEnvelope) -> str:
     payload = envelope.model_dump(mode="json")
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -619,6 +634,104 @@ class GitStateChannel:
                 check=True,
             )
 
+    def _head_sha(self) -> str:
+        return self._run_git(
+            ["rev-parse", "HEAD"],
+            cwd=self.worktree_path,
+            check=True,
+        ).stdout.strip()
+
+    def _rev_parse(self, ref: str) -> str:
+        return self._run_git(
+            ["rev-parse", ref],
+            cwd=self.worktree_path,
+            check=True,
+        ).stdout.strip()
+
+    def _path_changed_between(self, from_sha: str, to_sha: str, rel_posix: str) -> bool:
+        proc = self._run_git(
+            ["diff", "--quiet", from_sha, to_sha, "--", rel_posix],
+            cwd=self.worktree_path,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return False
+        if proc.returncode == 1:
+            return True
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise HandoffError(
+            f"Failed to compare {rel_posix} between {from_sha[:8]} and {to_sha[:8]}: {detail}"
+        )
+
+    def _remote_modified_path(self, base_sha: str, remote_sha: str, rel_posix: str) -> bool:
+        """Return True if `remote_sha` modified `rel_posix` relative to `base_sha` or merge-base."""
+        if self._path_changed_between(base_sha, remote_sha, rel_posix):
+            return True
+        mb_proc = self._run_git(
+            ["merge-base", base_sha, remote_sha],
+            cwd=self.worktree_path,
+            check=False,
+        )
+        if mb_proc.returncode != 0:
+            return True
+        mb_sha = mb_proc.stdout.strip()
+        if mb_sha and mb_sha != base_sha:
+            return self._path_changed_between(mb_sha, remote_sha, rel_posix)
+        return False
+
+    def _resolve_claim_remote_change(
+        self,
+        *,
+        rel_path: Path,
+        envelope: HandoffEnvelope,
+        commit_msg: str,
+        stale_after_sec: int,
+        allow_same_host_reclaim: bool,
+    ) -> str:
+        """Reset to `remote_ref`, re-evaluate `_can_claim_over`, and re-commit or raise."""
+        self._reset_worktree_to_remote()
+        new_base_sha = self._head_sha()
+        remote_existing = self._read_worktree_envelope(rel_path)
+        if not _can_claim_over(
+            remote_existing,
+            envelope,
+            stale_after_sec=stale_after_sec,
+            allow_same_host_reclaim=allow_same_host_reclaim,
+        ):
+            winner_host = (
+                remote_existing.executor_host if remote_existing is not None else "unknown"
+            )
+            raise ClaimConflictError(
+                f"Concurrent claim conflict for {envelope.spec_id}; "
+                f"already owned by {winner_host!r}",
+                spec_id=envelope.spec_id,
+                existing_envelope=remote_existing,
+            )
+        self._write_and_commit_envelope(rel_path, envelope, commit_msg)
+        return new_base_sha
+
+    def _resolve_publish_remote_change(
+        self,
+        *,
+        rel_path: Path,
+        envelope: HandoffEnvelope,
+        commit_msg: str,
+    ) -> str:
+        """Reset to `remote_ref`, check ownership/takeover rules, and re-commit or raise."""
+        self._reset_worktree_to_remote()
+        new_base_sha = self._head_sha()
+        remote_existing = self._read_worktree_envelope(rel_path)
+        if _can_publish_over(remote_existing, envelope):
+            self._write_and_commit_envelope(rel_path, envelope, commit_msg)
+            return new_base_sha
+        assert remote_existing is not None
+        raise ClaimConflictError(
+            f"Concurrent publish conflict for {envelope.spec_id}; "
+            f"owned by {remote_existing.executor_host!r}",
+            spec_id=envelope.spec_id,
+            existing_envelope=remote_existing,
+        )
+
     def claim_spec(
         self,
         envelope: HandoffEnvelope,
@@ -650,6 +763,7 @@ class GitStateChannel:
                     existing_envelope=existing,
                 )
 
+            base_sha = self._head_sha()
             commit_msg = (
                 f"fc(state): claim {envelope.spec_id} by {envelope.executor_host} "
                 f"({envelope.stage.value}/{envelope.state.value})"
@@ -679,43 +793,39 @@ class GitStateChannel:
                         f"{self.remote_name}/{self.handoff_branch}: {last_error}"
                     )
 
+                remote_ref = self._remote_ref()
+                remote_sha = self._rev_parse(remote_ref)
+                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                    base_sha = self._resolve_claim_remote_change(
+                        rel_path=rel_path,
+                        envelope=envelope,
+                        commit_msg=commit_msg,
+                        stale_after_sec=stale_after_sec,
+                        allow_same_host_reclaim=allow_same_host_reclaim,
+                    )
+                    continue
+
                 rebase_proc = self._run_git(
-                    ["rebase", self._remote_ref()],
+                    ["rebase", remote_ref],
                     cwd=self.worktree_path,
                     check=False,
                 )
                 if rebase_proc.returncode == 0:
-                    current = self._read_worktree_envelope(rel_path)
-                    if current is None or current.executor_host != envelope.executor_host:
-                        self._reset_worktree_to_remote()
-                        winner = self._read_worktree_envelope(rel_path)
-                        raise ClaimConflictError(
-                            f"Spec {envelope.spec_id} claim lost to concurrent writer",
-                            spec_id=envelope.spec_id,
-                            existing_envelope=winner,
-                        )
+                    base_sha = remote_sha
                     continue
 
                 conflicts = self._conflicted_files()
-                self._reset_worktree_to_remote()
-                winner = self._read_worktree_envelope(rel_path)
-
-                if rel_posix in conflicts or winner is not None:
-                    if (
-                        allow_same_host_reclaim
-                        and winner is not None
-                        and winner.executor_host == envelope.executor_host
-                    ):
-                        self._write_and_commit_envelope(rel_path, envelope, commit_msg)
-                        continue
-                    winner_host = winner.executor_host if winner is not None else "unknown"
-                    raise ClaimConflictError(
-                        f"Concurrent claim conflict for {envelope.spec_id}; "
-                        f"already owned by {winner_host!r}",
-                        spec_id=envelope.spec_id,
-                        existing_envelope=winner,
+                if rel_posix in conflicts:
+                    base_sha = self._resolve_claim_remote_change(
+                        rel_path=rel_path,
+                        envelope=envelope,
+                        commit_msg=commit_msg,
+                        stale_after_sec=stale_after_sec,
+                        allow_same_host_reclaim=allow_same_host_reclaim,
                     )
+                    continue
 
+                self._reset_worktree_to_remote()
                 detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
                 raise HandoffError(f"Rebase failed while claiming {envelope.spec_id}: {detail}")
 
@@ -735,6 +845,7 @@ class GitStateChannel:
 
             rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
             rel_posix = rel_path.as_posix()
+            base_sha = self._head_sha()
             commit_msg = (
                 f"fc(state): {envelope.spec_id} -> {envelope.stage.value}/{envelope.state.value} "
                 f"({envelope.executor_host})"
@@ -763,38 +874,35 @@ class GitStateChannel:
                         f"Failed to push envelope for {envelope.spec_id}: {last_error}"
                     )
 
+                remote_ref = self._remote_ref()
+                remote_sha = self._rev_parse(remote_ref)
+                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                    base_sha = self._resolve_publish_remote_change(
+                        rel_path=rel_path,
+                        envelope=envelope,
+                        commit_msg=commit_msg,
+                    )
+                    continue
+
                 rebase_proc = self._run_git(
-                    ["rebase", self._remote_ref()],
+                    ["rebase", remote_ref],
                     cwd=self.worktree_path,
                     check=False,
                 )
                 if rebase_proc.returncode == 0:
+                    base_sha = remote_sha
                     continue
 
                 conflicts = self._conflicted_files()
-                self._reset_worktree_to_remote()
-                remote_existing = self._read_worktree_envelope(rel_path)
-
                 if rel_posix in conflicts:
-                    same_host = (
-                        remote_existing is not None
-                        and remote_existing.executor_host == envelope.executor_host
+                    base_sha = self._resolve_publish_remote_change(
+                        rel_path=rel_path,
+                        envelope=envelope,
+                        commit_msg=commit_msg,
                     )
-                    converge_takeover = (
-                        remote_existing is not None
-                        and remote_existing.state == HandoffState.READY_FOR_CONVERGE
-                        and envelope.stage in {HandoffStage.CONVERGE, HandoffStage.DONE}
-                    )
-                    if remote_existing is None or same_host or converge_takeover:
-                        self._write_and_commit_envelope(rel_path, envelope, commit_msg)
-                        continue
-                    raise ClaimConflictError(
-                        f"Concurrent publish conflict for {envelope.spec_id}; "
-                        f"owned by {remote_existing.executor_host!r}",
-                        spec_id=envelope.spec_id,
-                        existing_envelope=remote_existing,
-                    )
+                    continue
 
+                self._reset_worktree_to_remote()
                 detail = rebase_proc.stderr.strip() or rebase_proc.stdout.strip() or last_error
                 raise HandoffError(f"Rebase failed while publishing {envelope.spec_id}: {detail}")
 
@@ -819,6 +927,7 @@ class GitStateChannel:
             if not abs_path.exists():
                 return False
 
+            base_sha = self._head_sha()
             commit_msg = f"fc(state): clear {clean_spec}"
             committed = self._commit_rel_path(rel_path, commit_msg, removed=True)
             if not committed:
@@ -846,17 +955,29 @@ class GitStateChannel:
                         f"Failed to push envelope clear for {clean_spec}: {last_error}"
                     )
 
+                remote_ref = self._remote_ref()
+                remote_sha = self._rev_parse(remote_ref)
+                if self._remote_modified_path(base_sha, remote_sha, rel_posix):
+                    self._reset_worktree_to_remote()
+                    base_sha = self._head_sha()
+                    if not abs_path.exists():
+                        return True
+                    self._commit_rel_path(rel_path, commit_msg, removed=True)
+                    continue
+
                 rebase_proc = self._run_git(
-                    ["rebase", self._remote_ref()],
+                    ["rebase", remote_ref],
                     cwd=self.worktree_path,
                     check=False,
                 )
                 if rebase_proc.returncode == 0:
+                    base_sha = remote_sha
                     continue
 
                 conflicts = self._conflicted_files()
                 self._reset_worktree_to_remote()
                 if rel_posix in conflicts:
+                    base_sha = self._head_sha()
                     if not abs_path.exists():
                         return True
                     self._commit_rel_path(rel_path, commit_msg, removed=True)
