@@ -2,7 +2,7 @@ import {
   Activity,
   FolderGit2,
   GitBranch,
-  Kanban,
+  Layers,
   Moon,
   PlayCircle,
   RefreshCw,
@@ -20,16 +20,24 @@ import {
   type SpecView,
 } from "./api/client";
 import { SpecDrawer } from "./components/SpecDrawer";
-import { BoardView } from "./views/BoardView";
+import { isActivePipelineSpec } from "./utils/specPartitions";
+import {
+  readUrlState,
+  writeUrlState,
+  type ConsoleTab,
+  type SpecPartition,
+  type SpecsViewMode,
+} from "./utils/urlState";
 import { HarnessView } from "./views/HarnessView";
 import { RunsView } from "./views/RunsView";
+import { SpecsView } from "./views/SpecsView";
 
-type ActiveTab = "board" | "runs" | "harness";
 type ThemeMode = "light" | "dark";
 
 const OWNER_STORAGE_KEY = "fc-owner-handle";
 const OWNER_ALL = "__all__";
 const OWNER_MINE = "__mine__";
+const SSE_DEBOUNCE_MS = 300;
 
 interface SpecSelection {
   id: string;
@@ -39,6 +47,13 @@ interface SpecSelection {
 interface RunSelection {
   id: string;
   projectId?: string | null;
+}
+
+interface RefreshScope {
+  overview: boolean;
+  specs: boolean;
+  runs: boolean;
+  harness: boolean;
 }
 
 function readInitialTheme(): ThemeMode {
@@ -57,24 +72,33 @@ function readSavedMyOwner(): string {
   }
 }
 
-function readInitialUrlFilters(): { project: string; ownerMode: string } {
-  if (typeof window === "undefined") {
-    return { project: "", ownerMode: OWNER_ALL };
-  }
-  const params = new URLSearchParams(window.location.search);
-  const project = params.get("project")?.trim() ?? "";
-  const rawOwner = params.get("owner")?.trim() ?? "";
-  if (!rawOwner) {
-    return { project, ownerMode: OWNER_ALL };
-  }
+function resolveInitialOwnerMode(rawOwner: string): string {
+  if (!rawOwner) return OWNER_ALL;
   const savedMine = readSavedMyOwner();
   if (
     rawOwner.toLowerCase() === "me" ||
     (savedMine && rawOwner.toLowerCase() === savedMine.toLowerCase())
   ) {
-    return { project, ownerMode: OWNER_MINE };
+    return OWNER_MINE;
   }
-  return { project, ownerMode: rawOwner };
+  return rawOwner;
+}
+
+function scopeForEventType(eventType: string): RefreshScope {
+  const normalized = eventType.trim().toLowerCase();
+  if (normalized.startsWith("run.")) {
+    return { overview: true, specs: true, runs: true, harness: false };
+  }
+  if (normalized === "lesson.updated" || normalized.startsWith("lesson.")) {
+    return { overview: false, specs: false, runs: false, harness: true };
+  }
+  if (normalized.startsWith("spec.")) {
+    return { overview: true, specs: true, runs: false, harness: false };
+  }
+  if (normalized.startsWith("pr.") || normalized.startsWith("handoff.")) {
+    return { overview: true, specs: true, runs: true, harness: false };
+  }
+  return { overview: true, specs: true, runs: true, harness: true };
 }
 
 function BrandMark() {
@@ -110,21 +134,40 @@ function BrandMark() {
 }
 
 export function App() {
-  const initialFilters = useMemo(() => readInitialUrlFilters(), []);
-  const [tab, setTab] = useState<ActiveTab>("board");
+  const initialUrl = useMemo(() => readUrlState(), []);
+
+  const [tab, setTab] = useState<ConsoleTab>(initialUrl.tab);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [selectedProject, setSelectedProject] = useState<string>(initialFilters.project);
-  const [ownerMode, setOwnerMode] = useState<string>(initialFilters.ownerMode);
+  const [selectedProject, setSelectedProject] = useState<string>(initialUrl.project);
+  const [ownerMode, setOwnerMode] = useState<string>(() =>
+    resolveInitialOwnerMode(initialUrl.owner),
+  );
   const [myOwnerHandle, setMyOwnerHandle] = useState<string>(readSavedMyOwner);
   const [discoveredOwners, setDiscoveredOwners] = useState<string[]>([]);
+
+  // Specs workbench URL-synced state
+  const [partition, setPartition] = useState<SpecPartition>(initialUrl.partition);
+  const [viewMode, setViewMode] = useState<SpecsViewMode>(initialUrl.view);
+  const [statusFilter, setStatusFilter] = useState<string>(initialUrl.status);
+  const [branchFilter, setBranchFilter] = useState<string>(initialUrl.branch);
+  const [kindFilter, setKindFilter] = useState<string>(initialUrl.kind);
+  const [searchQuery, setSearchQuery] = useState<string>(initialUrl.q);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [specs, setSpecs] = useState<SpecView[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [harness, setHarness] = useState<HarnessSnapshot | null>(null);
-  const [drawerSpec, setDrawerSpec] = useState<SpecSelection | null>(null);
-  const [selectedRun, setSelectedRun] = useState<RunSelection | null>(null);
+  const [drawerSpec, setDrawerSpec] = useState<SpecSelection | null>(() =>
+    initialUrl.spec
+      ? { id: initialUrl.spec, projectId: initialUrl.project || null }
+      : null,
+  );
+  const [selectedRun, setSelectedRun] = useState<RunSelection | null>(() =>
+    initialUrl.run
+      ? { id: initialUrl.run, projectId: initialUrl.project || null }
+      : null,
+  );
   const [error, setError] = useState<string | null>(null);
 
   const effectiveOwner = useMemo(() => {
@@ -166,42 +209,60 @@ export function App() {
     }
   }, [myOwnerHandle]);
 
-  // Sync active project & owner filters with URL query parameters (?project=...&owner=...)
+  // Synchronize console navigation & filter state bidirectionally with URL query parameters
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      const url = new URL(window.location.href);
-      if (selectedProject) {
-        url.searchParams.set("project", selectedProject);
-      } else {
-        url.searchParams.delete("project");
-      }
-      if (effectiveOwner) {
-        url.searchParams.set("owner", effectiveOwner);
-      } else {
-        url.searchParams.delete("owner");
-      }
-      const nextSearch = url.searchParams.toString();
-      const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ""}${url.hash}`;
-      window.history.replaceState(null, "", nextUrl);
-    } catch {
-      // Ignore history errors in restricted environments
-    }
-  }, [selectedProject, effectiveOwner]);
+    writeUrlState({
+      tab,
+      project: selectedProject,
+      owner: effectiveOwner,
+      partition,
+      view: partition === "active" ? viewMode : "table",
+      status: statusFilter,
+      branch: branchFilter,
+      kind: kindFilter,
+      q: searchQuery,
+      spec: drawerSpec?.id ?? "",
+      run: selectedRun?.id ?? "",
+    });
+  }, [
+    tab,
+    selectedProject,
+    effectiveOwner,
+    partition,
+    viewMode,
+    statusFilter,
+    branchFilter,
+    kindFilter,
+    searchQuery,
+    drawerSpec,
+    selectedRun,
+  ]);
 
-  const requestSeqRef = useRef(0);
+  const scopeEpochRef = useRef(0);
+
+  const mergeDiscoveredOwners = useCallback((loadedSpecs: SpecView[]) => {
+    setDiscoveredOwners((prev) => {
+      const merged = new Set(prev);
+      for (const item of loadedSpecs) {
+        if (item.owner && item.owner.trim()) {
+          merged.add(item.owner.trim());
+        }
+      }
+      return Array.from(merged).sort((a, b) => a.localeCompare(b));
+    });
+  }, []);
 
   const refreshAll = useCallback(async () => {
-    const reqSeq = ++requestSeqRef.current;
+    const epoch = ++scopeEpochRef.current;
     try {
       const [projList, ov, sp, rn, hs] = await Promise.all([
         apiClient.listProjects().catch(() => [] as ProjectSummary[]),
         apiClient.getOverview(activeFilters),
-        apiClient.listSpecs(activeFilters),
+        apiClient.listSpecs({ ...activeFilters, includeBody: false }),
         apiClient.listRuns(activeFilters),
         apiClient.getHarness(activeFilters),
       ]);
-      if (reqSeq !== requestSeqRef.current) {
+      if (epoch !== scopeEpochRef.current) {
         return;
       }
       const normalizedProjects = Array.isArray(projList) ? projList : [];
@@ -210,32 +271,133 @@ export function App() {
       setSpecs(sp);
       setRuns(rn);
       setHarness(hs);
-
-      setDiscoveredOwners((prev) => {
-        const merged = new Set(prev);
-        for (const item of sp) {
-          if (item.owner && item.owner.trim()) {
-            merged.add(item.owner.trim());
-          }
-        }
-        return Array.from(merged).sort((a, b) => a.localeCompare(b));
-      });
+      mergeDiscoveredOwners(sp);
       setError(null);
     } catch (err) {
-      if (reqSeq !== requestSeqRef.current) {
+      if (epoch !== scopeEpochRef.current) {
         return;
       }
       setError(err instanceof Error ? err.message : "Failed to load console data");
     }
-  }, [activeFilters]);
+  }, [activeFilters, mergeDiscoveredOwners]);
+
+  const refreshScoped = useCallback(
+    async (scope: RefreshScope) => {
+      const epoch = scopeEpochRef.current;
+      try {
+        const tasks: Array<Promise<void>> = [];
+
+        if (scope.overview) {
+          tasks.push(
+            apiClient.getOverview(activeFilters).then((ov) => {
+              if (epoch === scopeEpochRef.current) {
+                setOverview(ov);
+              }
+            }),
+          );
+        }
+        if (scope.specs) {
+          tasks.push(
+            apiClient
+              .listSpecs({ ...activeFilters, includeBody: false })
+              .then((sp) => {
+                if (epoch === scopeEpochRef.current) {
+                  setSpecs(sp);
+                  mergeDiscoveredOwners(sp);
+                }
+              }),
+          );
+        }
+        if (scope.runs) {
+          tasks.push(
+            apiClient.listRuns(activeFilters).then((rn) => {
+              if (epoch === scopeEpochRef.current) {
+                setRuns(rn);
+              }
+            }),
+          );
+        }
+        if (scope.harness) {
+          tasks.push(
+            apiClient.getHarness(activeFilters).then((hs) => {
+              if (epoch === scopeEpochRef.current) {
+                setHarness(hs);
+              }
+            }),
+          );
+        }
+
+        await Promise.all(tasks);
+        if (epoch === scopeEpochRef.current) {
+          setError(null);
+        }
+      } catch (err) {
+        if (epoch === scopeEpochRef.current) {
+          setError(
+            err instanceof Error ? err.message : "Failed to refresh console data",
+          );
+        }
+      }
+    },
+    [activeFilters, mergeDiscoveredOwners],
+  );
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
-  const sseState = useLiveEvents(() => {
-    void refreshAll();
-  }, activeFilters);
+  // Debounced (~300ms) & event-scoped SSE refresh
+  const pendingScopeRef = useRef<RefreshScope>({
+    overview: false,
+    specs: false,
+    runs: false,
+    harness: false,
+  });
+  const debounceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingScopeRef.current = {
+        overview: false,
+        specs: false,
+        runs: false,
+        harness: false,
+      };
+    };
+  }, [activeFilters]);
+
+  const handleSseEvent = useCallback(
+    (eventType: string) => {
+      const next = scopeForEventType(eventType);
+      const pending = pendingScopeRef.current;
+      pending.overview = pending.overview || next.overview;
+      pending.specs = pending.specs || next.specs;
+      pending.runs = pending.runs || next.runs;
+      pending.harness = pending.harness || next.harness;
+
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        const toRun = { ...pendingScopeRef.current };
+        pendingScopeRef.current = {
+          overview: false,
+          specs: false,
+          runs: false,
+          harness: false,
+        };
+        debounceTimerRef.current = null;
+        void refreshScoped(toRun);
+      }, SSE_DEBOUNCE_MS);
+    },
+    [refreshScoped],
+  );
+
+  const sseState = useLiveEvents(handleSseEvent, activeFilters);
 
   const activeSpec = useMemo(() => {
     if (!drawerSpec) return null;
@@ -249,6 +411,26 @@ export function App() {
     return specs.find((item) => item.id === drawerSpec.id) ?? null;
   }, [specs, drawerSpec]);
 
+  const activePipelineCount = useMemo(
+    () => specs.filter(isActivePipelineSpec).length,
+    [specs],
+  );
+
+  const unresolvedSuggestionsCount = useMemo(
+    () => (harness?.suggestions ?? []).filter((s) => !s.resolved).length,
+    [harness],
+  );
+
+  const handlePartitionChange = (next: SpecPartition) => {
+    setPartition(next);
+    if (next !== "active" && viewMode !== "table") {
+      setViewMode("table");
+    }
+    if (next !== "active" && statusFilter) {
+      setStatusFilter("");
+    }
+  };
+
   const handleSelectSpec = (specId: string, projectId?: string | null) => {
     setDrawerSpec({ id: specId, projectId: projectId ?? selectedProject ?? null });
   };
@@ -258,6 +440,23 @@ export function App() {
     setSelectedRun({ id: runId, projectId: projectId ?? selectedProject ?? null });
     setTab("runs");
   };
+
+  const handleOwnerFilterChange = useCallback(
+    (nextOwner: string) => {
+      const trimmed = nextOwner.trim();
+      if (!trimmed) {
+        setOwnerMode(OWNER_ALL);
+        return;
+      }
+      const savedMine = myOwnerHandle.trim();
+      if (savedMine && trimmed.toLowerCase() === savedMine.toLowerCase()) {
+        setOwnerMode(OWNER_MINE);
+        return;
+      }
+      setOwnerMode(trimmed);
+    },
+    [myOwnerHandle],
+  );
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === "light" ? "dark" : "light"));
@@ -274,6 +473,9 @@ export function App() {
     }
     return Array.from(all).sort((a, b) => a.localeCompare(b));
   }, [discoveredOwners, ownerMode]);
+
+  const activeRunsCount = overview?.active_runs_count ?? 0;
+  const needsYouCount = overview?.needs_you_count ?? 0;
 
   return (
     <div className="min-h-screen text-[var(--fc-text)]">
@@ -367,28 +569,31 @@ export function App() {
             </div>
           </div>
 
-          {/* 3-View Segmented Switcher */}
+          {/* 3-View Segmented Switcher (Specs / Runs / Harness) */}
           <nav
             aria-label="Primary console views"
             className="flex items-center gap-1 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-1"
           >
             <button
               type="button"
-              onClick={() => setTab("board")}
+              onClick={() => setTab("specs")}
               className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-all ${
-                tab === "board"
+                tab === "specs"
                   ? "border-[var(--fc-border-strong)] bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-2xs"
                   : "border-transparent bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
-              <Kanban className="h-3.5 w-3.5" />
-              <span>Board</span>
+              <Layers className="h-3.5 w-3.5" />
+              <span>Specs</span>
               <span className="fc-mono text-[11px] opacity-70">
-                {specs.length}
+                {activePipelineCount}
               </span>
-              {(overview?.needs_you_count ?? 0) > 0 && (
-                <span className="fc-pill fc-pill-amber fc-mono !px-1.5 !py-0">
-                  {overview?.needs_you_count}
+              {needsYouCount > 0 && (
+                <span
+                  className="fc-pill fc-pill-amber fc-mono !px-1.5 !py-0"
+                  title={`${needsYouCount} spec(s) awaiting human action`}
+                >
+                  {needsYouCount}
                 </span>
               )}
             </button>
@@ -407,6 +612,15 @@ export function App() {
               <span className="fc-mono text-[11px] opacity-70">
                 {runs.length}
               </span>
+              {activeRunsCount > 0 && (
+                <span
+                  className="fc-pill fc-pill-blue fc-mono !px-1.5 !py-0"
+                  aria-label={`${activeRunsCount} live run(s)`}
+                >
+                  <span className="fc-live-dot inline-block h-1.5 w-1.5 rounded-full bg-[var(--fc-blue)]" />
+                  {activeRunsCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -421,7 +635,7 @@ export function App() {
               <Activity className="h-3.5 w-3.5" />
               <span>Harness</span>
               <span className="fc-mono text-[11px] opacity-70">
-                {harness?.suggestions?.length ?? 0}
+                {unresolvedSuggestionsCount}
               </span>
             </button>
           </nav>
@@ -484,10 +698,27 @@ export function App() {
           </div>
         )}
 
-        {tab === "board" && (
-          <BoardView
+        {tab === "specs" && (
+          <SpecsView
             specs={specs}
+            runs={runs}
+            defaultBranch={overview?.default_branch ?? "main"}
+            partition={partition}
+            viewMode={viewMode}
+            statusFilter={statusFilter}
+            branchFilter={branchFilter}
+            kindFilter={kindFilter}
+            ownerFilter={effectiveOwner}
+            ownerOptions={ownerOptions}
+            searchQuery={searchQuery}
             showProjectBadge={showProjectBadges}
+            onPartitionChange={handlePartitionChange}
+            onViewModeChange={setViewMode}
+            onStatusFilterChange={setStatusFilter}
+            onBranchFilterChange={setBranchFilter}
+            onKindFilterChange={setKindFilter}
+            onOwnerFilterChange={handleOwnerFilterChange}
+            onSearchQueryChange={setSearchQuery}
             onSelectSpec={handleSelectSpec}
             onOpenRun={handleOpenRun}
           />
@@ -497,10 +728,15 @@ export function App() {
           <RunsView
             runs={runs}
             selectedRunId={selectedRun?.id ?? null}
-            selectedRunProjectId={selectedRun?.projectId ?? (selectedProject || null)}
+            selectedRunProjectId={
+              selectedRun?.projectId ?? (selectedProject || null)
+            }
             showProjectBadge={showProjectBadges}
             onSelectRun={(id, projectId) =>
-              setSelectedRun({ id, projectId: projectId ?? selectedProject ?? null })
+              setSelectedRun({
+                id,
+                projectId: projectId ?? selectedProject ?? null,
+              })
             }
             onSelectSpec={handleSelectSpec}
           />
@@ -519,10 +755,16 @@ export function App() {
       {/* Slide-Over Spec Contract Drawer */}
       <SpecDrawer
         spec={activeSpec}
+        runs={runs}
+        allSpecs={specs}
         showProjectBadge={showProjectBadges}
         onClose={() => setDrawerSpec(null)}
-        onSelectSpec={(id) => handleSelectSpec(id, activeSpec?.project_id ?? selectedProject ?? null)}
-        onOpenRun={(runId) => handleOpenRun(runId, activeSpec?.project_id ?? selectedProject ?? null)}
+        onSelectSpec={(id, projectId) =>
+          handleSelectSpec(id, projectId ?? activeSpec?.project_id ?? selectedProject ?? null)
+        }
+        onOpenRun={(runId, projectId) =>
+          handleOpenRun(runId, projectId ?? activeSpec?.project_id ?? selectedProject ?? null)
+        }
       />
     </div>
   );
