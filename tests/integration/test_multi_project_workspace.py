@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -972,7 +974,7 @@ def test_workspace_daemon_orchestration_concurrency_error_isolation_and_precheck
                     "project_name": f"{proj_id}-svc",
                     "repo_path": str(target_repo),
                     "default_branch": "main",
-                    "default_verify_cmd": "pytest -q",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
                     "max_concurrent_runs": 2,
                 },
                 sort_keys=False,
@@ -1151,7 +1153,7 @@ def test_workspace_daemon_respects_global_cap_when_project_already_has_active_ru
                     "project_name": proj_id,
                     "repo_path": str(target_repo),
                     "default_branch": "main",
-                    "default_verify_cmd": "pytest -q",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
                     "max_concurrent_runs": 2,
                 },
                 sort_keys=False,

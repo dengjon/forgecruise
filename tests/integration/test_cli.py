@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import stat
 import sys
 from collections.abc import Callable
@@ -1293,7 +1294,7 @@ def test_cli_all_projects_run_once_daemon_and_workspace_serve(
                     "project_name": proj_id,
                     "repo_path": str(target_repo),
                     "default_branch": "main",
-                    "default_verify_cmd": "pytest -q",
+                    "default_verify_cmd": f"{shlex.quote(sys.executable)} -m pytest -q",
                 },
                 sort_keys=False,
             ),
