@@ -1,627 +1,2271 @@
 <!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ForgeCruise — 离线架构全景与本地交互浏览器入口</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForgeCruise — 架构全景与自主工程交互展板</title>
   <style>
-    :root {
-      --bg: #0b101b;
-      --surface: #121a2b;
-      --surface-2: #182238;
-      --border: #263554;
-      --text: #e6edf8;
-      --muted: #93a4c3;
-      --accent: #38bdf8;
-      --accent-soft: rgba(56, 189, 248, 0.14);
-      --green: #34d399;
-      --amber: #fbbf24;
-      --rose: #fb7185;
-      --violet: #a78bfa;
-      --code-bg: #080d16;
-      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    }
-    html[data-theme="light"] {
-      --bg: #f5f7fb;
+    :root,
+    [data-theme="light"] {
+      --bg: #f6f7f9;
+      --bg-dot: rgba(15, 23, 42, 0.055);
+      --header-bg: rgba(255, 255, 255, 0.86);
       --surface: #ffffff;
-      --surface-2: #eef2f9;
-      --border: #d5deec;
-      --text: #111827;
-      --muted: #4b5b76;
-      --accent: #0284c7;
-      --accent-soft: rgba(2, 132, 199, 0.1);
-      --green: #059669;
+      --recessed: #eff1f5;
+      --muted: #f4f5f8;
+      --border: #e2e5ec;
+      --border-strong: #c8cfd9;
+      --text: #0b0e14;
+      --text-2: #4b5565;
+      --text-3: #768194;
+
+      --accent: #4f46e5;
+      --accent-bg: #eef2ff;
+      --accent-border: #c7d2fe;
+
+      --blue: #2563eb;
+      --blue-bg: #eff6ff;
+      --blue-border: #bfdbfe;
+
       --amber: #d97706;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+
+      --emerald: #059669;
+      --emerald-bg: #ecfdf5;
+      --emerald-border: #a7f3d0;
+
       --rose: #e11d48;
-      --violet: #7c3aed;
-      --code-bg: #f0f4fa;
-      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      --rose-bg: #fff1f2;
+      --rose-border: #fecdd3;
+
+      --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.045);
+      --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.02);
+      --shadow-glow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+      --terminal-bg: #111318;
+      --terminal-text: #e2e8f0;
+      --terminal-muted: #94a3b8;
     }
-    * { box-sizing: border-box; }
+
+    [data-theme="dark"] {
+      --bg: #09090c;
+      --bg-dot: rgba(255, 255, 255, 0.052);
+      --header-bg: rgba(11, 11, 15, 0.84);
+      --surface: #121217;
+      --recessed: #0d0d11;
+      --muted: #191921;
+      --border: #23232d;
+      --border-strong: #373747;
+      --text: #f8f9fb;
+      --text-2: #a1a6b5;
+      --text-3: #6e7487;
+
+      --accent: #818cf8;
+      --accent-bg: rgba(99, 102, 241, 0.16);
+      --accent-border: rgba(129, 140, 248, 0.38);
+
+      --blue: #60a5fa;
+      --blue-bg: rgba(37, 99, 235, 0.15);
+      --blue-border: rgba(96, 165, 250, 0.35);
+
+      --amber: #fbbf24;
+      --amber-bg: rgba(217, 119, 6, 0.15);
+      --amber-border: rgba(251, 191, 36, 0.36);
+
+      --emerald: #34d399;
+      --emerald-bg: rgba(5, 150, 105, 0.15);
+      --emerald-border: rgba(52, 211, 153, 0.36);
+
+      --rose: #fb7185;
+      --rose-bg: rgba(225, 29, 72, 0.16);
+      --rose-border: rgba(251, 113, 133, 0.36);
+
+      --shadow-panel: 0 2px 8px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+      --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+      --shadow-glow: 0 0 0 3px rgba(129, 140, 248, 0.22);
+      --terminal-bg: #0b0c10;
+      --terminal-text: #e2e8f0;
+      --terminal-muted: #7e8a9e;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
     body {
       margin: 0;
-      font-family: var(--sans);
-      background: var(--bg);
+      background-color: var(--bg);
+      background-image: radial-gradient(var(--bg-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
       color: var(--text);
-      line-height: 1.6;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 13px;
+      line-height: 1.55;
       -webkit-font-smoothing: antialiased;
     }
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .container {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 28px 20px 64px;
+
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
     }
-    header {
+
+    /* Sticky Precision Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--header-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 10px 22px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      padding-bottom: 20px;
-      border-bottom: 1px solid var(--border);
+      gap: 12px;
     }
+
     .brand {
       display: flex;
       align-items: center;
-      gap: 12px;
-    }
-    .brand-badge {
-      width: 38px;
-      height: 38px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, var(--accent), var(--violet));
-      display: grid;
-      place-items: center;
-      color: #fff;
-      font-weight: 800;
-      font-family: var(--mono);
-      font-size: 16px;
-      flex-shrink: 0;
-    }
-    .brand h1 {
-      margin: 0;
-      font-size: 20px;
-      letter-spacing: -0.01em;
-    }
-    .brand p {
-      margin: 2px 0 0;
-      font-size: 13px;
-      color: var(--muted);
-    }
-    .header-actions {
-      display: flex;
-      align-items: center;
       gap: 10px;
-      flex-wrap: wrap;
     }
-    .pill {
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 14.5px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-3);
+    }
+
+    .nav-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--recessed);
+    }
+
+    .tab-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-2);
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+      border-color: var(--border-strong);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Buttons & Pills */
+    .btn {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-      background: var(--accent-soft);
-      color: var(--accent);
-      border: 1px solid var(--border);
-    }
-    .btn {
-      cursor: pointer;
+      border-radius: 7px;
       border: 1px solid var(--border);
       background: var(--surface);
       color: var(--text);
-      padding: 7px 13px;
-      border-radius: 8px;
-      font-size: 13px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+    }
+
+    .btn:hover {
+      border-color: var(--border-strong);
+      background: var(--muted);
+    }
+
+    .btn.primary {
+      border-color: var(--accent-border);
+      background: var(--accent-bg);
+      color: var(--accent);
       font-weight: 600;
-      font-family: inherit;
-      transition: border-color 0.15s, background 0.15s;
     }
-    .btn:hover { border-color: var(--accent); background: var(--surface-2); }
-    .hero {
-      margin-top: 24px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-      box-shadow: var(--shadow);
-      display: grid;
-      grid-template-columns: 1.25fr 1fr;
-      gap: 20px;
+
+    .pill {
+      display: inline-flex;
       align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--muted);
+      color: var(--text-2);
+      white-space: nowrap;
     }
-    @media (max-width: 820px) {
-      .hero { grid-template-columns: 1fr; }
+
+    .pill-accent {
+      background: var(--accent-bg);
+      border-color: var(--accent-border);
+      color: var(--accent);
     }
-    .hero h2 {
-      margin: 0 0 10px;
-      font-size: 24px;
-      line-height: 1.3;
+
+    .pill-blue {
+      background: var(--blue-bg);
+      border-color: var(--blue-border);
+      color: var(--blue);
     }
-    .hero p {
-      margin: 0 0 14px;
-      color: var(--muted);
-      font-size: 14px;
+
+    .pill-amber {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      color: var(--amber);
     }
-    .invariants {
+
+    .pill-emerald {
+      background: var(--emerald-bg);
+      border-color: var(--emerald-border);
+      color: var(--emerald);
+    }
+
+    .pill-rose {
+      background: var(--rose-bg);
+      border-color: var(--rose-border);
+      color: var(--rose);
+    }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 22px 22px 48px;
+    }
+
+    /* Hero & Architectural Panorama */
+    .hero-block {
+      margin-bottom: 22px;
+    }
+
+    .hero-head {
       display: flex;
       flex-wrap: wrap;
-      gap: 8px;
-    }
-    .tag {
-      font-size: 12px;
-      padding: 4px 10px;
-      border-radius: 6px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      color: var(--text);
-    }
-    .launch-card {
-      background: var(--code-bg);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-    }
-    .launch-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--accent);
-      margin: 0 0 8px;
-      display: flex;
-      align-items: center;
+      align-items: flex-end;
       justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
     }
-    .cmd-box {
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+
+    .hero-title {
+      margin: 0 0 6px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+    }
+
+    .hero-desc {
+      margin: 0;
+      max-width: 780px;
+      font-size: 13.5px;
+      color: var(--text-2);
+    }
+
+    .pillars-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 960px) {
+      .pillars-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 560px) {
+      .pillars-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .pillar-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow-panel);
+    }
+
+    .pillar-k {
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--text-3);
+      letter-spacing: 0.04em;
+      margin-bottom: 4px;
+    }
+
+    .pillar-v {
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin-bottom: 3px;
+    }
+
+    .pillar-d {
+      font-size: 11.5px;
+      color: var(--text-2);
+    }
+
+    /* Panels & Grids */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      box-shadow: var(--shadow-panel);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+    }
+
+    .panel-body {
+      padding: 16px;
+    }
+
+    .recessed {
+      background: var(--recessed);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px 12px;
-      margin-bottom: 10px;
-      font-family: var(--mono);
-      font-size: 12.5px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 960px) {
+      .grid-2, .grid-4 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Interactive Panorama SVG */
+    .svg-canvas-wrap {
+      padding: 14px 16px 10px;
+      background: var(--recessed);
+      border-bottom: 1px solid var(--border);
       overflow-x: auto;
     }
-    .cmd-box code { white-space: nowrap; }
-    .copy-btn {
-      flex-shrink: 0;
-      padding: 4px 10px;
-      font-size: 12px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--text);
+
+    .arch-svg {
+      width: 100%;
+      min-width: 820px;
+      height: auto;
+      display: block;
+    }
+
+    .svg-node {
       cursor: pointer;
-      font-family: inherit;
+      transition: opacity 150ms ease, filter 150ms ease;
     }
-    .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
-    .launch-hint {
-      font-size: 12px;
-      color: var(--muted);
-      margin: 0;
+
+    .svg-node:hover .node-box {
+      stroke: var(--accent);
+      stroke-width: 1.8;
     }
-    section { margin-top: 32px; }
-    .section-head {
+
+    .svg-node.selected .node-box {
+      stroke: var(--accent);
+      stroke-width: 2.2;
+      filter: drop-shadow(0 0 8px rgba(129, 140, 248, 0.35));
+    }
+
+    @keyframes dashFlow {
+      to {
+        stroke-dashoffset: -24;
+      }
+    }
+
+    .flow-edge {
+      stroke-dasharray: 5 5;
+      animation: dashFlow 1.7s linear infinite;
+    }
+
+    .pano-inspector {
+      padding: 14px 16px;
+      display: grid;
+      grid-template-columns: 1.35fr 1fr auto;
+      align-items: center;
+      gap: 16px;
+      background: var(--surface);
+    }
+
+    @media (max-width: 900px) {
+      .pano-inspector {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Workbench Section Divider */
+    .workbench-bar {
       display: flex;
       flex-wrap: wrap;
-      align-items: baseline;
+      align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 14px;
+      gap: 12px;
+      margin: 24px 0 14px;
     }
-    .section-head h3 { margin: 0; font-size: 18px; }
-    .section-head span { font-size: 13px; color: var(--muted); }
-    .diagram-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 16px;
-      box-shadow: var(--shadow);
-      overflow-x: auto;
+
+    .section-eyebrow {
+      font-size: 11px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--accent);
     }
-    .diagram-card svg {
+
+    .view-section {
+      display: none;
+    }
+
+    .view-section.active {
+      display: block;
+    }
+
+    /* State Machine SVG */
+    .sm-svg {
       width: 100%;
       min-width: 780px;
       height: auto;
       display: block;
     }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
-      gap: 14px;
+
+    .sm-node {
+      cursor: pointer;
     }
-    .card {
-      background: var(--surface);
+
+    .sm-node rect,
+    .sm-node polygon {
+      transition: fill 160ms ease, stroke 160ms ease, stroke-width 160ms ease;
+    }
+
+    .sm-edge {
+      transition: stroke 160ms ease, stroke-width 160ms ease, opacity 160ms ease;
+    }
+
+    /* Terminal Window */
+    .terminal-box {
+      background: var(--terminal-bg);
+      color: var(--terminal-text);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      transition: border-color 0.15s, transform 0.15s;
+      border-radius: 9px;
+      overflow: hidden;
     }
-    .card:hover { border-color: var(--accent); transform: translateY(-2px); }
-    .card-top {
+
+    .terminal-head {
+      padding: 7px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      font-size: 11px;
+      color: var(--terminal-muted);
     }
-    .tour-num {
-      font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: 6px;
-      background: var(--accent-soft);
-      color: var(--accent);
+
+    .win-dots {
+      display: inline-flex;
+      gap: 5px;
     }
-    .card-meta {
-      font-size: 12px;
-      color: var(--muted);
-      font-family: var(--mono);
+
+    .win-dots span {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.16);
     }
-    .card h4 { margin: 0; font-size: 15px; line-height: 1.4; }
-    .card p { margin: 0; font-size: 13px; color: var(--muted); flex: 1; }
-    .card-links {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12.5px;
-      padding-top: 6px;
-      border-top: 1px solid var(--border);
-    }
-    .doc-links {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 12px;
-    }
-    .doc-item {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
+
+    .terminal-body {
       padding: 12px 14px;
+      min-height: 158px;
+      font-size: 11.5px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      overflow-x: auto;
     }
-    .doc-item strong { display: block; font-size: 14px; margin-bottom: 4px; }
-    .doc-item span { font-size: 12.5px; color: var(--muted); }
-    footer {
-      margin-top: 40px;
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
+
+    .cmd-bar {
       display: flex;
-      flex-wrap: wrap;
+      align-items: center;
       justify-content: space-between;
       gap: 10px;
-      font-size: 12.5px;
-      color: var(--muted);
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--muted);
+    }
+
+    /* Cross-Section Layer Stack */
+    .arch-split {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 960px) {
+      .arch-split {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .layer-band {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--recessed);
+      padding: 11px 12px;
+      position: relative;
+    }
+
+    .layer-band-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--text-3);
+      letter-spacing: 0.03em;
+    }
+
+    .layer-tiles {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+    }
+
+    .mod-tile {
+      text-align: left;
+      width: 100%;
+      padding: 10px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+
+    .mod-tile:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+
+    .mod-tile.selected {
+      border-color: var(--accent);
+      background: var(--accent-bg);
+      box-shadow: var(--shadow-glow);
+    }
+
+    .layer-boundary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin: 6px 0;
+      font-size: 10.5px;
+      color: var(--text-3);
+    }
+
+    .layer-boundary::before,
+    .layer-boundary::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      border-top: 1px dashed var(--border-strong);
+    }
+
+    /* Segmented Pill Controls for Gate Simulator */
+    .seg-group {
+      margin-bottom: 12px;
+    }
+
+    .seg-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-3);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .seg-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .seg-btn {
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--recessed);
+      color: var(--text-2);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 120ms ease;
+    }
+
+    .seg-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .seg-btn.active {
+      border-color: var(--accent-border);
+      background: var(--accent-bg);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* 4-Gate Pipeline Visualizer */
+    .gate-pipe {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    @media (max-width: 820px) {
+      .gate-pipe {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .gate-stage {
+      padding: 10px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--recessed);
+      transition: all 160ms ease;
+    }
+
+    .gate-stage.pass {
+      border-color: var(--emerald-border);
+      background: var(--emerald-bg);
+    }
+
+    .gate-stage.warn {
+      border-color: var(--amber);
+      background: var(--amber-bg);
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
+    }
+
+    .gate-stage.block {
+      border-color: var(--rose);
+      background: var(--rose-bg);
+      box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.18);
+    }
+
+    .gate-stage.dim {
+      opacity: 0.45;
+    }
+
+    /* Tables & Meters */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      font-size: 11px;
+      color: var(--text-3);
+      font-weight: 600;
+      background: var(--recessed);
+    }
+
+    .meter-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--muted);
+      overflow: hidden;
+      display: flex;
+      gap: 2px;
+    }
+
+    .latency-row {
+      display: grid;
+      grid-template-columns: 74px 1fr 94px;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+    }
+
+    .latency-track {
+      position: relative;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--recessed);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .latency-p95 {
+      position: absolute;
+      inset: 0 auto 0 0;
+      border-radius: 999px;
+      opacity: 0.34;
+    }
+
+    .latency-p50 {
+      position: absolute;
+      inset: 0 auto 0 0;
+      border-radius: 999px;
     }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
+  <header class="topbar">
+    <div class="topbar-inner">
       <div class="brand">
-        <div class="brand-badge">FC</div>
+        <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="26" height="26" rx="7" fill="var(--accent-bg)" stroke="var(--accent-border)" stroke-width="1.3" />
+          <path d="M 8.5 9.5 H 19.5 M 8.5 14 H 15.5 M 8.5 18.5 V 9.5" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="19.5" cy="18.5" r="2.3" fill="var(--emerald)" />
+        </svg>
         <div>
-          <h1>ForgeCruise 离线架构入口</h1>
-          <p>五大架构域全景图 · 六篇双粒度中文源码导览 · 本地交互浏览器（<code>docs-app/</code>）</p>
+          <div class="brand-title">ForgeCruise <span style="font-weight:500;color:var(--text-2);">Architecture Showcase</span></div>
+          <div class="brand-sub mono">docs/showcase.html · 零外部依赖离线全景可视化</div>
         </div>
       </div>
-      <div class="header-actions">
-        <span class="pill">零外部 URL · 纯离线单页</span>
-        <button id="themeToggle" class="btn" type="button" aria-label="切换明暗主题">切换浅色主题</button>
-      </div>
-    </header>
 
-    <div class="hero">
+      <nav class="nav-tabs" aria-label="深度交互模块">
+        <button type="button" class="tab-btn active" data-tab="sandbox">01 状态机拓扑沙盘</button>
+        <button type="button" class="tab-btn" data-tab="arch">02 四层架构剖面</button>
+        <button type="button" class="tab-btn" data-tab="matrix">03 安全门控管线</button>
+        <button type="button" class="tab-btn" data-tab="harness">04 Harness 与隔离</button>
+      </nav>
+
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="pill pill-emerald"><span class="dot" style="background:var(--emerald);"></span>100% 离线可用</span>
+        <button type="button" id="themeToggle" class="btn" aria-label="切换亮暗主题">切换亮色主题</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 首屏：第一性原理摘要 + 一图看懂整体框架设计（交互式全景 SVG） -->
+    <section class="hero-block" aria-label="架构全景总览">
+      <div class="hero-head">
+        <div>
+          <div class="hero-eyebrow mono">
+            <span class="dot" style="background:var(--accent);"></span>
+            SELF-HOSTED · GITHUB-FIRST · AUTONOMOUS SOFTWARE ENGINEERING ENGINE
+          </div>
+          <h1 class="hero-title">工程师掌管意图与安全边界，Agent 掌管隔离执行闭环</h1>
+          <p class="hero-desc">
+            编写一份简明的 Markdown + YAML 契约（<code class="mono">specs/active/&lt;ID&gt;-&lt;slug&gt;/spec.md</code>），ForgeCruise 自动拉起隔离 Git Worktree、驱动编码与 PR 同步、派遣零经验污染的独立审查员、执行有界自动修复与确定性验证，并在四个高杠杆 <code class="mono">Needs You</code> 节点精准停靠。
+          </p>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          <span class="pill pill-accent mono">Python 3.12 · Flat Package</span>
+          <span class="pill mono">SQLite WAL + SSE</span>
+          <span class="pill mono">Read-Only React Console</span>
+        </div>
+      </div>
+
+      <div class="pillars-strip">
+        <div class="pillar-card">
+          <div class="pillar-k mono">INVARIANT 01</div>
+          <div class="pillar-v mono">1 Spec = 1 Worktree = 1 PR</div>
+          <div class="pillar-d">舍弃多层规划树，复杂改动通过 <code class="mono">target_branch</code> 与 <code class="mono">depends_on</code> 组合。</div>
+        </div>
+        <div class="pillar-card">
+          <div class="pillar-k mono">INVARIANT 02</div>
+          <div class="pillar-v">4 个高杠杆 <span style="color:var(--amber);">Needs You</span> 门控</div>
+          <div class="pillar-d">前置契约审批、路径越界拦截、修复预算熔断与受保护分支合入审批。</div>
+        </div>
+        <div class="pillar-card">
+          <div class="pillar-k mono">INVARIANT 03</div>
+          <div class="pillar-v">单一写入口 + <span style="color:var(--accent);">100% 只读</span> Web</div>
+          <div class="pillar-d">全部写操作收敛至 Git / CLI / PR；FastAPI 仅暴露 <code class="mono">GET</code> 与 <code class="mono">SSE</code>。</div>
+        </div>
+        <div class="pillar-card">
+          <div class="pillar-k mono">INVARIANT 04</div>
+          <div class="pillar-v"><span style="color:var(--emerald);">认识论隔离</span>独立审查</div>
+          <div class="pillar-d">激活经验仅注入编码与自动修复；<code class="mono">run_review</code> 签名级零经验输入。</div>
+        </div>
+      </div>
+
+      <!-- 全景可点击交互架构图 -->
+      <div class="panel">
+        <div class="panel-header">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;">ForgeCruise 整体架构全景拓扑</strong>
+            <span class="pill pill-accent mono">点击图中任意模块查看边界与源码职责</span>
+          </div>
+          <div style="display:flex;gap:12px;font-size:11px;color:var(--text-3);" class="mono">
+            <span><i class="dot" style="background:var(--accent);margin-right:4px;"></i>控制流 / 经验单向流</span>
+            <span><i class="dot" style="background:var(--emerald);margin-right:4px;"></i>认识论物理隔离墙</span>
+            <span><i class="dot" style="background:var(--amber);margin-right:4px;"></i>人工高杠杆门控</span>
+          </div>
+        </div>
+
+        <div class="svg-canvas-wrap">
+          <svg class="arch-svg" viewBox="0 0 1120 392" role="img" aria-label="ForgeCruise 整体系统架构图">
+            <defs>
+              <marker id="pArrAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+              <marker id="pArrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--emerald)" />
+              </marker>
+              <marker id="pArrMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--text-3)" />
+              </marker>
+            </defs>
+
+            <!-- Zone 1: Engineer Single Mutation Surface -->
+            <g class="svg-node" data-pano="surface" tabindex="0">
+              <rect class="node-box" x="12" y="16" width="212" height="278" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="26" y="37" fill="var(--text-3)" font-size="10" font-weight="700" class="mono">01 / SINGLE MUTATION SURFACE</text>
+              <text x="26" y="54" fill="var(--text)" font-size="13" font-weight="700">工程师意图与决策面</text>
+
+              <rect x="26" y="68" width="184" height="58" rx="7" fill="var(--recessed)" stroke="var(--accent-border)" />
+              <text x="36" y="88" fill="var(--accent)" font-size="11.5" font-weight="700" class="mono">specs/active/*/spec.md</text>
+              <text x="36" y="104" fill="var(--text-2)" font-size="10.5">Markdown + YAML 统一契约</text>
+              <text x="36" y="118" fill="var(--text-3)" font-size="9.5" class="mono">allowed_paths · depends_on</text>
+
+              <rect x="26" y="138" width="184" height="54" rx="7" fill="var(--recessed)" stroke="var(--border)" />
+              <text x="36" y="158" fill="var(--text)" font-size="11.5" font-weight="650" class="mono">forgecruise CLI</text>
+              <text x="36" y="174" fill="var(--text-2)" font-size="10.5">spec ready / approve / run / pr</text>
+              <text x="36" y="186" fill="var(--text-3)" font-size="9.5" class="mono">Typer · --json · 确定性退出码</text>
+
+              <rect x="26" y="204" width="184" height="52" rx="7" fill="var(--recessed)" stroke="var(--border)" />
+              <text x="36" y="224" fill="var(--text)" font-size="11.5" font-weight="650">Native GitHub / Local PR</text>
+              <text x="36" y="241" fill="var(--text-2)" font-size="10.5">受保护主干合入人工审批</text>
+
+              <text x="26" y="280" fill="var(--text-3)" font-size="10" class="mono">Web 端零写操作 · 杜绝双写漂移</text>
+            </g>
+
+            <!-- Zone 2: Control Plane Core -->
+            <rect x="256" y="16" width="386" height="278" rx="10" fill="var(--surface)" stroke="var(--accent-border)" stroke-width="1.3" />
+            <text x="272" y="37" fill="var(--accent)" font-size="10" font-weight="700" class="mono">02 / DETERMINISTIC CONTROL PLANE (PYTHON 3.12)</text>
+
+            <!-- WorkflowEngine Node -->
+            <g class="svg-node selected" data-pano="engine" tabindex="0">
+              <rect class="node-box" x="272" y="48" width="354" height="50" rx="7" fill="var(--accent-bg)" stroke="var(--accent-border)" />
+              <text x="284" y="68" fill="var(--accent)" font-size="12" font-weight="700" class="mono">WorkflowEngine (Single-Writer)</text>
+              <text x="284" y="85" fill="var(--text-2)" font-size="10.5">崩溃对账恢复 · depends_on 调度 · 有界 Auto-Fix (&lt;=2) · 契约防篡改</text>
+            </g>
+
+            <!-- GitWorktreeSandbox Node -->
+            <g class="svg-node" data-pano="sandbox" tabindex="0">
+              <rect class="node-box" x="272" y="108" width="354" height="106" rx="8" fill="var(--recessed)" stroke="var(--border-strong)" stroke-dasharray="5 3" />
+              <text x="284" y="126" fill="var(--text)" font-size="11.5" font-weight="700">GitWorktreeSandbox 隔离沙箱</text>
+              <text x="466" y="126" fill="var(--emerald)" font-size="10" font-weight="600" class="mono">-c core.hooksPath=/dev/null</text>
+
+              <rect x="284" y="136" width="154" height="66" rx="6" fill="var(--surface)" stroke="var(--accent-border)" />
+              <text x="294" y="154" fill="var(--accent)" font-size="11" font-weight="700" class="mono">run_coding(req, les)</text>
+              <text x="294" y="170" fill="var(--text-2)" font-size="10">初始编码 + 自动修复</text>
+              <text x="294" y="185" fill="var(--text-3)" font-size="9.5" class="mono">CodexRunner / Mock</text>
+
+              <rect x="454" y="136" width="160" height="66" rx="6" fill="var(--surface)" stroke="var(--border)" />
+              <text x="464" y="154" fill="var(--text)" font-size="11" font-weight="700" class="mono">PathGuard &amp; Verify</text>
+              <text x="464" y="170" fill="var(--text-2)" font-size="10">Diff 越界判定 + 测试验证</text>
+              <text x="464" y="185" fill="var(--text-3)" font-size="9.5" class="mono">Clean Env · GitHost PR</text>
+
+              <path d="M 438 169 H 454" stroke="var(--accent)" stroke-width="1.6" fill="none" marker-end="url(#pArrAccent)" />
+            </g>
+
+            <!-- 4 Needs You Gates Strip -->
+            <g class="svg-node" data-pano="gates" tabindex="0">
+              <rect class="node-box" x="272" y="224" width="354" height="58" rx="7" fill="var(--amber-bg)" stroke="var(--amber-border)" />
+              <text x="284" y="242" fill="var(--amber)" font-size="10.5" font-weight="700" class="mono">4 HIGH-LEVERAGE NEEDS YOU GATES (零噪声精准停靠)</text>
+              <text x="284" y="261" fill="var(--text)" font-size="10" class="mono">#1 spec_review   #2 path_boundary   #3 circuit_break   #4 pr_approval</text>
+              <text x="284" y="275" fill="var(--text-2)" font-size="9.5">越界与熔断直接阻断提交与合入，界面给出可一键复制的精确 CLI 命令</text>
+            </g>
+
+            <!-- Physical Epistemic Firewall -->
+            <g class="svg-node" data-pano="firewall" tabindex="0">
+              <rect class="node-box" x="664" y="16" width="24" height="278" rx="6" fill="var(--emerald-bg)" stroke="var(--emerald)" stroke-width="1.4" stroke-dasharray="4 3" />
+              <text x="679" y="156" fill="var(--emerald)" font-size="10" font-weight="700" class="mono" text-anchor="middle" transform="rotate(-90 676 156)">EPISTEMIC FIREWALL · 0 LESSONS TO REVIEW</text>
+            </g>
+
+            <!-- Zone 3A: Independent Reviewer -->
+            <g class="svg-node" data-pano="reviewer" tabindex="0">
+              <rect class="node-box" x="712" y="16" width="192" height="156" rx="10" fill="var(--surface)" stroke="var(--emerald-border)" stroke-width="1.3" />
+              <text x="726" y="37" fill="var(--emerald)" font-size="10" font-weight="700" class="mono">03 / ISOLATED REVIEWER</text>
+              <text x="726" y="55" fill="var(--text)" font-size="12.5" font-weight="700">独立只读代码审查</text>
+
+              <rect x="726" y="66" width="164" height="46" rx="6" fill="var(--emerald-bg)" stroke="var(--emerald-border)" />
+              <text x="736" y="85" fill="var(--emerald)" font-size="11" font-weight="700" class="mono">run_review(req)</text>
+              <text x="736" y="101" fill="var(--text-2)" font-size="10">签名级零 lessons 参数</text>
+
+              <text x="726" y="130" fill="var(--text-2)" font-size="10.5">输入仅含 Spec + Unified Diff</text>
+              <text x="726" y="146" fill="var(--text-3)" font-size="10" class="mono">--sandbox read-only</text>
+              <text x="726" y="161" fill="var(--text-3)" font-size="10" class="mono">输出 Blocker / Major / Minor</text>
+            </g>
+
+            <!-- Zone 3B: Git-Tracked Lessons -->
+            <g class="svg-node" data-pano="lessons" tabindex="0">
+              <rect class="node-box" x="712" y="186" width="192" height="108" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="726" y="207" fill="var(--text-3)" font-size="10" font-weight="700" class="mono">04 / GIT LESSONS</text>
+              <text x="726" y="225" fill="var(--text)" font-size="12" font-weight="700" class="mono">specs/lessons/*.yaml</text>
+              <text x="726" y="244" fill="var(--text-2)" font-size="10.5">candidate → active → archived</text>
+              <text x="726" y="261" fill="var(--accent)" font-size="10" font-weight="600">仅 active 匹配项单向注入编码</text>
+              <text x="726" y="278" fill="var(--emerald)" font-size="10" class="mono">✕ 严禁越过隔离墙进入审查</text>
+            </g>
+
+            <!-- Zone 4: Read-Only Console & Harness Advisor -->
+            <g class="svg-node" data-pano="console" tabindex="0">
+              <rect class="node-box" x="928" y="16" width="180" height="278" rx="10" fill="var(--surface)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="942" y="37" fill="var(--text-3)" font-size="10" font-weight="700" class="mono">05 / 100% READ-ONLY</text>
+              <text x="942" y="55" fill="var(--text)" font-size="12.5" font-weight="700">观测与诊断控制台</text>
+
+              <rect x="942" y="68" width="152" height="62" rx="7" fill="var(--recessed)" stroke="var(--border)" />
+              <text x="952" y="88" fill="var(--text)" font-size="11.5" font-weight="650">3-View Web Console</text>
+              <text x="952" y="104" fill="var(--text-2)" font-size="10">Board · Runs · Harness</text>
+              <text x="952" y="119" fill="var(--text-3)" font-size="9.5" class="mono">React 19 · Tailwind v4</text>
+
+              <rect x="942" y="142" width="152" height="64" rx="7" fill="var(--recessed)" stroke="var(--border)" />
+              <text x="952" y="162" fill="var(--text)" font-size="11.5" font-weight="650">Harness Advisor</text>
+              <text x="952" y="178" fill="var(--text-2)" font-size="10">P50/P95 · 失败聚类</text>
+              <text x="952" y="193" fill="var(--amber)" font-size="9.5">只读建议 · 绝不自改代码</text>
+
+              <rect x="942" y="218" width="152" height="60" rx="7" fill="var(--accent-bg)" stroke="var(--accent-border)" />
+              <text x="952" y="238" fill="var(--accent)" font-size="11" font-weight="700" class="mono">GET /api/*</text>
+              <text x="952" y="254" fill="var(--accent)" font-size="11" font-weight="700" class="mono">SSE /api/events</text>
+              <text x="952" y="269" fill="var(--text-2)" font-size="9.5">零 POST/PUT/DELETE</text>
+            </g>
+
+            <!-- Bottom Backbone: SQLite WAL Store -->
+            <g class="svg-node" data-pano="store" tabindex="0">
+              <rect class="node-box" x="12" y="324" width="1096" height="54" rx="9" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.2" />
+              <text x="28" y="348" fill="var(--text)" font-size="12" font-weight="700" class="mono">SQLite WAL RuntimeStore &amp; Monotonic Event Broker</text>
+              <text x="28" y="366" fill="var(--text-2)" font-size="10.5">单写者 RLock 事务持久化 · 跨进程 CLI 写事件实时唤醒浏览器 SSE · 进程重启自动对账中断任务</text>
+              <text x="690" y="356" fill="var(--text-3)" font-size="10.5" class="mono">specs_index · runs · timeline_steps · review_findings · events · local_prs</text>
+            </g>
+
+            <!-- Directed Animated Data Flows -->
+            <path d="M 224 96 H 256" stroke="var(--accent)" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#pArrAccent)" />
+            <path d="M 642 92 H 712" stroke="var(--emerald)" stroke-width="2" fill="none" class="flow-edge" marker-end="url(#pArrEmerald)" />
+            <!-- Active lessons loop cleanly via bottom channel & left gutter into run_coding -->
+            <path d="M 712 266 H 698 V 309 H 240 V 169 H 284" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 3" fill="none" marker-end="url(#pArrAccent)" />
+            <rect x="462" y="299" width="218" height="18" rx="9" fill="var(--recessed)" stroke="var(--accent-border)" />
+            <text x="571" y="311" fill="var(--accent)" font-size="9.2" font-weight="600" text-anchor="middle" class="mono">active lessons → run_coding only</text>
+            <!-- Engine -> Store -> Console -->
+            <path d="M 412 294 V 324" stroke="var(--text-3)" stroke-width="1.6" fill="none" marker-end="url(#pArrMuted)" />
+            <path d="M 1018 324 V 294" stroke="var(--accent)" stroke-width="1.8" fill="none" class="flow-edge" marker-end="url(#pArrAccent)" />
+            <path d="M 808 324 V 294" stroke="var(--text-3)" stroke-width="1.4" fill="none" marker-end="url(#pArrMuted)" />
+          </svg>
+        </div>
+
+        <!-- Dynamic Panorama Inspector Bar -->
+        <div class="pano-inspector" id="panoInspector"></div>
+      </div>
+    </section>
+
+    <!-- 深度交互工作台 -->
+    <div class="workbench-bar" id="workbenchAnchor">
       <div>
-        <h2>代码锚定的自主软件工程控制面</h2>
-        <p>
-          ForgeCruise 坚持 <strong>1 Spec = 1 Worktree = 1 PR</strong>、<strong>四道高杠杆人工门控</strong>、
-          <strong>单一写入口 + 100% 只读控制台</strong> 与 <strong>三层收敛审查的认识论隔离墙</strong>。
-          所有架构图与导览锚点均由 Python AST 与真实运行轨迹在 CI 中确定性验证，告别过期静态文档。
-        </p>
-        <div class="invariants">
-          <span class="tag">ConcurrentScheduler + Merge Queue</span>
-          <span class="tag">Frozen-Delta + Skeptic + PoC 门控</span>
-          <span class="tag">孤儿分支 fc/state 跨机交接</span>
-          <span class="tag">GET /api/* + WAL/SSE 只读台</span>
-        </div>
+        <div class="section-eyebrow mono">INTERACTIVE ARCHITECTURE WORKBENCH</div>
+        <div style="font-size:16px;font-weight:700;letter-spacing:-0.015em;">四大深度可视化交互实验台</div>
       </div>
-
-      <div class="launch-card">
-        <div class="launch-title">
-          <span>启动完整本地交互式架构浏览器（docs-app/）</span>
-          <span style="font-family:var(--mono);font-size:11px;color:var(--green)">AST + 4 Traces</span>
-        </div>
-        <div class="cmd-box">
-          <code id="cmd-explorer">cd docs-app &amp;&amp; npm install &amp;&amp; npm run dev</code>
-          <button class="copy-btn" type="button" data-copy="cmd-explorer">复制</button>
-        </div>
-        <div class="cmd-box">
-          <code id="cmd-demo">forgecruise serve --demo-workspace</code>
-          <button class="copy-btn" type="button" data-copy="cmd-demo">复制</button>
-        </div>
-        <p class="launch-hint">
-          <code>docs-app/</code> 提供可点击模块依赖图、6 篇双粒度代码锚点导览、配置/CLI/API 检索与 4 条真实 <code>MockRunner</code> 轨迹回放；<code>forgecruise serve --demo-workspace</code> 则可零配置启动只读三视图控制台。
-        </p>
+      <div class="nav-tabs" aria-label="工作台切换">
+        <button type="button" class="tab-btn active" data-tab="sandbox">01 状态机拓扑沙盘</button>
+        <button type="button" class="tab-btn" data-tab="arch">02 四层架构剖面</button>
+        <button type="button" class="tab-btn" data-tab="matrix">03 安全门控管线</button>
+        <button type="button" class="tab-btn" data-tab="harness">04 Harness 与隔离</button>
       </div>
     </div>
 
-    <section>
-      <div class="section-head">
-        <h3>五大架构领域全景图</h3>
-        <span>与 docs/zh/modules.yaml 及 docs/zh/codebase-map.md 保持单一真相源同步</span>
+    <!-- 模块 1：状态机拓扑动态沙盘 -->
+    <section id="tab-sandbox" class="view-section active">
+      <div class="panel" style="margin-bottom:16px;">
+        <div class="panel-header">
+          <div>
+            <strong style="font-size:13.5px;">工作流状态机 SVG 拓扑推演沙盘</strong>
+            <span style="margin-left:8px;font-size:12px;color:var(--text-2);">选择 5 大典型研发剧本，逐帧观察状态跃迁、Auto-Fix 回环与四个 Needs You 门控触发路径</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button type="button" class="btn" id="prevStepBtn">上一步</button>
+            <button type="button" class="btn primary" id="nextStepBtn">下一步</button>
+            <button type="button" class="btn" id="autoPlayBtn">自动推演</button>
+            <button type="button" class="btn" id="resetStepBtn">重置</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div style="display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px;" id="scenarioButtons"></div>
+
+          <!-- Full Interactive State Machine SVG -->
+          <div class="recessed" style="padding:12px;margin-bottom:14px;overflow-x:auto;">
+            <svg class="sm-svg" id="stateMachineSvg" viewBox="0 0 1040 256" role="img" aria-label="工作流状态机拓扑图">
+              <defs>
+                <marker id="smArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--text-3)" />
+                </marker>
+                <marker id="smArrHi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent)" />
+                </marker>
+              </defs>
+
+              <!-- Upper Auto-Fix Feedback Arc -->
+              <path id="edge-autofix-in" class="sm-edge" d="M 624 94 C 624 44, 600 36, 560 36" stroke="var(--border-strong)" stroke-width="1.5" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-verify-fix" class="sm-edge" d="M 768 94 C 768 38, 660 36, 560 36" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-autofix-out" class="sm-edge" d="M 434 36 C 388 36, 376 60, 376 94" stroke="var(--border-strong)" stroke-width="1.5" fill="none" marker-end="url(#smArr)" />
+
+              <!-- Main Highway Edges -->
+              <path id="edge-draft-ready" class="sm-edge" d="M 102 114 H 170" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-ready-coding" class="sm-edge" d="M 262 114 H 316" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-coding-guard" class="sm-edge" d="M 420 114 H 458" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-guard-review" class="sm-edge" d="M 556 114 H 584" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-review-verify" class="sm-edge" d="M 688 114 H 726" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-verify-merged" class="sm-edge" d="M 830 114 H 926" stroke="var(--border-strong)" stroke-width="1.6" fill="none" marker-end="url(#smArr)" />
+
+              <!-- Gate Branch Edges -->
+              <path id="edge-draft-g1" class="sm-edge" d="M 62 134 V 203 H 96" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-g1-ready" class="sm-edge" d="M 216 176 V 134" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-guard-g2" class="sm-edge" d="M 507 134 V 176" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-review-g3" class="sm-edge" d="M 642 134 V 176" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-verify-g4" class="sm-edge" d="M 790 134 V 176" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+              <path id="edge-g4-merged" class="sm-edge" d="M 902 204 H 974 V 134" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" fill="none" marker-end="url(#smArr)" />
+
+              <!-- Upper Node: Auto-Fix -->
+              <g class="sm-node" data-sm="auto_fixing">
+                <rect x="434" y="16" width="126" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="497" y="33" fill="var(--text)" font-size="11" font-weight="700" text-anchor="middle" class="mono">auto_fixing</text>
+                <text x="497" y="48" fill="var(--text-3)" font-size="9.5" text-anchor="middle">有界修复 (&lt;= 2 轮)</text>
+              </g>
+
+              <!-- Main Row Nodes -->
+              <g class="sm-node" data-sm="draft">
+                <rect x="20" y="94" width="82" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="61" y="118" fill="var(--text)" font-size="11.5" font-weight="650" text-anchor="middle" class="mono">draft</text>
+              </g>
+
+              <g class="sm-node" data-sm="ready">
+                <rect x="170" y="94" width="92" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="216" y="118" fill="var(--text)" font-size="11.5" font-weight="650" text-anchor="middle" class="mono">ready</text>
+              </g>
+
+              <g class="sm-node" data-sm="coding">
+                <rect x="316" y="94" width="104" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="368" y="112" fill="var(--text)" font-size="11.5" font-weight="650" text-anchor="middle" class="mono">coding</text>
+                <text x="368" y="126" fill="var(--text-3)" font-size="9" text-anchor="middle">worktree+lessons</text>
+              </g>
+
+              <g class="sm-node" data-sm="path_guard">
+                <rect x="458" y="94" width="98" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="507" y="112" fill="var(--text)" font-size="11" font-weight="650" text-anchor="middle" class="mono">path_guard</text>
+                <text x="507" y="126" fill="var(--text-3)" font-size="9" text-anchor="middle">Diff 越界校验</text>
+              </g>
+
+              <g class="sm-node" data-sm="in_review">
+                <rect x="584" y="94" width="104" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="636" y="112" fill="var(--text)" font-size="11.5" font-weight="650" text-anchor="middle" class="mono">in_review</text>
+                <text x="636" y="126" fill="var(--emerald)" font-size="9" text-anchor="middle">0 Lessons 审查</text>
+              </g>
+
+              <g class="sm-node" data-sm="verifying">
+                <rect x="726" y="94" width="104" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="778" y="112" fill="var(--text)" font-size="11.5" font-weight="650" text-anchor="middle" class="mono">verifying</text>
+                <text x="778" y="126" fill="var(--text-3)" font-size="9" text-anchor="middle">verify_cmd + CI</text>
+              </g>
+
+              <g class="sm-node" data-sm="merged">
+                <rect x="926" y="94" width="96" height="40" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.3" />
+                <text x="974" y="112" fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" class="mono">merged</text>
+                <text x="974" y="126" fill="var(--text-3)" font-size="9" text-anchor="middle">归档 archive/</text>
+              </g>
+
+              <!-- Lower Row: 4 High-Leverage Needs You Gates -->
+              <g class="sm-node" data-sm="review_required">
+                <rect x="96" y="176" width="156" height="54" rx="8" fill="var(--surface)" stroke="var(--amber-border)" stroke-width="1.3" />
+                <text x="174" y="196" fill="var(--amber)" font-size="10" font-weight="700" text-anchor="middle" class="mono">NEEDS YOU #1</text>
+                <text x="174" y="212" fill="var(--text)" font-size="10.5" font-weight="650" text-anchor="middle" class="mono">review_required</text>
+                <text x="174" y="224" fill="var(--text-3)" font-size="9" text-anchor="middle">前置方案审批 (0 Token)</text>
+              </g>
+
+              <g class="sm-node" data-sm="path_boundary_violation">
+                <rect x="404" y="176" width="166" height="54" rx="8" fill="var(--surface)" stroke="var(--rose-border)" stroke-width="1.3" />
+                <text x="487" y="196" fill="var(--rose)" font-size="10" font-weight="700" text-anchor="middle" class="mono">NEEDS YOU #2</text>
+                <text x="487" y="212" fill="var(--text)" font-size="10.5" font-weight="650" text-anchor="middle" class="mono">path_boundary</text>
+                <text x="487" y="224" fill="var(--text-3)" font-size="9" text-anchor="middle">提交与 PR 前硬拦截</text>
+              </g>
+
+              <g class="sm-node" data-sm="circuit_breaker_tripped">
+                <rect x="582" y="176" width="154" height="54" rx="8" fill="var(--surface)" stroke="var(--rose-border)" stroke-width="1.3" />
+                <text x="659" y="196" fill="var(--rose)" font-size="10" font-weight="700" text-anchor="middle" class="mono">NEEDS YOU #3</text>
+                <text x="659" y="212" fill="var(--text)" font-size="10.5" font-weight="650" text-anchor="middle" class="mono">circuit_breaker</text>
+                <text x="659" y="224" fill="var(--text-3)" font-size="9" text-anchor="middle">超 2 轮或真实冲突熔断</text>
+              </g>
+
+              <g class="sm-node" data-sm="awaiting_pr_approval">
+                <rect x="748" y="176" width="154" height="54" rx="8" fill="var(--surface)" stroke="var(--amber-border)" stroke-width="1.3" />
+                <text x="825" y="196" fill="var(--amber)" font-size="10" font-weight="700" text-anchor="middle" class="mono">NEEDS YOU #4</text>
+                <text x="825" y="212" fill="var(--text)" font-size="10.5" font-weight="650" text-anchor="middle" class="mono">pr_approval</text>
+                <text x="825" y="224" fill="var(--text-3)" font-size="9" text-anchor="middle">受保护主干合入把关</text>
+              </g>
+            </svg>
+          </div>
+
+          <!-- Step Scrubber Pills -->
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;" id="stepPipeline"></div>
+        </div>
       </div>
-      <div class="diagram-card">
-        <svg viewBox="0 0 1060 470" role="img" aria-label="ForgeCruise 五大架构领域全景拓扑图">
-          <defs>
-            <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8" />
-            </marker>
-            <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399" />
-            </marker>
-            <marker id="arr-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#fb7185" />
-            </marker>
-          </defs>
 
-          <!-- Domain 1: Surface -->
-          <rect x="16" y="20" width="215" height="195" rx="12" fill="rgba(56,189,248,0.08)" stroke="#38bdf8" stroke-width="1.5" />
-          <text x="30" y="45" fill="#38bdf8" font-size="13" font-weight="700">1. 意图写入口（Surface）</text>
-          <text x="30" y="64" fill="currentColor" font-size="11.5" opacity="0.8">Single Mutation Surface</text>
-          <rect x="28" y="78" width="191" height="34" rx="7" fill="rgba(148,163,184,0.12)" stroke="#38bdf8" stroke-opacity="0.4" />
-          <text x="38" y="99" fill="currentColor" font-size="11.5">specs/active/*/spec.md + DAG</text>
-          <rect x="28" y="120" width="191" height="34" rx="7" fill="rgba(148,163,184,0.12)" stroke="#38bdf8" stroke-opacity="0.4" />
-          <text x="38" y="141" fill="currentColor" font-size="11.5">forgecruise CLI（Typer + --json）</text>
-          <rect x="28" y="162" width="191" height="38" rx="7" fill="rgba(148,163,184,0.12)" stroke="#38bdf8" stroke-opacity="0.4" />
-          <text x="38" y="185" fill="currentColor" font-size="11.5">5 层配置覆盖 + 四大 Protocol</text>
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-header">
+            <strong>当前帧状态与控制面裁决</strong>
+            <span class="pill pill-accent mono" id="frameCounter">Step 1 / 5</span>
+          </div>
+          <div class="panel-body" id="frameDetailPanel"></div>
+        </div>
 
-          <!-- Domain 2: Control Plane -->
-          <rect x="266" y="20" width="295" height="195" rx="12" fill="rgba(167,139,250,0.09)" stroke="#a78bfa" stroke-width="1.5" />
-          <text x="280" y="45" fill="#a78bfa" font-size="13" font-weight="700">2. 编排内核与并发调度（Control Plane）</text>
-          <text x="280" y="64" fill="currentColor" font-size="11.5" opacity="0.8">WorkflowEngine · Scheduler · Merge Queue</text>
-          <rect x="278" y="78" width="271" height="34" rx="7" fill="rgba(148,163,184,0.12)" stroke="#a78bfa" stroke-opacity="0.4" />
-          <text x="288" y="99" fill="currentColor" font-size="11.5">ProcessFileLock + ConcurrentScheduler</text>
-          <rect x="278" y="120" width="271" height="34" rx="7" fill="rgba(148,163,184,0.12)" stroke="#a78bfa" stroke-opacity="0.4" />
-          <text x="288" y="141" fill="currentColor" font-size="11.5">按分支 Merge Queue + trial_merge 复验</text>
-          <rect x="278" y="162" width="271" height="38" rx="7" fill="rgba(148,163,184,0.12)" stroke="#a78bfa" stroke-opacity="0.4" />
-          <text x="288" y="185" fill="currentColor" font-size="11.5">SQLite WAL + WorkspaceDaemon + fc/state</text>
-
-          <!-- Domain 4: Convergent Review & Isolation -->
-          <rect x="596" y="20" width="448" height="195" rx="12" fill="rgba(251,113,133,0.08)" stroke="#fb7185" stroke-width="1.5" />
-          <text x="610" y="45" fill="#fb7185" font-size="13" font-weight="700">4. 三层收敛审查与认识论隔离墙（Review Isolation）</text>
-          <text x="610" y="64" fill="currentColor" font-size="11.5" opacity="0.8">AgentRunner.run_review(request) — 协议签名级零经验注入</text>
-          <rect x="608" y="78" width="206" height="54" rx="7" fill="rgba(148,163,184,0.12)" stroke="#fb7185" stroke-opacity="0.45" />
-          <text x="618" y="99" fill="currentColor" font-size="11.5" font-weight="600">Layer 1–2：分片 + Skeptic</text>
-          <text x="618" y="118" fill="currentColor" font-size="11" opacity="0.8">Frozen-Delta · 单调收敛 · 误报反驳</text>
-          <rect x="826" y="78" width="206" height="54" rx="7" fill="rgba(148,163,184,0.12)" stroke="#fb7185" stroke-opacity="0.45" />
-          <text x="836" y="99" fill="currentColor" font-size="11.5" font-weight="600">Layer 3：临时沙箱 PoC 门控</text>
-          <text x="836" y="118" fill="currentColor" font-size="11" opacity="0.8">无复现不阻塞 · 红灯复现注入修复</text>
-          <rect x="608" y="144" width="424" height="56" rx="7" fill="rgba(251,191,36,0.10)" stroke="#fbbf24" stroke-opacity="0.55" />
-          <text x="620" y="166" fill="#fbbf24" font-size="11.5" font-weight="700">认识论隔离断言：specs/lessons/*.yaml（active）仅流向 run_coding</text>
-          <text x="620" y="186" fill="currentColor" font-size="11" opacity="0.85">审查前后工作树只读指纹比对（snapshot_worktree_state）· lessons_injected: []</text>
-
-          <!-- Domain 3: Sandbox & Adapters -->
-          <rect x="16" y="255" width="545" height="195" rx="12" fill="rgba(251,191,36,0.08)" stroke="#fbbf24" stroke-width="1.5" />
-          <text x="30" y="280" fill="#fbbf24" font-size="13" font-weight="700">3. 隔离沙箱、执行后端与多托管适配（Sandbox &amp; Adapters）</text>
-          <text x="30" y="299" fill="currentColor" font-size="11.5" opacity="0.8">-c core.hooksPath=/dev/null · -c gc.auto=0 · 白名单环境变量清洗</text>
-          <rect x="28" y="314" width="166" height="120" rx="8" fill="rgba(148,163,184,0.12)" stroke="#fbbf24" stroke-opacity="0.45" />
-          <text x="38" y="336" fill="currentColor" font-size="12" font-weight="700">GitWorktreeSandbox</text>
-          <text x="38" y="357" fill="currentColor" font-size="11" opacity="0.85">• 1:1 隔离工作树</text>
-          <text x="38" y="376" fill="currentColor" font-size="11" opacity="0.85">• 确定性路径边界守卫</text>
-          <text x="38" y="395" fill="currentColor" font-size="11" opacity="0.85">• verify 信号量限流</text>
-          <text x="38" y="414" fill="currentColor" font-size="11" opacity="0.85">• poc-scratch 临时沙箱</text>
-          <rect x="206" y="314" width="166" height="120" rx="8" fill="rgba(148,163,184,0.12)" stroke="#fbbf24" stroke-opacity="0.45" />
-          <text x="216" y="336" fill="currentColor" font-size="12" font-weight="700">AgentRunner / ADE</text>
-          <text x="216" y="357" fill="currentColor" font-size="11" opacity="0.85">• MockRunner（离线）</text>
-          <text x="216" y="376" fill="currentColor" font-size="11" opacity="0.85">• Codex / Antigravity</text>
-          <text x="216" y="395" fill="currentColor" font-size="11" opacity="0.85">• 可选 Orca ADE 后端</text>
-          <text x="216" y="414" fill="currentColor" font-size="11" opacity="0.85">• 进展感知超时续跑</text>
-          <rect x="384" y="314" width="165" height="120" rx="8" fill="rgba(148,163,184,0.12)" stroke="#fbbf24" stroke-opacity="0.45" />
-          <text x="394" y="336" fill="currentColor" font-size="12" font-weight="700">多平台托管适配</text>
-          <text x="394" y="357" fill="currentColor" font-size="11" opacity="0.85">• LocalGit（merge-tree）</text>
-          <text x="394" y="376" fill="currentColor" font-size="11" opacity="0.85">• GitHub CLI + App</text>
-          <text x="394" y="395" fill="currentColor" font-size="11" opacity="0.85">• GitLab 纯标准库</text>
-          <text x="394" y="414" fill="currentColor" font-size="11" opacity="0.85">• Bitbucket Cloud/Srv</text>
-
-          <!-- Domain 5: Observability & Harness -->
-          <rect x="596" y="255" width="448" height="195" rx="12" fill="rgba(52,211,153,0.08)" stroke="#34d399" stroke-width="1.5" />
-          <text x="610" y="280" fill="#34d399" font-size="13" font-weight="700">5. 只读观测控制台与 Harness 诊断（Observability &amp; Harness）</text>
-          <text x="610" y="299" fill="currentColor" font-size="11.5" opacity="0.8">100% GET /api/* + /api/events SSE · 零写接口 · OpenAPI -> schema.d.ts</text>
-          <rect x="608" y="314" width="206" height="120" rx="8" fill="rgba(148,163,184,0.12)" stroke="#34d399" stroke-opacity="0.45" />
-          <text x="618" y="336" fill="currentColor" font-size="12" font-weight="700">三视图 React 控制台</text>
-          <text x="618" y="357" fill="currentColor" font-size="11" opacity="0.85">• Specs 三分区 + DAG 栈</text>
-          <text x="618" y="376" fill="currentColor" font-size="11" opacity="0.85">• Needs You 一键复制 CLI</text>
-          <text x="618" y="395" fill="currentColor" font-size="11" opacity="0.85">• Runs 轮次收敛瀑布流</text>
-          <text x="618" y="414" fill="currentColor" font-size="11" opacity="0.85">• Harness 遥测与经验目录</text>
-          <rect x="826" y="314" width="206" height="120" rx="8" fill="rgba(148,163,184,0.12)" stroke="#34d399" stroke-opacity="0.45" />
-          <text x="836" y="336" fill="currentColor" font-size="12" font-weight="700">Harness 只读顾问</text>
-          <text x="836" y="357" fill="currentColor" font-size="11" opacity="0.85">• 一次通过率 / 误报过滤率</text>
-          <text x="836" y="376" fill="currentColor" font-size="11" opacity="0.85">• 4 阶段 P50 / P95 延迟</text>
-          <text x="836" y="395" fill="currentColor" font-size="11" opacity="0.85">• 失败聚类 + 建议 CLI</text>
-          <text x="836" y="414" fill="currentColor" font-size="11" opacity="0.85">• lesson distill -> active</text>
-
-          <!-- Flow arrows -->
-          <line x1="231" y1="118" x2="264" y2="118" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)" />
-          <line x1="561" y1="118" x2="594" y2="118" stroke="#fb7185" stroke-width="2" marker-end="url(#arr-rose)" />
-          <line x1="414" y1="215" x2="414" y2="253" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)" />
-          <path d="M 561 182 L 579 182 L 579 345 L 594 345" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#arr-green)" />
-          <line x1="820" y1="255" x2="820" y2="218" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arr-rose)" />
-        </svg>
-      </div>
-    </section>
-
-    <section>
-      <div class="section-head">
-        <h3>六篇双粒度中文实现导览（宏观主干 + 可展开微观下钻）</h3>
-        <span>每条代码与测试锚点均在 CI 通过 AST 实时核验</span>
-      </div>
-      <div class="grid">
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 01</span>
-            <span class="card-meta">8 步 · 3 下钻</span>
+        <div class="panel">
+          <div class="panel-header">
+            <strong>SQLite WAL 事件账本与 CLI 操作指引</strong>
+            <span class="pill pill-emerald mono">SSE /api/events</span>
           </div>
-          <h4>Spec 契约到合入归档的完整自主闭环与四道门控</h4>
-          <p>覆盖三色 DFS 环检测、隔离工作树 Hook 禁用与点文件边界、进展感知续跑及 LocalGitAdapter 无污染 merge-tree 合入。</p>
-          <div class="card-links">
-            <span class="card-meta">trace-zero-touch-lifecycle</span>
-            <a href="zh/tours/01-spec-lifecycle-and-gates.md">阅读导览源码 →</a>
+          <div class="panel-body">
+            <div class="terminal-box" style="margin-bottom:12px;">
+              <div class="terminal-head mono">
+                <span class="win-dots"><span></span><span></span><span></span></span>
+                <span>.forgecruise/state/runtime.db · events (WAL)</span>
+              </div>
+              <div id="eventLedgerBox" class="terminal-body mono"></div>
+            </div>
+            <div style="font-size:11px;color:var(--text-3);margin-bottom:6px;">当前建议执行的终端命令（单一变更入口）：</div>
+            <div class="cmd-bar">
+              <code class="mono" id="sandboxCliCmd" style="font-size:12px;">forgecruise run once</code>
+              <button type="button" class="btn" id="copySandboxCmd">复制命令</button>
+            </div>
           </div>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 02</span>
-            <span class="card-meta">7 步 · 3 下钻</span>
-          </div>
-          <h4>三层收敛审查体系与“无复现，不阻塞”临时沙箱 PoC 门控</h4>
-          <p>剖析认识论防火墙、工作树只读快照、Round 0 大 Diff 分片、Skeptic 反驳、PoC 退出码裁决矩阵与冻结增量单调收敛。</p>
-          <div class="card-links">
-            <span class="card-meta">trace-review-convergence-poc</span>
-            <a href="zh/tours/02-convergent-review-and-poc-gate.md">阅读导览源码 →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 03</span>
-            <span class="card-meta">7 步 · 3 下钻</span>
-          </div>
-          <h4>事件驱动并发调度器、排他规则与按分支串行化 Merge Queue</h4>
-          <p>解析 ProcessFileLock 保留 inode 原理、无队头阻塞补位、SQLite BEGIN IMMEDIATE 原子认领、路径重叠排他与试合并新鲜度守卫。</p>
-          <div class="card-links">
-            <span class="card-meta">trace-concurrent-merge-queue</span>
-            <a href="zh/tours/03-concurrent-scheduler-and-merge-queue.md">阅读导览源码 →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 04</span>
-            <span class="card-meta">6 步 · 2 下钻</span>
-          </div>
-          <h4>多项目控制面、双循环分阶段协作与跨平台 Git 交接通道</h4>
-          <p>贯通 resolve_workspace 五层配置、RepoManager 托管克隆、WorkspaceDaemon 配额隔离、fc/state 孤儿分支 CAS 与三大托管平台适配。</p>
-          <div class="card-links">
-            <span class="card-meta">trace-human-gates</span>
-            <a href="zh/tours/04-multi-project-dual-loop-handoff.md">阅读导览源码 →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 05</span>
-            <span class="card-meta">6 步 · 2 下钻</span>
-          </div>
-          <h4>集成分支栈、多 Spec 协同交付与 Promotion 整体提升闭环</h4>
-          <p>展示共享 feat/* 分支供给与 retarget、spec promote 排空门控、base_sync_strategy 漂移校验、整体零经验审查与前端三分区拓扑 DAG。</p>
-          <div class="card-links">
-            <span class="card-meta">integration-stacks</span>
-            <a href="zh/tours/05-integration-branches-and-promotion.md">阅读导览源码 →</a>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <span class="tour-num">TOUR 06</span>
-            <span class="card-meta">7 步 · 3 下钻</span>
-          </div>
-          <h4>只读工程控制台、Harness 诊断自演进与可选 Orca ADE 集成</h4>
-          <p>拆解跨进程 WAL + asyncio.Queue 混合 SSE、OpenAPI 契约同步、Harness 遥测与经验隔离注入，以及 Orca Linux 护栏与原子 --json 原语。</p>
-          <div class="card-links">
-            <span class="card-meta">trace-human-gates</span>
-            <a href="zh/tours/06-readonly-console-harness-and-orca.md">阅读导览源码 →</a>
-          </div>
-        </article>
+        </div>
       </div>
     </section>
 
-    <section>
-      <div class="section-head">
-        <h3>中文文档单一真相源索引</h3>
-        <span>零重复维护 · 所有相对路径均受 CI 链接完整性校验</span>
-      </div>
-      <div class="doc-links">
-        <a class="doc-item" href="zh/README.md">
-          <strong>工程师手册总览（docs/zh/README.md）</strong>
-          <span>第一性原理、核心架构减法清单、docs-app 启动指引与 6 篇导览入口</span>
-        </a>
-        <a class="doc-item" href="zh/codebase-map.md">
-          <strong>AST 自动同步源码地图（codebase-map.md）</strong>
-          <span>由 modules.yaml 与 live AST 确定性生成的全量模块、接口与 CLI 索引</span>
-        </a>
-        <a class="doc-item" href="zh/workflow-guide.md">
-          <strong>实战工作流手册（workflow-guide.md）</strong>
-          <span>单仓/多项目初始化、Spec 契约编写范式与四道 Needs You 处置清单</span>
-        </a>
-        <a class="doc-item" href="zh/harness-evolution.md">
-          <strong>Harness 自演进详解（harness-evolution.md）</strong>
-          <span>遥测分位数、失败聚类、只读建议与仓内版本化 Lessons 认识论隔离</span>
-        </a>
+    <!-- 模块 2：四层架构剖面图与源码地图 -->
+    <section id="tab-arch" class="view-section">
+      <div class="arch-split">
+        <div class="panel">
+          <div class="panel-header">
+            <strong>四层扁平化架构剖面图（1:1 Package Map）</strong>
+            <span class="pill pill-accent mono">forgecruise/ + web/</span>
+          </div>
+          <div class="panel-body" id="archLayerStack"></div>
+        </div>
+
+        <div class="panel" style="align-self:start;">
+          <div class="panel-header">
+            <strong id="archTitle">模块源码下钻详情</strong>
+            <span class="pill pill-accent mono" id="archPathBadge">forgecruise/engine.py</span>
+          </div>
+          <div class="panel-body" id="archInspectorBody"></div>
+        </div>
       </div>
     </section>
 
-    <footer>
-      <span>ForgeCruise · Self-hosted Autonomous Software Engineering Engine</span>
-      <span>100% Air-Gapped Portal · 完整交互探索请运行 <code>cd docs-app &amp;&amp; npm install &amp;&amp; npm run dev</code></span>
-    </footer>
-  </div>
+    <!-- 模块 3：四道安全门控管线模拟器与边界矩阵 -->
+    <section id="tab-matrix" class="view-section">
+      <div class="panel" style="margin-bottom:16px;">
+        <div class="panel-header">
+          <div>
+            <strong style="font-size:13.5px;">实时四道安全门控拦截管线模拟器</strong>
+            <span style="margin-left:8px;font-size:12px;color:var(--text-2);">点击下方契约参数组合，实时观察请求在哪一道控制面防线被放行或拦截</span>
+          </div>
+          <span class="pill" id="simVerdictBadge">计算中</span>
+        </div>
+        <div class="panel-body">
+          <!-- Visual 4-Gate Pipeline -->
+          <div class="gate-pipe" id="gatePipelineVisual"></div>
+
+          <div class="grid-2" style="margin-top:14px;">
+            <div class="recessed" style="padding:14px;" id="simControlPanel"></div>
+            <div class="card" style="padding:16px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;" id="simVerdictBody"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <strong>五大非妥协架构不变量对照矩阵</strong>
+          <span class="pill pill-amber">Python 控制面确定性裁决</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>安全维度</th>
+                <th>控制面强约束机制</th>
+                <th>防御的典型风险</th>
+                <th>人工介入或恢复方式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>1. 前置意图门控</strong></td>
+                <td><code>kind: feat</code> 默认启用 <code>spec_review: true</code>，标记 <code>ready</code> 时停在 <code>review_required</code></td>
+                <td>需求边界尚未对齐就启动多轮大模型编码与测试，浪费算力</td>
+                <td><code>forgecruise spec approve &lt;ID&gt;</code></td>
+              </tr>
+              <tr>
+                <td><strong>2. 路径与受保护区守卫</strong></td>
+                <td>Python 控制面直接扫描已提交、未暂存与未跟踪文件，核对 <code>protected_paths</code> 与 <code>allowed_paths</code>，严禁运行期自动改写 <code>spec.md</code></td>
+                <td>Agent 私自删改 <code>tests/</code> 让测试“假通过”，或意外篡改 <code>.github/</code> 流水线</td>
+                <td>暂停为 <code>path_boundary_violation</code>（不提 PR），核实后 <code>forgecruise run retry &lt;ID&gt;</code></td>
+              </tr>
+              <tr>
+                <td><strong>3. 沙箱 Hook 与凭据隔离</strong></td>
+                <td>所有 Git 命令强制附加 <code>-c core.hooksPath=/dev/null</code>；子进程使用最小环境变量白名单剥离 <code>GH_TOKEN</code>、<code>SSH_AUTH_SOCK</code> 等</td>
+                <td>工作区内恶意 Git Hook 执行宿主机任意脚本，或测试脚本外泄宿主凭据</td>
+                <td>由 <code>GitWorktreeSandbox</code> 在每次调用时自动零配置执行</td>
+              </tr>
+              <tr>
+                <td><strong>4. 有界自动修复熔断</strong></td>
+                <td>独立审查或 <code>verify_cmd</code> 未通过时最多执行 <code>max_autofix_rounds</code>（默认 2 轮），超限立即熔断</td>
+                <td>Agent 陷入无限“修东墙补西墙”死循环、持续刷爆 Token 预算</td>
+                <td>暂停为 <code>circuit_breaker_tripped</code>，拆分任务或补充指引后重试</td>
+              </tr>
+              <tr>
+                <td><strong>5. 单一写入口与只读 Web</strong></td>
+                <td><code>/api/*</code> 仅注册 <code>GET</code> 与 SSE 路由，零登录态与零写接口；受保护分支强制等待人工 PR 审批</td>
+                <td>Web CRUD 与本地 Git 契约双写冲突、未授权越权修改、主干分支无人把关自动合入</td>
+                <td><code>forgecruise pr approve &lt;ID&gt;</code> 或原生 GitHub PR Review Approve</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模块 4：Harness 遥测诊断与认识论隔离实验室 -->
+    <section id="tab-harness" class="view-section">
+      <div class="grid-4" style="margin-bottom:16px;">
+        <div class="panel panel-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-size:11px;color:var(--text-3);font-weight:600;">累计运行 / 已合入</div>
+            <div class="mono" style="font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-0.02em;">18 <span style="font-size:14px;color:var(--text-3);">/ 15</span></div>
+          </div>
+          <div>
+            <div class="meter-track" style="margin-bottom:5px;">
+              <div style="width:83%;background:var(--emerald);"></div>
+              <div style="width:17%;background:var(--amber);"></div>
+            </div>
+            <div style="font-size:11px;color:var(--text-2);">83% 自动闭环 · 3 次精准停靠门控</div>
+          </div>
+        </div>
+
+        <div class="panel panel-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-size:11px;color:var(--text-3);font-weight:600;">首轮独立审查通过率</div>
+            <div class="mono" style="font-size:24px;font-weight:700;margin-top:4px;color:var(--emerald);letter-spacing:-0.02em;">77.8%</div>
+          </div>
+          <div>
+            <div class="meter-track" style="margin-bottom:5px;">
+              <div style="width:77.8%;background:var(--emerald);"></div>
+            </div>
+            <div style="font-size:11px;color:var(--text-2);">激活仓内经验后较初期提升 +24%</div>
+          </div>
+        </div>
+
+        <div class="panel panel-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-size:11px;color:var(--text-3);font-weight:600;">平均 Auto-Fix 轮次</div>
+            <div class="mono" style="font-size:24px;font-weight:700;margin-top:4px;letter-spacing:-0.02em;">0.33 <span style="font-size:13px;color:var(--text-3);">/ 2.0</span></div>
+          </div>
+          <div>
+            <div class="meter-track" style="margin-bottom:5px;">
+              <div style="width:16.5%;background:var(--accent);"></div>
+            </div>
+            <div style="font-size:11px;color:var(--text-2);">严格收敛于 2 轮熔断预算内</div>
+          </div>
+        </div>
+
+        <div class="panel panel-body" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;">
+          <div style="font-size:11px;color:var(--text-3);font-weight:600;">阶段耗时分布 (P50 实心 / P95 浅色)</div>
+          <div style="display:flex;flex-direction:column;gap:7px;" class="mono">
+            <div class="latency-row">
+              <span style="color:var(--text-2);">Coding</span>
+              <div class="latency-track">
+                <div class="latency-p95" style="width:100%;background:var(--accent);"></div>
+                <div class="latency-p50" style="width:53%;background:var(--accent);"></div>
+              </div>
+              <span style="text-align:right;font-size:10.5px;">18s / 34s</span>
+            </div>
+            <div class="latency-row">
+              <span style="color:var(--text-2);">Review</span>
+              <div class="latency-track">
+                <div class="latency-p95" style="width:56%;background:var(--emerald);"></div>
+                <div class="latency-p50" style="width:32%;background:var(--emerald);"></div>
+              </div>
+              <span style="text-align:right;font-size:10.5px;">11s / 19s</span>
+            </div>
+            <div class="latency-row">
+              <span style="color:var(--text-2);">Verify</span>
+              <div class="latency-track">
+                <div class="latency-p95" style="width:12%;background:var(--blue);"></div>
+                <div class="latency-p50" style="width:6%;background:var(--blue);"></div>
+              </div>
+              <span style="text-align:right;font-size:10.5px;">1.4s / 2.9s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-header">
+            <strong>只读诊断顾问（Improvement Suggestions）</strong>
+            <span class="pill pill-amber">绝不静默自改配置或代码</span>
+          </div>
+          <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;background:var(--recessed);">
+            <div class="card" style="padding:13px;">
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+                <span class="mono" style="font-weight:700;">SUG-001</span>
+                <span class="pill pill-amber">MEDIUM</span>
+                <span class="pill">review_quality</span>
+              </div>
+              <div style="font-weight:650;margin-bottom:4px;">将高频 OpenAPI 类型同步遗漏提炼为激活经验</div>
+              <div style="font-size:12px;color:var(--text-2);margin-bottom:10px;">证据：2 次运行在修改 <code>forgecruise/models.py</code> 后因未同步重生成 <code>schema.d.ts</code> 触发首轮自动修复。</div>
+              <div class="cmd-bar">
+                <code class="mono" style="font-size:11.5px;">forgecruise lesson activate LES-002</code>
+                <button type="button" class="btn copy-inline" data-cmd="forgecruise lesson activate LES-002">复制</button>
+              </div>
+            </div>
+
+            <div class="card" style="padding:13px;">
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+                <span class="mono" style="font-weight:700;">SUG-002</span>
+                <span class="pill pill-rose">HIGH</span>
+                <span class="pill">boundary</span>
+              </div>
+              <div style="font-weight:650;margin-bottom:4px;">收紧或显式授权 FIX-004 的测试目录修改边界</div>
+              <div style="font-size:12px;color:var(--text-2);margin-bottom:10px;">证据：<code>run-014</code> 触碰受保护路径 <code>tests/unit/test_specs_and_config.py</code> 被提交前硬拦截。</div>
+              <div class="cmd-bar">
+                <code class="mono" style="font-size:11.5px;">forgecruise spec show FIX-004</code>
+                <button type="button" class="btn copy-inline" data-cmd="forgecruise spec show FIX-004">复制</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <strong>认识论隔离（Epistemic Isolation）实时分流实验台</strong>
+            <span class="pill pill-emerald">签名级物理隔离</span>
+          </div>
+          <div class="panel-body">
+            <!-- Live SVG Routing Diagram -->
+            <div class="recessed" style="padding:10px;margin-bottom:12px;">
+              <svg style="width:100%;height:auto;display:block;" viewBox="0 0 560 112" role="img" aria-label="认识论隔离分流示意">
+                <rect x="8" y="24" width="144" height="64" rx="7" fill="var(--surface)" stroke="var(--accent-border)" />
+                <text x="80" y="48" fill="var(--text)" font-size="11" font-weight="700" text-anchor="middle" class="mono">LessonInjector</text>
+                <text id="svgActiveLessonCount" x="80" y="68" fill="var(--accent)" font-size="10.5" font-weight="600" text-anchor="middle" class="mono">active: 1 / 3</text>
+
+                <!-- Active flow to coding -->
+                <path id="svgCodingFlow" d="M 152 44 H 346" stroke="var(--accent)" stroke-width="2" fill="none" class="flow-edge" />
+                <text x="249" y="36" fill="var(--accent)" font-size="9.5" font-weight="600" text-anchor="middle" class="mono">注入匹配 active 经验</text>
+
+                <!-- Blocked path to reviewer -->
+                <path d="M 152 72 H 264" stroke="var(--rose)" stroke-width="1.6" stroke-dasharray="3 3" fill="none" opacity="0.7" />
+                <rect x="266" y="57" width="70" height="28" rx="6" fill="var(--emerald-bg)" stroke="var(--emerald)" />
+                <text x="301" y="75" fill="var(--emerald)" font-size="9.5" font-weight="700" text-anchor="middle" class="mono">✕ 物理阻断</text>
+
+                <!-- Right Targets -->
+                <rect x="350" y="12" width="202" height="40" rx="7" fill="var(--accent-bg)" stroke="var(--accent-border)" />
+                <text x="451" y="30" fill="var(--accent)" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">run_coding(req, lessons)</text>
+                <text x="451" y="44" fill="var(--text-2)" font-size="9.5" text-anchor="middle">编码与 Auto-Fix 吸收工程经验</text>
+
+                <rect x="350" y="60" width="202" height="40" rx="7" fill="var(--emerald-bg)" stroke="var(--emerald-border)" />
+                <text x="451" y="78" fill="var(--emerald)" font-size="10.5" font-weight="700" text-anchor="middle" class="mono">run_review(req)</text>
+                <text x="451" y="92" fill="var(--text-2)" font-size="9.5" text-anchor="middle">恒定 0 经验 · 杜绝共享盲区</text>
+              </svg>
+            </div>
+
+            <div style="font-size:11.5px;color:var(--text-2);margin-bottom:8px;">切换下方三条仓内 YAML 经验的三态，实时观察两侧提示词差异：</div>
+            <div id="lessonLifecycleCards" style="display:flex;flex-direction:column;gap:7px;margin-bottom:12px;"></div>
+
+            <div class="grid-2">
+              <div class="recessed" style="padding:10px;">
+                <div class="mono" style="font-weight:700;font-size:11px;margin-bottom:6px;color:var(--accent);">run_coding(req, lessons)</div>
+                <div id="codingPromptTrace" class="mono" style="font-size:11px;white-space:pre-wrap;color:var(--text-2);"></div>
+              </div>
+              <div class="recessed" style="padding:10px;border-color:var(--emerald-border);">
+                <div class="mono" style="font-weight:700;font-size:11px;margin-bottom:6px;color:var(--emerald);">run_review(req) · 零污染</div>
+                <div class="mono" style="font-size:11px;white-space:pre-wrap;color:var(--text-2);">注入经验数: 0 (恒定为零)
+函数签名: 无 lessons 参数
+输入严格限定:
+- Spec 契约正文
+- Git Unified Diff
+- 变更文件清单</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
 
   <script>
     (function () {
-      var root = document.documentElement;
-      var btn = document.getElementById("themeToggle");
-      function syncLabel() {
-        var isDark = root.getAttribute("data-theme") !== "light";
-        btn.textContent = isDark ? "切换浅色主题" : "切换深色主题";
-      }
-      btn.addEventListener("click", function () {
-        var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-        root.setAttribute("data-theme", next);
-        syncLabel();
-      });
-      syncLabel();
+      // 1. 亮/暗双主题切换
+      var themeBtn = document.getElementById("themeToggle");
+      var savedTheme = "dark";
+      try {
+        savedTheme = localStorage.getItem("fc-showcase-theme") || "dark";
+      } catch (e) {}
 
-      var copyButtons = document.querySelectorAll("[data-copy]");
-      for (var i = 0; i < copyButtons.length; i++) {
-        copyButtons[i].addEventListener("click", function (ev) {
-          var targetId = ev.currentTarget.getAttribute("data-copy");
-          var codeEl = document.getElementById(targetId);
-          if (!codeEl) return;
-          var text = codeEl.textContent || "";
-          var button = ev.currentTarget;
-          function showFeedback(label) {
-            button.textContent = label;
-            window.setTimeout(function () { button.textContent = "复制"; }, 1600);
+      function applyTheme(mode) {
+        document.documentElement.setAttribute("data-theme", mode);
+        themeBtn.textContent = mode === "dark" ? "切换亮色主题" : "切换暗色主题";
+        try {
+          localStorage.setItem("fc-showcase-theme", mode);
+        } catch (e) {}
+      }
+      applyTheme(savedTheme === "light" ? "light" : "dark");
+
+      themeBtn.addEventListener("click", function () {
+        var cur = document.documentElement.getAttribute("data-theme");
+        applyTheme(cur === "dark" ? "light" : "dark");
+      });
+
+      // 2. 四大工作台模块切换（顶部栏与工作台栏双向同步）
+      function switchTab(target) {
+        document.querySelectorAll(".tab-btn").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-tab") === target);
+        });
+        document.querySelectorAll(".view-section").forEach(function (sec) {
+          sec.classList.toggle("active", sec.id === "tab-" + target);
+        });
+      }
+
+      document.querySelectorAll(".tab-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          switchTab(btn.getAttribute("data-tab"));
+          if (btn.closest(".topbar")) {
+            document.getElementById("workbenchAnchor").scrollIntoView({ behavior: "smooth", block: "start" });
           }
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(
-              function () { showFeedback("已复制"); },
-              function () { showFeedback("复制失败，请手动复制"); }
-            );
+        });
+      });
+
+      // 通用剪贴板复制反馈
+      function copyText(text, btnEl) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(function () {});
+        }
+        var orig = btnEl.textContent;
+        btnEl.textContent = "已复制";
+        setTimeout(function () { btnEl.textContent = orig; }, 1400);
+      }
+
+      document.querySelectorAll(".copy-inline").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          copyText(btn.getAttribute("data-cmd") || "", btn);
+        });
+      });
+
+      // 3. 全景架构图点击下钻
+      var PANO_INFO = {
+        surface: {
+          title: "单一状态写入口（Single Mutation Surface）",
+          path: "specs/active/ + forgecruise/cli/main.py",
+          desc: "工程师通过 Git 文件、CLI 与原生 PR 定义意图与做审批决策，彻底消除 Web CRUD 与 Git 仓双写冲突。",
+          invariants: "1 Spec = 1 Worktree = 1 PR · 全子命令支持 --json",
+          jumpTab: "arch",
+          jumpPath: "forgecruise/cli/main.py"
+        },
+        engine: {
+          title: "Single-Writer WorkflowEngine 编排内核",
+          path: "forgecruise/engine.py",
+          desc: "驱动启动对账恢复、depends_on 拓扑解锁、有界 2 轮 Auto-Fix 循环与契约防篡改守卫。",
+          invariants: "运行期严禁自动修改 spec.md 拓宽 allowed_paths",
+          jumpTab: "sandbox",
+          jumpPath: "forgecruise/engine.py"
+        },
+        sandbox: {
+          title: "GitWorktreeSandbox 确定性隔离沙箱",
+          path: "forgecruise/workspace.py",
+          desc: "为每份 Spec 分配独立 git worktree，强制关闭 Git Hooks 并在剥离宿主凭据的干净环境中验证 Diff 与 verify_cmd。",
+          invariants: "-c core.hooksPath=/dev/null · 剥离 GH_TOKEN / SSH_AUTH_SOCK",
+          jumpTab: "matrix",
+          jumpPath: "forgecruise/workspace.py"
+        },
+        gates: {
+          title: "四大高杠杆 Needs You 人工门控",
+          path: "forgecruise/models.py · NeedsHumanGate",
+          desc: "常规特性零打扰闭环；仅在前置契约审批、路径越界、修复熔断与受保护主干合入四处请求人工介入。",
+          invariants: "每个门控附带明确原因与可一键复制的 CLI 恢复命令",
+          jumpTab: "matrix",
+          jumpPath: "forgecruise/engine.py"
+        },
+        firewall: {
+          title: "认识论隔离防火墙（Epistemic Firewall）",
+          path: "forgecruise/ports.py · AgentRunner",
+          desc: "在 Python Protocol 接口签名层面将 run_coding(req, lessons) 与 run_review(req) 物理拆离，防止审查员被错误先验同化。",
+          invariants: "审查步骤 lessons_injected 恒为空数组 []",
+          jumpTab: "harness",
+          jumpPath: "forgecruise/harness/lessons.py"
+        },
+        reviewer: {
+          title: "独立只读代码审查器（Independent Reviewer）",
+          path: "forgecruise/runners/codex.py",
+          desc: "基于 Spec 契约与 Git Unified Diff 独立审视变更，使用 --sandbox read-only 并结构化产出 Blocker / Major / Minor 发现。",
+          invariants: "0 Blocker 且 0 Major 方可进入确定性验证阶段",
+          jumpTab: "harness",
+          jumpPath: "forgecruise/runners/"
+        },
+        lessons: {
+          title: "Git 仓内版本化经验库（specs/lessons/*.yaml）",
+          path: "forgecruise/harness/lessons.py",
+          desc: "从自动修复轨迹中提炼候选经验（candidate），经人工审校激活（active）后按 kind 与路径前缀单向注入编码提示词。",
+          invariants: "candidate 与 archived 经验绝不注入运行",
+          jumpTab: "harness",
+          jumpPath: "forgecruise/harness/lessons.py"
+        },
+        console: {
+          title: "100% 只读三视图工程控制台与 Harness 顾问",
+          path: "forgecruise/api/app.py + web/src/",
+          desc: "仅暴露 GET /api/* 与 /api/events SSE 流，实时呈现 Board、Runs 多轮时间线与 Harness 只读诊断建议。",
+          invariants: "OpenAPI 严格零 POST / PUT / PATCH / DELETE 路由",
+          jumpTab: "arch",
+          jumpPath: "forgecruise/api/app.py"
+        },
+        store: {
+          title: "SQLite WAL 运行时存储与单调事件账本",
+          path: "forgecruise/store.py",
+          desc: "单连接 RLock 串行写入 6 张核心表并维护自增事件游标，支持跨进程 CLI 写操作毫秒级唤醒浏览器 SSE。",
+          invariants: "PRAGMA journal_mode=WAL · 崩溃后可精确对账恢复",
+          jumpTab: "arch",
+          jumpPath: "forgecruise/store.py"
+        }
+      };
+
+      var selectedPano = "engine";
+      var panoInspectorEl = document.getElementById("panoInspector");
+
+      function renderPanoInspector() {
+        var info = PANO_INFO[selectedPano];
+        document.querySelectorAll(".svg-node[data-pano]").forEach(function (el) {
+          el.classList.toggle("selected", el.getAttribute("data-pano") === selectedPano);
+        });
+
+        panoInspectorEl.innerHTML =
+          '<div>' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">' +
+              '<strong style="font-size:13.5px;">' + info.title + '</strong>' +
+              '<span class="pill pill-accent mono">' + info.path + '</span>' +
+            '</div>' +
+            '<div style="font-size:12px;color:var(--text-2);">' + info.desc + '</div>' +
+          '</div>' +
+          '<div class="recessed" style="padding:9px 11px;">' +
+            '<div style="font-size:10.5px;color:var(--text-3);font-weight:600;margin-bottom:2px;">核心硬性不变量</div>' +
+            '<div class="mono" style="font-size:11.5px;color:var(--text);">' + info.invariants + '</div>' +
+          '</div>' +
+          '<div>' +
+            '<button type="button" class="btn primary" id="panoJumpBtn">在下方深入体验 →</button>' +
+          '</div>';
+
+        document.getElementById("panoJumpBtn").addEventListener("click", function () {
+          switchTab(info.jumpTab);
+          if (info.jumpTab === "arch" && info.jumpPath) {
+            selectedArchPath = info.jumpPath;
+            renderArch();
+          }
+          document.getElementById("workbenchAnchor").scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
+
+      document.querySelectorAll(".svg-node[data-pano]").forEach(function (node) {
+        node.addEventListener("click", function () {
+          selectedPano = node.getAttribute("data-pano");
+          renderPanoInspector();
+        });
+        node.addEventListener("keydown", function (ev) {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            selectedPano = node.getAttribute("data-pano");
+            renderPanoInspector();
+          }
+        });
+      });
+      renderPanoInspector();
+
+      // 4. 模块 1：状态机 SVG 拓扑推演沙盘
+      var SCENARIOS = [
+        {
+          id: "zero-touch",
+          label: "① 特性分支零打扰闭环",
+          steps: [
+            { node: "ready", edges: ["edge-draft-ready"], tone: "normal", title: "契约标记就绪并自动认领", desc: "工程师对 FIX-002（target_branch: feat/stream, spec_review: false）执行 ready，上游 depends_on 已合入，调度器立即分配执行槽位。", worktree: "创建 .forgecruise/state/worktrees/FIX-002", reviewer: "待命", events: "[1] spec.updated: FIX-002 -> ready\n[2] run.started: run-001 (branch fc/FIX-002-cursor)", cmd: "forgecruise run once --spec FIX-002" },
+            { node: "coding", edges: ["edge-ready-coding"], tone: "normal", title: "隔离工作区编码 + 激活经验注入", desc: "GitWorktreeSandbox 禁用全部 Git Hooks；LessonInjector 匹配并向编码提示词单向注入激活经验 LES-001。", worktree: "修改 app/cursor.py（已隔离）", reviewer: "未启动", events: "[3] step.coding: 注入经验 [LES-001]，耗时 420ms", cmd: "forgecruise run status" },
+            { node: "path_guard", edges: ["edge-coding-guard"], tone: "normal", title: "控制面路径边界校验与 PR 同步", desc: "Python 控制面核对所有变更文件均落在 allowed_paths 内且未触碰 protected_paths，提交并同步 PR #1。", worktree: "1 个文件全部合规 · PR #1 已同步", reviewer: "准备介入", events: "[4] step.path_check: 1 个文件均在边界内\n[5] step.pr_sync: 同步 PR #1", cmd: "forgecruise run status" },
+            { node: "in_review", edges: ["edge-guard-review"], tone: "normal", title: "认识论隔离的独立代码审查", desc: "启动只读 Independent Reviewer，传入 0 条经验（防止共享提示词偏见），返回 0 Blocker / 0 Major。", worktree: "只读检视 Unified Diff", reviewer: "0 经验注入 · 结论：通过", events: "[6] run.phase_changed: in_review\n[7] step.review: lessons_injected=[] -> 0 阻塞问题", cmd: "forgecruise run status" },
+            { node: "verifying", edges: ["edge-review-verify"], tone: "normal", title: "清洗环境变量后执行确定性 verify_cmd", desc: "控制面剥离 GH_TOKEN / SSH_AUTH_SOCK 等宿主凭据后运行 pytest -q，真实退出码为 0。", worktree: "pytest -q -> exit 0 (190ms)", reviewer: "已完成", events: "[8] run.phase_changed: verifying\n[9] step.verify: pytest -q 通过", cmd: "forgecruise harness report" },
+            { node: "merged", edges: ["edge-verify-merged"], tone: "success", title: "Squash 合入与契约自动归档", desc: "目标分支 feat/stream 非受保护分支，自动完成无冲突 Squash Merge，安全回收工作区并将契约移入 specs/archive/。", worktree: "已安全清理回收", reviewer: "已完成", events: "[10] run.merged: Squash 合入 feat/stream (8f31c20a)\n[11] spec.archived: specs/archive/FIX-002-cursor/spec.md", cmd: "forgecruise spec list" }
+          ]
+        },
+        {
+          id: "spec-gate",
+          label: "② 前置方案审批 (Needs You #1)",
+          steps: [
+            { node: "draft", edges: [], tone: "normal", title: "编写高影响 Feature 契约", desc: "新建 FEAT-001（kind: feat 默认开启 spec_review: true），明确接口边界与 allowed_paths。", worktree: "尚未创建（零算力消耗）", reviewer: "未启动", events: "[1] spec.created: FEAT-001 (spec_review=true)", cmd: "forgecruise spec ready FEAT-001" },
+            { node: "review_required", edges: ["edge-draft-g1"], tone: "gate", title: "触发 Needs You #1: spec_review_required", desc: "在消耗任何大模型 Token 前主动停靠，等待工程师确认接口设计与路径边界。", worktree: "0 Token 消耗等待审批", reviewer: "未启动", events: "[2] spec.review_required: 等待人工执行 spec approve", cmd: "forgecruise spec approve FEAT-001" },
+            { node: "ready", edges: ["edge-g1-ready"], tone: "success", title: "人工批准契约，进入自动调度队列", desc: "工程师执行 spec approve 后，契约写入 spec_approved: true 并转入 ready，进入后续自动化闭环。", worktree: "准备拉起隔离工作区", reviewer: "待命", events: "[3] spec.approved: FEAT-001 -> ready", cmd: "forgecruise run once --spec FEAT-001" }
+          ]
+        },
+        {
+          id: "autofix-converge",
+          label: "③ 审查抓 Bug → Auto-Fix 收敛",
+          steps: [
+            { node: "coding", edges: ["edge-ready-coding"], tone: "normal", title: "首轮编码完成并通过路径守卫", desc: "Agent 完成初版实现，通过路径边界校验并同步至 PR #4。", worktree: "HEAD a91c02b1", reviewer: "待命", events: "[1] run.started: run-004\n[2] step.pr_sync: PR #4 已打开", cmd: "forgecruise run status" },
+            { node: "in_review", edges: ["edge-coding-guard", "edge-guard-review"], tone: "gate", title: "独立审查抓出 1 个 Blocker 缺陷", desc: "零经验隔离的独立审查员发现非数字游标输入未做空值防护（Severity: Blocker），阻断合入。", worktree: "保留当前隔离工作区", reviewer: "0 经验注入 · 报出 1 Blocker", events: "[3] step.review (round 0): 失败 -> 发现 1 个 Blocker", cmd: "forgecruise run status" },
+            { node: "auto_fixing", edges: ["edge-autofix-in"], tone: "gate", title: "启动第 1 轮有界 Auto-Fix 修复", desc: "当前轮次 1 <= max_autofix_rounds (2)，引擎携带审查发现与激活经验回流原工作区修复。", worktree: "在原工作区提交修复补丁", reviewer: "等待复审", events: "[4] run.phase_changed: auto_fixing (round 1/2)\n[5] step.autofix: 修复游标校验逻辑", cmd: "forgecruise run status" },
+            { node: "verifying", edges: ["edge-autofix-out", "edge-coding-guard", "edge-guard-review", "edge-review-verify"], tone: "success", title: "复审 0 阻塞问题 + 确定性验证全绿", desc: "Round 1 复审确认 Blocker 已消除，控制面执行 pytest -q 全绿，并可沉淀为仓内经验。", worktree: "HEAD d40e9912 (clean)", reviewer: "Round 1 复审通过", events: "[6] step.review (round 1): 通过 (0 Blocker / 0 Major)\n[7] step.verify: pytest -q 退出码 0", cmd: "forgecruise lesson distill --run run-004" }
+          ]
+        },
+        {
+          id: "circuit-breaker",
+          label: "④ 超出修复预算熔断 (Needs You #3)",
+          steps: [
+            { node: "coding", edges: ["edge-ready-coding"], tone: "normal", title: "初版代码进入验证闭环", desc: "初版变更通过路径守卫，进入审查与验证流程。", worktree: "fc/FIX-008-race", reviewer: "待命", events: "[1] run.started: run-008", cmd: "forgecruise run status" },
+            { node: "auto_fixing", edges: ["edge-coding-guard", "edge-guard-review", "edge-review-verify", "edge-verify-fix"], tone: "gate", title: "连续 2 轮 Auto-Fix 未能收敛", desc: "Round 1 与 Round 2 修复后并发竞争测试依旧失败，2 轮修复预算已全部耗尽。", worktree: "已耗尽 2/2 修复预算", reviewer: "已完成两轮核验", events: "[2] step.autofix (round 1/2) -> verify failed\n[3] step.autofix (round 2/2) -> verify failed", cmd: "forgecruise run status" },
+            { node: "circuit_breaker_tripped", edges: ["edge-review-g3"], tone: "danger", title: "触发 Needs You #3: circuit_breaker_tripped", desc: "严防死循环烧爆 Token，引擎果断熔断停靠，完整保留三轮日志与工作区现场供工程师排查或拆分契约。", worktree: "现场完整保留待查", reviewer: "已停止", events: "[4] run.needs_human: gate=circuit_breaker_tripped", cmd: "forgecruise run retry FIX-008" }
+          ]
+        },
+        {
+          id: "pr-and-boundary",
+          label: "⑤ 路径拦截 (#2) 与主干审批 (#4)",
+          steps: [
+            { node: "path_boundary_violation", edges: ["edge-coding-guard", "edge-guard-g2"], tone: "danger", title: "场景 A — 越权改动 tests/ 触发 Needs You #2", desc: "若 Agent 试图修改未授权的 tests/test_core.py，控制面在提交与打开 PR 前直接硬拦截为 path_boundary_violation。", worktree: "拦截未提交越界文件: tests/test_core.py", reviewer: "未触发（前置阻断）", events: "[A] step.path_check: 失败 -> 触碰受保护路径 tests/\n[B] run.needs_human: gate=path_boundary_violation (0 PR 污染)", cmd: "forgecruise run retry FIX-003" },
+            { node: "verifying", edges: ["edge-guard-review", "edge-review-verify"], tone: "normal", title: "场景 B — 合规代码通过独立审查与 verify_cmd", desc: "所有变更均在授权边界内且审查与测试全绿，准备合入受保护主干 main。", worktree: "全部检查绿灯", reviewer: "0 Blocker / 0 Major", events: "[C] step.verify: 全绿，目标分支 main 命中 protected_branches", cmd: "forgecruise pr approve REFACTOR-001" },
+            { node: "awaiting_pr_approval", edges: ["edge-verify-g4"], tone: "gate", title: "触发 Needs You #4: awaiting_pr_approval", desc: "所有机械重复校验均已自动化完成，仅留最后一步高杠杆人工 PR 审批把关主干。", worktree: "PR #2 等待人工点头", reviewer: "已通过", events: "[D] run.needs_human: gate=awaiting_pr_approval", cmd: "forgecruise pr approve REFACTOR-001" },
+            { node: "merged", edges: ["edge-g4-merged"], tone: "success", title: "人工批准后自动 Squash Merge 并归档", desc: "执行 pr approve 后立即无冲突 Squash 合入 main，回收工作区并将契约归档至 specs/archive/。", worktree: "已回收 · 主干已更新", reviewer: "已归档", events: "[E] pr.approved -> run.merged: 合入 main 并归档契约", cmd: "forgecruise harness report" }
+          ]
+        }
+      ];
+
+      var curScenarioIdx = 0;
+      var curStepIdx = 0;
+      var playTimer = null;
+
+      var scenarioBtnsEl = document.getElementById("scenarioButtons");
+      var pipelineEl = document.getElementById("stepPipeline");
+      var frameCounterEl = document.getElementById("frameCounter");
+      var frameDetailEl = document.getElementById("frameDetailPanel");
+      var ledgerEl = document.getElementById("eventLedgerBox");
+      var sandboxCmdEl = document.getElementById("sandboxCliCmd");
+
+      function stopAutoPlay() {
+        if (playTimer) {
+          clearInterval(playTimer);
+          playTimer = null;
+          document.getElementById("autoPlayBtn").textContent = "自动推演";
+        }
+      }
+
+      function renderStateMachineSvg(sc) {
+        var visitedNodes = {};
+        var activeEdges = {};
+        for (var i = 0; i <= curStepIdx; i++) {
+          visitedNodes[sc.steps[i].node] = i < curStepIdx ? "visited" : "current";
+          (sc.steps[i].edges || []).forEach(function (eid) {
+            activeEdges[eid] = i === curStepIdx ? "current" : "visited";
+          });
+        }
+        var curTone = sc.steps[curStepIdx].tone;
+
+        document.querySelectorAll("#stateMachineSvg .sm-node").forEach(function (g) {
+          var id = g.getAttribute("data-sm");
+          var rect = g.querySelector("rect");
+          var state = visitedNodes[id];
+          var isGate = id === "review_required" || id === "awaiting_pr_approval";
+          var isDangerGate = id === "path_boundary_violation" || id === "circuit_breaker_tripped";
+
+          rect.style.filter = "";
+          if (state === "current") {
+            if (curTone === "danger" || isDangerGate) {
+              rect.setAttribute("fill", "var(--rose-bg)");
+              rect.setAttribute("stroke", "var(--rose)");
+              rect.setAttribute("stroke-width", "2.4");
+            } else if (curTone === "gate" || isGate) {
+              rect.setAttribute("fill", "var(--amber-bg)");
+              rect.setAttribute("stroke", "var(--amber)");
+              rect.setAttribute("stroke-width", "2.4");
+            } else if (curTone === "success") {
+              rect.setAttribute("fill", "var(--emerald-bg)");
+              rect.setAttribute("stroke", "var(--emerald)");
+              rect.setAttribute("stroke-width", "2.4");
+            } else {
+              rect.setAttribute("fill", "var(--accent-bg)");
+              rect.setAttribute("stroke", "var(--accent)");
+              rect.setAttribute("stroke-width", "2.4");
+            }
+            g.style.opacity = "1";
+          } else if (state === "visited") {
+            rect.setAttribute("fill", "var(--emerald-bg)");
+            rect.setAttribute("stroke", "var(--emerald-border)");
+            rect.setAttribute("stroke-width", "1.5");
+            g.style.opacity = "0.95";
           } else {
-            var ta = document.createElement("textarea");
-            ta.value = text;
-            document.body.appendChild(ta);
-            ta.select();
-            var copied = false;
-            try { copied = document.execCommand("copy"); } catch (e) { copied = false; }
-            document.body.removeChild(ta);
-            showFeedback(copied ? "已复制" : "复制失败，请手动复制");
+            rect.setAttribute("fill", "var(--surface)");
+            rect.setAttribute("stroke", isDangerGate ? "var(--rose-border)" : (isGate ? "var(--amber-border)" : "var(--border-strong)"));
+            rect.setAttribute("stroke-width", "1.2");
+            g.style.opacity = "0.52";
+          }
+        });
+
+        document.querySelectorAll("#stateMachineSvg .sm-edge").forEach(function (p) {
+          var st = activeEdges[p.id];
+          if (st === "current") {
+            p.setAttribute("stroke", "var(--accent)");
+            p.setAttribute("stroke-width", "2.3");
+            p.setAttribute("marker-end", "url(#smArrHi)");
+            p.style.opacity = "1";
+          } else if (st === "visited") {
+            p.setAttribute("stroke", "var(--emerald)");
+            p.setAttribute("stroke-width", "1.8");
+            p.setAttribute("marker-end", "url(#smArr)");
+            p.style.opacity = "0.85";
+          } else {
+            p.setAttribute("stroke", "var(--border-strong)");
+            p.setAttribute("stroke-width", "1.3");
+            p.setAttribute("marker-end", "url(#smArr)");
+            p.style.opacity = "0.35";
           }
         });
       }
+
+      function renderSandbox() {
+        var sc = SCENARIOS[curScenarioIdx];
+        var st = sc.steps[curStepIdx];
+
+        scenarioBtnsEl.innerHTML = "";
+        SCENARIOS.forEach(function (item, idx) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn" + (idx === curScenarioIdx ? " primary" : "");
+          b.textContent = item.label;
+          b.addEventListener("click", function () {
+            stopAutoPlay();
+            curScenarioIdx = idx;
+            curStepIdx = 0;
+            renderSandbox();
+          });
+          scenarioBtnsEl.appendChild(b);
+        });
+
+        renderStateMachineSvg(sc);
+
+        pipelineEl.innerHTML = "";
+        sc.steps.forEach(function (stepObj, idx) {
+          var node = document.createElement("button");
+          node.type = "button";
+          var cls = "btn mono";
+          if (idx === curStepIdx) {
+            cls += " primary";
+          } else if (idx < curStepIdx) {
+            node.style.borderColor = "var(--emerald-border)";
+            node.style.color = "var(--emerald)";
+          }
+          node.className = cls;
+          node.style.fontSize = "11px";
+          node.textContent = (idx + 1) + ". " + stepObj.node;
+          node.addEventListener("click", function () {
+            stopAutoPlay();
+            curStepIdx = idx;
+            renderSandbox();
+          });
+          pipelineEl.appendChild(node);
+        });
+
+        frameCounterEl.textContent = "Step " + (curStepIdx + 1) + " / " + sc.steps.length;
+        var pillClass = st.tone === "danger" ? "pill-rose" : (st.tone === "gate" ? "pill-amber" : (st.tone === "success" ? "pill-emerald" : "pill-accent"));
+        frameDetailEl.innerHTML =
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">' +
+            '<span class="pill ' + pillClass + ' mono">' + st.node + '</span>' +
+            '<strong style="font-size:14px;">' + st.title + '</strong>' +
+          '</div>' +
+          '<p style="margin:0 0 14px 0;color:var(--text-2);font-size:12.5px;">' + st.desc + '</p>' +
+          '<div class="grid-2">' +
+            '<div class="recessed" style="padding:11px;">' +
+              '<div style="font-size:11px;color:var(--text-3);margin-bottom:4px;">Git Worktree 沙箱状态</div>' +
+              '<div class="mono" style="font-size:12px;font-weight:600;">' + st.worktree + '</div>' +
+            '</div>' +
+            '<div class="recessed" style="padding:11px;border-color:var(--emerald-border);">' +
+              '<div style="font-size:11px;color:var(--emerald);margin-bottom:4px;">独立审查器 (Epistemic Isolation)</div>' +
+              '<div class="mono" style="font-size:12px;font-weight:600;">' + st.reviewer + '</div>' +
+            '</div>' +
+          '</div>';
+
+        var logs = [];
+        for (var i = 0; i <= curStepIdx; i++) {
+          logs.push(sc.steps[i].events);
+        }
+        ledgerEl.textContent = logs.join("\n");
+        sandboxCmdEl.textContent = st.cmd;
+      }
+
+      document.getElementById("prevStepBtn").addEventListener("click", function () {
+        stopAutoPlay();
+        if (curStepIdx > 0) {
+          curStepIdx--;
+          renderSandbox();
+        }
+      });
+
+      document.getElementById("nextStepBtn").addEventListener("click", function () {
+        stopAutoPlay();
+        var sc = SCENARIOS[curScenarioIdx];
+        curStepIdx = curStepIdx < sc.steps.length - 1 ? curStepIdx + 1 : 0;
+        renderSandbox();
+      });
+
+      document.getElementById("resetStepBtn").addEventListener("click", function () {
+        stopAutoPlay();
+        curStepIdx = 0;
+        renderSandbox();
+      });
+
+      document.getElementById("autoPlayBtn").addEventListener("click", function () {
+        if (playTimer) {
+          stopAutoPlay();
+          return;
+        }
+        document.getElementById("autoPlayBtn").textContent = "暂停推演";
+        playTimer = setInterval(function () {
+          var sc = SCENARIOS[curScenarioIdx];
+          if (curStepIdx < sc.steps.length - 1) {
+            curStepIdx++;
+            renderSandbox();
+          } else {
+            stopAutoPlay();
+          }
+        }, 1500);
+      });
+
+      document.getElementById("copySandboxCmd").addEventListener("click", function () {
+        copyText(sandboxCmdEl.textContent || "", this);
+      });
+
+      renderSandbox();
+
+      // 5. 模块 2：四层架构剖面与源码下钻地图
+      var ARCH_LAYERS = [
+        {
+          layer: "LAYER 01 · 入口与 100% 只读展示层",
+          boundaryAfter: "↓ 单一写入口 CLI / Git · 只读 GET + SSE 边界 ↓",
+          modules: [
+            { path: "forgecruise/cli/main.py", name: "CLI 命令控制入口", classes: "app, cmd_spec_*, cmd_run_*, cmd_pr_approve, cmd_harness_*, cmd_lesson_*", duty: "全系统唯一的本地交互状态变更入口；所有子命令均支持 --json 与确定性退出码（0 成功 / 1 门控失败 / 2 配置错误）。", invariants: ["任何写操作只走 CLI / Git / PR", "serve --demo-workspace 零污染生成完整沙盒仓库"] },
+            { path: "forgecruise/api/app.py", name: "100% 只读 FastAPI + SSE", classes: "create_app, create_demo_workspace", duty: "暴露 /api/overview、/api/specs、/api/runs、/api/harness 与 /api/events SSE 流，并在 web/dist 存在时直接挂载静态前端。", invariants: ["OpenAPI Schema 严格零 POST / PUT / PATCH / DELETE 路由", "支持跨进程 SQLite WAL 增量事件推送"] },
+            { path: "web/src/", name: "三视图精密工程控制台", classes: "BoardView, RunsView, HarnessView, SpecDrawer", duty: "聚焦看板、多轮运行时间线与自演进诊断三大高密度视图，内联上下游依赖胶囊、耗时分段条与一键复制 CLI 栏。", invariants: ["零 CRUD 表单与零双写冲突", "亮/暗双主题多层次表面与语义化低饱和色彩"] }
+          ]
+        },
+        {
+          layer: "LAYER 02 · 单写者编排与持久化内核",
+          boundaryAfter: "↓ 确定性控制面协议端口 (forgecruise/ports.py) ↓",
+          modules: [
+            { path: "forgecruise/engine.py", name: "WorkflowEngine 状态机", classes: "WorkflowEngine", duty: "驱动启动崩溃恢复、depends_on 依赖解锁、有界 2 轮 Auto-Fix 循环、四个 Needs You 门控与合入归档。", invariants: ["运行期间严禁篡改 spec.md 拓宽 allowed_paths", "进程重启自动对账处于暂态的中断任务"] },
+            { path: "forgecruise/specs.py", name: "统一 Spec 契约存储", classes: "FilesystemSpecStore, parse_spec_markdown", duty: "解析 Markdown + YAML 契约，执行三色 DFS 依赖环检测，管理 specs/active/ 至 specs/archive/ 的归档迁移。", invariants: ["单一统一契约结构，无僵化五分类模板校验器", "feat 默认开启 spec_review: true"] },
+            { path: "forgecruise/store.py", name: "SQLite WAL 运行时存储", classes: "RuntimeStore", duty: "单连接 RLock 串行化写入 specs_index、runs、timeline_steps、review_findings、events 与 local_prs，驱动异步 SSE 队列。", invariants: ["强制开启 PRAGMA journal_mode=WAL", "单调递增事件 ID 支持断线续传"] }
+          ]
+        },
+        {
+          layer: "LAYER 03 · 确定性沙箱与外部协议适配层",
+          boundaryAfter: "↓ 遥测汇聚 + 认识论单向隔离防火墙 ↓",
+          modules: [
+            { path: "forgecruise/workspace.py", name: "GitWorktreeSandbox 沙箱", classes: "GitWorktreeSandbox, evaluate_path_boundaries, build_sanitized_env", duty: "管理每任务独立 git worktree，确定性比对路径边界并在清洗环境变量后执行 verify_cmd。", invariants: ["所有 git 调用强制附加 -c core.hooksPath=/dev/null", "剥离 GH_TOKEN / GITHUB_TOKEN / SSH_AUTH_SOCK 等宿主敏感变量"] },
+            { path: "forgecruise/runners/", name: "Agent 执行器 (Mock / Codex)", classes: "MockRunner, CodexRunner", duty: "提供零 Token 可编程剧本 MockRunner 与薄封装 codex exec --json 的生产级执行器。", invariants: ["run_coding 接收匹配经验", "run_review 强制使用 --sandbox read-only 且零经验输入"] },
+            { path: "forgecruise/hosts/", name: "Git 托管适配器 (Local / gh)", classes: "LocalGitAdapter, GitHubCLIAdapter", duty: "离线模式下用 Git merge-tree + commit-tree 实现零工作区干扰 Squash 合并；在线模式下封装官方 gh pr JSON 接口。", invariants: ["不自研脆弱的 HTTP REST 协议栈", "精确归一化 CI 状态与冲突标记"] }
+          ]
+        },
+        {
+          layer: "LAYER 04 · Harness 遥测与经验隔离层",
+          boundaryAfter: "",
+          modules: [
+            { path: "forgecruise/harness/diagnostics.py", name: "遥测聚类与只读建议顾问", classes: "compute_telemetry, cluster_failures, generate_suggestions", duty: "聚合首轮审查通过率与 P50/P95 阶段耗时，自动聚类越界与阻塞问题，输出附带 CLI 命令的只读改进建议。", invariants: ["只读顾问定位：绝不后台静默改配置或自发提代码 PR"] },
+            { path: "forgecruise/harness/lessons.py", name: "仓内 YAML 经验库与注入器", classes: "FilesystemLessonStore, LessonInjector", duty: "管理 specs/lessons/*.yaml 的提炼（candidate）、激活（active）与归档（archived），按 kind 与路径前缀精准匹配编码任务。", invariants: ["candidate 与 archived 经验绝不注入", "认识论隔离：绝不向独立审查员传递任何经验"] }
+          ]
+        }
+      ];
+
+      var archStackEl = document.getElementById("archLayerStack");
+      var archTitleEl = document.getElementById("archTitle");
+      var archPathEl = document.getElementById("archPathBadge");
+      var archBodyEl = document.getElementById("archInspectorBody");
+      var selectedArchPath = "forgecruise/engine.py";
+
+      function renderArch() {
+        archStackEl.innerHTML = "";
+        var activeMod = ARCH_LAYERS[1].modules[0];
+
+        ARCH_LAYERS.forEach(function (group) {
+          var band = document.createElement("div");
+          band.className = "layer-band";
+
+          var head = document.createElement("div");
+          head.className = "layer-band-title mono";
+          head.innerHTML = '<span>' + group.layer + '</span><span>' + group.modules.length + ' modules</span>';
+          band.appendChild(head);
+
+          var tiles = document.createElement("div");
+          tiles.className = "layer-tiles";
+          group.modules.forEach(function (mod) {
+            if (mod.path === selectedArchPath) activeMod = mod;
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "mod-tile" + (mod.path === selectedArchPath ? " selected" : "");
+            btn.innerHTML =
+              '<div class="mono" style="font-size:11px;font-weight:700;color:var(--accent);">' + mod.path + '</div>' +
+              '<div style="font-size:12px;font-weight:600;margin-top:3px;">' + mod.name + '</div>';
+            btn.addEventListener("click", function () {
+              selectedArchPath = mod.path;
+              renderArch();
+            });
+            tiles.appendChild(btn);
+          });
+          band.appendChild(tiles);
+          archStackEl.appendChild(band);
+
+          if (group.boundaryAfter) {
+            var sep = document.createElement("div");
+            sep.className = "layer-boundary mono";
+            sep.textContent = group.boundaryAfter;
+            archStackEl.appendChild(sep);
+          }
+        });
+
+        archTitleEl.textContent = activeMod.name;
+        archPathEl.textContent = activeMod.path;
+        var invHtml = activeMod.invariants.map(function (item) {
+          return '<li style="margin-bottom:6px;">' + item + '</li>';
+        }).join("");
+
+        archBodyEl.innerHTML =
+          '<div class="recessed" style="padding:12px;margin-bottom:14px;">' +
+            '<div style="font-size:11px;color:var(--text-3);margin-bottom:4px;">核心类与接口符号</div>' +
+            '<code class="mono" style="font-size:12px;font-weight:650;color:var(--accent);">' + activeMod.classes + '</code>' +
+          '</div>' +
+          '<div style="margin-bottom:14px;">' +
+            '<div style="font-weight:650;margin-bottom:5px;">模块核心职责</div>' +
+            '<p style="margin:0;color:var(--text-2);font-size:12.5px;">' + activeMod.duty + '</p>' +
+          '</div>' +
+          '<div class="recessed" style="padding:12px;border-left:3px solid var(--emerald);">' +
+            '<div style="font-weight:650;margin-bottom:6px;color:var(--emerald);">架构级刚性不变量</div>' +
+            '<ul style="margin:0;padding-left:18px;color:var(--text-2);font-size:12px;">' + invHtml + '</ul>' +
+          '</div>';
+      }
+      renderArch();
+
+      // 6. 模块 3：四道安全门控管线模拟器（胶囊开关 + 实时管线图）
+      var simState = {
+        kind: "fix",
+        branch: "main",
+        approved: "no",
+        allowed: "forgecruise/api/",
+        authProt: "",
+        touched: "forgecruise/api/app.py"
+      };
+
+      var SIM_CONTROLS = [
+        { key: "kind", label: "契约类型 (kind)", opts: [
+          { v: "feat", t: "feat (默认前置审批)" },
+          { v: "fix", t: "fix" },
+          { v: "refactor", t: "refactor" },
+          { v: "perf", t: "perf" }
+        ]},
+        { key: "approved", label: "前置契约审批 (spec_approved)", opts: [
+          { v: "no", t: "尚未 approve" },
+          { v: "yes", t: "已执行 spec approve" }
+        ]},
+        { key: "branch", label: "目标分支 (target_branch)", opts: [
+          { v: "main", t: "main (受保护)" },
+          { v: "release/2026.12", t: "release/2026.12 (受保护)" },
+          { v: "feat/telemetry", t: "feat/telemetry (普通特性)" }
+        ]},
+        { key: "allowed", label: "契约允许路径 (allowed_paths)", opts: [
+          { v: "forgecruise/api/", t: '["forgecruise/api/"]' },
+          { v: "", t: "[] (protected_paths 外不限)" }
+        ]},
+        { key: "authProt", label: "显式放行受保护文件 (authorized_protected_paths)", opts: [
+          { v: "", t: "无 []" },
+          { v: "tests/unit/test_api.py", t: '["tests/unit/test_api.py"]' }
+        ]},
+        { key: "touched", label: "模拟 Agent 工作区实际改动文件", opts: [
+          { v: "forgecruise/api/app.py", t: "forgecruise/api/app.py" },
+          { v: "forgecruise/store.py", t: "forgecruise/store.py (越界)" },
+          { v: "tests/unit/test_api.py", t: "tests/unit/test_api.py (受保护)" },
+          { v: ".github/workflows/ci.yml", t: ".github/workflows/ci.yml (CI 配置)" }
+        ]}
+      ];
+
+      function renderSimControls() {
+        var panel = document.getElementById("simControlPanel");
+        panel.innerHTML = "";
+        SIM_CONTROLS.forEach(function (cfg) {
+          var group = document.createElement("div");
+          group.className = "seg-group";
+          group.innerHTML = '<div class="seg-label"><span>' + cfg.label + '</span></div>';
+          var row = document.createElement("div");
+          row.className = "seg-row";
+          cfg.opts.forEach(function (opt) {
+            var b = document.createElement("button");
+            b.type = "button";
+            b.className = "seg-btn mono" + (simState[cfg.key] === opt.v ? " active" : "");
+            b.textContent = opt.t;
+            b.addEventListener("click", function () {
+              simState[cfg.key] = opt.v;
+              renderSimControls();
+              evaluateBoundarySim();
+            });
+            row.appendChild(b);
+          });
+          group.appendChild(row);
+          panel.appendChild(group);
+        });
+      }
+
+      function evaluateBoundarySim() {
+        var badgeEl = document.getElementById("simVerdictBadge");
+        var bodyEl = document.getElementById("simVerdictBody");
+        var pipeEl = document.getElementById("gatePipelineVisual");
+
+        var isProtected = simState.touched.indexOf("tests/") === 0 || simState.touched.indexOf(".github/") === 0 || simState.touched.indexOf(".forgecruise/") === 0;
+        var isAuthorized = simState.authProt !== "" && simState.touched === simState.authProt;
+        var outOfAllowed = simState.allowed !== "" && simState.touched.indexOf(simState.allowed) !== 0 && !isAuthorized;
+        var isProtectedBranch = simState.branch === "main" || simState.branch === "master" || simState.branch.indexOf("release/") === 0;
+
+        var stages = [
+          { num: "GATE #1", name: "前置契约审批", sub: "spec_review", state: "pass", statusText: "放行" },
+          { num: "GATE #2", name: "路径与受保护区", sub: "PathGuard", state: "pass", statusText: "合规" },
+          { num: "GATE #3", name: "独立审查与验证", sub: "0-Lesson + Verify", state: "pass", statusText: "通过" },
+          { num: "GATE #4", name: "受保护分支审批", sub: simState.branch, state: "pass", statusText: "无需阻塞" },
+          { num: "OUTPUT", name: "Squash Merge", sub: "specs/archive/", state: "pass", statusText: "自动闭环" }
+        ];
+
+        var verdictTitle = "";
+        var verdictDesc = "";
+        var cliCmd = "";
+
+        if (simState.kind === "feat" && simState.approved !== "yes") {
+          stages[0].state = "warn"; stages[0].statusText = "拦截暂停";
+          stages[1].state = "dim"; stages[1].statusText = "未执行";
+          stages[2].state = "dim"; stages[2].statusText = "未执行";
+          stages[3].state = "dim"; stages[3].statusText = "未执行";
+          stages[4].state = "dim"; stages[4].statusText = "未执行";
+          badgeEl.className = "pill pill-amber";
+          badgeEl.textContent = "拦截在 Needs You #1 · spec_review_required";
+          verdictTitle = "前置方案门控触发（零算力消耗）";
+          verdictDesc = "由于 <code>kind: feat</code> 默认开启 <code>spec_review: true</code> 且尚未执行批准，契约停在 <strong>review_required</strong>，在消耗任何大模型 Token 前等待工程师确认边界。";
+          cliCmd = "forgecruise spec approve FEAT-001";
+        } else if (isProtected && !isAuthorized) {
+          stages[1].state = "block"; stages[1].statusText = "受保护区拦截";
+          stages[2].state = "dim"; stages[2].statusText = "已阻断";
+          stages[3].state = "dim"; stages[3].statusText = "已阻断";
+          stages[4].state = "dim"; stages[4].statusText = "零 PR 污染";
+          badgeEl.className = "pill pill-rose";
+          badgeEl.textContent = "拦截在 Needs You #2 · path_boundary_violation";
+          verdictTitle = "受保护路径硬拦截（提交与 PR 之前）";
+          verdictDesc = "改动文件 <code class=\"mono\">" + simState.touched + "</code> 命中项目级 <code>protected_paths</code>，且未在 <code>authorized_protected_paths</code> 中显式放行。控制面立即中止提交。";
+          cliCmd = "forgecruise run retry <ID>";
+        } else if (outOfAllowed) {
+          stages[1].state = "block"; stages[1].statusText = "越出允许路径";
+          stages[2].state = "dim"; stages[2].statusText = "已阻断";
+          stages[3].state = "dim"; stages[3].statusText = "已阻断";
+          stages[4].state = "dim"; stages[4].statusText = "零 PR 污染";
+          badgeEl.className = "pill pill-rose";
+          badgeEl.textContent = "拦截在 Needs You #2 · path_boundary_violation";
+          verdictTitle = "越出契约 allowed_paths 边界";
+          verdictDesc = "改动文件 <code class=\"mono\">" + simState.touched + "</code> 超出契约声明的 <code>allowed_paths: [\"" + simState.allowed + "\"]</code>。系统严禁运行期自动改写 <code>spec.md</code> 扩权。";
+          cliCmd = "forgecruise run retry <ID>";
+        } else if (isProtectedBranch) {
+          stages[3].state = "warn"; stages[3].statusText = "等待 PR 审批";
+          stages[4].state = "dim"; stages[4].statusText = "审批后合入";
+          badgeEl.className = "pill pill-amber";
+          badgeEl.textContent = "验证全绿 → 停在 Needs You #4 · awaiting_pr_approval";
+          verdictTitle = "全部自动校验通过，等待受保护主干合入把关";
+          verdictDesc = "路径守卫、0 经验独立审查与 <code>verify_cmd</code> 全部绿灯。因目标分支 <code class=\"mono\">" + simState.branch + "</code> 属于受保护分支，仅保留最后一道人工 PR 审批。";
+          cliCmd = "forgecruise pr approve <ID>";
+        } else {
+          badgeEl.className = "pill pill-emerald";
+          badgeEl.textContent = "全程零打扰放行 → 自动 Squash Merge 并归档";
+          verdictTitle = "全自动端到端闭环完成";
+          verdictDesc = "路径边界合规、独立审查通过且测试全绿，目标分支 <code class=\"mono\">" + simState.branch + "</code> 为普通特性分支，系统自动 Squash Merge 并归档契约至 <code>specs/archive/</code>。";
+          cliCmd = "forgecruise spec list";
+        }
+
+        pipeEl.innerHTML = stages.map(function (st) {
+          var toneColor = st.state === "block" ? "var(--rose)" : (st.state === "warn" ? "var(--amber)" : (st.state === "pass" ? "var(--emerald)" : "var(--text-3)"));
+          return (
+            '<div class="gate-stage ' + st.state + '">' +
+              '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">' +
+                '<span class="mono" style="font-size:10px;font-weight:700;color:' + toneColor + ';">' + st.num + '</span>' +
+                '<span class="mono" style="font-size:10px;font-weight:600;color:' + toneColor + ';">' + st.statusText + '</span>' +
+              '</div>' +
+              '<div style="font-weight:650;font-size:12px;">' + st.name + '</div>' +
+              '<div class="mono" style="font-size:10.5px;color:var(--text-3);margin-top:2px;">' + st.sub + '</div>' +
+            '</div>'
+          );
+        }).join("");
+
+        bodyEl.innerHTML =
+          '<div>' +
+            '<div style="font-size:11px;font-weight:650;color:var(--text-3);margin-bottom:5px;" class="mono">CONTROL-PLANE VERDICT</div>' +
+            '<div style="font-size:15px;font-weight:700;margin-bottom:8px;">' + verdictTitle + '</div>' +
+            '<p style="margin:0;color:var(--text-2);font-size:12.5px;line-height:1.6;">' + verdictDesc + '</p>' +
+          '</div>' +
+          '<div>' +
+            '<div style="font-size:11px;color:var(--text-3);margin-bottom:6px;">下一步人工或查看命令：</div>' +
+            '<div class="cmd-bar">' +
+              '<code class="mono" id="simCliCode" style="font-size:12px;"></code>' +
+              '<button type="button" class="btn" id="copySimCmdBtn">复制命令</button>' +
+            '</div>' +
+          '</div>';
+
+        document.getElementById("simCliCode").textContent = cliCmd;
+        document.getElementById("copySimCmdBtn").addEventListener("click", function () {
+          copyText(cliCmd, this);
+        });
+      }
+
+      renderSimControls();
+      evaluateBoundarySim();
+
+      // 7. 模块 4：Harness 经验三态与认识论隔离实时追踪
+      var LESSONS_DEMO = [
+        { id: "LES-001", title: "保持 FastAPI 路由严格只读并同步重生成 OpenAPI 类型", status: "active", glob: "forgecruise/api/**" },
+        { id: "LES-002", title: "解析 SSE 游标字符串前先校验数字合法性", status: "candidate", glob: "forgecruise/api/**" },
+        { id: "LES-003", title: "SQLite 批量写入统一包裹在单事务上下文中", status: "archived", glob: "forgecruise/store.py" }
+      ];
+
+      var lessonCardsEl = document.getElementById("lessonLifecycleCards");
+      var codingTraceEl = document.getElementById("codingPromptTrace");
+      var svgActiveCountEl = document.getElementById("svgActiveLessonCount");
+      var svgCodingFlowEl = document.getElementById("svgCodingFlow");
+
+      function renderLessonsDemo() {
+        lessonCardsEl.innerHTML = "";
+        LESSONS_DEMO.forEach(function (les) {
+          var tone = les.status === "active" ? "pill-emerald" : (les.status === "candidate" ? "pill-amber" : "");
+          var row = document.createElement("div");
+          row.className = "recessed";
+          row.style.cssText = "padding:8px 10px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;";
+          row.innerHTML =
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+              '<span class="mono" style="font-weight:700;font-size:11.5px;">' + les.id + '</span>' +
+              '<span class="pill ' + tone + ' mono">' + les.status + '</span>' +
+              '<span style="font-size:12px;">' + les.title + '</span>' +
+            '</div>';
+
+          var btnWrap = document.createElement("div");
+          btnWrap.style.cssText = "display:flex;gap:4px;";
+          ["candidate", "active", "archived"].forEach(function (st) {
+            var b = document.createElement("button");
+            b.type = "button";
+            b.className = "btn mono" + (les.status === st ? " primary" : "");
+            b.style.padding = "2px 8px";
+            b.style.fontSize = "11px";
+            b.textContent = st;
+            b.addEventListener("click", function () {
+              les.status = st;
+              renderLessonsDemo();
+            });
+            btnWrap.appendChild(b);
+          });
+          row.appendChild(btnWrap);
+          lessonCardsEl.appendChild(row);
+        });
+
+        var activeList = LESSONS_DEMO.filter(function (l) { return l.status === "active"; });
+        svgActiveCountEl.textContent = "active: " + activeList.length + " / " + LESSONS_DEMO.length;
+        svgCodingFlowEl.style.opacity = activeList.length > 0 ? "1" : "0.28";
+
+        if (activeList.length === 0) {
+          codingTraceEl.textContent = "注入经验数: 0\n(当前无 status=active 的匹配经验；candidate 与 archived 均被自动跳过)";
+        } else {
+          var lines = ["注入经验数: " + activeList.length, "已注入 ## Active Engineering Lessons:"];
+          activeList.forEach(function (l) {
+            lines.push("- [" + l.id + "] " + l.title + " (" + l.glob + ")");
+          });
+          codingTraceEl.textContent = lines.join("\n");
+        }
+      }
+      renderLessonsDemo();
     })();
   </script>
 </body>
