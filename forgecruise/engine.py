@@ -7,7 +7,9 @@ import hashlib
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Collection, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,8 @@ from uuid import uuid4
 
 from forgecruise.config import (
     HandoffMode,
+    MergeFreshnessPolicy,
+    PathOverlapPolicy,
     PrCreationMode,
     ProjectConfig,
     WorkerRole,
@@ -72,7 +76,12 @@ from forgecruise.review import (
 from forgecruise.runners.codex import RunnerTimeoutError
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError
+from forgecruise.workspace import (
+    GitRepoLocks,
+    GitWorktreeSandbox,
+    WorkspaceError,
+    paths_may_overlap,
+)
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
 
@@ -231,6 +240,8 @@ class WorkflowEngine:
         handoff_channel: GitStateChannel | None = None,
         control_plane_syncer: ControlPlaneSyncer | None = None,
         project_id: str | None = None,
+        repo_locks: GitRepoLocks | None = None,
+        agent_call_semaphore: threading.Semaphore | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.config = config
@@ -251,19 +262,46 @@ class WorkflowEngine:
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
         self._cli_flag = cli_project_flag
         self._git_bin = shutil.which("git") or "/usr/bin/git"
+        self._claim_lock = threading.Lock()
+
+        resolved_repo_locks = (
+            repo_locks
+            or getattr(sandbox, "repo_locks", None)
+            or getattr(host, "repo_locks", None)
+            or GitRepoLocks()
+        )
+        self.repo_locks: GitRepoLocks = resolved_repo_locks
+        if hasattr(sandbox, "repo_locks"):
+            sandbox.repo_locks = resolved_repo_locks
+        if hasattr(host, "repo_locks"):
+            host.repo_locks = resolved_repo_locks
+
+        self._agent_call_semaphore: threading.Semaphore | None = agent_call_semaphore
+        if self._agent_call_semaphore is None and config.max_concurrent_agent_calls is not None:
+            self._agent_call_semaphore = threading.Semaphore(config.max_concurrent_agent_calls)
+
+        if (
+            isinstance(sandbox, GitWorktreeSandbox)
+            and sandbox.verify_semaphore is None
+            and config.max_concurrent_verify is not None
+        ):
+            sandbox.verify_semaphore = threading.Semaphore(config.max_concurrent_verify)
+
         self.review_orchestrator = review_orchestrator or ReviewOrchestrator(
             sandbox=sandbox,
             runner=self.review_runner,
             skeptic_verifier_runner=skeptic_verifier_runner,
             policy=config.review_policy,
             review_timeout_sec=config.review_timeout_sec,
+            agent_call_semaphore=self._agent_call_semaphore,
         )
 
     def sync_specs(self) -> list[SpecContract]:
         """Synchronize filesystem Spec contracts into SQLite `specs_index`."""
-        specs = self.spec_store.list_specs(include_archived=True)
-        self.store.sync_specs(specs)
-        return specs
+        with self.spec_store.locked():
+            specs = self.spec_store.list_specs(include_archived=True)
+            self.store.sync_specs(specs)
+            return specs
 
     def sync_control_plane(self) -> None:
         """Best-effort fast-forward Spec repo and pull `fc/state` when `git_state` is enabled."""
@@ -644,6 +682,10 @@ class WorkflowEngine:
                 # Interrupted before opening a PR: abort stale run and reset Spec to ready
                 if run.worktree_path:
                     self.sandbox.cleanup_worktree(Path(run.worktree_path))
+                else:
+                    orphan_worktree = self.sandbox.worktree_path_for(run.spec_id)
+                    if orphan_worktree.exists():
+                        self.sandbox.cleanup_worktree(orphan_worktree)
                 updated = self.store.update_run(
                     run.model_copy(
                         update={
@@ -797,31 +839,80 @@ class WorkflowEngine:
         return recovered
 
     # ------------------------------------------------------------------
-    # Orchestration Tick & Role/Owner Routing
+    # Orchestration Tick, Exclusivity Primitives & Role/Owner Routing
     # ------------------------------------------------------------------
 
-    def tick(
+    @staticmethod
+    def sort_dispatch_candidates(specs: Sequence[SpecContract]) -> list[SpecContract]:
+        """Return candidate Specs ordered deterministically by Spec ID."""
+        return sorted(specs, key=lambda item: item.id)
+
+    @staticmethod
+    def has_branch_promotion_conflict(
+        candidate: SpecContract,
+        running_specs: Sequence[SpecContract],
+    ) -> bool:
+        """Enforce bidirectional mutual exclusion on Promotion source branches."""
+        for active in running_specs:
+            if active.id == candidate.id:
+                continue
+            if (
+                candidate.is_promotion
+                and candidate.promote_from
+                and (
+                    active.target_branch == candidate.promote_from
+                    or active.promote_from == candidate.promote_from
+                )
+            ):
+                return True
+            if (
+                active.is_promotion
+                and active.promote_from
+                and (
+                    candidate.target_branch == active.promote_from
+                    or candidate.promote_from == active.promote_from
+                )
+            ):
+                return True
+        return False
+
+    def find_path_overlap_conflict(
+        self,
+        candidate: SpecContract,
+        running_specs: Sequence[SpecContract],
+    ) -> str | None:
+        """Return the conflicting active Spec ID when `path_overlap_policy=defer` triggers."""
+        if self.config.path_overlap_policy != PathOverlapPolicy.DEFER:
+            return None
+        if candidate.is_promotion:
+            return None
+        for active in running_specs:
+            if active.id == candidate.id or active.is_promotion:
+                continue
+            if active.target_branch != candidate.target_branch:
+                continue
+            if paths_may_overlap(candidate.allowed_paths, active.allowed_paths):
+                return active.id
+        return None
+
+    def _list_active_runs(self) -> list[RunRecord]:
+        return [
+            run
+            for run in self.store.list_runs(
+                phases=[phase for phase in RunPhase if phase.is_transient]
+            )
+            if not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
+        ]
+
+    def _transition_spec_review_gates(
         self,
         *,
-        spec_id: str | None = None,
-        worker_role: WorkerRole | str | None = None,
-        owner_filter: str | None = None,
-    ) -> list[RunRecord]:
-        """Run one orchestration cycle honoring `worker_role`, `dispatch_mode`, and `owner`."""
-        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
-        effective_owner = (
-            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
-        )
-        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
-
-        if self._handoff_enabled():
-            self.sync_control_plane()
-            self._fetch_target_origin()
-
-        specs = self.sync_specs()
-        processed: list[RunRecord] = []
-
-        # Defense-in-depth Gate #1 transition before checking pending work
+        specs: list[SpecContract],
+        effective_role: WorkerRole,
+        effective_owner: str | None,
+        normalized_spec_id: str | None,
+    ) -> list[SpecContract]:
+        transitioned = False
         for spec in specs:
             if normalized_spec_id and spec.id != normalized_spec_id:
                 continue
@@ -845,8 +936,106 @@ class WorkflowEngine:
                     f"Spec {spec.id} requires human spec approval before execution.",
                     spec_id=spec.id,
                 )
-        specs = self.sync_specs()
+                transitioned = True
+        if transitioned:
+            return self.sync_specs()
+        return specs
 
+    def poll_approved_prs(
+        self,
+        *,
+        spec_id: str | None = None,
+        exclude_spec_ids: Collection[str] | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+    ) -> list[RunRecord]:
+        """Check awaiting-approval PRs outside `exclude_spec_ids` and land ready/merged ones."""
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        if effective_role not in {WorkerRole.ALL, WorkerRole.CONVERGE}:
+            return []
+
+        effective_owner = (
+            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
+        )
+        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
+        excluded = {item.strip().upper() for item in (exclude_spec_ids or ()) if item.strip()}
+
+        specs = self.sync_specs()
+        processed: list[RunRecord] = []
+
+        for spec in specs:
+            if normalized_spec_id and spec.id != normalized_spec_id:
+                continue
+            if spec.id in excluded:
+                continue
+            if not _matches_owner(spec, effective_owner):
+                continue
+            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+                continue
+
+            latest = self.store.get_latest_run_for_spec(spec.id)
+            if latest is None or latest.phase != RunPhase.NEEDS_HUMAN:
+                continue
+
+            if latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                pr = self.host.get_pull_request(
+                    branch_name=latest.branch_name,
+                    pr_number=latest.pr_number,
+                )
+                if pr is None:
+                    continue
+                if pr.state == PullRequestState.MERGED:
+                    processed.append(self._record_external_merge(spec, latest, pr))
+                elif (
+                    not spec.is_promotion
+                    and pr.state == PullRequestState.OPEN
+                    and latest.head_sha
+                    and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
+                    and live_sha != latest.head_sha
+                ):
+                    # New commits pushed to the PR branch; defer to converge re-evaluation
+                    continue
+                elif self._is_pr_ready_to_merge(spec.target_branch, pr):
+                    processed.append(self._complete_merge(spec, latest, pr))
+                continue
+
+            if not spec.is_promotion and latest.pr_number is not None:
+                pr = self.host.get_pull_request(
+                    branch_name=latest.branch_name,
+                    pr_number=latest.pr_number,
+                )
+                if pr is not None and pr.state == PullRequestState.MERGED:
+                    processed.append(self._record_external_merge(spec, latest, pr))
+
+        return processed
+
+    def select_dispatchable_specs(
+        self,
+        *,
+        max_slots: int,
+        spec_id: str | None = None,
+        in_flight_specs: Sequence[SpecContract] | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+    ) -> tuple[list[SpecContract], list[tuple[str, str]]]:
+        """Select up to `max_slots` eligible Specs honoring role, promotion, and path rules."""
+        if max_slots <= 0:
+            return [], []
+
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        effective_owner = (
+            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
+        )
+        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
+
+        specs = self.sync_specs()
+        specs = self._transition_spec_review_gates(
+            specs=specs,
+            effective_role=effective_role,
+            effective_owner=effective_owner,
+            normalized_spec_id=normalized_spec_id,
+        )
+        specs_by_id = {item.id: item for item in specs}
         envelopes = self._read_handoff_envelopes(pull_first=False)
         pending = self._collect_pending_work(
             specs=specs,
@@ -856,114 +1045,397 @@ class WorkflowEngine:
             normalized_spec_id=normalized_spec_id,
         )
 
-        # 1. Complete merge/external-merge items first (do not consume execution slots)
         merge_actions = {"record_external_merge", "complete_merge"}
-        for item in pending:
-            if item.action not in merge_actions:
+        executable_specs = [item.spec for item in pending if item.action not in merge_actions]
+
+        running_by_id: dict[str, SpecContract] = {}
+        for active_spec in in_flight_specs or ():
+            running_by_id[active_spec.id] = active_spec
+        for active_run in self._list_active_runs():
+            if active_run.spec_id not in running_by_id:
+                spec_obj = specs_by_id.get(active_run.spec_id)
+                if spec_obj is not None:
+                    running_by_id[spec_obj.id] = spec_obj
+        running_specs = list(running_by_id.values())
+
+        selected: list[SpecContract] = []
+        deferred_reasons: list[tuple[str, str]] = []
+
+        for candidate in self.sort_dispatch_candidates(executable_specs):
+            if len(selected) >= max_slots:
+                break
+            if candidate.id in running_by_id:
                 continue
-            assert item.latest_run is not None and item.pr is not None
-            if item.action == "record_external_merge":
-                merged_run = self._record_external_merge(item.spec, item.latest_run, item.pr)
-            else:
-                merged_run = self._complete_merge(item.spec, item.latest_run, item.pr)
-            processed.append(merged_run)
 
-        if processed:
-            specs = self.sync_specs()
-            envelopes = self._read_handoff_envelopes(pull_first=False)
-            pending = self._collect_pending_work(
-                specs=specs,
-                envelopes_by_id=envelopes,
-                effective_role=effective_role,
-                effective_owner=effective_owner,
-                normalized_spec_id=normalized_spec_id,
-            )
-
-        # 2. Execute dispatch / converge / promotion items within concurrency budget
-        active_count = len(
-            [
-                run
-                for run in self.store.list_runs(
-                    phases=[phase for phase in RunPhase if phase.is_transient]
-                )
-                if not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
-            ]
-        )
-        available_slots = max(0, self.config.max_concurrent_runs - active_count)
-        handled_ids: set[str] = {r.spec_id for r in processed}
-
-        while available_slots > 0 or normalized_spec_id is not None:
-            executable = [
-                item
-                for item in pending
-                if item.action not in merge_actions and item.spec.id not in handled_ids
-            ]
-            if not executable:
-                break
-
-            executed_any = False
-            for item in executable:
-                if available_slots <= 0 and normalized_spec_id is None:
-                    break
-
-                # Re-read fresh spec and re-verify dependencies before executing
-                fresh_specs = self.sync_specs()
-                fresh_by_id = {s.id: s for s in fresh_specs}
-                fresh_spec = fresh_by_id.get(item.spec.id)
-                if fresh_spec is None or fresh_spec.archived:
-                    continue
-                if fresh_spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
-                    continue
-
-                if item.action in {"dispatch", "execute", "promotion"}:
-                    deps_merged = all(
-                        dep_id in fresh_by_id and fresh_by_id[dep_id].status == SpecStatus.MERGED
-                        for dep_id in fresh_spec.depends_on
+            active_pool = [*running_specs, *selected]
+            if self.has_branch_promotion_conflict(candidate, active_pool):
+                branch_label = candidate.promote_from or candidate.target_branch
+                deferred_reasons.append(
+                    (
+                        candidate.id,
+                        f"Deferred due to Promotion branch exclusivity on {branch_label!r}.",
                     )
-                    if not deps_merged:
-                        continue
-                    if item.action == "promotion" and not self._is_promotion_drained(
-                        fresh_spec, fresh_specs
-                    ):
-                        continue
+                )
+                continue
 
-                try:
-                    if item.action == "promotion":
-                        finished_run = self.execute_promotion(fresh_spec)
-                    elif item.action == "converge":
-                        finished_run = self.converge_spec(
-                            fresh_spec,
-                            handoff=item.handoff,
-                            pr=item.pr,
-                            worker_role=effective_role,
+            if normalized_spec_id is None:
+                overlap_id = self.find_path_overlap_conflict(candidate, active_pool)
+                if overlap_id is not None:
+                    deferred_reasons.append(
+                        (
+                            candidate.id,
+                            f"Deferred due to allowed_paths overlap with active Spec "
+                            f"{overlap_id} on {candidate.target_branch!r}.",
                         )
-                    elif item.action == "dispatch":
-                        finished_run = self.dispatch_spec(fresh_spec)
-                    else:
-                        finished_run = self.execute_spec(fresh_spec, worker_role=effective_role)
-                except ClaimConflictError:
-                    # Another worker atomically claimed this Spec on fc/state; skip cleanly
-                    handled_ids.add(fresh_spec.id)
+                    )
                     continue
 
-                processed.append(finished_run)
-                handled_ids.add(fresh_spec.id)
-                available_slots = max(0, available_slots - 1)
-                executed_any = True
-                break
+            selected.append(candidate)
 
-            if not executed_any or normalized_spec_id is not None:
-                break
+        return selected, deferred_reasons
 
-            specs = self.sync_specs()
-            envelopes = self._read_handoff_envelopes(pull_first=False)
-            pending = self._collect_pending_work(
-                specs=specs,
-                envelopes_by_id=envelopes,
-                effective_role=effective_role,
-                effective_owner=effective_owner,
-                normalized_spec_id=normalized_spec_id,
+    def _resolve_claim_stage(
+        self,
+        spec: SpecContract,
+        *,
+        effective_role: WorkerRole,
+        envelopes_by_id: dict[str, HandoffEnvelope] | None = None,
+    ) -> RunStage:
+        if spec.is_promotion:
+            return RunStage.CONVERGE
+        if effective_role == WorkerRole.DISPATCH:
+            return RunStage.DISPATCH
+        if effective_role == WorkerRole.CONVERGE:
+            return RunStage.CONVERGE
+
+        # WorkerRole.ALL: distinguish Converge pickup (handoff / manual push / completed dispatch)
+        envelopes = (
+            envelopes_by_id
+            if envelopes_by_id is not None
+            else self._read_handoff_envelopes(pull_first=False)
+        )
+        envelope = envelopes.get(spec.id.upper())
+        latest = self.store.get_latest_run_for_spec(spec.id)
+
+        if (
+            latest is not None
+            and latest.phase == RunPhase.NEEDS_HUMAN
+            and latest.pr_number is not None
+            and latest.head_sha
+        ):
+            pr = self.host.get_pull_request(
+                branch_name=latest.branch_name,
+                pr_number=latest.pr_number,
             )
+            if (
+                pr is not None
+                and pr.state == PullRequestState.OPEN
+                and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
+                and live_sha != latest.head_sha
+            ):
+                return RunStage.CONVERGE
+
+        if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:
+            return RunStage.CONVERGE
+
+        if (
+            not self._handoff_enabled()
+            and latest is not None
+            and latest.stage == RunStage.DISPATCH
+            and latest.finished_at is not None
+            and latest.phase.is_transient
+        ):
+            return RunStage.CONVERGE
+
+        return RunStage.FULL
+
+    def _can_resume_existing_run_for_claim(
+        self,
+        spec: SpecContract,
+        *,
+        stage: RunStage,
+        latest: RunRecord,
+    ) -> bool:
+        if (
+            latest.stage == RunStage.DISPATCH
+            and latest.finished_at is not None
+            and latest.phase.is_transient
+        ):
+            if stage == RunStage.CONVERGE:
+                return True
+            if stage == RunStage.DISPATCH and self._handoff_enabled():
+                envelopes = self._read_handoff_envelopes(pull_first=False)
+                return spec.id.upper() not in envelopes
+
+        if (
+            stage == RunStage.CONVERGE
+            and not spec.is_promotion
+            and latest.phase == RunPhase.NEEDS_HUMAN
+            and latest.pr_number is not None
+            and latest.head_sha
+        ):
+            pr = self.host.get_pull_request(
+                branch_name=latest.branch_name,
+                pr_number=latest.pr_number,
+            )
+            if (
+                pr is not None
+                and pr.state == PullRequestState.OPEN
+                and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
+                and live_sha != latest.head_sha
+            ):
+                return True
+            envelopes = self._read_handoff_envelopes(pull_first=False)
+            envelope = envelopes.get(spec.id.upper())
+            if (
+                envelope is not None
+                and envelope.state == HandoffState.READY_FOR_CONVERGE
+                and envelope.head_sha
+                and envelope.head_sha != latest.head_sha
+            ):
+                return True
+
+        return False
+
+    def claim_spec_run(
+        self,
+        spec: SpecContract,
+        *,
+        stage: RunStage = RunStage.FULL,
+    ) -> tuple[RunRecord, list[Lesson]] | None:
+        """Atomically claim `spec`, allocate a `RunRecord`, sync specs, and emit `run.started`."""
+        executor_host = self.config.resolved_host_id()
+        if spec.is_promotion:
+            if not spec.promote_from:
+                raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
+            effective_stage = RunStage.CONVERGE
+            phase = RunPhase.VERIFYING
+            branch_name = spec.promote_from
+            max_autofix_rounds = (
+                self.config.max_autofix_rounds if self.config.promotion_autofix else 0
+            )
+            active_lessons: list[Lesson] = []
+            lesson_ids: list[str] = []
+        else:
+            effective_stage = stage
+            branch_name = f"fc/{spec.id}-{spec.slug}"
+            active_lessons = self._lesson_provider(spec)
+            lesson_ids = [lesson.id for lesson in active_lessons]
+            if effective_stage == RunStage.DISPATCH:
+                phase = RunPhase.CODING
+                max_autofix_rounds = self.config.max_dispatch_autofix_rounds
+            elif effective_stage == RunStage.CONVERGE:
+                phase = RunPhase.IN_REVIEW
+                max_autofix_rounds = self.config.max_autofix_rounds
+            else:
+                phase = RunPhase.CODING
+                max_autofix_rounds = self.config.max_autofix_rounds
+
+        with self._claim_lock:
+            run = self.store.claim_and_create_run(
+                spec_id=spec.id,
+                phase=phase,
+                branch_name=branch_name,
+                target_branch=spec.target_branch,
+                max_autofix_rounds=max_autofix_rounds,
+                lessons_used=lesson_ids,
+                stage=effective_stage,
+                executor_host=executor_host,
+            )
+            if run is None:
+                latest = self.store.get_latest_run_for_spec(spec.id)
+                if latest is None or not self._can_resume_existing_run_for_claim(
+                    spec,
+                    stage=effective_stage,
+                    latest=latest,
+                ):
+                    return None
+                run = RunRecord(
+                    id=self.store.next_run_id(),
+                    spec_id=spec.id,
+                    phase=phase,
+                    stage=effective_stage,
+                    branch_name=branch_name,
+                    target_branch=spec.target_branch,
+                    max_autofix_rounds=max_autofix_rounds,
+                    executor_host=executor_host,
+                    lessons_used=lesson_ids,
+                )
+                self.store.create_run(run)
+
+        self.sync_specs()
+        if spec.is_promotion:
+            self.store.append_event(
+                "run.started",
+                (
+                    f"Started promotion run {run.id} for {spec.id} "
+                    f"({branch_name} -> {spec.target_branch})."
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "branch": branch_name,
+                    "target_branch": spec.target_branch,
+                    "promotion": True,
+                },
+            )
+        else:
+            self.store.append_event(
+                "run.started",
+                f"Started autonomous run {run.id} for {spec.id}.",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "stage": effective_stage.value,
+                    "branch": branch_name,
+                    "lessons": lesson_ids,
+                    "executor_host": executor_host,
+                },
+            )
+        return run, active_lessons
+
+    def run_claimed_spec(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        active_lessons: list[Lesson] | None = None,
+        *,
+        stop_event: threading.Event | None = None,
+        worker_role: WorkerRole | str | None = None,
+    ) -> RunRecord:
+        """Dispatch a pre-claimed `RunRecord` to the matching execution state machine."""
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        if spec.is_promotion:
+            return self.execute_promotion(
+                spec,
+                claimed_run=run,
+                stop_event=stop_event,
+            )
+        if run.stage == RunStage.DISPATCH:
+            return self.dispatch_spec(
+                spec,
+                claimed_run=run,
+                active_lessons=active_lessons,
+                stop_event=stop_event,
+            )
+        if run.stage == RunStage.CONVERGE:
+            return self.converge_spec(
+                spec,
+                worker_role=effective_role,
+                claimed_run=run,
+                active_lessons=active_lessons,
+                stop_event=stop_event,
+            )
+        return self.execute_spec(
+            spec,
+            worker_role=effective_role,
+            claimed_run=run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
+        )
+
+    def tick(
+        self,
+        *,
+        spec_id: str | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+    ) -> list[RunRecord]:
+        """Run one wave-parallel orchestration cycle honoring role, exclusivity, and budget."""
+        effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
+        effective_owner = (
+            owner_filter.strip() or None if owner_filter is not None else self.config.owner_filter
+        )
+        normalized_spec_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
+
+        if self._handoff_enabled():
+            self.sync_control_plane()
+            self._fetch_target_origin()
+
+        # 1. Poll awaiting-approval / externally merged PRs first (do not consume slots)
+        processed = self.poll_approved_prs(
+            spec_id=normalized_spec_id,
+            worker_role=effective_role,
+            owner_filter=effective_owner,
+        )
+
+        # 2. Compute remaining concurrency budget and dispatch in waves
+        active_count = len(self._list_active_runs())
+        remaining_budget = (
+            1
+            if normalized_spec_id is not None
+            else max(0, self.config.max_concurrent_runs - active_count)
+        )
+        handled_ids: set[str] = {run.spec_id for run in processed}
+
+        def _execute_claimed(
+            spec_item: SpecContract,
+            run_item: RunRecord,
+            lessons_item: list[Lesson],
+        ) -> RunRecord | None:
+            try:
+                return self.run_claimed_spec(
+                    spec_item,
+                    run_item,
+                    lessons_item,
+                    worker_role=effective_role,
+                )
+            except ClaimConflictError:
+                return None
+
+        while remaining_budget > 0:
+            selected, _deferred = self.select_dispatchable_specs(
+                max_slots=remaining_budget,
+                spec_id=normalized_spec_id,
+                worker_role=effective_role,
+                owner_filter=effective_owner,
+            )
+            if not selected:
+                break
+
+            envelopes = self._read_handoff_envelopes(pull_first=False)
+            claimed: list[tuple[SpecContract, RunRecord, list[Lesson]]] = []
+            for candidate in selected:
+                if candidate.id in handled_ids:
+                    continue
+                claim_stage = self._resolve_claim_stage(
+                    candidate,
+                    effective_role=effective_role,
+                    envelopes_by_id=envelopes,
+                )
+                claim_result = self.claim_spec_run(candidate, stage=claim_stage)
+                if claim_result is None:
+                    continue
+                run_record, active_lessons = claim_result
+                claimed.append((candidate, run_record, active_lessons))
+                handled_ids.add(candidate.id)
+
+            if not claimed:
+                break
+
+            if len(claimed) == 1:
+                spec_item, run_item, lessons_item = claimed[0]
+                finished = _execute_claimed(spec_item, run_item, lessons_item)
+                if finished is not None:
+                    processed.append(finished)
+            else:
+                max_workers = max(1, min(len(claimed), self.config.max_concurrent_runs))
+                with ThreadPoolExecutor(
+                    max_workers=max_workers,
+                    thread_name_prefix="fc-worker",
+                ) as executor:
+                    futures = [
+                        executor.submit(_execute_claimed, spec_item, run_item, lessons_item)
+                        for spec_item, run_item, lessons_item in claimed
+                    ]
+                    for fut in futures:
+                        finished = fut.result()
+                        if finished is not None:
+                            processed.append(finished)
+
+            remaining_budget -= len(claimed)
+            if normalized_spec_id is not None:
+                break
 
         return processed
 
@@ -1298,12 +1770,22 @@ class WorkflowEngine:
     # Stage 1: Dispatch Inner Producer Loop
     # ------------------------------------------------------------------
 
-    def dispatch_spec(self, spec: SpecContract) -> RunRecord:
+    def dispatch_spec(
+        self,
+        spec: SpecContract,
+        *,
+        claimed_run: RunRecord | None = None,
+        active_lessons: list[Lesson] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
         """Execute Stage 1 inner quality loop (Code -> Review -> Verify -> Fix -> Handoff)."""
         return self._dispatch_spec_internal(
             spec,
             run_stage=RunStage.DISPATCH,
             keep_worktree_on_success=False,
+            claimed_run=claimed_run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
         ).run
 
     def _dispatch_spec_internal(
@@ -1312,6 +1794,9 @@ class WorkflowEngine:
         *,
         run_stage: RunStage,
         keep_worktree_on_success: bool,
+        claimed_run: RunRecord | None = None,
+        active_lessons: list[Lesson] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> _DispatchOutcome:
         if spec.is_promotion:
             raise ValueError(
@@ -1336,44 +1821,64 @@ class WorkflowEngine:
                 state=HandoffState.CLAIMING,
                 branch_name=branch_name,
             )
-            self.handoff_channel.claim_spec(claim_env)
+            try:
+                self.handoff_channel.claim_spec(claim_env)
+            except ClaimConflictError:
+                if claimed_run is not None:
+                    self.store.update_run(
+                        claimed_run.model_copy(
+                            update={
+                                "phase": RunPhase.ABORTED,
+                                "status_reason": (
+                                    "Skipped dispatch due to concurrent fc/state claim."
+                                ),
+                                "finished_at": utc_now_iso(),
+                            }
+                        )
+                    )
+                raise
 
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
-        run_id = self.store.next_run_id()
-        active_lessons = self._lesson_provider(spec)
-        lesson_ids = [lesson.id for lesson in active_lessons]
+        resolved_lessons = (
+            list(active_lessons) if active_lessons is not None else self._lesson_provider(spec)
+        )
+        lesson_ids = [lesson.id for lesson in resolved_lessons]
         max_dispatch_rounds = self.config.max_dispatch_autofix_rounds
 
-        self.sync_specs()
+        if claimed_run is not None:
+            run = claimed_run
+        else:
+            run_id = self.store.next_run_id()
+            self.sync_specs()
 
-        run = RunRecord(
-            id=run_id,
-            spec_id=spec.id,
-            phase=RunPhase.CODING,
-            stage=run_stage,
-            branch_name=branch_name,
-            target_branch=spec.target_branch,
-            max_autofix_rounds=(
-                max_dispatch_rounds
-                if run_stage == RunStage.DISPATCH
-                else self.config.max_autofix_rounds
-            ),
-            executor_host=executor_host,
-            lessons_used=lesson_ids,
-        )
-        self.store.create_run(run)
-        self.store.append_event(
-            "run.started",
-            f"Started autonomous run {run.id} for {spec.id}.",
-            spec_id=spec.id,
-            run_id=run.id,
-            payload={
-                "stage": run_stage.value,
-                "branch": branch_name,
-                "lessons": lesson_ids,
-                "executor_host": executor_host,
-            },
-        )
+            run = RunRecord(
+                id=run_id,
+                spec_id=spec.id,
+                phase=RunPhase.CODING,
+                stage=run_stage,
+                branch_name=branch_name,
+                target_branch=spec.target_branch,
+                max_autofix_rounds=(
+                    max_dispatch_rounds
+                    if run_stage == RunStage.DISPATCH
+                    else self.config.max_autofix_rounds
+                ),
+                executor_host=executor_host,
+                lessons_used=lesson_ids,
+            )
+            self.store.create_run(run)
+            self.store.append_event(
+                "run.started",
+                f"Started autonomous run {run.id} for {spec.id}.",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "stage": run_stage.value,
+                    "branch": branch_name,
+                    "lessons": lesson_ids,
+                    "executor_host": executor_host,
+                },
+            )
 
         if self._handoff_enabled():
             self._publish_handoff_state(
@@ -1387,65 +1892,62 @@ class WorkflowEngine:
         all_specs = self.spec_store.list_specs(include_archived=True)
         by_id = {item.id: item for item in all_specs}
         effective_base = self._resolve_effective_base(spec, all_specs)
-        if not self.sandbox.branch_exists(spec.target_branch):
-            if (
-                not self.config.is_protected_branch(spec.target_branch)
-                and effective_base is not None
-            ):
-                try:
-                    created_sha = self.host.ensure_branch(
-                        branch_name=spec.target_branch,
-                        base_branch=effective_base,
-                    )
-                except Exception as exc:
-                    paused = self._pause_needs_human(
-                        spec=spec,
-                        run=run,
-                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                        reason=(
+
+        provisioned_sha: str | None = None
+        provision_error: str | None = None
+        with self.repo_locks.git_admin():
+            if not self.sandbox.branch_exists(spec.target_branch):
+                if (
+                    not self.config.is_protected_branch(spec.target_branch)
+                    and effective_base is not None
+                ):
+                    try:
+                        provisioned_sha = self.host.ensure_branch(
+                            branch_name=spec.target_branch,
+                            base_branch=effective_base,
+                        )
+                    except Exception as exc:
+                        provision_error = (
                             f"Failed to provision integration branch {spec.target_branch!r} "
                             f"from {effective_base!r}: {exc}"
-                        ),
-                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-                        handoff_stage=handoff_stage,
-                        error_excerpt=_excerpt(str(exc)),
-                    )
-                    return _DispatchOutcome(run=paused)
-                self.store.append_event(
-                    "branch.provisioned",
-                    (
-                        f"Provisioned integration branch {spec.target_branch!r} "
-                        f"from {effective_base!r} ({created_sha[:8]})."
-                    ),
-                    spec_id=spec.id,
-                    run_id=run.id,
-                    payload={
-                        "branch": spec.target_branch,
-                        "base_branch": effective_base,
-                        "sha": created_sha,
-                    },
-                )
-            else:
-                if self.config.is_protected_branch(spec.target_branch):
-                    reason = (
+                        )
+                elif self.config.is_protected_branch(spec.target_branch):
+                    provision_error = (
                         f"Protected target branch {spec.target_branch!r} does not exist "
                         "and cannot be auto-provisioned."
                     )
                 else:
-                    reason = (
+                    provision_error = (
                         f"Target branch {spec.target_branch!r} does not exist and has no "
                         "base_branch or active Promotion Spec to provision from."
                     )
-                paused = self._pause_needs_human(
-                    spec=spec,
-                    run=run,
-                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                    reason=reason,
-                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-                    handoff_stage=handoff_stage,
-                    error_excerpt=reason,
-                )
-                return _DispatchOutcome(run=paused)
+
+        if provision_error is not None:
+            paused = self._pause_needs_human(
+                spec=spec,
+                run=run,
+                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                reason=provision_error,
+                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                handoff_stage=handoff_stage,
+                error_excerpt=_excerpt(provision_error),
+            )
+            return _DispatchOutcome(run=paused)
+        if provisioned_sha is not None and effective_base is not None:
+            self.store.append_event(
+                "branch.provisioned",
+                (
+                    f"Provisioned integration branch {spec.target_branch!r} "
+                    f"from {effective_base!r} ({provisioned_sha[:8]})."
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "branch": spec.target_branch,
+                    "base_branch": effective_base,
+                    "sha": provisioned_sha,
+                },
+            )
 
         parent_branch = effective_base or self._resolve_branch_parent(spec, all_specs)
         if parent_branch is not None and spec.target_branch != parent_branch:
@@ -1522,13 +2024,14 @@ class WorkflowEngine:
             base_sha=base_sha,
             round_num=0,
             is_autofix=False,
-            active_lessons=active_lessons,
+            active_lessons=resolved_lessons,
             prior_findings=[],
             verify_failure_output="",
             original_spec_raw=original_spec_raw,
             runner=self.runner,
             session_ref=run.coding_session_ref,
             handoff_stage=handoff_stage,
+            stop_event=stop_event,
         )
         if not coding_ok:
             return _DispatchOutcome(run=run)
@@ -1705,6 +2208,24 @@ class WorkflowEngine:
                         ),
                     )
                     return _DispatchOutcome(run=paused)
+                if stop_event is not None and stop_event.is_set():
+                    shutdown_reason = (
+                        f"Graceful shutdown requested before starting Auto-Fix round "
+                        f"{round_num + 1} for {spec.id}."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=shutdown_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(
+                            "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+                            or shutdown_reason
+                        ),
+                    )
+                    return _DispatchOutcome(run=paused)
                 round_num += 1
                 run, ok = self._execute_autofix_round(
                     spec=spec,
@@ -1712,13 +2233,14 @@ class WorkflowEngine:
                     worktree_path=worktree_path,
                     base_sha=base_sha,
                     round_num=round_num,
-                    active_lessons=active_lessons,
+                    active_lessons=resolved_lessons,
                     prior_findings=blocking,
                     verify_failure_output="",
                     original_spec_raw=original_spec_raw,
                     runner=self.runner,
                     session_ref=run.coding_session_ref,
                     handoff_stage=handoff_stage,
+                    stop_event=stop_event,
                 )
                 if not ok:
                     return _DispatchOutcome(run=run)
@@ -1818,6 +2340,22 @@ class WorkflowEngine:
                     )
                     return _DispatchOutcome(run=paused)
 
+                if stop_event is not None and stop_event.is_set():
+                    shutdown_reason = (
+                        f"Graceful shutdown requested before starting verify Auto-Fix round "
+                        f"{round_num + 1} for {spec.id}."
+                    )
+                    paused = self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=shutdown_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log or shutdown_reason),
+                    )
+                    return _DispatchOutcome(run=paused)
+
                 round_num += 1
                 before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
                 run, ok = self._execute_autofix_round(
@@ -1826,13 +2364,14 @@ class WorkflowEngine:
                     worktree_path=worktree_path,
                     base_sha=base_sha,
                     round_num=round_num,
-                    active_lessons=active_lessons,
+                    active_lessons=resolved_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
                     original_spec_raw=original_spec_raw,
                     runner=self.runner,
                     session_ref=run.coding_session_ref,
                     handoff_stage=handoff_stage,
+                    stop_event=stop_event,
                 )
                 if not ok:
                     return _DispatchOutcome(run=run)
@@ -2005,6 +2544,9 @@ class WorkflowEngine:
         handoff: HandoffEnvelope | None = None,
         pr: PullRequestInfo | None = None,
         worker_role: WorkerRole | str | None = None,
+        claimed_run: RunRecord | None = None,
+        active_lessons: list[Lesson] | None = None,
+        stop_event: threading.Event | None = None,
         _existing_run: RunRecord | None = None,
         _existing_worktree: Path | None = None,
         _existing_base_sha: str | None = None,
@@ -2012,7 +2554,11 @@ class WorkflowEngine:
     ) -> RunRecord:
         """Execute Stage 2 outer governance loop (Verify/Review -> CI -> Approval -> Merge)."""
         if spec.is_promotion:
-            return self.execute_promotion(spec)
+            return self.execute_promotion(
+                spec,
+                claimed_run=claimed_run or _existing_run,
+                stop_event=stop_event,
+            )
 
         effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
         executor_host = self.config.resolved_host_id()
@@ -2037,7 +2583,9 @@ class WorkflowEngine:
         )
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
         current_spec_sha = compute_spec_sha(spec)
-        active_lessons = self._lesson_provider(spec)
+        resolved_lessons = (
+            list(active_lessons) if active_lessons is not None else self._lesson_provider(spec)
+        )
 
         if _existing_run is not None:
             run = _existing_run
@@ -2047,57 +2595,93 @@ class WorkflowEngine:
                 dict.fromkeys(
                     [
                         *(resolved_handoff.lessons_used if resolved_handoff is not None else []),
-                        *[lesson.id for lesson in active_lessons],
+                        *[lesson.id for lesson in resolved_lessons],
                     ]
                 )
             )
-            run = RunRecord(
-                id=self.store.next_run_id(),
-                spec_id=spec.id,
-                phase=RunPhase.IN_REVIEW,
-                stage=RunStage.CONVERGE,
-                branch_name=branch_name,
-                target_branch=spec.target_branch,
-                pr_number=(
-                    pr.number
-                    if pr is not None
-                    else (resolved_handoff.pr_number if resolved_handoff is not None else None)
-                ),
-                pr_url=(
-                    pr.url
-                    if pr is not None
-                    else (resolved_handoff.pr_url if resolved_handoff is not None else None)
-                ),
-                head_sha=(
-                    pr.head_sha
-                    if pr is not None
-                    else (resolved_handoff.head_sha if resolved_handoff is not None else None)
-                ),
-                max_autofix_rounds=self.config.max_autofix_rounds,
-                executor_host=executor_host,
-                ade_provider=resolved_handoff.ade_provider if resolved_handoff else None,
-                ade_workspace_ref=(
-                    resolved_handoff.ade_workspace_ref if resolved_handoff else None
-                ),
-                coding_session_ref=(resolved_handoff.ade_session_ref if resolved_handoff else None),
-                lessons_used=imported_lessons,
-                coding_ms=imported_coding_ms,
+            resolved_pr_number = (
+                pr.number
+                if pr is not None
+                else (resolved_handoff.pr_number if resolved_handoff is not None else None)
             )
-            self.store.create_run(run)
-            self.store.append_event(
-                "run.started",
-                f"Started converge run {run.id} for {spec.id}.",
-                spec_id=spec.id,
-                run_id=run.id,
-                payload={
-                    "stage": RunStage.CONVERGE.value,
-                    "branch": branch_name,
-                    "pr_number": run.pr_number,
-                    "executor_host": executor_host,
-                    "imported_coding_ms": imported_coding_ms,
-                    "lessons": imported_lessons,
-                },
+            resolved_pr_url = (
+                pr.url
+                if pr is not None
+                else (resolved_handoff.pr_url if resolved_handoff is not None else None)
             )
+            resolved_head_sha = (
+                pr.head_sha
+                if pr is not None
+                else (resolved_handoff.head_sha if resolved_handoff is not None else None)
+            )
+            if claimed_run is not None:
+                run = self.store.update_run(
+                    claimed_run.model_copy(
+                        update={
+                            "phase": RunPhase.IN_REVIEW,
+                            "stage": RunStage.CONVERGE,
+                            "branch_name": branch_name,
+                            "pr_number": resolved_pr_number,
+                            "pr_url": resolved_pr_url,
+                            "head_sha": resolved_head_sha,
+                            "ade_provider": (
+                                resolved_handoff.ade_provider
+                                if resolved_handoff
+                                else claimed_run.ade_provider
+                            ),
+                            "ade_workspace_ref": (
+                                resolved_handoff.ade_workspace_ref
+                                if resolved_handoff
+                                else claimed_run.ade_workspace_ref
+                            ),
+                            "coding_session_ref": (
+                                resolved_handoff.ade_session_ref
+                                if resolved_handoff
+                                else claimed_run.coding_session_ref
+                            ),
+                            "lessons_used": imported_lessons,
+                            "coding_ms": imported_coding_ms,
+                        }
+                    )
+                )
+            else:
+                run = RunRecord(
+                    id=self.store.next_run_id(),
+                    spec_id=spec.id,
+                    phase=RunPhase.IN_REVIEW,
+                    stage=RunStage.CONVERGE,
+                    branch_name=branch_name,
+                    target_branch=spec.target_branch,
+                    pr_number=resolved_pr_number,
+                    pr_url=resolved_pr_url,
+                    head_sha=resolved_head_sha,
+                    max_autofix_rounds=self.config.max_autofix_rounds,
+                    executor_host=executor_host,
+                    ade_provider=resolved_handoff.ade_provider if resolved_handoff else None,
+                    ade_workspace_ref=(
+                        resolved_handoff.ade_workspace_ref if resolved_handoff else None
+                    ),
+                    coding_session_ref=(
+                        resolved_handoff.ade_session_ref if resolved_handoff else None
+                    ),
+                    lessons_used=imported_lessons,
+                    coding_ms=imported_coding_ms,
+                )
+                self.store.create_run(run)
+                self.store.append_event(
+                    "run.started",
+                    f"Started converge run {run.id} for {spec.id}.",
+                    spec_id=spec.id,
+                    run_id=run.id,
+                    payload={
+                        "stage": RunStage.CONVERGE.value,
+                        "branch": branch_name,
+                        "pr_number": run.pr_number,
+                        "executor_host": executor_host,
+                        "imported_coding_ms": imported_coding_ms,
+                        "lessons": imported_lessons,
+                    },
+                )
 
         # 1. Verify spec_sha matches synced Spec contract (halt cleanly on contract drift)
         if (
@@ -2663,6 +3247,20 @@ class WorkflowEngine:
                             handoff_stage=handoff_stage,
                             error_excerpt=_excerpt(reason),
                         )
+                    if stop_event is not None and stop_event.is_set():
+                        shutdown_reason = (
+                            f"Graceful shutdown requested before starting Auto-Fix round "
+                            f"{step_round + 1} for {spec.id}."
+                        )
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=shutdown_reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(shutdown_reason),
+                        )
                     converge_round += 1
                     step_round += 1
                     run, ok = self._execute_autofix_round(
@@ -2671,13 +3269,14 @@ class WorkflowEngine:
                         worktree_path=worktree_path,
                         base_sha=base_sha,
                         round_num=step_round,
-                        active_lessons=active_lessons,
+                        active_lessons=resolved_lessons,
                         prior_findings=blocking,
                         verify_failure_output="",
                         original_spec_raw=original_spec_raw,
                         runner=self.converge_runner,
                         session_ref=run.coding_session_ref,
                         handoff_stage=handoff_stage,
+                        stop_event=stop_event,
                     )
                     if not ok:
                         return run
@@ -2846,6 +3445,20 @@ class WorkflowEngine:
                         handoff_stage=handoff_stage,
                         error_excerpt=_excerpt(failure_log),
                     )
+                if stop_event is not None and stop_event.is_set():
+                    shutdown_reason = (
+                        f"Graceful shutdown requested before starting verify Auto-Fix round "
+                        f"{step_round + 1} for {spec.id}."
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=shutdown_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log or shutdown_reason),
+                    )
                 converge_round += 1
                 step_round += 1
                 before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
@@ -2855,13 +3468,14 @@ class WorkflowEngine:
                     worktree_path=worktree_path,
                     base_sha=base_sha,
                     round_num=step_round,
-                    active_lessons=active_lessons,
+                    active_lessons=resolved_lessons,
                     prior_findings=[],
                     verify_failure_output=failure_log,
                     original_spec_raw=original_spec_raw,
                     runner=self.converge_runner,
                     session_ref=run.coding_session_ref,
                     handoff_stage=handoff_stage,
+                    stop_event=stop_event,
                 )
                 if not ok:
                     return run
@@ -2905,7 +3519,261 @@ class WorkflowEngine:
                     handoff_stage=handoff_stage,
                 )
 
-            return self._complete_merge(spec, run, refreshed_pr)
+            # Per-Branch Merge Queue & Pre-Merge Freshness Guard
+            self.store.append_event(
+                "run.merge_queued",
+                f"Queued {spec.id} (PR #{refreshed_pr.number}) for merge into "
+                f"{spec.target_branch!r}.",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={"target_branch": spec.target_branch},
+            )
+
+            drift_conflict_reason: str | None = None
+            drift_verify_failure: str | None = None
+            with self.repo_locks.merge_branch(spec.target_branch):
+                current_target_sha = self.sandbox.resolve_branch_sha(spec.target_branch)
+                target_unchanged = current_target_sha == base_sha or self.sandbox.is_ancestor(
+                    current_target_sha, branch_name
+                )
+                if target_unchanged:
+                    return self._complete_merge(spec, run, refreshed_pr)
+
+                # Drift path: target_branch moved ahead since base_sha
+                try:
+                    mergeable, conflict_files, _commits_ahead = (
+                        self.sandbox.check_branch_mergeability(branch_name, spec.target_branch)
+                    )
+                except WorkspaceError as exc:
+                    drift_conflict_reason = (
+                        f"Failed to check mergeability for {spec.id} against updated "
+                        f"{spec.target_branch!r}: {exc}"
+                    )
+                else:
+                    if not mergeable:
+                        files_text = (
+                            ", ".join(conflict_files)
+                            if conflict_files
+                            else "(unresolved conflicts)"
+                        )
+                        drift_conflict_reason = (
+                            f"Target branch {spec.target_branch!r} advanced with Git merge "
+                            f"conflicts for {spec.id} in: {files_text}"
+                        )
+                    elif self.config.merge_freshness_policy == MergeFreshnessPolicy.MERGE_IF_CLEAN:
+                        return self._complete_merge(spec, run, refreshed_pr)
+                    else:
+                        # MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+                        drift_verify_step = self.store.add_step(
+                            TimelineStep(
+                                id=_step_id(),
+                                run_id=run.id,
+                                round_num=step_round,
+                                kind=StepKind.VERIFY,
+                                status=StepStatus.RUNNING,
+                                summary=(
+                                    f"Re-verifying via trial-merge with updated "
+                                    f"{spec.target_branch!r} ({current_target_sha[:8]}): "
+                                    f"{converge_verify_cmd}"
+                                ),
+                            )
+                        )
+                        trial_res = self.sandbox.run_verify_with_trial_merge(
+                            worktree_path,
+                            spec.target_branch,
+                            converge_verify_cmd,
+                        )
+                        trial_failure_log = (
+                            _format_local_verify_failure(trial_res)
+                            if not trial_res.succeeded
+                            else ""
+                        )
+                        self.store.update_step(
+                            drift_verify_step.model_copy(
+                                update={
+                                    "status": (
+                                        StepStatus.PASSED
+                                        if trial_res.succeeded
+                                        else StepStatus.FAILED
+                                    ),
+                                    "summary": (
+                                        f"Trial-merge verification passed against "
+                                        f"{spec.target_branch!r} ({current_target_sha[:8]})"
+                                        if trial_res.succeeded
+                                        else f"Trial-merge verification failed against "
+                                        f"{spec.target_branch!r} ({current_target_sha[:8]}, "
+                                        f"exit={trial_res.exit_code})"
+                                    ),
+                                    "duration_ms": trial_res.duration_ms,
+                                    "output_excerpt": _excerpt(
+                                        trial_failure_log
+                                        if not trial_res.succeeded
+                                        else trial_res.combined_output
+                                    ),
+                                    "finished_at": utc_now_iso(),
+                                }
+                            )
+                        )
+                        run = self.store.update_run(
+                            run.model_copy(
+                                update={"verify_ms": run.verify_ms + trial_res.duration_ms}
+                            )
+                        )
+                        self.store.append_event(
+                            "run.merge_reverified",
+                            (
+                                f"Trial-merge verification "
+                                f"{'passed' if trial_res.succeeded else 'failed'} for {spec.id} "
+                                f"against {spec.target_branch!r} ({current_target_sha[:8]})."
+                            ),
+                            spec_id=spec.id,
+                            run_id=run.id,
+                            payload={
+                                "target_branch": spec.target_branch,
+                                "target_sha": current_target_sha,
+                                "passed": trial_res.succeeded,
+                            },
+                        )
+                        if trial_res.succeeded:
+                            return self._complete_merge(spec, run, refreshed_pr)
+                        drift_verify_failure = trial_failure_log
+
+            # Merge lock released before pausing or running drift Auto-Fix
+            if drift_conflict_reason is not None:
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=drift_conflict_reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_conflict_reason),
+                )
+
+            assert drift_verify_failure is not None
+            verify_fingerprint = _normalize_verify_failure_fingerprint(drift_verify_failure)
+            if (
+                verify_fingerprint
+                and last_verify_failure_fingerprint is not None
+                and verify_fingerprint == last_verify_failure_fingerprint
+            ):
+                reason = (
+                    "Verify stagnation guard tripped: identical trial-merge verification "
+                    f"failure repeated across consecutive rounds (round {step_round}, "
+                    f"fingerprint={verify_fingerprint[:12]})."
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_verify_failure),
+                )
+            last_verify_failure_fingerprint = verify_fingerprint or None
+
+            budget_round = step_round if _existing_run is not None else converge_round
+            if budget_round >= self.config.max_autofix_rounds:
+                reason = (
+                    f"Circuit breaker tripped: trial-merge verification against updated "
+                    f"{spec.target_branch!r} failed after {budget_round} autofix round(s) "
+                    f"({converge_verify_cmd})."
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_verify_failure),
+                )
+
+            if stop_event is not None and stop_event.is_set():
+                shutdown_reason = (
+                    f"Graceful shutdown requested before starting drift Auto-Fix round "
+                    f"{step_round + 1} for {spec.id}."
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=shutdown_reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_verify_failure or shutdown_reason),
+                )
+
+            sync_ok, new_base_sha, new_head_sha = self.sandbox.merge_target_into_worktree(
+                worktree_path, spec.target_branch
+            )
+            if not sync_ok:
+                sync_reason = (
+                    f"Failed to merge updated {spec.target_branch!r} into worktree "
+                    f"for {spec.id} before drift Auto-Fix."
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=sync_reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_verify_failure),
+                )
+
+            # Advance BOTH base_sha and prev_head_sha so sibling edits never pollute
+            # path boundary checks or Round >= 1 frozen-delta review
+            base_sha = new_base_sha
+            head_sha = new_head_sha
+            prev_head_sha = new_head_sha
+            run = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                    }
+                )
+            )
+
+            converge_round += 1
+            step_round += 1
+            before_drift_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+            run, ok = self._execute_autofix_round(
+                spec=spec,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                round_num=step_round,
+                active_lessons=resolved_lessons,
+                prior_findings=[],
+                verify_failure_output=drift_verify_failure,
+                original_spec_raw=original_spec_raw,
+                runner=self.converge_runner,
+                session_ref=run.coding_session_ref,
+                handoff_stage=handoff_stage,
+                stop_event=stop_event,
+            )
+            if not ok:
+                return run
+            after_drift_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+            if after_drift_autofix_snapshot == before_drift_autofix_snapshot:
+                reason = (
+                    f"Verify stagnation guard tripped: Auto-Fix round {converge_round} made "
+                    f"zero worktree changes after trial-merge verification failure "
+                    f"({converge_verify_cmd})."
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=reason,
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=_excerpt(drift_verify_failure),
+                )
+            continue
 
     # ------------------------------------------------------------------
     # Single-Spec Full Execution (Dispatch -> Converge)
@@ -2916,16 +3784,26 @@ class WorkflowEngine:
         spec: SpecContract,
         *,
         worker_role: WorkerRole | str | None = None,
+        claimed_run: RunRecord | None = None,
+        active_lessons: list[Lesson] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> RunRecord:
         """Execute full Dispatch -> Converge lifecycle for `spec` (single-host or solo mode)."""
         if spec.is_promotion:
-            return self.execute_promotion(spec)
+            return self.execute_promotion(
+                spec,
+                claimed_run=claimed_run,
+                stop_event=stop_event,
+            )
 
         effective_role = _normalize_worker_role(worker_role, self.config.worker_role)
         outcome = self._dispatch_spec_internal(
             spec,
             run_stage=RunStage.FULL,
             keep_worktree_on_success=True,
+            claimed_run=claimed_run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
         )
         if outcome.envelope is None:
             return outcome.run
@@ -2935,6 +3813,8 @@ class WorkflowEngine:
             handoff=outcome.envelope,
             pr=outcome.pr,
             worker_role=effective_role,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
             _existing_run=outcome.run,
             _existing_worktree=outcome.worktree_path,
             _existing_base_sha=outcome.base_sha,
@@ -2945,7 +3825,13 @@ class WorkflowEngine:
     # Promotion Spec Execution State Machine (Converge-Only)
     # ------------------------------------------------------------------
 
-    def execute_promotion(self, spec: SpecContract) -> RunRecord:
+    def execute_promotion(
+        self,
+        spec: SpecContract,
+        *,
+        claimed_run: RunRecord | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
         """Promote `spec.promote_from` -> `spec.target_branch` with aggregate audit & review."""
         if not spec.promote_from:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
@@ -2953,32 +3839,42 @@ class WorkflowEngine:
         source_branch = spec.promote_from
         target_branch = spec.target_branch
         original_spec_raw = self.spec_store.resolve_spec_path(spec).read_text(encoding="utf-8")
-        run_id = self.store.next_run_id()
         max_rounds = self.config.max_autofix_rounds if self.config.promotion_autofix else 0
         executor_host = self.config.resolved_host_id()
         handoff_stage = HandoffStage.CONVERGE
 
-        self.sync_specs()
+        if claimed_run is not None:
+            run = claimed_run
+        else:
+            run_id = self.store.next_run_id()
+            self.sync_specs()
 
-        run = RunRecord(
-            id=run_id,
-            spec_id=spec.id,
-            phase=RunPhase.VERIFYING,
-            stage=RunStage.CONVERGE,
-            branch_name=source_branch,
-            target_branch=target_branch,
-            max_autofix_rounds=max_rounds,
-            executor_host=executor_host,
-            lessons_used=[],
-        )
-        self.store.create_run(run)
-        self.store.append_event(
-            "run.started",
-            (f"Started promotion run {run.id} for {spec.id} ({source_branch} -> {target_branch})."),
-            spec_id=spec.id,
-            run_id=run.id,
-            payload={"branch": source_branch, "target_branch": target_branch, "promotion": True},
-        )
+            run = RunRecord(
+                id=run_id,
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name=source_branch,
+                target_branch=target_branch,
+                max_autofix_rounds=max_rounds,
+                executor_host=executor_host,
+                lessons_used=[],
+            )
+            self.store.create_run(run)
+            self.store.append_event(
+                "run.started",
+                (
+                    f"Started promotion run {run.id} for {spec.id} "
+                    f"({source_branch} -> {target_branch})."
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "branch": source_branch,
+                    "target_branch": target_branch,
+                    "promotion": True,
+                },
+            )
 
         # 1. Check branch mergeability & commits ahead before opening PR
         try:
@@ -3383,6 +4279,20 @@ class WorkflowEngine:
                             handoff_stage=handoff_stage,
                             error_excerpt=_excerpt(reason),
                         )
+                    if stop_event is not None and stop_event.is_set():
+                        shutdown_reason = (
+                            f"Graceful shutdown requested before starting promotion Auto-Fix "
+                            f"round {round_num + 1} for {spec.id}."
+                        )
+                        return self._pause_needs_human(
+                            spec=spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=shutdown_reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(shutdown_reason),
+                        )
                     round_num += 1
                     run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
                     run, ok = self._execute_autofix_round(
@@ -3399,6 +4309,7 @@ class WorkflowEngine:
                         runner=self.converge_runner,
                         session_ref=run.coding_session_ref,
                         handoff_stage=handoff_stage,
+                        stop_event=stop_event,
                     )
                     if not ok:
                         return run
@@ -3538,6 +4449,20 @@ class WorkflowEngine:
                         handoff_stage=handoff_stage,
                         error_excerpt=_excerpt(failure_log),
                     )
+                if stop_event is not None and stop_event.is_set():
+                    shutdown_reason = (
+                        f"Graceful shutdown requested before starting promotion verify "
+                        f"Auto-Fix round {round_num + 1} for {spec.id}."
+                    )
+                    return self._pause_needs_human(
+                        spec=spec,
+                        run=run,
+                        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                        reason=shutdown_reason,
+                        suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                        handoff_stage=handoff_stage,
+                        error_excerpt=_excerpt(failure_log or shutdown_reason),
+                    )
                 round_num += 1
                 run = self.store.update_run(run.model_copy(update={"lessons_used": lesson_ids}))
                 before_verify_autofix_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
@@ -3555,6 +4480,7 @@ class WorkflowEngine:
                     runner=self.converge_runner,
                     session_ref=run.coding_session_ref,
                     handoff_stage=handoff_stage,
+                    stop_event=stop_event,
                 )
                 if not ok:
                     return run
@@ -3763,31 +4689,37 @@ class WorkflowEngine:
     def _fetch_target_origin(self) -> None:
         if not self._has_target_origin():
             return
-        self._run_target_git(["fetch", "origin", "--prune"], check=False)
+        with self.repo_locks.git_admin():
+            self._run_target_git(["fetch", "origin", "--prune"], check=False)
 
     def _sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         """Keep local `refs/heads/<target_branch>` aligned with `origin/<target_branch>`."""
         if not self._has_target_origin():
             return
-        remote_ref = f"refs/remotes/origin/{target_branch}"
-        remote_proc = self._run_target_git(["rev-parse", "--verify", remote_ref], check=False)
-        if remote_proc.returncode != 0 or not remote_proc.stdout.strip():
-            return
-        remote_sha = remote_proc.stdout.strip()
+        with self.repo_locks.git_admin():
+            remote_ref = f"refs/remotes/origin/{target_branch}"
+            remote_proc = self._run_target_git(["rev-parse", "--verify", remote_ref], check=False)
+            if remote_proc.returncode != 0 or not remote_proc.stdout.strip():
+                return
+            remote_sha = remote_proc.stdout.strip()
 
-        local_ref = f"refs/heads/{target_branch}"
-        local_proc = self._run_target_git(["rev-parse", "--verify", local_ref], check=False)
-        if local_proc.returncode == 0 and local_proc.stdout.strip() == remote_sha:
-            return
+            local_ref = f"refs/heads/{target_branch}"
+            local_proc = self._run_target_git(["rev-parse", "--verify", local_ref], check=False)
+            if local_proc.returncode == 0 and local_proc.stdout.strip() == remote_sha:
+                return
 
-        head_branch_proc = self._run_target_git(["symbolic-ref", "--short", "HEAD"], check=False)
-        checked_out = head_branch_proc.stdout.strip() if head_branch_proc.returncode == 0 else None
-        if checked_out == target_branch:
-            status_proc = self._run_target_git(["status", "--porcelain"], check=False)
-            if status_proc.returncode == 0 and not status_proc.stdout.strip():
-                self._run_target_git(["merge", "--ff-only", remote_ref], check=False)
-        else:
-            self._run_target_git(["update-ref", local_ref, remote_sha], check=False)
+            head_branch_proc = self._run_target_git(
+                ["symbolic-ref", "--short", "HEAD"], check=False
+            )
+            checked_out = (
+                head_branch_proc.stdout.strip() if head_branch_proc.returncode == 0 else None
+            )
+            if checked_out == target_branch:
+                status_proc = self._run_target_git(["status", "--porcelain"], check=False)
+                if status_proc.returncode == 0 and not status_proc.stdout.strip():
+                    self._run_target_git(["merge", "--ff-only", remote_ref], check=False)
+            else:
+                self._run_target_git(["update-ref", local_ref, remote_sha], check=False)
 
     def _push_target_branch_to_origin(
         self,
@@ -4075,17 +5007,18 @@ class WorkflowEngine:
         return self.config.default_merge_strategy
 
     def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> bool:
-        spec_path = self.spec_store.resolve_spec_path(spec)
-        if not spec_path.is_file():
+        with self.spec_store.locked():
+            spec_path = self.spec_store.resolve_spec_path(spec)
+            if not spec_path.is_file():
+                return False
+            current = self.spec_store.get_spec(spec.id)
+            if (
+                current.allowed_paths != spec.allowed_paths
+                or current.authorized_protected_paths != spec.authorized_protected_paths
+            ):
+                self.spec_store.restore_spec_raw(spec, original_raw)
+                return True
             return False
-        current = self.spec_store.get_spec(spec.id)
-        if (
-            current.allowed_paths != spec.allowed_paths
-            or current.authorized_protected_paths != spec.authorized_protected_paths
-        ):
-            spec_path.write_text(original_raw, encoding="utf-8")
-            return True
-        return False
 
     @staticmethod
     def _build_continuation_context(
@@ -4154,6 +5087,7 @@ class WorkflowEngine:
         runner: AgentRunner | None = None,
         session_ref: str | None = None,
         handoff_stage: HandoffStage | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, bool]:
         effective_runner = runner or self.runner
         active_session_ref = session_ref if session_ref is not None else run.coding_session_ref
@@ -4201,24 +5135,28 @@ class WorkflowEngine:
             )
             before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
 
+            coding_request = CodingRequest(
+                run_id=run.id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                round_num=round_num,
+                is_autofix=is_autofix,
+                prior_findings=prior_findings,
+                verify_failure_output=verify_failure_output,
+                session_ref=active_session_ref,
+                timeout_sec=effective_timeout,
+                continuation_attempt=attempt,
+                continuation_context=continuation_context,
+            )
+            sem_ctx = (
+                self._agent_call_semaphore
+                if self._agent_call_semaphore is not None
+                else contextlib.nullcontext()
+            )
             try:
-                coding_res = effective_runner.run_coding(
-                    CodingRequest(
-                        run_id=run.id,
-                        spec=spec,
-                        worktree_path=worktree_path,
-                        base_sha=base_sha,
-                        round_num=round_num,
-                        is_autofix=is_autofix,
-                        prior_findings=prior_findings,
-                        verify_failure_output=verify_failure_output,
-                        session_ref=active_session_ref,
-                        timeout_sec=effective_timeout,
-                        continuation_attempt=attempt,
-                        continuation_context=continuation_context,
-                    ),
-                    active_lessons,
-                )
+                with sem_ctx:
+                    coding_res = effective_runner.run_coding(coding_request, active_lessons)
             except RunnerTimeoutError as exc:
                 total_elapsed_ms += exc.elapsed_ms
                 current_ms = run.autofix_ms if is_autofix else run.coding_ms
@@ -4301,6 +5239,21 @@ class WorkflowEngine:
 
                 # Priority 3: Bounded continuation when real progress occurred and budget remains
                 if attempt < effective_max_continuations:
+                    if stop_event is not None and stop_event.is_set():
+                        shutdown_reason = (
+                            f"{stage_label} interrupted by graceful shutdown before "
+                            f"continuation {attempt + 1}/{effective_max_continuations}."
+                        )
+                        paused = self._pause_needs_human(
+                            spec=immutability_spec or spec,
+                            run=run,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=shutdown_reason,
+                            suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                            handoff_stage=handoff_stage,
+                            error_excerpt=_excerpt(exc.partial_output or shutdown_reason),
+                        )
+                        return paused, False
                     next_attempt = attempt + 1
                     diff_text = self.sandbox.get_diff(worktree_path, base_sha)
                     continuation_context = self._build_continuation_context(
@@ -4399,6 +5352,7 @@ class WorkflowEngine:
             skeptic_verifier_runner=self.skeptic_verifier_runner,
             policy=self.config.review_policy,
             review_timeout_sec=self.config.review_timeout_sec,
+            agent_call_semaphore=self._agent_call_semaphore,
         )
 
     def _run_convergent_review(
@@ -4517,6 +5471,7 @@ class WorkflowEngine:
         runner: AgentRunner | None = None,
         session_ref: str | None = None,
         handoff_stage: HandoffStage | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, bool]:
         run = self.store.update_run(
             run.model_copy(
@@ -4549,6 +5504,7 @@ class WorkflowEngine:
             runner=runner,
             session_ref=session_ref,
             handoff_stage=handoff_stage,
+            stop_event=stop_event,
         )
 
     def _pause_needs_human(
@@ -4656,90 +5612,94 @@ class WorkflowEngine:
         run: RunRecord,
         pr: PullRequestInfo,
     ) -> RunRecord:
-        run = self._set_run_phase(run, RunPhase.MERGING)
-        merge_strategy = self._resolve_merge_strategy(spec)
-        merge_step = self.store.add_step(
-            TimelineStep(
-                id=_step_id(),
-                run_id=run.id,
-                round_num=run.autofix_round,
-                kind=StepKind.MERGE,
-                status=StepStatus.RUNNING,
-                summary=(
-                    f"Merging ({merge_strategy.value}) PR #{pr.number} into {spec.target_branch}"
-                ),
+        with self.repo_locks.merge_branch(spec.target_branch):
+            run = self._set_run_phase(run, RunPhase.MERGING)
+            merge_strategy = self._resolve_merge_strategy(spec)
+            merge_step = self.store.add_step(
+                TimelineStep(
+                    id=_step_id(),
+                    run_id=run.id,
+                    round_num=run.autofix_round,
+                    kind=StepKind.MERGE,
+                    status=StepStatus.RUNNING,
+                    summary=(
+                        f"Merging ({merge_strategy.value}) PR #{pr.number} into "
+                        f"{spec.target_branch}"
+                    ),
+                )
             )
-        )
-        commit_title = f"{spec.kind.value}: {spec.title} ({spec.id})"
-        try:
-            merge_sha = self.host.merge_pull_request(
-                pr_number=pr.number,
-                target_branch=spec.target_branch,
-                commit_title=commit_title,
-                merge_strategy=merge_strategy,
-            )
-        except Exception as exc:
+            commit_title = f"{spec.kind.value}: {spec.title} ({spec.id})"
+            try:
+                merge_sha = self.host.merge_pull_request(
+                    pr_number=pr.number,
+                    target_branch=spec.target_branch,
+                    commit_title=commit_title,
+                    merge_strategy=merge_strategy,
+                )
+            except Exception as exc:
+                self.store.update_step(
+                    merge_step.model_copy(
+                        update={
+                            "status": StepStatus.FAILED,
+                            "summary": f"Merge failed: {exc}",
+                            "finished_at": utc_now_iso(),
+                        }
+                    )
+                )
+                return self._pause_needs_human(
+                    spec=spec,
+                    run=run,
+                    gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    reason=f"Failed to {merge_strategy.value}-merge PR #{pr.number}: {exc}",
+                    suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
+                    handoff_stage=HandoffStage.CONVERGE,
+                    error_excerpt=_excerpt(str(exc)),
+                )
+
+            if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
+                with contextlib.suppress(WorkspaceError):
+                    self._push_target_branch_to_origin(
+                        self.repo_root, spec.target_branch, force=False
+                    )
+
+            merged_summary = f"Merged PR #{pr.number} into {spec.target_branch} ({merge_sha[:8]})"
             self.store.update_step(
                 merge_step.model_copy(
                     update={
-                        "status": StepStatus.FAILED,
-                        "summary": f"Merge failed: {exc}",
+                        "status": StepStatus.PASSED,
+                        "summary": merged_summary,
                         "finished_at": utc_now_iso(),
                     }
                 )
             )
-            return self._pause_needs_human(
-                spec=spec,
-                run=run,
-                gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
-                reason=f"Failed to {merge_strategy.value}-merge PR #{pr.number}: {exc}",
-                suggested_cli=f"forgecruise run retry {spec.id}{self._cli_flag}",
-                handoff_stage=HandoffStage.CONVERGE,
-                error_excerpt=_excerpt(str(exc)),
-            )
+            if run.worktree_path:
+                self._safe_report_worktree_status(
+                    run.worktree_path,
+                    status="completed",
+                    comment=merged_summary,
+                )
+                self.sandbox.cleanup_worktree(Path(run.worktree_path))
 
-        if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
-            with contextlib.suppress(WorkspaceError):
-                self._push_target_branch_to_origin(self.repo_root, spec.target_branch, force=False)
-
-        merged_summary = f"Merged PR #{pr.number} into {spec.target_branch} ({merge_sha[:8]})"
-        self.store.update_step(
-            merge_step.model_copy(
-                update={
-                    "status": StepStatus.PASSED,
-                    "summary": merged_summary,
-                    "finished_at": utc_now_iso(),
-                }
+            self.spec_store.archive_spec(spec.id)
+            self._finalize_archived_spec(spec.id)
+            finished = self.store.update_run(
+                run.model_copy(
+                    update={
+                        "phase": RunPhase.MERGED,
+                        "merge_sha": merge_sha,
+                        "needs_human_gate": None,
+                        "status_reason": f"Merged into {spec.target_branch} ({merge_sha[:8]}).",
+                        "suggested_cli": None,
+                        "finished_at": utc_now_iso(),
+                    }
+                )
             )
-        )
-        if run.worktree_path:
-            self._safe_report_worktree_status(
-                run.worktree_path,
-                status="completed",
-                comment=merged_summary,
+            self.sync_specs()
+            self.store.append_event(
+                "run.merged",
+                f"Merged {spec.id} into {spec.target_branch} ({merge_sha[:8]}).",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={"merge_sha": merge_sha, "pr_number": pr.number},
             )
-            self.sandbox.cleanup_worktree(Path(run.worktree_path))
-
-        self.spec_store.archive_spec(spec.id)
-        self._finalize_archived_spec(spec.id)
-        finished = self.store.update_run(
-            run.model_copy(
-                update={
-                    "phase": RunPhase.MERGED,
-                    "merge_sha": merge_sha,
-                    "needs_human_gate": None,
-                    "status_reason": f"Merged into {spec.target_branch} ({merge_sha[:8]}).",
-                    "suggested_cli": None,
-                    "finished_at": utc_now_iso(),
-                }
-            )
-        )
-        self.sync_specs()
-        self.store.append_event(
-            "run.merged",
-            f"Merged {spec.id} into {spec.target_branch} ({merge_sha[:8]}).",
-            spec_id=spec.id,
-            run_id=run.id,
-            payload={"merge_sha": merge_sha, "pr_number": pr.number},
-        )
-        return finished
+            return finished
