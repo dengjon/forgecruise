@@ -27,13 +27,10 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
-    PullRequestMetadata,
     PullRequestState,
     SpecContract,
     SpecKind,
     SpecStatus,
-    parse_pr_metadata_comment,
-    render_pr_metadata_comment,
 )
 from forgecruise.ports import GitHostAdapter
 from forgecruise.store import RuntimeStore
@@ -778,50 +775,6 @@ def test_local_git_adapter_list_open_prs_and_commit_statuses(
     assert verify_status["state"] == "success"
     assert verify_status["description"] == "All green"
     assert verify_status["target_url"] == "local://run/run-001"
-
-
-def test_pr_metadata_comment_round_trip_and_html_comment_escaping() -> None:
-    meta = PullRequestMetadata(
-        spec_id="FEAT-004",
-        spec_sha="a" * 64,
-        owner="alice --> <!-- <script> -- \\--",
-        dispatch_host="workstation-01--gpu",
-        dispatch_rounds=2,
-        coding_ms=14500,
-        lessons_used=["LES-001", "LES-002"],
-        review_profile="strict --> v2",
-        verify_profile="pytest -q <fast>",
-    )
-    rendered = render_pr_metadata_comment(meta)
-    assert rendered.startswith("<!-- forgecruise:v1 {")
-    assert rendered.endswith("} -->")
-    # Inner payload must never contain unescaped comment-breaking tokens
-    inner = rendered[len("<!-- forgecruise:v1 ") : -len(" -->")]
-    assert "-->" not in inner
-    assert "<!--" not in inner
-    assert "--" not in inner
-    assert "<" not in inner
-    assert ">" not in inner
-
-    # Deterministic rendering
-    assert render_pr_metadata_comment(meta) == rendered
-
-    # Round-trip inside surrounding PR markdown
-    pr_body = f"## Summary\nAutomated change.\n\n{rendered}\n"
-    parsed = parse_pr_metadata_comment(pr_body)
-    assert parsed == meta
-
-    # Latest valid metadata wins if multiple comments exist and malformed blocks are ignored
-    updated = meta.model_copy(update={"dispatch_rounds": 3, "coding_ms": 22000})
-    combined = (
-        f"{rendered}\n"
-        "<!-- forgecruise:v1 {not-json} -->\n"
-        f"{render_pr_metadata_comment(updated)}\n"
-        '<!-- forgecruise:v1 {"unknown_field": 1} -->\n'
-    )
-    assert parse_pr_metadata_comment(combined) == updated
-    assert parse_pr_metadata_comment("Plain markdown without marker") is None
-    assert parse_pr_metadata_comment("") is None
 
 
 def test_github_cli_adapter_get_failed_checks_log_parses_dedups_bounds_and_redacts(

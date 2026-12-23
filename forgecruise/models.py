@@ -809,57 +809,6 @@ class PullRequestInfo(BaseModel):
     mergeable: bool = True
 
 
-PR_METADATA_COMMENT_RE = re.compile(
-    r"<!--\s*forgecruise:v1\s+(\{.*?\})\s*-->",
-    re.DOTALL,
-)
-
-
-class PullRequestMetadata(BaseModel):
-    """Deterministic cross-host PR handoff metadata embedded in HTML comments."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    spec_id: str = Field(min_length=1)
-    spec_sha: str = Field(default="")
-    owner: str | None = None
-    dispatch_host: str | None = None
-    dispatch_rounds: int = Field(default=0, ge=0)
-    coding_ms: int = Field(default=0, ge=0)
-    lessons_used: list[str] = Field(default_factory=list)
-    review_profile: str | None = None
-    verify_profile: str | None = None
-
-
-def render_pr_metadata_comment(metadata: PullRequestMetadata) -> str:
-    """Render deterministic `<!-- forgecruise:v1 {...} -->` with HTML-comment-safe escaping."""
-    raw_json = json.dumps(
-        metadata.model_dump(mode="json"),
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    escaped = (
-        raw_json.replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e")
-    )
-    return f"<!-- forgecruise:v1 {escaped} -->"
-
-
-def parse_pr_metadata_comment(text: str) -> PullRequestMetadata | None:
-    """Extract and validate the latest `<!-- forgecruise:v1 {...} -->` comment from `text`."""
-    if not text:
-        return None
-    matches = list(PR_METADATA_COMMENT_RE.finditer(text))
-    for match in reversed(matches):
-        try:
-            data = json.loads(match.group(1))
-            if isinstance(data, dict):
-                return PullRequestMetadata.model_validate(data)
-        except (json.JSONDecodeError, ValueError):
-            continue
-    return None
-
-
 class Lesson(BaseModel):
     """Git-persisted engineering lesson stored in `specs/lessons/<LES-ID>.yaml`."""
 

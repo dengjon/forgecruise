@@ -558,7 +558,8 @@ class RuntimeStore:
             else:
                 self._conn.execute("DELETE FROM specs_index")
 
-            for spec in specs:
+            for raw_spec in specs:
+                spec = self._project_review_gate_status(raw_spec)
                 self._conn.execute(
                     """
                     INSERT INTO specs_index (
@@ -1473,6 +1474,18 @@ class RuntimeStore:
             spec_updated_by_id[str(ts_row["id"]).strip().upper()] = str(ts_row["updated_at"])
         return latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id
 
+    @staticmethod
+    def _project_review_gate_status(spec: SpecContract) -> SpecContract:
+        """Project unapproved `READY` specs with `spec_review=True` to `REVIEW_REQUIRED`."""
+        if (
+            not spec.archived
+            and spec.status == SpecStatus.READY
+            and spec.spec_review
+            and not spec.spec_approved
+        ):
+            return spec.model_copy(update={"status": SpecStatus.REVIEW_REQUIRED})
+        return spec
+
     def build_spec_views(
         self,
         specs: list[SpecContract],
@@ -1483,9 +1496,10 @@ class RuntimeStore:
         include_body: bool = True,
     ) -> list[SpecView]:
         """Thin forwarding shim to `forgecruise.projections.build_spec_views`."""
+        projected_specs = [self._project_review_gate_status(spec) for spec in specs]
         return _project_build_spec_views(
             self,
-            specs,
+            projected_specs,
             cli_project_flag=cli_project_flag,
             default_branch=default_branch,
             handoff_envelopes=handoff_envelopes,

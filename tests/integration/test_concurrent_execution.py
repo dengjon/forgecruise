@@ -1033,11 +1033,11 @@ def test_claim_resumes_cleared_fc_state_after_completed_dispatch_under_worker_ro
     )
     spec_store.mark_ready(spec.id)
 
-    # Simulate a completed DISPATCH run whose fc/state envelope was later cleared
+    # Simulate a completed DISPATCH run (`RunPhase.HANDED_OFF`) whose fc/state was cleared
     finished_dispatch = RunRecord(
         id=runtime_store.next_run_id(),
         spec_id=spec.id,
-        phase=RunPhase.IN_REVIEW,
+        phase=RunPhase.HANDED_OFF,
         stage=RunStage.DISPATCH,
         branch_name=f"fc/{spec.id}-{spec.slug}",
         target_branch=spec.target_branch,
