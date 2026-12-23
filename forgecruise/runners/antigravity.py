@@ -1,4 +1,4 @@
-"""`AntigravityRunner` CLI adapter (`agy --output-format json`) with Reviewer isolation."""
+"""`AntigravityRunner` stdin-first CLI adapter (`agy` stream-json protocol)."""
 
 from __future__ import annotations
 
@@ -6,56 +6,38 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
-from collections.abc import Callable
 from typing import Any
 
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
-    FindingSeverity,
     Lesson,
-    ReviewFinding,
+    ReasoningEffort,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
 )
-from forgecruise.runners.codex import (
+from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
+    RUNNER_PROXY_ENV_KEYS,
     RunnerExecutionError,
     RunnerTimeoutError,
-    _format_timeout_partial_output,
-    _parse_review_json,
-    _parse_skeptic_verdicts_json,
-    _verdicts_from_structured,
+    SubprocessFn,
     build_coding_prompt,
     build_review_prompt,
+    findings_from_structured,
+    format_timeout_partial_output,
+    parse_review_json,
+    parse_skeptic_verdicts_json,
+    verdicts_from_structured,
 )
-from forgecruise.workspace import build_sanitized_env
+from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
 
-SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
-
-AGY_EXTRA_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "AGY_CLI_DISABLE_AUTO_UPDATE",
-        "ALL_PROXY",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "NO_PROXY",
-        "REQUESTS_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_DIRS",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_DIRS",
-        "XDG_DATA_HOME",
-        "XDG_RUNTIME_DIR",
-        "all_proxy",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-    }
+AGY_EXTRA_ENV_KEYS: frozenset[str] = RUNNER_PROXY_ENV_KEYS | frozenset(
+    {"AGY_CLI_DISABLE_AUTO_UPDATE"}
 )
 
 REVIEW_JSON_SCHEMA: str = json.dumps(
@@ -73,13 +55,13 @@ REVIEW_JSON_SCHEMA: str = json.dumps(
                             "enum": ["blocker", "major", "minor", "nit"],
                         },
                         "category": {"type": "string"},
-                        "file_path": {"type": "string"},
-                        "line": {"type": "integer"},
+                        "file_path": {"type": ["string", "null"]},
+                        "line": {"type": ["integer", "null"]},
                         "title": {"type": "string"},
                         "detail": {"type": "string"},
                         "evidence_trace": {"type": "string"},
-                        "spec_clause": {"type": "string"},
-                        "origin_finding_id": {"type": "string"},
+                        "spec_clause": {"type": ["string", "null"]},
+                        "origin_finding_id": {"type": ["string", "null"]},
                     },
                     "required": ["severity", "category", "title", "detail"],
                 },
@@ -103,8 +85,8 @@ SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
                         "finding_id": {"type": "string"},
                         "confirmed": {"type": "boolean"},
                         "adjusted_severity": {
-                            "type": "string",
-                            "enum": ["blocker", "major", "minor", "nit"],
+                            "type": ["string", "null"],
+                            "enum": ["blocker", "major", "minor", "nit", None],
                         },
                         "rationale": {"type": "string"},
                     },
@@ -117,108 +99,88 @@ SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
     separators=(",", ":"),
 )
 
+# Narrowly match only `agy`'s own `--print-timeout` diagnostic so fast-fail upstream/network
+# errors (e.g. "connection timed out", "DEADLINE_EXCEEDED") are not misclassified as turn timeouts.
+_AGY_PRINT_TIMEOUT_RE = re.compile(r"\bprint\s+timeout\b", re.IGNORECASE)
+
+
+def _encode_stream_json_prompt(prompt: str) -> str:
+    """Encode a single prompt turn as an `agy --input-format stream-json` NDJSON message."""
+    return (
+        json.dumps(
+            {"event": "user", "message": {"content": prompt}},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
 
 def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
-    """Parse JSON envelope emitted by `agy --output-format json`."""
+    """Parse terminal result envelope from `agy --output-format stream-json` (or flat `json`)."""
     stripped = raw_stdout.strip()
     if not stripped:
         return None
-    try:
-        parsed: Any = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
 
+    # Prefer the terminal `{"event": "result", "result": {...}}` NDJSON event.
+    fallback_flat: dict[str, Any] | None = None
     for line in reversed(stripped.splitlines()):
         candidate = line.strip()
         if not candidate.startswith("{"):
             continue
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
+            parsed: Any = json.loads(candidate)
         except json.JSONDecodeError:
             continue
+        if not isinstance(parsed, dict):
+            continue
+        if "event" in parsed:
+            result_obj = parsed.get("result")
+            if parsed.get("event") == "result" and isinstance(result_obj, dict):
+                return result_obj
+            continue
+        if fallback_flat is None:
+            fallback_flat = parsed
+
+    if fallback_flat is not None:
+        return fallback_flat
+
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            result_obj = parsed.get("result")
+            if parsed.get("event") == "result" and isinstance(result_obj, dict):
+                return result_obj
+            if "event" not in parsed:
+                return parsed
+    except json.JSONDecodeError:
+        pass
     return None
 
 
-def _findings_from_structured(
-    data: dict[str, Any], *, run_id: str, round_num: int
-) -> tuple[str, list[ReviewFinding]]:
-    summary = str(data.get("summary") or "Review completed")
-    raw_findings = data.get("findings") or []
-    if not isinstance(raw_findings, list):
-        raise RunnerExecutionError("Expected 'findings' array in Antigravity structured review")
-
-    findings: list[ReviewFinding] = []
-    for idx, item in enumerate(raw_findings):
-        if not isinstance(item, dict):
-            continue
-        sev_raw = str(item.get("severity") or "minor").lower()
-        severity = (
-            FindingSeverity(sev_raw)
-            if sev_raw in FindingSeverity._value2member_map_
-            else FindingSeverity.MINOR
-        )
-        line_val = item.get("line")
-        line_num = int(line_val) if isinstance(line_val, int) and line_val >= 1 else None
-        raw_spec_clause = item.get("spec_clause")
-        spec_clause = (
-            str(raw_spec_clause).strip()
-            if raw_spec_clause is not None and str(raw_spec_clause).strip()
-            else None
-        )
-        raw_origin_id = item.get("origin_finding_id")
-        origin_finding_id = (
-            str(raw_origin_id).strip()
-            if raw_origin_id is not None and str(raw_origin_id).strip()
-            else None
-        )
-        findings.append(
-            ReviewFinding(
-                id=f"{run_id}-r{round_num}-f{idx + 1}",
-                run_id=run_id,
-                round_num=round_num,
-                severity=severity,
-                category=str(item.get("category") or "correctness"),
-                file_path=str(item["file_path"]) if item.get("file_path") else None,
-                line=line_num,
-                title=str(item.get("title") or "Review finding"),
-                detail=str(item.get("detail") or ""),
-                evidence_trace=str(item.get("evidence_trace") or "").strip(),
-                spec_clause=spec_clause,
-                origin_finding_id=origin_finding_id,
-            )
-        )
-    return summary, findings
-
-
-_AGY_TIMEOUT_RE = re.compile(
-    r"\b(?:print\s+timeout|timed?\s*out|timeout\s+after|deadline[_\s]+exceeded)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_agy_timeout_diagnostic(detail: str) -> bool:
-    return bool(_AGY_TIMEOUT_RE.search(detail))
+def _is_agy_print_timeout(detail: str, envelope: dict[str, Any] | None = None) -> bool:
+    if envelope and str(envelope.get("finished_reason") or "").strip().lower() == "print_timeout":
+        return True
+    return bool(_AGY_PRINT_TIMEOUT_RE.search(detail))
 
 
 class AntigravityRunner:
-    """Subprocess adapter around `agy` CLI enforcing Reviewer epistemic isolation."""
+    """Stdin-first subprocess adapter around `agy` CLI enforcing Reviewer epistemic isolation."""
 
     def __init__(
         self,
         *,
         agy_bin: str = "agy",
         model: str | None = None,
+        effort: ReasoningEffort | None = None,
         timeout_sec: int | None = None,
         coding_timeout_sec: int | None = None,
         review_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.agy_bin = shutil.which(agy_bin) or agy_bin
-        self.model = model
+        self.model = model.strip() if isinstance(model, str) and model.strip() else None
+        self.effort = effort
         self.coding_timeout_sec = (
             coding_timeout_sec
             if coding_timeout_sec is not None
@@ -230,64 +192,108 @@ class AntigravityRunner:
             else (timeout_sec if timeout_sec is not None else DEFAULT_REVIEW_TIMEOUT_SEC)
         )
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
-        self._runner_fn: SubprocessFn = runner_fn or subprocess.run
+        self._runner_fn: SubprocessFn | None = runner_fn
+        self._stop_event = stop_event
 
-    def _base_flags(self, *, timeout_sec: int | None = None) -> list[str]:
-        effective = timeout_sec if timeout_sec is not None else self.timeout_sec
+    def _base_flags(
+        self,
+        *,
+        timeout_sec: int | None = None,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+    ) -> list[str]:
+        effective_timeout = timeout_sec if timeout_sec is not None else self.timeout_sec
+        effective_model = model.strip() if isinstance(model, str) and model.strip() else self.model
+        effective_effort = effort if effort is not None else self.effort
         flags = [
             self.agy_bin,
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--disable-slash-commands",
             "--print-timeout",
-            f"{effective}s",
+            f"{effective_timeout}s",
         ]
-        if self.model:
-            flags.extend(["--model", self.model])
+        if effective_model:
+            flags.extend(["--model", effective_model])
+        if effective_effort is not None:
+            flags.extend(["--effort", effective_effort.value])
         return flags
 
     def _invoke(
         self,
         argv: list[str],
         *,
+        prompt: str,
         cwd: Any,
         timeout_sec: int,
-    ) -> tuple[dict[str, Any] | None, str, int]:
-        start = time.monotonic()
+    ) -> tuple[dict[str, Any], str, int]:
         env = build_sanitized_env(extra_allow=set(AGY_EXTRA_ENV_KEYS))
-        try:
-            proc = self._runner_fn(
+        subprocess_timeout = timeout_sec + 30
+        stdin_payload = _encode_stream_json_prompt(prompt)
+
+        if self._runner_fn is not None:
+            start = time.monotonic()
+            try:
+                proc = self._runner_fn(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=subprocess_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                partial = format_timeout_partial_output(exc.stdout, exc.stderr)
+                raise RunnerTimeoutError(
+                    f"agy timed out after {timeout_sec}s",
+                    timeout_sec=timeout_sec,
+                    elapsed_ms=elapsed_ms,
+                    partial_output=partial,
+                ) from exc
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            returncode = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        else:
+            bounded = run_subprocess_bounded(
                 argv,
                 cwd=cwd,
                 env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec + 30,
-                check=False,
+                timeout_sec=subprocess_timeout,
+                stop_event=self._stop_event,
+                stdin_text=stdin_payload,
             )
-        except subprocess.TimeoutExpired as exc:
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            partial = _format_timeout_partial_output(exc.stdout, exc.stderr)
-            raise RunnerTimeoutError(
-                f"agy timed out after {timeout_sec}s",
-                timeout_sec=timeout_sec,
-                elapsed_ms=elapsed_ms,
-                partial_output=partial,
-            ) from exc
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        envelope = _extract_agy_envelope(proc.stdout)
+            if bounded.timed_out:
+                partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
+                raise RunnerTimeoutError(
+                    f"agy timed out after {timeout_sec}s",
+                    timeout_sec=timeout_sec,
+                    elapsed_ms=bounded.duration_ms,
+                    partial_output=partial,
+                )
+            if bounded.cancelled:
+                raise RunnerExecutionError("agy cancelled by stop_event")
+            elapsed_ms = bounded.duration_ms
+            returncode = bounded.returncode
+            stdout = bounded.stdout
+            stderr = bounded.stderr
+
+        envelope = _extract_agy_envelope(stdout)
         envelope_response = (
             str(envelope.get("response") or "").strip() if envelope is not None else ""
         )
-        partial = envelope_response or _format_timeout_partial_output(proc.stdout, proc.stderr)
-        if proc.returncode != 0:
+        partial = envelope_response or format_timeout_partial_output(stdout, stderr)
+        if returncode != 0:
             err_msg = ""
             if envelope and isinstance(envelope.get("error"), str):
                 err_msg = envelope["error"]
-            detail = (
-                err_msg or proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            )
-            if _is_agy_timeout_diagnostic(detail):
+            detail = err_msg or stderr.strip() or stdout.strip() or f"exit {returncode}"
+            if _is_agy_print_timeout(detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {detail}",
                     timeout_sec=timeout_sec,
@@ -295,38 +301,48 @@ class AntigravityRunner:
                     partial_output=partial,
                 )
             raise RunnerExecutionError(f"agy failed: {detail}")
-        if envelope and str(envelope.get("status") or "").upper() == "ERROR":
-            err_detail = str(envelope.get("error") or "Unknown Antigravity CLI error")
-            if _is_agy_timeout_diagnostic(err_detail):
+        if envelope is None:
+            detail = stderr.strip() or stdout.strip() or "no terminal result event emitted"
+            if _is_agy_print_timeout(detail):
+                raise RunnerTimeoutError(
+                    f"agy timed out: {detail}",
+                    timeout_sec=timeout_sec,
+                    elapsed_ms=elapsed_ms,
+                    partial_output=partial,
+                )
+            raise RunnerExecutionError(f"agy exited without a terminal result event: {detail}")
+        status_val = str(envelope.get("status") or "").strip().upper()
+        if status_val and status_val != "SUCCESS":
+            err_detail = str(envelope.get("error") or f"Unknown Antigravity CLI {status_val} error")
+            if _is_agy_print_timeout(err_detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {err_detail}",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise RunnerExecutionError(f"agy returned error status: {err_detail}")
-        return envelope, proc.stdout, elapsed_ms
+            raise RunnerExecutionError(f"agy returned {status_val} status: {err_detail}")
+        return envelope, stdout, elapsed_ms
 
     def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
-        """Invoke `agy` in non-interactive edit mode with active scoped lessons."""
+        """Invoke `agy` in non-interactive edit mode streaming the prompt as NDJSON over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
         prompt = build_coding_prompt(request, lessons)
         argv = [
-            *self._base_flags(timeout_sec=effective_timeout),
+            *self._base_flags(
+                timeout_sec=effective_timeout,
+                model=request.model,
+                effort=request.effort,
+            ),
             "--dangerously-skip-permissions",
-            "-p",
-            prompt,
         ]
         envelope, raw_stdout, elapsed_ms = self._invoke(
             argv,
+            prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
         )
-        text = (
-            str(envelope.get("response") or "").strip()
-            if envelope is not None
-            else raw_stdout.strip()
-        )
+        text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
         summary_line = text.splitlines()[0][:160] if text else "Antigravity coding completed"
         return CodingResult(
             summary=summary_line,
@@ -335,38 +351,38 @@ class AntigravityRunner:
         )
 
     def run_review(self, request: ReviewRequest) -> ReviewResult:
-        """Invoke `agy --sandbox --json-schema ...` with zero lessons injected."""
+        """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         prompt = build_review_prompt(request)
-        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
-            schema = SKEPTIC_VERIFY_JSON_SCHEMA
-        else:
-            schema = REVIEW_JSON_SCHEMA
+        schema = (
+            SKEPTIC_VERIFY_JSON_SCHEMA
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY
+            else REVIEW_JSON_SCHEMA
+        )
         argv = [
-            *self._base_flags(timeout_sec=effective_timeout),
+            *self._base_flags(
+                timeout_sec=effective_timeout,
+                model=request.model,
+                effort=request.effort,
+            ),
             "--sandbox",
             "--json-schema",
             schema,
-            "-p",
-            prompt,
         ]
         envelope, raw_stdout, elapsed_ms = self._invoke(
             argv,
+            prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
         )
-        text = (
-            str(envelope.get("response") or "").strip()
-            if envelope is not None
-            else raw_stdout.strip()
-        )
+        text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
-        structured = envelope.get("structured_output") if envelope is not None else None
+        structured = envelope.get("structured_output")
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
-                summary, verdicts = _verdicts_from_structured(structured)
+                summary, verdicts = verdicts_from_structured(structured)
             else:
-                summary, verdicts = _parse_skeptic_verdicts_json(text)
+                summary, verdicts = parse_skeptic_verdicts_json(text)
             return ReviewResult(
                 summary=summary,
                 findings=[],
@@ -376,13 +392,13 @@ class AntigravityRunner:
             )
 
         if isinstance(structured, dict):
-            summary, findings = _findings_from_structured(
+            summary, findings = findings_from_structured(
                 structured,
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
         else:
-            summary, findings = _parse_review_json(
+            summary, findings = parse_review_json(
                 text,
                 run_id=request.run_id,
                 round_num=request.round_num,

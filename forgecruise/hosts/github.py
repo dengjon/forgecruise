@@ -12,8 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +26,23 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
     GitHubAppConfig,
 )
+from forgecruise.hosts._common import (
+    DEFAULT_GIT_TIMEOUT_SEC,
+    DEFAULT_HTTP_RETRY_ATTEMPTS,
+    DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
+    SubprocessFn,
+    bound_ci_log,
+    build_host_subprocess_env,
+    default_http_request,
+    ensure_remote_branch,
+    execute_http_with_retry,
+    push_remote_branch,
+    run_host_git,
+    scrub_secrets,
+    truncate_utf8,
+    validate_commit_sha,
+)
+from forgecruise.hosts._common import GitHostError as GitHostError
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -36,30 +52,83 @@ from forgecruise.models import (
 )
 from forgecruise.workspace import GitRepoLocks
 
-SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 SignFn = Callable[[bytes, Path], bytes]
 HttpPostFn = Callable[[str, dict[str, str]], dict[str, Any]]
 HttpGetFn = Callable[[str, dict[str, str]], dict[str, Any]]
 
+# Re-export private aliases kept for internal backward compatibility
+_bound_ci_log = bound_ci_log
+_truncate_utf8 = truncate_utf8
+
 _PEM_BEGIN_RE = re.compile(r"-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}")
 _PEM_END_RE = re.compile(r"-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}")
 _ACTIONS_RUN_ID_RE = re.compile(r"/actions/runs/(\d+)")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_SECRET_TOKEN_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|Bearer\s+[A-Za-z0-9._\-]{10,})"
-)
-_CI_SECTION_ANCHOR_RE = re.compile(
-    r"(?:={3,}\s*(?:FAILURES|ERRORS)\s*={3,}|short test summary info)",
-    re.IGNORECASE,
-)
-_CI_SECTION_BOUNDARY_RE = re.compile(r"={3,}\s*[A-Za-z0-9 _-]+\s*={3,}")
-_CI_TRACEBACK_ANCHOR_RE = re.compile(r"Traceback \(most recent call last\):")
-_CI_LINE_ANCHOR_RE = re.compile(r"(?:(?:^|[\s\t])FAILED\s+|##\[error\])")
+
+DEFAULT_GH_TIMEOUT_SEC = 60
+_OPEN_PR_PAGE_LIMIT = 100
+_MAX_GRAPHQL_PAGES = 50
 
 GH_PR_JSON_FIELDS = (
     "number,url,headRefName,baseRefName,headRefOid,state,"
     "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
 )
+
+_OPEN_PRS_GRAPHQL_QUERY = """
+query($owner: String!, $repo: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(
+      states: [OPEN],
+      first: 100,
+      after: $endCursor,
+      orderBy: {field: CREATED_AT, direction: ASC}
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        url
+        headRefName
+        baseRefName
+        headRefOid
+        state
+        reviewDecision
+        mergeStateStatus
+        latestReviews(first: 20) {
+          nodes {
+            state
+          }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                contexts(first: 100) {
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      status
+                      conclusion
+                      detailsUrl
+                    }
+                    ... on StatusContext {
+                      context
+                      state
+                      targetUrl
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
 
 FAILED_CHECK_CONCLUSIONS = frozenset(
     {
@@ -72,6 +141,10 @@ FAILED_CHECK_CONCLUSIONS = frozenset(
         "TIMED_OUT",
     }
 )
+_PASSED_CHECK_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+_FAILED_STATUS_STATES = frozenset({"ERROR", "FAILURE"})
+_PENDING_STATUS_STATES = frozenset({"PENDING", "EXPECTED"})
+_PASSED_STATUS_STATES = frozenset({"SUCCESS"})
 
 _GENUINE_MERGE_CONFLICT_MARKERS: tuple[str, ...] = (
     "merge conflict",
@@ -86,6 +159,39 @@ _TRANSIENT_MERGE_ERROR_MARKERS: tuple[str, ...] = (
     "mergeability",
     "try again",
 )
+_TRANSIENT_GH_READ_ERROR_MARKERS: tuple[str, ...] = (
+    "something went wrong while executing your query",
+    "502",
+    "503",
+    "504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "tls handshake timeout",
+    "connection reset",
+    "eof",
+    "i/o timeout",
+    "connection refused",
+    "temporary failure in name resolution",
+)
+_ALREADY_EXISTS_PR_MARKERS: tuple[str, ...] = (
+    "already exists",
+    "a pull request for branch",
+    "http 409",
+    "status 409",
+)
+
+_GH_EXTRA_ENV_ALLOW: frozenset[str] = frozenset(
+    {
+        "GH_CONFIG_DIR",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_HOST",
+        "GH_REPO",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "NO_COLOR",
+    }
+)
 
 
 def _is_transient_merge_error(detail: str) -> bool:
@@ -95,8 +201,14 @@ def _is_transient_merge_error(detail: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_MERGE_ERROR_MARKERS)
 
 
-class GitHostError(RuntimeError):
-    """Raised when `gh`, GitHub App token minting, or remote Git operations fail."""
+def _is_transient_gh_read_error(detail: str) -> bool:
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _TRANSIENT_GH_READ_ERROR_MARKERS)
+
+
+def _is_already_exists_pr_error(detail: str) -> bool:
+    lowered = detail.lower()
+    return any(marker in lowered for marker in _ALREADY_EXISTS_PR_MARKERS)
 
 
 def _b64u(data: bytes) -> str:
@@ -166,12 +278,16 @@ class GitHubAppVerification(BaseModel):
 
 def _default_openssl_sign(signing_input: bytes, key_path: Path) -> bytes:
     openssl_bin = shutil.which("openssl") or "/usr/bin/openssl"
-    proc = subprocess.run(
-        [openssl_bin, "dgst", "-sha256", "-sign", str(key_path)],
-        input=signing_input,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [openssl_bin, "dgst", "-sha256", "-sign", str(key_path)],
+            input=signing_input,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitHostError(f"Timed out signing GitHub App JWT with {key_path}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
         raise GitHostError(f"Failed to sign GitHub App JWT with {key_path}: {detail}")
@@ -179,32 +295,42 @@ def _default_openssl_sign(signing_input: bytes, key_path: Path) -> bytes:
 
 
 def _default_http_post(url: str, headers: dict[str, str]) -> dict[str, Any]:
-    req = urllib.request.Request(url, method="POST", headers=headers)
+    resp = execute_http_with_retry(
+        default_http_request,
+        "POST",
+        url,
+        headers,
+        None,
+        15,
+    )
+    if not (200 <= resp.status < 300):
+        body = scrub_secrets(resp.text.strip())
+        raise GitHostError(f"GitHub App token request failed (HTTP {resp.status}): {body}")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload: Any = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise GitHostError(f"GitHub App token request failed (HTTP {exc.code}): {body}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GitHostError(f"GitHub App token request failed: {exc}") from exc
-
+        payload: Any = resp.json()
+    except json.JSONDecodeError as exc:
+        raise GitHostError(f"GitHub App token request returned invalid JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise GitHostError("Expected JSON object from GitHub App access_tokens endpoint")
     return payload
 
 
 def _default_http_get(url: str, headers: dict[str, str]) -> dict[str, Any]:
-    req = urllib.request.Request(url, method="GET", headers=headers)
+    resp = execute_http_with_retry(
+        default_http_request,
+        "GET",
+        url,
+        headers,
+        None,
+        15,
+    )
+    if not (200 <= resp.status < 300):
+        body = scrub_secrets(resp.text.strip())
+        raise GitHostError(f"GitHub App API GET failed (HTTP {resp.status}): {body}")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload: Any = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise GitHostError(f"GitHub App API GET failed (HTTP {exc.code}): {body}") from exc
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GitHostError(f"GitHub App API GET failed: {exc}") from exc
-
+        payload: Any = resp.json()
+    except json.JSONDecodeError as exc:
+        raise GitHostError(f"GitHub App API GET returned invalid JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise GitHostError("Expected JSON object from GitHub App API endpoint")
     return payload
@@ -380,109 +506,6 @@ class GitHubAppTokenProvider:
         )
 
 
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
-
-
-def _tail_utf8(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    tail_bytes = encoded[-max_bytes:]
-    start = 0
-    while start < len(tail_bytes) and (tail_bytes[start] & 0xC0) == 0x80:
-        start += 1
-    decoded = tail_bytes[start:].decode("utf-8", errors="ignore")
-    nl_pos = decoded.find("\n")
-    if 0 <= nl_pos < len(decoded) // 4 and nl_pos + 1 < len(decoded):
-        return decoded[nl_pos + 1 :]
-    return decoded
-
-
-def _redact_ci_log(raw_log: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
-    cleaned = _ANSI_ESCAPE_RE.sub("", raw_log).replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
-    for secret in extra_secrets:
-        if secret:
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-    return cleaned
-
-
-def _bound_ci_log(raw_log: str, *, max_bytes: int, extra_secrets: tuple[str, ...] = ()) -> str:
-    """Build a deterministic UTF-8 byte-bounded excerpt prioritizing failures and tail context."""
-    if max_bytes <= 0:
-        return ""
-    cleaned = _redact_ci_log(raw_log, extra_secrets=extra_secrets).strip()
-    if not cleaned:
-        return ""
-    if len(cleaned.encode("utf-8")) <= max_bytes:
-        return cleaned
-
-    lines = cleaned.splitlines()
-    ranges: list[tuple[int, int]] = []
-    total_lines = len(lines)
-    for idx, line in enumerate(lines):
-        if _CI_SECTION_ANCHOR_RE.search(line):
-            end = min(total_lines, idx + 80)
-            for scan in range(idx + 1, end):
-                if _CI_SECTION_BOUNDARY_RE.search(lines[scan]) and not _CI_SECTION_ANCHOR_RE.search(
-                    lines[scan]
-                ):
-                    end = scan
-                    break
-            ranges.append((idx, end))
-        elif _CI_TRACEBACK_ANCHOR_RE.search(line):
-            ranges.append((max(0, idx - 1), min(total_lines, idx + 30)))
-        elif _CI_LINE_ANCHOR_RE.search(line):
-            ranges.append((max(0, idx - 2), min(total_lines, idx + 5)))
-
-    if not ranges:
-        marker = "... [truncated]\n"
-        marker_len = len(marker.encode("utf-8"))
-        if max_bytes > marker_len:
-            return marker + _tail_utf8(cleaned, max_bytes - marker_len)
-        return _tail_utf8(cleaned, max_bytes)
-
-    ranges.sort()
-    merged: list[tuple[int, int]] = []
-    for start, end in ranges:
-        if merged and start <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-
-    focused_blocks = ["\n".join(lines[start:end]) for start, end in merged]
-    focused_text = "\n...\n".join(focused_blocks)
-    covers_end = merged[-1][1] >= total_lines
-
-    if covers_end and len(focused_text.encode("utf-8")) <= max_bytes:
-        return focused_text
-
-    tail_sep = "\n--- [tail] ---\n"
-    tail_sep_bytes = len(tail_sep.encode("utf-8"))
-    if max_bytes <= tail_sep_bytes + 32:
-        return _truncate_utf8(focused_text, max_bytes)
-
-    tail_budget = min(max(max_bytes // 3, 256), max_bytes - tail_sep_bytes - 32)
-    focused_budget = max_bytes - tail_budget - tail_sep_bytes
-    focused_part = _truncate_utf8(focused_text, focused_budget).rstrip()
-    remaining_for_tail = max_bytes - len(focused_part.encode("utf-8")) - tail_sep_bytes
-    tail_part = _tail_utf8(cleaned, max(0, remaining_for_tail)).strip()
-
-    if not tail_part or focused_part.endswith(tail_part):
-        return _truncate_utf8(focused_part, max_bytes)
-    if not focused_part:
-        return _truncate_utf8(tail_part, max_bytes)
-    return _truncate_utf8(f"{focused_part}{tail_sep}{tail_part}", max_bytes)
-
-
 def _extract_failed_action_run_ids(
     items: list[dict[str, Any]] | None, *, max_runs: int = 2
 ) -> list[str]:
@@ -497,7 +520,7 @@ def _extract_failed_action_run_ids(
             continue
         conclusion = str(item.get("conclusion") or "").upper()
         state = str(item.get("state") or "").upper()
-        if not (conclusion in FAILED_CHECK_CONCLUSIONS or state in {"ERROR", "FAILURE"}):
+        if not (conclusion in FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES):
             continue
 
         url = str(item.get("detailsUrl") or item.get("targetUrl") or "")
@@ -533,14 +556,22 @@ def _rollup_checks(items: list[dict[str, Any]] | None) -> tuple[CheckStatus, str
     pending_names: list[str] = []
 
     for item in items:
+        if not isinstance(item, dict):
+            continue
         name = str(item.get("name") or item.get("context") or "check")
-        status = str(item.get("status") or "").upper()
-        state = str(item.get("state") or "").upper()
-        conclusion = str(item.get("conclusion") or "").upper()
+        status = str(item.get("status") or "").strip().upper()
+        state = str(item.get("state") or "").strip().upper()
+        conclusion = str(item.get("conclusion") or "").strip().upper()
 
-        if conclusion in FAILED_CHECK_CONCLUSIONS or state in {"ERROR", "FAILURE"}:
+        if conclusion in FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES:
             failed_names.append(name)
-        elif (status and status != "COMPLETED") or state == "PENDING":
+        elif (
+            (status and status != "COMPLETED")
+            or state in _PENDING_STATUS_STATES
+            or (state and state not in _PASSED_STATUS_STATES)
+            or (conclusion and conclusion not in _PASSED_CHECK_CONCLUSIONS)
+            or (status == "COMPLETED" and not conclusion and not state)
+        ):
             pending_names.append(name)
 
     if failed_names:
@@ -560,6 +591,8 @@ def _is_pr_approved(data: dict[str, Any]) -> bool:
         return False
 
     raw_reviews = data.get("latestReviews")
+    if isinstance(raw_reviews, dict):
+        raw_reviews = raw_reviews.get("nodes")
     if not isinstance(raw_reviews, list):
         return False
 
@@ -573,6 +606,43 @@ def _is_pr_approved(data: dict[str, Any]) -> bool:
         if review_state == "APPROVED":
             has_approval = True
     return has_approval
+
+
+def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    latest_reviews: list[dict[str, Any]] = []
+    raw_reviews = node.get("latestReviews")
+    if isinstance(raw_reviews, Mapping) and isinstance(raw_reviews.get("nodes"), list):
+        latest_reviews = [item for item in raw_reviews["nodes"] if isinstance(item, dict)]
+    elif isinstance(raw_reviews, list):
+        latest_reviews = [item for item in raw_reviews if isinstance(item, dict)]
+
+    rollup_items: list[dict[str, Any]] = []
+    commits = node.get("commits")
+    if isinstance(commits, Mapping) and isinstance(commits.get("nodes"), list) and commits["nodes"]:
+        first_commit = commits["nodes"][0]
+        if isinstance(first_commit, Mapping):
+            commit_obj = first_commit.get("commit")
+            if isinstance(commit_obj, Mapping):
+                rollup = commit_obj.get("statusCheckRollup")
+                if isinstance(rollup, Mapping):
+                    contexts = rollup.get("contexts")
+                    if isinstance(contexts, Mapping) and isinstance(contexts.get("nodes"), list):
+                        rollup_items = [
+                            item for item in contexts["nodes"] if isinstance(item, dict)
+                        ]
+
+    return {
+        "number": node["number"],
+        "url": node.get("url") or "",
+        "headRefName": node.get("headRefName") or "",
+        "baseRefName": node.get("baseRefName") or "",
+        "headRefOid": node.get("headRefOid") or "",
+        "state": node.get("state") or "OPEN",
+        "reviewDecision": node.get("reviewDecision") or "",
+        "latestReviews": latest_reviews,
+        "mergeStateStatus": node.get("mergeStateStatus") or "CLEAN",
+        "statusCheckRollup": rollup_items,
+    }
 
 
 def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
@@ -618,6 +688,11 @@ class GitHubCLIAdapter:
         runner_fn: SubprocessFn | None = None,
         repo_locks: GitRepoLocks | None = None,
         merge_retry_delays: tuple[float, ...] = (1.5, 3.0),
+        timeout_sec: int = DEFAULT_GH_TIMEOUT_SEC,
+        git_timeout_sec: int = DEFAULT_GIT_TIMEOUT_SEC,
+        read_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
+        read_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = shutil.which(gh_bin) or gh_bin
@@ -627,62 +702,133 @@ class GitHubCLIAdapter:
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
         self.repo_locks = repo_locks or GitRepoLocks()
         self.merge_retry_delays = tuple(merge_retry_delays)
+        self.timeout_sec = timeout_sec
+        self.git_timeout_sec = git_timeout_sec
+        self.read_retry_attempts = max(1, int(read_retry_attempts))
+        self.read_retry_base_delay_sec = max(0.0, float(read_retry_base_delay_sec))
+        self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
 
-    def _build_env(self, *, use_bot_token: bool) -> dict[str, str] | None:
+    def _known_secrets(self) -> tuple[str, ...]:
         if self.token_provider is None:
-            return None
-        env = dict(os.environ)
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY, None)
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY_B64, None)
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY_PATH, None)
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        if use_bot_token:
-            env["GH_TOKEN"] = self.token_provider.get_token()
-        return env
+            return ()
+        cached = self.token_provider.get_cached_token()
+        return (cached,) if cached else ()
 
-    def _exec(
+    def _build_gh_env(self, *, use_bot_token: bool) -> dict[str, str]:
+        extra_env: dict[str, str] = {}
+        strip_keys: set[str] = set()
+        if self.token_provider is not None:
+            if use_bot_token:
+                extra_env["GH_TOKEN"] = self.token_provider.get_token()
+            else:
+                strip_keys.update({"GH_TOKEN", "GITHUB_TOKEN"})
+        return build_host_subprocess_env(
+            extra_allow=_GH_EXTRA_ENV_ALLOW,
+            extra_env=extra_env,
+            strip_keys=strip_keys,
+            allow_ssh=False,
+        )
+
+    def _exec_gh(
         self,
         argv: list[str],
         *,
         check: bool = True,
         use_bot_token: bool = True,
+        retry_transient: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        env = self._build_env(use_bot_token=use_bot_token)
-        kwargs: dict[str, Any] = {
-            "cwd": self.repo_root,
-            "capture_output": True,
-            "text": True,
-            "check": False,
-        }
-        if env is not None:
-            kwargs["env"] = env
-        proc = self._runner_fn(argv, **kwargs)
-        if check and proc.returncode != 0:
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            raise GitHostError(f"Command failed ({' '.join(argv[:3])}): {detail}")
-        return proc
+        attempts = self.read_retry_attempts if retry_transient else 1
+        last_proc: subprocess.CompletedProcess[str] | None = None
 
-    def _git_remote_prefix(self) -> list[str]:
-        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
+        for attempt in range(attempts):
+            env = self._build_gh_env(use_bot_token=use_bot_token)
+            try:
+                proc = self._runner_fn(
+                    argv,
+                    cwd=self.repo_root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                if retry_transient and attempt + 1 < attempts:
+                    delay = self.read_retry_base_delay_sec * (2**attempt)
+                    if delay > 0:
+                        self._sleep_fn(delay)
+                    continue
+                raise GitHostError(
+                    f"Command timed out after {self.timeout_sec}s ({' '.join(argv[:3])})"
+                ) from exc
+
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc
+
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            if retry_transient and attempt + 1 < attempts and _is_transient_gh_read_error(detail):
+                delay = self.read_retry_base_delay_sec * (2**attempt)
+                if delay > 0:
+                    self._sleep_fn(delay)
+                continue
+            break
+
+        assert last_proc is not None
+        if check and last_proc.returncode != 0:
+            raw_detail = (
+                last_proc.stderr.strip()
+                or last_proc.stdout.strip()
+                or f"exit {last_proc.returncode}"
+            )
+            detail = scrub_secrets(raw_detail, self._known_secrets())
+            raise GitHostError(f"Command failed ({' '.join(argv[:3])}): {detail}")
+        return last_proc
+
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        extra_env: dict[str, str] = {}
+        credential_helper: str | None = None
         if self.token_provider is not None:
-            prefix.extend(["-c", "credential.helper=!gh auth git-credential"])
-        return prefix
+            extra_env["GH_TOKEN"] = self.token_provider.get_token()
+            credential_helper = "!gh auth git-credential"
+        return run_host_git(
+            self.repo_root,
+            args,
+            git_bin=self.git_bin,
+            runner_fn=self._runner_fn,
+            extra_allow=_GH_EXTRA_ENV_ALLOW,
+            extra_env=extra_env,
+            credential_helper=credential_helper,
+            allow_ssh=self.token_provider is None,
+            secrets=self._known_secrets(),
+            timeout_sec=self.git_timeout_sec,
+            check=check,
+        )
 
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None
     ) -> PullRequestInfo | None:
         """Query `gh pr view <selector> --json ...` and parse normalized `PullRequestInfo`."""
         selector = str(pr_number) if pr_number is not None else branch_name
-        proc = self._exec(
+        proc = self._exec_gh(
             [self.gh_bin, "pr", "view", selector, "--json", GH_PR_JSON_FIELDS],
             check=False,
             use_bot_token=True,
+            retry_transient=True,
         )
         if proc.returncode != 0:
             err_lower = (proc.stderr or proc.stdout or "").lower()
             if "no pull requests found" in err_lower or "could not resolve" in err_lower:
                 return None
-            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            detail = scrub_secrets(
+                proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}",
+                self._known_secrets(),
+            )
             raise GitHostError(f"gh pr view failed for {selector!r}: {detail}")
 
         try:
@@ -694,9 +840,69 @@ class GitHubCLIAdapter:
             raise GitHostError("Expected JSON object from gh pr view")
         return _parse_gh_pr_payload(payload)
 
+    def _list_open_pull_requests_graphql(self, branch_prefix: str) -> list[PullRequestInfo]:
+        results_by_num: dict[int, PullRequestInfo] = {}
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+
+        for _ in range(_MAX_GRAPHQL_PAGES):
+            cmd = [
+                self.gh_bin,
+                "api",
+                "graphql",
+                "-f",
+                f"query={_OPEN_PRS_GRAPHQL_QUERY}",
+                "-F",
+                "owner={owner}",
+                "-F",
+                "repo={repo}",
+            ]
+            if cursor is not None:
+                cmd.extend(["-f", f"endCursor={cursor}"])
+
+            proc = self._exec_gh(
+                cmd,
+                check=True,
+                use_bot_token=True,
+                retry_transient=True,
+            )
+            try:
+                payload = json.loads(proc.stdout or "{}")
+            except json.JSONDecodeError as exc:
+                raise GitHostError(f"Invalid JSON from gh api graphql: {exc}") from exc
+
+            data = payload.get("data") if isinstance(payload, dict) else None
+            repo_obj = data.get("repository") if isinstance(data, dict) else None
+            prs_conn = repo_obj.get("pullRequests") if isinstance(repo_obj, dict) else None
+            if not isinstance(prs_conn, dict):
+                raise GitHostError("Unexpected GraphQL response listing open Pull Requests")
+
+            nodes = prs_conn.get("nodes")
+            if isinstance(nodes, list):
+                for node in nodes:
+                    if not isinstance(node, Mapping) or "number" not in node:
+                        continue
+                    pr = _parse_gh_pr_payload(_normalize_graphql_pr_node(node))
+                    if pr.state != PullRequestState.OPEN:
+                        continue
+                    if branch_prefix and not pr.branch_name.startswith(branch_prefix):
+                        continue
+                    results_by_num[pr.number] = pr
+
+            page_info = prs_conn.get("pageInfo")
+            if not isinstance(page_info, dict) or not page_info.get("hasNextPage"):
+                break
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+        return sorted(results_by_num.values(), key=lambda item: item.number)
+
     def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
         """List open GitHub Pull Requests whose head branch starts with `branch_prefix`."""
-        proc = self._exec(
+        proc = self._exec_gh(
             [
                 self.gh_bin,
                 "pr",
@@ -704,12 +910,13 @@ class GitHubCLIAdapter:
                 "--state",
                 "open",
                 "--limit",
-                "100",
+                str(_OPEN_PR_PAGE_LIMIT),
                 "--json",
                 GH_PR_JSON_FIELDS,
             ],
             check=True,
             use_bot_token=True,
+            retry_transient=True,
         )
         try:
             payload = json.loads(proc.stdout or "[]")
@@ -718,6 +925,9 @@ class GitHubCLIAdapter:
 
         if not isinstance(payload, list):
             raise GitHostError("Expected JSON array from gh pr list")
+
+        if len(payload) >= _OPEN_PR_PAGE_LIMIT:
+            return self._list_open_pull_requests_graphql(branch_prefix)
 
         results: list[PullRequestInfo] = []
         for item in payload:
@@ -741,10 +951,8 @@ class GitHubCLIAdapter:
         target_url: str | None = None,
     ) -> None:
         """Publish a GitHub commit status via `gh api repos/{owner}/{repo}/statuses/{sha}`."""
-        clean_sha = sha.strip()
+        clean_sha = validate_commit_sha(sha)
         clean_context = context.strip()
-        if not clean_sha:
-            raise GitHostError("Commit SHA cannot be empty when setting commit status")
         if not clean_context:
             raise GitHostError("Commit status context cannot be empty")
 
@@ -781,7 +989,7 @@ class GitHubCLIAdapter:
             cmd.extend(["-f", f"description={description[:140]}"])
         if target_url:
             cmd.extend(["-f", f"target_url={target_url}"])
-        self._exec(cmd, check=True, use_bot_token=True)
+        self._exec_gh(cmd, check=True, use_bot_token=True)
 
     def get_failed_checks_log(
         self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
@@ -790,7 +998,7 @@ class GitHubCLIAdapter:
         if max_bytes <= 0:
             return ""
         try:
-            proc = self._exec(
+            proc = self._exec_gh(
                 [
                     self.gh_bin,
                     "pr",
@@ -801,6 +1009,7 @@ class GitHubCLIAdapter:
                 ],
                 check=False,
                 use_bot_token=True,
+                retry_transient=True,
             )
             if proc.returncode != 0:
                 return ""
@@ -825,18 +1034,14 @@ class GitHubCLIAdapter:
             if not run_ids:
                 return ""
 
-            extra_secrets: tuple[str, ...] = ()
-            if self.token_provider is not None:
-                cached_token = self.token_provider.get_cached_token()
-                if cached_token:
-                    extra_secrets = (cached_token,)
-
+            extra_secrets = self._known_secrets()
             fetched_logs: list[tuple[str, str]] = []
             for run_id in run_ids:
-                log_proc = self._exec(
+                log_proc = self._exec_gh(
                     [self.gh_bin, "run", "view", run_id, "--log-failed"],
                     check=False,
                     use_bot_token=True,
+                    retry_transient=True,
                 )
                 if log_proc.returncode != 0:
                     continue
@@ -858,13 +1063,13 @@ class GitHubCLIAdapter:
                 header_bytes = len(header.encode("utf-8"))
                 body_budget = per_run_budget - header_bytes
                 if body_budget <= 0:
-                    excerpt = _bound_ci_log(
+                    excerpt = bound_ci_log(
                         raw_out, max_bytes=per_run_budget, extra_secrets=extra_secrets
                     )
                     if excerpt:
                         sections.append(excerpt)
                 else:
-                    excerpt = _bound_ci_log(
+                    excerpt = bound_ci_log(
                         raw_out, max_bytes=body_budget, extra_secrets=extra_secrets
                     )
                     if excerpt:
@@ -872,112 +1077,50 @@ class GitHubCLIAdapter:
 
             if not sections:
                 return ""
-            return _truncate_utf8(sep.join(sections), max_bytes)
+            return truncate_utf8(sep.join(sections), max_bytes)
         except Exception:
             return ""
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""
-        with self.repo_locks.git_admin():
-            existing = self._exec(
-                [
-                    *self._git_remote_prefix(),
-                    "rev-parse",
-                    "--verify",
-                    f"refs/remotes/origin/{branch_name}",
-                ],
-                check=False,
-                use_bot_token=True,
-            )
-            if existing.returncode == 0 and existing.stdout.strip():
-                return existing.stdout.strip()
+        return ensure_remote_branch(
+            repo_root=self.repo_root,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            push_branch=self.push_branch,
+            repo_locks=self.repo_locks,
+            run_git=self._run_git,
+            secrets=self._known_secrets(),
+        )
 
-            base_sha: str | None = None
-            for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
-                proc = self._exec(
-                    [*self._git_remote_prefix(), "rev-parse", "--verify", ref],
-                    check=False,
-                    use_bot_token=True,
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    base_sha = proc.stdout.strip()
-                    break
-
-            if base_sha is None and self.push_branch:
-                self._exec(
-                    [*self._git_remote_prefix(), "fetch", "origin", base_branch],
-                    check=False,
-                    use_bot_token=True,
-                )
-                proc = self._exec(
-                    [
-                        *self._git_remote_prefix(),
-                        "rev-parse",
-                        "--verify",
-                        f"refs/remotes/origin/{base_branch}",
-                    ],
-                    check=False,
-                    use_bot_token=True,
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    base_sha = proc.stdout.strip()
-
-            if base_sha is None:
-                raise GitHostError(f"Base branch {base_branch!r} not found in {self.repo_root}")
-
-            if not self.push_branch:
-                self._exec(
-                    [*self._git_remote_prefix(), "branch", branch_name, base_sha],
-                    check=False,
-                    use_bot_token=True,
-                )
-                return base_sha
-
-            push_proc = self._exec(
-                [
-                    *self._git_remote_prefix(),
-                    "push",
-                    "origin",
-                    f"{base_sha}:refs/heads/{branch_name}",
-                ],
-                check=False,
-                use_bot_token=True,
-            )
-            fetch_proc = self._exec(
-                [*self._git_remote_prefix(), "fetch", "origin", branch_name],
-                check=False,
-                use_bot_token=True,
-            )
-            ref_proc = self._exec(
-                [
-                    *self._git_remote_prefix(),
-                    "rev-parse",
-                    "--verify",
-                    f"refs/remotes/origin/{branch_name}",
-                ],
-                check=False,
-                use_bot_token=True,
-            )
-            if push_proc.returncode != 0:
-                if (
-                    fetch_proc.returncode == 0
-                    and ref_proc.returncode == 0
-                    and ref_proc.stdout.strip()
-                ):
-                    return ref_proc.stdout.strip()
-                detail = (
-                    push_proc.stderr.strip()
-                    or push_proc.stdout.strip()
-                    or f"exit {push_proc.returncode}"
-                )
-                raise GitHostError(
-                    f"Failed to provision remote branch {branch_name!r} "
-                    f"from {base_branch!r}: {detail}"
-                )
-
-            if ref_proc.returncode == 0 and ref_proc.stdout.strip():
-                return ref_proc.stdout.strip()
-            return base_sha
+    def _edit_open_pr(
+        self,
+        *,
+        pr_number: int,
+        branch_name: str,
+        target_branch: str,
+        title: str,
+        body: str,
+    ) -> PullRequestInfo:
+        self._exec_gh(
+            [
+                self.gh_bin,
+                "pr",
+                "edit",
+                str(pr_number),
+                "--base",
+                target_branch,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            use_bot_token=True,
+        )
+        refreshed = self.get_pull_request(branch_name=branch_name, pr_number=pr_number)
+        if refreshed is None:
+            raise GitHostError(f"PR #{pr_number} disappeared after gh pr edit")
+        return refreshed
 
     def ensure_pull_request(
         self,
@@ -990,63 +1133,27 @@ class GitHubCLIAdapter:
         force_push: bool = True,
     ) -> PullRequestInfo:
         """Push `branch_name` (when enabled) and create or update the GitHub Pull Request."""
-        if self.push_branch:
-            if force_push:
-                self._exec(
-                    [
-                        *self._git_remote_prefix(),
-                        "push",
-                        "--force-with-lease",
-                        "origin",
-                        branch_name,
-                    ],
-                    use_bot_token=True,
-                )
-            else:
-                remote_proc = self._exec(
-                    [
-                        *self._git_remote_prefix(),
-                        "rev-parse",
-                        "--verify",
-                        f"refs/remotes/origin/{branch_name}",
-                    ],
-                    check=False,
-                    use_bot_token=True,
-                )
-                remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
-                if not head_sha or remote_sha != head_sha:
-                    self._exec(
-                        [
-                            *self._git_remote_prefix(),
-                            "push",
-                            "origin",
-                            branch_name,
-                        ],
-                        use_bot_token=True,
-                    )
+        push_remote_branch(
+            branch_name=branch_name,
+            head_sha=head_sha,
+            force_push=force_push,
+            push_branch=self.push_branch,
+            repo_locks=self.repo_locks,
+            run_git=self._run_git,
+        )
 
         title = f"{spec.id}: {spec.title}"
         existing = self.get_pull_request(branch_name=branch_name)
         if existing is not None and existing.state == PullRequestState.OPEN:
-            self._exec(
-                [
-                    self.gh_bin,
-                    "pr",
-                    "edit",
-                    str(existing.number),
-                    "--title",
-                    title,
-                    "--body",
-                    body,
-                ],
-                use_bot_token=True,
+            return self._edit_open_pr(
+                pr_number=existing.number,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                title=title,
+                body=body,
             )
-            refreshed = self.get_pull_request(branch_name=branch_name, pr_number=existing.number)
-            if refreshed is None:
-                raise GitHostError(f"PR #{existing.number} disappeared after gh pr edit")
-            return refreshed
 
-        self._exec(
+        create_proc = self._exec_gh(
             [
                 self.gh_bin,
                 "pr",
@@ -1060,8 +1167,28 @@ class GitHubCLIAdapter:
                 "--body",
                 body,
             ],
+            check=False,
             use_bot_token=True,
         )
+        if create_proc.returncode != 0:
+            raw_detail = (
+                create_proc.stderr.strip()
+                or create_proc.stdout.strip()
+                or f"exit {create_proc.returncode}"
+            )
+            if _is_already_exists_pr_error(raw_detail):
+                race_existing = self.get_pull_request(branch_name=branch_name)
+                if race_existing is not None and race_existing.state == PullRequestState.OPEN:
+                    return self._edit_open_pr(
+                        pr_number=race_existing.number,
+                        branch_name=branch_name,
+                        target_branch=target_branch,
+                        title=title,
+                        body=body,
+                    )
+            detail = scrub_secrets(raw_detail, self._known_secrets())
+            raise GitHostError(f"Command failed ({self.gh_bin} pr create): {detail}")
+
         created = self.get_pull_request(branch_name=branch_name)
         if created is None:
             raise GitHostError(f"PR for branch {branch_name!r} not visible after gh pr create")
@@ -1069,7 +1196,7 @@ class GitHubCLIAdapter:
 
     def post_comment(self, *, pr_number: int, body: str) -> None:
         """Post a comment on GitHub PR `pr_number` via `gh pr comment`."""
-        self._exec(
+        self._exec_gh(
             [self.gh_bin, "pr", "comment", str(pr_number), "--body", body],
             use_bot_token=True,
         )
@@ -1080,7 +1207,7 @@ class GitHubCLIAdapter:
         """Submit an approving review via `gh pr review --approve` using human credentials."""
         _ = approver
         # Deliberately omit Bot GH_TOKEN so human `gh` auth approves Bot-authored PRs
-        self._exec(
+        self._exec_gh(
             [self.gh_bin, "pr", "review", str(pr_number), "--approve"],
             use_bot_token=False,
         )
@@ -1088,6 +1215,23 @@ class GitHubCLIAdapter:
         if refreshed is None:
             raise GitHostError(f"PR #{pr_number} not found after gh pr review --approve")
         return refreshed
+
+    def _delete_remote_branch_best_effort(self, branch_name: str) -> None:
+        cleaned = branch_name.strip().removeprefix("refs/heads/")
+        if not cleaned:
+            return
+        encoded = urllib.parse.quote(cleaned, safe="/")
+        self._exec_gh(
+            [
+                self.gh_bin,
+                "api",
+                "--method",
+                "DELETE",
+                f"repos/{{owner}}/{{repo}}/git/refs/heads/{encoded}",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
 
     def merge_pull_request(
         self,
@@ -1097,7 +1241,9 @@ class GitHubCLIAdapter:
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
     ) -> str:
-        """Merge `pr_number` via `gh pr merge` (`squash`/`merge`/`rebase`) and refresh base ref."""
+        """Merge `pr_number` remotely via `gh pr merge` without colliding with local worktrees."""
+        # Deliberately omit `--delete-branch` so `gh` never runs local `git branch -D` while a
+        # linked worktree still holds the PR head branch; delete the remote ref via API instead.
         if merge_strategy == MergeStrategy.MERGE:
             merge_cmd = [
                 self.gh_bin,
@@ -1105,7 +1251,6 @@ class GitHubCLIAdapter:
                 "merge",
                 str(pr_number),
                 "--merge",
-                "--delete-branch",
                 "--subject",
                 commit_title,
             ]
@@ -1116,7 +1261,6 @@ class GitHubCLIAdapter:
                 "merge",
                 str(pr_number),
                 "--rebase",
-                "--delete-branch",
             ]
         else:
             merge_cmd = [
@@ -1125,16 +1269,30 @@ class GitHubCLIAdapter:
                 "merge",
                 str(pr_number),
                 "--squash",
-                "--delete-branch",
                 "--subject",
                 commit_title,
             ]
 
         with self.repo_locks.merge_branch(target_branch):
+            head_branch = ""
+            head_proc = self._exec_gh(
+                [self.gh_bin, "pr", "view", str(pr_number), "--json", "headRefName"],
+                check=False,
+                use_bot_token=True,
+                retry_transient=True,
+            )
+            if head_proc.returncode == 0 and head_proc.stdout.strip():
+                try:
+                    head_payload = json.loads(head_proc.stdout)
+                    if isinstance(head_payload, dict):
+                        head_branch = str(head_payload.get("headRefName") or "").strip()
+                except json.JSONDecodeError:
+                    head_branch = ""
+
             max_attempts = len(self.merge_retry_delays) + 1
             for attempt in range(max_attempts):
                 try:
-                    self._exec(merge_cmd, use_bot_token=True)
+                    self._exec_gh(merge_cmd, use_bot_token=True)
                     break
                 except GitHostError as exc:
                     if attempt < len(self.merge_retry_delays) and _is_transient_merge_error(
@@ -1142,13 +1300,17 @@ class GitHubCLIAdapter:
                     ):
                         delay = self.merge_retry_delays[attempt]
                         if delay > 0:
-                            time.sleep(delay)
+                            self._sleep_fn(delay)
                         continue
                     raise
 
-            view_proc = self._exec(
+            if head_branch and head_branch != target_branch:
+                self._delete_remote_branch_best_effort(head_branch)
+
+            view_proc = self._exec_gh(
                 [self.gh_bin, "pr", "view", str(pr_number), "--json", "mergeCommit"],
                 use_bot_token=True,
+                retry_transient=True,
             )
             try:
                 payload = json.loads(view_proc.stdout)
@@ -1158,11 +1320,7 @@ class GitHubCLIAdapter:
             # Best-effort refresh of origin/<target_branch> so next Spec branches from merged tip
             if self.push_branch and target_branch:
                 with self.repo_locks.git_admin():
-                    self._exec(
-                        [*self._git_remote_prefix(), "fetch", "origin", target_branch],
-                        check=False,
-                        use_bot_token=True,
-                    )
+                    self._run_git(["fetch", "origin", target_branch], check=False)
 
             merge_commit = payload.get("mergeCommit") if isinstance(payload, dict) else None
             if isinstance(merge_commit, dict) and merge_commit.get("oid"):

@@ -524,8 +524,13 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
     )
     rebase_cmd = next(cmd for cmd in recorded_cmds if cmd[1:3] == ["pr", "merge"])
     assert "--rebase" in rebase_cmd
-    assert "--delete-branch" in rebase_cmd
+    assert "--delete-branch" not in rebase_cmd
     assert "--subject" not in rebase_cmd
+    assert any(
+        cmd[1:4] == ["api", "--method", "DELETE"]
+        and "repos/{owner}/{repo}/git/refs/heads/feat/billing" in cmd
+        for cmd in recorded_cmds
+    )
 
 
 def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) -> None:

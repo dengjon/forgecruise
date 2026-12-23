@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -511,6 +512,7 @@ class LocalGitAdapter:
         *,
         git_bin: str = "git",
         repo_locks: GitRepoLocks | None = None,
+        git_timeout_sec: int = DEFAULT_GIT_TIMEOUT_SEC,
     ) -> None:
         self.repo_root = repo_root
         if isinstance(store, LocalPrStore):
@@ -525,6 +527,7 @@ class LocalGitAdapter:
         self.store = self.pr_store
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.repo_locks = repo_locks or GitRepoLocks()
+        self.git_timeout_sec = git_timeout_sec
 
     def close(self) -> None:
         """Close the owned `LocalPrStore` connection if created by this adapter."""
@@ -536,34 +539,45 @@ class LocalGitAdapter:
         args: list[str],
         *,
         check: bool = True,
+        extra_env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        effective_timeout = self.git_timeout_sec if timeout_sec is None else timeout_sec
         cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", *args]
-        proc = subprocess.run(
-            cmd,
-            cwd=self.repo_root,
-            env=build_sanitized_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=self.repo_root,
+                env=build_sanitized_env(extra_env=extra_env),
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LocalGitError(
+                f"Local Git operation timed out after {effective_timeout}s ({' '.join(args[:2])})"
+            ) from exc
         if check and proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise LocalGitError(f"Local Git operation failed ({' '.join(args)}): {detail}")
         return proc
 
     def _is_mergeable(self, target_branch: str, branch_name: str) -> bool:
+        target_ref = f"refs/heads/{target_branch}"
+        head_ref = f"refs/heads/{branch_name}"
         target_ok = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{target_branch}"],
+            ["rev-parse", "--verify", target_ref],
             check=False,
         )
         head_ok = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
+            ["rev-parse", "--verify", head_ref],
             check=False,
         )
         if target_ok.returncode != 0 or head_ok.returncode != 0:
             return False
         merge_tree = self._run_git(
-            ["merge-tree", "--write-tree", target_branch, branch_name],
+            ["merge-tree", "--write-tree", target_ref, head_ref],
             check=False,
         )
         return merge_tree.returncode == 0
@@ -743,17 +757,28 @@ class LocalGitAdapter:
                         )
                     current_tip = target_sha
                     for commit_oid in commits:
-                        parent_sha = self._run_git(["rev-parse", f"{commit_oid}^"]).stdout.strip()
-                        merge_tree = self._run_git(
-                            [
+                        parents_line = self._run_git(
+                            ["rev-list", "--parents", "-n", "1", commit_oid]
+                        ).stdout.strip()
+                        parent_tokens = parents_line.split()
+                        if len(parent_tokens) >= 2:
+                            merge_tree_cmd = [
                                 "merge-tree",
                                 "--write-tree",
-                                f"--merge-base={parent_sha}",
+                                f"--merge-base={parent_tokens[1]}",
                                 current_tip,
                                 commit_oid,
-                            ],
-                            check=False,
-                        )
+                            ]
+                        else:
+                            # Root commit (0 parents): replay onto current_tip against empty base
+                            merge_tree_cmd = [
+                                "merge-tree",
+                                "--write-tree",
+                                "--allow-unrelated-histories",
+                                current_tip,
+                                commit_oid,
+                            ]
+                        merge_tree = self._run_git(merge_tree_cmd, check=False)
                         if merge_tree.returncode != 0:
                             detail = merge_tree.stdout.strip() or merge_tree.stderr.strip()
                             raise LocalGitError(
@@ -762,9 +787,15 @@ class LocalGitAdapter:
                             )
                         tree_sha = merge_tree.stdout.splitlines()[0].strip()
                         meta = self._run_git(
-                            ["show", "-s", "--format=%an%x00%ae%x00%B", commit_oid]
+                            [
+                                "show",
+                                "-s",
+                                "--date=raw",
+                                "--format=%an%x00%ae%x00%ad%x00%B",
+                                commit_oid,
+                            ]
                         ).stdout
-                        parts = meta.split("\x00", 2)
+                        parts = meta.split("\x00", 3)
                         author_name = (
                             parts[0].strip()
                             if len(parts) > 0 and parts[0].strip()
@@ -775,11 +806,18 @@ class LocalGitAdapter:
                             if len(parts) > 1 and parts[1].strip()
                             else "merger@forgecruise.local"
                         )
+                        author_date = parts[2].strip() if len(parts) > 2 else ""
                         commit_msg = (
-                            parts[2].strip()
-                            if len(parts) > 2 and parts[2].strip()
+                            parts[3].strip()
+                            if len(parts) > 3 and parts[3].strip()
                             else commit_title
                         )
+                        commit_env: dict[str, str] = {
+                            "GIT_AUTHOR_NAME": author_name,
+                            "GIT_AUTHOR_EMAIL": author_email,
+                        }
+                        if author_date:
+                            commit_env["GIT_AUTHOR_DATE"] = author_date
                         current_tip = self._run_git(
                             [
                                 "-c",
@@ -792,7 +830,8 @@ class LocalGitAdapter:
                                 current_tip,
                                 "-m",
                                 commit_msg,
-                            ]
+                            ],
+                            extra_env=commit_env,
                         ).stdout.strip()
                     merge_sha = current_tip
                 else:
@@ -826,6 +865,10 @@ class LocalGitAdapter:
                         ]
                     ).stdout.strip()
 
+                # Execute atomic CAS ref update BEFORE updating working tree so CAS failures
+                # never leave a mutated index or working tree behind.
+                self._run_git(["update-ref", target_ref, merge_sha, target_sha])
+
                 head_symref = self._run_git(
                     ["symbolic-ref", "-q", "HEAD"],
                     check=False,
@@ -833,8 +876,6 @@ class LocalGitAdapter:
 
                 if head_symref == target_ref:
                     self._run_git(["read-tree", "-u", "-m", target_sha, merge_sha])
-
-                self._run_git(["update-ref", target_ref, merge_sha, target_sha])
 
             self.pr_store.set_local_pr_merged(pr_number=pr_number, merge_sha=merge_sha)
             return merge_sha
