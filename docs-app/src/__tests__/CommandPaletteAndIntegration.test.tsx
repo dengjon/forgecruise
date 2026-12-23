@@ -34,12 +34,16 @@ describe("End-to-end Explorer integration against real .generated/explorer-data.
     cleanup();
   });
 
-  it("OverviewView renders live metrics (6 tours, 4 traces) and quick-jump cards navigate cleanly", () => {
+  it("OverviewView renders compact SystemPanoramaCanvas + live metrics (6 tours, 4 traces) and loop CTA / quick-jump cards navigate cleanly", () => {
     const data = loadRealExplorerData();
     render(
       <App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />,
     );
 
+    expect(screen.getByTestId("system-panorama-canvas")).toHaveAttribute(
+      "data-mode",
+      "compact",
+    );
     expect(screen.getByTestId("overview-metric-tours")).toHaveTextContent("6 条");
     expect(screen.getByTestId("overview-metric-traces")).toHaveTextContent("4 条");
     expect(screen.getByTestId("overview-tours-grid")).toHaveTextContent(
@@ -49,13 +53,50 @@ describe("End-to-end Explorer integration against real .generated/explorer-data.
       "四道高杠杆人工门控",
     );
 
-    // Quick-jump from Overview into a specific real Golden Trace
+    // Highlight loop 2 on Overview panorama and click jump-to-tour CTA
+    fireEvent.click(screen.getByTestId("panorama-loop-pill-loop-2"));
+    fireEvent.click(screen.getByTestId("panorama-jump-tour-cta"));
+    expect(screen.getByTestId("tours-theater")).toBeInTheDocument();
+    expect(window.location.search).toContain("tour=tour-02-review-poc");
+
+    // Return to Overview and quick-jump into a specific real Golden Trace
+    fireEvent.click(screen.getByTestId("nav-tab-overview"));
     fireEvent.click(
       screen.getByTestId("overview-trace-card-trace-human-gates"),
     );
     expect(screen.getByTestId("trace-player-view")).toBeInTheDocument();
     expect(window.location.search).toContain("view=traces");
     expect(window.location.search).toContain("trace=trace-human-gates");
+  });
+
+  it("ArchitectureView L2 separates real Python (25) / Web (15) / Bridge views and supports 1-Hop focus", () => {
+    const data = loadRealExplorerData();
+    window.history.replaceState(null, "", "/?view=architecture&zoom=graph");
+    render(
+      <App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />,
+    );
+
+    expect(screen.getByTestId("runtime-tab-python")).toHaveTextContent("25");
+    expect(screen.getByTestId("runtime-tab-web")).toHaveTextContent("15");
+    expect(
+      screen.getByTestId("arch-node-forgecruise/engine.py"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("arch-node-web/src/App.tsx"),
+    ).not.toBeInTheDocument();
+
+    // Switch to 1-Hop neighborhood focus
+    fireEvent.click(screen.getByTestId("focus-mode-neighborhood"));
+    expect(screen.getByTestId("architecture-graph")).toHaveAttribute(
+      "data-focus-mode",
+      "neighborhood",
+    );
+    expect(window.location.search).toContain("focus=neighborhood");
+
+    // Switch to Cross-Stack Bridge view
+    fireEvent.click(screen.getByTestId("runtime-tab-bridge"));
+    expect(screen.getByTestId("arch-node-forgecruise/api/app.py")).toBeInTheDocument();
+    expect(screen.getByTestId("arch-node-web/src/api/client.ts")).toBeInTheDocument();
   });
 
   it("ToursView loads all 6 real dual-granularity tours and expands real deep_dives cleanly", () => {

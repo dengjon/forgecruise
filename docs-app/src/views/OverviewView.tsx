@@ -12,19 +12,27 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { SystemPanoramaCanvas } from "../components/SystemPanoramaCanvas";
 import type { ExplorerData } from "../types/explorer";
 import { getDomainStyle } from "../utils/domainStyles";
 import { SafeMarkdown } from "../utils/markdown";
 import type {
+  ArchitectureFocusMode,
+  ArchitectureRuntime,
   ArchitectureZoom,
   ExplorerView,
+  PanoramaLoopId,
   PolicyLabRefTab,
   PolicySimulatorId,
 } from "../utils/urlState";
 
 export interface OverviewNavigateOptions {
   zoom?: ArchitectureZoom;
+  module?: string;
+  runtime?: ArchitectureRuntime;
+  focus?: ArchitectureFocusMode;
+  loop?: PanoramaLoopId;
   tourId?: string;
   traceId?: string;
   lab?: PolicyLabRefTab;
@@ -33,11 +41,27 @@ export interface OverviewNavigateOptions {
 
 interface OverviewViewProps {
   data: ExplorerData;
+  activeLoop?: PanoramaLoopId;
+  onLoopChange?: (loop: PanoramaLoopId) => void;
   onNavigate: (view: ExplorerView, options?: OverviewNavigateOptions) => void;
 }
 
-export function OverviewView({ data, onNavigate }: OverviewViewProps) {
-  const { stats, domains, tours, traces } = data;
+export function OverviewView({
+  data,
+  activeLoop,
+  onLoopChange,
+  onNavigate,
+}: OverviewViewProps) {
+  const { stats, domains, modules, tours, traces } = data;
+  const [localLoop, setLocalLoop] = useState<PanoramaLoopId>("");
+  const currentLoop = activeLoop ?? localLoop;
+  const handleLoopChange = (nextLoop: PanoramaLoopId) => {
+    if (onLoopChange) {
+      onLoopChange(nextLoop);
+    } else {
+      setLocalLoop(nextLoop);
+    }
+  };
 
   const tourMetrics = useMemo(() => {
     let totalSteps = 0;
@@ -71,31 +95,31 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
       id: "modules",
       label: "核心源码模块",
       value: `${stats.total_modules}`,
-      sub: `Python ${stats.python_modules} · Web ${stats.web_modules} · ${stats.total_edges} 条依赖边`,
+      sub: `PY ${stats.python_modules} · Web ${stats.web_modules} · ${stats.total_edges} 边`,
       icon: Layers,
       pillClass: "fc-pill-accent",
     },
     {
       id: "loc",
-      label: "Python + TypeScript LOC",
+      label: "总代码行数 LOC",
       value: stats.total_loc.toLocaleString(),
-      sub: `Python ${stats.python_loc.toLocaleString()} · Web ${stats.web_loc.toLocaleString()} · ${stats.total_symbols} 符号`,
+      sub: `PY ${stats.python_loc.toLocaleString()} · Web ${stats.web_loc.toLocaleString()} · ${stats.total_symbols} 符号`,
       icon: Code2,
       pillClass: "fc-pill-blue",
     },
     {
       id: "tours",
-      label: "已验证双粒度实现链路",
+      label: "双粒度实现链路",
       value: `${tours.length} 条`,
-      sub: `${tourMetrics.totalSteps} 宏观步骤 · ${tourMetrics.totalDeepDives} 细节分支 · ${tourMetrics.totalVerifiedAnchors} 源码/测试锚点`,
+      sub: `${tourMetrics.totalSteps} 主步骤 · ${tourMetrics.totalDeepDives} 细节分支 · ${tourMetrics.totalVerifiedAnchors} 锚点`,
       icon: Route,
       pillClass: "fc-pill-emerald",
     },
     {
       id: "traces",
-      label: "真实控制面 Golden Traces",
+      label: "控制面 Golden Traces",
       value: `${traces.length} 条`,
-      sub: `${traceMetrics.totalRuns} 个真实 Run · ${traceMetrics.totalEvents} 条 WAL 事件 · ${stats.total_api_routes} GET API`,
+      sub: `${traceMetrics.totalRuns} Run · ${traceMetrics.totalEvents} WAL 事件 · ${stats.total_api_routes} GET API`,
       icon: Activity,
       pillClass: "fc-pill-amber",
     },
@@ -103,51 +127,52 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
 
   return (
     <div
-      className="mx-auto max-w-[1440px] space-y-5 px-4 py-5 sm:px-6"
+      className="mx-auto max-w-[1480px] space-y-4 px-4 py-4 sm:px-6"
       data-testid="overview-view"
     >
-      {/* Hero Banner */}
-      <section className="fc-panel relative overflow-hidden p-5 sm:p-6">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="max-w-3xl space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="fc-pill fc-pill-accent">
+      {/* Compact Hero + Single-Row Metric Strip */}
+      <section className="fc-panel relative overflow-hidden px-4 py-3.5 sm:px-5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="fc-pill fc-pill-accent text-[10.5px]">
                 <Compass className="h-3 w-3" />
                 Live AST 驱动架构浏览器
               </span>
-              <span className="fc-pill fc-pill-emerald">
+              <span className="fc-pill fc-pill-emerald text-[10.5px]">
                 <ShieldCheck className="h-3 w-3" />
-                零静态漂移 · 100% 本地只读观测
+                零静态漂移 · 100% 只读观测
               </span>
-              <span className="fc-pill fc-pill-neutral fc-mono">
+              <span className="fc-pill fc-pill-neutral fc-mono text-[10.5px]">
                 Schema {data.schema_version}
               </span>
             </div>
-            <h1 className="m-0 text-xl font-semibold tracking-tight text-[var(--fc-text)] sm:text-2xl">
-              ForgeCruise 交互式架构与源码浏览器
-            </h1>
-            <p className="m-0 text-[13px] text-[var(--fc-text-secondary)]">
-              直接从仓库内 <code className="fc-mono">forgecruise/</code>、
-              <code className="fc-mono">web/src/</code> 与{" "}
-              <code className="fc-mono">docs/zh/</code>{" "}
-              实时抽取模块依赖图、AST 符号边界、双粒度特性实现链路、真实控制面运行轨迹与门控策略真值表。
-            </p>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h1 className="m-0 text-lg font-semibold tracking-tight text-[var(--fc-text)] sm:text-xl">
+                ForgeCruise 交互式架构与源码浏览器
+              </h1>
+              <p className="m-0 text-[12px] text-[var(--fc-text-secondary)]">
+                实时抽取 <code className="fc-mono">forgecruise/</code>、
+                <code className="fc-mono">web/src/</code> 与{" "}
+                <code className="fc-mono">docs/zh/</code> 的空间拓扑、源码链路与门控真值。
+              </p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => onNavigate("architecture", { zoom: "panorama" })}
-              className="fc-btn fc-btn-accent px-3.5 py-2 text-[12.5px]"
+              className="fc-btn fc-btn-accent px-3 py-1.5 text-[12px]"
             >
               <Layers className="h-3.5 w-3.5" />
-              <span>5 领域全景</span>
+              <span>架构图谱</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={() => onNavigate("tours")}
-              className="fc-btn px-3 py-2 text-[12.5px]"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
             >
               <Route className="h-3.5 w-3.5 text-[var(--fc-emerald)]" />
               <span>实现链路 ({tours.length})</span>
@@ -155,7 +180,7 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
             <button
               type="button"
               onClick={() => onNavigate("traces")}
-              className="fc-btn px-3 py-2 text-[12.5px]"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
             >
               <Activity className="h-3.5 w-3.5 text-[var(--fc-amber)]" />
               <span>轨迹回放 ({traces.length})</span>
@@ -163,17 +188,17 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
             <button
               type="button"
               onClick={() => onNavigate("contracts")}
-              className="fc-btn px-3 py-2 text-[12.5px]"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
             >
               <FileText className="h-3.5 w-3.5 text-[var(--fc-blue)]" />
-              <span>契约与门控</span>
+              <span>契约门控</span>
             </button>
           </div>
         </div>
 
-        {/* Live telemetry strip */}
+        {/* Single-row compact metric strip */}
         <div
-          className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4"
+          className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4"
           data-testid="overview-telemetry-strip"
         >
           {statCards.map((card) => {
@@ -182,16 +207,18 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
               <div
                 key={card.id}
                 data-testid={`overview-metric-${card.id}`}
-                className="fc-panel-muted flex items-start justify-between gap-3 p-3.5"
+                className="fc-panel-muted flex items-center justify-between gap-2.5 px-3 py-2"
               >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-[11.5px] font-medium text-[var(--fc-text-muted)]">
-                    {card.label}
+                <div className="min-w-0">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-[11px] font-medium text-[var(--fc-text-muted)]">
+                      {card.label}
+                    </span>
+                    <span className="fc-mono text-[15px] font-semibold tracking-tight text-[var(--fc-text)]">
+                      {card.value}
+                    </span>
                   </div>
-                  <div className="fc-mono text-xl font-semibold tracking-tight text-[var(--fc-text)]">
-                    {card.value}
-                  </div>
-                  <div className="fc-mono text-[11px] leading-snug text-[var(--fc-text-secondary)]">
+                  <div className="fc-mono truncate text-[10.5px] text-[var(--fc-text-secondary)]">
                     {card.sub}
                   </div>
                 </div>
@@ -203,6 +230,26 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
           })}
         </div>
       </section>
+
+      {/* Above-the-Fold Interactive Spatial System Panorama */}
+      <SystemPanoramaCanvas
+        mode="compact"
+        modules={modules}
+        tours={tours}
+        activeLoop={currentLoop}
+        onLoopChange={handleLoopChange}
+        onSelectSubsystem={(modulePath) =>
+          onNavigate("architecture", {
+            zoom: "panorama",
+            module: modulePath,
+            loop: currentLoop,
+          })
+        }
+        onJumpToTour={(tourId) => onNavigate("tours", { tourId })}
+        onOpenArchitecture={() =>
+          onNavigate("architecture", { zoom: "panorama", loop: currentLoop })
+        }
+      />
 
       {/* Curated Quick-Entry Cards: Tours + Traces */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
@@ -403,8 +450,11 @@ export function OverviewView({ data, onNavigate }: OverviewViewProps) {
                       <span className="text-[12.5px] font-semibold text-[var(--fc-text)]">
                         {dom.order}. {dom.name_zh}
                       </span>
-                      <span className={`fc-pill fc-mono text-[10px] ${style.pillClass}`}>
-                        {dom.module_count} 模块 · {dom.total_loc.toLocaleString()} LOC
+                      <span
+                        className={`fc-pill fc-mono text-[10px] ${style.pillClass}`}
+                      >
+                        {dom.module_count} 模块 · {dom.total_loc.toLocaleString()}{" "}
+                        LOC
                       </span>
                     </div>
                     <div className="mt-1 text-[11px] text-[var(--fc-text-secondary)]">

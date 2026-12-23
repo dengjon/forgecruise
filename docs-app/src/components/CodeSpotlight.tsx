@@ -21,6 +21,7 @@ export interface CodeSpotlightProps {
   theme: ThemeMode;
   explorerMeta?: ExplorerMeta | null;
   compact?: boolean;
+  compactHeader?: boolean;
 }
 
 function buildIdeHref(
@@ -52,6 +53,7 @@ export function CodeSpotlight({
   theme,
   explorerMeta = null,
   compact = false,
+  compactHeader = false,
 }: CodeSpotlightProps) {
   const syncTokens = useMemo(
     () => tokenizeSourceSync(code, language, theme),
@@ -103,75 +105,146 @@ export function CodeSpotlight({
     <div
       className="overflow-hidden rounded-lg border border-[var(--fc-border)] bg-[var(--fc-code-bg)]"
       data-testid="code-spotlight"
+      data-compact-header={compactHeader ? "true" : "false"}
     >
-      {/* Header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--fc-accent)]" />
-          <span
-            className="fc-mono truncate text-[11.5px] font-medium text-[var(--fc-text)]"
-            title={file}
-          >
-            {file}
-          </span>
-          <span className="fc-pill fc-pill-accent fc-mono text-[10.5px]">
-            L{highlightStartLine}
-            {highlightEndLine > highlightStartLine
-              ? `-L${highlightEndLine}`
-              : ""}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="fc-btn px-2 py-1 text-[11px]"
-            title={`复制 ${pathWithLine}`}
-          >
-            {copied ? (
-              <>
-                <Check className="h-3 w-3 text-[var(--fc-emerald)]" />
-                <span>已复制</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3 w-3 text-[var(--fc-text-muted)]" />
-                <span>Copy path:line</span>
-              </>
-            )}
-          </button>
-
-          {ideHref ? (
-            <a
-              href={ideHref}
-              className="fc-btn px-2 py-1 text-[11px] no-underline"
-              title="在本地 IDE 中打开对应源码行"
+      {compactHeader ? (
+        /* Consolidated 1-row compact header for maximum vertical code space */
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--fc-accent)]" />
+            <span
+              className="fc-mono truncate text-[11.5px] font-medium text-[var(--fc-text)]"
+              title={file}
             >
-              <ExternalLink className="h-3 w-3 text-[var(--fc-accent)]" />
-              <span>Open in IDE</span>
-            </a>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Symbol sub-bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)]/70 bg-[var(--fc-surface)] px-3 py-1.5 text-[11px]">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="text-[var(--fc-text-muted)]">符号</span>
-          <code className="fc-mono truncate font-semibold text-[var(--fc-text)]">
-            {symbol}
-          </code>
-          {label ? (
-            <span className="truncate text-[var(--fc-text-secondary)]">
-              · {label}
+              {file}
             </span>
-          ) : null}
+            <span className="fc-pill fc-pill-accent fc-mono px-1.5 py-0 text-[10px]">
+              L{highlightStartLine}
+              {highlightEndLine > highlightStartLine
+                ? `-L${highlightEndLine}`
+                : ""}
+            </span>
+            <span className="text-[var(--fc-border-strong)]">·</span>
+            <code
+              className="fc-mono truncate text-[11px] font-semibold text-[var(--fc-text)]"
+              title={symbol}
+            >
+              {symbol}
+            </code>
+            {label ? (
+              <span className="hidden truncate text-[10.5px] text-[var(--fc-text-muted)] sm:inline">
+                ({label})
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="fc-mono hidden text-[10px] uppercase tracking-wider text-[var(--fc-text-muted)] md:inline">
+              {language}
+            </span>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="fc-btn px-2 py-0.5 text-[10.5px]"
+              title={`复制 ${pathWithLine}`}
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3 w-3 text-[var(--fc-emerald)]" />
+                  <span>已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3 text-[var(--fc-text-muted)]" />
+                  <span>Copy path:line</span>
+                </>
+              )}
+            </button>
+
+            {ideHref ? (
+              <a
+                href={ideHref}
+                className="fc-btn px-2 py-0.5 text-[10.5px] no-underline"
+                title="在本地 IDE 中打开对应源码行"
+              >
+                <ExternalLink className="h-3 w-3 text-[var(--fc-accent)]" />
+                <span>Open in IDE</span>
+              </a>
+            ) : null}
+          </div>
         </div>
-        <span className="fc-mono text-[10px] uppercase tracking-wider text-[var(--fc-text-muted)]">
-          {language}
-        </span>
-      </div>
+      ) : (
+        <>
+          {/* Header bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--fc-accent)]" />
+              <span
+                className="fc-mono truncate text-[11.5px] font-medium text-[var(--fc-text)]"
+                title={file}
+              >
+                {file}
+              </span>
+              <span className="fc-pill fc-pill-accent fc-mono text-[10.5px]">
+                L{highlightStartLine}
+                {highlightEndLine > highlightStartLine
+                  ? `-L${highlightEndLine}`
+                  : ""}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="fc-btn px-2 py-1 text-[11px]"
+                title={`复制 ${pathWithLine}`}
+              >
+                {copied ? (
+                  <>
+                    <Check className="h-3 w-3 text-[var(--fc-emerald)]" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3 text-[var(--fc-text-muted)]" />
+                    <span>Copy path:line</span>
+                  </>
+                )}
+              </button>
+
+              {ideHref ? (
+                <a
+                  href={ideHref}
+                  className="fc-btn px-2 py-1 text-[11px] no-underline"
+                  title="在本地 IDE 中打开对应源码行"
+                >
+                  <ExternalLink className="h-3 w-3 text-[var(--fc-accent)]" />
+                  <span>Open in IDE</span>
+                </a>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Symbol sub-bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)]/70 bg-[var(--fc-surface)] px-3 py-1.5 text-[11px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="text-[var(--fc-text-muted)]">符号</span>
+              <code className="fc-mono truncate font-semibold text-[var(--fc-text)]">
+                {symbol}
+              </code>
+              {label ? (
+                <span className="truncate text-[var(--fc-text-secondary)]">
+                  · {label}
+                </span>
+              ) : null}
+            </div>
+            <span className="fc-mono text-[10px] uppercase tracking-wider text-[var(--fc-text-muted)]">
+              {language}
+            </span>
+          </div>
+        </>
+      )}
 
       {/* Code viewport */}
       <div

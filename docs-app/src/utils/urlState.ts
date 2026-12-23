@@ -1,6 +1,7 @@
 /**
  * Bidirectional synchronization between Explorer navigation state
- * (`view`, `tour`, `step`, `detail`, `module`, `zoom`, `trace`, `cursor`, `lab`, `policy`)
+ * (`view`, `tour`, `step`, `detail`, `module`, `zoom`, `runtime`, `focus`, `loop`,
+ * `trace`, `cursor`, `lab`, `policy`)
  * and `window.location.search` via `history.replaceState`.
  */
 
@@ -13,6 +14,19 @@ export type ExplorerView =
 
 export type ArchitectureZoom = "panorama" | "graph";
 
+export type ArchitectureRuntime = "python" | "web" | "bridge";
+
+export type ArchitectureFocusMode = "swimlane" | "neighborhood";
+
+export type PanoramaLoopId =
+  | ""
+  | "loop-1"
+  | "loop-2"
+  | "loop-3"
+  | "loop-4"
+  | "loop-5"
+  | "loop-6";
+
 export type PolicyLabRefTab = "configs" | "models" | "cli" | "api";
 
 export type PolicySimulatorId = "gates" | "poc" | "epistemic" | "concurrency";
@@ -24,6 +38,9 @@ export interface ExplorerUrlState {
   detail: string;
   module: string;
   zoom: ArchitectureZoom;
+  runtime: ArchitectureRuntime;
+  focus: ArchitectureFocusMode;
+  loop: PanoramaLoopId;
   trace: string;
   cursor: number | null;
   lab: PolicyLabRefTab;
@@ -39,6 +56,27 @@ const VALID_VIEWS = new Set<ExplorerView>([
 ]);
 
 const VALID_ZOOMS = new Set<ArchitectureZoom>(["panorama", "graph"]);
+
+const VALID_RUNTIMES = new Set<ArchitectureRuntime>([
+  "python",
+  "web",
+  "bridge",
+]);
+
+const VALID_FOCUS_MODES = new Set<ArchitectureFocusMode>([
+  "swimlane",
+  "neighborhood",
+]);
+
+const VALID_LOOPS = new Set<PanoramaLoopId>([
+  "",
+  "loop-1",
+  "loop-2",
+  "loop-3",
+  "loop-4",
+  "loop-5",
+  "loop-6",
+]);
 
 const VALID_LAB_TABS = new Set<PolicyLabRefTab>([
   "configs",
@@ -61,6 +99,9 @@ const MANAGED_KEYS = [
   "detail",
   "module",
   "zoom",
+  "runtime",
+  "focus",
+  "loop",
   "trace",
   "cursor",
   "lab",
@@ -74,6 +115,9 @@ export const DEFAULT_URL_STATE: ExplorerUrlState = {
   detail: "",
   module: "",
   zoom: "panorama",
+  runtime: "python",
+  focus: "swimlane",
+  loop: "",
   trace: "",
   cursor: null,
   lab: "configs",
@@ -91,6 +135,26 @@ export function parseUrlState(search: string): ExplorerUrlState {
   const zoom: ArchitectureZoom = VALID_ZOOMS.has(rawZoom as ArchitectureZoom)
     ? (rawZoom as ArchitectureZoom)
     : DEFAULT_URL_STATE.zoom;
+
+  const rawRuntime = (params.get("runtime") ?? "").trim().toLowerCase();
+  const runtime: ArchitectureRuntime = VALID_RUNTIMES.has(
+    rawRuntime as ArchitectureRuntime,
+  )
+    ? (rawRuntime as ArchitectureRuntime)
+    : DEFAULT_URL_STATE.runtime;
+
+  const rawFocus = (params.get("focus") ?? "").trim().toLowerCase();
+  const focus: ArchitectureFocusMode =
+    rawFocus === "1hop"
+      ? "neighborhood"
+      : VALID_FOCUS_MODES.has(rawFocus as ArchitectureFocusMode)
+        ? (rawFocus as ArchitectureFocusMode)
+        : DEFAULT_URL_STATE.focus;
+
+  const rawLoop = (params.get("loop") ?? "").trim().toLowerCase();
+  const loop: PanoramaLoopId = VALID_LOOPS.has(rawLoop as PanoramaLoopId)
+    ? (rawLoop as PanoramaLoopId)
+    : DEFAULT_URL_STATE.loop;
 
   const rawCursor = (params.get("cursor") ?? "").trim();
   let cursor: number | null = null;
@@ -120,6 +184,9 @@ export function parseUrlState(search: string): ExplorerUrlState {
     detail: (params.get("detail") ?? "").trim(),
     module: (params.get("module") ?? "").trim(),
     zoom,
+    runtime,
+    focus,
+    loop,
     trace: (params.get("trace") ?? "").trim(),
     cursor,
     lab,
@@ -160,6 +227,15 @@ export function buildSearchFromState(
   }
   if (state.zoom !== DEFAULT_URL_STATE.zoom) {
     params.set("zoom", state.zoom);
+  }
+  if (state.runtime !== DEFAULT_URL_STATE.runtime) {
+    params.set("runtime", state.runtime);
+  }
+  if (state.focus !== DEFAULT_URL_STATE.focus) {
+    params.set("focus", state.focus);
+  }
+  if (state.loop) {
+    params.set("loop", state.loop);
   }
   if (state.trace.trim()) {
     params.set("trace", state.trace.trim());

@@ -280,6 +280,10 @@ pre,
   fill: var(--fc-text) !important;
 }
 
+.react-flow__controls-button svg {
+  fill: currentColor;
+}
+
 .react-flow__controls-button:hover {
   background-color: var(--fc-surface-muted) !important;
 }
@@ -288,6 +292,12 @@ pre,
   background-color: var(--fc-surface) !important;
   border: 1px solid var(--fc-border) !important;
   border-radius: 8px !important;
+  box-shadow: var(--fc-shadow-panel) !important;
+  overflow: hidden;
+}
+
+.react-flow__minimap-svg {
+  background-color: var(--fc-surface) !important;
 }
 
 .react-flow__attribution {
@@ -298,4 +308,49 @@ pre,
   border: 1px dashed var(--fc-border-strong);
   border-radius: 10px;
   position: relative;
+}
+
+/* Spatial System Panorama animations & interactive zone focus */
+@keyframes fcFlowDash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.fc-flow-animated {
+  stroke-dasharray: 6 4;
+  animation: fcFlowDash 1.2s linear infinite;
+}
+
+.fc-flow-animated-slow {
+  stroke-dasharray: 8 5;
+  animation: fcFlowDash 2.2s linear infinite;
+}
+
+.fc-panorama-zone {
+  cursor: pointer;
+  transition: opacity 180ms ease, filter 180ms ease;
+}
+
+.fc-panorama-zone:hover .fc-zone-box {
+  filter: drop-shadow(0 3px 8px rgba(79, 70, 229, 0.14));
+}
+
+.fc-panorama-zone:focus-visible {
+  outline: none;
+}
+
+.fc-panorama-zone:focus-visible .fc-zone-box {
+  stroke: var(--fc-accent);
+  stroke-width: 2.2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fc-flow-animated,
+  .fc-flow-animated-slow {
+    animation: none;
+  }
 }

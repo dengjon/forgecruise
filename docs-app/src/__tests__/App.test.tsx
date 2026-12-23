@@ -14,19 +14,27 @@ describe("App shell", () => {
     cleanup();
   });
 
-  it("navigates across all 5 live views and syncs URL query parameters", () => {
+  it("navigates across all 5 live views, renders compact SystemPanoramaCanvas on Overview, and syncs URL query parameters", () => {
     const data = createFixtureExplorerData();
     render(<App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />);
 
-    // Default overview tab
+    // Default overview tab with compact above-the-fold spatial panorama
     expect(screen.getByTestId("overview-view")).toBeInTheDocument();
     expect(screen.getByText("ForgeCruise 交互式架构与源码浏览器")).toBeInTheDocument();
     expect(screen.getByTestId("extraction-meta-badge")).toHaveTextContent("5 模块");
+    const overviewPanorama = screen.getByTestId("system-panorama-canvas");
+    expect(overviewPanorama).toHaveAttribute("data-mode", "compact");
 
-    // Switch to Architecture tab
-    fireEvent.click(screen.getByTestId("nav-tab-architecture"));
+    // Highlight loop 1 on Overview and verify URL sync
+    fireEvent.click(screen.getByTestId("panorama-loop-pill-loop-1"));
+    expect(window.location.search).toContain("loop=loop-1");
+
+    // Click subsystem zone on Overview -> jumps to ArchitectureView with module inspector open
+    fireEvent.click(screen.getByTestId("panorama-zone-engine"));
     expect(screen.getByTestId("architecture-panorama")).toBeInTheDocument();
+    expect(screen.getByTestId("module-inspector-drawer")).toBeInTheDocument();
     expect(window.location.search).toContain("view=architecture");
+    expect(window.location.search).toContain("module=forgecruise%2Fengine.py");
 
     // Switch to Tours tab
     fireEvent.click(screen.getByTestId("nav-tab-tours"));
@@ -60,7 +68,7 @@ describe("App shell", () => {
     expect(window.localStorage.getItem("forgecruise-explorer-theme")).toBe("light");
   });
 
-  it("restores exact deep-link navigation state from URL query string", () => {
+  it("restores exact deep-link navigation state including runtime, focus, and loop from URL query string", () => {
     window.history.replaceState(
       null,
       "",
@@ -71,6 +79,22 @@ describe("App shell", () => {
 
     expect(screen.getByTestId("tours-theater")).toBeInTheDocument();
     expect(screen.getByTestId("deep-dive-body-dd-path-guard")).toBeInTheDocument();
+
+    cleanup();
+    window.history.replaceState(
+      null,
+      "",
+      "/?view=architecture&zoom=graph&runtime=bridge&focus=neighborhood&module=forgecruise/engine.py&loop=loop-3",
+    );
+    render(<App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />);
+    expect(screen.getByTestId("architecture-graph")).toHaveAttribute(
+      "data-runtime",
+      "bridge",
+    );
+    expect(screen.getByTestId("architecture-graph")).toHaveAttribute(
+      "data-focus-mode",
+      "neighborhood",
+    );
   });
 
   it("opens and closes Global Command Palette via button and Cmd+K / Ctrl+K shortcuts", () => {
