@@ -16,7 +16,9 @@ from forgecruise.hosts._common import (
     HttpResponse,
     _SafeRedirectHandler,
     default_http_request,
+    ensure_remote_branch,
     execute_http_with_retry,
+    push_remote_branch,
     read_bounded_bytes,
     validate_commit_sha,
     validate_http_url,
@@ -206,6 +208,70 @@ def test_common_http_ssrf_blocking_byte_cap_redirect_stripping_and_retries() -> 
         validate_commit_sha("../statuses/hack")
     with pytest.raises(GitHostError, match="Invalid commit SHA"):
         validate_commit_sha("xyz123456")
+
+
+def test_common_remote_branch_helpers_ignore_stale_tracking_ref_when_fetch_fails(
+    tmp_path: Path,
+) -> None:
+    """When `git fetch origin <branch>` fails (e.g. deleted remotely), never trust stale ref."""
+    locks = GitRepoLocks()
+    stale_sha = "1" * 40
+    base_sha = "2" * 40
+    recorded: list[list[str]] = []
+    remote_exists = False
+
+    def fake_run_git(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+        nonlocal remote_exists
+        recorded.append(list(args))
+        if args == ["fetch", "origin", "fc/deleted-branch"]:
+            if remote_exists:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(
+                args, 128, stdout="", stderr="fatal: couldn't find remote ref fc/deleted-branch"
+            )
+        if args == ["fetch", "origin", "main"]:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        if args == ["rev-parse", "--verify", "refs/remotes/origin/fc/deleted-branch"]:
+            # Stale local tracking ref still exists even though remote branch was deleted!
+            sha = base_sha if remote_exists else stale_sha
+            return subprocess.CompletedProcess(args, 0, stdout=f"{sha}\n", stderr="")
+        if args == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+            return subprocess.CompletedProcess(args, 0, stdout=f"{base_sha}\n", stderr="")
+        if args == ["push", "origin", f"{base_sha}:refs/heads/fc/deleted-branch"]:
+            remote_exists = True
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        if args == ["push", "origin", "fc/deleted-branch"]:
+            remote_exists = True
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        if check:
+            raise AssertionError(f"Unexpected git args: {args}")
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="unexpected")
+
+    # 1. ensure_remote_branch must push/recreate the branch rather than returning stale_sha
+    ensured_sha = ensure_remote_branch(
+        repo_root=tmp_path,
+        branch_name="fc/deleted-branch",
+        base_branch="main",
+        push_branch=True,
+        repo_locks=locks,
+        run_git=fake_run_git,
+    )
+    assert ensured_sha == base_sha
+    assert ["push", "origin", f"{base_sha}:refs/heads/fc/deleted-branch"] in recorded
+
+    # 2. push_remote_branch(force_push=False) must still push when fetch fails even if
+    # stale local tracking ref equals head_sha!
+    recorded.clear()
+    remote_exists = False
+    push_remote_branch(
+        branch_name="fc/deleted-branch",
+        head_sha=stale_sha,
+        force_push=False,
+        push_branch=True,
+        repo_locks=locks,
+        run_git=fake_run_git,
+    )
+    assert ["push", "origin", "fc/deleted-branch"] in recorded
 
 
 # ---------------------------------------------------------------------------
@@ -1054,6 +1120,112 @@ def test_annotate_finding_deltas_unicode_monotonic_pass1_and_3round_severity() -
     # Second finding cannot double-claim a0 -> marked NEW
     assert dup_by_id["a2"].delta == FindingDelta.NEW
     assert dup_by_id["a2"].previous_severity is None
+
+    # 3. 3-round monotonic 1-to-1 chain: R2 second finding cannot re-claim R0 ancestor already
+    # succeeded by R1 (both Pass 1 origin_finding_id and Pass 2 similarity), while an unmatched
+    # R0 finding absent in R1 CAN still match when reappearing in R2.
+    chain_annotated = annotate_finding_deltas(
+        {
+            0: [
+                _make_finding(
+                    fid="p1-r0",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/a.py",
+                    title="Token signature validation bypassed",
+                ),
+                _make_finding(
+                    fid="p2-r0",
+                    round_num=0,
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/b.py",
+                    title="Memory leak in worker queue",
+                ),
+                _make_finding(
+                    fid="reappear-r0",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/c.py",
+                    title="Missing retry backoff on timeout",
+                ),
+            ],
+            1: [
+                _make_finding(
+                    fid="p1-r1",
+                    round_num=1,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/a.py",
+                    title="Token signature validation bypassed",
+                    origin_finding_id="p1-r0",
+                ),
+                _make_finding(
+                    fid="p2-r1",
+                    round_num=1,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/b.py",
+                    title="Worker queue memory leak",
+                ),
+            ],
+            2: [
+                # Pass 1: continues p1-r1 -> matches p1-r1 (previous_severity=MAJOR)
+                _make_finding(
+                    fid="p1-r2-cont",
+                    round_num=2,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/a.py",
+                    title="Token signature validation bypassed",
+                    origin_finding_id="p1-r0",
+                ),
+                # Pass 1: second R2 finding citing same p1-r0 must NOT claim p1-r0 -> NEW!
+                _make_finding(
+                    fid="p1-r2-dup",
+                    round_num=2,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/a.py",
+                    title="Additional auth check missing",
+                    origin_finding_id="p1-r0",
+                ),
+                # Pass 2: continues p2-r1 -> matches p2-r1 (previous_severity=MAJOR)
+                _make_finding(
+                    fid="p2-r2-cont",
+                    round_num=2,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/b.py",
+                    title="Worker queue memory leak",
+                ),
+                # Pass 2: second R2 finding with similar tokens must NOT claim p2-r0 -> NEW!
+                _make_finding(
+                    fid="p2-r2-dup",
+                    round_num=2,
+                    severity=FindingSeverity.MAJOR,
+                    file_path="app/b.py",
+                    title="Memory leak in worker queue",
+                ),
+                # Unmatched R0 finding absent in R1 reappears in R2 -> still matches reappear-r0!
+                _make_finding(
+                    fid="reappear-r2",
+                    round_num=2,
+                    severity=FindingSeverity.BLOCKER,
+                    file_path="app/c.py",
+                    title="Missing retry backoff on timeout",
+                ),
+            ],
+        }
+    )
+    chain_by_id = {f.id: f for items in chain_annotated.values() for f in items}
+    assert chain_by_id["p1-r2-cont"].delta == FindingDelta.RECURRED
+    assert chain_by_id["p1-r2-cont"].previous_severity == FindingSeverity.MAJOR
+    assert chain_by_id["p1-r2-dup"].delta == FindingDelta.NEW
+    assert chain_by_id["p1-r2-dup"].previous_severity is None
+
+    assert chain_by_id["p2-r2-cont"].delta == FindingDelta.RECURRED
+    assert chain_by_id["p2-r2-cont"].previous_severity == FindingSeverity.MAJOR
+    assert chain_by_id["p2-r2-dup"].delta == FindingDelta.NEW
+    assert chain_by_id["p2-r2-dup"].previous_severity is None
+
+    assert chain_by_id["reappear-r0"].delta == FindingDelta.OPEN
+    assert chain_by_id["reappear-r2"].delta == FindingDelta.ESCALATED
+    assert chain_by_id["reappear-r2"].previous_severity == FindingSeverity.MAJOR
 
 
 def test_orca_imports_public_runner_protocol_without_private_codex_symbols() -> None:

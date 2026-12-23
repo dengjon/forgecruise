@@ -978,7 +978,7 @@ def annotate_finding_deltas(
             matched: ReviewFinding | None = None
             for prev_round in earlier_rounds:
                 for prev in active_by_round[prev_round]:
-                    if prev.id in used_prev_ids:
+                    if prev.id in used_prev_ids or prev.id in next_match_by_id:
                         continue
                     if _matches_origin_id(prev, curr):
                         matched = prev
@@ -997,7 +997,7 @@ def annotate_finding_deltas(
                 continue
             for r_dist, prev_round in enumerate(earlier_rounds):
                 for prev_idx, prev in enumerate(active_by_round[prev_round]):
-                    if prev.id in used_prev_ids:
+                    if prev.id in used_prev_ids or prev.id in next_match_by_id:
                         continue
                     score = _compute_delta_similarity(prev, curr)
                     if score > 0.0:
@@ -1005,7 +1005,11 @@ def annotate_finding_deltas(
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         for _neg_score, _r_dist, _prev_idx, _curr_idx, prev, curr in candidates:
-            if curr.id in prev_match_by_id or prev.id in used_prev_ids:
+            if (
+                curr.id in prev_match_by_id
+                or prev.id in used_prev_ids
+                or prev.id in next_match_by_id
+            ):
                 continue
             prev_match_by_id[curr.id] = prev
             used_prev_ids.add(prev.id)

@@ -1,4 +1,4 @@
-"""`AntigravityRunner` stdin-first CLI adapter (`agy --output-format json`)."""
+"""`AntigravityRunner` stdin-first CLI adapter (`agy` stream-json protocol)."""
 
 from __future__ import annotations
 
@@ -104,32 +104,62 @@ SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
 _AGY_PRINT_TIMEOUT_RE = re.compile(r"\bprint\s+timeout\b", re.IGNORECASE)
 
 
+def _encode_stream_json_prompt(prompt: str) -> str:
+    """Encode a single prompt turn as an `agy --input-format stream-json` NDJSON message."""
+    return (
+        json.dumps(
+            {"event": "user", "message": {"content": prompt}},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+
+
 def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
-    """Parse JSON envelope emitted by `agy --output-format json`."""
+    """Parse terminal result envelope from `agy --output-format stream-json` (or flat `json`)."""
     stripped = raw_stdout.strip()
     if not stripped:
         return None
-    try:
-        parsed: Any = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
 
+    # Prefer the terminal `{"event": "result", "result": {...}}` NDJSON event.
+    fallback_flat: dict[str, Any] | None = None
     for line in reversed(stripped.splitlines()):
         candidate = line.strip()
         if not candidate.startswith("{"):
             continue
         try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
+            parsed: Any = json.loads(candidate)
         except json.JSONDecodeError:
             continue
+        if not isinstance(parsed, dict):
+            continue
+        if "event" in parsed:
+            result_obj = parsed.get("result")
+            if parsed.get("event") == "result" and isinstance(result_obj, dict):
+                return result_obj
+            continue
+        if fallback_flat is None:
+            fallback_flat = parsed
+
+    if fallback_flat is not None:
+        return fallback_flat
+
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            result_obj = parsed.get("result")
+            if parsed.get("event") == "result" and isinstance(result_obj, dict):
+                return result_obj
+            if "event" not in parsed:
+                return parsed
+    except json.JSONDecodeError:
+        pass
     return None
 
 
-def _is_agy_print_timeout(detail: str) -> bool:
+def _is_agy_print_timeout(detail: str, envelope: dict[str, Any] | None = None) -> bool:
+    if envelope and str(envelope.get("finished_reason") or "").strip().lower() == "print_timeout":
+        return True
     return bool(_AGY_PRINT_TIMEOUT_RE.search(detail))
 
 
@@ -177,8 +207,10 @@ class AntigravityRunner:
         effective_effort = effort if effort is not None else self.effort
         flags = [
             self.agy_bin,
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--disable-slash-commands",
             "--print-timeout",
             f"{effective_timeout}s",
@@ -196,9 +228,10 @@ class AntigravityRunner:
         prompt: str,
         cwd: Any,
         timeout_sec: int,
-    ) -> tuple[dict[str, Any] | None, str, int]:
+    ) -> tuple[dict[str, Any], str, int]:
         env = build_sanitized_env(extra_allow=set(AGY_EXTRA_ENV_KEYS))
         subprocess_timeout = timeout_sec + 30
+        stdin_payload = _encode_stream_json_prompt(prompt)
 
         if self._runner_fn is not None:
             start = time.monotonic()
@@ -207,7 +240,7 @@ class AntigravityRunner:
                     argv,
                     cwd=cwd,
                     env=env,
-                    input=prompt,
+                    input=stdin_payload,
                     capture_output=True,
                     text=True,
                     timeout=subprocess_timeout,
@@ -233,7 +266,7 @@ class AntigravityRunner:
                 env=env,
                 timeout_sec=subprocess_timeout,
                 stop_event=self._stop_event,
-                stdin_text=prompt,
+                stdin_text=stdin_payload,
             )
             if bounded.timed_out:
                 partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
@@ -260,7 +293,7 @@ class AntigravityRunner:
             if envelope and isinstance(envelope.get("error"), str):
                 err_msg = envelope["error"]
             detail = err_msg or stderr.strip() or stdout.strip() or f"exit {returncode}"
-            if _is_agy_print_timeout(detail):
+            if _is_agy_print_timeout(detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {detail}",
                     timeout_sec=timeout_sec,
@@ -268,20 +301,31 @@ class AntigravityRunner:
                     partial_output=partial,
                 )
             raise RunnerExecutionError(f"agy failed: {detail}")
-        if envelope and str(envelope.get("status") or "").upper() == "ERROR":
-            err_detail = str(envelope.get("error") or "Unknown Antigravity CLI error")
-            if _is_agy_print_timeout(err_detail):
+        if envelope is None:
+            detail = stderr.strip() or stdout.strip() or "no terminal result event emitted"
+            if _is_agy_print_timeout(detail):
+                raise RunnerTimeoutError(
+                    f"agy timed out: {detail}",
+                    timeout_sec=timeout_sec,
+                    elapsed_ms=elapsed_ms,
+                    partial_output=partial,
+                )
+            raise RunnerExecutionError(f"agy exited without a terminal result event: {detail}")
+        status_val = str(envelope.get("status") or "").strip().upper()
+        if status_val and status_val != "SUCCESS":
+            err_detail = str(envelope.get("error") or f"Unknown Antigravity CLI {status_val} error")
+            if _is_agy_print_timeout(err_detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {err_detail}",
                     timeout_sec=timeout_sec,
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise RunnerExecutionError(f"agy returned error status: {err_detail}")
+            raise RunnerExecutionError(f"agy returned {status_val} status: {err_detail}")
         return envelope, stdout, elapsed_ms
 
     def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
-        """Invoke `agy` in non-interactive edit mode piping the prompt over stdin."""
+        """Invoke `agy` in non-interactive edit mode streaming the prompt as NDJSON over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
         prompt = build_coding_prompt(request, lessons)
         argv = [
@@ -291,8 +335,6 @@ class AntigravityRunner:
                 effort=request.effort,
             ),
             "--dangerously-skip-permissions",
-            "-p",
-            "--",
         ]
         envelope, raw_stdout, elapsed_ms = self._invoke(
             argv,
@@ -300,11 +342,7 @@ class AntigravityRunner:
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
         )
-        text = (
-            str(envelope.get("response") or "").strip()
-            if envelope is not None
-            else raw_stdout.strip()
-        )
+        text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
         summary_line = text.splitlines()[0][:160] if text else "Antigravity coding completed"
         return CodingResult(
             summary=summary_line,
@@ -313,7 +351,7 @@ class AntigravityRunner:
         )
 
     def run_review(self, request: ReviewRequest) -> ReviewResult:
-        """Invoke `agy --sandbox --json-schema ... -p --` with zero lessons over stdin."""
+        """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         prompt = build_review_prompt(request)
         schema = (
@@ -330,8 +368,6 @@ class AntigravityRunner:
             "--sandbox",
             "--json-schema",
             schema,
-            "-p",
-            "--",
         ]
         envelope, raw_stdout, elapsed_ms = self._invoke(
             argv,
@@ -339,13 +375,9 @@ class AntigravityRunner:
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
         )
-        text = (
-            str(envelope.get("response") or "").strip()
-            if envelope is not None
-            else raw_stdout.strip()
-        )
+        text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
-        structured = envelope.get("structured_output") if envelope is not None else None
+        structured = envelope.get("structured_output")
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)

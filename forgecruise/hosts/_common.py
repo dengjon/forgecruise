@@ -629,15 +629,18 @@ def ensure_remote_branch(
 ) -> str:
     """Atomically ensure `branch_name` exists from `base_branch`, always fetching fresh refs."""
     with repo_locks.git_admin():
+        can_trust_remote_ref = True
         if push_branch:
-            run_git(["fetch", "origin", branch_name], check=False)
+            fetch_branch = run_git(["fetch", "origin", branch_name], check=False)
+            can_trust_remote_ref = fetch_branch.returncode == 0
 
-        existing = run_git(
-            ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
-            check=False,
-        )
-        if existing.returncode == 0 and existing.stdout.strip():
-            return existing.stdout.strip()
+        if can_trust_remote_ref:
+            existing = run_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
+                check=False,
+            )
+            if existing.returncode == 0 and existing.stdout.strip():
+                return existing.stdout.strip()
 
         if push_branch:
             run_git(["fetch", "origin", base_branch], check=False)
@@ -678,7 +681,7 @@ def ensure_remote_branch(
                 f"Failed to provision remote branch {branch_name!r} from {base_branch!r}: {detail}"
             )
 
-        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
+        if fetch_proc.returncode == 0 and ref_proc.returncode == 0 and ref_proc.stdout.strip():
             return ref_proc.stdout.strip()
         return base_sha
 
@@ -699,11 +702,13 @@ def push_remote_branch(
         if force_push:
             run_git(["push", "--force-with-lease", "origin", branch_name], check=True)
             return
-        run_git(["fetch", "origin", branch_name], check=False)
-        remote_proc = run_git(
-            ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
-            check=False,
-        )
-        remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+        fetch_proc = run_git(["fetch", "origin", branch_name], check=False)
+        remote_sha = ""
+        if fetch_proc.returncode == 0:
+            remote_proc = run_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
+                check=False,
+            )
+            remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
         if not head_sha or remote_sha != head_sha:
             run_git(["push", "origin", branch_name], check=True)

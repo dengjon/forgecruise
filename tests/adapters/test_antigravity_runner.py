@@ -58,6 +58,27 @@ def _sample_lesson() -> Lesson:
     )
 
 
+def _stream_json_stdout(result_envelope: dict[str, Any]) -> str:
+    """Build realistic multi-line `agy --output-format stream-json` NDJSON output."""
+    init_event = {
+        "event": "init",
+        "conversation_id": result_envelope.get("conversation_id", "conv-1"),
+        "init": {"cwd": "/workspace", "tools": ["view_file"]},
+    }
+    step_event = {
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": result_envelope.get("conversation_id", "conv-1"),
+            "step_index": 0,
+            "state": "DONE",
+            "step_type": "agent_response",
+            "text_delta": str(result_envelope.get("response") or ""),
+        },
+    }
+    result_event = {"event": "result", "result": result_envelope}
+    return "\n".join(json.dumps(ev) for ev in (init_event, step_event, result_event)) + "\n"
+
+
 def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -95,14 +116,16 @@ def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
                     ],
                 },
             }
-            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=_stream_json_stdout(envelope), stderr=""
+            )
 
         envelope = {
             "conversation_id": "conv-code-1",
             "status": "SUCCESS",
             "response": "Updated forgecruise/hosts/github.py with retry logic.\nAll tests pass.",
         }
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
 
     runner = AntigravityRunner(
         agy_bin="agy",
@@ -122,15 +145,22 @@ def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
     assert "Updated forgecruise/hosts/github.py" in coding_res.summary
 
     coding_argv, coding_env, coding_stdin = captured[0]
-    assert "--output-format" in coding_argv
+    assert coding_argv[coding_argv.index("--input-format") + 1] == "stream-json"
+    assert coding_argv[coding_argv.index("--output-format") + 1] == "stream-json"
     assert "--dangerously-skip-permissions" in coding_argv
     assert "--model" in coding_argv
     assert "Gemini Neon (High)" in coding_argv
     assert "--effort" in coding_argv
     assert "high" in coding_argv
-    assert coding_argv[-2:] == ["-p", "--"]
+    assert "-p" not in coding_argv
+    assert "--print" not in coding_argv
+    assert "--" not in coding_argv
     assert "LES-009" not in " ".join(coding_argv)
-    assert "LES-009" in coding_stdin
+    assert coding_stdin.endswith("\n")
+    assert len(coding_stdin.splitlines()) == 1
+    coding_payload = json.loads(coding_stdin)
+    assert coding_payload["event"] == "user"
+    assert "LES-009" in coding_payload["message"]["content"]
     assert "GH_TOKEN" not in coding_env
     assert coding_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
 
@@ -157,15 +187,22 @@ def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
     assert review_res.findings[0].line == 88
 
     review_argv, review_env, review_stdin = captured[1]
+    assert review_argv[review_argv.index("--input-format") + 1] == "stream-json"
+    assert review_argv[review_argv.index("--output-format") + 1] == "stream-json"
     assert "--sandbox" in review_argv
     assert "--json-schema" in review_argv
     assert REVIEW_JSON_SCHEMA in review_argv
     assert "--dangerously-skip-permissions" not in review_argv
     assert review_argv[review_argv.index("--model") + 1] == "Gemini Carbon (Medium)"
     assert review_argv[review_argv.index("--effort") + 1] == "medium"
-    assert review_argv[-2:] == ["-p", "--"]
-    assert "LES-009" not in review_stdin
-    assert "Active Engineering Lessons" not in review_stdin
+    assert "-p" not in review_argv
+    assert "--" not in review_argv
+    assert review_stdin.endswith("\n")
+    assert len(review_stdin.splitlines()) == 1
+    review_payload = json.loads(review_stdin)
+    assert review_payload["event"] == "user"
+    assert "LES-009" not in review_payload["message"]["content"]
+    assert "Active Engineering Lessons" not in review_payload["message"]["content"]
     assert "GH_TOKEN" not in review_env
 
 
@@ -201,11 +238,19 @@ def test_antigravity_runner_handles_cli_and_envelope_errors(tmp_path: Path) -> N
 
     def error_status_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         payload = {"status": "ERROR", "error": "INVALID_ARGUMENT: schema mismatch"}
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(payload), stderr="")
 
     runner_err = AntigravityRunner(agy_bin="agy", runner_fn=error_status_runner)
     with pytest.raises(RunnerExecutionError, match="schema mismatch"):
         runner_err.run_coding(req, [])
+
+    def missing_result_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        init_only = json.dumps({"event": "init", "conversation_id": "conv-empty", "init": {}})
+        return subprocess.CompletedProcess(argv, 0, stdout=init_only + "\n", stderr="")
+
+    runner_missing = AntigravityRunner(agy_bin="agy", runner_fn=missing_result_runner)
+    with pytest.raises(RunnerExecutionError, match="without a terminal result event"):
+        runner_missing.run_coding(req, [])
 
     def nonzero_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="agy crashed")
@@ -233,7 +278,7 @@ def test_antigravity_runner_bounds_oversized_review_diff_over_stdin(tmp_path: Pa
             "response": '{"summary":"Clean review.","findings":[]}',
             "structured_output": {"summary": "Clean review.", "findings": []},
         }
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(envelope), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
 
     runner = AntigravityRunner(agy_bin="agy", runner_fn=fake_runner)
     result = runner.run_review(
@@ -250,7 +295,9 @@ def test_antigravity_runner_bounds_oversized_review_diff_over_stdin(tmp_path: Pa
     )
     assert result.passed is True
     assert len(captured_stdins) == 1
-    prompt_in = captured_stdins[0]
+    wire_payload = json.loads(captured_stdins[0])
+    assert wire_payload["event"] == "user"
+    prompt_in = wire_payload["message"]["content"]
     assert len(prompt_in.encode("utf-8")) < MAX_REVIEW_DIFF_BYTES + 8192
     assert f"git diff {base_sha} {head_sha} -- <file>" in prompt_in
     assert "Active Engineering Lessons" not in prompt_in
@@ -267,15 +314,16 @@ def test_antigravity_runner_timeout_classification_avoids_fast_fail_misattributi
         base_sha="0" * 40,
     )
 
-    # 1. Explicit `print timeout` diagnostic -> RunnerTimeoutError
+    # 1. Explicit `print timeout` diagnostic / finished_reason -> RunnerTimeoutError
     def agy_print_timeout(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
             argv,
             1,
-            stdout=json.dumps(
+            stdout=_stream_json_stdout(
                 {
                     "status": "ERROR",
                     "error": "print timeout after 900s",
+                    "finished_reason": "print_timeout",
                     "response": "Edited 2 files before hitting print timeout",
                 }
             ),
