@@ -1,9 +1,6 @@
 import {
   ArrowRight,
-  Check,
-  CheckCircle2,
   Code2,
-  Copy,
   FileCode2,
   FileText,
   FlaskConical,
@@ -14,11 +11,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
-  Terminal,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { CodeSpotlight } from "../components/CodeSpotlight";
+import { EpistemicRoutingDiagram } from "../components/EpistemicRoutingDiagram";
+import { GatePipelineDiagram } from "../components/GatePipelineDiagram";
 import type {
   ApiRoute,
   CatalogModelItem,
@@ -262,6 +261,25 @@ function buildApiFallback(route: ApiRoute): string {
   ].join("\n");
 }
 
+const CURATED_CORE_CONFIG_IDS: ReadonlySet<string> = new Set([
+  "ProjectConfig.max_concurrent_runs",
+  "ProjectConfig.max_autofix_rounds",
+  "ProjectConfig.path_overlap_policy",
+  "ProjectConfig.merge_freshness_policy",
+  "ProjectConfig.coding_timeout_sec",
+  "ProjectConfig.review_timeout_sec",
+  "ProjectConfig.worker_role",
+  "ProjectConfig.handoff_mode",
+  "ProjectConfig.sandbox",
+  "ProjectConfig.review_runner",
+  "ProjectConfig.protected_branches",
+  "ProjectConfig.protected_paths",
+  "ReviewPolicyConfig.scope_policy",
+  "ReviewPolicyConfig.skeptic_verifier_mode",
+  "ReviewPolicyConfig.poc_gate_mode",
+  "ReviewPolicyConfig.poc_inconclusive_policy",
+]);
+
 interface FlatConfigRow {
   id: string;
   schemaName: string;
@@ -288,6 +306,7 @@ export function PolicyLabView({
 }: PolicyLabViewProps) {
   // Reference table search & filters
   const [refQuery, setRefQuery] = useState(initialSearchQuery);
+  const [showAllConfigs, setShowAllConfigs] = useState<boolean>(false);
   const [configSchemaFilter, setConfigSchemaFilter] = useState<string>("all");
   const [modelKindFilter, setModelKindFilter] = useState<
     "all" | "enum" | "model"
@@ -295,6 +314,7 @@ export function PolicyLabView({
   const [cliGroupFilter, setCliGroupFilter] = useState<string>("all");
   const [spotlight, setSpotlight] = useState<SpotlightSelection | null>(null);
   const [copiedCli, setCopiedCli] = useState<string | null>(null);
+  const [activePresetId, setActivePresetId] = useState<string>("");
 
   useEffect(() => {
     if (initialSearchQuery !== "") {
@@ -489,8 +509,23 @@ export function PolicyLabView({
 
   const normalizedQuery = refQuery.trim().toLowerCase();
 
+  const coreConfigRows = useMemo(() => {
+    const matched = flatConfigRows.filter((row) =>
+      CURATED_CORE_CONFIG_IDS.has(row.id),
+    );
+    return matched.length > 0 ? matched : flatConfigRows;
+  }, [flatConfigRows]);
+
+  const effectiveShowAllConfigs =
+    showAllConfigs ||
+    normalizedQuery.length > 0 ||
+    configSchemaFilter !== "all";
+
   const filteredConfigRows = useMemo(() => {
-    return flatConfigRows.filter((row) => {
+    const sourceRows = effectiveShowAllConfigs
+      ? flatConfigRows
+      : coreConfigRows;
+    return sourceRows.filter((row) => {
       if (
         configSchemaFilter !== "all" &&
         row.schemaName !== configSchemaFilter
@@ -506,7 +541,13 @@ export function PolicyLabView({
         row.field.description.toLowerCase().includes(normalizedQuery)
       );
     });
-  }, [flatConfigRows, configSchemaFilter, normalizedQuery]);
+  }, [
+    effectiveShowAllConfigs,
+    flatConfigRows,
+    coreConfigRows,
+    configSchemaFilter,
+    normalizedQuery,
+  ]);
 
   const allModelsAndEnums = useMemo(() => {
     const seen = new Set<string>();
@@ -620,9 +661,132 @@ export function PolicyLabView({
     lessonId: string,
     status: LessonStatusInput,
   ) => {
+    setActivePresetId("");
     setLabLessons((prev) =>
       prev.map((item) => (item.id === lessonId ? { ...item, status } : item)),
     );
+  };
+
+  // One-click engineering scenario presets across all 4 simulators
+  const applyGatePreset = (presetId: string) => {
+    setActivePresetId(presetId);
+    if (presetId === "gate-auto-close") {
+      setGateKind("fix");
+      setGateSpecApproved(true);
+      setGateTargetBranch("feat/stream");
+      setGateAllowedPaths("forgecruise/");
+      setGateAuthorizedProtected("");
+      setGateTouchedFile("forgecruise/engine.py");
+      setGateAutofixExhausted(false);
+      setGatePrApproved(false);
+    } else if (presetId === "gate-tests-blocked") {
+      setGateKind("fix");
+      setGateSpecApproved(true);
+      setGateTargetBranch("feat/stream");
+      setGateAllowedPaths("forgecruise/");
+      setGateAuthorizedProtected("");
+      setGateTouchedFile("tests/test_engine.py");
+      setGateAutofixExhausted(false);
+      setGatePrApproved(false);
+    } else if (presetId === "gate-github-blocked") {
+      setGateKind("fix");
+      setGateSpecApproved(true);
+      setGateTargetBranch("feat/stream");
+      setGateAllowedPaths("forgecruise/");
+      setGateAuthorizedProtected("");
+      setGateTouchedFile(".github/workflows/ci.yml");
+      setGateAutofixExhausted(false);
+      setGatePrApproved(false);
+    } else if (presetId === "gate-spec-review") {
+      setGateKind("feat");
+      setGateSpecApproved(false);
+      setGateTargetBranch("main");
+      setGateAllowedPaths("forgecruise/");
+      setGateAuthorizedProtected("");
+      setGateTouchedFile("forgecruise/engine.py");
+      setGateAutofixExhausted(false);
+      setGatePrApproved(false);
+    } else if (presetId === "gate-main-pr") {
+      setGateKind("feat");
+      setGateSpecApproved(true);
+      setGateTargetBranch("main");
+      setGateAllowedPaths("forgecruise/");
+      setGateAuthorizedProtected("");
+      setGateTouchedFile("forgecruise/engine.py");
+      setGateAutofixExhausted(false);
+      setGatePrApproved(false);
+    }
+  };
+
+  const applyPocPreset = (presetId: string) => {
+    setActivePresetId(presetId);
+    setPocMode("blocking_only");
+    setPocSeverity("blocker");
+    setPocCategory("correctness");
+    setPocFilePath("forgecruise/engine.py");
+    if (presetId === "poc-exit-0") {
+      setPocExitCode(0);
+      setPocInconclusivePolicy("keep_blocking");
+    } else if (presetId === "poc-exit-1") {
+      setPocExitCode(1);
+      setPocInconclusivePolicy("keep_blocking");
+    } else if (presetId === "poc-exit-124") {
+      setPocExitCode(124);
+      setPocInconclusivePolicy("keep_blocking");
+    } else if (presetId === "poc-exit-2") {
+      setPocExitCode(2);
+      setPocInconclusivePolicy("keep_blocking");
+    }
+  };
+
+  const applyEpistemicPreset = (presetId: string) => {
+    setActivePresetId(presetId);
+    if (presetId === "epi-all-active") {
+      setLabLessons(
+        DEFAULT_LAB_LESSONS.map((item) => ({ ...item, status: "active" })),
+      );
+      setLessonSpecPaths("forgecruise/workspace.py, forgecruise/engine.py, web/src/App.tsx");
+    } else if (presetId === "epi-candidates-only") {
+      setLabLessons(
+        DEFAULT_LAB_LESSONS.map((item) => ({ ...item, status: "candidate" })),
+      );
+      setLessonSpecPaths("forgecruise/workspace.py, forgecruise/engine.py");
+    } else if (presetId === "epi-mixed") {
+      setLabLessons(DEFAULT_LAB_LESSONS.map((item) => ({ ...item })));
+      setLessonSpecPaths("forgecruise/workspace.py, forgecruise/engine.py");
+    }
+  };
+
+  const applyConcurrencyPreset = (presetId: string) => {
+    setActivePresetId(presetId);
+    if (presetId === "conc-defer-overlap") {
+      setOverlapPolicy("defer");
+      setFreshnessPolicy("trial_merge_verify");
+      setSpecABranch("feat/concurrent");
+      setSpecAPaths("forgecruise/engine.py");
+      setSpecBBranch("feat/concurrent");
+      setSpecBPaths("forgecruise/");
+      setTargetAdvanced(true);
+      setGitMergeClean(true);
+    } else if (presetId === "conc-disjoint-trial") {
+      setOverlapPolicy("defer");
+      setFreshnessPolicy("trial_merge_verify");
+      setSpecABranch("feat/concurrent");
+      setSpecAPaths("forgecruise/engine.py");
+      setSpecBBranch("feat/concurrent");
+      setSpecBPaths("web/src/");
+      setTargetAdvanced(true);
+      setGitMergeClean(true);
+    } else if (presetId === "conc-diff-branch") {
+      setOverlapPolicy("defer");
+      setFreshnessPolicy("trial_merge_verify");
+      setSpecABranch("feat/stream-a");
+      setSpecAPaths("forgecruise/engine.py");
+      setSpecBBranch("feat/stream-b");
+      setSpecBPaths("forgecruise/engine.py");
+      setTargetAdvanced(false);
+      setGitMergeClean(true);
+    }
   };
 
   return (
@@ -742,11 +906,55 @@ export function PolicyLabView({
 
         {/* Simulator 1: Four-Gate & Path Boundary */}
         {activePolicy === "gates" ? (
-          <div
-            className="grid grid-cols-1 gap-4 lg:grid-cols-12"
-            data-testid="sim-gates-panel"
-          >
-            <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
+          <div className="space-y-3" data-testid="sim-gates-panel">
+            {/* One-Click Scenario Presets */}
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2"
+              data-testid="sim-gates-presets"
+            >
+              <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fc-text-muted)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                <span>一键工程场景：</span>
+              </span>
+              {(
+                [
+                  { id: "gate-auto-close", label: "① 特性分支全自动闭环" },
+                  {
+                    id: "gate-tests-blocked",
+                    label: "② 越权修改 tests/ 被硬拦截",
+                  },
+                  {
+                    id: "gate-github-blocked",
+                    label: "③ 未授权触碰 .github/ CI 配置",
+                  },
+                  {
+                    id: "gate-spec-review",
+                    label: "④ 新特性前置审批 (0 Token)",
+                  },
+                  {
+                    id: "gate-main-pr",
+                    label: "⑤ 受保护主干 main 等待 PR 审批",
+                  },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`scenario-preset-${preset.id}`}
+                  onClick={() => applyGatePreset(preset.id)}
+                  className={`fc-pill cursor-pointer text-[11px] transition-all ${
+                    activePresetId === preset.id
+                      ? "fc-pill-accent font-semibold ring-1 ring-[var(--fc-accent)]"
+                      : "fc-pill-neutral hover:border-[var(--fc-accent)]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-4">
               <div className="text-[12px] font-semibold text-[var(--fc-text)]">
                 推演输入参数
               </div>
@@ -889,73 +1097,13 @@ export function PolicyLabView({
               </div>
             </div>
 
-            <div
-              className="fc-panel-recessed space-y-3 p-4 lg:col-span-7"
-              data-testid="sim-gates-output"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span
-                  data-testid="sim-gates-verdict"
-                  className={`fc-pill font-semibold ${
-                    gateResult.passedAllGates
-                      ? "fc-pill-emerald"
-                      : "fc-pill-rose"
-                  }`}
-                >
-                  {gateResult.passedAllGates ? (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                  ) : (
-                    <ShieldAlert className="h-3.5 w-3.5" />
-                  )}
-                  <span>{gateResult.overallVerdictZh}</span>
-                </span>
-                {gateResult.suggestedCli ? (
-                  <button
-                    type="button"
-                    data-testid="sim-gates-cli"
-                    onClick={() => void handleCopyCli(gateResult.suggestedCli!)}
-                    className="fc-btn fc-btn-accent fc-mono px-2.5 py-1 text-[11px]"
-                  >
-                    <Terminal className="h-3 w-3" />
-                    <span>{gateResult.suggestedCli}</span>
-                    {copiedCli === gateResult.suggestedCli ? (
-                      <Check className="h-3 w-3 text-[var(--fc-emerald)]" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                  </button>
-                ) : null}
-              </div>
-
-              <div className="space-y-2">
-                {gateResult.stages.map((stage) => (
-                  <div
-                    key={stage.gateId}
-                    data-testid={`sim-gate-stage-${stage.gateId}`}
-                    data-status={stage.status}
-                    className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface)] p-2.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[12px] font-semibold text-[var(--fc-text)]">
-                        {stage.titleZh}
-                      </span>
-                      <span
-                        className={`fc-pill fc-mono text-[10px] ${
-                          stage.status === "passed"
-                            ? "fc-pill-emerald"
-                            : stage.status === "blocked"
-                              ? "fc-pill-rose"
-                              : "fc-pill-neutral"
-                        }`}
-                      >
-                        {stage.status}
-                      </span>
-                    </div>
-                    <p className="m-0 mt-1 text-[11.5px] text-[var(--fc-text-secondary)]">
-                      {stage.detailZh}
-                    </p>
-                  </div>
-                ))}
+              <div className="lg:col-span-8" data-testid="sim-gates-output">
+                <GatePipelineDiagram
+                  result={gateResult}
+                  targetBranch={gateTargetBranch}
+                  copiedCli={copiedCli}
+                  onCopyCli={(cli) => void handleCopyCli(cli)}
+                />
               </div>
             </div>
           </div>
@@ -963,11 +1111,54 @@ export function PolicyLabView({
 
         {/* Simulator 2: PoC Sandbox Gate Verdict Matrix */}
         {activePolicy === "poc" ? (
-          <div
-            className="grid grid-cols-1 gap-4 lg:grid-cols-12"
-            data-testid="sim-poc-panel"
-          >
-            <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
+          <div className="space-y-3" data-testid="sim-poc-panel">
+            {/* One-Click Scenario Presets */}
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2"
+              data-testid="sim-poc-presets"
+            >
+              <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fc-text-muted)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                <span>一键 PoC 场景：</span>
+              </span>
+              {(
+                [
+                  {
+                    id: "poc-exit-0",
+                    label: "① 退出码 0 证伪误报 (放行)",
+                  },
+                  {
+                    id: "poc-exit-1",
+                    label: "② 退出码 1 红灯实锤 (阻断+注入修复)",
+                  },
+                  {
+                    id: "poc-exit-124",
+                    label: "③ 退出码 124 超时 (保守拦截 vs 宽松降级)",
+                  },
+                  {
+                    id: "poc-exit-2",
+                    label: "④ 退出码 2 收集报错 (inconclusive)",
+                  },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`scenario-preset-${preset.id}`}
+                  onClick={() => applyPocPreset(preset.id)}
+                  className={`fc-pill cursor-pointer text-[11px] transition-all ${
+                    activePresetId === preset.id
+                      ? "fc-pill-accent font-semibold ring-1 ring-[var(--fc-accent)]"
+                      : "fc-pill-neutral hover:border-[var(--fc-accent)]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
               <div className="text-[12px] font-semibold text-[var(--fc-text)]">
                 PoC 沙箱门控参数
               </div>
@@ -1173,16 +1364,56 @@ export function PolicyLabView({
                 </table>
               </div>
             </div>
+            </div>
           </div>
         ) : null}
 
         {/* Simulator 3: Epistemic Isolation & Lesson Lifecycle Lab */}
         {activePolicy === "epistemic" ? (
-          <div
-            className="grid grid-cols-1 gap-4 lg:grid-cols-12"
-            data-testid="sim-epistemic-panel"
-          >
-            <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
+          <div className="space-y-3" data-testid="sim-epistemic-panel">
+            {/* One-Click Scenario Presets */}
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2"
+              data-testid="sim-epistemic-presets"
+            >
+              <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fc-text-muted)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                <span>一键隔离场景：</span>
+              </span>
+              {(
+                [
+                  {
+                    id: "epi-all-active",
+                    label: "① 全部激活 (观察单向分流)",
+                  },
+                  {
+                    id: "epi-candidates-only",
+                    label: "② 仅候选态 (0 注入)",
+                  },
+                  {
+                    id: "epi-mixed",
+                    label: "③ 混合三态对比",
+                  },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`scenario-preset-${preset.id}`}
+                  onClick={() => applyEpistemicPreset(preset.id)}
+                  className={`fc-pill cursor-pointer text-[11px] transition-all ${
+                    activePresetId === preset.id
+                      ? "fc-pill-accent font-semibold ring-1 ring-[var(--fc-accent)]"
+                      : "fc-pill-neutral hover:border-[var(--fc-accent)]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
               <div className="text-[12px] font-semibold text-[var(--fc-text)]">
                 切换经验生命周期状态（specs/lessons/*.yaml）
               </div>
@@ -1246,11 +1477,18 @@ export function PolicyLabView({
             </div>
 
             <div
-              className="grid grid-cols-1 gap-3 lg:col-span-7 md:grid-cols-2"
+              className="space-y-3 lg:col-span-7"
               data-testid="sim-epistemic-output"
             >
-              {/* Coding side */}
-              <div className="fc-panel-recessed flex flex-col justify-between space-y-2.5 p-4">
+              {/* Live Left-to-Right Epistemic Firewall Routing SVG Diagram */}
+              <EpistemicRoutingDiagram
+                lessons={labLessons}
+                result={epistemicResult}
+              />
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {/* Coding side */}
+                <div className="fc-panel-recessed flex flex-col justify-between space-y-2.5 p-4">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[12px] font-semibold text-[var(--fc-text)]">
@@ -1305,17 +1543,58 @@ export function PolicyLabView({
                   {epistemicResult.reviewPromptNoteZh}
                 </p>
               </div>
+              </div>
+            </div>
             </div>
           </div>
         ) : null}
 
         {/* Simulator 4: Concurrency Overlap & Merge Freshness */}
         {activePolicy === "concurrency" ? (
-          <div
-            className="grid grid-cols-1 gap-4 lg:grid-cols-12"
-            data-testid="sim-concurrency-panel"
-          >
-            <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
+          <div className="space-y-3" data-testid="sim-concurrency-panel">
+            {/* One-Click Scenario Presets */}
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2"
+              data-testid="sim-concurrency-presets"
+            >
+              <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fc-text-muted)]">
+                <Sparkles className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                <span>一键并发场景：</span>
+              </span>
+              {(
+                [
+                  {
+                    id: "conc-defer-overlap",
+                    label: "① 同分支路径重叠 -> Defer 避让",
+                  },
+                  {
+                    id: "conc-disjoint-trial",
+                    label: "② 同分支路径不相交 -> 并行 + 试合并复验",
+                  },
+                  {
+                    id: "conc-diff-branch",
+                    label: "③ 不同分支 -> 零阻塞并行",
+                  },
+                ] as const
+              ).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`scenario-preset-${preset.id}`}
+                  onClick={() => applyConcurrencyPreset(preset.id)}
+                  className={`fc-pill cursor-pointer text-[11px] transition-all ${
+                    activePresetId === preset.id
+                      ? "fc-pill-accent font-semibold ring-1 ring-[var(--fc-accent)]"
+                      : "fc-pill-neutral hover:border-[var(--fc-accent)]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="fc-panel-recessed space-y-3 p-4 lg:col-span-5">
               <div className="text-[12px] font-semibold text-[var(--fc-text)]">
                 并发调度与合入队列参数
               </div>
@@ -1500,6 +1779,7 @@ export function PolicyLabView({
                 </p>
               </div>
             </div>
+            </div>
           </div>
         ) : null}
       </section>
@@ -1609,40 +1889,96 @@ export function PolicyLabView({
                   </div>
                 ) : null}
 
-                {/* Schema filter pills */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setConfigSchemaFilter("all")}
-                    className={`fc-pill cursor-pointer ${
-                      configSchemaFilter === "all"
-                        ? "fc-pill-accent"
-                        : "fc-pill-neutral"
-                    }`}
-                  >
-                    全部配置模型 ({flatConfigRows.length})
-                  </button>
-                  {configs.schemas.map((schema) => (
+                {/* Progressive Disclosure Toggle: Curated Core (~16) vs Full 219-Item Catalog */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
-                      key={schema.name}
                       type="button"
-                      onClick={() =>
-                        setConfigSchemaFilter(
-                          configSchemaFilter === schema.name
-                            ? "all"
-                            : schema.name,
-                        )
-                      }
-                      className={`fc-pill fc-mono cursor-pointer ${
-                        configSchemaFilter === schema.name
-                          ? "fc-pill-blue"
+                      data-testid="config-mode-core"
+                      aria-pressed={!effectiveShowAllConfigs}
+                      onClick={() => {
+                        setShowAllConfigs(false);
+                        setConfigSchemaFilter("all");
+                        setRefQuery("");
+                      }}
+                      className={`fc-pill cursor-pointer text-[11px] ${
+                        !effectiveShowAllConfigs
+                          ? "fc-pill-accent font-semibold"
                           : "fc-pill-neutral"
                       }`}
                     >
-                      {schema.name} ({schema.fields.length})
+                      核心高频策略（{coreConfigRows.length} 项）
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      data-testid="config-mode-all"
+                      aria-pressed={effectiveShowAllConfigs}
+                      onClick={() => setShowAllConfigs(true)}
+                      className={`fc-pill cursor-pointer text-[11px] ${
+                        effectiveShowAllConfigs
+                          ? "fc-pill-blue font-semibold"
+                          : "fc-pill-neutral"
+                      }`}
+                    >
+                      查看全部 {flatConfigRows.length} 项完整内省目录
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--fc-text-muted)]">
+                    {normalizedQuery.length > 0 && !showAllConfigs ? (
+                      <span
+                        data-testid="config-auto-expanded-badge"
+                        className="fc-pill fc-pill-amber text-[10px]"
+                      >
+                        搜索已自动展开全部 {flatConfigRows.length} 项
+                      </span>
+                    ) : null}
+                    <span
+                      data-testid="config-visible-count"
+                      className="fc-mono text-[10.5px]"
+                    >
+                      当前显示 {filteredConfigRows.length} /{" "}
+                      {flatConfigRows.length} 项
+                    </span>
+                  </div>
                 </div>
+
+                {/* Schema filter pills (shown when viewing full catalog) */}
+                {effectiveShowAllConfigs ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConfigSchemaFilter("all")}
+                      className={`fc-pill cursor-pointer ${
+                        configSchemaFilter === "all"
+                          ? "fc-pill-accent"
+                          : "fc-pill-neutral"
+                      }`}
+                    >
+                      全部配置模型 ({flatConfigRows.length})
+                    </button>
+                    {configs.schemas.map((schema) => (
+                      <button
+                        key={schema.name}
+                        type="button"
+                        onClick={() =>
+                          setConfigSchemaFilter(
+                            configSchemaFilter === schema.name
+                              ? "all"
+                              : schema.name,
+                          )
+                        }
+                        className={`fc-pill fc-mono cursor-pointer ${
+                          configSchemaFilter === schema.name
+                            ? "fc-pill-blue"
+                            : "fc-pill-neutral"
+                        }`}
+                      >
+                        {schema.name} ({schema.fields.length})
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
 
                 {/* Config Fields Table */}
                 <div className="max-h-[460px] overflow-auto rounded-lg border border-[var(--fc-border)]">
