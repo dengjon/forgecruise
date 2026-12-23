@@ -329,7 +329,12 @@ def run_claim_spec(
 
 
 def run_approve_pr(
-    runtime: EngineRuntime, merge_queue: MergeQueue, spec_id: str, *, approver: str = "engineer"
+    runtime: EngineRuntime,
+    merge_queue: MergeQueue,
+    spec_id: str,
+    *,
+    approver: str = "engineer",
+    stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
     run = runtime.store.get_latest_run_for_spec(spec.id)
@@ -350,7 +355,14 @@ def run_approve_pr(
         and pr.checks_status == CheckStatus.PASSED
         and pr.mergeable
     ):
-        return merge_queue.land(spec, run, pr, allow_drift_autofix=False, pause_on_drift=True).run
+        return merge_queue.land(
+            spec,
+            run,
+            pr,
+            allow_drift_autofix=False,
+            pause_on_drift=True,
+            stop_event=stop_event,
+        ).run
     return run
 
 

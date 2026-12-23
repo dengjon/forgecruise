@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import threading
 from collections import defaultdict
@@ -25,6 +26,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners.mock import MockRunner
+from forgecruise.workspace import resolve_subprocess_stop_event
 
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -1132,12 +1134,34 @@ class ReviewOrchestrator:
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
-    def _invoke_review(self, runner: AgentRunner, request: ReviewRequest) -> ReviewResult:
+    def _invoke_review(
+        self,
+        runner: AgentRunner,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        sub_stop = resolve_subprocess_stop_event(stop_event)
+        accepts_stop = False
+        if sub_stop is not None:
+            try:
+                sig = inspect.signature(runner.run_review)
+                accepts_stop = "stop_event" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_stop = False
+
+        def _call() -> ReviewResult:
+            if accepts_stop:
+                return runner.run_review(request, stop_event=sub_stop)
+            return runner.run_review(request)
+
         if self.agent_call_semaphore is None:
-            return runner.run_review(request)
+            return _call()
         with self.agent_call_semaphore:
-            return runner.run_review(request)
+            return _call()
 
     def _select_skeptic_candidates(
         self,
@@ -1172,6 +1196,7 @@ class ReviewOrchestrator:
         prev_head_sha: str | None = None,
         prior_findings: list[ReviewFinding] | None = None,
         policy: ReviewPolicyConfig | None = None,
+        stop_event: threading.Event | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
         active_policy = policy or self.policy
@@ -1237,7 +1262,9 @@ class ReviewOrchestrator:
                 max_workers = max(1, min(len(shard_requests), active_policy.max_parallel_shards))
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = [
-                        executor.submit(self._invoke_review, self.runner, req)
+                        executor.submit(
+                            self._invoke_review, self.runner, req, stop_event=stop_event
+                        )
                         for req in shard_requests
                     ]
                     shard_results = [fut.result() for fut in futures]
@@ -1263,7 +1290,7 @@ class ReviewOrchestrator:
                     model=spec.review_model,
                     effort=spec.review_effort,
                 )
-                raw_result = self._invoke_review(self.runner, request)
+                raw_result = self._invoke_review(self.runner, request, stop_event=stop_event)
         except Exception as exc:
             review_exc = exc
 
@@ -1340,7 +1367,9 @@ class ReviewOrchestrator:
             skeptic_exc: Exception | None = None
             skeptic_result: ReviewResult | None = None
             try:
-                skeptic_result = self._invoke_review(verifier_runner, skeptic_request)
+                skeptic_result = self._invoke_review(
+                    verifier_runner, skeptic_request, stop_event=stop_event
+                )
             except Exception as exc:
                 skeptic_exc = exc
 

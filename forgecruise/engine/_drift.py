@@ -81,6 +81,7 @@ def land_or_gate_with_drift_autofix(
             allow_drift_autofix=True,
             round_num=round_num,
             handoff_stage=HandoffStage.CONVERGE,
+            stop_event=stop_event,
         )
         if land_out.merged or land_out.drift_verify_failure is None:
             return land_out.run

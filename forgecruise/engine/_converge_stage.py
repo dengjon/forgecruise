@@ -107,7 +107,11 @@ def run_converge_stage(
             ade_session_ref=run.coding_session_ref,
         )
         try:
-            runtime.handoff_channel.claim_spec(claim, allow_same_host_reclaim=True)
+            runtime.handoff_channel.claim_spec(
+                claim,
+                allow_same_host_reclaim=True,
+                execution_id=run.id,
+            )
         except ClaimConflictError:
             runtime.store.update_run(
                 run.model_copy(

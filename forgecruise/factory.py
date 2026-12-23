@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 
-from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeSandbox
+from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeObserver, OrcaWorktreeSandbox
 from forgecruise.config import (
     HandoffMode,
     HostKind,
@@ -23,7 +23,7 @@ from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHu
 from forgecruise.hosts.gitlab import GitLabAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import ReasoningEffort
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.repos import RepoManager
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
@@ -96,6 +96,25 @@ def build_sandbox(
     )
 
 
+def _default_headless_review_kind(cfg: ProjectConfig) -> RunnerKind:
+    """Resolve a headless `RunnerKind` paired with `coding_runner: orca` (never `orca`)."""
+    coding_agent = (
+        (cfg.orca.coding_agent if cfg.orca is not None else "antigravity").strip().lower()
+    )
+    if coding_agent == RunnerKind.CODEX.value:
+        return RunnerKind.CODEX
+    if coding_agent == RunnerKind.MOCK.value:
+        return RunnerKind.MOCK
+    return RunnerKind.ANTIGRAVITY
+
+
+def build_worktree_observer(sandbox: WorkspaceSandbox) -> WorktreeObserver | None:
+    """Construct the optional `WorktreeObserver` matching `sandbox`."""
+    if isinstance(sandbox, OrcaWorktreeSandbox):
+        return OrcaWorktreeObserver(sandbox, client=sandbox.client)
+    return None
+
+
 def build_runner(
     runner_kind: RunnerKind,
     *,
@@ -108,16 +127,10 @@ def build_runner(
 ) -> AgentRunner:
     """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`."""
     if runner_kind == RunnerKind.ORCA:
-        effective_orca = orca_config or OrcaConfig()
-        updates: dict[str, object] = {}
-        if model and not effective_orca.coding_model:
-            updates["coding_model"] = model
-        if effort is not None and not effective_orca.coding_effort:
-            updates["coding_effort"] = effort.value
-        if updates:
-            effective_orca = effective_orca.model_copy(update=updates)
         return OrcaAgentRunner(
-            orca_config=effective_orca,
+            orca_config=orca_config or OrcaConfig(),
+            model=model,
+            effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
             sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
@@ -264,6 +277,7 @@ def build_engine(
         ).ensure_ready(ctx, fetch=True, run_setup=False, run_setup_on_clone=True)
 
     sandbox = build_sandbox(ctx, repo_locks=resolved_locks, verify_semaphore=resolved_verify_sem)
+    worktree_observer = build_worktree_observer(sandbox)
     runner = build_runner(
         cfg.runner,
         model=cfg.coding_model,
@@ -273,11 +287,27 @@ def build_engine(
         orca_config=cfg.orca,
         sandbox=sandbox,
     )
+    # Guarantee `coding_runner: orca` always pairs with a headless `review_runner`
+    effective_review_kind = (
+        cfg.review_runner
+        if cfg.review_runner is not None
+        else (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else None)
+    )
     review_runner = _build_stage_runner(
-        stage_kind=cfg.review_runner,
+        stage_kind=effective_review_kind,
         base_kind=cfg.runner,
-        stage_model=cfg.review_model,
-        stage_effort=cfg.review_effort,
+        stage_model=cfg.review_model
+        or (
+            cfg.coding_model
+            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
+            else None
+        ),
+        stage_effort=cfg.review_effort
+        or (
+            cfg.coding_effort
+            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
+            else None
+        ),
         base_model=cfg.coding_model,
         base_effort=cfg.coding_effort,
         cfg=cfg,
@@ -296,7 +326,9 @@ def build_engine(
         allow_orca_fallback=True,
     )
     review_policy = cfg.review_policy
-    base_review_kind = cfg.review_runner or cfg.runner
+    base_review_kind = cfg.review_runner or (
+        _default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner
+    )
     skeptic_verifier_runner = _build_stage_runner(
         stage_kind=review_policy.skeptic_verifier_runner,
         base_kind=base_review_kind,
@@ -342,6 +374,7 @@ def build_engine(
         project_id=ctx.project_id or cfg.project_name,
         repo_locks=resolved_locks,
         agent_call_semaphore=resolved_agent_sem,
+        worktree_observer=worktree_observer,
     )
 
 
@@ -350,6 +383,7 @@ class EngineFactory:
 
     build_github_token_provider = staticmethod(build_github_token_provider)
     build_sandbox = staticmethod(build_sandbox)
+    build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)

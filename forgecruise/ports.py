@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -85,48 +86,72 @@ class WorkspaceSandbox(Protocol):
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return current HEAD commit SHA inside `worktree_path`."""
 
-    def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
+    def run_verify(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CommandExecutionResult:
         """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
 
     def run_verify_with_trial_merge(
-        self, worktree_path: Path, target_branch: str, verify_cmd: str
+        self,
+        worktree_path: Path,
+        target_branch: str,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
 
-    def report_worktree_status(
+
+@runtime_checkable
+class WorktreeObserver(Protocol):
+    """Optional non-fatal observer projecting worktree lifecycle status and PR references."""
+
+    def on_worktree_status(
         self,
         worktree_path: Path,
         *,
         status: str,
         comment: str = "",
-        needs_attention: bool = False,
+        needs_human: bool = False,
     ) -> None:
-        """Optional non-fatal lifecycle projection hook for ADE-backed sandboxes."""
+        """Project lifecycle status (`in_progress`, `in_review`, `needs_human`, `completed`)."""
 
-    def attach_worktree_reference(
+    def on_worktree_reference(
         self,
         worktree_path: Path,
         *,
         url: str,
         kind: str = "pull_request",
     ) -> None:
-        """Optional non-fatal PR/MR URL attachment hook for ADE-backed sandboxes."""
-
-    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
-        """Return optional ADE metadata (`ade_provider`, `ade_workspace_ref`, etc.)."""
+        """Attach an external PR/MR reference URL to `worktree_path`."""
 
 
 @runtime_checkable
 class AgentRunner(Protocol):
     """Execution adapter for Coding/Auto-Fix runs and epistemically isolated Review runs."""
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
         """Execute initial coding or Auto-Fix inside `request.worktree_path` with scoped lessons."""
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Execute read-only independent code review. Must NEVER accept or inject lessons."""
 
 

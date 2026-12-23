@@ -1,94 +1,59 @@
-"""Wave-parallel `tick()` execution loop with worker exception containment."""
+"""Thin 1-cycle `tick()` delegation facade onto `ConcurrentScheduler` and runner wiring."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from forgecruise.config import WorkerRole
-from forgecruise.engine._controls import reconcile_worker_exception
 from forgecruise.engine._helpers import _normalize_worker_role
-from forgecruise.engine._runtime import EngineRuntime
-from forgecruise.engine.planner import WorkPlan, WorkPlanner
-from forgecruise.handoff import ClaimConflictError
-from forgecruise.models import Lesson, RunRecord
+from forgecruise.models import RunRecord
+
+if TYPE_CHECKING:
+    from forgecruise.engine.workflow import WorkflowEngine
 
 
 def run_engine_tick(
-    runtime: EngineRuntime,
-    planner: WorkPlanner,
+    engine: WorkflowEngine,
     *,
-    sync_control_plane_fn: Callable[[], None],
-    poll_approved_fn: Callable[..., list[RunRecord]],
-    claim_fn: Callable[..., tuple[RunRecord, list[Lesson]] | None],
-    run_claimed_fn: Callable[..., RunRecord],
     spec_id: str | None = None,
     worker_role: WorkerRole | str | None = None,
     owner_filter: str | None = None,
+    sync_control_plane: bool = True,
 ) -> list[RunRecord]:
-    """Run one wave-parallel orchestration cycle honoring role, exclusivity, and budget."""
-    role = _normalize_worker_role(worker_role, runtime.config.worker_role)
-    owner = (
-        owner_filter.strip() or None if owner_filter is not None else runtime.config.owner_filter
-    )
+    """Delegate a single orchestration cycle directly to the unified `ConcurrentScheduler`."""
+    from forgecruise.scheduler import ConcurrentScheduler
+
+    role = _normalize_worker_role(worker_role, engine.config.worker_role)
+    owner = owner_filter.strip() or None if owner_filter is not None else engine.config.owner_filter
     norm_id = spec_id.strip().upper() if spec_id and spec_id.strip() else None
 
-    if runtime.handoff_enabled():
-        sync_control_plane_fn()
-        runtime.fetch_target_origin()
+    fetched = False
 
-    processed = poll_approved_fn(spec_id=norm_id, worker_role=role, owner_filter=owner)
+    def _fetch() -> None:
+        nonlocal fetched
+        if fetched:
+            return
+        fetched = True
+        if sync_control_plane and engine.runtime.handoff_enabled():
+            engine.sync_control_plane()
+            engine._fetch_target_origin()
+
+    fetch_cb = _fetch if (sync_control_plane and engine.runtime.handoff_enabled()) else None
     budget = (
         1
         if norm_id is not None
-        else max(0, runtime.config.max_concurrent_runs - len(runtime.list_active_runs()))
+        else max(0, engine.config.max_concurrent_runs - len(engine.runtime.list_active_runs()))
     )
-    handled: set[str] = {r.spec_id for r in processed}
-
-    def _run_entry(
-        plan_item: WorkPlan, run_item: RunRecord, lessons_item: list[Lesson]
-    ) -> RunRecord | None:
-        try:
-            return run_claimed_fn(
-                plan_item.spec, run_item, lessons_item, worker_role=role, plan=plan_item
-            )
-        except ClaimConflictError:
-            return None
-        except Exception as exc:
-            return reconcile_worker_exception(runtime, plan_item.spec, run_item, exc)
-
-    while budget > 0:
-        selected, _deferred = planner.select_dispatchable_plans(
-            max_slots=budget, spec_id=norm_id, worker_role=role, owner_filter=owner
-        )
-        if not selected:
-            break
-        claimed: list[tuple[WorkPlan, RunRecord, list[Lesson]]] = []
-        for item in selected:
-            if item.spec.id in handled:
-                continue
-            res = claim_fn(item.spec, stage=item.stage, plan=item)
-            if res is not None:
-                claimed.append((item, res[0], res[1]))
-                handled.add(item.spec.id)
-        if not claimed:
-            break
-        if len(claimed) == 1:
-            done = _run_entry(*claimed[0])
-            if done is not None:
-                processed.append(done)
-        else:
-            workers = max(1, min(len(claimed), runtime.config.max_concurrent_runs))
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fc-worker") as ex:
-                for fut in [ex.submit(_run_entry, *entry) for entry in claimed]:
-                    done = fut.result()
-                    if done is not None:
-                        processed.append(done)
-        budget -= len(claimed)
-        if norm_id is not None:
-            break
-    return processed
+    scheduler = ConcurrentScheduler(
+        engine,
+        interval=0.05,
+        fetch_fn=fetch_cb,
+        worker_role=role,
+        owner_filter=owner,
+        spec_id=norm_id,
+    )
+    scheduler.run_forever(drain=True, max_dispatches=budget)
+    return scheduler.completed_runs
 
 
 def resolve_runner_wiring(

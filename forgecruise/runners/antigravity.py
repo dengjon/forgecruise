@@ -34,7 +34,11 @@ from forgecruise.runners._protocol import (
     parse_skeptic_verdicts_json,
     verdicts_from_structured,
 )
-from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
+from forgecruise.workspace import (
+    build_sanitized_env,
+    combine_stop_events,
+    run_subprocess_bounded,
+)
 
 AGY_EXTRA_ENV_KEYS: frozenset[str] = RUNNER_PROXY_ENV_KEYS | frozenset(
     {"AGY_CLI_DISABLE_AUTO_UPDATE"}
@@ -228,12 +232,16 @@ class AntigravityRunner:
         prompt: str,
         cwd: Any,
         timeout_sec: int,
+        stop_event: threading.Event | None = None,
     ) -> tuple[dict[str, Any], str, int]:
         env = build_sanitized_env(extra_allow=set(AGY_EXTRA_ENV_KEYS))
         subprocess_timeout = timeout_sec + 30
         stdin_payload = _encode_stream_json_prompt(prompt)
+        effective_stop = combine_stop_events(self._stop_event, stop_event)
 
         if self._runner_fn is not None:
+            if effective_stop is not None and effective_stop.is_set():
+                raise RunnerExecutionError("agy cancelled by stop_event")
             start = time.monotonic()
             try:
                 proc = self._runner_fn(
@@ -265,7 +273,7 @@ class AntigravityRunner:
                 cwd=cwd,
                 env=env,
                 timeout_sec=subprocess_timeout,
-                stop_event=self._stop_event,
+                stop_event=effective_stop,
                 stdin_text=stdin_payload,
             )
             if bounded.timed_out:
@@ -324,7 +332,13 @@ class AntigravityRunner:
             raise RunnerExecutionError(f"agy returned {status_val} status: {err_detail}")
         return envelope, stdout, elapsed_ms
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
         """Invoke `agy` in non-interactive edit mode streaming the prompt as NDJSON over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
         prompt = build_coding_prompt(request, lessons)
@@ -341,6 +355,7 @@ class AntigravityRunner:
             prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
+            stop_event=stop_event,
         )
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
         summary_line = text.splitlines()[0][:160] if text else "Antigravity coding completed"
@@ -350,7 +365,12 @@ class AntigravityRunner:
             duration_ms=elapsed_ms,
         )
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         prompt = build_review_prompt(request)
@@ -374,6 +394,7 @@ class AntigravityRunner:
             prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
+            stop_event=stop_event,
         )
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 

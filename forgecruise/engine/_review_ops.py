@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ def run_convergent_review(
     prior_findings: list[ReviewFinding] | None = None,
     runner: AgentRunner | None = None,
     policy: Any | None = None,
+    stop_event: threading.Event | None = None,
 ) -> ReviewResult:
     """Delegate 0-Lessons independent review with resolved `(model, effort)` propagation."""
     eff_model, eff_effort = runtime.resolve_review_model_effort(spec, stage=stage)
@@ -55,6 +57,7 @@ def run_convergent_review(
         prev_head_sha=prev_head_sha,
         prior_findings=prior_findings,
         policy=policy,
+        stop_event=stop_event,
     )
     if result.verdicts or any(
         f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in result.findings
@@ -128,6 +131,7 @@ def execute_review_step(
     current_pr: PullRequestInfo | None,
     post_review_comments: bool,
     handoff_stage: HandoffStage,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, list[ReviewFinding]]:
     """Run one 0-Lessons review round, annotate deltas, and return `(status, run, blocking)`."""
     run = runtime.set_run_phase(run, RunPhase.IN_REVIEW)
@@ -157,6 +161,7 @@ def execute_review_step(
             prev_head_sha=prev_head_sha,
             prior_findings=frozen_ledger,
             runner=review_runner,
+            stop_event=stop_event,
         )
     except Exception as exc:
         runtime.finish_step(rev_step, StepStatus.FAILED, f"Independent review failed: {exc}")

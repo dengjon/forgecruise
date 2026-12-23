@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from forgecruise.engine._helpers import _excerpt
+from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
     CodingRequest,
@@ -205,7 +205,12 @@ class CodingExecutor:
             guard_violation: str | None = None
             try:
                 with sem_ctx:
-                    coding_res = effective_runner.run_coding(request, active_lessons)
+                    coding_res = call_with_optional_stop_event(
+                        effective_runner.run_coding,
+                        request,
+                        active_lessons,
+                        stop_event=stop_event,
+                    )
             except Exception as exc:
                 caught_exc = exc
             finally:
@@ -240,6 +245,19 @@ class CodingExecutor:
                     ]
                     return self.trip_path_violation(
                         target_spec, run, round_num, "; ".join(parts), handoff_stage
+                    ), False
+
+                if not getattr(caught_exc, "cancellation_confirmed", True):
+                    unconfirmed = (
+                        f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
+                        "cancellation could not be confirmed; pausing to preserve worktree."
+                    )
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        unconfirmed,
+                        handoff_stage=handoff_stage,
+                        error_excerpt=caught_exc.partial_output or unconfirmed,
                     ), False
 
                 if self.runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snapshot:

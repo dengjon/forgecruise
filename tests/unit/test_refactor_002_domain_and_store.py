@@ -109,7 +109,7 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
         converge_model="claude-opus",
         converge_effort=ReasoningEffort.MAX,
         owner_filter="team-lead",
-        orca=OrcaConfig(coding_agent="codex", coding_model="o3", setup_policy="run"),
+        orca=OrcaConfig(coding_agent="codex", cli_bin="orca-ws", setup_policy="run"),
         review_policy=ReviewPolicyConfig(
             require_evidence_trace=True,
             skeptic_verifier_model="gemini-flash",
@@ -125,8 +125,8 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
             {
                 "project_name": "svc",
                 "repo_path": str(repo_dir),
-                # Explicit null clears nested orca.coding_model while keeping orca.coding_agent
-                "orca": {"coding_model": None, "coding_effort": "xhigh"},
+                # Explicit null clears nested orca.cli_bin while keeping orca.coding_agent
+                "orca": {"cli_bin": None, "turn_timeout_sec": 300},
             },
             sort_keys=False,
         ),
@@ -146,8 +146,8 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
     assert ctx_base.config.review_policy.skeptic_verifier_effort == ReasoningEffort.LOW
     assert ctx_base.config.orca is not None
     assert ctx_base.config.orca.coding_agent == "codex"
-    assert ctx_base.config.orca.coding_model is None
-    assert ctx_base.config.orca.coding_effort == "xhigh"
+    assert ctx_base.config.orca.cli_bin is None
+    assert ctx_base.config.orca.turn_timeout_sec == 300
     assert ctx_base.config.orca.setup_policy == "run"
 
     # local.yaml: explicit `null` clears inherited scalar/nested blocks; case-insensitive key
@@ -687,8 +687,15 @@ def test_runtime_store_claim_leases_handed_off_merged_block_and_control_intents(
         assert renewed.lease_expires_at is not None
         assert renewed.lease_expires_at > r1.lease_expires_at
 
-        # Expired lease is atomically reclaimed (prior run marked ABORTED)
-        store.update_run(r1.model_copy(update={"lease_expires_at": "2020-01-01T00:00:00Z"}))
+        # Ordinary update_run() must NEVER clobber a newer renewed lease
+        kept = store.update_run(r1.model_copy(update={"lease_expires_at": "2020-01-01T00:00:00Z"}))
+        assert kept.lease_expires_at == renewed.lease_expires_at
+
+        # Expired lease (forced explicitly) is atomically reclaimed (prior run marked ABORTED)
+        store.update_run(
+            r1.model_copy(update={"lease_expires_at": "2020-01-01T00:00:00Z"}),
+            preserve_newer_lease=False,
+        )
         r2 = store.claim_and_create_run(
             spec_id="FIX-001",
             phase=RunPhase.CODING,

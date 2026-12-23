@@ -1694,10 +1694,18 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert orca_default.keep_worktree_on_needs_human is True
     assert orca_default.auto_register_repo is True
 
-    stripped = OrcaConfig(coding_agent="  codex  ", cli_bin="   ", coding_model="  gpt-5 ")
+    stripped = OrcaConfig(coding_agent="  codex  ", cli_bin="   ")
     assert stripped.coding_agent == "codex"
     assert stripped.cli_bin is None
-    assert stripped.coding_model == "gpt-5"
+
+    # Removed duplicate OrcaConfig.{coding_model, coding_effort} raise clear ConfigError
+    for legacy_orca in (
+        {"coding_model": "gpt-5"},
+        {"coding_effort": "high"},
+        {"coding_model": "gpt-5", "coding_effort": "high"},
+    ):
+        with pytest.raises(ConfigError, match="coding_model|coding_effort"):
+            OrcaConfig(**legacy_orca)  # type: ignore[arg-type]
 
     for bad_orca in (
         {"coding_agent": "   "},
@@ -1724,11 +1732,13 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     ws_cfg = WorkspaceConfig(
         sandbox=SandboxKind.GIT,
         runner=RunnerKind.MOCK,
-        orca=OrcaConfig(coding_agent="codex", coding_model="gpt-5", setup_policy="run"),
+        coding_model="gpt-5",
+        orca=OrcaConfig(coding_agent="codex", setup_policy="run"),
     )
     save_workspace_config(ws_root, ws_cfg)
     proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
     proj_dir.mkdir(parents=True, exist_ok=True)
+    # Reject duplicate orca.coding_effort in YAML with clear ConfigError
     project_config_path(proj_dir).write_text(
         yaml.safe_dump(
             {
@@ -1739,13 +1749,26 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ConfigError, match="coding_effort"):
+        load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "coding_effort": "high",
+            }
+        ),
+        encoding="utf-8",
+    )
 
     ctx_base = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
     assert ctx_base.config.sandbox == SandboxKind.GIT
+    assert ctx_base.config.coding_model == "gpt-5"
+    assert ctx_base.config.coding_effort == ReasoningEffort.HIGH
     assert ctx_base.config.orca is not None
     assert ctx_base.config.orca.coding_agent == "codex"
-    assert ctx_base.config.orca.coding_model == "gpt-5"
-    assert ctx_base.config.orca.coding_effort == "high"
     assert ctx_base.config.orca.setup_policy == "run"
 
     # Local overrides switch machine to Orca coding + headless Antigravity review
@@ -1778,7 +1801,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert ctx_local.config.orca.repo_selector == "id:repo-svc"
     # Preserved from lower workspace/project layers
     assert ctx_local.config.orca.coding_agent == "codex"
-    assert ctx_local.config.orca.coding_effort == "high"
+    assert ctx_local.config.coding_effort == ReasoningEffort.HIGH
 
     # Env overrides beat local.yaml
     ctx_env = load_workspace_project_context(

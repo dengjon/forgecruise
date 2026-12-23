@@ -142,7 +142,7 @@ def run_dispatch_stage(
     if runtime.handoff_enabled():
         assert runtime.handoff_channel is not None
         try:
-            envelope = runtime.handoff_channel.publish_envelope(envelope)
+            envelope = runtime.handoff_channel.publish_envelope(envelope, execution_id=run.id)
         except Exception as exc:
             return runtime.pause_cb(
                 spec,

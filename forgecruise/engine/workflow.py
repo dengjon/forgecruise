@@ -39,7 +39,7 @@ from forgecruise.models import (
     RunStage,
     SpecContract,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -71,10 +71,17 @@ class WorkflowEngine:
         project_id: str | None = None,
         repo_locks: GitRepoLocks | None = None,
         agent_call_semaphore: threading.Semaphore | None = None,
+        worktree_observer: WorktreeObserver | None = None,
     ) -> None:
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store = spec_store, store
         self.sandbox, self.runner, self.host = sandbox, runner, host
+        resolved_observer = worktree_observer
+        if resolved_observer is None:
+            builder = getattr(sandbox, "build_observer", None)
+            if callable(builder):
+                resolved_observer = builder()
+        self.worktree_observer = resolved_observer
         self.skeptic_verifier_runner = skeptic_verifier_runner
         self.review_runner, self.converge_runner, self.converge_review_runner = (
             resolve_runner_wiring(
@@ -139,6 +146,7 @@ class WorkflowEngine:
             cli_flag=cli_project_flag,
             repo_locks=locks,
             agent_call_semaphore=self._agent_call_semaphore,
+            worktree_observer=self.worktree_observer,
         )
         self.coding_executor = CodingExecutor(self.runtime)
         self.convergence = ConvergenceLoop(self.runtime, self.coding_executor)
@@ -227,16 +235,8 @@ class WorkflowEngine:
     ) -> HandoffEnvelope:
         return run_handoff_worktree(self.runtime, spec, worktree_path, **kwargs)
 
-    def inspect_pending_work(
-        self,
-        *,
-        spec_id: str | None = None,
-        worker_role: WorkerRole | str | None = None,
-        owner_filter: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return self.planner.inspect_pending_work(
-            spec_id=spec_id, worker_role=worker_role, owner_filter=owner_filter
-        )
+    def inspect_pending_work(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return self.planner.inspect_pending_work(**kwargs)
 
     def reconcile_interrupted_runs(self) -> list[RunRecord]:
         return self.reconciler.reconcile_interrupted_runs()
@@ -336,41 +336,12 @@ class WorkflowEngine:
             stop_event=stop_event,
         )
 
-    def tick(
-        self,
-        *,
-        spec_id: str | None = None,
-        worker_role: WorkerRole | str | None = None,
-        owner_filter: str | None = None,
-    ) -> list[RunRecord]:
-        return run_engine_tick(
-            self.runtime,
-            self.planner,
-            sync_control_plane_fn=self.sync_control_plane,
-            poll_approved_fn=self.poll_approved_prs,
-            claim_fn=self.claim_spec_run,
-            run_claimed_fn=self.run_claimed_spec,
-            spec_id=spec_id,
-            worker_role=worker_role,
-            owner_filter=owner_filter,
-        )
+    def tick(self, **kwargs: Any) -> list[RunRecord]:
+        return run_engine_tick(self, **kwargs)
 
-    def dispatch_spec(
-        self,
-        spec: SpecContract,
-        *,
-        claimed_run: RunRecord | None = None,
-        active_lessons: list[Lesson] | None = None,
-        stop_event: threading.Event | None = None,
-    ) -> RunRecord:
+    def dispatch_spec(self, spec: SpecContract, **kwargs: Any) -> RunRecord:
         return run_dispatch_stage(
-            self.runtime,
-            self.coding_executor,
-            self.convergence,
-            spec=spec,
-            claimed_run=claimed_run,
-            active_lessons=active_lessons,
-            stop_event=stop_event,
+            self.runtime, self.coding_executor, self.convergence, spec=spec, **kwargs
         )
 
     def execute_spec(
@@ -382,6 +353,7 @@ class WorkflowEngine:
         active_lessons: list[Lesson] | None = None,
         stop_event: threading.Event | None = None,
     ) -> RunRecord:
+        _ = worker_role
         if spec.is_promotion:
             return self.execute_promotion(spec, claimed_run=claimed_run, stop_event=stop_event)
         return run_full_stage(
@@ -395,32 +367,15 @@ class WorkflowEngine:
             stop_event=stop_event,
         )
 
-    def converge_spec(
-        self,
-        spec: SpecContract,
-        *,
-        handoff: HandoffEnvelope | None = None,
-        pr: PullRequestInfo | None = None,
-        worker_role: WorkerRole | str | None = None,
-        claimed_run: RunRecord | None = None,
-        active_lessons: list[Lesson] | None = None,
-        stop_event: threading.Event | None = None,
-        resume_verified: bool = False,
-    ) -> RunRecord:
+    def converge_spec(self, spec: SpecContract, **kwargs: Any) -> RunRecord:
         if spec.is_promotion:
-            return self.execute_promotion(spec, claimed_run=claimed_run, stop_event=stop_event)
+            return self.execute_promotion(
+                spec,
+                claimed_run=kwargs.get("claimed_run"),
+                stop_event=kwargs.get("stop_event"),
+            )
         return run_converge_stage(
-            self.runtime,
-            self.convergence,
-            self.merge_queue,
-            spec=spec,
-            handoff=handoff,
-            pr=pr,
-            worker_role=worker_role,
-            claimed_run=claimed_run,
-            active_lessons=active_lessons,
-            stop_event=stop_event,
-            resume_verified=resume_verified,
+            self.runtime, self.convergence, self.merge_queue, spec=spec, **kwargs
         )
 
     def execute_promotion(
@@ -434,8 +389,16 @@ class WorkflowEngine:
             spec, claimed_run=claimed_run, stop_event=stop_event
         )
 
-    def approve_pr(self, spec_id: str, *, approver: str = "engineer") -> RunRecord:
-        return run_approve_pr(self.runtime, self.merge_queue, spec_id, approver=approver)
+    def approve_pr(
+        self,
+        spec_id: str,
+        *,
+        approver: str = "engineer",
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        return run_approve_pr(
+            self.runtime, self.merge_queue, spec_id, approver=approver, stop_event=stop_event
+        )
 
     def retry_spec(self, spec_id: str) -> SpecContract:
         self.planner.invalidate_plan(spec_id)

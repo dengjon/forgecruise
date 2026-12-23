@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import re
 import shutil
@@ -108,6 +109,39 @@ class GitRepoLocks:
         branch_lock = self._get_branch_lock(target_branch)
         with branch_lock:
             yield
+
+
+class _CombinedStopEvent(threading.Event):
+    """Read-only `threading.Event` view set when ANY underlying stop event is set."""
+
+    def __init__(self, events: tuple[threading.Event, ...]) -> None:
+        super().__init__()
+        self._events = events
+
+    def is_set(self) -> bool:
+        return super().is_set() or any(ev.is_set() for ev in self._events)
+
+
+def combine_stop_events(*events: threading.Event | None) -> threading.Event | None:
+    """Combine zero or more optional stop events without mutating any shared event."""
+    active = tuple(ev for ev in events if ev is not None)
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+    return _CombinedStopEvent(active)
+
+
+def resolve_subprocess_stop_event(
+    stop_event: threading.Event | None,
+) -> threading.Event | None:
+    """Extract the immediate hard-cancel event if `stop_event` distinguishes graceful/immediate."""
+    if stop_event is None:
+        return None
+    immediate = getattr(stop_event, "immediate", None)
+    if isinstance(immediate, threading.Event):
+        return immediate
+    return stop_event
 
 
 @dataclass(frozen=True)
@@ -1493,8 +1527,32 @@ class GitWorktreeSandbox:
                 duration_ms=res.duration_ms,
             )
 
+    def _invoke_run_verify(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CommandExecutionResult:
+        """Call `self.run_verify` forwarding `stop_event` only when subclasses accept it."""
+        if stop_event is not None:
+            try:
+                sig = inspect.signature(self.run_verify)
+                if "stop_event" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return self.run_verify(worktree_path, verify_cmd, stop_event=stop_event)
+            except (TypeError, ValueError):
+                pass
+        return self.run_verify(worktree_path, verify_cmd)
+
     def run_verify_with_trial_merge(
-        self, worktree_path: Path, target_branch: str, verify_cmd: str
+        self,
+        worktree_path: Path,
+        target_branch: str,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge scratch worktree."""
         target_sha = self._resolve_target_sha(target_branch)
@@ -1505,7 +1563,7 @@ class GitWorktreeSandbox:
             check=False,
         )
         if anc.returncode == 0:
-            return self.run_verify(worktree_path, verify_cmd)
+            return self._invoke_run_verify(worktree_path, verify_cmd, stop_event=stop_event)
 
         base_state_dir = self.state_dir or self.worktrees_root.parent
         scratch_root = base_state_dir / "trial-merge-scratch"
@@ -1542,7 +1600,7 @@ class GitWorktreeSandbox:
                     stderr=f"Trial merge with {target_branch!r} failed: {detail}",
                     duration_ms=0,
                 )
-            return self.run_verify(scratch_dir, verify_cmd)
+            return self._invoke_run_verify(scratch_dir, verify_cmd, stop_event=stop_event)
         finally:
             with self.repo_locks.git_admin():
                 if scratch_dir.exists():
@@ -1565,29 +1623,3 @@ class GitWorktreeSandbox:
                 if proc.returncode != 0 and worktree_path.exists():
                     shutil.rmtree(worktree_path, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
-
-    def report_worktree_status(
-        self,
-        worktree_path: Path,
-        *,
-        status: str,
-        comment: str = "",
-        needs_attention: bool = False,
-    ) -> None:
-        """No-op lifecycle projection hook for plain Git worktrees."""
-        _ = (worktree_path, status, comment, needs_attention)
-
-    def attach_worktree_reference(
-        self,
-        worktree_path: Path,
-        *,
-        url: str,
-        kind: str = "pull_request",
-    ) -> None:
-        """No-op PR/MR reference URL attachment hook for plain Git worktrees."""
-        _ = (worktree_path, url, kind)
-
-    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
-        """Return empty ADE metadata mapping for plain Git worktrees."""
-        _ = worktree_path
-        return {}

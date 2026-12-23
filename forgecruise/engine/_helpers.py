@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import re
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import ProjectConfig, WorkerRole
@@ -26,9 +29,9 @@ from forgecruise.models import (
     SpecContract,
     compute_spec_sha,
 )
-from forgecruise.ports import GitHostAdapter, WorkspaceSandbox
+from forgecruise.ports import GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import WorkspaceError
+from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
 LessonProvider = Callable[[SpecContract], list[Lesson]]
 
@@ -240,49 +243,78 @@ def build_handoff_envelope(
     )
 
 
-def safe_get_worktree_metadata(sandbox: WorkspaceSandbox, worktree_path: Path) -> dict[str, str]:
-    getter = getattr(sandbox, "get_worktree_metadata", None)
-    if not callable(getter):
-        return {}
-    try:
-        meta = getter(worktree_path)
-    except Exception:
-        return {}
-    return dict(meta) if isinstance(meta, dict) else {}
+def call_with_optional_stop_event[T](
+    fn: Callable[..., T],
+    *args: Any,
+    stop_event: threading.Event | None = None,
+    **kwargs: Any,
+) -> T:
+    """Invoke `fn(*args, **kwargs)` forwarding `stop_event` only when `fn` accepts it."""
+    sub_stop = resolve_subprocess_stop_event(stop_event)
+    if sub_stop is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "stop_event" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return fn(*args, stop_event=sub_stop, **kwargs)
+        except (TypeError, ValueError):
+            pass
+    return fn(*args, **kwargs)
+
+
+def safe_get_worktree_metadata(
+    sandbox: WorkspaceSandbox,
+    worktree_path: Path,
+    *,
+    observer: WorktreeObserver | None = None,
+) -> dict[str, str]:
+    for target in (observer, sandbox):
+        if target is None:
+            continue
+        for attr in ("worktree_metadata", "_worktree_metadata", "get_worktree_metadata"):
+            getter = getattr(target, attr, None)
+            if callable(getter):
+                try:
+                    meta = getter(worktree_path)
+                except Exception:
+                    continue
+                if isinstance(meta, dict) and meta:
+                    return dict(meta)
+    return {}
 
 
 def safe_report_worktree_status(
-    sandbox: WorkspaceSandbox,
+    observer: WorktreeObserver | None,
     worktree_path: Path | str | None,
     *,
     status: str,
     comment: str = "",
     needs_attention: bool = False,
 ) -> None:
-    reporter = getattr(sandbox, "report_worktree_status", None) if worktree_path else None
-    if callable(reporter) and worktree_path:
-        with contextlib.suppress(Exception):
-            reporter(
-                Path(worktree_path),
-                status=status,
-                comment=comment,
-                needs_attention=needs_attention,
-            )
+    if observer is None or not worktree_path:
+        return
+    needs_human = bool(needs_attention or status.strip().lower() in {"needs_human", "needs-human"})
+    with contextlib.suppress(Exception):
+        observer.on_worktree_status(
+            Path(worktree_path),
+            status=status,
+            comment=comment,
+            needs_human=needs_human,
+        )
 
 
 def safe_attach_worktree_reference(
-    sandbox: WorkspaceSandbox,
+    observer: WorktreeObserver | None,
     worktree_path: Path | str | None,
     *,
     url: str | None,
     kind: str = "pull_request",
 ) -> None:
-    attacher = (
-        getattr(sandbox, "attach_worktree_reference", None) if (worktree_path and url) else None
-    )
-    if callable(attacher) and worktree_path and url:
-        with contextlib.suppress(Exception):
-            attacher(Path(worktree_path), url=url, kind=kind)
+    if observer is None or not worktree_path or not url:
+        return
+    with contextlib.suppress(Exception):
+        observer.on_worktree_reference(Path(worktree_path), url=url, kind=kind)
 
 
 def is_pr_ready_to_merge(config: ProjectConfig, target_branch: str, pr: PullRequestInfo) -> bool:

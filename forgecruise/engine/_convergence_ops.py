@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from forgecruise.engine._helpers import (
     _format_local_verify_failure,
     _format_verify_failure,
     _normalize_verify_failure_fingerprint,
+    call_with_optional_stop_event,
     render_pr_body,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -202,6 +204,7 @@ def execute_verify_and_ci(
     handoff_stage: HandoffStage,
     ci_poll_attempts: int,
     ci_poll_sleep_sec: float,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
@@ -226,11 +229,20 @@ def execute_verify_and_ci(
             finished=False,
         )
         cmd_res = (
-            runtime.sandbox.run_verify_with_trial_merge(
-                worktree_path, spec.target_branch, verify_cmd
+            call_with_optional_stop_event(
+                runtime.sandbox.run_verify_with_trial_merge,
+                worktree_path,
+                spec.target_branch,
+                verify_cmd,
+                stop_event=stop_event,
             )
             if verify_with_trial_merge
-            else runtime.sandbox.run_verify(worktree_path, verify_cmd)
+            else call_with_optional_stop_event(
+                runtime.sandbox.run_verify,
+                worktree_path,
+                verify_cmd,
+                stop_event=stop_event,
+            )
         )
 
     if not sync_pr and check_remote_ci and cmd_res.succeeded and current_pr is None:

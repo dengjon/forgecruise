@@ -119,10 +119,7 @@ class RunReconciler:
             StepStatus.PASSED,
             "Reconciled interrupted run: PR was already merged.",
         )
-        if existing_spec is not None:
-            with contextlib.suppress(Exception):
-                self.runtime.spec_store.archive_spec(run.spec_id)
-        self.runtime.finalize_archived_spec(run.spec_id)
+        self.runtime.finalize_archived_spec(run.spec_id, spec=existing_spec, run=updated)
         self.runtime.store.append_event(
             "run.recovered",
             f"Recovered merged run {run.id} for {run.spec_id}.",
