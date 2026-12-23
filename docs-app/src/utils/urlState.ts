@@ -1,7 +1,7 @@
 /**
  * Bidirectional synchronization between Explorer navigation state
- * (`view`, `tour`, `step`, `detail`, `module`, `zoom`) and `window.location.search`
- * via `history.replaceState`.
+ * (`view`, `tour`, `step`, `detail`, `module`, `zoom`, `trace`, `cursor`, `lab`, `policy`)
+ * and `window.location.search` via `history.replaceState`.
  */
 
 export type ExplorerView =
@@ -13,6 +13,10 @@ export type ExplorerView =
 
 export type ArchitectureZoom = "panorama" | "graph";
 
+export type PolicyLabRefTab = "configs" | "models" | "cli" | "api";
+
+export type PolicySimulatorId = "gates" | "poc" | "epistemic" | "concurrency";
+
 export interface ExplorerUrlState {
   view: ExplorerView;
   tour: string;
@@ -20,6 +24,10 @@ export interface ExplorerUrlState {
   detail: string;
   module: string;
   zoom: ArchitectureZoom;
+  trace: string;
+  cursor: number | null;
+  lab: PolicyLabRefTab;
+  policy: PolicySimulatorId;
 }
 
 const VALID_VIEWS = new Set<ExplorerView>([
@@ -32,7 +40,32 @@ const VALID_VIEWS = new Set<ExplorerView>([
 
 const VALID_ZOOMS = new Set<ArchitectureZoom>(["panorama", "graph"]);
 
-const MANAGED_KEYS = ["view", "tour", "step", "detail", "module", "zoom"] as const;
+const VALID_LAB_TABS = new Set<PolicyLabRefTab>([
+  "configs",
+  "models",
+  "cli",
+  "api",
+]);
+
+const VALID_POLICIES = new Set<PolicySimulatorId>([
+  "gates",
+  "poc",
+  "epistemic",
+  "concurrency",
+]);
+
+const MANAGED_KEYS = [
+  "view",
+  "tour",
+  "step",
+  "detail",
+  "module",
+  "zoom",
+  "trace",
+  "cursor",
+  "lab",
+  "policy",
+] as const;
 
 export const DEFAULT_URL_STATE: ExplorerUrlState = {
   view: "overview",
@@ -41,6 +74,10 @@ export const DEFAULT_URL_STATE: ExplorerUrlState = {
   detail: "",
   module: "",
   zoom: "panorama",
+  trace: "",
+  cursor: null,
+  lab: "configs",
+  policy: "gates",
 };
 
 export function parseUrlState(search: string): ExplorerUrlState {
@@ -55,6 +92,27 @@ export function parseUrlState(search: string): ExplorerUrlState {
     ? (rawZoom as ArchitectureZoom)
     : DEFAULT_URL_STATE.zoom;
 
+  const rawCursor = (params.get("cursor") ?? "").trim();
+  let cursor: number | null = null;
+  if (rawCursor !== "" && /^\d+$/.test(rawCursor)) {
+    const parsed = Number.parseInt(rawCursor, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      cursor = parsed;
+    }
+  }
+
+  const rawLab = (params.get("lab") ?? "").trim().toLowerCase();
+  const lab: PolicyLabRefTab = VALID_LAB_TABS.has(rawLab as PolicyLabRefTab)
+    ? (rawLab as PolicyLabRefTab)
+    : DEFAULT_URL_STATE.lab;
+
+  const rawPolicy = (params.get("policy") ?? "").trim().toLowerCase();
+  const policy: PolicySimulatorId = VALID_POLICIES.has(
+    rawPolicy as PolicySimulatorId,
+  )
+    ? (rawPolicy as PolicySimulatorId)
+    : DEFAULT_URL_STATE.policy;
+
   return {
     view,
     tour: (params.get("tour") ?? "").trim(),
@@ -62,6 +120,10 @@ export function parseUrlState(search: string): ExplorerUrlState {
     detail: (params.get("detail") ?? "").trim(),
     module: (params.get("module") ?? "").trim(),
     zoom,
+    trace: (params.get("trace") ?? "").trim(),
+    cursor,
+    lab,
+    policy,
   };
 }
 
@@ -98,6 +160,18 @@ export function buildSearchFromState(
   }
   if (state.zoom !== DEFAULT_URL_STATE.zoom) {
     params.set("zoom", state.zoom);
+  }
+  if (state.trace.trim()) {
+    params.set("trace", state.trace.trim());
+  }
+  if (state.cursor !== null && Number.isFinite(state.cursor) && state.cursor >= 0) {
+    params.set("cursor", String(Math.floor(state.cursor)));
+  }
+  if (state.lab !== DEFAULT_URL_STATE.lab) {
+    params.set("lab", state.lab);
+  }
+  if (state.policy !== DEFAULT_URL_STATE.policy) {
+    params.set("policy", state.policy);
   }
 
   const encoded = params.toString();

@@ -14,11 +14,12 @@ describe("App shell", () => {
     cleanup();
   });
 
-  it("navigates across all 5 tabs and syncs URL query parameters", () => {
+  it("navigates across all 5 live views and syncs URL query parameters", () => {
     const data = createFixtureExplorerData();
     render(<App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />);
 
     // Default overview tab
+    expect(screen.getByTestId("overview-view")).toBeInTheDocument();
     expect(screen.getByText("ForgeCruise 交互式架构与源码浏览器")).toBeInTheDocument();
     expect(screen.getByTestId("extraction-meta-badge")).toHaveTextContent("5 模块");
 
@@ -32,17 +33,14 @@ describe("App shell", () => {
     expect(screen.getByTestId("tours-theater")).toBeInTheDocument();
     expect(window.location.search).toContain("view=tours");
 
-    // Switch to scaffold placeholders (Traces & Contracts)
+    // Switch to Real Execution Trace Time-Travel Player
     fireEvent.click(screen.getByTestId("nav-tab-traces"));
-    expect(screen.getByTestId("scaffold-placeholder")).toHaveTextContent(
-      "真实控制面轨迹回放器",
-    );
+    expect(screen.getByTestId("trace-player-view")).toBeInTheDocument();
     expect(window.location.search).toContain("view=traces");
 
+    // Switch to Live Contract, Config & Policy Truth Lab
     fireEvent.click(screen.getByTestId("nav-tab-contracts"));
-    expect(screen.getByTestId("scaffold-placeholder")).toHaveTextContent(
-      "契约目录、CLI 树与四道门控实验台",
-    );
+    expect(screen.getByTestId("policy-lab-view")).toBeInTheDocument();
     expect(window.location.search).toContain("view=contracts");
   });
 
@@ -75,18 +73,21 @@ describe("App shell", () => {
     expect(screen.getByTestId("deep-dive-body-dd-path-guard")).toBeInTheDocument();
   });
 
-  it("opens and closes Cmd+K scaffold modal via button and keyboard shortcut", () => {
+  it("opens and closes Global Command Palette via button and Cmd+K / Ctrl+K shortcuts", () => {
     const data = createFixtureExplorerData();
     render(<App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />);
 
-    expect(screen.queryByTestId("cmdk-scaffold-modal")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("command-palette-modal")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("cmdk-trigger"));
-    expect(screen.getByTestId("cmdk-scaffold-modal")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette-modal")).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByTestId("cmdk-scaffold-modal")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("command-palette-modal")).not.toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
-    expect(screen.getByTestId("cmdk-scaffold-modal")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette-modal")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.queryByTestId("command-palette-modal")).not.toBeInTheDocument();
   });
 });

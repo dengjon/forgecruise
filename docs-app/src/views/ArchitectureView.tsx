@@ -414,6 +414,7 @@ interface ModuleInspectorDrawerProps {
   domain: DomainItem | null;
   allModulesByPath: Map<string, ModuleItem>;
   tours: TourDocument[];
+  focusedSymbolName?: string;
   theme: ThemeMode;
   explorerMeta: ExplorerMeta | null;
   onSelectModule: (path: string) => void;
@@ -426,6 +427,7 @@ function ModuleInspectorDrawer({
   domain,
   allModulesByPath,
   tours,
+  focusedSymbolName = "",
   theme,
   explorerMeta,
   onSelectModule,
@@ -433,17 +435,35 @@ function ModuleInspectorDrawer({
   onJumpToTour,
 }: ModuleInspectorDrawerProps) {
   const [symbolQuery, setSymbolQuery] = useState("");
-  const [selectedSymbolName, setSelectedSymbolName] = useState<string>("");
+  const [selectedSymbolName, setSelectedSymbolName] = useState<string>(
+    focusedSymbolName,
+  );
   const [liveSnippet, setLiveSnippet] = useState<LiveSnippetPayload | null>(
     null,
   );
 
-  // Reset selected symbol when switching modules
+  // Reset selected symbol when switching modules or focusing a specific symbol
   useEffect(() => {
     setSymbolQuery("");
-    setSelectedSymbolName(module.symbols[0]?.qualified_name ?? "");
+    if (
+      focusedSymbolName &&
+      module.symbols.some(
+        (s) =>
+          s.qualified_name === focusedSymbolName ||
+          s.name === focusedSymbolName,
+      )
+    ) {
+      const matched = module.symbols.find(
+        (s) =>
+          s.qualified_name === focusedSymbolName ||
+          s.name === focusedSymbolName,
+      );
+      setSelectedSymbolName(matched?.qualified_name ?? "");
+    } else {
+      setSelectedSymbolName(module.symbols[0]?.qualified_name ?? "");
+    }
     setLiveSnippet(null);
-  }, [module.path, module.symbols]);
+  }, [module.path, module.symbols, focusedSymbolName]);
 
   const filteredSymbols = useMemo(() => {
     const q = symbolQuery.trim().toLowerCase();
@@ -774,6 +794,7 @@ interface ArchitectureViewProps {
   tours: TourDocument[];
   zoom: ArchitectureZoom;
   selectedModulePath: string;
+  focusedSymbolName?: string;
   theme: ThemeMode;
   explorerMeta: ExplorerMeta | null;
   onZoomChange: (zoom: ArchitectureZoom) => void;
@@ -788,6 +809,7 @@ export function ArchitectureView({
   tours,
   zoom,
   selectedModulePath,
+  focusedSymbolName = "",
   theme,
   explorerMeta,
   onZoomChange,
@@ -1247,6 +1269,7 @@ export function ArchitectureView({
               domain={domainsById.get(selectedModule.domain) ?? null}
               allModulesByPath={allModulesByPath}
               tours={tours}
+              focusedSymbolName={focusedSymbolName}
               theme={theme}
               explorerMeta={explorerMeta}
               onSelectModule={onSelectModule}
