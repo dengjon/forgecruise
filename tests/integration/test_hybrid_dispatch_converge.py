@@ -573,10 +573,12 @@ def test_hybrid_dispatch_failures_push_zero_prs_and_share_failure_via_fc_state(
         spec_store_b = FilesystemSpecStore(
             specs_root_path(env["host_b_specs"], cfg_a), repo_root=env["host_b_specs"]
         )
+        from forgecruise.projections import build_spec_views
+
         views_b = {
             v.id: v
-            for v in store_b.build_spec_views(
-                spec_store_b.list_specs(), handoff_envelopes=envelopes_b
+            for v in build_spec_views(
+                store_b, spec_store_b.list_specs(), handoff_envelopes=envelopes_b
             )
         }
         assert views_b[spec_path_fail.id].status == SpecStatus.NEEDS_HUMAN

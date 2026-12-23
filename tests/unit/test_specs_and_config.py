@@ -316,8 +316,10 @@ def test_sqlite_wal_store_persistence_and_sse_broker(temp_repo: Path) -> None:
         assert len(detail.findings) == 1
         assert detail.findings[0].severity == FindingSeverity.MINOR
 
+        from forgecruise.projections import build_spec_views
+
         spec_store.set_status(base_spec.id, SpecStatus.NEEDS_HUMAN)
-        views = reopened.build_spec_views(spec_store.list_specs())
+        views = build_spec_views(reopened, spec_store.list_specs())
         by_id = {view.id: view for view in views}
         assert by_id["FIX-001"].dependents == ["FEAT-001"]
         assert by_id["FIX-001"].active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
@@ -393,7 +395,6 @@ def test_config_env_overrides_runner_host_and_model_without_mutating_yaml(
     assert overridden.runner == RunnerKind.CODEX
     assert overridden.host == HostKind.LOCAL
     assert overridden.coding_model == "gemini-2.5-pro"
-    assert overridden.antigravity_model == "gemini-2.5-pro"
     assert overridden.coding_effort == ReasoningEffort.HIGH
     assert overridden.review_model == "gpt-5"
     assert overridden.review_effort == ReasoningEffort.MEDIUM
@@ -636,7 +637,6 @@ def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: 
     assert reloaded.converge_verify_cmd == "pytest -q"
     assert reloaded.converge_runner == RunnerKind.CODEX
     assert reloaded.converge_model == "gemini-2.5-pro"
-    assert reloaded.converge_antigravity_model == "gemini-2.5-pro"
     assert reloaded.resolved_host_id()  # falls back to non-empty hostname
     assert reloaded.host_auth is not None
     assert reloaded.host_auth.provider == "bitbucket"
@@ -1204,8 +1204,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    from forgecruise.cli.main import _build_engine
     from forgecruise.config import resolve_workspace
+    from forgecruise.factory import build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
     from forgecruise.runners.antigravity import AntigravityRunner
@@ -1216,7 +1216,6 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     assert default_policy.skeptic_verifier_runner is None
     assert default_policy.skeptic_verifier_model is None
     assert default_policy.skeptic_verifier_effort is None
-    assert default_policy.skeptic_verifier_antigravity_model is None
     assert default_policy.shard_large_diffs is True
     assert default_policy.shard_diff_threshold_bytes == 48 * 1024
     assert default_policy.max_review_shards == 6
@@ -1261,7 +1260,7 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
     with RuntimeStore(ctx.runtime_db) as store:
-        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        engine = build_engine(ctx, spec_store, lesson_store, store)
         assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
         assert isinstance(engine.review_orchestrator.skeptic_verifier_runner, CodexRunner)
 
@@ -1277,7 +1276,7 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     save_config(temp_repo, cfg_agy)
     ctx_agy = resolve_workspace(temp_repo, explicit_path=True)
     with RuntimeStore(ctx_agy.runtime_db) as store:
-        engine_agy = _build_engine(ctx_agy, spec_store, lesson_store, store)
+        engine_agy = build_engine(ctx_agy, spec_store, lesson_store, store)
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
@@ -1676,7 +1675,6 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert default_proj.runner == RunnerKind.MOCK
     assert default_proj.review_runner is None
     assert default_proj.review_model is None
-    assert default_proj.review_antigravity_model is None
     assert default_proj.orca is None
 
     default_ws = WorkspaceConfig()
@@ -1794,7 +1792,6 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert ctx_local.config.runner == RunnerKind.ORCA
     assert ctx_local.config.review_runner == RunnerKind.ANTIGRAVITY
     assert ctx_local.config.review_model == "Gemini Neon (High)"
-    assert ctx_local.config.review_antigravity_model == "Gemini Neon (High)"
     assert ctx_local.config.orca is not None
     assert ctx_local.config.orca.cli_bin == "orca-ide"
     assert ctx_local.config.orca.turn_timeout_sec == 600

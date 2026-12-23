@@ -526,10 +526,13 @@ def test_build_spec_views_remote_handoff_projection_and_local_precedence(tmp_pat
             ),
         }
 
+        from forgecruise.projections import build_spec_views
+
         specs = spec_store.list_specs(include_archived=True)
         views = {
             v.id: v
-            for v in store.build_spec_views(
+            for v in build_spec_views(
+                store,
                 specs,
                 default_branch="main",
                 handoff_envelopes=envelopes,

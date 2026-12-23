@@ -290,11 +290,6 @@ class ReviewPolicyConfig(BaseModel):
     max_review_shards: int = Field(default=6, ge=1, le=16)
     max_parallel_shards: int = Field(default=3, ge=1, le=8)
 
-    @property
-    def skeptic_verifier_antigravity_model(self) -> str | None:
-        """Temporary read-only compatibility shim until REFACTOR-006 removes legacy callers."""
-        return self.skeptic_verifier_model
-
     @model_validator(mode="before")
     @classmethod
     def _check_legacy_keys(cls, data: Any) -> Any:
@@ -723,19 +718,6 @@ class ProjectConfig(BaseModel):
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
-
-    # Temporary read-only compatibility shims until REFACTOR-006 migrates CLI/engine callers.
-    @property
-    def antigravity_model(self) -> str | None:
-        return self.coding_model
-
-    @property
-    def review_antigravity_model(self) -> str | None:
-        return self.review_model
-
-    @property
-    def converge_antigravity_model(self) -> str | None:
-        return self.converge_model
 
     @model_validator(mode="before")
     @classmethod

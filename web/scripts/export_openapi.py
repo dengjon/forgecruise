@@ -24,22 +24,20 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from forgecruise.api.app import create_app  # noqa: E402
-from forgecruise.config import ProjectConfig, runtime_db_path, save_config, specs_root_path  # noqa: E402
+from forgecruise.config import ProjectConfig, save_config, specs_root_path  # noqa: E402
 from forgecruise.specs import FilesystemSpecStore  # noqa: E402
-from forgecruise.store import RuntimeStore  # noqa: E402
 
 
 def export_openapi_dict() -> dict[str, object]:
-    """Build an isolated temporary FastAPI instance and return its OpenAPI schema."""
+    """Build an isolated read-only FastAPI instance (no writable DB) and return its OpenAPI dict."""
     with tempfile.TemporaryDirectory(prefix="fc-openapi-") as tmp:
         workspace = Path(tmp)
         cfg = ProjectConfig(project_name="forgecruise")
         save_config(workspace, cfg)
         FilesystemSpecStore(specs_root_path(workspace, cfg), repo_root=workspace).ensure_dirs()
-        with RuntimeStore(runtime_db_path(workspace)) as store:
-            app = create_app(workspace, store=store, web_dist_dir=workspace / "no-dist")
-            schema: dict[str, object] = app.openapi()
-            return schema
+        app = create_app(workspace, web_dist_dir=workspace / "no-dist")
+        schema: dict[str, object] = app.openapi()
+        return schema
 
 
 def main() -> None:

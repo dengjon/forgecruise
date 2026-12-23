@@ -13,13 +13,6 @@ from forgecruise.models import (
     TelemetryReport,
 )
 
-_REFUTED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
-    {
-        FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
-        FindingDisposition.REFUTED_BY_VERIFIER,
-    }
-)
-
 
 def compute_percentiles(values: list[int]) -> StageLatencyStats:
     """Compute deterministic nearest-rank P50 and P95 latency statistics in milliseconds."""
@@ -32,57 +25,115 @@ def compute_percentiles(values: list[int]) -> StageLatencyStats:
     return StageLatencyStats(p50_ms=ordered[idx50], p95_ms=ordered[idx95])
 
 
+def _run_key(project_id: str | None, run_id: str) -> tuple[str, str]:
+    return ((project_id or "").strip(), run_id)
+
+
+def filter_findings_for_runs(
+    runs: list[RunRecord],
+    findings: list[ReviewFinding],
+) -> list[tuple[tuple[str, str], ReviewFinding]]:
+    """Filter `findings` strictly to included `(project_id, run_id)` pairs.
+
+    Prevents cross-project same-ID (`run-001`) collisions and excludes orphaned findings
+    belonging to runs outside the current scope.
+    """
+    if not runs or not findings:
+        return []
+    included_keys = {_run_key(run.project_id, run.id) for run in runs}
+    distinct_projects = {(run.project_id or "").strip() for run in runs}
+    single_project_id = next(iter(distinct_projects)) if len(distinct_projects) == 1 else None
+    run_ids_only = {run.id for run in runs}
+
+    matched: list[tuple[tuple[str, str], ReviewFinding]] = []
+    for finding in findings:
+        f_proj = (finding.project_id or "").strip()
+        if f_proj:
+            key = (f_proj, finding.run_id)
+            if key in included_keys:
+                matched.append((key, finding))
+        elif single_project_id is not None:
+            # Single-project caller with untagged findings: map cleanly onto that project.
+            if finding.run_id in run_ids_only:
+                matched.append(((single_project_id, finding.run_id), finding))
+        else:
+            # Multi-project run set: only match untagged findings against untagged runs.
+            key = ("", finding.run_id)
+            if key in included_keys:
+                matched.append((key, finding))
+    return matched
+
+
 def compute_telemetry(
     runs: list[RunRecord],
     findings: list[ReviewFinding],
 ) -> TelemetryReport:
-    """Aggregate execution KPIs and stage duration distributions across `runs`."""
+    """Aggregate honest execution KPIs and stage duration distributions across `runs`."""
     total_runs = len(runs)
     if total_runs == 0:
         return TelemetryReport()
+
+    included_findings_with_keys = filter_findings_for_runs(runs, findings)
+    included_findings = [finding for _key, finding in included_findings_with_keys]
 
     merged_runs = sum(1 for run in runs if run.phase == RunPhase.MERGED)
     active_runs = sum(1 for run in runs if run.phase.is_transient)
     needs_human_runs = sum(1 for run in runs if run.phase == RunPhase.NEEDS_HUMAN)
     aborted_runs = sum(1 for run in runs if run.phase == RunPhase.ABORTED)
 
-    round0_blocking_runs = {
-        finding.run_id
-        for finding in findings
-        if finding.round_num == 0 and finding.severity.blocks_merge
+    round0_blocking_run_keys = {
+        key
+        for key, finding in included_findings_with_keys
+        if finding.round_num == 0
+        and finding.disposition == FindingDisposition.ACTIVE
+        and finding.severity.blocks_merge
     }
-    reviewed_runs = [
-        run
-        for run in runs
-        if run.review_ms > 0
-        or run.phase in {RunPhase.MERGED, RunPhase.VERIFYING}
-        or any(f.run_id == run.id for f in findings)
-    ]
-    if reviewed_runs:
-        first_pass_count = sum(1 for run in reviewed_runs if run.id not in round0_blocking_runs)
-        first_pass_rate = round(first_pass_count / len(reviewed_runs), 4)
+    # Exclude zero-review runs (`review_ms == 0`) and in-flight transient runs from denominator.
+    reviewed_runs = [run for run in runs if run.review_ms > 0 and not run.phase.is_transient]
+    reviewed_runs_count = len(reviewed_runs)
+    if reviewed_runs_count > 0:
+        first_pass_count = sum(
+            1
+            for run in reviewed_runs
+            if _run_key(run.project_id, run.id) not in round0_blocking_run_keys
+        )
+        first_pass_rate = round(first_pass_count / reviewed_runs_count, 4)
     else:
         first_pass_rate = 0.0
 
     avg_autofix = round(sum(run.autofix_round for run in runs) / total_runs, 2)
-    intervened = sum(1 for run in runs if run.needs_human_gate is not None)
-    intervention_rate = round(intervened / total_runs, 4)
-
-    findings_refuted_count = sum(
-        1 for finding in findings if finding.disposition in _REFUTED_DISPOSITIONS
+    # Count durable `had_human_intervention` (falling back to current `needs_human_gate` for
+    # legacy/fixture runs so merged PRs that required human approval remain counted).
+    human_intervened_runs_count = sum(
+        1 for run in runs if run.had_human_intervention or run.needs_human_gate is not None
     )
-    original_blocking = [
+    intervention_rate = round(human_intervened_runs_count / total_runs, 4)
+
+    # Count strictly `REFUTED_BY_VERIFIER` (excluding out-of-scope downgrades).
+    findings_refuted_count = sum(
+        1
+        for finding in included_findings
+        if finding.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+    )
+    scope_downgraded_findings_count = sum(
+        1
+        for finding in included_findings
+        if finding.disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+    )
+    blocking_evaluated = [
         finding
-        for finding in findings
-        if (finding.original_severity or finding.severity).blocks_merge
+        for finding in included_findings
+        if finding.disposition != FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+        and (finding.original_severity or finding.severity).blocks_merge
     ]
-    if original_blocking:
-        filtered_blocking = sum(
+    blocking_findings_evaluated_count = len(blocking_evaluated)
+    if blocking_findings_evaluated_count > 0:
+        refuted_blocking = sum(
             1
-            for finding in original_blocking
-            if finding.disposition in _REFUTED_DISPOSITIONS or not finding.severity.blocks_merge
+            for finding in blocking_evaluated
+            if finding.disposition == FindingDisposition.REFUTED_BY_VERIFIER
         )
-        false_positive_filter_rate = round(filtered_blocking / len(original_blocking), 4)
+        false_positive_filter_rate = round(refuted_blocking / blocking_findings_evaluated_count, 4)
     else:
         false_positive_filter_rate = 0.0
 
@@ -97,6 +148,10 @@ def compute_telemetry(
         active_runs=active_runs,
         needs_human_runs=needs_human_runs,
         aborted_runs=aborted_runs,
+        reviewed_runs_count=reviewed_runs_count,
+        human_intervened_runs_count=human_intervened_runs_count,
+        blocking_findings_evaluated_count=blocking_findings_evaluated_count,
+        scope_downgraded_findings_count=scope_downgraded_findings_count,
         first_pass_review_rate=first_pass_rate,
         avg_autofix_rounds=avg_autofix,
         human_intervention_rate=intervention_rate,
