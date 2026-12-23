@@ -1,0 +1,353 @@
+"""Single DI composition root (`EngineFactory`) for CLI, Scheduler, Daemon, and API."""
+
+from __future__ import annotations
+
+import threading
+
+from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeSandbox
+from forgecruise.config import (
+    HandoffMode,
+    HostKind,
+    OrcaConfig,
+    ProjectConfig,
+    RunnerKind,
+    SandboxKind,
+    WorkspaceContext,
+    WorkspaceMode,
+)
+from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
+from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+from forgecruise.hosts.bitbucket import BitbucketAdapter
+from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubCLIAdapter
+from forgecruise.hosts.gitlab import GitLabAdapter
+from forgecruise.hosts.local import LocalGitAdapter
+from forgecruise.models import ReasoningEffort
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.repos import RepoManager
+from forgecruise.runners.antigravity import AntigravityRunner
+from forgecruise.runners.codex import CodexRunner
+from forgecruise.runners.mock import MockRunner
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox
+
+
+def build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | None:
+    """Construct a `GitHubAppTokenProvider` when GitHub App credentials are configured."""
+    if cfg.host == HostKind.GITHUB and cfg.github_app is not None:
+        return GitHubAppTokenProvider(cfg.github_app)
+    return None
+
+
+def build_sandbox(
+    ctx: WorkspaceContext,
+    *,
+    author_name: str | None = None,
+    author_email: str | None = None,
+    repo_locks: GitRepoLocks | None = None,
+    verify_semaphore: threading.Semaphore | None = None,
+) -> WorkspaceSandbox:
+    """Construct configured `WorkspaceSandbox` (`git` or `orca`) with locks & semaphores."""
+    cfg = ctx.config
+    resolved_author_name = (
+        author_name
+        or (cfg.github_app.bot_name if cfg.github_app else None)
+        or (cfg.host_auth.bot_name if cfg.host_auth and cfg.host_auth.bot_name else None)
+        or "ForgeCruise Agent"
+    )
+    resolved_author_email = (
+        author_email
+        or (cfg.github_app.bot_email if cfg.github_app else None)
+        or (cfg.host_auth.bot_email if cfg.host_auth and cfg.host_auth.bot_email else None)
+        or "agent@forgecruise.local"
+    )
+    if cfg.sandbox == SandboxKind.ORCA:
+        orca_sandbox = OrcaWorktreeSandbox(
+            ctx.target_repo,
+            protected_paths=cfg.protected_paths,
+            orca_config=cfg.orca,
+            worktrees_root=ctx.worktrees_dir,
+            state_dir=ctx.state_dir,
+            project_id=ctx.project_id,
+            include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+            prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+            author_name=resolved_author_name,
+            author_email=resolved_author_email,
+        )
+        if repo_locks is not None:
+            orca_sandbox.repo_locks = repo_locks
+        if verify_semaphore is not None:
+            orca_sandbox.verify_semaphore = verify_semaphore
+        return orca_sandbox
+
+    return GitWorktreeSandbox(
+        ctx.target_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=ctx.worktrees_dir,
+        state_dir=ctx.state_dir,
+        project_id=ctx.project_id,
+        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        author_name=resolved_author_name,
+        author_email=resolved_author_email,
+        repo_locks=repo_locks,
+        verify_semaphore=verify_semaphore,
+    )
+
+
+def build_runner(
+    runner_kind: RunnerKind,
+    *,
+    model: str | None = None,
+    effort: ReasoningEffort | None = None,
+    coding_timeout_sec: int | None = None,
+    review_timeout_sec: int | None = None,
+    orca_config: OrcaConfig | None = None,
+    sandbox: WorkspaceSandbox | None = None,
+) -> AgentRunner:
+    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`."""
+    if runner_kind == RunnerKind.ORCA:
+        effective_orca = orca_config or OrcaConfig()
+        updates: dict[str, object] = {}
+        if model and not effective_orca.coding_model:
+            updates["coding_model"] = model
+        if effort is not None and not effective_orca.coding_effort:
+            updates["coding_effort"] = effort.value
+        if updates:
+            effective_orca = effective_orca.model_copy(update=updates)
+        return OrcaAgentRunner(
+            orca_config=effective_orca,
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+            sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
+        )
+    if runner_kind == RunnerKind.ANTIGRAVITY:
+        return AntigravityRunner(
+            model=model,
+            effort=effort,
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+        )
+    if runner_kind == RunnerKind.CODEX:
+        return CodexRunner(
+            model=model,
+            effort=effort,
+            coding_timeout_sec=coding_timeout_sec,
+            review_timeout_sec=review_timeout_sec,
+        )
+    return MockRunner()
+
+
+def build_host(
+    ctx: WorkspaceContext,
+    store: RuntimeStore,
+    *,
+    token_provider: GitHubAppTokenProvider | None = None,
+    repo_locks: GitRepoLocks | None = None,
+) -> GitHostAdapter:
+    """Construct the configured `GitHostAdapter` (`local`, `github`, `gitlab`, `bitbucket`)."""
+    cfg = ctx.config
+    if cfg.host == HostKind.GITHUB:
+        resolved_provider = (
+            token_provider if token_provider is not None else build_github_token_provider(cfg)
+        )
+        return GitHubCLIAdapter(
+            ctx.target_repo,
+            token_provider=resolved_provider,
+            repo_locks=repo_locks,
+        )
+    if cfg.host == HostKind.GITLAB:
+        return GitLabAdapter(
+            ctx.target_repo,
+            host_auth=cfg.host_auth,
+            repo_url=cfg.repo_url,
+        )
+    if cfg.host == HostKind.BITBUCKET:
+        return BitbucketAdapter(
+            ctx.target_repo,
+            host_auth=cfg.host_auth,
+            repo_url=cfg.repo_url,
+        )
+    if cfg.host == HostKind.LOCAL:
+        return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
+    raise GitHostError(
+        f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
+    )
+
+
+def _build_stage_runner(
+    *,
+    stage_kind: RunnerKind | None,
+    base_kind: RunnerKind,
+    stage_model: str | None,
+    stage_effort: ReasoningEffort | None,
+    base_model: str | None,
+    base_effort: ReasoningEffort | None,
+    cfg: ProjectConfig,
+    sandbox: WorkspaceSandbox,
+    allow_orca_fallback: bool,
+) -> AgentRunner | None:
+    if stage_kind is not None:
+        same_kind = stage_kind == base_kind
+        return build_runner(
+            stage_kind,
+            model=stage_model or (base_model if same_kind else None),
+            effort=stage_effort or (base_effort if same_kind else None),
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+    model_differs = bool(stage_model and stage_model != base_model)
+    effort_differs = stage_effort is not None and stage_effort != base_effort
+    if (model_differs or effort_differs) and (allow_orca_fallback or base_kind != RunnerKind.ORCA):
+        return build_runner(
+            base_kind,
+            model=stage_model or base_model,
+            effort=stage_effort if stage_effort is not None else base_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+    return None
+
+
+def build_engine(
+    ctx: WorkspaceContext,
+    spec_store: FilesystemSpecStore | None = None,
+    lesson_store: FilesystemLessonStore | None = None,
+    store: RuntimeStore | None = None,
+    *,
+    ensure_repo: bool = False,
+    repo_locks: GitRepoLocks | None = None,
+    verify_semaphore: threading.Semaphore | None = None,
+    agent_call_semaphore: threading.Semaphore | None = None,
+) -> WorkflowEngine:
+    """Single composition root wiring locks, semaphores, runners, host, and `WorkflowEngine`."""
+    if store is None:
+        raise ValueError("RuntimeStore `store` is required to construct WorkflowEngine")
+    cfg = ctx.config
+    resolved_spec_store = spec_store or FilesystemSpecStore(
+        ctx.specs_root, repo_root=ctx.control_root
+    )
+    resolved_lesson_store = lesson_store or FilesystemLessonStore(ctx.lessons_dir)
+    token_provider = build_github_token_provider(cfg)
+    resolved_locks = repo_locks if repo_locks is not None else GitRepoLocks()
+    resolved_verify_sem = (
+        verify_semaphore
+        if verify_semaphore is not None
+        else (
+            threading.Semaphore(cfg.max_concurrent_verify)
+            if cfg.max_concurrent_verify is not None
+            else None
+        )
+    )
+    resolved_agent_sem = (
+        agent_call_semaphore
+        if agent_call_semaphore is not None
+        else (
+            threading.Semaphore(cfg.max_concurrent_agent_calls)
+            if cfg.max_concurrent_agent_calls is not None
+            else None
+        )
+    )
+
+    if ensure_repo and ctx.is_managed_checkout:
+        RepoManager(
+            token_provider=token_provider,
+            host_auth=cfg.host_auth,
+            repo_locks=resolved_locks,
+        ).ensure_ready(ctx, fetch=True, run_setup=False, run_setup_on_clone=True)
+
+    sandbox = build_sandbox(ctx, repo_locks=resolved_locks, verify_semaphore=resolved_verify_sem)
+    runner = build_runner(
+        cfg.runner,
+        model=cfg.coding_model,
+        effort=cfg.coding_effort,
+        coding_timeout_sec=cfg.coding_timeout_sec,
+        review_timeout_sec=cfg.review_timeout_sec,
+        orca_config=cfg.orca,
+        sandbox=sandbox,
+    )
+    review_runner = _build_stage_runner(
+        stage_kind=cfg.review_runner,
+        base_kind=cfg.runner,
+        stage_model=cfg.review_model,
+        stage_effort=cfg.review_effort,
+        base_model=cfg.coding_model,
+        base_effort=cfg.coding_effort,
+        cfg=cfg,
+        sandbox=sandbox,
+        allow_orca_fallback=False,
+    )
+    converge_runner = _build_stage_runner(
+        stage_kind=cfg.converge_runner,
+        base_kind=cfg.runner,
+        stage_model=cfg.converge_model,
+        stage_effort=cfg.converge_effort,
+        base_model=cfg.coding_model,
+        base_effort=cfg.coding_effort,
+        cfg=cfg,
+        sandbox=sandbox,
+        allow_orca_fallback=True,
+    )
+    review_policy = cfg.review_policy
+    base_review_kind = cfg.review_runner or cfg.runner
+    skeptic_verifier_runner = _build_stage_runner(
+        stage_kind=review_policy.skeptic_verifier_runner,
+        base_kind=base_review_kind,
+        stage_model=review_policy.skeptic_verifier_model,
+        stage_effort=review_policy.skeptic_verifier_effort,
+        base_model=cfg.review_model
+        or (cfg.coding_model if base_review_kind == cfg.runner else None),
+        base_effort=(
+            cfg.review_effort or (cfg.coding_effort if base_review_kind == cfg.runner else None)
+        ),
+        cfg=cfg,
+        sandbox=sandbox,
+        allow_orca_fallback=False,
+    )
+
+    handoff_channel: GitStateChannel | None = None
+    control_plane_syncer: ControlPlaneSyncer | None = None
+    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+        handoff_channel = GitStateChannel(
+            ctx.workspace_root,
+            handoff_branch=cfg.handoff_branch,
+            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+        )
+        control_plane_syncer = ControlPlaneSyncer(ctx.workspace_root, specs_root=ctx.specs_root)
+
+    host = build_host(ctx, store, token_provider=token_provider, repo_locks=resolved_locks)
+    injector = LessonInjector(resolved_lesson_store)
+    return WorkflowEngine(
+        repo_root=ctx.target_repo,
+        config=cfg,
+        spec_store=resolved_spec_store,
+        store=store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        lesson_provider=injector.select_for_coding,
+        cli_project_flag=ctx.cli_project_flag,
+        skeptic_verifier_runner=skeptic_verifier_runner,
+        review_runner=review_runner,
+        converge_runner=converge_runner,
+        handoff_channel=handoff_channel,
+        control_plane_syncer=control_plane_syncer,
+        project_id=ctx.project_id or cfg.project_name,
+        repo_locks=resolved_locks,
+        agent_call_semaphore=resolved_agent_sem,
+    )
+
+
+class EngineFactory:
+    """Namespace facade exposing ForgeCruise DI builder functions."""
+
+    build_github_token_provider = staticmethod(build_github_token_provider)
+    build_sandbox = staticmethod(build_sandbox)
+    build_runner = staticmethod(build_runner)
+    build_host = staticmethod(build_host)
+    build_engine = staticmethod(build_engine)

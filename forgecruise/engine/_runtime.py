@@ -1,0 +1,442 @@
+"""Shared `EngineRuntime` providing host, profile, step, handoff, ADE, and pause helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import subprocess
+import threading
+from pathlib import Path
+
+from forgecruise.config import HandoffMode, ProjectConfig
+from forgecruise.engine._git_ops import TargetGitOps
+from forgecruise.engine._helpers import (
+    LessonProvider,
+    _excerpt,
+    _step_id,
+    build_handoff_envelope,
+    fetch_remote_ci_log,
+    is_pr_ready_to_merge,
+    resolve_coding_model_effort,
+    resolve_merge_strategy,
+    resolve_review_model_effort,
+    resolve_review_profile,
+    resolve_verify_cmd,
+    safe_attach_worktree_reference,
+    safe_get_pull_request,
+    safe_get_worktree_metadata,
+    safe_post_comment,
+    safe_report_worktree_status,
+)
+from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
+from forgecruise.models import (
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
+    MergeStrategy,
+    NeedsHumanGate,
+    PullRequestInfo,
+    ReasoningEffort,
+    RunPhase,
+    RunRecord,
+    SpecContract,
+    SpecStatus,
+    StepKind,
+    StepStatus,
+    TimelineStep,
+    utc_now_iso,
+)
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.review import ReviewOrchestrator
+from forgecruise.specs import FilesystemSpecStore
+from forgecruise.store import RuntimeStore
+from forgecruise.workspace import GitRepoLocks
+
+
+class EngineRuntime:
+    """Shared execution context providing safe Git, host, handoff, ADE, and SQLite helpers."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        config: ProjectConfig,
+        spec_store: FilesystemSpecStore,
+        store: RuntimeStore,
+        sandbox: WorkspaceSandbox,
+        runner: AgentRunner,
+        review_runner: AgentRunner,
+        converge_runner: AgentRunner,
+        converge_review_runner: AgentRunner,
+        skeptic_verifier_runner: AgentRunner | None,
+        review_orchestrator: ReviewOrchestrator,
+        host: GitHostAdapter,
+        lesson_provider: LessonProvider,
+        handoff_channel: GitStateChannel | None,
+        control_plane_syncer: ControlPlaneSyncer | None,
+        project_id: str,
+        cli_flag: str,
+        repo_locks: GitRepoLocks,
+        agent_call_semaphore: threading.Semaphore | None,
+    ) -> None:
+        self.repo_root, self.config = repo_root, config
+        self.spec_store, self.store, self.sandbox = spec_store, store, sandbox
+        self.runner, self.review_runner = runner, review_runner
+        self.converge_runner, self.converge_review_runner = converge_runner, converge_review_runner
+        self.skeptic_verifier_runner = skeptic_verifier_runner
+        self.review_orchestrator, self.host = review_orchestrator, host
+        self.lesson_provider = lesson_provider
+        self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
+        self.project_id, self.cli_flag = project_id, cli_flag
+        self.repo_locks, self.agent_call_semaphore = repo_locks, agent_call_semaphore
+        self.git_ops = TargetGitOps(
+            repo_root=repo_root, sandbox=sandbox, host=host, repo_locks=repo_locks
+        )
+
+    def sync_specs(self) -> list[SpecContract]:
+        with self.spec_store.locked():
+            specs = self.spec_store.list_specs(include_archived=True)
+            self.store.sync_specs(specs)
+            return specs
+
+    def sync_control_plane(self) -> None:
+        if self.control_plane_syncer is not None:
+            self.control_plane_syncer.sync_specs_branch()
+        if self.handoff_enabled():
+            assert self.handoff_channel is not None
+            self.handoff_channel.pull()
+
+    def handoff_enabled(self) -> bool:
+        return (
+            self.config.handoff_mode == HandoffMode.GIT_STATE and self.handoff_channel is not None
+        )
+
+    def channel_project_id(self) -> str | None:
+        if self.handoff_channel is not None and self.handoff_channel.single_repo:
+            return None
+        return self.project_id
+
+    def read_handoff_envelopes(self, *, pull_first: bool = False) -> dict[str, HandoffEnvelope]:
+        if not self.handoff_enabled():
+            return {}
+        assert self.handoff_channel is not None
+        try:
+            envs = self.handoff_channel.list_envelopes(
+                project_id=self.channel_project_id(), pull_first=pull_first
+            )
+        except HandoffError:
+            return {}
+        return {item.spec_id.upper(): item for item in envs}
+
+    @staticmethod
+    def are_dependencies_merged(spec: SpecContract, specs_by_id: dict[str, SpecContract]) -> bool:
+        return all(
+            dep in specs_by_id and specs_by_id[dep].status == SpecStatus.MERGED
+            for dep in spec.depends_on
+        )
+
+    def run_target_git(
+        self, args: list[str], *, cwd: Path | None = None, check: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        return self.git_ops.run_git(args, cwd=cwd, check=check)
+
+    def has_target_origin(self) -> bool:
+        return self.git_ops.has_origin()
+
+    def fetch_target_origin(self) -> None:
+        self.git_ops.fetch_origin()
+
+    def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
+        self.git_ops.sync_local_target_branch_from_origin(target_branch)
+
+    def push_target_branch_to_origin(
+        self, cwd: Path, branch_name: str, *, force: bool = False
+    ) -> None:
+        self.git_ops.push_branch_to_origin(cwd, branch_name, force=force)
+
+    def resolve_target_branch_sha(self, target_branch: str) -> str:
+        return self.git_ops.resolve_target_branch_sha(target_branch)
+
+    def resolve_live_pr_head_sha(self, branch_name: str, pr: PullRequestInfo) -> str | None:
+        return self.git_ops.resolve_live_pr_head_sha(branch_name, pr)
+
+    def safe_get_pull_request(
+        self,
+        *,
+        branch_name: str,
+        pr_number: int | None = None,
+        spec_id: str | None = None,
+        run_id: str | None = None,
+    ) -> PullRequestInfo | None:
+        return safe_get_pull_request(
+            self.host,
+            self.store,
+            branch_name=branch_name,
+            pr_number=pr_number,
+            spec_id=spec_id,
+            run_id=run_id,
+        )
+
+    def safe_post_comment(
+        self, *, pr_number: int, body: str, spec_id: str | None = None, run_id: str | None = None
+    ) -> None:
+        safe_post_comment(
+            self.host, self.store, pr_number=pr_number, body=body, spec_id=spec_id, run_id=run_id
+        )
+
+    def fetch_remote_ci_log(self, pr: PullRequestInfo, *, fallback_head_sha: str) -> str:
+        return fetch_remote_ci_log(self.host, pr, fallback_head_sha=fallback_head_sha)
+
+    def is_pr_ready_to_merge(self, target_branch: str, pr: PullRequestInfo) -> bool:
+        return is_pr_ready_to_merge(self.config, target_branch, pr)
+
+    def resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
+        return resolve_merge_strategy(self.config, spec)
+
+    def resolve_verify_cmd(self, spec: SpecContract, *, stage: str) -> str:
+        return resolve_verify_cmd(self.config, spec, stage=stage)
+
+    def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
+        return self.resolve_verify_cmd(spec, stage=stage)
+
+    def resolve_coding_model_effort(
+        self, spec: SpecContract, *, stage: str
+    ) -> tuple[str | None, ReasoningEffort | None]:
+        return resolve_coding_model_effort(self.config, spec, stage=stage)
+
+    def resolve_review_model_effort(
+        self, spec: SpecContract | None, *, stage: str
+    ) -> tuple[str | None, ReasoningEffort | None]:
+        return resolve_review_model_effort(self.config, spec, stage=stage)
+
+    def resolve_review_profile(self, *, stage: str, spec: SpecContract | None = None) -> str:
+        return resolve_review_profile(self.config, stage=stage, spec=spec)
+
+    def safe_get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        return safe_get_worktree_metadata(self.sandbox, worktree_path)
+
+    def safe_report_worktree_status(
+        self,
+        worktree_path: Path | str | None,
+        *,
+        status: str,
+        comment: str = "",
+        needs_attention: bool = False,
+    ) -> None:
+        safe_report_worktree_status(
+            self.sandbox,
+            worktree_path,
+            status=status,
+            comment=comment,
+            needs_attention=needs_attention,
+        )
+
+    def safe_attach_worktree_reference(
+        self, worktree_path: Path | str | None, *, url: str | None, kind: str = "pull_request"
+    ) -> None:
+        safe_attach_worktree_reference(self.sandbox, worktree_path, url=url, kind=kind)
+
+    def publish_handoff_state(
+        self,
+        *,
+        spec: SpecContract,
+        run: RunRecord,
+        stage: HandoffStage,
+        state: HandoffState,
+        gate: NeedsHumanGate | None = None,
+        reason: str = "",
+        error_excerpt: str = "",
+    ) -> None:
+        if not self.handoff_enabled():
+            return
+        assert self.handoff_channel is not None
+        env = build_handoff_envelope(
+            project_id=self.project_id,
+            spec=spec,
+            run=run,
+            executor_host=self.config.resolved_host_id(),
+            stage=stage,
+            state=state,
+            gate=gate,
+            reason=reason,
+            error_excerpt=error_excerpt,
+        )
+        self.handoff_channel.publish_envelope(env)
+
+    def finalize_archived_spec(self, spec_id: str) -> None:
+        if self.handoff_enabled():
+            assert self.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                self.handoff_channel.clear_envelope(self.channel_project_id(), spec_id)
+        if self.control_plane_syncer is not None:
+            with contextlib.suppress(HandoffError):
+                self.control_plane_syncer.commit_and_push_archive(
+                    spec_id, specs_root=self.spec_store.specs_root
+                )
+
+    def set_run_phase(self, run: RunRecord, phase: RunPhase) -> RunRecord:
+        updated = self.store.update_run(run.model_copy(update={"phase": phase}))
+        self.store.append_event(
+            "run.phase_changed",
+            f"Run {run.id} ({run.spec_id}) entered phase {phase.value}.",
+            spec_id=run.spec_id,
+            run_id=run.id,
+            payload={"phase": phase.value},
+        )
+        return updated
+
+    def record_step(
+        self,
+        run_id: str,
+        round_num: int,
+        kind: StepKind,
+        status: StepStatus,
+        summary: str,
+        *,
+        duration_ms: int = 0,
+        output_excerpt: str = "",
+        diff_excerpt: str = "",
+        lessons_injected: list[str] | None = None,
+        finished: bool = True,
+    ) -> TimelineStep:
+        now = utc_now_iso()
+        return self.store.add_step(
+            TimelineStep(
+                id=_step_id(),
+                run_id=run_id,
+                round_num=round_num,
+                kind=kind,
+                status=status,
+                summary=summary,
+                duration_ms=duration_ms,
+                output_excerpt=output_excerpt,
+                diff_excerpt=diff_excerpt,
+                lessons_injected=list(lessons_injected or []),
+                started_at=now,
+                finished_at=now if finished else None,
+            )
+        )
+
+    def finish_step(
+        self,
+        step: TimelineStep,
+        status: StepStatus,
+        summary: str,
+        *,
+        duration_ms: int | None = None,
+        output_excerpt: str | None = None,
+        lessons_injected: list[str] | None = None,
+    ) -> TimelineStep:
+        updates: dict[str, object] = {
+            "status": status,
+            "summary": summary,
+            "finished_at": utc_now_iso(),
+        }
+        for key, val in (
+            ("duration_ms", duration_ms),
+            ("output_excerpt", output_excerpt),
+            ("lessons_injected", lessons_injected),
+        ):
+            if val is not None:
+                updates[key] = val
+        return self.store.update_step(step.model_copy(update=updates))
+
+    def pause_needs_human(
+        self,
+        *,
+        spec: SpecContract,
+        run: RunRecord,
+        gate: NeedsHumanGate,
+        reason: str,
+        suggested_cli: str,
+        handoff_stage: HandoffStage | None = None,
+        error_excerpt: str = "",
+    ) -> RunRecord:
+        paused = self.store.update_run(
+            run.model_copy(
+                update={
+                    "phase": RunPhase.NEEDS_HUMAN,
+                    "needs_human_gate": gate,
+                    "status_reason": reason,
+                    "suggested_cli": suggested_cli,
+                    "had_human_intervention": True,
+                }
+            )
+        )
+        self.safe_report_worktree_status(
+            paused.worktree_path, status="needs_human", comment=reason, needs_attention=True
+        )
+        if handoff_stage is not None and self.handoff_enabled():
+            with contextlib.suppress(HandoffError):
+                self.publish_handoff_state(
+                    spec=spec,
+                    run=paused,
+                    stage=handoff_stage,
+                    state=HandoffState.NEEDS_HUMAN,
+                    gate=gate,
+                    reason=reason,
+                    error_excerpt=error_excerpt or reason,
+                )
+        self.sync_specs()
+        self.store.append_event(
+            "run.needs_human",
+            reason,
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"gate": gate.value, "suggested_cli": suggested_cli},
+        )
+        return paused
+
+    def pause_cb(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        reason: str,
+        *,
+        handoff_stage: HandoffStage | None = None,
+        error_excerpt: str = "",
+    ) -> RunRecord:
+        return self.pause_needs_human(
+            spec=spec,
+            run=run,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason=reason,
+            suggested_cli=self.build_retry_cli(spec.id),
+            handoff_stage=handoff_stage,
+            error_excerpt=_excerpt(error_excerpt or reason),
+        )
+
+    def pause_path(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        reason: str,
+        *,
+        handoff_stage: HandoffStage | None = None,
+    ) -> RunRecord:
+        return self.pause_needs_human(
+            spec=spec,
+            run=run,
+            gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            reason=reason,
+            suggested_cli=self.build_retry_cli(spec.id),
+            handoff_stage=handoff_stage,
+            error_excerpt=reason,
+        )
+
+    def get_review_orchestrator(self, runner: AgentRunner | None = None) -> ReviewOrchestrator:
+        if runner is None or runner is self.review_orchestrator.runner:
+            return self.review_orchestrator
+        return ReviewOrchestrator(
+            sandbox=self.sandbox,
+            runner=runner,
+            skeptic_verifier_runner=self.skeptic_verifier_runner,
+            policy=self.config.review_policy,
+            review_timeout_sec=self.config.review_timeout_sec,
+            agent_call_semaphore=self.agent_call_semaphore,
+        )
+
+    def list_active_runs(self) -> list[RunRecord]:
+        return self.store.list_runs(phases=[phase for phase in RunPhase if phase.is_transient])
+
+    def build_retry_cli(self, spec_id: str) -> str:
+        return f"forgecruise run retry {spec_id}{self.cli_flag}"

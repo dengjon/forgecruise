@@ -1,0 +1,270 @@
+"""Startup crash recovery (`RunReconciler`) respecting SQLite leases and `fc/state` invariants."""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import UTC, datetime
+from pathlib import Path
+
+from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.handoff import HandoffError
+from forgecruise.models import (
+    HandoffStage,
+    HandoffState,
+    NeedsHumanGate,
+    PullRequestInfo,
+    PullRequestState,
+    RunPhase,
+    RunRecord,
+    RunStage,
+    SpecContract,
+    SpecStatus,
+    StepKind,
+    StepStatus,
+    utc_now_iso,
+)
+from forgecruise.projections import parse_iso_utc
+
+_PRE_PR_PHASES = frozenset(
+    {RunPhase.CODING, RunPhase.IN_REVIEW, RunPhase.VERIFYING, RunPhase.AUTO_FIXING}
+)
+_PROTECTED_HANDOFF_STATES = frozenset({HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED})
+
+
+class RunReconciler:
+    """Reconciles interrupted transient runs without killing live leased workers."""
+
+    def __init__(self, runtime: EngineRuntime) -> None:
+        self.runtime = runtime
+
+    @staticmethod
+    def _has_active_lease(run: RunRecord, *, now_dt: datetime) -> bool:
+        if run.lease_expires_at is None:
+            return False
+        expiry_dt = parse_iso_utc(run.lease_expires_at)
+        return expiry_dt is not None and expiry_dt > now_dt
+
+    def reconcile_interrupted_runs(self) -> list[RunRecord]:
+        """Reconcile expired/unleased transient runs left behind by an interrupted process."""
+        self.runtime.sync_specs()
+        now_dt = datetime.now(UTC)
+        interrupted = [
+            run
+            for run in self.runtime.list_active_runs()
+            if not self._has_active_lease(run, now_dt=now_dt)
+        ]
+        recovered: list[RunRecord] = []
+
+        for run in interrupted:
+            existing_spec: SpecContract | None = None
+            with contextlib.suppress(Exception):
+                existing_spec = self.runtime.spec_store.get_spec(run.spec_id)
+
+            is_pre_pr_promo = (
+                run.pr_number is None and existing_spec is not None and existing_spec.is_promotion
+            )
+            pr: PullRequestInfo | None = None
+            if not is_pre_pr_promo:
+                pr = self.runtime.safe_get_pull_request(
+                    branch_name=run.branch_name,
+                    pr_number=run.pr_number,
+                    spec_id=run.spec_id,
+                    run_id=run.id,
+                )
+
+            if pr is not None and pr.state == PullRequestState.MERGED:
+                recovered.append(self._recover_external_merge(run, existing_spec, pr))
+            elif run.pr_number is None and (
+                run.phase in _PRE_PR_PHASES
+                or (existing_spec is not None and existing_spec.is_promotion)
+            ):
+                recovered.append(self._recover_pre_pr_crash(run, existing_spec))
+            else:
+                recovered.append(self._recover_mid_pr_crash(run, existing_spec))
+
+        if recovered:
+            self.runtime.sync_specs()
+        return recovered
+
+    def _recover_external_merge(
+        self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
+    ) -> RunRecord:
+        now = utc_now_iso()
+        merge_sha = pr.head_sha or run.head_sha or "merged"
+        if run.worktree_path:
+            self.runtime.safe_report_worktree_status(
+                run.worktree_path,
+                status="completed",
+                comment="Recovered already-merged PR on startup.",
+            )
+            self.runtime.sandbox.cleanup_worktree(Path(run.worktree_path))
+
+        updated = self.runtime.store.update_run(
+            run.model_copy(
+                update={
+                    "phase": RunPhase.MERGED,
+                    "pr_approved": True,
+                    "merge_sha": merge_sha,
+                    "needs_human_gate": None,
+                    "status_reason": "Recovered already-merged PR on startup.",
+                    "suggested_cli": None,
+                    "finished_at": now,
+                }
+            )
+        )
+        self.runtime.record_step(
+            run.id,
+            run.autofix_round,
+            StepKind.RECOVERY,
+            StepStatus.PASSED,
+            "Reconciled interrupted run: PR was already merged.",
+        )
+        if existing_spec is not None:
+            with contextlib.suppress(Exception):
+                self.runtime.spec_store.archive_spec(run.spec_id)
+        self.runtime.finalize_archived_spec(run.spec_id)
+        self.runtime.store.append_event(
+            "run.recovered",
+            f"Recovered merged run {run.id} for {run.spec_id}.",
+            spec_id=run.spec_id,
+            run_id=run.id,
+            payload={"outcome": "merged"},
+        )
+        return updated
+
+    def _recover_pre_pr_crash(
+        self, run: RunRecord, existing_spec: SpecContract | None
+    ) -> RunRecord:
+        if run.worktree_path:
+            self.runtime.sandbox.cleanup_worktree(Path(run.worktree_path))
+        else:
+            orphan = self.runtime.sandbox.worktree_path_for(run.spec_id)
+            if orphan.exists():
+                self.runtime.sandbox.cleanup_worktree(orphan)
+
+        updated = self.runtime.store.update_run(
+            run.model_copy(
+                update={
+                    "phase": RunPhase.ABORTED,
+                    "status_reason": "Interrupted before opening PR; reset to ready.",
+                    "finished_at": utc_now_iso(),
+                }
+            )
+        )
+        self.runtime.record_step(
+            run.id,
+            run.autofix_round,
+            StepKind.RECOVERY,
+            StepStatus.PASSED,
+            "Reset interrupted pre-PR run back to ready queue.",
+        )
+        if existing_spec is not None and existing_spec.status in {
+            SpecStatus.ACTIVE,
+            SpecStatus.NEEDS_HUMAN,
+        }:
+            self.runtime.spec_store.set_status(run.spec_id, SpecStatus.READY)
+        if self.runtime.handoff_enabled():
+            assert self.runtime.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                env = self.runtime.handoff_channel.get_envelope(
+                    self.runtime.channel_project_id(), run.spec_id, pull_first=True
+                )
+                if (
+                    env is not None
+                    and env.executor_host == self.runtime.config.resolved_host_id()
+                    and env.state not in _PROTECTED_HANDOFF_STATES
+                ):
+                    self.runtime.handoff_channel.clear_envelope(
+                        self.runtime.channel_project_id(), run.spec_id
+                    )
+        self.runtime.store.append_event(
+            "run.recovered",
+            f"Reset interrupted pre-PR run {run.id} ({run.spec_id}) to ready.",
+            spec_id=run.spec_id,
+            run_id=run.id,
+            payload={"outcome": "ready"},
+        )
+        return updated
+
+    def _recover_mid_pr_crash(
+        self, run: RunRecord, existing_spec: SpecContract | None
+    ) -> RunRecord:
+        reason = (
+            f"Process interrupted during {run.phase.value}; "
+            "reconciled to needs_human for explicit retry."
+        )
+        updated = self.runtime.store.update_run(
+            run.model_copy(
+                update={
+                    "phase": RunPhase.NEEDS_HUMAN,
+                    "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                    "status_reason": reason,
+                    "suggested_cli": self.runtime.build_retry_cli(run.spec_id),
+                    "had_human_intervention": True,
+                }
+            )
+        )
+        self.runtime.safe_report_worktree_status(
+            run.worktree_path, status="needs_human", comment=reason, needs_attention=True
+        )
+        if self.runtime.handoff_enabled():
+            assert self.runtime.handoff_channel is not None
+            with contextlib.suppress(HandoffError):
+                env = self.runtime.handoff_channel.get_envelope(
+                    self.runtime.channel_project_id(), run.spec_id, pull_first=True
+                )
+                if env is not None and env.state in _PROTECTED_HANDOFF_STATES:
+                    pass
+                elif env is None or env.executor_host == self.runtime.config.resolved_host_id():
+                    if run.stage == RunStage.CONVERGE or (
+                        existing_spec is not None and existing_spec.is_promotion
+                    ):
+                        stage = HandoffStage.CONVERGE
+                    elif run.stage == RunStage.DISPATCH:
+                        stage = HandoffStage.DISPATCH
+                    elif env is not None and env.stage in {
+                        HandoffStage.DISPATCH,
+                        HandoffStage.CONVERGE,
+                    }:
+                        stage = env.stage
+                    else:
+                        stage = (
+                            HandoffStage.CONVERGE
+                            if run.pr_number is not None
+                            else HandoffStage.DISPATCH
+                        )
+                    if existing_spec is not None:
+                        self.runtime.publish_handoff_state(
+                            spec=existing_spec,
+                            run=updated,
+                            stage=stage,
+                            state=HandoffState.NEEDS_HUMAN,
+                            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                            reason=reason,
+                            error_excerpt=reason,
+                        )
+                    elif env is not None:
+                        self.runtime.handoff_channel.publish_envelope(
+                            env.model_copy(
+                                update={
+                                    "stage": stage,
+                                    "state": HandoffState.NEEDS_HUMAN,
+                                    "gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                                    "reason": reason,
+                                    "error_excerpt": reason,
+                                    "updated_at": utc_now_iso(),
+                                }
+                            )
+                        )
+
+        self.runtime.record_step(
+            run.id, run.autofix_round, StepKind.RECOVERY, StepStatus.PASSED, reason
+        )
+        self.runtime.store.append_event(
+            "run.recovered",
+            reason,
+            spec_id=run.spec_id,
+            run_id=run.id,
+            payload={"outcome": "needs_human"},
+        )
+        return updated

@@ -139,9 +139,11 @@ def test_cli_json_end_to_end_contract(
     assert diag_res.exit_code == 0
     assert "telemetry" in json.loads(diag_res.stdout)
 
-    # 7. Create a second spec, abort it, and check exit code 1 on unknown spec
+    # 7. Create a second spec, mark ready, abort it, and check exit code 1 on unknown spec
     s2_res = cli_runner.invoke(app, ["spec", "new", "fix", "abort-me", *p_args, "--json"])
     s2_id = json.loads(s2_res.stdout)["id"]
+    s2_rdy = cli_runner.invoke(app, ["spec", "ready", s2_id, *p_args, "--json"])
+    assert s2_rdy.exit_code == 0
     abort_res = cli_runner.invoke(app, ["run", "abort", s2_id, *p_args, "--json"])
     assert abort_res.exit_code == 0
     assert json.loads(abort_res.stdout)["status"] == "closed"

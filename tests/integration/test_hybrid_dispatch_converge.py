@@ -34,7 +34,6 @@ from forgecruise.models import (
     RunStage,
     SpecKind,
     SpecStatus,
-    parse_pr_metadata_comment,
 )
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
@@ -366,15 +365,12 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert len(sandbox_a.attached_refs) >= 1
         assert sandbox_a.attached_refs[0][1] == dispatch_run.pr_url
 
-        # Embedded PullRequestMetadata comment was written to PR body
+        # Clean PR body without legacy HTML metadata comments (`fc/state` is single source of truth)
         pr_body = host_a.pr_store.get_local_pr_body(pr_number=dispatch_run.pr_number)
         assert pr_body is not None
-        parsed_meta = parse_pr_metadata_comment(pr_body)
-        assert parsed_meta is not None
-        assert parsed_meta.spec_id == spec.id
-        assert parsed_meta.dispatch_host == "laptop-a"
-        assert parsed_meta.dispatch_rounds == 1
-        assert parsed_meta.lessons_used == ["LES-001"]
+        assert spec.id in pr_body
+        assert "<!-- forgecruise:v1" not in pr_body
+        assert dispatch_run.phase == RunPhase.HANDED_OFF
 
         # fc/state envelope published to bare_specs
         env_after_a = channel_a.get_envelope(None, spec.id, pull_first=True)
@@ -993,14 +989,14 @@ def test_execute_spec_converge_claim_conflict_cleans_worktree_and_slot(
         slug="race-slot-one",
         title="Spec 1 hits concurrent converge claim",
         target_branch="main",
-        allowed_paths=["app/"],
+        allowed_paths=["app/spec_one.py"],
     )
     spec_2 = spec_store_a.create_spec(
         kind=SpecKind.FIX,
         slug="race-slot-two",
         title="Spec 2 verifies concurrency slot is not leaked",
         target_branch="main",
-        allowed_paths=["app/"],
+        allowed_paths=["app/spec_two.py"],
     )
     spec_store_a.mark_ready(spec_1.id)
     spec_store_a.mark_ready(spec_2.id)
@@ -1047,16 +1043,15 @@ def test_execute_spec_converge_claim_conflict_cleans_worktree_and_slot(
             handoff_channel=channel_a,
         )
 
-        # Tick 1: Spec 1 dispatches, then concurrent worker claims converge -> ClaimConflictError
+        # Tick 1: Spec 1 hits concurrent claim conflict -> ClaimConflictError -> aborted cleanly
         runs_1 = engine_a.tick(spec_id=spec_1.id, worker_role=WorkerRole.ALL)
         assert runs_1 == []
 
         run_1 = store_a.get_latest_run_for_spec(spec_1.id)
         assert run_1 is not None
-        assert run_1.stage == RunStage.DISPATCH
+        assert run_1.phase == RunPhase.ABORTED
         assert run_1.finished_at is not None
-        assert run_1.worktree_path is not None
-        assert not Path(run_1.worktree_path).exists()
+        assert not engine_a.sandbox.worktree_path_for(spec_1.id).exists()
 
         # Pending work does NOT re-queue Spec 1 while converge-worker-b owns CONVERGING
         pending = engine_a.inspect_pending_work(worker_role=WorkerRole.ALL)
