@@ -5,6 +5,14 @@ from forgecruise.harness.diagnostics import (
     cluster_failures,
     generate_suggestions,
 )
+from forgecruise.harness.evidence import (
+    build_evidence_brief,
+    classify_path_layer,
+    enrich_diff_stats,
+    extract_failure_highlights,
+    parse_unified_diff_stats,
+    smart_excerpt,
+)
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector, LessonNotFoundError
 from forgecruise.harness.telemetry import compute_percentiles, compute_telemetry
 
@@ -12,9 +20,15 @@ __all__ = [
     "FilesystemLessonStore",
     "LessonInjector",
     "LessonNotFoundError",
+    "build_evidence_brief",
     "build_harness_snapshot",
+    "classify_path_layer",
     "cluster_failures",
     "compute_percentiles",
     "compute_telemetry",
+    "enrich_diff_stats",
+    "extract_failure_highlights",
     "generate_suggestions",
+    "parse_unified_diff_stats",
+    "smart_excerpt",
 ]

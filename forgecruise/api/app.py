@@ -36,11 +36,17 @@ from forgecruise.config import (
 from forgecruise.engine import WorkflowEngine
 from forgecruise.handoff import GitStateChannel, HandoffError
 from forgecruise.harness.diagnostics import build_harness_snapshot
+from forgecruise.harness.evidence import (
+    build_evidence_brief,
+    classify_path_layer,
+    enrich_diff_stats,
+)
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     FailureCluster,
+    FileDiffStat,
     FindingSeverity,
     HandoffEnvelope,
     HarnessSnapshot,
@@ -54,6 +60,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     RuntimeEvent,
+    SpecContract,
     SpecKind,
     SpecStatus,
     SpecView,
@@ -74,6 +81,47 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     project_name: str
+
+
+def _ensure_run_detail_evidence(
+    detail: RunDetail,
+    *,
+    spec_store: FilesystemSpecStore,
+    protected_paths: list[str],
+) -> RunDetail:
+    """Deterministically backfill `diff_stats` and `evidence_brief` for legacy Run rows."""
+    if detail.evidence_brief is not None and (detail.diff_stats or not detail.changed_files):
+        return detail
+
+    spec: SpecContract | None = None
+    try:
+        spec = spec_store.get_spec(detail.spec_id)
+    except SpecNotFoundError:
+        spec = None
+
+    diff_stats = list(detail.diff_stats)
+    if not diff_stats and detail.changed_files:
+        diff_stats = enrich_diff_stats(
+            [FileDiffStat(path=p, layer=classify_path_layer(p)) for p in detail.changed_files],
+            protected_paths=protected_paths,
+            allowed_paths=spec.allowed_paths if spec is not None else None,
+            authorized_protected_paths=(
+                spec.authorized_protected_paths if spec is not None else None
+            ),
+        )
+
+    brief = detail.evidence_brief
+    if brief is None:
+        brief = build_evidence_brief(
+            spec=spec,
+            run=detail,
+            steps=detail.steps,
+            findings=detail.findings,
+            diff_stats=diff_stats,
+            protected_paths=protected_paths,
+        )
+
+    return detail.model_copy(update={"diff_stats": diff_stats, "evidence_brief": brief})
 
 
 def _default_web_dist() -> Path:
@@ -720,7 +768,13 @@ def create_workspace_app(
             with _open_project_store(ctx) as store:
                 detail = store.get_run_detail(run_id)
             if detail is not None:
-                return detail.model_copy(update={"project_id": ctx.project_id})
+                spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+                enriched = _ensure_run_detail_evidence(
+                    detail,
+                    spec_store=spec_store,
+                    protected_paths=ctx.config.protected_paths,
+                )
+                return enriched.model_copy(update={"project_id": ctx.project_id})
         raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
 
     @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
@@ -1185,9 +1239,14 @@ def create_app(
         detail = runtime.get_run_detail(run_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
+        enriched = _ensure_run_detail_evidence(
+            detail,
+            spec_store=spec_store,
+            protected_paths=cfg.protected_paths,
+        )
         if ctx.project_id is not None:
-            return detail.model_copy(update={"project_id": ctx.project_id})
-        return detail
+            return enriched.model_copy(update={"project_id": ctx.project_id})
+        return enriched
 
     @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
     def get_harness(

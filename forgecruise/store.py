@@ -16,6 +16,8 @@ from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     DispatchMode,
+    EvidenceBrief,
+    FileDiffStat,
     FindingDisposition,
     FindingSeverity,
     HandoffEnvelope,
@@ -135,6 +137,8 @@ CREATE TABLE IF NOT EXISTS runs (
     coding_session_ref TEXT,
     lessons_used_json TEXT NOT NULL DEFAULT '[]',
     changed_files_json TEXT NOT NULL DEFAULT '[]',
+    diff_stats_json TEXT NOT NULL DEFAULT '[]',
+    evidence_brief_json TEXT,
     coding_ms INTEGER NOT NULL DEFAULT 0,
     review_ms INTEGER NOT NULL DEFAULT 0,
     autofix_ms INTEGER NOT NULL DEFAULT 0,
@@ -338,6 +342,12 @@ class RuntimeStore:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN ade_workspace_ref TEXT")
             if "coding_session_ref" not in existing_run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN coding_session_ref TEXT")
+            if "diff_stats_json" not in existing_run_cols:
+                self._conn.execute(
+                    "ALTER TABLE runs ADD COLUMN diff_stats_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "evidence_brief_json" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN evidence_brief_json TEXT")
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -1080,17 +1090,67 @@ class RuntimeStore:
             rows = self._conn.execute("SELECT * FROM review_findings ORDER BY rowid ASC").fetchall()
         return [self._row_to_finding(row) for row in rows]
 
+    def save_run_evidence(
+        self,
+        run_id: str,
+        *,
+        diff_stats: list[FileDiffStat] | None = None,
+        evidence_brief: EvidenceBrief | None = None,
+    ) -> None:
+        """Persist deterministic `diff_stats` and/or `evidence_brief` snapshots on a run."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if diff_stats is not None:
+            updates.append("diff_stats_json=?")
+            params.append(json.dumps([item.model_dump(mode="json") for item in diff_stats]))
+        if evidence_brief is not None:
+            updates.append("evidence_brief_json=?")
+            params.append(evidence_brief.model_dump_json())
+        if not updates:
+            return
+        updates.append("updated_at=?")
+        params.append(utc_now_iso())
+        params.append(run_id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"UPDATE runs SET {', '.join(updates)} WHERE id=?",
+                params,
+            )
+
     def get_run_detail(self, run_id: str) -> RunDetail | None:
-        """Load a `RunDetail` including all ordered steps and review findings."""
-        run = self.get_run(run_id)
-        if run is None:
+        """Load a `RunDetail` including ordered steps, findings, diff stats, and evidence brief."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
             return None
+        run = self._row_to_run(row)
         steps = self.list_steps(run_id)
         findings = self.list_findings(run_id)
+
+        raw_diff_stats = row["diff_stats_json"]
+        diff_stats: list[FileDiffStat] = []
+        if raw_diff_stats:
+            try:
+                parsed_stats = json.loads(raw_diff_stats)
+                if isinstance(parsed_stats, list):
+                    diff_stats = [FileDiffStat.model_validate(item) for item in parsed_stats]
+            except (json.JSONDecodeError, ValueError):
+                diff_stats = []
+
+        raw_brief = row["evidence_brief_json"]
+        evidence_brief: EvidenceBrief | None = None
+        if raw_brief:
+            try:
+                evidence_brief = EvidenceBrief.model_validate_json(raw_brief)
+            except ValueError:
+                evidence_brief = None
+
         return RunDetail(
             **run.model_dump(),
             steps=steps,
             findings=findings,
+            diff_stats=diff_stats,
+            evidence_brief=evidence_brief,
         )
 
     # ------------------------------------------------------------------

@@ -17,7 +17,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from forgecruise.config import worktrees_dir_path
-from forgecruise.models import CommandExecutionResult, PathBoundaryCheck, SpecContract
+from forgecruise.models import (
+    CommandExecutionResult,
+    FileDiffStat,
+    PathBoundaryCheck,
+    SpecContract,
+)
 
 SAFE_ENV_WHITELIST: frozenset[str] = frozenset(
     {
@@ -810,6 +815,101 @@ class GitWorktreeSandbox:
             if cleaned:
                 changed_files_set.add(cleaned)
         return diff_text, sorted(changed_files_set)
+
+    def get_diff_numstat(self, worktree_path: Path, base_sha: str) -> list[FileDiffStat]:
+        """Compute deterministic per-file diff statistics (including untracked files)."""
+        status_map: dict[str, str] = {}
+        name_status_proc = self._run_git(
+            ["diff", "--name-status", "-M", base_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if name_status_proc.returncode == 0:
+            for raw_line in name_status_proc.stdout.splitlines():
+                parts = raw_line.split("\t")
+                if len(parts) < 2:
+                    continue
+                code = parts[0].strip()
+                if code.startswith("R") and len(parts) >= 3:
+                    rel_path = parts[2].strip().replace("\\", "/")
+                    status_map[rel_path] = "renamed"
+                else:
+                    rel_path = parts[1].strip().replace("\\", "/")
+                    if code.startswith("A"):
+                        status_map[rel_path] = "added"
+                    elif code.startswith("D"):
+                        status_map[rel_path] = "deleted"
+                    else:
+                        status_map[rel_path] = "modified"
+
+        stats_by_path: dict[str, FileDiffStat] = {}
+        numstat_proc = self._run_git(
+            ["diff", "--numstat", "-M", base_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if numstat_proc.returncode == 0:
+            for raw_line in numstat_proc.stdout.splitlines():
+                parts = raw_line.split("\t")
+                if len(parts) < 3:
+                    continue
+                add_raw, del_raw = parts[0].strip(), parts[1].strip()
+                raw_path = parts[2].strip()
+                if " => " in raw_path:
+                    # Handle git numstat rename notation e.g. a/{old => new}.py or old => new
+                    if "{" in raw_path and "}" in raw_path:
+                        prefix, rest = raw_path.split("{", 1)
+                        inner, suffix = rest.split("}", 1)
+                        new_part = inner.split(" => ", 1)[1]
+                        raw_path = f"{prefix}{new_part}{suffix}".replace("//", "/")
+                    else:
+                        raw_path = raw_path.split(" => ", 1)[1]
+                rel_path = raw_path.replace("\\", "/")
+                while rel_path.startswith("./"):
+                    rel_path = rel_path[2:]
+                if not rel_path:
+                    continue
+                additions = int(add_raw) if add_raw.isdigit() else 0
+                deletions = int(del_raw) if del_raw.isdigit() else 0
+                file_status = status_map.get(rel_path, "modified")
+                if file_status not in {"added", "modified", "deleted", "renamed"}:
+                    file_status = "modified"
+                stats_by_path[rel_path] = FileDiffStat(
+                    path=rel_path,
+                    additions=additions,
+                    deletions=deletions,
+                    status=file_status,  # type: ignore[arg-type]
+                )
+
+        untracked_proc = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=worktree_path,
+            check=False,
+        )
+        if untracked_proc.returncode == 0:
+            for raw_line in untracked_proc.stdout.splitlines():
+                rel_path = raw_line.strip().replace("\\", "/")
+                while rel_path.startswith("./"):
+                    rel_path = rel_path[2:]
+                if not rel_path or rel_path in stats_by_path:
+                    continue
+                target = worktree_path / rel_path
+                line_count = 0
+                if target.is_file() and not target.is_symlink():
+                    try:
+                        if target.stat().st_size <= 2 * 1024 * 1024:
+                            content = target.read_text(encoding="utf-8", errors="ignore")
+                            line_count = len(content.splitlines())
+                    except OSError:
+                        line_count = 0
+                stats_by_path[rel_path] = FileDiffStat(
+                    path=rel_path,
+                    additions=line_count,
+                    deletions=0,
+                    status="added",
+                )
+
+        return sorted(stats_by_path.values(), key=lambda item: item.path)
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""

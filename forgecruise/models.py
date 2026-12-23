@@ -650,11 +650,74 @@ class RunRecord(BaseModel):
     finished_at: str | None = None
 
 
+class FileDiffStat(BaseModel):
+    """Deterministic per-file diff statistics and architectural layer classification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    additions: int = Field(default=0, ge=0)
+    deletions: int = Field(default=0, ge=0)
+    status: Literal["added", "modified", "deleted", "renamed"] = "modified"
+    layer: str = "other"
+    is_protected: bool = False
+    outside_allowed: bool = False
+
+
+class RiskAuditItem(BaseModel):
+    """Explicit risk or downgraded-finding audit item surfaced without silencing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "downgraded_blocker",
+        "inconclusive_poc",
+        "path_violation",
+        "protected_path_touched",
+        "verify_failed",
+        "architecture_drift",
+        "high_blast_radius",
+    ]
+    severity: Literal["high", "medium", "low"]
+    title: str = Field(min_length=1)
+    detail: str = ""
+    file_path: str | None = None
+    finding_id: str | None = None
+    original_severity: FindingSeverity | None = None
+    disposition: FindingDisposition | None = None
+    poc_status: Literal["skipped", "confirmed", "refuted", "inconclusive"] | None = None
+
+
+class EvidenceBrief(BaseModel):
+    """Deterministic human-review decision brief derived by the control plane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    spec_id: str = Field(min_length=1)
+    spec_title: str = ""
+    spec_goal: str = ""
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    risk_level: Literal["low", "medium", "high"] = "low"
+    path_boundary_passed: bool | None = None
+    verify_passed: bool | None = None
+    verify_exit_code: int | None = None
+    verify_highlights: list[str] = Field(default_factory=list)
+    blocking_findings_count: int = Field(default=0, ge=0)
+    downgraded_blocking_count: int = Field(default=0, ge=0)
+    inconclusive_poc_count: int = Field(default=0, ge=0)
+    total_additions: int = Field(default=0, ge=0)
+    total_deletions: int = Field(default=0, ge=0)
+    changed_layers: list[str] = Field(default_factory=list)
+    risk_audit_items: list[RiskAuditItem] = Field(default_factory=list)
+
+
 class RunDetail(RunRecord):
-    """Full Run view including ordered timeline steps and review findings."""
+    """Full Run view including ordered timeline steps, review findings, and evidence brief."""
 
     steps: list[TimelineStep] = Field(default_factory=list)
     findings: list[ReviewFinding] = Field(default_factory=list)
+    diff_stats: list[FileDiffStat] = Field(default_factory=list)
+    evidence_brief: EvidenceBrief | None = None
 
 
 class RuntimeEvent(BaseModel):

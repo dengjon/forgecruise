@@ -174,6 +174,69 @@ export interface components {
          */
         DispatchMode: "local" | "shared" | "any";
         /**
+         * EvidenceBrief
+         * @description Deterministic human-review decision brief derived by the control plane.
+         */
+        EvidenceBrief: {
+            /** Acceptance Criteria */
+            acceptance_criteria?: string[];
+            /**
+             * Blocking Findings Count
+             * @default 0
+             */
+            blocking_findings_count: number;
+            /** Changed Layers */
+            changed_layers?: string[];
+            /**
+             * Downgraded Blocking Count
+             * @default 0
+             */
+            downgraded_blocking_count: number;
+            /**
+             * Inconclusive Poc Count
+             * @default 0
+             */
+            inconclusive_poc_count: number;
+            /** Path Boundary Passed */
+            path_boundary_passed?: boolean | null;
+            /** Risk Audit Items */
+            risk_audit_items?: components["schemas"]["RiskAuditItem"][];
+            /**
+             * Risk Level
+             * @default low
+             * @enum {string}
+             */
+            risk_level: "low" | "medium" | "high";
+            /**
+             * Spec Goal
+             * @default
+             */
+            spec_goal: string;
+            /** Spec Id */
+            spec_id: string;
+            /**
+             * Spec Title
+             * @default
+             */
+            spec_title: string;
+            /**
+             * Total Additions
+             * @default 0
+             */
+            total_additions: number;
+            /**
+             * Total Deletions
+             * @default 0
+             */
+            total_deletions: number;
+            /** Verify Exit Code */
+            verify_exit_code?: number | null;
+            /** Verify Highlights */
+            verify_highlights?: string[];
+            /** Verify Passed */
+            verify_passed?: boolean | null;
+        };
+        /**
          * FailureCluster
          * @description Cluster of recurring failures or bottlenecks identified by Harness diagnostics.
          */
@@ -193,6 +256,45 @@ export interface components {
              * @default
              */
             sample_title: string;
+        };
+        /**
+         * FileDiffStat
+         * @description Deterministic per-file diff statistics and architectural layer classification.
+         */
+        FileDiffStat: {
+            /**
+             * Additions
+             * @default 0
+             */
+            additions: number;
+            /**
+             * Deletions
+             * @default 0
+             */
+            deletions: number;
+            /**
+             * Is Protected
+             * @default false
+             */
+            is_protected: boolean;
+            /**
+             * Layer
+             * @default other
+             */
+            layer: string;
+            /**
+             * Outside Allowed
+             * @default false
+             */
+            outside_allowed: boolean;
+            /** Path */
+            path: string;
+            /**
+             * Status
+             * @default modified
+             * @enum {string}
+             */
+            status: "added" | "modified" | "deleted" | "renamed";
         };
         /**
          * FindingDisposition
@@ -513,8 +615,39 @@ export interface components {
             title: string;
         };
         /**
+         * RiskAuditItem
+         * @description Explicit risk or downgraded-finding audit item surfaced without silencing.
+         */
+        RiskAuditItem: {
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+            disposition?: components["schemas"]["FindingDisposition"] | null;
+            /** File Path */
+            file_path?: string | null;
+            /** Finding Id */
+            finding_id?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "downgraded_blocker" | "inconclusive_poc" | "path_violation" | "protected_path_touched" | "verify_failed" | "architecture_drift" | "high_blast_radius";
+            original_severity?: components["schemas"]["FindingSeverity"] | null;
+            /** Poc Status */
+            poc_status?: ("skipped" | "confirmed" | "refuted" | "inconclusive") | null;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "high" | "medium" | "low";
+            /** Title */
+            title: string;
+        };
+        /**
          * RunDetail
-         * @description Full Run view including ordered timeline steps and review findings.
+         * @description Full Run view including ordered timeline steps, review findings, and evidence brief.
          */
         RunDetail: {
             /** Ade Provider */
@@ -544,6 +677,9 @@ export interface components {
             coding_ms: number;
             /** Coding Session Ref */
             coding_session_ref?: string | null;
+            /** Diff Stats */
+            diff_stats?: components["schemas"]["FileDiffStat"][];
+            evidence_brief?: components["schemas"]["EvidenceBrief"] | null;
             /** Executor Host */
             executor_host?: string | null;
             /** Findings */

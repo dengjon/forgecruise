@@ -392,7 +392,7 @@
 
 | 状态 | 工作包 | 阶段 | 简要内容 | Commit SHA |
 | --- | --- | --- | --- | --- |
-| [ ] | `WP-1` | P0 | 智能头尾摘录、`FileDiffStat` 与 `EvidenceBrief` 持久化/回填 | — |
+| [x] | `WP-1` | P0 | 智能头尾摘录、`FileDiffStat` 与 `EvidenceBrief` 持久化/回填 | completed |
 | [ ] | `WP-2` | P0 | PR 决策简报升级、`RunsView` 拆分与风险不掩盖审计卡 | — |
 | [ ] | `WP-3` | P1 | 消除 `hosts/` 与 `runners/` 横向耦合，拆分 `config/` 与 `review/` | — |
 | [ ] | `WP-4` | P1 | 拆解 `WorkflowEngine`（5,711L → 6 个协作模块 + 兼容门面） | — |

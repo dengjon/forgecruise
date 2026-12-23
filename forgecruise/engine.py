@@ -31,6 +31,12 @@ from forgecruise.handoff import (
     _git_subprocess_env,
     _is_envelope_expired,
 )
+from forgecruise.harness.evidence import (
+    build_evidence_brief,
+    enrich_diff_stats,
+    parse_unified_diff_stats,
+    smart_excerpt,
+)
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
@@ -38,6 +44,8 @@ from forgecruise.models import (
     CodingRequest,
     CommandExecutionResult,
     DispatchMode,
+    EvidenceBrief,
+    FileDiffStat,
     FindingDisposition,
     HandoffEnvelope,
     HandoffStage,
@@ -123,10 +131,13 @@ def _step_id() -> str:
 
 
 def _excerpt(text: str, *, limit: int = 2400) -> str:
-    cleaned = text.strip()
-    if len(cleaned) <= limit:
-        return cleaned
-    return f"{cleaned[:limit]}\n... [truncated]"
+    if limit <= 0:
+        return ""
+    if limit == 2400:
+        return smart_excerpt(text, head_chars=600, tail_chars=1800)
+    head_chars = min(600, max(limit // 4, 1))
+    tail_chars = max(limit - head_chars, 0)
+    return smart_excerpt(text, head_chars=head_chars, tail_chars=tail_chars)
 
 
 _VERIFY_ISO_TS_RE = re.compile(
@@ -2071,6 +2082,11 @@ class WorkflowEngine:
                 run.model_copy(update={"changed_files": boundary.changed_files})
             )
             if not boundary.passed:
+                self._persist_run_evidence(
+                    spec,
+                    run,
+                    diff_stats=self._collect_diff_stats(worktree_path, base_sha, spec),
+                )
                 paused = self._pause_needs_human(
                     spec=spec,
                     run=run,
@@ -2091,6 +2107,13 @@ class WorkflowEngine:
             head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
             last_diff_text = self.sandbox.get_diff(worktree_path, base_sha)
             run = self.store.update_run(run.model_copy(update={"head_sha": head_sha}))
+            self._persist_run_evidence(
+                spec,
+                run,
+                diff_stats=self._collect_diff_stats(
+                    worktree_path, base_sha, spec, diff_text=last_diff_text
+                ),
+            )
 
             # 3. Epistemically Isolated Independent Review (ZERO lessons, ZERO session_ref)
             run = self._set_run_phase(run, RunPhase.IN_REVIEW)
@@ -2848,6 +2871,11 @@ class WorkflowEngine:
         run = self.store.update_run(
             run.model_copy(update={"changed_files": boundary.changed_files})
         )
+        self._persist_run_evidence(
+            spec,
+            run,
+            diff_stats=self._collect_diff_stats(worktree_path, base_sha, spec),
+        )
         if not boundary.passed:
             return self._pause_needs_human(
                 spec=spec,
@@ -3033,6 +3061,13 @@ class WorkflowEngine:
                 )
                 head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
                 diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+                self._persist_run_evidence(
+                    spec,
+                    run,
+                    diff_stats=self._collect_diff_stats(
+                        worktree_path, base_sha, spec, diff_text=diff_text
+                    ),
+                )
                 pr_meta = PullRequestMetadata(
                     spec_id=spec.id,
                     spec_sha=current_spec_sha,
@@ -5513,6 +5548,59 @@ class WorkflowEngine:
             stop_event=stop_event,
         )
 
+    def _collect_diff_stats(
+        self,
+        worktree_path: Path | None,
+        base_sha: str | None,
+        spec: SpecContract,
+        *,
+        diff_text: str = "",
+    ) -> list[FileDiffStat]:
+        raw_stats: list[FileDiffStat] = []
+        if worktree_path is not None and base_sha and worktree_path.exists():
+            numstat_fn = getattr(self.sandbox, "get_diff_numstat", None)
+            if callable(numstat_fn):
+                with contextlib.suppress(Exception):
+                    candidate = numstat_fn(worktree_path, base_sha)
+                    if isinstance(candidate, list):
+                        raw_stats = [item for item in candidate if isinstance(item, FileDiffStat)]
+        if not raw_stats and diff_text:
+            raw_stats = parse_unified_diff_stats(diff_text)
+        return enrich_diff_stats(
+            raw_stats,
+            protected_paths=self.config.protected_paths,
+            allowed_paths=spec.allowed_paths,
+            authorized_protected_paths=spec.authorized_protected_paths,
+        )
+
+    def _persist_run_evidence(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        *,
+        diff_stats: list[FileDiffStat] | None = None,
+    ) -> EvidenceBrief:
+        resolved_stats = diff_stats
+        if resolved_stats is None:
+            existing = self.store.get_run_detail(run.id)
+            resolved_stats = list(existing.diff_stats) if existing is not None else []
+        steps = self.store.list_steps(run.id)
+        findings = self.store.list_findings(run.id)
+        brief = build_evidence_brief(
+            spec=spec,
+            run=run,
+            steps=steps,
+            findings=findings,
+            diff_stats=resolved_stats,
+            protected_paths=self.config.protected_paths,
+        )
+        self.store.save_run_evidence(
+            run.id,
+            diff_stats=resolved_stats if diff_stats is not None else None,
+            evidence_brief=brief,
+        )
+        return brief
+
     def _pause_needs_human(
         self,
         *,
@@ -5534,6 +5622,7 @@ class WorkflowEngine:
                 }
             )
         )
+        self._persist_run_evidence(spec, paused)
         self._safe_report_worktree_status(
             paused.worktree_path,
             status="needs_human",
@@ -5602,6 +5691,7 @@ class WorkflowEngine:
                 }
             )
         )
+        self._persist_run_evidence(spec, finished)
         self.sync_specs()
         self.store.append_event(
             "run.merged",
@@ -5700,6 +5790,7 @@ class WorkflowEngine:
                     }
                 )
             )
+            self._persist_run_evidence(spec, finished)
             self.sync_specs()
             self.store.append_event(
                 "run.merged",
