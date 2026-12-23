@@ -184,18 +184,33 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
 
   const handleNavigate = useCallback(
     (view: ExplorerView, options?: OverviewNavigateOptions) => {
-      setUrlState((prev) => ({
-        ...prev,
-        view,
-        zoom: options?.zoom ?? prev.zoom,
-        tour: options?.tourId !== undefined ? options.tourId : prev.tour,
-        step: options?.tourId !== undefined ? "" : prev.step,
-        detail: options?.tourId !== undefined ? "" : prev.detail,
-        trace: options?.traceId !== undefined ? options.traceId : prev.trace,
-        cursor: options?.traceId !== undefined ? null : prev.cursor,
-        lab: options?.lab ?? prev.lab,
-        policy: options?.policy ?? prev.policy,
-      }));
+      setUrlState((prev) => {
+        const nextModule =
+          options?.module !== undefined ? options.module : prev.module;
+        const inferredRuntime =
+          options?.runtime ??
+          (options?.module
+            ? options.module.startsWith("web/")
+              ? "web"
+              : "python"
+            : prev.runtime);
+        return {
+          ...prev,
+          view,
+          zoom: options?.zoom ?? prev.zoom,
+          module: nextModule,
+          runtime: inferredRuntime,
+          focus: options?.focus ?? prev.focus,
+          loop: options?.loop !== undefined ? options.loop : prev.loop,
+          tour: options?.tourId !== undefined ? options.tourId : prev.tour,
+          step: options?.tourId !== undefined ? "" : prev.step,
+          detail: options?.tourId !== undefined ? "" : prev.detail,
+          trace: options?.traceId !== undefined ? options.traceId : prev.trace,
+          cursor: options?.traceId !== undefined ? null : prev.cursor,
+          lab: options?.lab ?? prev.lab,
+          policy: options?.policy ?? prev.policy,
+        };
+      });
     },
     [],
   );
@@ -232,6 +247,7 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
         ...prev,
         view: "architecture",
         zoom: "graph",
+        runtime: modulePath.startsWith("web/") ? "web" : "python",
         module: modulePath,
       }));
     },
@@ -259,10 +275,21 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
     if (nav.labSearchQuery !== undefined) {
       setLabSearchQuery(nav.labSearchQuery);
     }
-    setUrlState((prev) => ({
-      ...prev,
-      ...nav.urlPatch,
-    }));
+    setUrlState((prev) => {
+      const targetMod = nav.urlPatch.module;
+      const inferredRuntime =
+        nav.urlPatch.runtime ??
+        (targetMod
+          ? targetMod.startsWith("web/")
+            ? "web"
+            : "python"
+          : prev.runtime);
+      return {
+        ...prev,
+        ...nav.urlPatch,
+        runtime: inferredRuntime,
+      };
+    });
   }, []);
 
   return (
@@ -414,7 +441,12 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
         ) : data ? (
           <>
             {urlState.view === "overview" ? (
-              <OverviewView data={data} onNavigate={handleNavigate} />
+              <OverviewView
+                data={data}
+                activeLoop={urlState.loop}
+                onLoopChange={(loop) => updateUrl({ loop })}
+                onNavigate={handleNavigate}
+              />
             ) : null}
 
             {urlState.view === "architecture" ? (
@@ -424,11 +456,17 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
                 edges={data.edges}
                 tours={data.tours}
                 zoom={urlState.zoom}
+                runtime={urlState.runtime}
+                focusMode={urlState.focus}
+                activeLoop={urlState.loop}
                 selectedModulePath={urlState.module}
                 focusedSymbolName={focusedSymbolName}
                 theme={theme}
                 explorerMeta={explorerMeta}
                 onZoomChange={(zoom) => updateUrl({ zoom })}
+                onRuntimeChange={(runtime) => updateUrl({ runtime })}
+                onFocusModeChange={(focus) => updateUrl({ focus })}
+                onLoopChange={(loop) => updateUrl({ loop })}
                 onSelectModule={(modulePath) => {
                   setFocusedSymbolName("");
                   updateUrl({ module: modulePath });
@@ -449,6 +487,7 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
                 onSelectStep={handleSelectStep}
                 onSelectDetail={handleSelectDetail}
                 onJumpToModule={handleJumpToModule}
+                onJumpToTrace={handleSelectTrace}
                 onGoToArchitecture={() =>
                   handleNavigate("architecture", { zoom: "panorama" })
                 }

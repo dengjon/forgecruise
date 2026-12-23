@@ -1,4 +1,3 @@
-import dagre from "@dagrejs/dagre";
 import {
   Background,
   Controls,
@@ -8,6 +7,7 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
+  useReactFlow,
   type Edge,
   type Node,
   type NodeProps,
@@ -16,23 +16,24 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Box,
+  ChevronDown,
   ChevronRight,
   Code2,
-  Eye,
+  EyeOff,
   Filter,
+  Focus,
   GitBranch,
   Layers,
-  Lock,
+  LayoutGrid,
   Network,
   Route,
   Search,
-  ShieldAlert,
   ShieldCheck,
-  Terminal,
   X,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
 import { CodeSpotlight } from "../components/CodeSpotlight";
+import { SystemPanoramaCanvas } from "../components/SystemPanoramaCanvas";
 import type {
   DependencyEdge,
   DomainItem,
@@ -45,10 +46,36 @@ import type {
 } from "../types/explorer";
 import { basenameOf, getDomainStyle } from "../utils/domainStyles";
 import { renderInlineMarkdown } from "../utils/markdown";
-import type { ArchitectureZoom } from "../utils/urlState";
+import type {
+  ArchitectureFocusMode,
+  ArchitectureRuntime,
+  ArchitectureZoom,
+  PanoramaLoopId,
+} from "../utils/urlState";
 
 type NodeRelation = "default" | "selected" | "inbound" | "outbound" | "dimmed";
-type RuntimeFilter = "all" | "python" | "web";
+
+const BASE_NOISE_MODULES = new Set([
+  "forgecruise/models.py",
+  "forgecruise/config.py",
+  "forgecruise/ports.py",
+]);
+
+const BRIDGE_PYTHON_PATHS = new Set([
+  "forgecruise/api/app.py",
+  "forgecruise/models.py",
+  "forgecruise/store.py",
+  "forgecruise/harness/diagnostics.py",
+  "forgecruise/harness/telemetry.py",
+]);
+
+const BRIDGE_WEB_PATHS = new Set([
+  "web/src/api/client.ts",
+  "web/src/App.tsx",
+  "web/src/views/SpecsView.tsx",
+  "web/src/views/RunsView.tsx",
+  "web/src/views/HarnessView.tsx",
+]);
 
 interface ArchNodeData extends Record<string, unknown> {
   module: ModuleItem;
@@ -57,15 +84,88 @@ interface ArchNodeData extends Record<string, unknown> {
   domainOrder: number;
 }
 
-const NODE_WIDTH = 244;
+interface SwimlaneBandData extends Record<string, unknown> {
+  title: string;
+  subtitle: string;
+  count: number;
+  accentColor: string;
+  bgTint: string;
+  borderTint: string;
+  width: number;
+  height: number;
+}
+
+const NODE_WIDTH = 248;
 const NODE_HEIGHT = 86;
+const LANE_PADDING_X = 18;
+const LANE_HEADER_H = 54;
+const LANE_GAP_X = 44;
+const NODE_GAP_Y = 22;
+
+const DOMAIN_HEX_LIGHT: Record<string, string> = {
+  "domain-surface": "#2563eb",
+  "domain-control-plane": "#4f46e5",
+  "domain-sandbox-adapters": "#d97706",
+  "domain-review-isolation": "#e11d48",
+  "domain-observability-harness": "#059669",
+};
+
+const DOMAIN_HEX_DARK: Record<string, string> = {
+  "domain-surface": "#60a5fa",
+  "domain-control-plane": "#818cf8",
+  "domain-sandbox-adapters": "#fbbf24",
+  "domain-review-isolation": "#fb7185",
+  "domain-observability-harness": "#34d399",
+};
+
+const SwimlaneBandNode = memo(function SwimlaneBandNode({
+  data,
+}: NodeProps<Node<SwimlaneBandData>>) {
+  return (
+    <div
+      style={{
+        width: data.width,
+        height: data.height,
+        borderColor: data.borderTint,
+        backgroundColor: "var(--fc-surface)",
+      }}
+      className="pointer-events-none relative overflow-hidden rounded-xl border border-dashed opacity-90"
+    >
+      <div
+        style={{
+          backgroundColor: data.bgTint,
+          borderBottom: `1px solid ${data.borderTint}`,
+        }}
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5"
+      >
+        <div className="min-w-0">
+          <div
+            style={{ color: data.accentColor }}
+            className="truncate text-[11.5px] font-bold tracking-tight"
+          >
+            {data.title}
+          </div>
+          <div className="fc-mono truncate text-[9.5px] text-[var(--fc-text-muted)]">
+            {data.subtitle}
+          </div>
+        </div>
+        <span className="fc-pill fc-pill-neutral fc-mono shrink-0 px-1.5 py-0 text-[9.5px]">
+          {data.count}
+        </span>
+      </div>
+    </div>
+  );
+});
 
 const ModuleGraphNode = memo(function ModuleGraphNode({
   data,
 }: NodeProps<Node<ArchNodeData>>) {
   const { module, relation, maxLoc } = data;
   const domainStyle = getDomainStyle(module.domain);
-  const locPct = Math.max(8, Math.min(100, Math.round((module.loc / Math.max(1, maxLoc)) * 100)));
+  const locPct = Math.max(
+    8,
+    Math.min(100, Math.round((module.loc / Math.max(1, maxLoc)) * 100)),
+  );
   const isPython = module.language === "python";
   const dirLabel = module.path.includes("/")
     ? module.path.slice(0, module.path.lastIndexOf("/"))
@@ -98,7 +198,7 @@ const ModuleGraphNode = memo(function ModuleGraphNode({
         minHeight: NODE_HEIGHT,
         borderColor,
         boxShadow,
-        opacity: relation === "dimmed" ? 0.22 : 1,
+        opacity: relation === "dimmed" ? 0.28 : 1,
         backgroundColor: "var(--fc-surface)",
       }}
       className="relative overflow-hidden rounded-lg border px-3 py-2.5 text-left transition-all"
@@ -170,7 +270,9 @@ const ModuleGraphNode = memo(function ModuleGraphNode({
           />
         </div>
         {ringBadge ? (
-          <span className={`fc-pill px-1.5 py-0 text-[9.5px] ${ringBadge.pillClass}`}>
+          <span
+            className={`fc-pill px-1.5 py-0 text-[9.5px] ${ringBadge.pillClass}`}
+          >
             {ringBadge.text}
           </span>
         ) : (
@@ -185,155 +287,498 @@ const ModuleGraphNode = memo(function ModuleGraphNode({
 
 const ARCH_NODE_TYPES = {
   moduleNode: ModuleGraphNode,
+  swimlaneBand: SwimlaneBandNode,
 };
 
-function computeModuleGraphLayout(
-  modules: ModuleItem[],
+function sortByDegreeAndLoc(list: ModuleItem[]): ModuleItem[] {
+  return [...list].sort((a, b) => {
+    const degA = a.imported_by.length + a.imports.length;
+    const degB = b.imported_by.length + b.imports.length;
+    if (degB !== degA) return degB - degA;
+    if (b.loc !== a.loc) return b.loc - a.loc;
+    return a.path.localeCompare(b.path);
+  });
+}
+
+function classifyWebLane(path: string): "views" | "components" | "foundation" {
+  if (path.endsWith("/App.tsx") || path.includes("/views/")) return "views";
+  if (path.includes("/components/")) return "components";
+  return "foundation";
+}
+
+function buildRfEdge(
+  id: string,
+  source: string,
+  target: string,
+  options: {
+    selectedPath: string;
+    crossDomain: boolean;
+    label?: string;
+    isBridge?: boolean;
+  },
+): Edge {
+  const { selectedPath, crossDomain, label, isBridge = false } = options;
+  const isInbound = Boolean(selectedPath) && target === selectedPath;
+  const isOutbound = Boolean(selectedPath) && source === selectedPath;
+  const isDimmed = Boolean(selectedPath) && !isInbound && !isOutbound && !isBridge;
+
+  let stroke = isBridge
+    ? "var(--fc-emerald)"
+    : crossDomain
+      ? "var(--fc-border-strong)"
+      : "var(--fc-text-muted)";
+  let strokeWidth = isBridge ? 2.2 : 1.3;
+
+  if (isInbound) {
+    stroke = "var(--fc-blue)";
+    strokeWidth = 2.3;
+  } else if (isOutbound) {
+    stroke = "var(--fc-emerald)";
+    strokeWidth = 2.3;
+  }
+
+  return {
+    id,
+    source,
+    target,
+    label,
+    animated: isInbound || isOutbound || isBridge,
+    markerEnd: {
+      type: MarkerType.ArrowClosed,
+      width: 14,
+      height: 14,
+      color: stroke,
+    },
+    style: {
+      stroke,
+      strokeWidth,
+      strokeDasharray: isBridge
+        ? "6 4"
+        : crossDomain
+          ? "5 3"
+          : undefined,
+      opacity: isDimmed ? 0.14 : isInbound || isOutbound || isBridge ? 0.96 : 0.56,
+    },
+    labelStyle: label
+      ? {
+          fontSize: 10,
+          fill: "var(--fc-emerald)",
+          fontWeight: 600,
+        }
+      : undefined,
+    labelBgStyle: label
+      ? {
+          fill: "var(--fc-surface)",
+          fillOpacity: 0.94,
+        }
+      : undefined,
+    labelBgPadding: label ? ([5, 2] as [number, number]) : undefined,
+    labelBgBorderRadius: label ? 4 : undefined,
+  };
+}
+
+interface LayoutLaneSpec {
+  id: string;
+  title: string;
+  subtitle: string;
+  accentColor: string;
+  bgTint: string;
+  borderTint: string;
+  modules: ModuleItem[];
+}
+
+function layoutLanes(
+  lanes: LayoutLaneSpec[],
   edges: DependencyEdge[],
   domainOrderById: Map<string, number>,
   selectedModulePath: string,
-): { nodes: Node<ArchNodeData>[]; rfEdges: Edge[] } {
-  const graph = new dagre.graphlib.Graph();
-  graph.setDefaultEdgeLabel(() => ({}));
-  graph.setGraph({
-    rankdir: "LR",
-    nodesep: 28,
-    ranksep: 74,
-    marginx: 24,
-    marginy: 24,
-  });
+  hideBaseEdges: boolean,
+  syntheticEdges: Array<{ id: string; from: string; to: string; label: string }> = [],
+): {
+  nodes: Node[];
+  rfEdges: Edge[];
+  hiddenBaseEdgeCount: number;
+} {
+  const nonEmptyLanes = lanes.filter((l) => l.modules.length > 0);
+  const allVisibleModules = nonEmptyLanes.flatMap((l) => l.modules);
+  const visibleSet = new Set(allVisibleModules.map((m) => m.path));
+  const maxLoc = allVisibleModules.reduce((acc, m) => Math.max(acc, m.loc), 1);
 
-  const visibleSet = new Set(modules.map((m) => m.path));
-  const maxLoc = modules.reduce((acc, m) => Math.max(acc, m.loc), 1);
-
-  const selectedMod = modules.find((m) => m.path === selectedModulePath) ?? null;
+  const selectedMod =
+    allVisibleModules.find((m) => m.path === selectedModulePath) ?? null;
   const inboundSet = new Set(selectedMod?.imported_by ?? []);
   const outboundSet = new Set(selectedMod?.imports ?? []);
 
-  for (const mod of modules) {
-    graph.setNode(mod.path, { width: NODE_WIDTH, height: NODE_HEIGHT });
-  }
-
-  const visibleEdges = edges.filter(
-    (e) => visibleSet.has(e.from) && visibleSet.has(e.to),
+  const maxRows = nonEmptyLanes.reduce(
+    (acc, lane) => Math.max(acc, lane.modules.length),
+    1,
   );
-  for (const edge of visibleEdges) {
-    graph.setEdge(edge.from, edge.to);
+  const laneWidth = NODE_WIDTH + LANE_PADDING_X * 2;
+  const laneHeight =
+    LANE_HEADER_H +
+    16 +
+    maxRows * NODE_HEIGHT +
+    Math.max(0, maxRows - 1) * NODE_GAP_Y +
+    18;
+
+  const nodes: Node[] = [];
+
+  nonEmptyLanes.forEach((lane, colIdx) => {
+    const laneX = 20 + colIdx * (laneWidth + LANE_GAP_X);
+    const laneY = 20;
+
+    nodes.push({
+      id: `lane-${lane.id}`,
+      type: "swimlaneBand",
+      position: { x: laneX, y: laneY },
+      selectable: false,
+      draggable: false,
+      focusable: false,
+      zIndex: -1,
+      data: {
+        title: lane.title,
+        subtitle: lane.subtitle,
+        count: lane.modules.length,
+        accentColor: lane.accentColor,
+        bgTint: lane.bgTint,
+        borderTint: lane.borderTint,
+        width: laneWidth,
+        height: laneHeight,
+      } satisfies SwimlaneBandData,
+    });
+
+    lane.modules.forEach((mod, rowIdx) => {
+      let relation: NodeRelation = "default";
+      if (selectedMod) {
+        if (mod.path === selectedMod.path) relation = "selected";
+        else if (inboundSet.has(mod.path)) relation = "inbound";
+        else if (outboundSet.has(mod.path)) relation = "outbound";
+        else relation = "dimmed";
+      }
+
+      nodes.push({
+        id: mod.path,
+        type: "moduleNode",
+        position: {
+          x: laneX + LANE_PADDING_X,
+          y: laneY + LANE_HEADER_H + 16 + rowIdx * (NODE_HEIGHT + NODE_GAP_Y),
+        },
+        zIndex: 1,
+        data: {
+          module: mod,
+          relation,
+          maxLoc,
+          domainOrder: domainOrderById.get(mod.domain) ?? 99,
+        } satisfies ArchNodeData,
+      });
+    });
+  });
+
+  let hiddenBaseEdgeCount = 0;
+  const visibleEdges = edges.filter((e) => {
+    if (!visibleSet.has(e.from) || !visibleSet.has(e.to)) return false;
+    // Automatically reveal all real edges for selected module; filter noisy base targets only in unselected overview
+    if (
+      hideBaseEdges &&
+      !selectedMod &&
+      BASE_NOISE_MODULES.has(e.to) &&
+      !BASE_NOISE_MODULES.has(e.from)
+    ) {
+      hiddenBaseEdgeCount += 1;
+      return false;
+    }
+    return true;
+  });
+
+  const rfEdges: Edge[] = visibleEdges.map((edge) =>
+    buildRfEdge(`${edge.from}->${edge.to}`, edge.from, edge.to, {
+      selectedPath: selectedMod?.path ?? "",
+      crossDomain: edge.cross_domain,
+    }),
+  );
+
+  for (const syn of syntheticEdges) {
+    if (visibleSet.has(syn.from) && visibleSet.has(syn.to)) {
+      rfEdges.push(
+        buildRfEdge(syn.id, syn.from, syn.to, {
+          selectedPath: selectedMod?.path ?? "",
+          crossDomain: true,
+          label: syn.label,
+          isBridge: true,
+        }),
+      );
+    }
   }
 
-  dagre.layout(graph);
+  return { nodes, rfEdges, hiddenBaseEdgeCount };
+}
 
-  const nodes: Node<ArchNodeData>[] = modules.map((mod) => {
-    const pos = graph.node(mod.path) ?? { x: 0, y: 0 };
-    let relation: NodeRelation = "default";
-    if (selectedMod) {
-      if (mod.path === selectedMod.path) relation = "selected";
-      else if (inboundSet.has(mod.path)) relation = "inbound";
-      else if (outboundSet.has(mod.path)) relation = "outbound";
-      else relation = "dimmed";
-    }
-    return {
-      id: mod.path,
-      type: "moduleNode",
-      position: {
-        x: Math.round(pos.x - NODE_WIDTH / 2),
-        y: Math.round(pos.y - NODE_HEIGHT / 2),
-      },
+function computeNeighborhoodLayout(
+  centerModule: ModuleItem,
+  allModulesByPath: Map<string, ModuleItem>,
+  edges: DependencyEdge[],
+  domainOrderById: Map<string, number>,
+): { nodes: Node[]; rfEdges: Edge[] } {
+  const inboundModules = sortByDegreeAndLoc(
+    centerModule.imported_by
+      .filter((p) => p !== centerModule.path)
+      .map((p) => allModulesByPath.get(p))
+      .filter((m): m is ModuleItem => Boolean(m)),
+  );
+  const inboundSet = new Set(inboundModules.map((m) => m.path));
+
+  const outboundModules = sortByDegreeAndLoc(
+    centerModule.imports
+      .filter((p) => p !== centerModule.path && !inboundSet.has(p))
+      .map((p) => allModulesByPath.get(p))
+      .filter((m): m is ModuleItem => Boolean(m)),
+  );
+
+  const allShown = [centerModule, ...inboundModules, ...outboundModules];
+  const shownSet = new Set(allShown.map((m) => m.path));
+  const maxLoc = allShown.reduce((acc, m) => Math.max(acc, m.loc), 1);
+
+  const maxSideRows = Math.max(1, inboundModules.length, outboundModules.length);
+  const laneWidth = NODE_WIDTH + LANE_PADDING_X * 2;
+  const colHeight =
+    LANE_HEADER_H +
+    16 +
+    maxSideRows * NODE_HEIGHT +
+    Math.max(0, maxSideRows - 1) * NODE_GAP_Y +
+    18;
+
+  const leftX = 24;
+  const centerX = leftX + laneWidth + 72;
+  const rightX = centerX + laneWidth + 72;
+
+  const nodes: Node[] = [
+    {
+      id: "lane-inbound",
+      type: "swimlaneBand",
+      position: { x: leftX, y: 20 },
+      selectable: false,
+      draggable: false,
+      focusable: false,
+      zIndex: -1,
       data: {
-        module: mod,
-        relation,
-        maxLoc,
-        domainOrder: domainOrderById.get(mod.domain) ?? 99,
-      },
-    };
+        title: "上游调用方 (imported_by)",
+        subtitle: "依赖当前模块的上游调用者",
+        count: inboundModules.length,
+        accentColor: "var(--fc-blue)",
+        bgTint: "var(--fc-blue-bg)",
+        borderTint: "var(--fc-blue-border)",
+        width: laneWidth,
+        height: colHeight,
+      } satisfies SwimlaneBandData,
+    },
+    {
+      id: "lane-center",
+      type: "swimlaneBand",
+      position: { x: centerX, y: 20 },
+      selectable: false,
+      draggable: false,
+      focusable: false,
+      zIndex: -1,
+      data: {
+        title: "当前聚焦模块 (1-Hop 中心)",
+        subtitle: centerModule.path,
+        count: 1,
+        accentColor: "var(--fc-accent)",
+        bgTint: "var(--fc-accent-bg)",
+        borderTint: "var(--fc-accent-border)",
+        width: laneWidth,
+        height: colHeight,
+      } satisfies SwimlaneBandData,
+    },
+    {
+      id: "lane-outbound",
+      type: "swimlaneBand",
+      position: { x: rightX, y: 20 },
+      selectable: false,
+      draggable: false,
+      focusable: false,
+      zIndex: -1,
+      data: {
+        title: "下游依赖 (imports)",
+        subtitle: "当前模块直接引入的依赖",
+        count: outboundModules.length,
+        accentColor: "var(--fc-emerald)",
+        bgTint: "var(--fc-emerald-bg)",
+        borderTint: "var(--fc-emerald-border)",
+        width: laneWidth,
+        height: colHeight,
+      } satisfies SwimlaneBandData,
+    },
+  ];
+
+  // Center node vertically aligned in the middle of the center lane
+  const centerY =
+    20 +
+    LANE_HEADER_H +
+    16 +
+    Math.round(((maxSideRows - 1) * (NODE_HEIGHT + NODE_GAP_Y)) / 2);
+
+  nodes.push({
+    id: centerModule.path,
+    type: "moduleNode",
+    position: { x: centerX + LANE_PADDING_X, y: centerY },
+    zIndex: 2,
+    data: {
+      module: centerModule,
+      relation: "selected",
+      maxLoc,
+      domainOrder: domainOrderById.get(centerModule.domain) ?? 99,
+    } satisfies ArchNodeData,
   });
 
-  const rfEdges: Edge[] = visibleEdges.map((edge) => {
-    const isInbound =
-      Boolean(selectedMod) && edge.to === selectedMod?.path;
-    const isOutbound =
-      Boolean(selectedMod) && edge.from === selectedMod?.path;
-    const isDimmed = Boolean(selectedMod) && !isInbound && !isOutbound;
+  const placeColumn = (
+    list: ModuleItem[],
+    colX: number,
+    relation: NodeRelation,
+  ) => {
+    const startOffset = Math.round(
+      ((maxSideRows - list.length) * (NODE_HEIGHT + NODE_GAP_Y)) / 2,
+    );
+    list.forEach((mod, idx) => {
+      nodes.push({
+        id: mod.path,
+        type: "moduleNode",
+        position: {
+          x: colX + LANE_PADDING_X,
+          y:
+            20 +
+            LANE_HEADER_H +
+            16 +
+            startOffset +
+            idx * (NODE_HEIGHT + NODE_GAP_Y),
+        },
+        zIndex: 1,
+        data: {
+          module: mod,
+          relation,
+          maxLoc,
+          domainOrder: domainOrderById.get(mod.domain) ?? 99,
+        } satisfies ArchNodeData,
+      });
+    });
+  };
 
-    let stroke = edge.cross_domain
-      ? "var(--fc-border-strong)"
-      : "var(--fc-text-muted)";
-    let strokeWidth = 1.25;
+  placeColumn(inboundModules, leftX, "inbound");
+  placeColumn(outboundModules, rightX, "outbound");
 
-    if (isInbound) {
-      stroke = "var(--fc-blue)";
-      strokeWidth = 2.2;
-    } else if (isOutbound) {
-      stroke = "var(--fc-emerald)";
-      strokeWidth = 2.2;
-    }
-
-    return {
-      id: `${edge.from}->${edge.to}`,
-      source: edge.from,
-      target: edge.to,
-      animated: isInbound || isOutbound,
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        width: 14,
-        height: 14,
-        color: stroke,
-      },
-      style: {
-        stroke,
-        strokeWidth,
-        strokeDasharray: edge.cross_domain ? "5 3" : undefined,
-        opacity: isDimmed ? 0.14 : isInbound || isOutbound ? 0.95 : 0.55,
-      },
-    };
-  });
+  const rfEdges: Edge[] = edges
+    .filter(
+      (e) =>
+        shownSet.has(e.from) &&
+        shownSet.has(e.to) &&
+        (e.from === centerModule.path || e.to === centerModule.path),
+    )
+    .map((e) =>
+      buildRfEdge(`${e.from}->${e.to}`, e.from, e.to, {
+        selectedPath: centerModule.path,
+        crossDomain: e.cross_domain,
+      }),
+    );
 
   return { nodes, rfEdges };
 }
 
-interface BoundaryWallItem {
-  id: string;
-  title: string;
-  subtitle: string;
-  detail: string;
-  pillClass: string;
-  icon: typeof Lock;
+interface ArchGraphCanvasInnerProps {
+  nodes: Node[];
+  rfEdges: Edge[];
+  theme: ThemeMode;
+  showMiniMap: boolean;
+  fitTriggerKey: string;
+  isNeighborhood: boolean;
+  onSelectModule: (path: string) => void;
+  onClearSelection: () => void;
 }
 
-const ARCHITECTURAL_BOUNDARY_WALLS: BoundaryWallItem[] = [
-  {
-    id: "wall-mutation-surface",
-    title: "单一状态变更面（Single Mutation Surface）",
-    subtitle: "Git 文件 · CLI 命令 · 原生 PR",
-    detail: "拒绝 Web 表单直写数据库；所有契约与审批变更均落盘 Git 或经 CLI 驱动。",
-    pillClass: "fc-pill-blue",
-    icon: Terminal,
-  },
-  {
-    id: "wall-sandbox",
-    title: "沙箱 Hook 与环境隔离墙（Sandbox Isolation）",
-    subtitle: "-c core.hooksPath=/dev/null · 最小白名单 Env",
-    detail: "Worktree 内全部 git 调用禁用仓库 Hook，验证与 Agent 进程剥离敏感 Token。",
-    pillClass: "fc-pill-amber",
-    icon: Lock,
-  },
-  {
-    id: "wall-epistemic",
-    title: "认识论隔离墙（Epistemic Firewall · 0 Lessons -> Review）",
-    subtitle: "LessonInjector 仅注入编码 / 自动修复",
-    detail: "AgentRunner.run_review() 签名级禁止传入经验，彻底阻断共享提示词盲区。",
-    pillClass: "fc-pill-rose",
-    icon: ShieldAlert,
-  },
-  {
-    id: "wall-readonly-api",
-    title: "只读观测边界（Read-Only API Boundary）",
-    subtitle: "100% GET /api/* + SSE /api/events",
-    detail: "FastAPI 与三视图运维台零写操作接口，Harness 建议仅作为只读顾问输出。",
-    pillClass: "fc-pill-emerald",
-    icon: Eye,
-  },
-];
+function ArchGraphCanvasInner({
+  nodes,
+  rfEdges,
+  theme,
+  showMiniMap,
+  fitTriggerKey,
+  isNeighborhood,
+  onSelectModule,
+  onClearSelection,
+}: ArchGraphCanvasInnerProps) {
+  const { fitView } = useReactFlow();
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        void fitView({
+          duration: 240,
+          padding: isNeighborhood ? 0.18 : 0.12,
+          maxZoom: isNeighborhood ? 1.15 : 1.05,
+        });
+      } catch {
+        // Ignore in headless/jsdom environments
+      }
+    }, 24);
+    return () => window.clearTimeout(timer);
+  }, [fitTriggerKey, isNeighborhood, fitView]);
+
+  const domainHex = theme === "dark" ? DOMAIN_HEX_DARK : DOMAIN_HEX_LIGHT;
+
+  return (
+    <ReactFlow
+      nodes={nodes}
+      edges={rfEdges}
+      nodeTypes={ARCH_NODE_TYPES}
+      fitView
+      fitViewOptions={{
+        padding: isNeighborhood ? 0.18 : 0.12,
+        maxZoom: isNeighborhood ? 1.15 : 1.05,
+      }}
+      minZoom={0.22}
+      maxZoom={1.6}
+      nodesDraggable={false}
+      nodesConnectable={false}
+      onNodeClick={(_event, node) => {
+        if (node.type === "moduleNode") {
+          onSelectModule(node.id);
+        }
+      }}
+      onPaneClick={onClearSelection}
+    >
+      <Background gap={18} size={1} />
+      <Controls showInteractive={false} />
+      {showMiniMap ? (
+        <MiniMap
+          pannable
+          zoomable
+          bgColor={theme === "dark" ? "#121218" : "#ffffff"}
+          maskColor={
+            theme === "dark"
+              ? "rgba(9, 9, 13, 0.72)"
+              : "rgba(240, 242, 246, 0.72)"
+          }
+          nodeColor={(node) => {
+            if (node.type !== "moduleNode") return "transparent";
+            const data = node.data as ArchNodeData | undefined;
+            if (!data) return theme === "dark" ? "#818cf8" : "#4f46e5";
+            if (data.relation === "selected") {
+              return theme === "dark" ? "#818cf8" : "#4f46e5";
+            }
+            if (data.relation === "inbound") {
+              return theme === "dark" ? "#60a5fa" : "#2563eb";
+            }
+            if (data.relation === "outbound") {
+              return theme === "dark" ? "#34d399" : "#059669";
+            }
+            return (
+              domainHex[data.module.domain] ??
+              (theme === "dark" ? "#6e7485" : "#94a3b8")
+            );
+          }}
+        />
+      ) : null}
+    </ReactFlow>
+  );
+}
 
 interface LiveSnippetPayload {
   file: string;
@@ -617,7 +1062,9 @@ function ModuleInspectorDrawer({
                     key={callerPath}
                     type="button"
                     onClick={() => onSelectModule(callerPath)}
-                    title={allModulesByPath.get(callerPath)?.title_zh ?? callerPath}
+                    title={
+                      allModulesByPath.get(callerPath)?.title_zh ?? callerPath
+                    }
                     className="fc-pill fc-pill-blue fc-mono cursor-pointer transition-opacity hover:opacity-80"
                   >
                     {basenameOf(callerPath)}
@@ -778,6 +1225,7 @@ function ModuleInspectorDrawer({
                 theme={theme}
                 explorerMeta={explorerMeta}
                 compact
+                compactHeader
               />
             </div>
           ) : null}
@@ -793,11 +1241,17 @@ interface ArchitectureViewProps {
   edges: DependencyEdge[];
   tours: TourDocument[];
   zoom: ArchitectureZoom;
+  runtime?: ArchitectureRuntime;
+  focusMode?: ArchitectureFocusMode;
+  activeLoop?: PanoramaLoopId;
   selectedModulePath: string;
   focusedSymbolName?: string;
   theme: ThemeMode;
   explorerMeta: ExplorerMeta | null;
   onZoomChange: (zoom: ArchitectureZoom) => void;
+  onRuntimeChange?: (runtime: ArchitectureRuntime) => void;
+  onFocusModeChange?: (focus: ArchitectureFocusMode) => void;
+  onLoopChange?: (loop: PanoramaLoopId) => void;
   onSelectModule: (modulePath: string) => void;
   onJumpToTour: (tourId: string) => void;
 }
@@ -808,17 +1262,59 @@ export function ArchitectureView({
   edges,
   tours,
   zoom,
+  runtime,
+  focusMode,
+  activeLoop,
   selectedModulePath,
   focusedSymbolName = "",
   theme,
   explorerMeta,
   onZoomChange,
+  onRuntimeChange,
+  onFocusModeChange,
+  onLoopChange,
   onSelectModule,
   onJumpToTour,
 }: ArchitectureViewProps) {
+  const [localRuntime, setLocalRuntime] =
+    useState<ArchitectureRuntime>("python");
+  const [localFocusMode, setLocalFocusMode] =
+    useState<ArchitectureFocusMode>("swimlane");
+  const [localLoop, setLocalLoop] = useState<PanoramaLoopId>("");
   const [domainFilter, setDomainFilter] = useState<string>("all");
-  const [runtimeFilter, setRuntimeFilter] = useState<RuntimeFilter>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [hideBaseEdges, setHideBaseEdges] = useState<boolean>(true);
+  const [indexOpen, setIndexOpen] = useState<boolean>(false);
+  const [indexDomainTab, setIndexDomainTab] = useState<string>("all");
+
+  const currentRuntime = runtime ?? localRuntime;
+  const currentFocusMode = focusMode ?? localFocusMode;
+  const currentLoop = activeLoop ?? localLoop;
+
+  const setRuntime = (next: ArchitectureRuntime) => {
+    setDomainFilter("all");
+    if (onRuntimeChange) {
+      onRuntimeChange(next);
+    } else {
+      setLocalRuntime(next);
+    }
+  };
+
+  const setFocus = (next: ArchitectureFocusMode) => {
+    if (onFocusModeChange) {
+      onFocusModeChange(next);
+    } else {
+      setLocalFocusMode(next);
+    }
+  };
+
+  const setLoop = (next: PanoramaLoopId) => {
+    if (onLoopChange) {
+      onLoopChange(next);
+    } else {
+      setLocalLoop(next);
+    }
+  };
 
   const domainsById = useMemo(
     () => new Map(domains.map((d) => [d.id, d])),
@@ -830,6 +1326,15 @@ export function ArchitectureView({
   );
   const allModulesByPath = useMemo(
     () => new Map(modules.map((m) => [m.path, m])),
+    [modules],
+  );
+
+  const pythonModules = useMemo(
+    () => modules.filter((m) => m.language === "python"),
+    [modules],
+  );
+  const webModules = useMemo(
+    () => modules.filter((m) => m.language !== "python"),
     [modules],
   );
 
@@ -850,12 +1355,30 @@ export function ArchitectureView({
     return map;
   }, [domains, modules]);
 
+  // Filter modules for the active runtime view
+  const runtimeModules = useMemo(() => {
+    if (currentRuntime === "python") return pythonModules;
+    if (currentRuntime === "web") return webModules;
+
+    // Cross-Stack Bridge view: Python API/Models/Store/Harness + Web client & 3 views
+    const pyBridge = pythonModules.filter((m) => BRIDGE_PYTHON_PATHS.has(m.path));
+    const webBridge = webModules.filter((m) => BRIDGE_WEB_PATHS.has(m.path));
+    return [
+      ...(pyBridge.length > 0 ? pyBridge : pythonModules.slice(0, 3)),
+      ...(webBridge.length > 0 ? webBridge : webModules.slice(0, 4)),
+    ];
+  }, [currentRuntime, pythonModules, webModules]);
+
   const filteredModules = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return modules.filter((mod) => {
-      if (domainFilter !== "all" && mod.domain !== domainFilter) return false;
-      if (runtimeFilter === "python" && mod.language !== "python") return false;
-      if (runtimeFilter === "web" && mod.language === "python") return false;
+    return runtimeModules.filter((mod) => {
+      if (
+        currentRuntime === "python" &&
+        domainFilter !== "all" &&
+        mod.domain !== domainFilter
+      ) {
+        return false;
+      }
       if (q) {
         const matchPath = mod.path.toLowerCase().includes(q);
         const matchTitle = mod.title_zh.toLowerCase().includes(q);
@@ -864,30 +1387,247 @@ export function ArchitectureView({
       }
       return true;
     });
-  }, [modules, domainFilter, runtimeFilter, searchQuery]);
+  }, [runtimeModules, currentRuntime, domainFilter, searchQuery]);
 
-  const { nodes, rfEdges } = useMemo(
-    () =>
-      computeModuleGraphLayout(
-        filteredModules,
+  // Build graph layout (1-Hop Neighborhood vs Structured Domain Swimlanes)
+  const graphLayout = useMemo(() => {
+    if (currentFocusMode === "neighborhood" && selectedModule) {
+      const res = computeNeighborhoodLayout(
+        selectedModule,
+        allModulesByPath,
+        edges,
+        domainOrderById,
+      );
+      return {
+        nodes: res.nodes,
+        rfEdges: res.rfEdges,
+        hiddenBaseEdgeCount: 0,
+        visibleModuleCount: res.nodes.filter((n) => n.type === "moduleNode")
+          .length,
+        isNeighborhoodActive: true,
+      };
+    }
+
+    if (currentRuntime === "python") {
+      const orderedDomains = [...domains].sort((a, b) => a.order - b.order);
+      const lanes: LayoutLaneSpec[] = orderedDomains.map((dom) => {
+        const style = getDomainStyle(dom.id);
+        return {
+          id: dom.id,
+          title: `0${dom.order}. ${dom.name_zh}`,
+          subtitle: style.shortLabel,
+          accentColor: style.accentColor,
+          bgTint: style.bgTint,
+          borderTint: style.borderTint,
+          modules: sortByDegreeAndLoc(
+            filteredModules.filter((m) => m.domain === dom.id),
+          ),
+        };
+      });
+      const res = layoutLanes(
+        lanes,
         edges,
         domainOrderById,
         selectedModulePath,
+        hideBaseEdges,
+      );
+      return {
+        ...res,
+        visibleModuleCount: filteredModules.length,
+        isNeighborhoodActive: false,
+      };
+    }
+
+    if (currentRuntime === "web") {
+      const lanes: LayoutLaneSpec[] = [
+        {
+          id: "web-views",
+          title: "01. 顶层壳层与三视图",
+          subtitle: "App.tsx · Specs / Runs / Harness",
+          accentColor: "var(--fc-emerald)",
+          bgTint: "var(--fc-emerald-bg)",
+          borderTint: "var(--fc-emerald-border)",
+          modules: sortByDegreeAndLoc(
+            filteredModules.filter((m) => classifyWebLane(m.path) === "views"),
+          ),
+        },
+        {
+          id: "web-components",
+          title: "02. 表格、抽屉与 DAG 组件",
+          subtitle: "web/src/components/*",
+          accentColor: "var(--fc-blue)",
+          bgTint: "var(--fc-blue-bg)",
+          borderTint: "var(--fc-blue-border)",
+          modules: sortByDegreeAndLoc(
+            filteredModules.filter(
+              (m) => classifyWebLane(m.path) === "components",
+            ),
+          ),
+        },
+        {
+          id: "web-foundation",
+          title: "03. 只读 API 客户端与纯工具",
+          subtitle: "client.ts · convergence · urlState",
+          accentColor: "var(--fc-accent)",
+          bgTint: "var(--fc-accent-bg)",
+          borderTint: "var(--fc-accent-border)",
+          modules: sortByDegreeAndLoc(
+            filteredModules.filter(
+              (m) => classifyWebLane(m.path) === "foundation",
+            ),
+          ),
+        },
+      ];
+      const res = layoutLanes(
+        lanes,
+        edges,
+        domainOrderById,
+        selectedModulePath,
+        false,
+      );
+      return {
+        ...res,
+        visibleModuleCount: filteredModules.length,
+        isNeighborhoodActive: false,
+      };
+    }
+
+    // Bridge Runtime: Python Read-Only API & Models -> HTTP/SSE OpenAPI Bridge -> Web Client & Views
+    const bridgePy = sortByDegreeAndLoc(
+      filteredModules.filter((m) => m.language === "python"),
+    );
+    const bridgeClient = filteredModules.filter(
+      (m) => m.path === "web/src/api/client.ts",
+    );
+    const bridgeViews = sortByDegreeAndLoc(
+      filteredModules.filter(
+        (m) => m.language !== "python" && m.path !== "web/src/api/client.ts",
       ),
-    [filteredModules, edges, domainOrderById, selectedModulePath],
-  );
+    );
+
+    const apiMod =
+      bridgePy.find((m) => m.path === "forgecruise/api/app.py") ?? bridgePy[0];
+    const modelsMod = bridgePy.find((m) => m.path === "forgecruise/models.py");
+    const webEntry = bridgeClient[0] ?? bridgeViews[0];
+
+    const syntheticEdges: Array<{
+      id: string;
+      from: string;
+      to: string;
+      label: string;
+    }> = [];
+    if (apiMod && webEntry) {
+      syntheticEdges.push({
+        id: "bridge-http-sse",
+        from: apiMod.path,
+        to: webEntry.path,
+        label: "GET /api/* + SSE /api/events",
+      });
+    }
+    if (modelsMod && webEntry) {
+      syntheticEdges.push({
+        id: "bridge-openapi-schema",
+        from: modelsMod.path,
+        to: webEntry.path,
+        label: "OpenAPI → schema.d.ts",
+      });
+    }
+
+    const lanes: LayoutLaneSpec[] = [
+      {
+        id: "bridge-python",
+        title: "Python 只读控制面出口",
+        subtitle: "FastAPI · Models · Store · Harness",
+        accentColor: "var(--fc-accent)",
+        bgTint: "var(--fc-accent-bg)",
+        borderTint: "var(--fc-accent-border)",
+        modules: bridgePy,
+      },
+      {
+        id: "bridge-client",
+        title: "OpenAPI / SSE 类型安全桥",
+        subtitle: "web/src/api/client.ts",
+        accentColor: "var(--fc-emerald)",
+        bgTint: "var(--fc-emerald-bg)",
+        borderTint: "var(--fc-emerald-border)",
+        modules: bridgeClient,
+      },
+      {
+        id: "bridge-web-views",
+        title: "三视图只读工程控制台",
+        subtitle: "Specs · Runs · Harness",
+        accentColor: "var(--fc-blue)",
+        bgTint: "var(--fc-blue-bg)",
+        borderTint: "var(--fc-blue-border)",
+        modules: bridgeViews,
+      },
+    ];
+
+    const res = layoutLanes(
+      lanes,
+      edges,
+      domainOrderById,
+      selectedModulePath,
+      false,
+      syntheticEdges,
+    );
+    return {
+      ...res,
+      visibleModuleCount: filteredModules.length,
+      isNeighborhoodActive: false,
+    };
+  }, [
+    currentFocusMode,
+    currentRuntime,
+    selectedModule,
+    selectedModulePath,
+    allModulesByPath,
+    edges,
+    domainOrderById,
+    domains,
+    filteredModules,
+    hideBaseEdges,
+  ]);
+
+  const handleToggleNeighborhood = (next: ArchitectureFocusMode) => {
+    setFocus(next);
+    if (next === "neighborhood" && !selectedModule) {
+      const preferred =
+        (currentRuntime === "web"
+          ? webModules.find((m) => m.path === "web/src/App.tsx") ??
+            webModules[0]
+          : pythonModules.find((m) => m.path === "forgecruise/engine.py") ??
+            pythonModules[0]) ?? modules[0];
+      if (preferred) {
+        onSelectModule(preferred.path);
+      }
+    }
+  };
 
   const handleDrillIntoDomain = (domainId: string) => {
+    setRuntime("python");
+    setFocus("swimlane");
     setDomainFilter(domainId);
-    setRuntimeFilter("all");
     setSearchQuery("");
     onZoomChange("graph");
   };
 
+  const handleSelectModuleInGraph = (modulePath: string) => {
+    onSelectModule(modulePath);
+  };
+
+  const fitTriggerKey = `${zoom}|${currentRuntime}|${currentFocusMode}|${selectedModulePath}|${domainFilter}|${searchQuery}|${Boolean(selectedModule)}`;
+  const showMiniMap = !selectedModule && !graphLayout.isNeighborhoodActive;
+
+  const indexFilteredDomains = useMemo(() => {
+    if (indexDomainTab === "all") return domains;
+    return domains.filter((d) => d.id === indexDomainTab);
+  }, [domains, indexDomainTab]);
+
   return (
-    <div className="mx-auto max-w-[1520px] space-y-4 px-4 py-4 sm:px-6">
+    <div className="mx-auto max-w-[1540px] space-y-3.5 px-4 py-4 sm:px-6">
       {/* Top Zoom & Filter Toolbar */}
-      <div className="fc-panel flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+      <div className="fc-panel flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="tablist"
@@ -899,63 +1639,119 @@ export function ArchitectureView({
               role="tab"
               aria-selected={zoom === "panorama"}
               onClick={() => onZoomChange("panorama")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border-0 px-3 py-1.5 text-[12px] font-medium transition-colors ${
                 zoom === "panorama"
                   ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
-                  : "text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+                  : "bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
-              <span>L1 系统全景（5 领域）</span>
+              <span>L1 系统全景</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={zoom === "graph"}
               onClick={() => onZoomChange("graph")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border-0 px-3 py-1.5 text-[12px] font-medium transition-colors ${
                 zoom === "graph"
                   ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
-                  : "text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+                  : "bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
               }`}
             >
               <Network className="h-3.5 w-3.5" />
-              <span>L2 模块依赖图（AST DAG）</span>
+              <span>L2 模块依赖图</span>
             </button>
           </div>
 
           <span className="fc-pill fc-pill-neutral fc-mono">
             {zoom === "panorama"
               ? `${domains.length} 领域 · ${modules.length} 模块`
-              : `显示 ${filteredModules.length}/${modules.length} 模块 · ${rfEdges.length} 条边`}
+              : `${graphLayout.visibleModuleCount} 模块 · ${graphLayout.rfEdges.length} 条边`}
           </span>
         </div>
 
-        {/* L2 Filter Controls */}
+        {/* L2 Runtime, Focus Mode & Search Controls */}
         {zoom === "graph" ? (
           <div className="flex flex-wrap items-center gap-2">
-            {/* Runtime Layer */}
-            <div className="inline-flex rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-0.5">
+            {/* Runtime Layer Segmented Control */}
+            <div
+              role="group"
+              aria-label="运行时分层视图"
+              className="inline-flex rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-0.5"
+            >
               {(
                 [
-                  { id: "all", label: "全部" },
-                  { id: "python", label: "Python" },
-                  { id: "web", label: "Web" },
+                  {
+                    id: "python" as const,
+                    label: `Python 控制面 (${pythonModules.length})`,
+                  },
+                  {
+                    id: "web" as const,
+                    label: `Web 控制台 (${webModules.length})`,
+                  },
+                  {
+                    id: "bridge" as const,
+                    label: "跨域桥接 (OpenAPI/SSE)",
+                  },
                 ] as const
               ).map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setRuntimeFilter(item.id)}
-                  className={`rounded px-2.5 py-1 text-[11.5px] font-medium ${
-                    runtimeFilter === item.id
-                      ? "bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-xs"
-                      : "text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+                  data-testid={`runtime-tab-${item.id}`}
+                  aria-pressed={currentRuntime === item.id}
+                  onClick={() => {
+                    setRuntime(item.id);
+                    if (currentFocusMode === "neighborhood") {
+                      setFocus("swimlane");
+                    }
+                  }}
+                  className={`cursor-pointer rounded border-0 px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    currentRuntime === item.id
+                      ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
+                      : "bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
                   }`}
                 >
                   {item.label}
                 </button>
               ))}
+            </div>
+
+            {/* Focus Mode Segmented Control */}
+            <div
+              role="group"
+              aria-label="依赖图视图聚焦模式"
+              className="inline-flex rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-0.5"
+            >
+              <button
+                type="button"
+                data-testid="focus-mode-swimlane"
+                aria-pressed={currentFocusMode === "swimlane"}
+                onClick={() => handleToggleNeighborhood("swimlane")}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded border-0 px-2 py-1 text-[11.5px] font-medium ${
+                  currentFocusMode === "swimlane"
+                    ? "bg-[var(--fc-surface)] text-[var(--fc-text)] shadow-xs"
+                    : "bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+                }`}
+              >
+                <LayoutGrid className="h-3 w-3" />
+                <span>全域泳道</span>
+              </button>
+              <button
+                type="button"
+                data-testid="focus-mode-neighborhood"
+                aria-pressed={currentFocusMode === "neighborhood"}
+                onClick={() => handleToggleNeighborhood("neighborhood")}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded border-0 px-2 py-1 text-[11.5px] font-medium ${
+                  currentFocusMode === "neighborhood"
+                    ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
+                    : "bg-transparent text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+                }`}
+              >
+                <Focus className="h-3 w-3" />
+                <span>邻域聚焦 (1-Hop)</span>
+              </button>
             </div>
 
             {/* Search Input */}
@@ -967,15 +1763,20 @@ export function ArchitectureView({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="搜索模块路径或职责..."
                 aria-label="搜索模块"
-                className="w-52 rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] py-1.5 pl-8 pr-2.5 text-[12px] text-[var(--fc-text)] outline-none focus:border-[var(--fc-accent)]"
+                className="w-44 rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] py-1 pl-8 pr-2.5 text-[11.5px] text-[var(--fc-text)] outline-none focus:border-[var(--fc-accent)]"
               />
             </div>
 
             {selectedModule ? (
               <button
                 type="button"
-                onClick={() => onSelectModule("")}
-                className="fc-btn px-2.5 py-1.5 text-[11.5px]"
+                onClick={() => {
+                  onSelectModule("");
+                  if (currentFocusMode === "neighborhood") {
+                    setFocus("swimlane");
+                  }
+                }}
+                className="fc-btn px-2 py-1 text-[11.5px]"
               >
                 <X className="h-3 w-3" />
                 <span>清除选中</span>
@@ -985,38 +1786,98 @@ export function ArchitectureView({
         ) : null}
       </div>
 
-      {/* Domain filter bar in L2 */}
+      {/* L2 Secondary Filter Strip: Domain filter + Base-module noise filter + Quick 1-Hop CTA */}
       {zoom === "graph" ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 inline-flex items-center gap-1 text-[11.5px] text-[var(--fc-text-muted)]">
-            <Filter className="h-3.5 w-3.5" />
-            领域筛选：
-          </span>
-          <button
-            type="button"
-            onClick={() => setDomainFilter("all")}
-            className={`fc-pill cursor-pointer transition-opacity ${
-              domainFilter === "all" ? "fc-pill-accent" : "fc-pill-neutral"
-            }`}
-          >
-            全部领域 ({modules.length})
-          </button>
-          {domains.map((dom) => {
-            const style = getDomainStyle(dom.id);
-            const active = domainFilter === dom.id;
-            return (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {currentRuntime === "python" &&
+            !graphLayout.isNeighborhoodActive ? (
+              <>
+                <span className="mr-0.5 inline-flex items-center gap-1 text-[11.5px] text-[var(--fc-text-muted)]">
+                  <Filter className="h-3.5 w-3.5" />
+                  领域泳道：
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDomainFilter("all")}
+                  className={`fc-pill cursor-pointer transition-opacity ${
+                    domainFilter === "all"
+                      ? "fc-pill-accent"
+                      : "fc-pill-neutral"
+                  }`}
+                >
+                  全部 5 领域 ({pythonModules.length})
+                </button>
+                {domains.map((dom) => {
+                  const style = getDomainStyle(dom.id);
+                  const active = domainFilter === dom.id;
+                  const pyCount = pythonModules.filter(
+                    (m) => m.domain === dom.id,
+                  ).length;
+                  if (pyCount === 0) return null;
+                  return (
+                    <button
+                      key={dom.id}
+                      type="button"
+                      onClick={() => setDomainFilter(active ? "all" : dom.id)}
+                      className={`fc-pill cursor-pointer transition-opacity ${
+                        active ? style.pillClass : "fc-pill-neutral"
+                      }`}
+                    >
+                      {dom.order}. {dom.name_zh} ({pyCount})
+                    </button>
+                  );
+                })}
+              </>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {currentRuntime === "python" &&
+            !graphLayout.isNeighborhoodActive ? (
               <button
-                key={dom.id}
                 type="button"
-                onClick={() => setDomainFilter(active ? "all" : dom.id)}
-                className={`fc-pill cursor-pointer transition-opacity ${
-                  active ? style.pillClass : "fc-pill-neutral"
+                data-testid="toggle-base-edges-filter"
+                aria-pressed={hideBaseEdges}
+                onClick={() => setHideBaseEdges((prev) => !prev)}
+                className={`fc-btn px-2.5 py-1 text-[11px] ${
+                  hideBaseEdges ? "fc-btn-accent" : ""
                 }`}
               >
-                {dom.order}. {dom.name_zh} ({dom.module_count})
+                <EyeOff className="h-3 w-3" />
+                <span>
+                  隐藏公共底座高频边 (models/config/ports)
+                  {hideBaseEdges && !selectedModule && graphLayout.hiddenBaseEdgeCount > 0
+                    ? ` · 已降噪 ${graphLayout.hiddenBaseEdgeCount} 边`
+                    : ""}
+                </span>
               </button>
-            );
-          })}
+            ) : null}
+
+            {selectedModule && !graphLayout.isNeighborhoodActive ? (
+              <button
+                type="button"
+                data-testid="btn-focus-1hop"
+                onClick={() => setFocus("neighborhood")}
+                className="fc-btn fc-btn-accent px-2.5 py-1 text-[11px]"
+              >
+                <Focus className="h-3 w-3" />
+                <span>聚焦 1-Hop 邻域</span>
+              </button>
+            ) : null}
+
+            {graphLayout.isNeighborhoodActive ? (
+              <button
+                type="button"
+                data-testid="btn-exit-1hop"
+                onClick={() => setFocus("swimlane")}
+                className="fc-btn px-2.5 py-1 text-[11px]"
+              >
+                <LayoutGrid className="h-3 w-3" />
+                <span>返回全域泳道</span>
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -1028,155 +1889,188 @@ export function ArchitectureView({
       >
         <div className={selectedModule ? "xl:col-span-7" : "w-full"}>
           {zoom === "panorama" ? (
-            <div className="space-y-4" data-testid="architecture-panorama">
-              {/* Explicit 4 Architectural Boundary Walls */}
-              <section className="fc-panel p-4">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-[var(--fc-accent)]" />
-                    <h2 className="m-0 text-[13.5px] font-semibold text-[var(--fc-text)]">
-                      四大架构硬边界墙（Architectural Boundary Walls）
-                    </h2>
+            <div className="space-y-3.5" data-testid="architecture-panorama">
+              {/* Full Interactive Spatial System Panorama */}
+              <SystemPanoramaCanvas
+                mode="full"
+                modules={modules}
+                tours={tours}
+                activeLoop={currentLoop}
+                selectedModulePath={selectedModulePath}
+                onLoopChange={setLoop}
+                onSelectSubsystem={(modulePath) => onSelectModule(modulePath)}
+                onJumpToTour={onJumpToTour}
+              />
+
+              {/* Secondary Collapsible Quick Module Index Strip */}
+              <section
+                className="fc-panel overflow-hidden"
+                data-testid="panorama-module-index"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--fc-surface-recessed)] px-4 py-2.5">
+                  <button
+                    type="button"
+                    data-testid="toggle-module-index"
+                    aria-expanded={indexOpen}
+                    onClick={() => setIndexOpen((prev) => !prev)}
+                    className="flex cursor-pointer items-center gap-2 border-0 bg-transparent p-0 text-left text-[12.5px] font-semibold text-[var(--fc-text)]"
+                  >
+                    {indexOpen ? (
+                      <ChevronDown className="h-4 w-4 text-[var(--fc-accent)]" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 text-[var(--fc-accent)]" />
+                    )}
+                    <span>
+                      按 5 领域浏览全部 {modules.length} 个模块（快速文件索引）
+                    </span>
+                  </button>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {domains.map((dom) => {
+                      const style = getDomainStyle(dom.id);
+                      const isTabActive = indexOpen && indexDomainTab === dom.id;
+                      return (
+                        <button
+                          key={dom.id}
+                          type="button"
+                          data-testid={`domain-card-${dom.id}`}
+                          onClick={() => {
+                            if (indexOpen && indexDomainTab === dom.id) {
+                              setIndexDomainTab("all");
+                            } else {
+                              setIndexOpen(true);
+                              setIndexDomainTab(dom.id);
+                            }
+                          }}
+                          className={`fc-pill cursor-pointer text-[10.5px] transition-opacity ${
+                            isTabActive ? style.pillClass : "fc-pill-neutral"
+                          }`}
+                        >
+                          0{dom.order}. {style.shortLabel} ({dom.module_count})
+                        </button>
+                      );
+                    })}
                   </div>
-                  <span className="text-[11.5px] text-[var(--fc-text-muted)]">
-                    由控制面类型边界与运行期校验确定性强制执行
-                  </span>
                 </div>
-                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                  {ARCHITECTURAL_BOUNDARY_WALLS.map((wall) => {
-                    const Icon = wall.icon;
-                    return (
-                      <div
-                        key={wall.id}
-                        className="fc-boundary-wall bg-[var(--fc-surface-recessed)] p-3"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-1.5 font-semibold text-[var(--fc-text)]">
-                            <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--fc-accent)]" />
-                            <span className="text-[12.5px]">{wall.title}</span>
-                          </div>
-                        </div>
-                        <div className="mt-1.5">
-                          <span className={`fc-pill fc-mono ${wall.pillClass}`}>
-                            {wall.subtitle}
-                          </span>
-                        </div>
-                        <p className="m-0 mt-1.5 text-[11.5px] text-[var(--fc-text-secondary)]">
-                          {wall.detail}
-                        </p>
+
+                {indexOpen ? (
+                  <div className="space-y-3 border-t border-[var(--fc-border)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setIndexDomainTab("all")}
+                          className={`fc-pill cursor-pointer text-[10.5px] ${
+                            indexDomainTab === "all"
+                              ? "fc-pill-accent"
+                              : "fc-pill-neutral"
+                          }`}
+                        >
+                          全部领域 ({modules.length})
+                        </button>
                       </div>
-                    );
-                  })}
-                </div>
-              </section>
-
-              {/* 5-Domain C4 Container Layout */}
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                {domains.map((dom) => {
-                  const style = getDomainStyle(dom.id);
-                  const domModules = modulesByDomain.get(dom.id) ?? [];
-                  const isWide = dom.id === "domain-observability-harness";
-
-                  return (
-                    <section
-                      key={dom.id}
-                      data-testid={`domain-card-${dom.id}`}
-                      className={`fc-panel flex flex-col overflow-hidden ${
-                        isWide ? "lg:col-span-2" : ""
-                      }`}
-                    >
-                      <div
-                        className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--fc-border)] px-4 py-3"
-                        style={{
-                          borderTop: `3px solid ${style.accentColor}`,
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRuntime("python");
+                          setFocus("swimlane");
+                          onZoomChange("graph");
                         }}
+                        className="fc-btn px-2.5 py-1 text-[11px]"
                       >
-                        <div className="space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className={`fc-pill fc-mono ${style.pillClass}`}>
-                              Domain 0{dom.order}
-                            </span>
-                            <h3 className="m-0 text-[14px] font-semibold text-[var(--fc-text)]">
-                              {dom.name_zh}
-                            </h3>
-                          </div>
-                          <div className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
-                            {dom.subtitle_zh}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="fc-pill fc-pill-neutral fc-mono">
-                            {dom.module_count} 模块 · {dom.total_loc.toLocaleString()} LOC
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleDrillIntoDomain(dom.id)}
-                            className="fc-btn px-2.5 py-1 text-[11.5px]"
+                        <GitBranch className="h-3 w-3 text-[var(--fc-accent)]" />
+                        <span>进入 L2 泳道依赖图</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-3">
+                      {indexFilteredDomains.map((dom) => {
+                        const style = getDomainStyle(dom.id);
+                        const domModules = modulesByDomain.get(dom.id) ?? [];
+                        return (
+                          <div
+                            key={dom.id}
+                            className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-3"
                           >
-                            <GitBranch className="h-3 w-3 text-[var(--fc-accent)]" />
-                            <span>钻取依赖图</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="space-y-3 p-4">
-                        <p className="m-0 text-[12px] text-[var(--fc-text-secondary)]">
-                          {dom.description_zh}
-                        </p>
-
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          {domModules.map((mod) => {
-                            const isSelected = mod.path === selectedModulePath;
-                            return (
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`fc-pill fc-mono text-[10px] ${style.pillClass}`}
+                                >
+                                  0{dom.order}
+                                </span>
+                                <span className="text-[12.5px] font-semibold text-[var(--fc-text)]">
+                                  {dom.name_zh}
+                                </span>
+                                <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                                  {dom.module_count} 模块 ·{" "}
+                                  {dom.total_loc.toLocaleString()} LOC
+                                </span>
+                              </div>
                               <button
-                                key={mod.path}
                                 type="button"
-                                onClick={() => onSelectModule(mod.path)}
-                                data-testid={`panorama-module-${mod.path}`}
-                                className={`fc-card fc-card-interactive flex flex-col gap-1 p-2.5 text-left ${
-                                  isSelected
-                                    ? "border-[var(--fc-accent)] bg-[var(--fc-accent-bg)]/40"
-                                    : ""
-                                }`}
+                                onClick={() => handleDrillIntoDomain(dom.id)}
+                                className="fc-btn px-2 py-0.5 text-[11px]"
                               >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="fc-mono flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold text-[var(--fc-text)]">
-                                    <Box
-                                      className="h-3 w-3 shrink-0"
-                                      style={{ color: style.accentColor }}
-                                    />
-                                    <span className="truncate">
-                                      {basenameOf(mod.path)}
-                                    </span>
-                                  </span>
-                                  <span className="fc-mono shrink-0 text-[10px] text-[var(--fc-text-muted)]">
-                                    {mod.loc} LOC
-                                  </span>
-                                </div>
-                                <div className="truncate text-[11.5px] text-[var(--fc-text-secondary)]">
-                                  {mod.title_zh}
-                                </div>
-                                <div className="fc-mono flex items-center justify-between text-[10px] text-[var(--fc-text-muted)]">
-                                  <span className="truncate">{mod.path}</span>
-                                  <span className="shrink-0">
-                                    {mod.symbols.length} 符号
-                                  </span>
-                                </div>
+                                <GitBranch className="h-3 w-3 text-[var(--fc-accent)]" />
+                                <span>钻取此领域</span>
                               </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </section>
-                  );
-                })}
-              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                              {domModules.map((mod) => {
+                                const isSelected =
+                                  mod.path === selectedModulePath;
+                                return (
+                                  <button
+                                    key={mod.path}
+                                    type="button"
+                                    onClick={() => onSelectModule(mod.path)}
+                                    data-testid={`panorama-module-${mod.path}`}
+                                    className={`fc-card fc-card-interactive flex items-center justify-between gap-2 px-2.5 py-2 text-left ${
+                                      isSelected
+                                        ? "border-[var(--fc-accent)] bg-[var(--fc-accent-bg)]/45"
+                                        : ""
+                                    }`}
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="fc-mono flex items-center gap-1.5 text-[11px] font-semibold text-[var(--fc-text)]">
+                                        <Box
+                                          className="h-3 w-3 shrink-0"
+                                          style={{ color: style.accentColor }}
+                                        />
+                                        <span className="truncate">
+                                          {basenameOf(mod.path)}
+                                        </span>
+                                      </div>
+                                      <div className="truncate text-[10.5px] text-[var(--fc-text-secondary)]">
+                                        {mod.title_zh}
+                                      </div>
+                                    </div>
+                                    <span className="fc-mono shrink-0 text-[10px] text-[var(--fc-text-muted)]">
+                                      {mod.loc}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </section>
             </div>
           ) : (
-            /* L2 Real AST Module Dependency Graph */
+            /* L2 Layered Swimlane & 1-Hop Neighborhood Dependency Graph */
             <div
               className="fc-panel flex flex-col overflow-hidden"
               data-testid="architecture-graph"
+              data-runtime={currentRuntime}
+              data-focus-mode={
+                graphLayout.isNeighborhoodActive ? "neighborhood" : "swimlane"
+              }
             >
               {/* Legend bar */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-4 py-2 text-[11px] text-[var(--fc-text-secondary)]">
@@ -1195,24 +2089,29 @@ export function ArchitectureView({
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="inline-block w-4 border-t border-dashed border-[var(--fc-border-strong)]" />
-                    跨领域依赖
+                    {currentRuntime === "bridge"
+                      ? "HTTP GET / SSE 跨域桥"
+                      : "跨领域依赖"}
                   </span>
                 </div>
                 <span className="text-[11px] text-[var(--fc-text-muted)]">
-                  点击任意节点查看依赖扇入/扇出与 L3 符号源码
+                  {graphLayout.isNeighborhoodActive
+                    ? "1-Hop 邻域聚焦中：点击任意邻接节点可切换中心"
+                    : "点击任意模块高亮扇入/扇出，并可一键聚焦 1-Hop 邻域"}
                 </span>
               </div>
 
               <div className="h-[640px] w-full">
-                {filteredModules.length === 0 ? (
+                {graphLayout.visibleModuleCount === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center gap-2 text-[var(--fc-text-muted)]">
                     <Search className="h-6 w-6" />
-                    <div className="text-[13px]">没有符合当前筛选条件的模块</div>
+                    <div className="text-[13px]">
+                      没有符合当前筛选条件的模块
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
                         setDomainFilter("all");
-                        setRuntimeFilter("all");
                         setSearchQuery("");
                       }}
                       className="fc-btn mt-1"
@@ -1222,38 +2121,23 @@ export function ArchitectureView({
                   </div>
                 ) : (
                   <ReactFlowProvider>
-                    <ReactFlow
-                      nodes={nodes}
-                      edges={rfEdges}
-                      nodeTypes={ARCH_NODE_TYPES}
-                      fitView
-                      fitViewOptions={{ padding: 0.14 }}
-                      minZoom={0.25}
-                      maxZoom={1.6}
-                      nodesDraggable={false}
-                      nodesConnectable={false}
-                      onNodeClick={(_event, node) => {
-                        onSelectModule(node.id);
+                    <ArchGraphCanvasInner
+                      nodes={graphLayout.nodes}
+                      rfEdges={graphLayout.rfEdges}
+                      theme={theme}
+                      showMiniMap={showMiniMap}
+                      fitTriggerKey={fitTriggerKey}
+                      isNeighborhood={graphLayout.isNeighborhoodActive}
+                      onSelectModule={handleSelectModuleInGraph}
+                      onClearSelection={() => {
+                        if (
+                          selectedModulePath &&
+                          currentFocusMode !== "neighborhood"
+                        ) {
+                          onSelectModule("");
+                        }
                       }}
-                      onPaneClick={() => {
-                        if (selectedModulePath) onSelectModule("");
-                      }}
-                    >
-                      <Background gap={18} size={1} />
-                      <Controls showInteractive={false} />
-                      <MiniMap
-                        pannable
-                        zoomable
-                        nodeColor={(node) => {
-                          const data = node.data as ArchNodeData | undefined;
-                          if (!data) return "#6366f1";
-                          if (data.relation === "selected") return "#4f46e5";
-                          if (data.relation === "inbound") return "#2563eb";
-                          if (data.relation === "outbound") return "#059669";
-                          return "#94a3b8";
-                        }}
-                      />
-                    </ReactFlow>
+                    />
                   </ReactFlowProvider>
                 )}
               </div>
