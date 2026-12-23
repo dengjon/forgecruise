@@ -1729,22 +1729,44 @@ def load_and_verify_tours(
 # ----------------------------------------------------------------------
 
 
-def _trace_git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["GIT_AUTHOR_DATE"] = _GIT_FIXED_DATE
-    env["GIT_COMMITTER_DATE"] = _GIT_FIXED_DATE
-    env["GIT_TERMINAL_PROMPT"] = "0"
+def _trace_git_env(home_dir: Path | None = None) -> dict[str, str]:
+    """Return a minimal isolated Git environment immune to caller `GIT_*` repo overrides."""
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_DATE": _GIT_FIXED_DATE,
+        "GIT_COMMITTER_DATE": _GIT_FIXED_DATE,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if home_dir is not None:
+        env["HOME"] = str(home_dir)
     return env
 
 
-def _run_trace_git(repo_dir: Path, *args: str) -> str:
+def _run_trace_git(repo_dir: Path, *args: str, home_dir: Path | None = None) -> str:
+    resolved_home = home_dir or (repo_dir.parent / ".trace-git-home")
+    resolved_home.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", *args],
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            *args,
+        ],
         cwd=repo_dir,
         check=True,
         capture_output=True,
         text=True,
-        env=_trace_git_env(),
+        env=_trace_git_env(resolved_home),
     )
     return proc.stdout.strip()
 
@@ -1752,10 +1774,19 @@ def _run_trace_git(repo_dir: Path, *args: str) -> str:
 def _init_trace_repo(repo_dir: Path, *, branches: Iterable[str] = ()) -> Path:
     """Initialize a clean deterministic local Git repository for a Golden Trace scenario."""
     repo_dir.mkdir(parents=True, exist_ok=True)
-    _run_trace_git(repo_dir, "init", "-b", "main")
-    _run_trace_git(repo_dir, "config", "user.name", "ForgeCruise Explorer")
-    _run_trace_git(repo_dir, "config", "user.email", "explorer@forgecruise.local")
-    _run_trace_git(repo_dir, "config", "gc.auto", "0")
+    home_dir = repo_dir.parent / ".trace-git-home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    _run_trace_git(repo_dir, "init", "-b", "main", home_dir=home_dir)
+    toplevel = Path(_run_trace_git(repo_dir, "rev-parse", "--show-toplevel", home_dir=home_dir))
+    if toplevel.resolve() != repo_dir.resolve():
+        raise ExplorerExtractionError(
+            f"Isolated trace git root mismatch: expected {repo_dir.resolve()}, got {toplevel}"
+        )
+    _run_trace_git(repo_dir, "config", "user.name", "ForgeCruise Explorer", home_dir=home_dir)
+    _run_trace_git(
+        repo_dir, "config", "user.email", "explorer@forgecruise.local", home_dir=home_dir
+    )
+    _run_trace_git(repo_dir, "config", "gc.auto", "0", home_dir=home_dir)
 
     (repo_dir / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\npythonpath = ["."]\n',
@@ -1776,10 +1807,12 @@ def _init_trace_repo(repo_dir: Path, *, branches: Iterable[str] = ()) -> Path:
     )
     (repo_dir / ".gitignore").write_text(".forgecruise/state/\n__pycache__/\n", encoding="utf-8")
 
-    _run_trace_git(repo_dir, "add", ".")
-    _run_trace_git(repo_dir, "commit", "-m", "chore: bootstrap trace fixture repo")
+    _run_trace_git(repo_dir, "add", ".", home_dir=home_dir)
+    _run_trace_git(
+        repo_dir, "commit", "-m", "chore: bootstrap trace fixture repo", home_dir=home_dir
+    )
     for branch in branches:
-        _run_trace_git(repo_dir, "branch", branch)
+        _run_trace_git(repo_dir, "branch", branch, home_dir=home_dir)
     return repo_dir
 
 
@@ -1804,6 +1837,84 @@ def _deterministic_step_duration_ms(
     return fixed_by_kind.get(kind, 15)
 
 
+def _compute_causal_event_offset(
+    ev: Any,
+    *,
+    run_entry: dict[str, Any] | None,
+    run_steps: list[dict[str, Any]],
+    step_cursors: dict[tuple[str, str], int],
+    total_duration_ms: int,
+) -> int:
+    """Map an emitted event onto its run's causal logical step timeline."""
+    etype = str(ev.event_type)
+    if etype == "scheduler.deferred":
+        return min(10, total_duration_ms)
+    if run_entry is None:
+        return 0
+
+    run_start = int(run_entry["offset_ms"])
+    run_end = int(run_entry["end_offset_ms"])
+    run_id = str(run_entry["id"])
+
+    def _next_step(kind: str) -> dict[str, Any] | None:
+        matches = [s for s in run_steps if s["kind"] == kind]
+        if not matches:
+            return None
+        key = (run_id, kind)
+        idx = step_cursors.get(key, 0)
+        chosen = matches[min(idx, len(matches) - 1)]
+        step_cursors[key] = idx + 1
+        return chosen
+
+    def _latest_step(kind: str) -> dict[str, Any] | None:
+        matches = [s for s in run_steps if s["kind"] == kind]
+        if not matches:
+            return None
+        key = (run_id, kind)
+        idx = max(0, step_cursors.get(key, 1) - 1)
+        return matches[min(idx, len(matches) - 1)]
+
+    if etype == "run.started":
+        return run_start
+    if etype == "run.phase_changed":
+        phase = str((ev.payload or {}).get("phase", ""))
+        if phase == "in_review":
+            step = _next_step("review")
+            return int(step["offset_ms"]) if step else run_start
+        if phase == "auto_fixing":
+            step = _next_step("autofix")
+            return int(step["offset_ms"]) if step else run_start
+        if phase == "verifying":
+            step = _next_step("verify")
+            return int(step["offset_ms"]) if step else run_start
+        if phase == "merging":
+            step = _latest_step("merge") or _next_step("merge")
+            return int(step["offset_ms"]) if step else run_end
+        return run_start
+    if etype == "review.skeptic_verified":
+        step = _latest_step("review")
+        if step is None:
+            return run_start
+        return min(int(step["end_offset_ms"]), int(step["offset_ms"]) + 20)
+    if etype == "review.poc_verified":
+        step = _latest_step("review")
+        if step is None:
+            return run_start
+        return min(int(step["end_offset_ms"]), int(step["offset_ms"]) + 45)
+    if etype == "run.merge_queued":
+        step = _next_step("merge")
+        return int(step["offset_ms"]) if step else run_end
+    if etype == "run.merge_reverified":
+        verifies = [s for s in run_steps if s["kind"] == "verify"]
+        if verifies:
+            return int(verifies[-1]["end_offset_ms"])
+        step = _latest_step("merge")
+        return max(run_start, int(step["offset_ms"]) - 2) if step else run_end
+    if etype in {"run.merged", "run.needs_human"}:
+        return run_end
+    return run_start
+
+
 def _normalize_trace_snapshot(
     *,
     trace_id: str,
@@ -1815,11 +1926,12 @@ def _normalize_trace_snapshot(
     store: RuntimeStore,
     spec_store: FilesystemSpecStore,
     expected_spec_order: list[str] | None = None,
+    parallel_waves: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """Serialize real SQLite `runs`, `timeline_steps`, `review_findings`, `events`, and gates.
 
     Normalizes ephemeral UUIDs, temp directory paths, commit SHAs, and wall-clock timestamps
-    into deterministic relative `offset_ms` timelines with zero absolute host paths.
+    into deterministic causal relative `offset_ms` timelines with zero absolute host paths.
     """
     raw_runs = store.list_runs(limit=100)
     if expected_spec_order:
@@ -1878,17 +1990,42 @@ def _normalize_trace_snapshot(
     runs_out: list[dict[str, Any]] = []
     timeline_steps_out: list[dict[str, Any]] = []
     review_findings_out: list[dict[str, Any]] = []
+    steps_by_norm_run_id: dict[str, list[dict[str, Any]]] = {}
 
-    cursor_ms = 0
+    # Determine wave-based start offsets (parallel waves overlap; sequential runs advance)
+    wave_by_spec: dict[str, int] = {}
+    if parallel_waves:
+        for w_idx, wave_specs in enumerate(parallel_waves):
+            for sid in wave_specs:
+                wave_by_spec[sid] = w_idx
+
+    wave_start_ms: dict[int, int] = {0: 0}
+    wave_max_end_ms: dict[int, int] = {}
+    branch_merge_tail_ms: dict[str, int] = {}
+    seq_cursor_ms = 0
+
     for run in raw_runs:
         detail = details_by_raw_id[run.id]
-        run_start_offset = cursor_ms
         norm_run_id = run_id_map[run.id]
 
+        if parallel_waves and run.spec_id in wave_by_spec:
+            w_idx = wave_by_spec[run.spec_id]
+            if w_idx not in wave_start_ms:
+                prev_end = max(
+                    (wave_max_end_ms.get(i, 0) for i in range(w_idx)),
+                    default=0,
+                )
+                wave_start_ms[w_idx] = prev_end + 10
+            run_start_offset = wave_start_ms[w_idx]
+        else:
+            run_start_offset = seq_cursor_ms
+
+        run_cursor = run_start_offset
         coding_ms = 0
         review_ms = 0
         autofix_ms = 0
         verify_ms = 0
+        run_steps_list: list[dict[str, Any]] = []
 
         for step in detail.steps:
             has_poc_or_skeptic = "Skeptic" in step.output_excerpt or "PoC" in step.output_excerpt
@@ -1897,9 +2034,17 @@ def _normalize_trace_snapshot(
                 step.duration_ms,
                 has_poc_or_skeptic=has_poc_or_skeptic,
             )
-            step_start_offset = cursor_ms
-            step_end_offset = cursor_ms + dur
-            cursor_ms = step_end_offset
+            if parallel_waves and step.kind == StepKind.MERGE:
+                prior_merge_end = branch_merge_tail_ms.get(run.target_branch, 0)
+                if prior_merge_end > run_cursor:
+                    run_cursor = prior_merge_end
+            step_start_offset = run_cursor
+            step_end_offset = run_cursor + dur
+            run_cursor = step_end_offset
+            if step.kind == StepKind.MERGE:
+                branch_merge_tail_ms[run.target_branch] = max(
+                    branch_merge_tail_ms.get(run.target_branch, 0), step_end_offset
+                )
 
             if step.kind == StepKind.CODING:
                 coding_ms += dur
@@ -1910,23 +2055,25 @@ def _normalize_trace_snapshot(
             elif step.kind == StepKind.VERIFY:
                 verify_ms += dur
 
-            timeline_steps_out.append(
-                {
-                    "id": step_id_map[step.id],
-                    "run_id": norm_run_id,
-                    "spec_id": run.spec_id,
-                    "round_num": step.round_num,
-                    "kind": step.kind.value,
-                    "status": step.status.value,
-                    "summary": _clean(step.summary),
-                    "duration_ms": dur,
-                    "offset_ms": step_start_offset,
-                    "end_offset_ms": step_end_offset,
-                    "output_excerpt": _clean(step.output_excerpt),
-                    "diff_excerpt": _clean(step.diff_excerpt),
-                    "lessons_injected": list(step.lessons_injected),
-                }
-            )
+            step_dict = {
+                "id": step_id_map[step.id],
+                "run_id": norm_run_id,
+                "spec_id": run.spec_id,
+                "round_num": step.round_num,
+                "kind": step.kind.value,
+                "status": step.status.value,
+                "summary": _clean(step.summary),
+                "duration_ms": dur,
+                "offset_ms": step_start_offset,
+                "end_offset_ms": step_end_offset,
+                "output_excerpt": _clean(step.output_excerpt),
+                "diff_excerpt": _clean(step.diff_excerpt),
+                "lessons_injected": list(step.lessons_injected),
+            }
+            timeline_steps_out.append(step_dict)
+            run_steps_list.append(step_dict)
+
+        steps_by_norm_run_id[norm_run_id] = run_steps_list
 
         for finding in detail.findings:
             review_findings_out.append(
@@ -1956,7 +2103,13 @@ def _normalize_trace_snapshot(
                 }
             )
 
-        run_end_offset = cursor_ms
+        run_end_offset = run_cursor
+        if parallel_waves and run.spec_id in wave_by_spec:
+            w_idx = wave_by_spec[run.spec_id]
+            wave_max_end_ms[w_idx] = max(wave_max_end_ms.get(w_idx, 0), run_end_offset)
+        else:
+            seq_cursor_ms = run_end_offset + 10
+
         runs_out.append(
             {
                 "id": norm_run_id,
@@ -1987,24 +2140,65 @@ def _normalize_trace_snapshot(
                 "end_offset_ms": run_end_offset,
             }
         )
-        cursor_ms += 10
+
+    total_duration_ms = max((int(r["end_offset_ms"]) for r in runs_out), default=0)
+    run_by_norm_id = {str(r["id"]): r for r in runs_out}
+    run_by_spec_id = {str(r["spec_id"]): r for r in runs_out}
 
     raw_events = store.list_events(since_id=0, limit=500)
-    # Sort concurrent events deterministically when multiple threads emitted events out of order
-    # while keeping strictly monotonic synthetic offset_ms.
-    if expected_spec_order and trace_id == "trace-concurrent-merge-queue":
-        spec_rank = {sid: idx for idx, sid in enumerate(expected_spec_order)}
-        raw_events.sort(
-            key=lambda ev: (
-                0 if ev.event_type == "scheduler.deferred" else 1,
-                spec_rank.get(ev.spec_id or "", 999),
-                ev.id,
-            )
+    step_cursors: dict[tuple[str, str], int] = {}
+    enriched_events: list[tuple[int, int, int, int, Any]] = []
+    event_priority_map: dict[str, int] = {
+        "run.started": 10,
+        "scheduler.deferred": 15,
+        "run.phase_changed": 20,
+        "review.skeptic_verified": 25,
+        "review.poc_verified": 30,
+        "run.merge_reverified": 35,
+        "run.merge_queued": 40,
+        "run.merged": 50,
+        "run.needs_human": 50,
+    }
+    spec_rank = (
+        {sid: idx for idx, sid in enumerate(expected_spec_order)} if expected_spec_order else {}
+    )
+
+    for ev in raw_events:
+        ev_norm_rid: str | None = run_id_map.get(ev.run_id, ev.run_id) if ev.run_id else None
+        run_entry = (
+            run_by_norm_id.get(ev_norm_rid)
+            if ev_norm_rid
+            else (run_by_spec_id.get(ev.spec_id) if ev.spec_id else None)
+        )
+        run_steps = steps_by_norm_run_id.get(str(run_entry["id"]), []) if run_entry else []
+        ev_offset = _compute_causal_event_offset(
+            ev,
+            run_entry=run_entry,
+            run_steps=run_steps,
+            step_cursors=step_cursors,
+            total_duration_ms=total_duration_ms,
+        )
+        ev_prio = event_priority_map.get(str(ev.event_type), 30)
+        enriched_events.append(
+            (ev_offset, ev_prio, spec_rank.get(ev.spec_id or "", 999), int(ev.id), ev)
         )
 
+    if parallel_waves:
+        # Multi-threaded concurrent traces sort by causal logical timestamp & event priority
+        enriched_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    else:
+        # Single-threaded traces preserve exact SQLite WAL emission order with monotonic timestamps
+        monotone_offset = 0
+        fixed_enriched: list[tuple[int, int, int, int, Any]] = []
+        for ev_offset, ev_prio, s_rank, ev_id, ev in enriched_events:
+            clamped = max(monotone_offset, min(total_duration_ms, ev_offset))
+            monotone_offset = clamped
+            fixed_enriched.append((clamped, ev_prio, s_rank, ev_id, ev))
+        enriched_events = fixed_enriched
+
     events_out: list[dict[str, Any]] = []
-    event_step_ms = max(5, cursor_ms // max(1, len(raw_events)))
-    for idx, ev in enumerate(raw_events, start=1):
+    for idx, (ev_offset, _prio, _s_rank, _ev_id, ev) in enumerate(enriched_events, start=1):
+        final_offset = total_duration_ms if idx == len(enriched_events) else ev_offset
         events_out.append(
             {
                 "seq": idx,
@@ -2013,7 +2207,7 @@ def _normalize_trace_snapshot(
                 "run_id": run_id_map.get(ev.run_id, ev.run_id) if ev.run_id else None,
                 "message": _clean(ev.message),
                 "payload": _clean(ev.payload),
-                "offset_ms": (idx - 1) * event_step_ms,
+                "offset_ms": final_offset,
             }
         )
 
@@ -2044,7 +2238,8 @@ def _normalize_trace_snapshot(
         "title_zh": title_zh,
         "subtitle_zh": subtitle_zh,
         "scenario_summary_zh": scenario_summary_zh,
-        "total_duration_ms": cursor_ms,
+        "timing_mode": "synthetic_causal",
+        "total_duration_ms": total_duration_ms,
         "runs": runs_out,
         "timeline_steps": timeline_steps_out,
         "review_findings": review_findings_out,
@@ -2474,6 +2669,7 @@ def _record_trace_concurrent_merge_queue() -> dict[str, Any]:
                 store=store,
                 spec_store=spec_store,
                 expected_spec_order=["FIX-003", "FIX-001", "FIX-002"],
+                parallel_waves=[["FIX-001", "FIX-003"], ["FIX-002"]],
             )
 
 
@@ -2821,6 +3017,77 @@ def render_codebase_map_markdown(extracted: dict[str, Any]) -> str:
 # ----------------------------------------------------------------------
 
 
+POLICY_LAB_ANCHOR_SPECS: dict[str, dict[str, tuple[str, str, str]]] = {
+    "gates": {
+        "impl": (
+            "forgecruise/workspace.py",
+            "evaluate_path_boundaries",
+            "路径边界与受保护目录确定性校验",
+        ),
+        "test": (
+            "tests/unit/test_path_guards.py",
+            "test_evaluate_path_boundaries_preserves_leading_dot_paths",
+            "点目录路径边界保留单元测试",
+        ),
+    },
+    "poc": {
+        "impl": (
+            "forgecruise/review.py",
+            "classify_poc_execution",
+            "临时沙箱 PoC 退出码与输出分类裁决",
+        ),
+        "test": (
+            "tests/unit/test_poc_verification_gate.py",
+            "test_classify_poc_execution_covers_refuted_confirmed_and_inconclusive",
+            "PoC 退出码与异常输出分类单元测试",
+        ),
+    },
+    "epistemic": {
+        "impl": (
+            "forgecruise/harness/lessons.py",
+            "LessonInjector.select_for_coding",
+            "编码侧激活经验筛选（独立审查恒零注入）",
+        ),
+        "test": (
+            "tests/unit/test_harness_and_lessons.py",
+            "test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
+            "经验筛选与审查零注入认识论隔离测试",
+        ),
+    },
+    "concurrency": {
+        "impl": (
+            "forgecruise/workspace.py",
+            "paths_may_overlap",
+            "Spec allowed_paths 路径重叠判定",
+        ),
+        "test": (
+            "tests/unit/test_concurrency_primitives.py",
+            "test_paths_may_overlap_matrix",
+            "路径重叠判定矩阵测试",
+        ),
+    },
+}
+
+
+def extract_policy_lab_anchors(
+    symbol_index_by_file: dict[str, dict[str, dict[str, Any]]],
+    repo_root: Path,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """AST-resolve verbatim source & test anchors for Policy Lab (eliminates handwritten code)."""
+    resolved: dict[str, dict[str, dict[str, Any]]] = {}
+    for policy_id, entries in sorted(POLICY_LAB_ANCHOR_SPECS.items()):
+        resolved[policy_id] = {}
+        for role, (rel_file, symbol_name, label) in entries.items():
+            anchor = resolve_code_anchor(
+                CodeAnchor(file=rel_file, symbol=symbol_name, label=label, context_lines=2),
+                symbol_index_by_file=symbol_index_by_file,
+                repo_root=repo_root,
+                context_label=f"policy_anchors.{policy_id}.{role}",
+            )
+            resolved[policy_id][role] = anchor.model_dump()
+    return resolved
+
+
 def extract_explorer_payload(
     *,
     repo_root: Path = REPO_ROOT,
@@ -2835,6 +3102,7 @@ def extract_explorer_payload(
     configs = extract_configs_catalog(symbol_index_by_file)
     cli_commands = extract_cli_commands(repo_root)
     api_routes = extract_api_routes(repo_root)
+    policy_anchors = extract_policy_lab_anchors(symbol_index_by_file, repo_root)
 
     overview_path = repo_root / OVERVIEW_MD_REL
     if not overview_path.is_file():
@@ -2880,6 +3148,7 @@ def extract_explorer_payload(
         "configs": configs,
         "cli_commands": cli_commands,
         "api_routes": api_routes,
+        "policy_anchors": policy_anchors,
         "overview_markdown": overview_markdown,
         "tours": tours,
         "traces": traces,

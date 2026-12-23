@@ -47,9 +47,10 @@ ForgeCruise 回归软件工程的四个本质不变量：
 
 ## 三、启动本地交互式架构浏览器（`docs-app/`）
 
-想要以可视化拓扑图、双粒度代码锚点切片与 4 条真实运行轨迹回放来深入探索 ForgeCruise 源码，可在仓库根目录一键启动本地交互式浏览器：
+想要以可视化拓扑图、双粒度代码锚点切片与 4 条真实运行轨迹回放来深入探索 ForgeCruise 源码，请先准备好本机 Python 3.12 虚拟环境（已安装本项目及 `pytest` 依赖，并确保 `git` 与 Node.js 22+ 在 `PATH` 中），随后在仓库根目录启动本地交互式浏览器：
 
 ```bash
+source .venv/bin/activate
 cd docs-app && npm install && npm run dev
 ```
 

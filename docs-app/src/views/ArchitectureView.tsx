@@ -34,6 +34,7 @@ import {
 import { memo, useEffect, useMemo, useState } from "react";
 import { CodeSpotlight } from "../components/CodeSpotlight";
 import { SystemPanoramaCanvas } from "../components/SystemPanoramaCanvas";
+import { useLiveSnippet } from "../utils/useLiveSnippet";
 import type {
   DependencyEdge,
   DomainItem,
@@ -780,16 +781,6 @@ function ArchGraphCanvasInner({
   );
 }
 
-interface LiveSnippetPayload {
-  file: string;
-  start_line: number;
-  end_line: number;
-  snippet_start_line: number;
-  snippet_end_line: number;
-  snippet: string;
-  truncated: boolean;
-}
-
 function buildFallbackSymbolCode(symbol: ModuleSymbol): string {
   const lines: string[] = [];
   if (symbol.signature) {
@@ -883,9 +874,6 @@ function ModuleInspectorDrawer({
   const [selectedSymbolName, setSelectedSymbolName] = useState<string>(
     focusedSymbolName,
   );
-  const [liveSnippet, setLiveSnippet] = useState<LiveSnippetPayload | null>(
-    null,
-  );
 
   // Reset selected symbol when switching modules or focusing a specific symbol
   useEffect(() => {
@@ -907,7 +895,6 @@ function ModuleInspectorDrawer({
     } else {
       setSelectedSymbolName(module.symbols[0]?.qualified_name ?? "");
     }
-    setLiveSnippet(null);
   }, [module.path, module.symbols, focusedSymbolName]);
 
   const filteredSymbols = useMemo(() => {
@@ -929,31 +916,18 @@ function ModuleInspectorDrawer({
     [module.symbols, selectedSymbolName, filteredSymbols],
   );
 
-  // Fetch verbatim snippet from Vite dev server when available
-  useEffect(() => {
-    if (!selectedSymbol || explorerMeta?.mode !== "dev") {
-      setLiveSnippet(null);
-      return;
-    }
-    let active = true;
-    const params = new URLSearchParams({
-      file: module.path,
-      start: String(selectedSymbol.start_line),
-      end: String(selectedSymbol.end_line),
-      context: "3",
-    });
-    fetch(`/__explorer/snippet?${params.toString()}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload: LiveSnippetPayload | null) => {
-        if (active) setLiveSnippet(payload);
-      })
-      .catch(() => {
-        if (active) setLiveSnippet(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [module.path, selectedSymbol, explorerMeta?.mode]);
+  // Fetch key-matched verbatim snippet from Vite dev server when available
+  const liveSnippet = useLiveSnippet(
+    selectedSymbol
+      ? {
+          file: module.path,
+          startLine: selectedSymbol.start_line,
+          endLine: selectedSymbol.end_line,
+          contextLines: 3,
+        }
+      : null,
+    explorerMeta,
+  );
 
   const matchedTourAnchor = useMemo(
     () =>

@@ -679,7 +679,7 @@ export function TracePlayerView({
 
     const activeSpecIds: string[] = [];
 
-    // 1. Overlapping runs at playheadMs
+    // 1. Real overlapping runs at playheadMs
     for (const run of activeTrace.runs) {
       if (run.offset_ms <= playheadMs && playheadMs <= run.end_offset_ms) {
         if (!activeSpecIds.includes(run.spec_id)) {
@@ -688,28 +688,13 @@ export function TracePlayerView({
       }
     }
 
-    // 2. When scrubbed onto a `scheduler.deferred` event, both the blocking Spec and the parallel disjoint Spec occupy the 2 slots
-    if (currentEvent?.event_type === "scheduler.deferred") {
-      const blockingSpec = extractBlockingSpecFromDeferMessage(
-        currentEvent.message,
-      );
-      if (blockingSpec && !activeSpecIds.includes(blockingSpec)) {
-        activeSpecIds.unshift(blockingSpec);
-      }
-      for (const run of activeTrace.runs) {
-        if (
-          run.spec_id !== currentEvent.spec_id &&
-          !activeSpecIds.includes(run.spec_id) &&
-          activeSpecIds.length < capacity
-        ) {
-          activeSpecIds.push(run.spec_id);
-        }
-      }
-    } else if (
+    // Fallback for single-spec pre-step frames (non-terminal events without overlapping runs)
+    if (
       activeSpecIds.length === 0 &&
       currentEvent?.spec_id &&
       currentEvent.event_type !== "run.merged" &&
-      currentEvent.event_type !== "run.needs_human"
+      currentEvent.event_type !== "run.needs_human" &&
+      currentEvent.event_type !== "scheduler.deferred"
     ) {
       activeSpecIds.push(currentEvent.spec_id);
     }
@@ -1391,6 +1376,14 @@ export function TracePlayerView({
             <span className="fc-pill fc-pill-neutral fc-mono">
               {swimlanes.length} 条 Spec 泳道
             </span>
+            {activeTrace?.timing_mode === "synthetic_causal" ? (
+              <span
+                className="fc-pill fc-pill-neutral text-[10.5px]"
+                title="轨迹事件与步骤来自真实控制面运行，耗时按确定性逻辑因果时序归一化（非挂钟实测）"
+              >
+                逻辑因果时序（确定性模拟耗时）
+              </span>
+            ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
             <span className="fc-pill fc-pill-accent">

@@ -18,47 +18,66 @@ export interface SnippetRequest {
   contextLines?: number;
 }
 
+interface KeyedSnippetState {
+  key: string;
+  payload: LiveSnippetResult;
+}
+
 /**
  * Fetches a live repo-relative code snippet via the dev-only Vite middleware
- * `/__explorer/snippet`. In static builds or offline mode, returns `null` cleanly
- * so callers fall back to embedded extracted signatures/definitions.
+ * `/__explorer/snippet`. Keys results by `(file, start, end, context)` so switching
+ * symbols never flashes stale snippet contents under a new filename.
  */
 export function useLiveSnippet(
   request: SnippetRequest | null,
   explorerMeta: ExplorerMeta | null,
 ): LiveSnippetResult | null {
-  const [result, setResult] = useState<LiveSnippetResult | null>(null);
+  const [state, setState] = useState<KeyedSnippetState | null>(null);
 
   const file = request?.file ?? "";
-  const startLine = request?.startLine ?? 1;
-  const endLine = request?.endLine ?? 1;
-  const contextLines = request?.contextLines ?? 2;
+  const startLine = Math.max(1, request?.startLine ?? 1);
+  const endLine = Math.max(startLine, request?.endLine ?? startLine);
+  const contextLines = Math.max(0, request?.contextLines ?? 2);
   const isDev = explorerMeta?.mode === "dev";
+  const requestKey =
+    isDev && file ? `${file}:${startLine}:${endLine}:${contextLines}` : "";
 
   useEffect(() => {
-    if (!isDev || !file) {
-      setResult(null);
+    if (!requestKey) {
+      setState(null);
       return;
     }
     let active = true;
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
     const params = new URLSearchParams({
       file,
-      start: String(Math.max(1, startLine)),
-      end: String(Math.max(startLine, endLine)),
-      context: String(Math.max(0, contextLines)),
+      start: String(startLine),
+      end: String(endLine),
+      context: String(contextLines),
     });
-    fetch(`/__explorer/snippet?${params.toString()}`)
+    fetch(`/__explorer/snippet?${params.toString()}`, {
+      signal: controller?.signal,
+    })
       .then((res) => (res.ok ? res.json() : null))
       .then((payload: LiveSnippetResult | null) => {
-        if (active) setResult(payload);
+        if (!active) return;
+        if (payload && typeof payload.snippet === "string") {
+          setState({ key: requestKey, payload });
+        } else {
+          setState((prev) => (prev?.key === requestKey ? null : prev));
+        }
       })
       .catch(() => {
-        if (active) setResult(null);
+        if (active) {
+          setState((prev) => (prev?.key === requestKey ? null : prev));
+        }
       });
     return () => {
       active = false;
+      controller?.abort();
     };
-  }, [isDev, file, startLine, endLine, contextLines]);
+  }, [requestKey, file, startLine, endLine, contextLines]);
 
-  return result;
+  return state && state.key === requestKey ? state.payload : null;
 }

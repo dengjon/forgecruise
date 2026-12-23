@@ -601,20 +601,24 @@
           if (!codeEl) return;
           var text = codeEl.textContent || "";
           var button = ev.currentTarget;
-          function done() {
-            button.textContent = "已复制";
-            window.setTimeout(function () { button.textContent = "复制"; }, 1400);
+          function showFeedback(label) {
+            button.textContent = label;
+            window.setTimeout(function () { button.textContent = "复制"; }, 1600);
           }
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(done, done);
+            navigator.clipboard.writeText(text).then(
+              function () { showFeedback("已复制"); },
+              function () { showFeedback("复制失败，请手动复制"); }
+            );
           } else {
             var ta = document.createElement("textarea");
             ta.value = text;
             document.body.appendChild(ta);
             ta.select();
-            try { document.execCommand("copy"); } catch (e) {}
+            var copied = false;
+            try { copied = document.execCommand("copy"); } catch (e) { copied = false; }
             document.body.removeChild(ta);
-            done();
+            showFeedback(copied ? "已复制" : "复制失败，请手动复制");
           }
         });
       }

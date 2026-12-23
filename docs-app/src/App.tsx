@@ -11,7 +11,7 @@ import {
   Search,
   Sun,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CommandPalette,
   type CommandPaletteNavigation,
@@ -67,6 +67,42 @@ const NAV_TABS: Array<{
   { id: "contracts", label: "契约与门控", icon: FileText },
 ];
 
+const SUPPORTED_SCHEMA_VERSION = "1.0";
+
+export function validateExplorerData(raw: unknown): ExplorerData {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("explorer-data.json 顶层结构无效（需为 JSON 对象）");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema_version !== SUPPORTED_SCHEMA_VERSION) {
+    throw new Error(
+      `explorer-data.json schema_version 不兼容：期望 ${SUPPORTED_SCHEMA_VERSION}，实际 ${String(obj.schema_version ?? "missing")}`,
+    );
+  }
+  const requiredArrays = [
+    "domains",
+    "modules",
+    "edges",
+    "models",
+    "cli_commands",
+    "api_routes",
+    "tours",
+    "traces",
+  ] as const;
+  for (const key of requiredArrays) {
+    if (!Array.isArray(obj[key])) {
+      throw new Error(`explorer-data.json 缺少合法数组字段: ${key}`);
+    }
+  }
+  if (!obj.stats || typeof obj.stats !== "object") {
+    throw new Error("explorer-data.json 缺少合法对象字段: stats");
+  }
+  if (!obj.configs || typeof obj.configs !== "object") {
+    throw new Error("explorer-data.json 缺少合法对象字段: configs");
+  }
+  return raw as ExplorerData;
+}
+
 export interface AppProps {
   initialData?: ExplorerData | null;
   initialMeta?: ExplorerMeta | null;
@@ -103,25 +139,47 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
     writeUrlState(urlState);
   }, [urlState]);
 
+  const fetchSeqRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
   // Fetch explorer-data.json on startup if not provided via props
   const fetchExplorerData = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    fetchAbortRef.current?.abort();
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    fetchAbortRef.current = controller;
     try {
       setLoading(true);
-      const res = await fetch(`/explorer-data.json?t=${Date.now()}`);
+      const res = await fetch(`/explorer-data.json?t=${Date.now()}`, {
+        signal: controller?.signal,
+      });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: 无法加载 explorer-data.json`);
       }
-      const payload = (await res.json()) as ExplorerData;
+      const raw: unknown = await res.json();
+      const payload = validateExplorerData(raw);
+      if (seq !== fetchSeqRef.current) return;
       setData(payload);
       setError(null);
       setLastSyncedAt(Date.now());
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setError(
         err instanceof Error ? err.message : "加载架构数据失败，请重试",
       );
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -513,6 +571,7 @@ export function App({ initialData = null, initialMeta = null }: AppProps) {
                 models={data.models}
                 cliCommands={data.cli_commands}
                 apiRoutes={data.api_routes}
+                policyAnchors={data.policy_anchors}
                 activeLabTab={urlState.lab}
                 activePolicy={urlState.policy}
                 initialSearchQuery={labSearchQuery}

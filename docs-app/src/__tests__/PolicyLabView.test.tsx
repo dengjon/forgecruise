@@ -1,6 +1,22 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { validateExplorerData } from "../App";
+import { useLiveSnippet, type SnippetRequest } from "../utils/useLiveSnippet";
+import {
+  DEFAULT_LAB_LESSONS,
+  isBranchProtected,
+  lessonPathScopeMatches,
+  simulateConcurrencyAndMerge,
+  simulateEpistemicLessons,
+  simulatePocGateVerdict,
+} from "../utils/policySimulators";
 import type { PolicyLabRefTab, PolicySimulatorId } from "../utils/urlState";
 import { PolicyLabView } from "../views/PolicyLabView";
 import { loadRealExplorerData } from "./realDataHelper";
@@ -24,6 +40,7 @@ function RealPolicyLabHarness({
       models={data.models}
       cliCommands={data.cli_commands}
       apiRoutes={data.api_routes}
+      policyAnchors={data.policy_anchors}
       activeLabTab={lab}
       activePolicy={policy}
       theme="light"
@@ -366,5 +383,164 @@ describe("PolicyLabView (real extracted contracts & 4 deterministic simulators)"
     expect(screen.getByTestId("sim-conc-merge-badge")).toHaveTextContent(
       "merge: merge_if_clean_fast_path",
     );
+  });
+
+  it("Parity regressions: AST anchors, PoC exit-1 env errors, fnmatchcase branches, lesson kind/probe, diff-branch conflict, schema validation", () => {
+    const data = loadRealExplorerData();
+    // AST-extracted verbatim policy anchors (no handwritten pseudo-code fields)
+    expect(data.policy_anchors?.epistemic?.impl.snippet).toContain("path_globs");
+    expect(data.policy_anchors?.epistemic?.impl.snippet).not.toContain(
+      "applies_to_paths",
+    );
+    expect(data.policy_anchors?.poc?.impl.snippet).toContain(
+      "_POC_INCONCLUSIVE_MARKER_RE",
+    );
+
+    // Exit 1 with ImportError or empty output -> inconclusive (matching Python review.py)
+    const pocImportErr = simulatePocGateVerdict({
+      pocGateMode: "blocking_only",
+      severity: "blocker",
+      category: "correctness",
+      filePath: "forgecruise/engine.py",
+      corePathGlobs: ["**"],
+      exitCode: 1,
+      exit1OutputKind: "collection_or_import_error",
+      inconclusivePolicy: "keep_blocking",
+    });
+    expect(pocImportErr.pocStatus).toBe("inconclusive");
+    expect(pocImportErr.blocksMerge).toBe(true);
+
+    const pocEmptyDowngrade = simulatePocGateVerdict({
+      pocGateMode: "blocking_only",
+      severity: "major",
+      category: "boundary",
+      filePath: "forgecruise/engine.py",
+      corePathGlobs: ["**"],
+      exitCode: 1,
+      exit1OutputKind: "empty_output",
+      inconclusivePolicy: "downgrade",
+    });
+    expect(pocEmptyDowngrade.pocStatus).toBe("inconclusive");
+    expect(pocEmptyDowngrade.blocksMerge).toBe(false);
+
+    // Different branches with Spec B drift + conflict must still trip conflict_circuit_breaker
+    const diffBranchConflict = simulateConcurrencyAndMerge({
+      pathOverlapPolicy: "defer",
+      mergeFreshnessPolicy: "trial_merge_verify",
+      specAId: "FIX-001",
+      specABranch: "feat/branch-a",
+      specAPaths: ["forgecruise/engine.py"],
+      specBId: "FIX-002",
+      specBBranch: "feat/branch-b",
+      specBPaths: ["forgecruise/engine.py"],
+      targetBranchAdvanced: true,
+      gitMergeClean: false,
+    });
+    expect(diffBranchConflict.schedulerEventType).toBe("run.started");
+    expect(diffBranchConflict.mergeOutcome).toBe("conflict_circuit_breaker");
+
+    // Lesson path probe & applies_to_kinds parity with forgecruise/harness/lessons.py
+    expect(lessonPathScopeMatches(["src/*a.py"], ["src/b*.py"])).toBe(false);
+    const kindFiltered = simulateEpistemicLessons(
+      [
+        {
+          ...DEFAULT_LAB_LESSONS[0],
+          status: "active",
+          appliesToKinds: ["refactor"],
+        },
+      ],
+      ["forgecruise/workspace.py"],
+      "fix",
+    );
+    expect(kindFiltered.codingInjectedLessons).toHaveLength(0);
+    expect(kindFiltered.reviewInjectedLessons).toHaveLength(0);
+
+    // fnmatchcase parity on multi-segment protected branch patterns
+    expect(isBranchProtected("release/2026/hotfix", ["release/*"])).toBe(true);
+    expect(isBranchProtected("feat/2026/hotfix", ["release/*"])).toBe(false);
+
+    // Runtime ExplorerData schema validation rejects malformed / mismatched snapshots
+    expect(() => validateExplorerData(null)).toThrow();
+    expect(() => validateExplorerData({ schema_version: "2.0" })).toThrow();
+    expect(() =>
+      validateExplorerData({ schema_version: "1.0", domains: [] }),
+    ).toThrow();
+    expect(validateExplorerData(data).schema_version).toBe("1.0");
+  });
+
+  it("useLiveSnippet clears stale snippet immediately when switching target file/symbol", async () => {
+    const resolvers: Array<(value: Response) => void> = [];
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    function SnippetProbe({ req }: { req: SnippetRequest }) {
+      const live = useLiveSnippet(req, { repoRoot: "/repo", mode: "dev" });
+      return (
+        <div data-testid="snippet-probe">
+          {live ? `${live.file}:${live.snippet}` : "fallback"}
+        </div>
+      );
+    }
+
+    try {
+      const { rerender } = render(
+        <SnippetProbe
+          req={{ file: "forgecruise/a.py", startLine: 1, endLine: 2 }}
+        />,
+      );
+      resolvers[0]?.(
+        new Response(
+          JSON.stringify({
+            file: "forgecruise/a.py",
+            start_line: 1,
+            end_line: 2,
+            snippet_start_line: 1,
+            snippet_end_line: 2,
+            snippet: "CODE_A",
+            truncated: false,
+          }),
+          { status: 200 },
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("snippet-probe")).toHaveTextContent(
+          "forgecruise/a.py:CODE_A",
+        ),
+      );
+
+      // Immediately switch target -> must NOT display CODE_A while second request is pending
+      rerender(
+        <SnippetProbe
+          req={{ file: "forgecruise/b.py", startLine: 10, endLine: 12 }}
+        />,
+      );
+      expect(screen.getByTestId("snippet-probe")).toHaveTextContent("fallback");
+
+      resolvers[1]?.(
+        new Response(
+          JSON.stringify({
+            file: "forgecruise/b.py",
+            start_line: 10,
+            end_line: 12,
+            snippet_start_line: 10,
+            snippet_end_line: 12,
+            snippet: "CODE_B",
+            truncated: false,
+          }),
+          { status: 200 },
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("snippet-probe")).toHaveTextContent(
+          "forgecruise/b.py:CODE_B",
+        ),
+      );
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 });

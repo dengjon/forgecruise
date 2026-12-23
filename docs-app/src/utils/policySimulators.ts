@@ -206,7 +206,7 @@ export function pathsMayOverlap(pathsA: string[], pathsB: string[]): boolean {
 // Simulator 1: Four-Gate & Path Boundary Simulator
 // ---------------------------------------------------------------------------
 
-export type SpecKindInput = "fix" | "feat" | "refactor" | "perf" | "spike";
+export type SpecKindInput = "fix" | "feat" | "refactor" | "perf";
 
 export interface FourGateInput {
   specId: string;
@@ -249,6 +249,49 @@ export interface FourGateSimulationResult {
   stages: GateStageResult[];
 }
 
+function fnmatchcaseToRegex(pattern: string): RegExp {
+  // Mirrors Python fnmatch.translate(pattern) semantics (* matches across '/')
+  let i = 0;
+  let out = "^";
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      out += ".*";
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      out += ".";
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      if (j < pattern.length && pattern[j] === "!") j += 1;
+      if (j < pattern.length && pattern[j] === "]") j += 1;
+      while (j < pattern.length && pattern[j] !== "]") j += 1;
+      if (j >= pattern.length) {
+        out += "\\[";
+        i += 1;
+      } else {
+        let stuff = pattern.slice(i + 1, j).replace(/\\/g, "\\\\");
+        if (stuff.startsWith("!")) {
+          stuff = `^${stuff.slice(1)}`;
+        } else if (stuff.startsWith("^")) {
+          stuff = `\\${stuff}`;
+        }
+        out += `[${stuff}]`;
+        i = j + 1;
+      }
+      continue;
+    }
+    out += escapeRegexChar(ch);
+    i += 1;
+  }
+  out += "$";
+  return new RegExp(out);
+}
+
 export function isBranchProtected(
   branch: string,
   protectedPatterns: string[],
@@ -258,10 +301,7 @@ export function isBranchProtected(
   return protectedPatterns.some((pattern) => {
     const clean = pattern.trim();
     if (!clean) return false;
-    if (clean.includes("*") || clean.includes("?")) {
-      return globToRegex(clean).test(trimmed);
-    }
-    return trimmed === clean;
+    return fnmatchcaseToRegex(clean).test(trimmed);
   });
 }
 
@@ -475,6 +515,11 @@ export type FindingCategoryInput =
 export type PocInconclusivePolicyInput = "keep_blocking" | "downgrade";
 export type PocExitCodeInput = 0 | 1 | 2 | 124 | 127;
 
+export type PocExit1OutputKind =
+  | "assertion_failure"
+  | "collection_or_import_error"
+  | "empty_output";
+
 export interface PocSimulatorInput {
   pocGateMode: PocGateModeInput;
   severity: FindingSeverityInput;
@@ -482,6 +527,7 @@ export interface PocSimulatorInput {
   filePath: string;
   corePathGlobs: string[];
   exitCode: PocExitCodeInput;
+  exit1OutputKind?: PocExit1OutputKind;
   inconclusivePolicy: PocInconclusivePolicyInput;
 }
 
@@ -588,16 +634,46 @@ export function simulatePocGateVerdict(
   }
 
   if (input.exitCode === 1) {
+    const outputKind = input.exit1OutputKind ?? "assertion_failure";
+    if (outputKind === "assertion_failure") {
+      return {
+        eligible: true,
+        skipReasonZh: null,
+        pocStatus: "confirmed",
+        finalDisposition: "confirmed_by_poc",
+        finalSeverity: input.severity,
+        blocksMerge: true,
+        exitCodeMeaningZh,
+        explanationZh:
+          "真实缺陷已坐实：PoC 测试在临时隔离工作树以 exit=1 产生非空业务断言失败（无 ImportError/SyntaxError 环境异常），标记为 confirmed_by_poc，并将精简失败摘录注入下一轮 Auto-Fix。",
+      };
+    }
+
+    const reasonPrefix =
+      outputKind === "empty_output"
+        ? "Exit 1 但输出为空（无法证实为有效业务断言失败）"
+        : "Exit 1 但输出命中环境/收集异常（ImportError / ModuleNotFoundError / SyntaxError）";
+    if (input.inconclusivePolicy === "downgrade") {
+      return {
+        eligible: true,
+        skipReasonZh: null,
+        pocStatus: "inconclusive",
+        finalDisposition: "refuted_by_poc",
+        finalSeverity: "minor",
+        blocksMerge: false,
+        exitCodeMeaningZh: `${reasonPrefix} -> inconclusive`,
+        explanationZh: `${reasonPrefix}，与 forgecruise/review.py classify_poc_execution 一致判为 inconclusive；按 poc_inconclusive_policy=downgrade 降级放行。`,
+      };
+    }
     return {
       eligible: true,
       skipReasonZh: null,
-      pocStatus: "confirmed",
-      finalDisposition: "confirmed_by_poc",
+      pocStatus: "inconclusive",
+      finalDisposition: "active",
       finalSeverity: input.severity,
       blocksMerge: true,
-      exitCodeMeaningZh,
-      explanationZh:
-        "真实缺陷已坐实：PoC 测试在临时隔离工作树以 exit=1 断言失败，标记为 confirmed_by_poc，并将精简失败摘录注入下一轮 Auto-Fix。",
+      exitCodeMeaningZh: `${reasonPrefix} -> inconclusive`,
+      explanationZh: `${reasonPrefix}，与 forgecruise/review.py classify_poc_execution 一致判为 inconclusive；按默认安全策略 poc_inconclusive_policy=keep_blocking 保持原阻塞级（fail-safe）。`,
     };
   }
 
@@ -637,7 +713,8 @@ export interface SampleLessonItem {
   id: string;
   title: string;
   status: LessonStatusInput;
-  appliesToPaths: string[];
+  appliesToKinds: SpecKindInput[];
+  pathGlobs: string[];
   avoidanceRule: string;
 }
 
@@ -654,37 +731,58 @@ export const DEFAULT_LAB_LESSONS: SampleLessonItem[] = [
     id: "LES-001",
     title: "保留点目录前导点，禁止 lstrip('.')",
     status: "active",
-    appliesToPaths: ["forgecruise/workspace.py", "forgecruise/"],
+    appliesToKinds: ["fix", "feat", "refactor", "perf"],
+    pathGlobs: ["forgecruise/workspace.py", "forgecruise/"],
     avoidanceRule: "归一化仓库相对路径时仅移除 './' 前缀，保留 '.github/' 与 '.forgecruise/'。",
   },
   {
     id: "LES-002",
     title: "异步队列合入前执行 trial-merge 新鲜度校验",
     status: "candidate",
-    appliesToPaths: ["forgecruise/engine.py", "forgecruise/scheduler.py"],
+    appliesToKinds: ["fix", "feat", "refactor", "perf"],
+    pathGlobs: ["forgecruise/engine.py", "forgecruise/scheduler.py"],
     avoidanceRule: "当目标分支 HEAD 前进时先执行临时合并验证再提交合入。",
   },
   {
     id: "LES-003",
     title: "只读前端严禁暴露状态变更按钮",
     status: "archived",
-    appliesToPaths: ["web/src/"],
+    appliesToKinds: ["fix", "feat", "refactor", "perf"],
+    pathGlobs: ["web/src/"],
     avoidanceRule: "前端仅调用 GET /api/* 与 SSE，所有变更通过 CLI 提示引导。",
   },
 ];
 
-function lessonScopeMatches(
+export function lessonPathScopeMatches(
   specAllowedPaths: string[],
-  lessonPaths: string[],
+  lessonGlobs: string[],
 ): boolean {
-  if (lessonPaths.length === 0) return true;
-  if (specAllowedPaths.length === 0) return true;
-  return pathsMayOverlap(specAllowedPaths, lessonPaths);
+  // Mirrors forgecruise/harness/lessons.py _path_scope_matches exactly
+  if (specAllowedPaths.length === 0 || lessonGlobs.includes("**")) {
+    return true;
+  }
+  for (const allowed of specAllowedPaths) {
+    const clean = allowed.trim().replace(/\/+$/, "");
+    const probeFile = `${clean}/_probe.py`;
+    for (const glob of lessonGlobs) {
+      const cleanGlob = glob.trim();
+      const strippedGlob = cleanGlob.replace(/[/*]+$/, "");
+      if (
+        matchRepoPathRule(clean, cleanGlob) ||
+        matchRepoPathRule(probeFile, cleanGlob) ||
+        matchRepoPathRule(strippedGlob, allowed)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function simulateEpistemicLessons(
   lessons: SampleLessonItem[],
   specAllowedPaths: string[],
+  specKind: SpecKindInput = "fix",
 ): EpistemicSimulationResult {
   const codingInjectedLessons: SampleLessonItem[] = [];
   const skippedLessons: Array<{ lesson: SampleLessonItem; reasonZh: string }> =
@@ -701,10 +799,17 @@ export function simulateEpistemicLessons(
       });
       continue;
     }
-    if (!lessonScopeMatches(specAllowedPaths, lesson.appliesToPaths)) {
+    if (!lesson.appliesToKinds.includes(specKind)) {
       skippedLessons.push({
         lesson,
-        reasonZh: `路径作用域 (${lesson.appliesToPaths.join(", ")}) 与当前 Spec allowed_paths 无交集。`,
+        reasonZh: `applies_to_kinds ([${lesson.appliesToKinds.join(", ")}]) 不包含当前 Spec 类型 '${specKind}'。`,
+      });
+      continue;
+    }
+    if (!lessonPathScopeMatches(specAllowedPaths, lesson.pathGlobs)) {
+      skippedLessons.push({
+        lesson,
+        reasonZh: `path_globs (${lesson.pathGlobs.join(", ")}) 与当前 Spec allowed_paths 未命中。`,
       });
       continue;
     }
@@ -755,7 +860,7 @@ export interface ConcurrencySimulationResult {
   sameTargetBranch: boolean;
   pathsOverlap: boolean;
   dispatchDecision: "parallel" | "deferred";
-  schedulerEventType: "scheduler.dispatched" | "scheduler.deferred";
+  schedulerEventType: "run.started" | "scheduler.deferred";
   dispatchDetailZh: string;
   mergeQueueSerialized: boolean;
   mergeOutcome:
@@ -781,30 +886,30 @@ export function simulateConcurrencyAndMerge(
     : "parallel";
   const schedulerEventType = shouldDefer
     ? "scheduler.deferred"
-    : "scheduler.dispatched";
+    : "run.started";
 
   let dispatchDetailZh = "";
   if (shouldDefer) {
     dispatchDetailZh = `${input.specBId} 与运行中的 ${input.specAId} 同指向 '${input.specABranch}' 且 allowed_paths 重叠；path_overlap_policy=defer 触发延后排队（发射 scheduler.deferred），等待 ${input.specAId} 完成后再在最新基线上启动。`;
   } else if (!sameTargetBranch) {
-    dispatchDetailZh = `两者目标分支不同（'${input.specABranch}' vs '${input.specBBranch}'），即使路径规则重叠也不会产生同分支冲突，调度器立即并发派发。`;
+    dispatchDetailZh = `两者目标分支不同（'${input.specABranch}' vs '${input.specBBranch}'），即使路径规则重叠也不会产生同分支冲突，调度器立即并发派发（发射 run.started）。`;
   } else if (!pathsOverlap) {
-    dispatchDetailZh = `两者 allowed_paths 完全不相交，即使共享目标分支 '${input.specABranch}' 也可立即并发执行编码与审查。`;
+    dispatchDetailZh = `两者 allowed_paths 完全不相交，即使共享目标分支 '${input.specABranch}' 也可立即并发执行编码与审查（发射 run.started）。`;
   } else {
-    dispatchDetailZh = `路径虽有重叠，但当前配置 path_overlap_policy=allow，调度器放行并发执行，交由后续按分支串行 Merge Queue 处理冲突。`;
+    dispatchDetailZh = `路径虽有重叠，但当前配置 path_overlap_policy=allow，调度器放行并发执行（发射 run.started），交由后续按分支串行 Merge Queue 处理冲突。`;
   }
 
   let mergeOutcome: ConcurrencySimulationResult["mergeOutcome"];
   let mergeDetailZh: string;
 
-  if (!sameTargetBranch || !input.targetBranchAdvanced) {
+  if (!input.targetBranchAdvanced) {
     mergeOutcome = "direct_merge";
     mergeDetailZh = sameTargetBranch
       ? `目标分支 '${input.specBBranch}' HEAD 未发生漂移，通过单分支串行队列直接合入。`
-      : `两个 Spec 分别归属各自目标分支队列（'${input.specABranch}' 与 '${input.specBBranch}'），互不阻塞直接合入。`;
+      : `两个 Spec 分别归属各自目标分支队列（'${input.specABranch}' 与 '${input.specBBranch}'），且 '${input.specBBranch}' 未漂移，互不阻塞直接合入。`;
   } else if (!input.gitMergeClean) {
     mergeOutcome = "conflict_circuit_breaker";
-    mergeDetailZh = `目标分支 '${input.specBBranch}' 在 ${input.specBId} 运行期间前进且存在真实 Git 合并冲突，Merge Queue 拒绝盲合，触发 circuit_breaker_tripped 暂停待人工解决。`;
+    mergeDetailZh = `目标分支 '${input.specBBranch}' 在 ${input.specBId} 运行期间独立前进且存在真实 Git 合并冲突，Merge Queue 拒绝盲合，触发 circuit_breaker_tripped 暂停待人工解决。`;
   } else if (input.mergeFreshnessPolicy === "merge_if_clean") {
     mergeOutcome = "merge_if_clean_fast_path";
     mergeDetailZh = `目标分支 '${input.specBBranch}' 前进但 Git 三方合并无文本冲突；按 merge_freshness_policy=merge_if_clean 跳过重跑验证直接快速合入。`;

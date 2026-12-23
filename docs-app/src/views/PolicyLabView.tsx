@@ -25,6 +25,7 @@ import type {
   ConfigsCatalog,
   ExplorerMeta,
   ModelField,
+  PolicyAnchorPair,
   ThemeMode,
 } from "../types/explorer";
 import {
@@ -38,6 +39,7 @@ import {
   type LessonStatusInput,
   type MergeFreshnessPolicyInput,
   type PathOverlapPolicyInput,
+  type PocExit1OutputKind,
   type PocExitCodeInput,
   type PocGateModeInput,
   type PocInconclusivePolicyInput,
@@ -52,6 +54,7 @@ export interface PolicyLabViewProps {
   models: CatalogModelItem[];
   cliCommands: CliCommand[];
   apiRoutes: ApiRoute[];
+  policyAnchors?: Record<string, PolicyAnchorPair>;
   activeLabTab: PolicyLabRefTab;
   activePolicy: PolicySimulatorId;
   initialSearchQuery?: string;
@@ -68,125 +71,39 @@ interface SpotlightSelection {
   symbol: string;
   startLine: number;
   endLine: number;
+  snippetStartLine?: number;
   fallbackCode: string;
+  truncated?: boolean;
   moduleJumpPath?: string;
 }
 
-interface SimulatorAnchorMeta {
-  implFile: string;
-  implSymbol: string;
-  implStart: number;
-  implEnd: number;
-  implFallback: string;
-  testFile: string;
-  testSymbol: string;
-  testStart: number;
-  testEnd: number;
-  testFallback: string;
-}
-
-const SIMULATOR_ANCHORS: Record<PolicySimulatorId, SimulatorAnchorMeta> = {
+const SIMULATOR_ANCHOR_DEFAULTS: Record<
+  PolicySimulatorId,
+  { implFile: string; implSymbol: string; testFile: string; testSymbol: string }
+> = {
   gates: {
     implFile: "forgecruise/workspace.py",
     implSymbol: "evaluate_path_boundaries",
-    implStart: 329,
-    implEnd: 375,
-    implFallback: [
-      "def evaluate_path_boundaries(",
-      "    *,",
-      "    changed_files: list[str],",
-      "    protected_paths: list[str],",
-      "    allowed_paths: list[str],",
-      "    authorized_protected_paths: list[str],",
-      ") -> PathBoundaryCheck:",
-      '    """Deterministically check changed files against protected_paths and allowed_paths."""',
-    ].join("\n"),
     testFile: "tests/unit/test_path_guards.py",
     testSymbol: "test_evaluate_path_boundaries_preserves_leading_dot_paths",
-    testStart: 108,
-    testEnd: 139,
-    testFallback: [
-      "def test_evaluate_path_boundaries_preserves_leading_dot_paths() -> None:",
-      "    check = evaluate_path_boundaries(",
-      '        changed_files=[".github/workflows/ci.yml"],',
-      '        protected_paths=[".github/", "tests/"],',
-      '        allowed_paths=["forgecruise/"],',
-      "        authorized_protected_paths=[],",
-      "    )",
-      "    assert check.passed is False",
-    ].join("\n"),
   },
   poc: {
     implFile: "forgecruise/review.py",
     implSymbol: "classify_poc_execution",
-    implStart: 544,
-    implEnd: 557,
-    implFallback: [
-      "def classify_poc_execution(",
-      "    result: CommandExecutionResult,",
-      ') -> Literal["confirmed", "refuted", "inconclusive"]:',
-      "    if result.exit_code == 0:",
-      '        return "refuted"',
-      "    if result.exit_code != 1:",
-      '        return "inconclusive"',
-      '    return "confirmed"',
-    ].join("\n"),
     testFile: "tests/unit/test_poc_verification_gate.py",
     testSymbol: "test_classify_poc_execution_covers_refuted_confirmed_and_inconclusive",
-    testStart: 304,
-    testEnd: 357,
-    testFallback: [
-      "def test_classify_poc_execution_covers_refuted_confirmed_and_inconclusive() -> None:",
-      '    assert classify_poc_execution(exit_0_res) == "refuted"',
-      '    assert classify_poc_execution(exit_1_assert_res) == "confirmed"',
-      '    assert classify_poc_execution(exit_124_timeout_res) == "inconclusive"',
-    ].join("\n"),
   },
   epistemic: {
     implFile: "forgecruise/harness/lessons.py",
     implSymbol: "LessonInjector.select_for_coding",
-    implStart: 188,
-    implEnd: 206,
-    implFallback: [
-      "class LessonInjector:",
-      "    def select_for_coding(self, spec: SpecContract) -> list[Lesson]:",
-      "        active = self.lesson_store.list_lessons(status=LessonStatus.ACTIVE)",
-      "        return [item for item in active if _path_scope_matches(spec.allowed_paths, item.applies_to_paths)]",
-      "",
-      "# Physical Epistemic Firewall in forgecruise/ports.py:",
-      "# def run_review(self, request: ReviewRequest) -> ReviewResult:  # NO lessons param",
-    ].join("\n"),
     testFile: "tests/unit/test_harness_and_lessons.py",
     testSymbol: "test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
-    testStart: 116,
-    testEnd: 247,
-    testFallback: [
-      "def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(...) -> None:",
-      "    selected = injector.select_for_coding(spec)",
-      "    assert [item.id for item in selected] == ['LES-001']",
-      "    assert review_step.lessons_injected == []",
-    ].join("\n"),
   },
   concurrency: {
     implFile: "forgecruise/workspace.py",
     implSymbol: "paths_may_overlap",
-    implStart: 310,
-    implEnd: 326,
-    implFallback: [
-      "def paths_may_overlap(paths_a: list[str], paths_b: list[str]) -> bool:",
-      '    """Return True if two allowed_paths rule lists can match a common repository path."""',
-      "    if not paths_a or not paths_b:",
-      "        return False",
-      "    return any(_path_rules_may_overlap(a, b) for a in norm_a for b in norm_b)",
-    ].join("\n"),
     testFile: "tests/unit/test_concurrency_primitives.py",
     testSymbol: "test_paths_may_overlap_matrix",
-    testStart: 256,
-    testEnd: 258,
-    testFallback: [
-      "def test_paths_may_overlap_matrix(paths_a, paths_b, expected) -> None:",
-      "    assert paths_may_overlap(paths_a, paths_b) is expected",
-    ].join("\n"),
   },
 };
 
@@ -295,6 +212,7 @@ export function PolicyLabView({
   models,
   cliCommands,
   apiRoutes,
+  policyAnchors,
   activeLabTab,
   activePolicy,
   initialSearchQuery = "",
@@ -347,12 +265,15 @@ export function PolicyLabView({
     "forgecruise/engine.py",
   );
   const [pocExitCode, setPocExitCode] = useState<PocExitCodeInput>(1);
+  const [pocExit1OutputKind, setPocExit1OutputKind] =
+    useState<PocExit1OutputKind>("assertion_failure");
   const [pocInconclusivePolicy, setPocInconclusivePolicy] =
     useState<PocInconclusivePolicyInput>("keep_blocking");
 
   // Simulator 3: Epistemic Isolation & Lesson Lifecycle state
   const [labLessons, setLabLessons] =
     useState<SampleLessonItem[]>(DEFAULT_LAB_LESSONS);
+  const [lessonSpecKind, setLessonSpecKind] = useState<SpecKindInput>("fix");
   const [lessonSpecPaths, setLessonSpecPaths] = useState<string>(
     "forgecruise/workspace.py, forgecruise/engine.py",
   );
@@ -428,6 +349,7 @@ export function PolicyLabView({
         filePath: pocFilePath,
         corePathGlobs: ["forgecruise/**", "app/**"],
         exitCode: pocExitCode,
+        exit1OutputKind: pocExit1OutputKind,
         inconclusivePolicy: pocInconclusivePolicy,
       }),
     [
@@ -436,6 +358,7 @@ export function PolicyLabView({
       pocCategory,
       pocFilePath,
       pocExitCode,
+      pocExit1OutputKind,
       pocInconclusivePolicy,
     ],
   );
@@ -448,8 +371,9 @@ export function PolicyLabView({
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
+        lessonSpecKind,
       ),
-    [labLessons, lessonSpecPaths],
+    [labLessons, lessonSpecPaths, lessonSpecKind],
   );
 
   const concurrencyResult = useMemo(
@@ -619,30 +543,48 @@ export function PolicyLabView({
     [apiRoutes],
   );
 
-  const activeSimAnchor = SIMULATOR_ANCHORS[activePolicy];
+  const activeAnchorPair = policyAnchors?.[activePolicy];
+  const activeAnchorDefaults = SIMULATOR_ANCHOR_DEFAULTS[activePolicy];
+  const activeSimAnchor = {
+    implFile: activeAnchorPair?.impl.file ?? activeAnchorDefaults.implFile,
+    implSymbol: activeAnchorPair?.impl.symbol ?? activeAnchorDefaults.implSymbol,
+    testFile: activeAnchorPair?.test.file ?? activeAnchorDefaults.testFile,
+    testSymbol: activeAnchorPair?.test.symbol ?? activeAnchorDefaults.testSymbol,
+  };
 
   const openAnchorSpotlight = (kind: "impl" | "test") => {
-    const a = activeSimAnchor;
-    if (kind === "impl") {
+    const resolved = activeAnchorPair?.[kind];
+    if (resolved) {
       setSpotlight({
-        title: `源码实现 · ${a.implSymbol}`,
-        file: a.implFile,
-        symbol: a.implSymbol,
-        startLine: a.implStart,
-        endLine: a.implEnd,
-        fallbackCode: a.implFallback,
-        moduleJumpPath: a.implFile,
+        title: `${kind === "impl" ? "源码实现" : "单元测试"} · ${resolved.symbol}`,
+        file: resolved.file,
+        symbol: resolved.symbol,
+        startLine: resolved.start_line,
+        endLine: resolved.end_line,
+        snippetStartLine: resolved.snippet_start_line,
+        fallbackCode: resolved.snippet,
+        truncated: resolved.truncated,
+        moduleJumpPath: kind === "impl" ? resolved.file : undefined,
       });
-    } else {
-      setSpotlight({
-        title: `单元测试 · ${a.testSymbol}`,
-        file: a.testFile,
-        symbol: a.testSymbol,
-        startLine: a.testStart,
-        endLine: a.testEnd,
-        fallbackCode: a.testFallback,
-      });
+      return;
     }
+    const file =
+      kind === "impl"
+        ? activeAnchorDefaults.implFile
+        : activeAnchorDefaults.testFile;
+    const symbol =
+      kind === "impl"
+        ? activeAnchorDefaults.implSymbol
+        : activeAnchorDefaults.testSymbol;
+    setSpotlight({
+      title: `${kind === "impl" ? "源码实现" : "单元测试"} · ${symbol}`,
+      file,
+      symbol,
+      startLine: 1,
+      endLine: 1,
+      fallbackCode: `# 当前快照未包含 ${file}:${symbol} 的 AST 提取片段；请运行 npm run extract 重新提取。`,
+      moduleJumpPath: kind === "impl" ? file : undefined,
+    });
   };
 
   const handleCopyCli = async (cli: string) => {
@@ -724,6 +666,7 @@ export function PolicyLabView({
     setPocSeverity("blocker");
     setPocCategory("correctness");
     setPocFilePath("forgecruise/engine.py");
+    setPocExit1OutputKind("assertion_failure");
     if (presetId === "poc-exit-0") {
       setPocExitCode(0);
       setPocInconclusivePolicy("keep_blocking");
@@ -973,11 +916,10 @@ export function PolicyLabView({
                     }
                     className="w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2.5 py-1.5 text-[12px] text-[var(--fc-text)]"
                   >
-                    <option value="feat">feat（默认 spec_review=true）</option>
+                    <option value="feat">feat（普通 Spec 默认 spec_review=true；Promotion 默认 false）</option>
                     <option value="fix">fix（默认免前置审批）</option>
                     <option value="refactor">refactor</option>
                     <option value="perf">perf</option>
-                    <option value="spike">spike</option>
                   </select>
                 </label>
 
@@ -995,6 +937,7 @@ export function PolicyLabView({
                     <option value="main">main（受保护）</option>
                     <option value="master">master（受保护）</option>
                     <option value="release/1.2">release/1.2（受保护）</option>
+                    <option value="release/2026/hotfix">release/2026/hotfix（受保护 · fnmatchcase）</option>
                     <option value="feat/stream">feat/stream（非受保护）</option>
                   </select>
                 </label>
@@ -1293,6 +1236,35 @@ export function PolicyLabView({
                   ))}
                 </div>
               </div>
+
+              {pocExitCode === 1 ? (
+                <label className="block space-y-1 text-[11.5px]">
+                  <span className="text-[var(--fc-text-secondary)]">
+                    Exit 1 输出类别（镜像 classify_poc_execution）
+                  </span>
+                  <select
+                    aria-label="Exit 1 output kind"
+                    data-testid="sim-poc-exit1-output"
+                    value={pocExit1OutputKind}
+                    onChange={(e) =>
+                      setPocExit1OutputKind(
+                        e.target.value as PocExit1OutputKind,
+                      )
+                    }
+                    className="w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2.5 py-1.5 text-[12px] text-[var(--fc-text)]"
+                  >
+                    <option value="assertion_failure">
+                      AssertionError 非空断言失败（confirmed）
+                    </option>
+                    <option value="collection_or_import_error">
+                      ImportError / SyntaxError 环境收集错（inconclusive）
+                    </option>
+                    <option value="empty_output">
+                      空输出（inconclusive）
+                    </option>
+                  </select>
+                </label>
+              ) : null}
             </div>
 
             <div
@@ -1417,19 +1389,40 @@ export function PolicyLabView({
               <div className="text-[12px] font-semibold text-[var(--fc-text)]">
                 切换经验生命周期状态（specs/lessons/*.yaml）
               </div>
-              <label className="block space-y-1 text-[11.5px]">
-                <span className="text-[var(--fc-text-secondary)]">
-                  当前 Spec allowed_paths
-                </span>
-                <input
-                  type="text"
-                  aria-label="Spec allowed paths for lessons"
-                  data-testid="sim-epistemic-spec-paths"
-                  value={lessonSpecPaths}
-                  onChange={(e) => setLessonSpecPaths(e.target.value)}
-                  className="fc-mono w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--fc-text)]"
-                />
-              </label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <label className="block space-y-1 text-[11.5px] sm:col-span-2">
+                  <span className="text-[var(--fc-text-secondary)]">
+                    当前 Spec allowed_paths
+                  </span>
+                  <input
+                    type="text"
+                    aria-label="Spec allowed paths for lessons"
+                    data-testid="sim-epistemic-spec-paths"
+                    value={lessonSpecPaths}
+                    onChange={(e) => setLessonSpecPaths(e.target.value)}
+                    className="fc-mono w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--fc-text)]"
+                  />
+                </label>
+                <label className="block space-y-1 text-[11.5px]">
+                  <span className="text-[var(--fc-text-secondary)]">
+                    Spec 类型 (kind)
+                  </span>
+                  <select
+                    aria-label="Spec kind for lessons"
+                    data-testid="sim-epistemic-spec-kind"
+                    value={lessonSpecKind}
+                    onChange={(e) =>
+                      setLessonSpecKind(e.target.value as SpecKindInput)
+                    }
+                    className="w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] px-2 py-1.5 text-[12px] text-[var(--fc-text)]"
+                  >
+                    <option value="fix">fix</option>
+                    <option value="feat">feat</option>
+                    <option value="refactor">refactor</option>
+                    <option value="perf">perf</option>
+                  </select>
+                </label>
+              </div>
 
               <div className="space-y-2">
                 {labLessons.map((lesson) => (
@@ -1469,7 +1462,7 @@ export function PolicyLabView({
                       </div>
                     </div>
                     <div className="fc-mono mt-1 text-[10.5px] text-[var(--fc-text-muted)]">
-                      applies_to_paths: [{lesson.appliesToPaths.join(", ")}]
+                      path_globs: [{lesson.pathGlobs.join(", ")}] · applies_to_kinds: [{lesson.appliesToKinds.join(", ")}]
                     </div>
                   </div>
                 ))}
@@ -1738,7 +1731,7 @@ export function PolicyLabView({
                 >
                   {concurrencyResult.dispatchDecision === "deferred"
                     ? "DEFERRED · scheduler.deferred"
-                    : "PARALLEL · scheduler.dispatched"}
+                    : "PARALLEL · run.started"}
                 </span>
                 <span className="fc-pill fc-pill-neutral fc-mono">
                   paths_may_overlap: {String(concurrencyResult.pathsOverlap)}
@@ -2369,13 +2362,13 @@ export function PolicyLabView({
                 language="python"
                 code={liveSnippet?.snippet ?? spotlight.fallbackCode}
                 snippetStartLine={
-                  liveSnippet?.snippet_start_line ?? spotlight.startLine
+                  liveSnippet?.snippet_start_line ??
+                  spotlight.snippetStartLine ??
+                  spotlight.startLine
                 }
                 highlightStartLine={spotlight.startLine}
-                highlightEndLine={
-                  liveSnippet ? spotlight.endLine : spotlight.startLine
-                }
-                truncated={liveSnippet?.truncated ?? false}
+                highlightEndLine={spotlight.endLine}
+                truncated={liveSnippet?.truncated ?? spotlight.truncated ?? false}
                 theme={theme}
                 explorerMeta={explorerMeta}
                 compact

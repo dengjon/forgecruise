@@ -611,6 +611,37 @@ def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) ->
     deferred_events = [e for e in t3["events"] if e["event_type"] == "scheduler.deferred"]
     assert deferred_events, "Expected real scheduler.deferred event for path overlap"
     assert any(e["spec_id"] == "FIX-002" for e in deferred_events)
+    runs_t3 = {r["spec_id"]: r for r in t3["runs"]}
+    # FIX-001 and FIX-003 genuinely overlap in Wave 1; deferred FIX-002 starts strictly after
+    assert max(runs_t3["FIX-001"]["offset_ms"], runs_t3["FIX-003"]["offset_ms"]) < min(
+        runs_t3["FIX-001"]["end_offset_ms"], runs_t3["FIX-003"]["end_offset_ms"]
+    )
+    assert runs_t3["FIX-002"]["offset_ms"] > runs_t3["FIX-001"]["end_offset_ms"]
+    start_001 = next(
+        e for e in t3["events"] if e["spec_id"] == "FIX-001" and e["event_type"] == "run.started"
+    )
+    merged_003 = next(
+        e for e in t3["events"] if e["spec_id"] == "FIX-003" and e["event_type"] == "run.merged"
+    )
+    assert start_001["seq"] < merged_003["seq"]
+
+    # Every trace's final event reaches total_duration_ms and covers every timeline step
+    for trace in data["traces"]:
+        assert trace.get("timing_mode") == "synthetic_causal"
+        max_step_end = max(s["end_offset_ms"] for s in trace["timeline_steps"])
+        assert trace["total_duration_ms"] == max_step_end
+        assert trace["events"][-1]["offset_ms"] == trace["total_duration_ms"]
+
+    # Policy Lab AST anchors extracted verbatim from real source & unit test files
+    policy_anchors = data.get("policy_anchors", {})
+    assert set(policy_anchors.keys()) == {"gates", "poc", "epistemic", "concurrency"}
+    for pid, pair in policy_anchors.items():
+        for role in ("impl", "test"):
+            anchor = pair[role]
+            assert anchor["snippet"].strip(), f"Empty policy anchor snippet for {pid}.{role}"
+            assert anchor["start_line"] >= 1 and anchor["end_line"] >= anchor["start_line"]
+    assert "path_globs" in policy_anchors["epistemic"]["impl"]["snippet"]
+    assert "_POC_INCONCLUSIVE_MARKER_RE" in policy_anchors["poc"]["impl"]["snippet"]
 
     # Trace 4: all 4 high-leverage `Needs You` gates with real `suggested_cli` commands
     t4 = traces_by_id["trace-human-gates"]
@@ -624,3 +655,91 @@ def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) ->
     for gate_name, gate_info in gates_by_name.items():
         assert gate_info["suggested_cli"], f"Missing suggested_cli for gate {gate_name}"
         assert gate_info["suggested_cli"].startswith("forgecruise ")
+
+
+def test_trace_git_initialization_isolated_from_caller_git_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_init_trace_repo` must ignore caller GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE."""
+    outer = tmp_path / "outer-repo"
+    outer.mkdir()
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "init", "-b", "main"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.name", "Outer User"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "config", "user.email", "outer@test"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+    )
+    (outer / "outer.txt").write_text("outer\n", encoding="utf-8")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "add", "outer.txt"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "outer init"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+    )
+    outer_head_before = subprocess.run(
+        ["/usr/bin/git", "rev-parse", "HEAD"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    outer_user_before = subprocess.run(
+        ["/usr/bin/git", "config", "--local", "user.name"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Poison caller environment with outer repo Git targeting variables
+    monkeypatch.setenv("GIT_DIR", str(outer / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(outer))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(outer / ".git" / "index"))
+
+    extractor = _load_extractor_module()
+    inner = tmp_path / "inner-trace" / "repo"
+    extractor._init_trace_repo(inner, branches=["feat/isolated"])
+
+    outer_head_after = subprocess.run(
+        ["/usr/bin/git", "rev-parse", "HEAD"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    outer_user_after = subprocess.run(
+        ["/usr/bin/git", "config", "--local", "user.name"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    outer_status = subprocess.run(
+        ["/usr/bin/git", "status", "--short"],
+        cwd=outer,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert outer_head_after == outer_head_before
+    assert outer_user_after == outer_user_before == "Outer User"
+    assert outer_status == ""
+    assert (inner / ".git").is_dir()

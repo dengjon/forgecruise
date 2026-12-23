@@ -344,12 +344,18 @@ export interface GoldenTrace {
   title_zh: string;
   subtitle_zh: string;
   scenario_summary_zh: string;
+  timing_mode?: string;
   total_duration_ms: number;
   runs: TraceRun[];
   timeline_steps: TraceTimelineStep[];
   review_findings: TraceReviewFinding[];
   events: TraceEvent[];
   spec_gates: TraceSpecGate[];
+}
+
+export interface PolicyAnchorPair {
+  impl: ResolvedCodeAnchor;
+  test: ResolvedCodeAnchor;
 }
 
 export interface ExplorerData {
@@ -362,6 +368,7 @@ export interface ExplorerData {
   configs: ConfigsCatalog;
   cli_commands: CliCommand[];
   api_routes: ApiRoute[];
+  policy_anchors?: Record<string, PolicyAnchorPair>;
   overview_markdown: string;
   tours: TourDocument[];
   traces: GoldenTrace[];
