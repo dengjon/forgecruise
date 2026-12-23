@@ -48,6 +48,6 @@ ForgeCruise 回归软件工程的四个本质不变量：
 ## 三、手册导航
 
 1. **[实战工作流手册](workflow-guide.md)**：如何编写高质量 `Spec` 契约、拆解多任务依赖链、处理四个 `Needs You` 介入节点。
-2. **[架构与源码地图](codebase-map.md)**：扁平化 `forgecruise/` 包与 `web/` 三视图控制台的模块职责、SQLite WAL 表结构及协议扩展点。
+2. **[架构与源码地图](codebase-map.md)**：由 `docs/explain/model.yaml` 自动同步的五层 15 个逻辑子系统职责、反目标、不变量、失效兜底与全仓模块索引。
 3. **[Harness 自演进详解](harness-evolution.md)**：遥测指标口径、失败聚类与只读建议生成逻辑、仓内 `Lessons` 生命周期与独立审查隔离机制。
-4. **[离线可视化交互展板（`docs/showcase.html`）](../showcase.html)**：无需启动服务端、零外部网络依赖的单文件交互沙盘（含全景架构拓扑、动态工作流推演、源码下钻地图、四道门控管线模拟器与 Harness 闭环演示）。
+4. **[离线可视化交互展板（`docs/showcase.html`）](../showcase.html)**：零外部网络依赖、零代码优先的四级（L0–L3）单文件交互架构图谱（含宏观闭环、五条核心机制决策图、逻辑子系统风险卡片、Python 真实函数编译期实测真值推演板与按需展开的 L3 源码证据抽屉）。

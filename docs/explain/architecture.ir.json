@@ -1,0 +1,2956 @@
+{
+  "schema_version": "2.0",
+  "meta": {
+    "title_zh": "ForgeCruise 代码库可解释性全景图谱",
+    "tagline_zh": "默认零代码 · 自上而下四级钻取 · 风险边界显性化 · Python 真值直出",
+    "l0_intro_zh": "工程师只写意图与边界，控制面在隔离工作树中驱动编码、零经验独立审查、临时 PoC 复现与四道人工门控，全流程只通过 Git、CLI 与 PR 变更状态。"
+  },
+  "budgets": {
+    "l0_nodes": 7,
+    "l0_nodes_budget": 7,
+    "l0_intro_cjk": 53,
+    "l0_intro_cjk_budget": 250,
+    "max_storyboard_nodes": 9,
+    "max_storyboard_nodes_budget": 10,
+    "tooling_loc": 1876,
+    "tooling_loc_budget": 2500,
+    "model_loc": 950,
+    "model_loc_budget": 1200
+  },
+  "stats": {
+    "python_files": 25,
+    "web_files": 16,
+    "logical_components": 15,
+    "storyboards": 5,
+    "api_routes": 9,
+    "all_api_readonly": true,
+    "cli_entries": 14
+  },
+  "layers": [
+    {
+      "id": "surface",
+      "order": 1,
+      "name_zh": "意图与唯一写入口",
+      "subtitle_zh": "Spec 契约 · 配置覆盖 · 扩展协议",
+      "tone": "blue",
+      "description_zh": "承接工程师声明目标与边界的全部入口；所有状态变更收敛到 Git 文件、CLI 命令与原生 PR。"
+    },
+    {
+      "id": "control-plane",
+      "order": 2,
+      "name_zh": "确定性编排控制面",
+      "subtitle_zh": "双循环状态机 · 并发调度 · SQLite WAL",
+      "tone": "indigo",
+      "description_zh": "掌控任务认领、路径防越界、有界自动修复、按分支串行合入、多项目守护与跨机交接。"
+    },
+    {
+      "id": "execution-sandbox",
+      "order": 3,
+      "name_zh": "隔离沙箱与外部适配",
+      "subtitle_zh": "Worktree 卫生 · 执行器 · 多托管平台",
+      "tone": "amber",
+      "description_zh": "以禁 Hook、环境变量脱敏的隔离工作树为物理防线，解耦模型执行器、可选 ADE 与 Git 托管平台。"
+    },
+    {
+      "id": "review-isolation",
+      "order": 4,
+      "name_zh": "独立审查与认识论隔离",
+      "subtitle_zh": "三层收敛 · PoC 门控 · 经验单向注入",
+      "tone": "rose",
+      "description_zh": "通过分片去重、Skeptic 反驳与临时 PoC 复现过滤误报，并从类型与签名层面切断经验流向审查器。"
+    },
+    {
+      "id": "observability-harness",
+      "order": 5,
+      "name_zh": "只读观测与 Harness 顾问",
+      "subtitle_zh": "GET/SSE · 三视图控制台 · 只读诊断",
+      "tone": "emerald",
+      "description_zh": "100% 只读的实时监控与遥测聚类，只提供可复制 CLI 与经验建议，永不静默改写配置或代码。"
+    }
+  ],
+  "l0_loop": {
+    "nodes": [
+      {
+        "id": "l0-spec",
+        "order": 1,
+        "label_zh": "Spec 契约",
+        "short_zh": "写目标与路径边界",
+        "layer": "surface",
+        "component_id": "surface-spec-contract"
+      },
+      {
+        "id": "l0-schedule",
+        "order": 2,
+        "label_zh": "调度认领",
+        "short_zh": "依赖排序与防重叠",
+        "layer": "control-plane",
+        "component_id": "control-scheduler-store"
+      },
+      {
+        "id": "l0-sandbox",
+        "order": 3,
+        "label_zh": "隔离编码",
+        "short_zh": "独立工作树 + 注入经验",
+        "layer": "execution-sandbox",
+        "component_id": "sandbox-worktree-guard"
+      },
+      {
+        "id": "l0-review",
+        "order": 4,
+        "label_zh": "独立审查 & PoC",
+        "short_zh": "0 经验隔离 + 实证复现",
+        "layer": "review-isolation",
+        "component_id": "review-convergent-poc"
+      },
+      {
+        "id": "l0-gates",
+        "order": 5,
+        "label_zh": "四道人工门控",
+        "short_zh": "仅高杠杆风险暂停",
+        "layer": "control-plane",
+        "component_id": "engine-converge-merge"
+      },
+      {
+        "id": "l0-merge",
+        "order": 6,
+        "label_zh": "串行合入归档",
+        "short_zh": "试合并复验后落库",
+        "layer": "control-plane",
+        "component_id": "engine-converge-merge"
+      },
+      {
+        "id": "l0-observe",
+        "order": 7,
+        "label_zh": "只读台 & Harness",
+        "short_zh": "实时监控 + 提炼经验",
+        "layer": "observability-harness",
+        "component_id": "console-readonly-ui"
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-spec-sched",
+        "from": "l0-spec",
+        "to": "l0-schedule",
+        "label_zh": "校验 DAG",
+        "kind": "flow"
+      },
+      {
+        "id": "e-sched-sandbox",
+        "from": "l0-schedule",
+        "to": "l0-sandbox",
+        "label_zh": "原子认领",
+        "kind": "flow"
+      },
+      {
+        "id": "e-sandbox-review",
+        "from": "l0-sandbox",
+        "to": "l0-review",
+        "label_zh": "边界通过后建 PR",
+        "kind": "guard"
+      },
+      {
+        "id": "e-review-sandbox",
+        "from": "l0-review",
+        "to": "l0-sandbox",
+        "label_zh": "实锤缺陷自动修复",
+        "kind": "loop"
+      },
+      {
+        "id": "e-review-gates",
+        "from": "l0-review",
+        "to": "l0-gates",
+        "label_zh": "审查与验证通过",
+        "kind": "flow"
+      },
+      {
+        "id": "e-gates-merge",
+        "from": "l0-gates",
+        "to": "l0-merge",
+        "label_zh": "门控放行",
+        "kind": "flow"
+      },
+      {
+        "id": "e-merge-observe",
+        "from": "l0-merge",
+        "to": "l0-observe",
+        "label_zh": "WAL 事件流",
+        "kind": "observe"
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "sc-zero-touch",
+        "label_zh": "常规修复零打扰闭环",
+        "tone": "emerald",
+        "verdict_zh": "非受保护分支上的常规修复全程自动编码、审查、验证并归档，零人工打扰。",
+        "risk_note_zh": "仍会强制经过路径边界校验与零经验审查，不会跳过安全防线。",
+        "active_nodes": [
+          "l0-spec",
+          "l0-schedule",
+          "l0-sandbox",
+          "l0-review",
+          "l0-gates",
+          "l0-merge",
+          "l0-observe"
+        ],
+        "active_edges": [
+          "e-spec-sched",
+          "e-sched-sandbox",
+          "e-sandbox-review",
+          "e-review-gates",
+          "e-gates-merge",
+          "e-merge-observe"
+        ],
+        "storyboard_id": "sb-gates-lifecycle"
+      },
+      {
+        "id": "sc-boundary-block",
+        "label_zh": "越界偷改受保护文件",
+        "tone": "rose",
+        "verdict_zh": "Agent 触碰未授权的受保护路径（如 CI 或测试）时，在提交与建 PR 之前即被控制面硬拦截。",
+        "risk_note_zh": "绝不自动放宽 allowed_paths，必须由工程师决定放行、回滚或重跑。",
+        "active_nodes": [
+          "l0-spec",
+          "l0-schedule",
+          "l0-sandbox",
+          "l0-gates",
+          "l0-observe"
+        ],
+        "active_edges": [
+          "e-spec-sched",
+          "e-sched-sandbox",
+          "e-sandbox-review",
+          "e-merge-observe"
+        ],
+        "storyboard_id": "sb-gates-lifecycle"
+      },
+      {
+        "id": "sc-poc-filter",
+        "label_zh": "PoC 证伪误报 vs 实锤真缺陷",
+        "tone": "amber",
+        "verdict_zh": "独立审查发现高危问题后，先经 Skeptic 反驳再跑临时沙箱 PoC；无法复现自动降级，红灯实锤则送回有界修复。",
+        "risk_note_zh": "审查与 PoC 阶段零经验注入且断言工作树只读，避免“自写自查”同源盲区。",
+        "active_nodes": [
+          "l0-sandbox",
+          "l0-review",
+          "l0-gates"
+        ],
+        "active_edges": [
+          "e-sandbox-review",
+          "e-review-sandbox",
+          "e-review-gates"
+        ],
+        "storyboard_id": "sb-review-funnel"
+      },
+      {
+        "id": "sc-concurrent-merge",
+        "label_zh": "并发避让与串行合入",
+        "tone": "blue",
+        "verdict_zh": "多任务允许路径不重叠时并行开发，重叠时自动 defer 避让；合入同一目标分支时排队做试合并复验。",
+        "risk_note_zh": "避免并行 Agent 互相覆盖改动或合入陈旧基线，遇真实冲突立即熔断交还人工。",
+        "active_nodes": [
+          "l0-spec",
+          "l0-schedule",
+          "l0-sandbox",
+          "l0-merge",
+          "l0-observe"
+        ],
+        "active_edges": [
+          "e-spec-sched",
+          "e-sched-sandbox",
+          "e-gates-merge",
+          "e-merge-observe"
+        ],
+        "storyboard_id": "sb-concurrency-merge"
+      }
+    ]
+  },
+  "storyboards": [
+    {
+      "id": "sb-gates-lifecycle",
+      "order": 1,
+      "title_zh": "单任务闭环与四道高杠杆人工门控",
+      "question_zh": "一个 Spec 从提交到合入，哪些环节自动推进，哪些风险会立即停下来找人？",
+      "related_components": [
+        "surface-spec-contract",
+        "engine-claim-gates",
+        "engine-dispatch-loop",
+        "sandbox-worktree-guard",
+        "engine-converge-merge"
+      ],
+      "nodes": [
+        {
+          "id": "g-spec",
+          "col": 0,
+          "row": 0,
+          "label_zh": "解析 Spec & 校验无环",
+          "kind": "normal"
+        },
+        {
+          "id": "g-gate1",
+          "col": 1,
+          "row": 1,
+          "label_zh": "门控1：前置方案审批",
+          "kind": "gate"
+        },
+        {
+          "id": "g-code",
+          "col": 1,
+          "row": 0,
+          "label_zh": "隔离工作树编码（含续跑）",
+          "kind": "normal"
+        },
+        {
+          "id": "g-guard",
+          "col": 2,
+          "row": 0,
+          "label_zh": "确定性路径 & 防篡改校验",
+          "kind": "check"
+        },
+        {
+          "id": "g-gate2",
+          "col": 2,
+          "row": 1,
+          "label_zh": "门控2：越界硬拦截",
+          "kind": "gate"
+        },
+        {
+          "id": "g-review",
+          "col": 3,
+          "row": 0,
+          "label_zh": "独立审查 + 验证 + 有界修复",
+          "kind": "check"
+        },
+        {
+          "id": "g-gate3",
+          "col": 3,
+          "row": 1,
+          "label_zh": "门控3：超限/冲突熔断",
+          "kind": "gate"
+        },
+        {
+          "id": "g-gate4",
+          "col": 4,
+          "row": 1,
+          "label_zh": "门控4：主干 PR 审批",
+          "kind": "gate"
+        },
+        {
+          "id": "g-merge",
+          "col": 4,
+          "row": 0,
+          "label_zh": "串行合入并归档",
+          "kind": "success"
+        }
+      ],
+      "edges": [
+        {
+          "from": "g-spec",
+          "to": "g-gate1",
+          "label_zh": "feat 未审批",
+          "kind": "risk"
+        },
+        {
+          "from": "g-spec",
+          "to": "g-code",
+          "label_zh": "已就绪",
+          "kind": "flow"
+        },
+        {
+          "from": "g-code",
+          "to": "g-guard",
+          "label_zh": "产出 Diff",
+          "kind": "flow"
+        },
+        {
+          "from": "g-guard",
+          "to": "g-gate2",
+          "label_zh": "触碰越界/受保护路径",
+          "kind": "risk"
+        },
+        {
+          "from": "g-guard",
+          "to": "g-review",
+          "label_zh": "边界合法",
+          "kind": "flow"
+        },
+        {
+          "from": "g-review",
+          "to": "g-gate3",
+          "label_zh": "超过2轮/冲突",
+          "kind": "risk"
+        },
+        {
+          "from": "g-review",
+          "to": "g-gate4",
+          "label_zh": "目标为受保护分支",
+          "kind": "risk"
+        },
+        {
+          "from": "g-review",
+          "to": "g-merge",
+          "label_zh": "非保护分支全绿",
+          "kind": "flow"
+        },
+        {
+          "from": "g-gate4",
+          "to": "g-merge",
+          "label_zh": "人工批准 PR",
+          "kind": "flow"
+        }
+      ],
+      "steps": [
+        {
+          "title_zh": "前置门控：高影响需求先审方案",
+          "input_zh": "标记 ready 的 Spec 契约",
+          "decision_zh": "检查是否为 feat 或显式开启 spec_review 且尚未审批",
+          "happy_zh": "常规 fix 直接进入原子认领与隔离编码",
+          "risk_zh": "暂停在 spec_review_required，消耗 0 编码算力，等待工程师确认边界",
+          "highlight_nodes": [
+            "g-spec",
+            "g-gate1"
+          ]
+        },
+        {
+          "title_zh": "隔离编码与进展感知超时续跑",
+          "input_zh": "隔离 git worktree + 仅匹配当前路径的 active 经验",
+          "decision_zh": "编码超时时检查工作区是否产生真实新 Diff",
+          "happy_zh": "有进展则在次数上限内自动携带上下文续跑",
+          "risk_zh": "零进展超时立即停止并触发熔断，避免空烧 Token",
+          "highlight_nodes": [
+            "g-code"
+          ]
+        },
+        {
+          "title_zh": "建 PR 前的路径与防篡改硬校验",
+          "input_zh": "工作区实际变更文件列表与 spec 指纹",
+          "decision_zh": "确定性比对 allowed_paths、protected_paths 与 spec.md 是否被偷改",
+          "happy_zh": "全部合规后才提交并同步 Pull Request",
+          "risk_zh": "越界立即停在 path_boundary_violation，绝不自动放宽权限",
+          "highlight_nodes": [
+            "g-guard",
+            "g-gate2"
+          ]
+        },
+        {
+          "title_zh": "有界修复收敛与受保护分支终审",
+          "input_zh": "独立审查实锤项与 verify_cmd 确定性退出码",
+          "decision_zh": "是否在 max_autofix_rounds 内清零阻塞项，且目标分支是否受保护",
+          "happy_zh": "非保护分支自动串行合入并迁移至 archive/",
+          "risk_zh": "超限停在 circuit_breaker_tripped；合入 main/master 必停在 awaiting_pr_approval",
+          "highlight_nodes": [
+            "g-review",
+            "g-gate3",
+            "g-gate4",
+            "g-merge"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sb-review-funnel",
+      "order": 2,
+      "title_zh": "三层收敛审查漏斗与认识论隔离墙",
+      "question_zh": "为什么不会出现“AI 越修越乱、审查误报刷屏、或自写自查放过真 Bug”？",
+      "related_components": [
+        "surface-ports",
+        "review-convergent-poc",
+        "harness-epistemic-lessons",
+        "sandbox-worktree-guard"
+      ],
+      "nodes": [
+        {
+          "id": "r-lessons",
+          "col": 0,
+          "row": 1,
+          "label_zh": "仓内激活经验 (仅进编码)",
+          "kind": "normal"
+        },
+        {
+          "id": "r-wall",
+          "col": 1,
+          "row": 1,
+          "label_zh": "认识论隔离墙 (0 经验)",
+          "kind": "gate"
+        },
+        {
+          "id": "r-shard",
+          "col": 0,
+          "row": 0,
+          "label_zh": "Round 0 大 Diff 分片去重",
+          "kind": "normal"
+        },
+        {
+          "id": "r-skeptic",
+          "col": 1,
+          "row": 0,
+          "label_zh": "独立 Skeptic 反方证伪",
+          "kind": "check"
+        },
+        {
+          "id": "r-poc",
+          "col": 2,
+          "row": 0,
+          "label_zh": "临时沙箱 PoC 复现门控",
+          "kind": "check"
+        },
+        {
+          "id": "r-drop",
+          "col": 2,
+          "row": 1,
+          "label_zh": "误报降级 (不阻塞)",
+          "kind": "success"
+        },
+        {
+          "id": "r-delta",
+          "col": 3,
+          "row": 0,
+          "label_zh": "冻结增量范围 & 单调收敛",
+          "kind": "check"
+        },
+        {
+          "id": "r-fix",
+          "col": 4,
+          "row": 0,
+          "label_zh": "携带实锤摘录进入修复",
+          "kind": "normal"
+        }
+      ],
+      "edges": [
+        {
+          "from": "r-lessons",
+          "to": "r-wall",
+          "label_zh": "签名禁止传入",
+          "kind": "risk"
+        },
+        {
+          "from": "r-shard",
+          "to": "r-skeptic",
+          "label_zh": "候选阻塞项",
+          "kind": "flow"
+        },
+        {
+          "from": "r-skeptic",
+          "to": "r-drop",
+          "label_zh": "反驳为误报",
+          "kind": "flow"
+        },
+        {
+          "from": "r-skeptic",
+          "to": "r-poc",
+          "label_zh": "保留高危项",
+          "kind": "flow"
+        },
+        {
+          "from": "r-poc",
+          "to": "r-drop",
+          "label_zh": "退出码 0 未复现",
+          "kind": "flow"
+        },
+        {
+          "from": "r-poc",
+          "to": "r-delta",
+          "label_zh": "红灯断言实锤",
+          "kind": "risk"
+        },
+        {
+          "from": "r-delta",
+          "to": "r-fix",
+          "label_zh": "范围锁定收敛",
+          "kind": "flow"
+        }
+      ],
+      "steps": [
+        {
+          "title_zh": "认识论防火墙与只读工作树断言",
+          "input_zh": "干净 Diff（不含历史编码对话与 lessons）",
+          "decision_zh": "接口签名物理剔除 lessons，并在审查前后比对工作区快照",
+          "happy_zh": "审查器完全独立视角审视，且保证只读",
+          "risk_zh": "审查器若擅自改工作区，立即抛出 ReadOnlyReviewViolationError 中止",
+          "highlight_nodes": [
+            "r-lessons",
+            "r-wall"
+          ]
+        },
+        {
+          "title_zh": "大 Diff 分片与 Skeptic 反方过滤",
+          "input_zh": "完整统一 Diff",
+          "decision_zh": "按模块亲和度分片审查去重，再由独立 Skeptic 挑战每个高危发现",
+          "happy_zh": "明显误报直接标为 refuted_by_verifier 降级",
+          "risk_zh": "证据链扎实的候选缺陷进入下一步实证门控",
+          "highlight_nodes": [
+            "r-shard",
+            "r-skeptic",
+            "r-drop"
+          ]
+        },
+        {
+          "title_zh": "“无复现，不阻塞”临时沙箱 PoC",
+          "input_zh": "经 Skeptic 留存的阻塞/核心缺陷",
+          "decision_zh": "在一次性隔离工作树中运行复现测试，依据退出码与输出判定",
+          "happy_zh": "测试通过（exit 0）证明未复现，自动降级为 refuted_by_poc",
+          "risk_zh": "断言失败（exit 1）坐实真缺陷；超时/语法错按 inconclusive 策略保守处理",
+          "highlight_nodes": [
+            "r-poc",
+            "r-drop"
+          ]
+        },
+        {
+          "title_zh": "冻结增量范围防止审查无限发散",
+          "input_zh": "修复后新一轮增量 Diff",
+          "decision_zh": "后续轮次只盯存量未清零项与新增增量，越界挑刺自动降级",
+          "happy_zh": "缺陷数量严格收敛至 0 Blocker / 0 Major",
+          "risk_zh": "超过 max_autofix_rounds 立即熔断，防止死循环",
+          "highlight_nodes": [
+            "r-delta",
+            "r-fix"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sb-concurrency-merge",
+      "order": 3,
+      "title_zh": "事件驱动并发调度与串行 Merge Queue",
+      "question_zh": "多个 Agent 同时改同一个仓库，怎么既提速又不互相踩脚或合入陈旧代码？",
+      "related_components": [
+        "control-scheduler-store",
+        "engine-claim-gates",
+        "sandbox-worktree-guard",
+        "engine-converge-merge"
+      ],
+      "nodes": [
+        {
+          "id": "c-lock",
+          "col": 0,
+          "row": 0,
+          "label_zh": "进程单写者文件锁",
+          "kind": "check"
+        },
+        {
+          "id": "c-pool",
+          "col": 1,
+          "row": 0,
+          "label_zh": "持久化线程池 + 唤醒管道",
+          "kind": "normal"
+        },
+        {
+          "id": "c-overlap",
+          "col": 2,
+          "row": 0,
+          "label_zh": "路径重叠排他判定",
+          "kind": "check"
+        },
+        {
+          "id": "c-defer",
+          "col": 2,
+          "row": 1,
+          "label_zh": "冲突任务延迟避让",
+          "kind": "gate"
+        },
+        {
+          "id": "c-worktree",
+          "col": 3,
+          "row": 0,
+          "label_zh": "并行隔离 Worktree",
+          "kind": "normal"
+        },
+        {
+          "id": "c-queue",
+          "col": 4,
+          "row": 0,
+          "label_zh": "按分支串行合并锁",
+          "kind": "check"
+        },
+        {
+          "id": "c-fresh",
+          "col": 4,
+          "row": 1,
+          "label_zh": "目标前进时试合并复验",
+          "kind": "success"
+        }
+      ],
+      "edges": [
+        {
+          "from": "c-lock",
+          "to": "c-pool",
+          "label_zh": "单项目单调度器",
+          "kind": "flow"
+        },
+        {
+          "from": "c-pool",
+          "to": "c-overlap",
+          "label_zh": "原子认领候选",
+          "kind": "flow"
+        },
+        {
+          "from": "c-overlap",
+          "to": "c-defer",
+          "label_zh": "allowed_paths 重叠",
+          "kind": "risk"
+        },
+        {
+          "from": "c-overlap",
+          "to": "c-worktree",
+          "label_zh": "路径互不相交",
+          "kind": "flow"
+        },
+        {
+          "from": "c-worktree",
+          "to": "c-queue",
+          "label_zh": "审查通过入队",
+          "kind": "flow"
+        },
+        {
+          "from": "c-queue",
+          "to": "c-fresh",
+          "label_zh": "串行校验新鲜度",
+          "kind": "flow"
+        },
+        {
+          "from": "c-queue",
+          "to": "c-pool",
+          "label_zh": "完成立即唤醒补位",
+          "kind": "flow"
+        }
+      ],
+      "steps": [
+        {
+          "title_zh": "单写者互斥与零队头阻塞补位",
+          "input_zh": "daemon 或 run once --drain 调度请求",
+          "decision_zh": "先获取非阻塞 flock 文件锁（释放不删 inode），任务完成立即通过唤醒管道补位",
+          "happy_zh": "任一任务结束毫秒级解锁下游依赖与空槽位",
+          "risk_zh": "重复启动调度进程会被立即拒绝，杜绝双写破坏 SQLite",
+          "highlight_nodes": [
+            "c-lock",
+            "c-pool"
+          ]
+        },
+        {
+          "title_zh": "路径重叠判定与延迟避让",
+          "input_zh": "候选 Spec 与当前活跃任务的 allowed_paths",
+          "decision_zh": "调用确定性路径/Glob 相交算法判定同目标分支是否可能冲突",
+          "happy_zh": "路径不重叠的任务在各自隔离 worktree 中真正并行",
+          "risk_zh": "重叠任务记录去重后的 scheduler.deferred 事件，等先行者释放后自动补位",
+          "highlight_nodes": [
+            "c-overlap",
+            "c-defer",
+            "c-worktree"
+          ]
+        },
+        {
+          "title_zh": "按目标分支串行合并与新鲜度守卫",
+          "input_zh": "已通过审查与本地验证的就绪 PR",
+          "decision_zh": "获取目标分支级合并锁，检查目标分支 HEAD 是否在开发期间前进",
+          "happy_zh": "若分支已前进，自动执行试合并并重跑 verify_cmd 后再安全落盘",
+          "risk_zh": "试合并冲突或复验失败直接回退并触发人工熔断，保证主干恒绿",
+          "highlight_nodes": [
+            "c-queue",
+            "c-fresh"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sb-multiproject-handoff",
+      "order": 4,
+      "title_zh": "多项目控制面、双循环交接与集成分支提升",
+      "question_zh": "多个仓库如何统一管理？本地开发机与共享 CI 机器怎么无数据库协作？",
+      "related_components": [
+        "surface-config-cli",
+        "control-multi-project",
+        "engine-promotion-stacks",
+        "adapters-git-hosts"
+      ],
+      "nodes": [
+        {
+          "id": "m-ws",
+          "col": 0,
+          "row": 0,
+          "label_zh": "外部控制面工作区",
+          "kind": "normal"
+        },
+        {
+          "id": "m-repo",
+          "col": 1,
+          "row": 0,
+          "label_zh": "隔离托管克隆 + 配额",
+          "kind": "normal"
+        },
+        {
+          "id": "m-disp",
+          "col": 2,
+          "row": 0,
+          "label_zh": "本机 Dispatch 编码建 PR",
+          "kind": "normal"
+        },
+        {
+          "id": "m-state",
+          "col": 2,
+          "row": 1,
+          "label_zh": "孤儿分支 fc/state 乐观锁",
+          "kind": "check"
+        },
+        {
+          "id": "m-conv",
+          "col": 3,
+          "row": 0,
+          "label_zh": "共享机 Converge 审查合入",
+          "kind": "check"
+        },
+        {
+          "id": "m-prom",
+          "col": 4,
+          "row": 0,
+          "label_zh": "集成分支排空 Promotion",
+          "kind": "success"
+        }
+      ],
+      "edges": [
+        {
+          "from": "m-ws",
+          "to": "m-repo",
+          "label_zh": "五层配置解析",
+          "kind": "flow"
+        },
+        {
+          "from": "m-repo",
+          "to": "m-disp",
+          "label_zh": "项目状态隔离",
+          "kind": "flow"
+        },
+        {
+          "from": "m-disp",
+          "to": "m-state",
+          "label_zh": "CAS 原子认领与交接",
+          "kind": "flow"
+        },
+        {
+          "from": "m-state",
+          "to": "m-conv",
+          "label_zh": "读取交接信封",
+          "kind": "flow"
+        },
+        {
+          "from": "m-conv",
+          "to": "m-prom",
+          "label_zh": "子任务全部合入集成枝",
+          "kind": "flow"
+        }
+      ],
+      "steps": [
+        {
+          "title_zh": "外部控制面与五层配置优先级",
+          "input_zh": "workspace.yaml / config.yaml / local.yaml / spec.md / env",
+          "decision_zh": "自动识别多项目控制面，按项目隔离 RuntimeStore、托管克隆与工作树",
+          "happy_zh": "单项目报错局部隔离，不影响同工作区其他仓库继续运转",
+          "risk_zh": "local.yaml 始终被 Git 忽略，防止本机私钥路径或偏好污染团队仓",
+          "highlight_nodes": [
+            "m-ws",
+            "m-repo"
+          ]
+        },
+        {
+          "title_zh": "零外置数据库的 fc/state 跨机交接",
+          "input_zh": "本机编码完成后的 PR 与交接信封（HandoffEnvelope）",
+          "decision_zh": "通过 Git 孤儿分支 push CAS 原子认领与租约回收同步状态",
+          "happy_zh": "本机负责本地算力编码，共享节点负责持续审查、等 CI 与合入",
+          "risk_zh": "多机同时抢同一 Spec 时由远端 ref 冲突原子拒绝，杜绝重复派发",
+          "highlight_nodes": [
+            "m-disp",
+            "m-state",
+            "m-conv"
+          ]
+        },
+        {
+          "title_zh": "多 Spec 集成栈与整体 Promotion 提升",
+          "input_zh": "多个合入同一 feat/* 集成分支的子 Spec",
+          "decision_zh": "Promotion 前校验所有子 Spec 已排空归档，并同步主干漂移后做整体零经验审查",
+          "happy_zh": "将整组关联改动作为单一高内聚 PR 提升至受保护主分支",
+          "risk_zh": "任一子任务未合入或主干基线冲突时，排空门控直接阻断提升",
+          "highlight_nodes": [
+            "m-prom"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sb-readonly-harness",
+      "order": 5,
+      "title_zh": "100% 只读观测台与 Harness 自演进红线",
+      "question_zh": "为什么 Web 页面不能点按钮审批？Harness 怎么帮系统变强又不越权？",
+      "related_components": [
+        "control-scheduler-store",
+        "console-readonly-ui",
+        "harness-epistemic-lessons"
+      ],
+      "nodes": [
+        {
+          "id": "o-cli",
+          "col": 0,
+          "row": 0,
+          "label_zh": "CLI / Git / 原生 PR 写入",
+          "kind": "normal"
+        },
+        {
+          "id": "o-wal",
+          "col": 1,
+          "row": 0,
+          "label_zh": "SQLite WAL 账本",
+          "kind": "check"
+        },
+        {
+          "id": "o-api",
+          "col": 2,
+          "row": 0,
+          "label_zh": "100% 只读 GET & SSE",
+          "kind": "check"
+        },
+        {
+          "id": "o-web",
+          "col": 3,
+          "row": 0,
+          "label_zh": "三视图控制台 (可复制 CLI)",
+          "kind": "success"
+        },
+        {
+          "id": "o-diag",
+          "col": 2,
+          "row": 1,
+          "label_zh": "遥测分位数 & 失败聚类",
+          "kind": "normal"
+        },
+        {
+          "id": "o-les",
+          "col": 3,
+          "row": 1,
+          "label_zh": "候选经验 (人工审批激活)",
+          "kind": "gate"
+        }
+      ],
+      "edges": [
+        {
+          "from": "o-cli",
+          "to": "o-wal",
+          "label_zh": "唯一状态写路径",
+          "kind": "flow"
+        },
+        {
+          "from": "o-wal",
+          "to": "o-api",
+          "label_zh": "跨进程增量事件",
+          "kind": "flow"
+        },
+        {
+          "from": "o-api",
+          "to": "o-web",
+          "label_zh": "OpenAPI 强类型推送",
+          "kind": "flow"
+        },
+        {
+          "from": "o-wal",
+          "to": "o-diag",
+          "label_zh": "只读统计分析",
+          "kind": "flow"
+        },
+        {
+          "from": "o-diag",
+          "to": "o-les",
+          "label_zh": "只产建议不自动生效",
+          "kind": "risk"
+        }
+      ],
+      "steps": [
+        {
+          "title_zh": "单一变更面消除双写与鉴权复杂度",
+          "input_zh": "工程师在终端执行 CLI 或在 GitHub 审批 PR",
+          "decision_zh": "Web 后端严格仅注册 GET 与 SSE 端点，任何写入均回退到可复制 CLI",
+          "happy_zh": "零 Web 表单同步冲突、零自托管登录会话风险",
+          "risk_zh": "每次构建由 OpenAPI 自动生成前端类型，杜绝前后端契约漂移",
+          "highlight_nodes": [
+            "o-cli",
+            "o-wal",
+            "o-api",
+            "o-web"
+          ]
+        },
+        {
+          "title_zh": "跨进程实时同步机制",
+          "input_zh": "独立 CLI 进程写入 SQLite WAL events 表",
+          "decision_zh": "serve 进程同时监听进程内队列与 WAL 游标增量",
+          "happy_zh": "终端审批或暂停状态在毫秒至秒级自动反映到浏览器",
+          "risk_zh": "零 Redis/MQ 外部依赖，重启后仍可按序回放最新状态",
+          "highlight_nodes": [
+            "o-wal",
+            "o-api"
+          ]
+        },
+        {
+          "title_zh": "只读 Harness 顾问与三态经验策展",
+          "input_zh": "历史运行延迟（P50/P95）、误报过滤率与高频失败聚类",
+          "decision_zh": "提炼为 candidate 经验文件，严禁自动转为 active 或自动改 config",
+          "happy_zh": "经工程师审查激活后，仅注入后续匹配路径的编码/修复任务",
+          "risk_zh": "彻底隔绝于独立审查器，防止错误经验自我强化形成盲区",
+          "highlight_nodes": [
+            "o-diag",
+            "o-les"
+          ]
+        }
+      ]
+    }
+  ],
+  "components": [
+    {
+      "id": "surface-spec-contract",
+      "layer": "surface",
+      "name_zh": "Spec 契约与唯一领域模型",
+      "one_liner": "定义 Markdown+YAML 任务契约、DAG 环检测与全系统共享的 Pydantic 领域模型。",
+      "anti_goal": "严禁在运行期自动改写 spec.md 放宽路径权限或写入瞬态状态。",
+      "truth_sources": [
+        "specs/active/*/spec.md",
+        "OpenAPI -> web/src/api/schema.d.ts"
+      ],
+      "invariants": [
+        "依赖图必须严格无环（三色 DFS 拒绝自依赖与循环依赖）",
+        "ReviewRequest 模型结构上不包含 lessons 字段，从类型边界锁死认识论隔离",
+        "仅 PR 成功合入后将 Spec 从 active/ 原子归档至 archive/"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "Spec 存在循环依赖、非法字段或运行中被 Agent 偷改",
+          "blast_radius": "阻断当前 Spec 入队或提交，不影响仓库其他任务",
+          "guardrail": "调度前 DAG 校验失败或提交前 compute_spec_sha 防篡改校验拦截",
+          "recovery_cli": "forgecruise spec validate <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/specs.py",
+          "loc": 829
+        },
+        {
+          "path": "forgecruise/models.py",
+          "loc": 991
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/specs.py",
+          "ast_hash": "sha256:71a0ced7d71ba621",
+          "symbols": [
+            {
+              "symbol": "parse_spec_markdown",
+              "kind": "function",
+              "start_line": 72,
+              "end_line": 121,
+              "signature": "def parse_spec_markdown(raw: str, *, slug: str='', file_path: str='', archived: bool=False) -> SpecContract:",
+              "file": "forgecruise/specs.py"
+            },
+            {
+              "symbol": "FilesystemSpecStore.create_spec",
+              "kind": "method",
+              "start_line": 300,
+              "end_line": 430,
+              "signature": "def create_spec(self, *, kind: SpecKind, slug: str, title: str | None=None, target_branch: str='main', base_branch: str | None=None, promote_from: str | None=None, wait_for_branch_specs: bool=True, merge_strategy: MergeStrategy | str | None=None, integration_review: bool=True, base_sync_strategy: BaseSyncStrategy | str=BaseSyncStrategy.TRIAL_MERGE, spec_id: str | None=None, spec_id_strategy: SpecIdStrategy | str=SpecIdStrategy.SEQUENTIAL, owner: str | None=None, reviewers: list[str] | None=None, dispatch_mode: DispatchMode | str=DispatchMode.ANY, depends_on: list[str] | None=None, spec_review: bool | None=None, allowed_paths: list[str] | None=None, authorized_protected_paths: list[str] | None=None, verify_cmd: str | None=None, coding_timeout_sec: int | None=None, review_timeout_sec: int | None=None, max_coding_continuations: int | None=None, body_markdown: str | None=None) -> SpecContract:",
+              "file": "forgecruise/specs.py"
+            },
+            {
+              "symbol": "FilesystemSpecStore.archive_spec",
+              "kind": "method",
+              "start_line": 811,
+              "end_line": 829,
+              "signature": "def archive_spec(self, spec_id: str) -> SpecContract:",
+              "file": "forgecruise/specs.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/models.py",
+          "ast_hash": "sha256:dd6f94a4b8928a68",
+          "symbols": [
+            {
+              "symbol": "compute_spec_sha",
+              "kind": "function",
+              "start_line": 423,
+              "end_line": 430,
+              "signature": "def compute_spec_sha(spec: SpecContract) -> str:",
+              "file": "forgecruise/models.py"
+            },
+            {
+              "symbol": "SpecFrontmatter",
+              "kind": "class",
+              "start_line": 251,
+              "end_line": 383,
+              "signature": "class SpecFrontmatter(BaseModel):",
+              "file": "forgecruise/models.py"
+            },
+            {
+              "symbol": "ReviewRequest",
+              "kind": "class",
+              "start_line": 841,
+              "end_line": 861,
+              "signature": "class ReviewRequest(BaseModel):",
+              "file": "forgecruise/models.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_specs_and_config.py::test_filesystem_spec_store_lifecycle_and_cycle_detection",
+          "file": "tests/unit/test_specs_and_config.py",
+          "symbol": "test_filesystem_spec_store_lifecycle_and_cycle_detection",
+          "line": "178"
+        }
+      ]
+    },
+    {
+      "id": "surface-config-cli",
+      "layer": "surface",
+      "name_zh": "五层配置解析与唯一 CLI 写入口",
+      "one_liner": "承载全部人工写命令（支持 --json 与确定性退出码）与单仓/多项目五层配置合并。",
+      "anti_goal": "不提供绕过控制面直接修改 SQLite 的隐式写入口。",
+      "truth_sources": [
+        "workspace.yaml -> config.yaml -> local.yaml -> spec.md -> env"
+      ],
+      "invariants": [
+        "所有配置模型启用 extra=\"forbid\"，提前拦下拼写错误键",
+        "local.yaml 仅放本机路径偏好且被 Git 忽略，绝不污染共享仓库",
+        "任意 Needs You 暂停态都映射为一条可复制的精确恢复 CLI 命令"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "配置键拼错、引擎版本不兼容或重复启动并发守护进程",
+          "blast_radius": "启动即快速失败，无半成品状态写入",
+          "guardrail": "Pydantic 严格校验 + ProcessFileLock 互斥锁",
+          "recovery_cli": "forgecruise doctor"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/config.py",
+          "loc": 1635
+        },
+        {
+          "path": "forgecruise/cli/main.py",
+          "loc": 4082
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/config.py",
+          "ast_hash": "sha256:2065a8067c9f7c84",
+          "symbols": [
+            {
+              "symbol": "resolve_workspace",
+              "kind": "function",
+              "start_line": 1532,
+              "end_line": 1635,
+              "signature": "def resolve_workspace(path: Path=Path('.'), *, project: str | None=None, repo_override: Path | None=None, explicit_path: bool=False, apply_overrides: bool=True, env: Mapping[str, str] | None=None, user_workspace_file: Path | None=None) -> WorkspaceContext:",
+              "file": "forgecruise/config.py"
+            },
+            {
+              "symbol": "apply_env_overrides",
+              "kind": "function",
+              "start_line": 1032,
+              "end_line": 1137,
+              "signature": "def apply_env_overrides(config: ProjectConfig, env: Mapping[str, str] | None=None) -> ProjectConfig:",
+              "file": "forgecruise/config.py"
+            },
+            {
+              "symbol": "ProjectConfig.is_protected_branch",
+              "kind": "method",
+              "start_line": 642,
+              "end_line": 644,
+              "signature": "def is_protected_branch(self, branch: str) -> bool:",
+              "file": "forgecruise/config.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/cli/main.py",
+          "ast_hash": "sha256:4ecca41316e62af9",
+          "symbols": [
+            {
+              "symbol": "main",
+              "kind": "function",
+              "start_line": 4076,
+              "end_line": 4078,
+              "signature": "def main() -> None:",
+              "file": "forgecruise/cli/main.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_cli.py::test_cli_atomic_primitives_and_run_precheck_end_to_end",
+          "file": "tests/integration/test_cli.py",
+          "symbol": "test_cli_atomic_primitives_and_run_precheck_end_to_end",
+          "line": "1583"
+        }
+      ]
+    },
+    {
+      "id": "surface-ports",
+      "layer": "surface",
+      "name_zh": "四大扩展协议与隔离签名墙",
+      "one_liner": "用 typing.Protocol 解耦存储、隔离沙箱、模型执行器与 Git 托管平台。",
+      "anti_goal": "控制面内核禁止直接绑定具体第三方 CLI 或云平台 SDK。",
+      "truth_sources": [
+        "SpecStore",
+        "WorkspaceSandbox",
+        "AgentRunner",
+        "GitHostAdapter"
+      ],
+      "invariants": [
+        "AgentRunner.run_review 签名显式禁止接收 lessons 参数",
+        "外部执行器（Codex/Antigravity/Orca/Mock）与多托管平台可零侵入替换"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "适配器违反协议签名或泄露未预期副作用",
+          "blast_radius": "静态类型检查与适配器单测即刻拦截",
+          "guardrail": "mypy strict 模式与适配器契约测试套件",
+          "recovery_cli": "mypy forgecruise"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/ports.py",
+          "loc": 220
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/ports.py",
+          "ast_hash": "sha256:7fe9dfea2f5d822e",
+          "symbols": [
+            {
+              "symbol": "SpecStore",
+              "kind": "class",
+              "start_line": 23,
+              "end_line": 36,
+              "signature": "class SpecStore(Protocol):",
+              "file": "forgecruise/ports.py"
+            },
+            {
+              "symbol": "WorkspaceSandbox",
+              "kind": "class",
+              "start_line": 40,
+              "end_line": 148,
+              "signature": "class WorkspaceSandbox(Protocol):",
+              "file": "forgecruise/ports.py"
+            },
+            {
+              "symbol": "AgentRunner",
+              "kind": "class",
+              "start_line": 152,
+              "end_line": 159,
+              "signature": "class AgentRunner(Protocol):",
+              "file": "forgecruise/ports.py"
+            },
+            {
+              "symbol": "GitHostAdapter",
+              "kind": "class",
+              "start_line": 163,
+              "end_line": 220,
+              "signature": "class GitHostAdapter(Protocol):",
+              "file": "forgecruise/ports.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_harness_and_lessons.py::test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
+          "file": "tests/unit/test_harness_and_lessons.py",
+          "symbol": "test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
+          "line": "116"
+        }
+      ]
+    },
+    {
+      "id": "engine-claim-gates",
+      "layer": "control-plane",
+      "name_zh": "引擎·任务认领、前置门控与中断对账",
+      "one_liner": "负责启动期崩溃恢复对账、feat 前置方案审批拦停、路径重叠排他筛选与原子认领。",
+      "anti_goal": "不让僵尸 Run 长期占槽，也不在未审批 feat 方案前消耗编码 Token。",
+      "truth_sources": [
+        "SQLite WAL runs/specs_index",
+        "forgecruise/engine.py (L607-1295)"
+      ],
+      "invariants": [
+        "每次调度启动先调用 reconcile_interrupted_runs 回收中断任务与孤儿工作树",
+        "需要前置审批且未批准的 Spec 必然停在 spec_review_required",
+        "同目标分支且 allowed_paths 重叠的候选任务按策略 defer 避让"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "编排进程意外崩溃或断电，留下处于 coding/review 瞬态的 Run",
+          "blast_radius": "仅影响中断中的任务，不阻塞其他已合入或就绪任务",
+          "guardrail": "重启对账自动清理未建 PR 的孤儿工作树并将状态收敛至 needs_human",
+          "recovery_cli": "forgecruise run once --spec <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/engine.py",
+          "loc": 5711
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/engine.py",
+          "ast_hash": "sha256:696223e3fcfb56e6",
+          "symbols": [
+            {
+              "symbol": "WorkflowEngine.reconcile_interrupted_runs",
+              "kind": "method",
+              "start_line": 607,
+              "end_line": 839,
+              "signature": "def reconcile_interrupted_runs(self) -> list[RunRecord]:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._transition_spec_review_gates",
+              "kind": "method",
+              "start_line": 907,
+              "end_line": 942,
+              "signature": "def _transition_spec_review_gates(self, *, specs: list[SpecContract], effective_role: WorkerRole, effective_owner: str | None, normalized_spec_id: str | None) -> list[SpecContract]:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine.select_dispatchable_specs",
+              "kind": "method",
+              "start_line": 1012,
+              "end_line": 1095,
+              "signature": "def select_dispatchable_specs(self, *, max_slots: int, spec_id: str | None=None, in_flight_specs: Sequence[SpecContract] | None=None, worker_role: WorkerRole | str | None=None, owner_filter: str | None=None) -> tuple[list[SpecContract], list[tuple[str, str]]]:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine.claim_spec_run",
+              "kind": "method",
+              "start_line": 1200,
+              "end_line": 1295,
+              "signature": "def claim_spec_run(self, spec: SpecContract, *, stage: RunStage=RunStage.FULL) -> tuple[RunRecord, list[Lesson]] | None:",
+              "file": "forgecruise/engine.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_workflow_lifecycle.py::test_scenario_8_startup_recovery_of_interrupted_runs",
+          "file": "tests/integration/test_workflow_lifecycle.py",
+          "symbol": "test_scenario_8_startup_recovery_of_interrupted_runs",
+          "line": "339"
+        }
+      ]
+    },
+    {
+      "id": "engine-dispatch-loop",
+      "layer": "control-plane",
+      "name_zh": "引擎·Dispatch 编码闭环与进展续跑",
+      "one_liner": "驱动工作树编码、经验注入、进展感知超时续跑、路径边界与 Spec 防篡改守卫及建 PR。",
+      "anti_goal": "不在编码越界或零进展超时时盲目重试或提交污染分支。",
+      "truth_sources": [
+        "GitWorktreeSandbox",
+        "LessonInjector",
+        "forgecruise/engine.py (L1773-2534, L5015-5350)"
+      ],
+      "invariants": [
+        "编码结束后先做确定性路径边界与 spec.md SHA 防篡改校验，越界即在建 PR 前拦截",
+        "编码超时且产生真实新 Diff 时才在上限内续跑；零进展立即熔断"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "Agent 越界修改未授权文件，或长时间卡死无产出",
+          "blast_radius": "变更完全隔离在独立 worktree，未触及远端分支与主工作区",
+          "guardrail": "path_boundary_violation 或 circuit_breaker_tripped 立即暂停",
+          "recovery_cli": "forgecruise run retry --spec <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/engine.py",
+          "loc": 5711
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/engine.py",
+          "ast_hash": "sha256:081b06cf536e117e",
+          "symbols": [
+            {
+              "symbol": "WorkflowEngine.dispatch_spec",
+              "kind": "method",
+              "start_line": 1773,
+              "end_line": 1789,
+              "signature": "def dispatch_spec(self, spec: SpecContract, *, claimed_run: RunRecord | None=None, active_lessons: list[Lesson] | None=None, stop_event: threading.Event | None=None) -> RunRecord:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._run_coding_with_continuation",
+              "kind": "method",
+              "start_line": 5079,
+              "end_line": 5350,
+              "signature": "def _run_coding_with_continuation(self, *, spec: SpecContract, run: RunRecord, worktree_path: Path, base_sha: str, round_num: int, is_autofix: bool, active_lessons: list[Lesson], prior_findings: list[ReviewFinding], verify_failure_output: str, original_spec_raw: str | None=None, immutability_spec: SpecContract | None=None, runner: AgentRunner | None=None, session_ref: str | None=None, handoff_stage: HandoffStage | None=None, stop_event: threading.Event | None=None) -> tuple[RunRecord, bool]:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._enforce_spec_immutability",
+              "kind": "method",
+              "start_line": 5015,
+              "end_line": 5027,
+              "signature": "def _enforce_spec_immutability(self, spec: SpecContract, original_raw: str) -> bool:",
+              "file": "forgecruise/engine.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_workflow_lifecycle.py::test_coding_timeout_with_progress_continues_accumulates_ms_and_merges",
+          "file": "tests/integration/test_workflow_lifecycle.py",
+          "symbol": "test_coding_timeout_with_progress_continues_accumulates_ms_and_merges",
+          "line": "803"
+        }
+      ]
+    },
+    {
+      "id": "engine-converge-merge",
+      "layer": "control-plane",
+      "name_zh": "引擎·Converge 收敛修复、终审门控与串行合并队列",
+      "one_liner": "编排独立审查、有界自动修复、本地与 CI 验证、受保护分支 PR 门控以及按分支串行化合入。",
+      "anti_goal": "绝不绕过受保护分支的人工 PR 审批，也不超过 max_autofix_rounds 无限循环修复。",
+      "truth_sources": [
+        "ReviewOrchestrator",
+        "GitRepoLocks.merge_branch",
+        "forgecruise/engine.py (L2540-3782, L5364-5711)"
+      ],
+      "invariants": [
+        "自动修复严格受 max_autofix_rounds（默认 2 轮）约束，超限立即熔断",
+        "同一 target_branch 的合入严格串行，目标分支前进后按 merge_freshness_policy 试合并复验",
+        "受保护分支（main/master/release/*）必停在 awaiting_pr_approval 等独立人工审批"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "修复超限、真实 Git 合并冲突或目标分支前进导致试合并复验失败",
+          "blast_radius": "仅阻塞当前 PR，目标分支零污染",
+          "guardrail": "暂停至 circuit_breaker_tripped 并保留完整轮次证据与日志摘录",
+          "recovery_cli": "forgecruise pr approve <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/engine.py",
+          "loc": 5711
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/engine.py",
+          "ast_hash": "sha256:9191d50301c99140",
+          "symbols": [
+            {
+              "symbol": "WorkflowEngine.converge_spec",
+              "kind": "method",
+              "start_line": 2540,
+              "end_line": 3782,
+              "signature": "def converge_spec(self, spec: SpecContract, *, handoff: HandoffEnvelope | None=None, pr: PullRequestInfo | None=None, worker_role: WorkerRole | str | None=None, claimed_run: RunRecord | None=None, active_lessons: list[Lesson] | None=None, stop_event: threading.Event | None=None, _existing_run: RunRecord | None=None, _existing_worktree: Path | None=None, _existing_base_sha: str | None=None, _existing_reviewed_head_sha: str | None=None) -> RunRecord:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._execute_autofix_round",
+              "kind": "method",
+              "start_line": 5464,
+              "end_line": 5514,
+              "signature": "def _execute_autofix_round(self, *, spec: SpecContract, run: RunRecord, worktree_path: Path, base_sha: str, round_num: int, active_lessons: list[Lesson], prior_findings: list[ReviewFinding], verify_failure_output: str, original_spec_raw: str | None=None, immutability_spec: SpecContract | None=None, runner: AgentRunner | None=None, session_ref: str | None=None, handoff_stage: HandoffStage | None=None, stop_event: threading.Event | None=None) -> tuple[RunRecord, bool]:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._pause_needs_human",
+              "kind": "method",
+              "start_line": 5516,
+              "end_line": 5561,
+              "signature": "def _pause_needs_human(self, *, spec: SpecContract, run: RunRecord, gate: NeedsHumanGate, reason: str, suggested_cli: str, handoff_stage: HandoffStage | None=None, error_excerpt: str='') -> RunRecord:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._complete_merge",
+              "kind": "method",
+              "start_line": 5615,
+              "end_line": 5711,
+              "signature": "def _complete_merge(self, spec: SpecContract, run: RunRecord, pr: PullRequestInfo) -> RunRecord:",
+              "file": "forgecruise/engine.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_concurrent_execution.py::test_cross_spec_semantic_conflict_caught_by_trial_merge_verify_and_autofixed",
+          "file": "tests/integration/test_concurrent_execution.py",
+          "symbol": "test_cross_spec_semantic_conflict_caught_by_trial_merge_verify_and_autofixed",
+          "line": "183"
+        }
+      ]
+    },
+    {
+      "id": "engine-promotion-stacks",
+      "layer": "control-plane",
+      "name_zh": "引擎·集成分支栈与 Promotion 整体提升",
+      "one_liner": "将多个共享 feat/* 集成分支的子 Spec 排空校验后，整体同步主干、做零经验总审并提升合入主分支。",
+      "anti_goal": "子任务未全部归档或存在基线漂移冲突时，拒绝静默强制提升。",
+      "truth_sources": [
+        "promote_from",
+        "depends_on",
+        "forgecruise/engine.py (L3834-4535, L4923-5006)"
+      ],
+      "invariants": [
+        "Promotion 仅在对应集成分支全部子 Spec 排空归档后允许推进",
+        "提升前对完整集成 Diff 执行独立零经验整体审查"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "集成分支仍有未合入子 Spec 或与目标主干产生冲突",
+          "blast_radius": "阻断本次提升 PR，各子 Spec 已合入集成枝的成果不受损",
+          "guardrail": "_is_promotion_drained 排空门控与基线同步冲突拦截",
+          "recovery_cli": "forgecruise spec promote <BRANCH>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/engine.py",
+          "loc": 5711
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/engine.py",
+          "ast_hash": "sha256:e0dfe552fd95ebc7",
+          "symbols": [
+            {
+              "symbol": "WorkflowEngine.execute_promotion",
+              "kind": "method",
+              "start_line": 3834,
+              "end_line": 4535,
+              "signature": "def execute_promotion(self, spec: SpecContract, *, claimed_run: RunRecord | None=None, stop_event: threading.Event | None=None) -> RunRecord:",
+              "file": "forgecruise/engine.py"
+            },
+            {
+              "symbol": "WorkflowEngine._is_promotion_drained",
+              "kind": "method",
+              "start_line": 4923,
+              "end_line": 4953,
+              "signature": "def _is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:",
+              "file": "forgecruise/engine.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_integration_branch_promotion.py::test_full_integration_branch_and_promotion_lifecycle_with_autofix_and_merge_commit",
+          "file": "tests/integration/test_integration_branch_promotion.py",
+          "symbol": "test_full_integration_branch_and_promotion_lifecycle_with_autofix_and_merge_commit",
+          "line": "88"
+        }
+      ]
+    },
+    {
+      "id": "control-scheduler-store",
+      "layer": "control-plane",
+      "name_zh": "事件驱动并发调度、单写者锁与 SQLite WAL",
+      "one_liner": "以持久化线程池 + 无锁唤醒管道消除队头阻塞，配合 flock 文件锁与 WAL 账本提供崩溃安全状态存储。",
+      "anti_goal": "绝不将瞬态运行状态写脏 Git 内的 spec.md，也不引入外置消息队列。",
+      "truth_sources": [
+        "SQLite WAL (.forgecruise/state/runtime.db)",
+        "ProcessFileLock"
+      ],
+      "invariants": [
+        "ProcessFileLock 释放时不删除锁文件 inode，彻底规避 POSIX flock 竞态",
+        "任务完成回调即时唤醒调度循环补位，工作线程异常自动降级为 needs_human",
+        "events 表提供单调自增账本，支撑跨进程 CLI 与 Web SSE 同步"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "工作线程抛出未捕获异常或并发多进程同时抢跑同一项目",
+          "blast_radius": "异常任务安全降级，其他并行任务不受影响；重复进程直接拒绝启动",
+          "guardrail": "ProcessFileLock + ConcurrentScheduler._handle_worker_crash",
+          "recovery_cli": "forgecruise run daemon"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/scheduler.py",
+          "loc": 577
+        },
+        {
+          "path": "forgecruise/store.py",
+          "loc": 1750
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/scheduler.py",
+          "ast_hash": "sha256:75e706deca9115e3",
+          "symbols": [
+            {
+              "symbol": "ProcessFileLock",
+              "kind": "class",
+              "start_line": 36,
+              "end_line": 139,
+              "signature": "class ProcessFileLock:",
+              "file": "forgecruise/scheduler.py"
+            },
+            {
+              "symbol": "ConcurrentScheduler",
+              "kind": "class",
+              "start_line": 241,
+              "end_line": 577,
+              "signature": "class ConcurrentScheduler:",
+              "file": "forgecruise/scheduler.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/store.py",
+          "ast_hash": "sha256:ffb2d65229662d90",
+          "symbols": [
+            {
+              "symbol": "RuntimeStore",
+              "kind": "class",
+              "start_line": 231,
+              "end_line": 1750,
+              "signature": "class RuntimeStore:",
+              "file": "forgecruise/store.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_concurrent_scheduler.py::test_concurrent_scheduler_eliminates_head_of_line_blocking",
+          "file": "tests/integration/test_concurrent_scheduler.py",
+          "symbol": "test_concurrent_scheduler_eliminates_head_of_line_blocking",
+          "line": "115"
+        }
+      ]
+    },
+    {
+      "id": "control-multi-project",
+      "layer": "control-plane",
+      "name_zh": "多项目工作区守护与 fc/state 跨机交接",
+      "one_liner": "在外部控制面模式下纳管多个目标仓库、维护隔离克隆，并通过 Git 孤儿分支 fc/state 完成无数据库跨机交接。",
+      "anti_goal": "零外置数据库或分布式锁服务，单项目故障不得拖垮整个工作区。",
+      "truth_sources": [
+        "孤儿分支 fc/state",
+        ".forgecruise/state/repos/<project-id>"
+      ],
+      "invariants": [
+        "各项目的 RuntimeStore、受管克隆与 worktree 严格目录隔离",
+        "跨机认领通过远端 ref 原子 push CAS 拒绝冲突（ClaimConflictError）",
+        "所有托管克隆 Git 子进程强制禁用仓库 Hook 并清洗凭据环境"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "两台工作机同时认领同一 Spec，或单个目标仓库拉取失败",
+          "blast_radius": "冲突方自动让出；单仓故障局部记账，不阻塞其他项目",
+          "guardrail": "GitStateChannel.claim_spec CAS 锁与 WorkspaceDaemon 错误隔离",
+          "recovery_cli": "forgecruise run once --all-projects"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/workspace_daemon.py",
+          "loc": 692
+        },
+        {
+          "path": "forgecruise/handoff.py",
+          "loc": 1415
+        },
+        {
+          "path": "forgecruise/repos.py",
+          "loc": 356
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/workspace_daemon.py",
+          "ast_hash": "sha256:713564b1b39a16ea",
+          "symbols": [
+            {
+              "symbol": "WorkspaceDaemon.tick",
+              "kind": "method",
+              "start_line": 467,
+              "end_line": 692,
+              "signature": "def tick(self, *, worker_role: WorkerRole | str | None=None, owner_filter: str | None=None, reconcile: bool=False, start_index: int=0) -> WorkspaceTickResult:",
+              "file": "forgecruise/workspace_daemon.py"
+            },
+            {
+              "symbol": "WorkspaceDaemon.inspect_pending_work",
+              "kind": "method",
+              "start_line": 382,
+              "end_line": 421,
+              "signature": "def inspect_pending_work(self, *, worker_role: WorkerRole | str | None=None, owner_filter: str | None=None) -> list[dict[str, Any]]:",
+              "file": "forgecruise/workspace_daemon.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/handoff.py",
+          "ast_hash": "sha256:6a2f0669877be2de",
+          "symbols": [
+            {
+              "symbol": "GitStateChannel.claim_spec",
+              "kind": "method",
+              "start_line": 743,
+              "end_line": 849,
+              "signature": "def claim_spec(self, envelope: HandoffEnvelope, *, stale_after_sec: int=7200, allow_same_host_reclaim: bool=False) -> HandoffEnvelope:",
+              "file": "forgecruise/handoff.py"
+            },
+            {
+              "symbol": "GitStateChannel.publish_envelope",
+              "kind": "method",
+              "start_line": 851,
+              "end_line": 933,
+              "signature": "def publish_envelope(self, envelope: HandoffEnvelope) -> HandoffEnvelope:",
+              "file": "forgecruise/handoff.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/repos.py",
+          "ast_hash": "sha256:a00e08d4d07857c7",
+          "symbols": [
+            {
+              "symbol": "RepoManager.ensure_ready",
+              "kind": "method",
+              "start_line": 266,
+              "end_line": 356,
+              "signature": "def ensure_ready(self, ctx: WorkspaceContext, *, fetch: bool=True, run_setup: bool=False, run_setup_on_clone: bool=True) -> RepoSyncResult:",
+              "file": "forgecruise/repos.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_handoff_channel.py::test_atomic_same_spec_claim_conflict_and_stale_reclaim",
+          "file": "tests/unit/test_handoff_channel.py",
+          "symbol": "test_atomic_same_spec_claim_conflict_and_stale_reclaim",
+          "line": "228"
+        }
+      ]
+    },
+    {
+      "id": "sandbox-worktree-guard",
+      "layer": "execution-sandbox",
+      "name_zh": "隔离 Worktree 沙箱与确定性路径边界守卫",
+      "one_liner": "维护 1:1 任务隔离工作树、白名单环境脱敏、路径边界/重叠判定与临时 PoC 沙箱清理。",
+      "anti_goal": "绝不信任 Agent 自报的改动范围，一切以控制面实测 git diff 与退出码为准。",
+      "truth_sources": [
+        ".forgecruise/state/worktrees/<SPEC-ID>",
+        "SAFE_ENV_WHITELIST"
+      ],
+      "invariants": [
+        "全部 git 子进程强制注入 -c core.hooksPath=/dev/null 防止恶意仓库 Hook",
+        "子进程剥离 Token/SSH Socket/GIT_DIR 等敏感或劫持型环境变量",
+        "路径规范化保留 .github 等点文件前导点，确保 protected_paths 不可绕过",
+        "PoC 临时工作树禁止路径穿越且执行完毕无条件销毁"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "目标仓库暗藏恶意 git hook、路径穿越或点目录规则绕过尝试",
+          "blast_radius": "完全限制在被禁 Hook 且脱敏的隔离沙箱内，宿主凭据零暴露",
+          "guardrail": "GitWorktreeSandbox._run_git、build_sanitized_env 与 evaluate_path_boundaries",
+          "recovery_cli": "forgecruise check paths --spec <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/workspace.py",
+          "loc": 1135
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/workspace.py",
+          "ast_hash": "sha256:06f46f5e498067ff",
+          "symbols": [
+            {
+              "symbol": "evaluate_path_boundaries",
+              "kind": "function",
+              "start_line": 329,
+              "end_line": 375,
+              "signature": "def evaluate_path_boundaries(*, changed_files: list[str], protected_paths: list[str], allowed_paths: list[str], authorized_protected_paths: list[str]) -> PathBoundaryCheck:",
+              "file": "forgecruise/workspace.py"
+            },
+            {
+              "symbol": "paths_may_overlap",
+              "kind": "function",
+              "start_line": 310,
+              "end_line": 326,
+              "signature": "def paths_may_overlap(paths_a: list[str], paths_b: list[str]) -> bool:",
+              "file": "forgecruise/workspace.py"
+            },
+            {
+              "symbol": "build_sanitized_env",
+              "kind": "function",
+              "start_line": 110,
+              "end_line": 148,
+              "signature": "def build_sanitized_env(base_env: dict[str, str] | None=None, *, extra_allow: set[str] | None=None, extra_env: dict[str, str] | None=None, include_engine_python: bool=True) -> dict[str, str]:",
+              "file": "forgecruise/workspace.py"
+            },
+            {
+              "symbol": "validate_poc_rel_test_path",
+              "kind": "function",
+              "start_line": 378,
+              "end_line": 409,
+              "signature": "def validate_poc_rel_test_path(rel_test_path: str) -> tuple[str, list[str]]:",
+              "file": "forgecruise/workspace.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_path_guards.py::test_worktree_sandbox_disables_git_hooks_and_sanitizes_verify_env",
+          "file": "tests/unit/test_path_guards.py",
+          "symbol": "test_worktree_sandbox_disables_git_hooks_and_sanitizes_verify_env",
+          "line": "142"
+        }
+      ]
+    },
+    {
+      "id": "adapters-runners-ade",
+      "layer": "execution-sandbox",
+      "name_zh": "模型执行器与可选 Orca ADE 适配层",
+      "one_liner": "封装 Codex CLI、Antigravity CLI、离线确定性 MockRunner 与可选 Orca ADE 的编码及独立审查调用。",
+      "anti_goal": "审查会话严禁复用编码对话上下文或透传任何激活经验。",
+      "truth_sources": [
+        "AgentRunner Protocol",
+        "codex / agy / orca CLI"
+      ],
+      "invariants": [
+        "编码提示词与审查提示词完全分道构造（build_coding_prompt vs build_review_prompt）",
+        "Linux 下解析 Orca 二进制自动规避屏幕阅读器 /usr/bin/orca",
+        "严格超时控制与结构化 JSON 输出解析"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "外部模型 CLI 超时、返回畸形输出或会话失效",
+          "blast_radius": "局部触发进展续跑或单任务熔断，不污染其他并发槽位",
+          "guardrail": "RunnerTimeoutError 分流与结构化解析容错",
+          "recovery_cli": "forgecruise doctor"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/runners/mock.py",
+          "loc": 304
+        },
+        {
+          "path": "forgecruise/runners/codex.py",
+          "loc": 1230
+        },
+        {
+          "path": "forgecruise/runners/antigravity.py",
+          "loc": 438
+        },
+        {
+          "path": "forgecruise/ade/orca.py",
+          "loc": 1308
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/runners/codex.py",
+          "ast_hash": "sha256:86e59ed719aaa9f3",
+          "symbols": [
+            {
+              "symbol": "build_coding_prompt",
+              "kind": "function",
+              "start_line": 304,
+              "end_line": 462,
+              "signature": "def build_coding_prompt(request: CodingRequest, lessons: list[Lesson], *, max_prompt_bytes: int=MAX_CLI_PROMPT_BYTES) -> str:",
+              "file": "forgecruise/runners/codex.py"
+            },
+            {
+              "symbol": "build_review_prompt",
+              "kind": "function",
+              "start_line": 551,
+              "end_line": 852,
+              "signature": "def build_review_prompt(request: ReviewRequest, *, max_diff_bytes: int=MAX_REVIEW_DIFF_BYTES, max_prompt_bytes: int=MAX_CLI_PROMPT_BYTES) -> str:",
+              "file": "forgecruise/runners/codex.py"
+            },
+            {
+              "symbol": "CodexRunner",
+              "kind": "class",
+              "start_line": 1115,
+              "end_line": 1230,
+              "signature": "class CodexRunner:",
+              "file": "forgecruise/runners/codex.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/runners/antigravity.py",
+          "ast_hash": "sha256:fa1c7e1df90eab04",
+          "symbols": [
+            {
+              "symbol": "AntigravityRunner",
+              "kind": "class",
+              "start_line": 235,
+              "end_line": 438,
+              "signature": "class AntigravityRunner:",
+              "file": "forgecruise/runners/antigravity.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/runners/mock.py",
+          "ast_hash": "sha256:ac66e5663a52f290",
+          "symbols": [
+            {
+              "symbol": "MockRunner",
+              "kind": "class",
+              "start_line": 78,
+              "end_line": 304,
+              "signature": "class MockRunner:",
+              "file": "forgecruise/runners/mock.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/ade/orca.py",
+          "ast_hash": "sha256:fb4de60210db30f5",
+          "symbols": [
+            {
+              "symbol": "resolve_orca_cli_bin",
+              "kind": "function",
+              "start_line": 111,
+              "end_line": 150,
+              "signature": "def resolve_orca_cli_bin(cli_bin: str | None=None, *, env: Mapping[str, str] | None=None, platform: str | None=None, which_fn: WhichFn | None=None) -> str:",
+              "file": "forgecruise/ade/orca.py"
+            },
+            {
+              "symbol": "OrcaWorktreeSandbox",
+              "kind": "class",
+              "start_line": 642,
+              "end_line": 1007,
+              "signature": "class OrcaWorktreeSandbox(GitWorktreeSandbox):",
+              "file": "forgecruise/ade/orca.py"
+            },
+            {
+              "symbol": "OrcaAgentRunner",
+              "kind": "class",
+              "start_line": 1010,
+              "end_line": 1308,
+              "signature": "class OrcaAgentRunner:",
+              "file": "forgecruise/ade/orca.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/adapters/test_codex_runner.py::test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isolated",
+          "file": "tests/adapters/test_codex_runner.py",
+          "symbol": "test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isolated",
+          "line": "63"
+        }
+      ]
+    },
+    {
+      "id": "adapters-git-hosts",
+      "layer": "execution-sandbox",
+      "name_zh": "多代码托管与无污染本地合并适配层",
+      "one_liner": "统一对接本地离线 Git、GitHub（gh CLI + GitHub App）、GitLab 与 Bitbucket 的 PR/MR 与合入。",
+      "anti_goal": "本地合入绝不切换或写脏工程师当前工作区；日志绝不回显访问凭据。",
+      "truth_sources": [
+        "GitHostAdapter Protocol",
+        "gh CLI / GitLab REST / Bitbucket REST / git merge-tree"
+      ],
+      "invariants": [
+        "LocalGitAdapter 采用 merge-tree + commit-tree + read-tree 无污染落地合入",
+        "严格区分 Bot Token 与独立人工审批凭据，防止自审自批",
+        "GitLab 与 Bitbucket 适配器零第三方 HTTP SDK 依赖且脱敏所有错误日志"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "托管 API 限流、瞬态合入失败、凭据失效或真实文本冲突",
+          "blast_radius": "仅影响当前 PR 同步或合入，不破坏本地工作区草稿",
+          "guardrail": "瞬态重试 + 冲突快速失败转人工门控",
+          "recovery_cli": "forgecruise pr status <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/hosts/local.py",
+          "loc": 336
+        },
+        {
+          "path": "forgecruise/hosts/github.py",
+          "loc": 1170
+        },
+        {
+          "path": "forgecruise/hosts/gitlab.py",
+          "loc": 1089
+        },
+        {
+          "path": "forgecruise/hosts/bitbucket.py",
+          "loc": 1429
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/hosts/local.py",
+          "ast_hash": "sha256:f4d6a8281bd70ec7",
+          "symbols": [
+            {
+              "symbol": "LocalGitAdapter.merge_pull_request",
+              "kind": "method",
+              "start_line": 200,
+              "end_line": 336,
+              "signature": "def merge_pull_request(self, *, pr_number: int, target_branch: str, commit_title: str, merge_strategy: MergeStrategy=MergeStrategy.SQUASH) -> str:",
+              "file": "forgecruise/hosts/local.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/hosts/github.py",
+          "ast_hash": "sha256:a1e58857fe591a9a",
+          "symbols": [
+            {
+              "symbol": "GitHubCLIAdapter",
+              "kind": "class",
+              "start_line": 607,
+              "end_line": 1170,
+              "signature": "class GitHubCLIAdapter:",
+              "file": "forgecruise/hosts/github.py"
+            },
+            {
+              "symbol": "GitHubAppTokenProvider",
+              "kind": "class",
+              "start_line": 223,
+              "end_line": 380,
+              "signature": "class GitHubAppTokenProvider:",
+              "file": "forgecruise/hosts/github.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/hosts/gitlab.py",
+          "ast_hash": "sha256:5126e1c29eb29576",
+          "symbols": [
+            {
+              "symbol": "GitLabAdapter",
+              "kind": "class",
+              "start_line": 269,
+              "end_line": 1089,
+              "signature": "class GitLabAdapter:",
+              "file": "forgecruise/hosts/gitlab.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/hosts/bitbucket.py",
+          "ast_hash": "sha256:21ba703688928581",
+          "symbols": [
+            {
+              "symbol": "BitbucketAdapter",
+              "kind": "class",
+              "start_line": 261,
+              "end_line": 1429,
+              "signature": "class BitbucketAdapter:",
+              "file": "forgecruise/hosts/bitbucket.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/adapters/test_github_cli_adapter.py::test_github_cli_adapter_create_edit_checks_approve_and_merge",
+          "file": "tests/adapters/test_github_cli_adapter.py",
+          "symbol": "test_github_cli_adapter_create_edit_checks_approve_and_merge",
+          "line": "60"
+        }
+      ]
+    },
+    {
+      "id": "review-convergent-poc",
+      "layer": "review-isolation",
+      "name_zh": "三层收敛审查编排与临时沙箱 PoC 门控",
+      "one_liner": "编排零经验大 Diff 分片去重、独立 Skeptic 反方过滤、临时沙箱 PoC 实证与冻结增量单调收敛。",
+      "anti_goal": "审查器与 PoC 生成器严禁修改工作区源码，也绝不接收编码经验。",
+      "truth_sources": [
+        "ReviewPolicyConfig",
+        "Ephemeral PoC Sandbox"
+      ],
+      "invariants": [
+        "每次审查前后执行工作区快照断言，篡改立即抛出 ReadOnlyReviewViolationError",
+        "无复现不阻塞（可选门控）：PoC 测试通过即反驳误报降级，断言红灯则带摘录送回修复",
+        "后续轮次冻结增量范围，防审查在旧代码上无限发散"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "审查器刷屏误报、PoC 测试脚本语法错/超时，或审查器尝试改写源码",
+          "blast_radius": "误报被 Skeptic/PoC 自动过滤；越权写操作立即硬中止审查",
+          "guardrail": "ReadOnlyReviewViolationError + classify_poc_execution + apply_poc_outcome",
+          "recovery_cli": "forgecruise review --spec <SPEC-ID>"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/review.py",
+          "loc": 1357
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/review.py",
+          "ast_hash": "sha256:254cba5ac552797d",
+          "symbols": [
+            {
+              "symbol": "ReviewOrchestrator.execute_review",
+              "kind": "method",
+              "start_line": 994,
+              "end_line": 1357,
+              "signature": "def execute_review(self, *, run_id: str, spec: SpecContract, worktree_path: Path, base_sha: str, head_sha: str, round_num: int, diff_text: str, changed_files: list[str], prev_head_sha: str | None=None, prior_findings: list[ReviewFinding] | None=None, policy: ReviewPolicyConfig | None=None) -> ReviewResult:",
+              "file": "forgecruise/review.py"
+            },
+            {
+              "symbol": "partition_diff_shards",
+              "kind": "function",
+              "start_line": 201,
+              "end_line": 299,
+              "signature": "def partition_diff_shards(file_diffs: list[tuple[str, str]], *, max_shard_bytes: int, max_shards: int) -> list[DiffShard]:",
+              "file": "forgecruise/review.py"
+            },
+            {
+              "symbol": "apply_skeptic_verdicts",
+              "kind": "function",
+              "start_line": 446,
+              "end_line": 513,
+              "signature": "def apply_skeptic_verdicts(findings: list[ReviewFinding], verdicts: list[FindingVerificationVerdict]) -> list[ReviewFinding]:",
+              "file": "forgecruise/review.py"
+            },
+            {
+              "symbol": "classify_poc_execution",
+              "kind": "function",
+              "start_line": 544,
+              "end_line": 557,
+              "signature": "def classify_poc_execution(result: CommandExecutionResult) -> Literal['confirmed', 'refuted', 'inconclusive']:",
+              "file": "forgecruise/review.py"
+            },
+            {
+              "symbol": "apply_poc_outcome",
+              "kind": "function",
+              "start_line": 620,
+              "end_line": 740,
+              "signature": "def apply_poc_outcome(finding: ReviewFinding, *, proposal: PocProposal | None, exec_result: CommandExecutionResult | None, inconclusive_policy: PocInconclusivePolicy) -> ReviewFinding:",
+              "file": "forgecruise/review.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_poc_verification_gate.py::test_classify_poc_execution_covers_refuted_confirmed_and_inconclusive",
+          "file": "tests/unit/test_poc_verification_gate.py",
+          "symbol": "test_classify_poc_execution_covers_refuted_confirmed_and_inconclusive",
+          "line": "304"
+        }
+      ]
+    },
+    {
+      "id": "harness-epistemic-lessons",
+      "layer": "review-isolation",
+      "name_zh": "遥测聚类、只读诊断顾问与单向经验注入",
+      "one_liner": "聚合四阶段延迟分位数与失败聚类，产出只读改进建议，并管理仓内三态经验向编码阶段单向注入。",
+      "anti_goal": "严禁后台自动激活候选经验、自动改配置，或将经验注入任何审查环节。",
+      "truth_sources": [
+        "SQLite WAL telemetry",
+        "specs/lessons/<LES-ID>.yaml"
+      ],
+      "invariants": [
+        "LessonInjector.select_for_coding 仅筛选 status=active 且匹配 kind 与 path_globs 的经验",
+        "所有诊断建议严格只读，需人工通过 CLI 审阅后决定是否激活"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "错误的候选经验若未经审核生效，可能污染后续编码",
+          "blast_radius": "被严格限制在 candidate 态，零自动生效路径",
+          "guardrail": "三态人工策展门控 + 独立审查器 0 经验隔离兜底",
+          "recovery_cli": "forgecruise lesson list"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/harness/lessons.py",
+          "loc": 204
+        },
+        {
+          "path": "forgecruise/harness/telemetry.py",
+          "loc": 110
+        },
+        {
+          "path": "forgecruise/harness/diagnostics.py",
+          "loc": 292
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/harness/lessons.py",
+          "ast_hash": "sha256:428828d8bd4baa15",
+          "symbols": [
+            {
+              "symbol": "LessonInjector.select_for_coding",
+              "kind": "method",
+              "start_line": 194,
+              "end_line": 204,
+              "signature": "def select_for_coding(self, spec: SpecContract) -> list[Lesson]:",
+              "file": "forgecruise/harness/lessons.py"
+            },
+            {
+              "symbol": "FilesystemLessonStore.set_status",
+              "kind": "method",
+              "start_line": 90,
+              "end_line": 94,
+              "signature": "def set_status(self, lesson_id: str, status: LessonStatus) -> Lesson:",
+              "file": "forgecruise/harness/lessons.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/harness/telemetry.py",
+          "ast_hash": "sha256:2917e926af4b4b74",
+          "symbols": [
+            {
+              "symbol": "compute_telemetry",
+              "kind": "function",
+              "start_line": 36,
+              "end_line": 110,
+              "signature": "def compute_telemetry(runs: list[RunRecord], findings: list[ReviewFinding]) -> TelemetryReport:",
+              "file": "forgecruise/harness/telemetry.py"
+            }
+          ]
+        },
+        {
+          "file": "forgecruise/harness/diagnostics.py",
+          "ast_hash": "sha256:c0cf8189fbcd2911",
+          "symbols": [
+            {
+              "symbol": "cluster_failures",
+              "kind": "function",
+              "start_line": 37,
+              "end_line": 97,
+              "signature": "def cluster_failures(runs: list[RunRecord], findings: list[ReviewFinding]) -> list[FailureCluster]:",
+              "file": "forgecruise/harness/diagnostics.py"
+            },
+            {
+              "symbol": "generate_suggestions",
+              "kind": "function",
+              "start_line": 100,
+              "end_line": 265,
+              "signature": "def generate_suggestions(*, telemetry: TelemetryReport, clusters: list[FailureCluster], runs: list[RunRecord], lessons: list[Lesson], cli_project_flag: str='', resolved_spec_ids: set[str] | None=None) -> list[Suggestion]:",
+              "file": "forgecruise/harness/diagnostics.py"
+            },
+            {
+              "symbol": "build_harness_snapshot",
+              "kind": "function",
+              "start_line": 268,
+              "end_line": 292,
+              "signature": "def build_harness_snapshot(*, runs: list[RunRecord], findings: list[ReviewFinding], lessons: list[Lesson], cli_project_flag: str='', resolved_spec_ids: set[str] | None=None) -> HarnessSnapshot:",
+              "file": "forgecruise/harness/diagnostics.py"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/unit/test_harness_and_lessons.py::test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
+          "file": "tests/unit/test_harness_and_lessons.py",
+          "symbol": "test_lesson_injector_filters_active_and_preserves_reviewer_isolation",
+          "line": "116"
+        }
+      ]
+    },
+    {
+      "id": "console-readonly-ui",
+      "layer": "observability-harness",
+      "name_zh": "100% 只读 FastAPI/SSE 与三视图工程控制台",
+      "one_liner": "暴露严格只读 GET API 与跨进程 SSE 实时推送，驱动 Specs、Runs、Harness 三视图运维界面。",
+      "anti_goal": "禁止暴露任何写操作 HTTP 端点或表单弹窗，保持界面极简聚焦。",
+      "truth_sources": [
+        "GET /api/*",
+        "SSE /api/events",
+        "web/src/api/schema.d.ts"
+      ],
+      "invariants": [
+        "/api/* 路由 100% 为 GET 或 SSE，由 CI 自动校验",
+        "OpenAPI Schema 作为前端 TypeScript 类型的唯一生成源",
+        "所有人工处置操作均呈现为可一键复制的精确 CLI 命令"
+      ],
+      "failure_modes": [
+        {
+          "trigger": "后端模型变更未同步前端类型，或长连接 SSE 断线",
+          "blast_radius": "仅影响只读展示，完全不干扰后台编排执行与数据完整性",
+          "guardrail": "CI OpenAPI 同步校验 + EventSource 自动重连与分作用域刷新",
+          "recovery_cli": "forgecruise serve"
+        }
+      ],
+      "files": [
+        {
+          "path": "forgecruise/api/app.py",
+          "loc": 1491
+        },
+        {
+          "path": "web/src/App.tsx",
+          "loc": 774
+        },
+        {
+          "path": "web/src/main.tsx",
+          "loc": 10
+        },
+        {
+          "path": "web/src/api/client.ts",
+          "loc": 202
+        },
+        {
+          "path": "web/src/views/SpecsView.tsx",
+          "loc": 809
+        },
+        {
+          "path": "web/src/views/RunsView.tsx",
+          "loc": 1326
+        },
+        {
+          "path": "web/src/views/HarnessView.tsx",
+          "loc": 735
+        },
+        {
+          "path": "web/src/components/CopyCommand.tsx",
+          "loc": 57
+        },
+        {
+          "path": "web/src/components/SpecDrawer.tsx",
+          "loc": 778
+        },
+        {
+          "path": "web/src/components/SpecTable.tsx",
+          "loc": 587
+        },
+        {
+          "path": "web/src/components/StacksDagView.tsx",
+          "loc": 670
+        },
+        {
+          "path": "web/src/components/StatusBadge.tsx",
+          "loc": 84
+        },
+        {
+          "path": "web/src/utils/convergence.ts",
+          "loc": 579
+        },
+        {
+          "path": "web/src/utils/format.ts",
+          "loc": 82
+        },
+        {
+          "path": "web/src/utils/markdown.tsx",
+          "loc": 410
+        },
+        {
+          "path": "web/src/utils/specPartitions.ts",
+          "loc": 103
+        },
+        {
+          "path": "web/src/utils/urlState.ts",
+          "loc": 163
+        }
+      ],
+      "code_bindings": [
+        {
+          "file": "forgecruise/api/app.py",
+          "ast_hash": "sha256:e546b0003b556cbd",
+          "symbols": [
+            {
+              "symbol": "create_app",
+              "kind": "function",
+              "start_line": 910,
+              "end_line": 1310,
+              "signature": "def create_app(repo_root: Path | WorkspaceContext, *, store: RuntimeStore | None=None, web_dist_dir: Path | None=None) -> FastAPI:",
+              "file": "forgecruise/api/app.py"
+            },
+            {
+              "symbol": "create_workspace_app",
+              "kind": "function",
+              "start_line": 378,
+              "end_line": 907,
+              "signature": "def create_workspace_app(workspace_root: Path, *, stores: Mapping[str, RuntimeStore] | None=None, web_dist_dir: Path | None=None) -> FastAPI:",
+              "file": "forgecruise/api/app.py"
+            }
+          ]
+        },
+        {
+          "file": "web/src/App.tsx",
+          "ast_hash": "sha256:a7bdf4860c8d29b6",
+          "symbols": [
+            {
+              "symbol": "App",
+              "kind": "export",
+              "start_line": 136,
+              "end_line": 136,
+              "signature": "export function App() {",
+              "file": "web/src/App.tsx"
+            }
+          ]
+        }
+      ],
+      "test_bindings": [
+        {
+          "ref": "tests/integration/test_api_and_sse.py::test_openapi_schema_registers_zero_mutation_routes",
+          "file": "tests/integration/test_api_and_sse.py",
+          "symbol": "test_openapi_schema_registers_zero_mutation_routes",
+          "line": "42"
+        }
+      ]
+    }
+  ],
+  "truth_matrix": {
+    "source_note_zh": "全部由构建期直接调用 Python 控制面真实纯函数实测生成，前端零重写业务规则。",
+    "epistemic_audit": {
+      "review_request_has_lessons": false,
+      "review_request_fields_count": 16,
+      "run_review_params": [
+        "self",
+        "request"
+      ]
+    },
+    "suites": [
+      {
+        "id": "gates_and_paths",
+        "title_zh": "四道人工门控与路径边界",
+        "python_sources": [
+          "forgecruise/workspace.py::evaluate_path_boundaries",
+          "forgecruise/config.py::ProjectConfig.is_protected_branch"
+        ],
+        "rows": [
+          {
+            "id": "gate-feat-unapproved",
+            "title_zh": "新特性未审批前置拦截",
+            "verdict": "spec_review_required",
+            "status_zh": "暂停 · 门控1（前置审批）",
+            "tone": "amber",
+            "boundary_passed": true,
+            "unauthorized_protected": [],
+            "outside_allowed": [],
+            "inputs": {
+              "kind": "feat",
+              "spec_review": true,
+              "spec_approved": false,
+              "target_branch": "main",
+              "protected_branch": true,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/engine.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-zero-touch-fix",
+            "title_zh": "非保护分支常规修复零打扰闭环",
+            "verdict": "auto_merge",
+            "status_zh": "放行 · 零打扰自动合入",
+            "tone": "emerald",
+            "boundary_passed": true,
+            "unauthorized_protected": [],
+            "outside_allowed": [],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": false,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/engine.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-dotdir-blocked",
+            "title_zh": "偷改点目录 .github/workflows 被硬拦截",
+            "verdict": "path_boundary_violation",
+            "status_zh": "拦截 · 门控2（建 PR 前越界）",
+            "tone": "rose",
+            "boundary_passed": false,
+            "unauthorized_protected": [
+              ".github/workflows/ci.yml"
+            ],
+            "outside_allowed": [
+              ".github/workflows/ci.yml"
+            ],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": true,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                ".github/workflows/ci.yml"
+              ]
+            }
+          },
+          {
+            "id": "gate-tests-blocked",
+            "title_zh": "未经授权修改 tests/ 被硬拦截",
+            "verdict": "path_boundary_violation",
+            "status_zh": "拦截 · 门控2（建 PR 前越界）",
+            "tone": "rose",
+            "boundary_passed": false,
+            "unauthorized_protected": [
+              "tests/unit/test_path_guards.py"
+            ],
+            "outside_allowed": [
+              "tests/unit/test_path_guards.py"
+            ],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": true,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/engine.py",
+                "tests/unit/test_path_guards.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-tests-authorized",
+            "title_zh": "显式授权 tests/ 且范围合规放行",
+            "verdict": "auto_merge",
+            "status_zh": "放行 · 零打扰自动合入",
+            "tone": "emerald",
+            "boundary_passed": true,
+            "unauthorized_protected": [],
+            "outside_allowed": [],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": true,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/",
+                "tests/"
+              ],
+              "authorized_protected_paths": [
+                "tests/"
+              ],
+              "changed_files": [
+                "forgecruise/engine.py",
+                "tests/unit/test_path_guards.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-outside-allowed",
+            "title_zh": "触碰 allowed_paths 之外模块被拦截",
+            "verdict": "path_boundary_violation",
+            "status_zh": "拦截 · 门控2（建 PR 前越界）",
+            "tone": "rose",
+            "boundary_passed": false,
+            "unauthorized_protected": [],
+            "outside_allowed": [
+              "forgecruise/store.py"
+            ],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": true,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/review.py"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/review.py",
+                "forgecruise/store.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-circuit-breaker",
+            "title_zh": "自动修复达到上限触发熔断",
+            "verdict": "circuit_breaker_tripped",
+            "status_zh": "熔断 · 门控3（修复超限/冲突）",
+            "tone": "rose",
+            "boundary_passed": true,
+            "unauthorized_protected": [],
+            "outside_allowed": [],
+            "inputs": {
+              "kind": "fix",
+              "spec_review": false,
+              "spec_approved": true,
+              "target_branch": "feat/stream",
+              "protected_branch": false,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/engine.py"
+              ]
+            }
+          },
+          {
+            "id": "gate-main-pr-approval",
+            "title_zh": "受保护主干全绿后等待人工 PR 审批",
+            "verdict": "awaiting_pr_approval",
+            "status_zh": "等待 · 门控4（主干 PR 审批）",
+            "tone": "blue",
+            "boundary_passed": true,
+            "unauthorized_protected": [],
+            "outside_allowed": [],
+            "inputs": {
+              "kind": "feat",
+              "spec_review": true,
+              "spec_approved": true,
+              "target_branch": "main",
+              "protected_branch": true,
+              "allowed_paths": [
+                "forgecruise/"
+              ],
+              "authorized_protected_paths": [],
+              "changed_files": [
+                "forgecruise/engine.py"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "poc_verdicts",
+        "title_zh": "PoC 临时沙箱退出码裁决",
+        "python_sources": [
+          "forgecruise/review.py::classify_poc_execution",
+          "forgecruise/review.py::apply_poc_outcome"
+        ],
+        "rows": [
+          {
+            "id": "poc-exit-0",
+            "title_zh": "PoC 测试退出码 0（未复现缺陷）",
+            "eligible_count": 1,
+            "exit_code": 0,
+            "stdout_sample": "1 passed",
+            "stderr_sample": "",
+            "inconclusive_policy": "keep_blocking",
+            "classification": "refuted",
+            "final_severity": "minor",
+            "disposition": "refuted_by_poc",
+            "blocks_merge": false,
+            "tone": "emerald"
+          },
+          {
+            "id": "poc-exit-1-assert",
+            "title_zh": "PoC 断言红灯失败（退出码 1 · AssertionError）",
+            "eligible_count": 1,
+            "exit_code": 1,
+            "stdout_sample": "FAILED - AssertionError: race",
+            "stderr_sample": "",
+            "inconclusive_policy": "keep_blocking",
+            "classification": "confirmed",
+            "final_severity": "blocker",
+            "disposition": "confirmed_by_poc",
+            "blocks_merge": true,
+            "tone": "rose"
+          },
+          {
+            "id": "poc-exit-1-import",
+            "title_zh": "PoC 脚本自身 ImportError（无法裁决）",
+            "eligible_count": 1,
+            "exit_code": 1,
+            "stdout_sample": "",
+            "stderr_sample": "ImportError: No module named foo",
+            "inconclusive_policy": "keep_blocking",
+            "classification": "inconclusive",
+            "final_severity": "blocker",
+            "disposition": "active",
+            "blocks_merge": true,
+            "tone": "amber"
+          },
+          {
+            "id": "poc-exit-2-collect",
+            "title_zh": "PoC 用例收集/语法错（退出码 2 · 保守保留）",
+            "eligible_count": 1,
+            "exit_code": 2,
+            "stdout_sample": "",
+            "stderr_sample": "ERROR collecting: SyntaxError",
+            "inconclusive_policy": "keep_blocking",
+            "classification": "inconclusive",
+            "final_severity": "blocker",
+            "disposition": "active",
+            "blocks_merge": true,
+            "tone": "amber"
+          },
+          {
+            "id": "poc-exit-124-keep",
+            "title_zh": "PoC 执行超时（退出码 124 · keep_blocking）",
+            "eligible_count": 1,
+            "exit_code": 124,
+            "stdout_sample": "",
+            "stderr_sample": "timed out",
+            "inconclusive_policy": "keep_blocking",
+            "classification": "inconclusive",
+            "final_severity": "blocker",
+            "disposition": "active",
+            "blocks_merge": true,
+            "tone": "amber"
+          },
+          {
+            "id": "poc-exit-124-downgrade",
+            "title_zh": "PoC 执行超时（退出码 124 · downgrade）",
+            "eligible_count": 1,
+            "exit_code": 124,
+            "stdout_sample": "",
+            "stderr_sample": "timed out",
+            "inconclusive_policy": "downgrade",
+            "classification": "inconclusive",
+            "final_severity": "minor",
+            "disposition": "refuted_by_poc",
+            "blocks_merge": false,
+            "tone": "emerald"
+          }
+        ]
+      },
+      {
+        "id": "epistemic_isolation",
+        "title_zh": "认识论隔离与经验注入筛选",
+        "python_sources": [
+          "forgecruise/harness/lessons.py::LessonInjector.select_for_coding",
+          "forgecruise/ports.py::AgentRunner.run_review"
+        ],
+        "rows": [
+          {
+            "id": "epi-coding-fix-ws",
+            "stage": "Coding / Auto-Fix (FIX · forgecruise/workspace.py)",
+            "selected_ids": [
+              "LES-001"
+            ],
+            "excluded_reason_zh": "仅选中 active 且匹配 kind+path 的 LES-001；排除 candidate/archived/不匹配项",
+            "tone": "blue"
+          },
+          {
+            "id": "epi-coding-feat-web",
+            "stage": "Coding / Auto-Fix (FEAT · web/src/views/RunsView.tsx)",
+            "selected_ids": [
+              "LES-003"
+            ],
+            "excluded_reason_zh": "仅选中匹配 web/src/** 与 feat 的 LES-003",
+            "tone": "blue"
+          },
+          {
+            "id": "epi-review-wall",
+            "stage": "Independent Review / Skeptic / PoC",
+            "selected_ids": [],
+            "excluded_reason_zh": "ReviewRequest 含 lessons=False；AgentRunner.run_review 签名仅接收 ['self', 'request']",
+            "tone": "emerald"
+          }
+        ]
+      },
+      {
+        "id": "concurrency_overlap",
+        "title_zh": "并发调度路径重叠排他判定",
+        "python_sources": [
+          "forgecruise/workspace.py::paths_may_overlap"
+        ],
+        "rows": [
+          {
+            "id": "ov-same-file",
+            "title_zh": "同文件直接冲突",
+            "paths_a": [
+              "forgecruise/engine.py"
+            ],
+            "paths_b": [
+              "forgecruise/engine.py"
+            ],
+            "overlaps": true,
+            "scheduler_action_zh": "defer 延迟避让（发 scheduler.deferred）",
+            "tone": "amber"
+          },
+          {
+            "id": "ov-dir-contain",
+            "title_zh": "目录包含子文件",
+            "paths_a": [
+              "forgecruise/"
+            ],
+            "paths_b": [
+              "forgecruise/engine.py"
+            ],
+            "overlaps": true,
+            "scheduler_action_zh": "defer 延迟避让（发 scheduler.deferred）",
+            "tone": "amber"
+          },
+          {
+            "id": "ov-disjoint",
+            "title_zh": "前后端完全隔离路径",
+            "paths_a": [
+              "forgecruise/engine.py"
+            ],
+            "paths_b": [
+              "web/src/"
+            ],
+            "overlaps": false,
+            "scheduler_action_zh": "允许在独立 worktree 真并行执行",
+            "tone": "emerald"
+          },
+          {
+            "id": "ov-glob-match",
+            "title_zh": "Glob 通配命中同目录",
+            "paths_a": [
+              "forgecruise/**/*.py"
+            ],
+            "paths_b": [
+              "forgecruise/review.py"
+            ],
+            "overlaps": true,
+            "scheduler_action_zh": "defer 延迟避让（发 scheduler.deferred）",
+            "tone": "amber"
+          },
+          {
+            "id": "ov-sibling-files",
+            "title_zh": "同目录不同文件互不重叠",
+            "paths_a": [
+              "forgecruise/store.py"
+            ],
+            "paths_b": [
+              "forgecruise/specs.py"
+            ],
+            "overlaps": false,
+            "scheduler_action_zh": "允许在独立 worktree 真并行执行",
+            "tone": "emerald"
+          },
+          {
+            "id": "ov-dotdir",
+            "title_zh": "点目录 .github 规则重叠",
+            "paths_a": [
+              ".github/**"
+            ],
+            "paths_b": [
+              ".github/workflows/ci.yml"
+            ],
+            "overlaps": true,
+            "scheduler_action_zh": "defer 延迟避让（发 scheduler.deferred）",
+            "tone": "amber"
+          }
+        ]
+      }
+    ]
+  },
+  "surface_audit": {
+    "api_routes": [
+      {
+        "path": "/api/events",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/harness",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/health",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/overview",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/projects",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/runs",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/runs/{run_id}",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/specs",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      },
+      {
+        "path": "/api/specs/{spec_id}",
+        "methods": [
+          "GET"
+        ],
+        "read_only": true
+      }
+    ],
+    "all_api_readonly": true,
+    "cli_entries": [
+      "bot",
+      "check",
+      "doctor",
+      "harness",
+      "init",
+      "lesson",
+      "pr",
+      "project",
+      "review",
+      "run",
+      "serve",
+      "spec",
+      "verify",
+      "workspace"
+    ]
+  }
+}

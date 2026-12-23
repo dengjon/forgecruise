@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>ForgeCruise — 零代码优先·自上而下可解释性图谱</title>
+  <style>
+    :root {
+      --bg:#0b0f19;--surface:#121826;--surface-2:#182135;--surface-3:#0e1422;
+      --border:#25324d;--border-strong:#374a70;--text:#e7eef8;--text-2:#a5b4cf;--muted:#7c8da8;
+      --indigo:#818cf8;--indigo-bg:rgba(129,140,248,.14);--blue:#60a5fa;--blue-bg:rgba(96,165,250,.14);
+      --amber:#fbbf24;--amber-bg:rgba(251,191,36,.14);--rose:#fb7185;--rose-bg:rgba(251,113,133,.15);
+      --emerald:#34d399;--emerald-bg:rgba(52,211,153,.14);--shadow:0 12px 32px rgba(0,0,0,.35);
+      --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+      --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    }
+    html[data-theme="light"] {
+      --bg:#f5f7fb;--surface:#ffffff;--surface-2:#f0f4fa;--surface-3:#f8fafd;
+      --border:#d8e1ee;--border-strong:#b6c4da;--text:#0f172a;--text-2:#3b4a62;--muted:#64748b;
+      --indigo:#4f46e5;--indigo-bg:rgba(79,70,229,.1);--blue:#2563eb;--blue-bg:rgba(37,99,235,.1);
+      --amber:#b45309;--amber-bg:rgba(217,119,6,.12);--rose:#be123c;--rose-bg:rgba(225,29,72,.1);
+      --emerald:#047857;--emerald-bg:rgba(5,150,105,.11);--shadow:0 8px 24px rgba(15,23,42,.08);
+    }
+    *{box-sizing:border-box}
+    body{margin:0;font-family:var(--sans);background:var(--bg);color:var(--text);line-height:1.55;-webkit-font-smoothing:antialiased}
+    code,.mono{font-family:var(--mono)} button{font-family:inherit;cursor:pointer}
+    .topbar{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--surface) 92%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+    .topbar-inner{max-width:1320px;margin:0 auto;padding:10px 20px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+    .brand{display:flex;align-items:center;gap:10px}
+    .brand-mark{width:30px;height:30px;border-radius:8px;background:var(--indigo-bg);border:1px solid var(--indigo);color:var(--indigo);font-weight:800;font-size:13px;display:grid;place-items:center}
+    .brand h1{margin:0;font-size:14px;font-weight:700} .brand .sub{font-size:11px;color:var(--muted)}
+    .nav-tabs{display:flex;flex-wrap:wrap;gap:4px;padding:3px;border-radius:10px;background:var(--surface-3);border:1px solid var(--border)}
+    .tab-btn{border:1px solid transparent;background:transparent;color:var(--text-2);padding:6px 12px;border-radius:7px;font-size:12.5px;font-weight:600;transition:all .15s}
+    .tab-btn:hover{color:var(--text)} .tab-btn.active{background:var(--surface);color:var(--indigo);border-color:var(--border-strong);box-shadow:0 2px 6px rgba(0,0,0,.12)}
+    .controls{display:flex;align-items:center;gap:8px}
+    .btn{border:1px solid var(--border);background:var(--surface-2);color:var(--text);padding:5px 11px;border-radius:8px;font-size:12px;font-weight:500}
+    .btn:hover{border-color:var(--border-strong)} .btn-accent{background:var(--indigo-bg);border-color:var(--indigo);color:var(--indigo)}
+    .container{max-width:1320px;margin:0 auto;padding:20px 20px 56px}
+    .view-section{display:none} .view-section.active{display:block}
+    .panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow)}
+    .panel+.panel{margin-top:16px}
+    .pill{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);white-space:nowrap;flex-shrink:0}
+    .pill-indigo{color:var(--indigo);background:var(--indigo-bg);border-color:color-mix(in srgb,var(--indigo) 45%,transparent)}
+    .pill-blue{color:var(--blue);background:var(--blue-bg);border-color:color-mix(in srgb,var(--blue) 45%,transparent)}
+    .pill-amber{color:var(--amber);background:var(--amber-bg);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
+    .pill-rose{color:var(--rose);background:var(--rose-bg);border-color:color-mix(in srgb,var(--rose) 45%,transparent)}
+    .pill-emerald{color:var(--emerald);background:var(--emerald-bg);border-color:color-mix(in srgb,var(--emerald) 45%,transparent)}
+    .hero-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+    .hero-title{margin:0 0 6px;font-size:19px;font-weight:700;letter-spacing:-.02em}
+    .hero-desc{margin:0;font-size:13.5px;color:var(--text-2);max-width:820px}
+    .pill-bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+    .choice-btn{border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);padding:7px 13px;border-radius:999px;font-size:12.5px;font-weight:600}
+    .choice-btn:hover{border-color:var(--border-strong);color:var(--text)}
+    .choice-btn.active{background:var(--indigo-bg);border-color:var(--indigo);color:var(--indigo)}
+    .svg-stage{width:100%;overflow-x:auto;border-radius:12px;background:var(--surface-3);border:1px solid var(--border);padding:12px}
+    .svg-stage svg{display:block;width:100%;height:auto;min-width:820px}
+    .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+    .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+    .grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+    @media (max-width:960px){.grid-2,.grid-3,.grid-4{grid-template-columns:1fr}}
+    .card{background:var(--surface-3);border:1px solid var(--border);border-radius:11px;padding:14px 16px}
+    .card h3{margin:0 0 6px;font-size:13px;font-weight:700} .card p{margin:0;font-size:12.5px;color:var(--text-2)}
+    .step-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-top:14px}
+    .step-btn{text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-3);color:var(--text)}
+    .step-btn.active{border-color:var(--indigo);background:var(--indigo-bg)}
+    .step-btn .st-num{font-size:11px;color:var(--muted);font-family:var(--mono)} .step-btn .st-title{font-size:13px;font-weight:700;margin-top:3px}
+    .layer-band{border:1px solid var(--border);border-radius:12px;background:var(--surface-3);padding:12px 14px;margin-bottom:12px}
+    .layer-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px}
+    .comp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px}
+    .comp-card{text-align:left;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text)}
+    .comp-card:hover{border-color:var(--border-strong);transform:translateY(-1px)}
+    .comp-card.active{border-color:var(--indigo);box-shadow:0 0 0 2px var(--indigo-bg)}
+    .comp-card .c-name{font-size:13px;font-weight:700;margin-bottom:4px} .comp-card .c-desc{font-size:12px;color:var(--text-2)}
+    .search-input{background:var(--surface-3);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 11px;font-size:12.5px;min-width:220px}
+    table{width:100%;border-collapse:collapse;font-size:12.5px}
+    th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+    th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+    tr.interactive-row{cursor:pointer} tr.interactive-row:hover{background:var(--surface-2)} tr.interactive-row.active{background:var(--indigo-bg)}
+    .risk-list{margin:0;padding-left:17px;font-size:12.5px;color:var(--text-2)} .risk-list li+li{margin-top:5px}
+    .cli-box{display:inline-flex;align-items:center;gap:8px;background:var(--surface-2);border:1px solid var(--border);padding:5px 10px;border-radius:7px;font-family:var(--mono);font-size:11.5px;color:var(--text)}
+    .drawer-backdrop{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.52);backdrop-filter:blur(2px);display:none;justify-content:flex-end}
+    .drawer-backdrop.open{display:flex}
+    .drawer{width:min(640px,100vw);height:100%;overflow-y:auto;background:var(--surface);border-left:1px solid var(--border-strong);padding:20px 22px 40px;box-shadow:-12px 0 36px rgba(0,0,0,.4)}
+    .code-sig{background:var(--surface-3);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-family:var(--mono);font-size:11.5px;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text);margin:6px 0}
+    .meter-track{height:7px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin-top:6px}
+    .meter-fill{height:100%;border-radius:999px;background:var(--emerald)}
+    .legend{display:flex;flex-wrap:wrap;gap:14px;font-size:11.5px;color:var(--muted);margin-top:8px}
+    .legend-dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">FC</div>
+        <div>
+          <h1 id="brand-title">ForgeCruise 代码库可解释性图谱</h1>
+          <div class="sub" id="brand-tagline">默认零代码 · 自上而下四级钻取 · 风险边界显性化</div>
+        </div>
+      </div>
+      <nav class="nav-tabs" aria-label="主导航视图">
+        <button type="button" class="tab-btn active" data-tab="sandbox">L0 全局心智图</button>
+        <button type="button" class="tab-btn" data-tab="arch">L1 机制故事板</button>
+        <button type="button" class="tab-btn" data-tab="matrix">L2 风险地图与真值表</button>
+        <button type="button" class="tab-btn" data-tab="harness">隔离审计与防漂移</button>
+      </nav>
+      <div class="controls">
+        <span class="pill pill-emerald">零源码默认 · 零外链</span>
+        <button type="button" class="btn" id="theme-toggle">切换主题</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="tab-sandbox" class="view-section active">
+      <div class="panel">
+        <div class="hero-head">
+          <div>
+            <h2 class="hero-title">30 秒看懂 ForgeCruise 如何安全驱动自主开发</h2>
+            <p class="hero-desc" id="l0-intro"></p>
+          </div>
+          <span class="pill pill-indigo">L0 心智主环 · 点击场景看流向与拦截</span>
+        </div>
+        <div class="pill-bar" id="l0-scenarios"></div>
+        <div class="svg-stage"><svg id="l0-svg" viewBox="0 0 1240 286" role="img" aria-label="ForgeCruise 七节点主闭环架构图"></svg></div>
+        <div class="legend">
+          <span><span class="legend-dot" style="background:var(--indigo)"></span>主流程推进</span>
+          <span><span class="legend-dot" style="background:var(--rose)"></span>缺陷回环 / 风险防线</span>
+          <span><span class="legend-dot" style="background:var(--emerald)"></span>只读观测事件流</span>
+          <span>点击任意节点查看职责，或按需打开 L3 源码证据抽屉</span>
+        </div>
+        <div class="grid-2" style="margin-top:14px" id="l0-verdict-cards"></div>
+      </div>
+    </section>
+
+    <section id="tab-arch" class="view-section">
+      <div class="panel">
+        <div class="hero-head">
+          <div><h2 class="hero-title" id="sb-title">核心机制故事板</h2><p class="hero-desc" id="sb-question"></p></div>
+          <span class="pill pill-amber">L1 实现原理 · 实线=正常推进 · 虚线=风险拦截</span>
+        </div>
+        <div class="pill-bar" id="sb-selector"></div>
+        <div class="svg-stage"><svg id="sb-svg" viewBox="0 0 1240 342" role="img" aria-label="核心机制决策流程图"></svg></div>
+        <div class="step-list" id="sb-steps"></div>
+        <div class="grid-4" style="margin-top:14px" id="sb-step-detail"></div>
+        <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center" id="sb-related-links"></div>
+      </div>
+    </section>
+
+    <section id="tab-matrix" class="view-section">
+      <div class="panel">
+        <div class="hero-head">
+          <div>
+            <h2 class="hero-title">逻辑子系统契约与风险地图（含 engine.py 能力拆解）</h2>
+            <p class="hero-desc">按逻辑能力（而非物理文件蜘蛛网）组织全仓模块；每块显式暴露“不做什么、核心不变量、失效爆炸半径与兜底门控”。</p>
+          </div>
+          <input type="search" id="comp-search" class="search-input" placeholder="搜索子系统、不变量或文件名..." />
+        </div>
+        <div class="pill-bar" id="layer-filters"></div>
+        <div id="comp-layers"></div>
+      </div>
+      <div class="panel" id="comp-detail-panel"></div>
+      <div class="panel">
+        <div class="hero-head">
+          <div><h2 class="hero-title">Python 真实控制面真值推演板（Truth Matrix）</h2><p class="hero-desc" id="truth-note"></p></div>
+          <span class="pill pill-emerald">Python 真实函数编译期实测 · 前端零重写规则</span>
+        </div>
+        <div class="pill-bar" id="truth-tabs"></div>
+        <div id="truth-sources" style="margin-bottom:10px"></div>
+        <div style="overflow-x:auto" id="truth-table-wrap"></div>
+        <div id="truth-row-detail" style="margin-top:12px"></div>
+      </div>
+    </section>
+
+    <section id="tab-harness" class="view-section">
+      <div class="panel">
+        <div class="hero-head">
+          <div>
+            <h2 class="hero-title">认识论隔离墙与 100% 只读表面实证审计</h2>
+            <p class="hero-desc">以下指标均由编译器直接内省 Python 类型定义、函数签名与 FastAPI 路由表得出，CI 自动阻断破坏红线的提交。</p>
+          </div>
+        </div>
+        <div class="grid-3" id="audit-cards"></div>
+      </div>
+      <div class="panel">
+        <div class="hero-head">
+          <div>
+            <h2 class="hero-title">防漂移与认知预算门禁（稳定迭代保障）</h2>
+            <p class="hero-desc">每次代码逻辑演进时，AST 归一化哈希自动捕获陈旧语义；认知预算硬门禁防止文档再次膨胀为难读的巨型工程。</p>
+          </div>
+        </div>
+        <div class="grid-4" id="budget-cards"></div>
+        <div class="grid-3" style="margin-top:14px">
+          <div class="card"><h3>1. 全量防漂移校验（CI）</h3><p>核验 100% 模块覆盖、核心符号 AST 哈希新鲜度、真值表一致与认知预算。</p><div style="margin-top:8px"><span class="cli-box">python3 scripts/build_explain.py --check</span></div></div>
+          <div class="card"><h3>2. 逻辑变更后刷新指纹</h3><p>确认 <code>docs/explain/model.yaml</code> 职责与风险兜底已同步后更新哈希。</p><div style="margin-top:8px"><span class="cli-box">python3 scripts/build_explain.py --refresh-hashes</span></div></div>
+          <div class="card"><h3>3. PR 级架构结构 Diff（Rasoi 模式）</h3><p>对比基线分支，一眼看清本次改动影响了哪些逻辑子系统与控制面裁决。</p><div style="margin-top:8px"><span class="cli-box">python3 scripts/build_explain.py --diff origin/master</span></div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="l3-backdrop" role="dialog" aria-modal="true" aria-label="L3 代码与测试证据抽屉">
+    <aside class="drawer" id="l3-drawer"></aside>
+  </div>
+
+  <script>
+    const IR = /*__FORGECRUISE_IR_JSON__*/null;
+    const TONE = { indigo:"var(--indigo)", blue:"var(--blue)", amber:"var(--amber)", rose:"var(--rose)", emerald:"var(--emerald)" };
+    const LAYER_MAP = Object.fromEntries(IR.layers.map((l) => [l.id, l]));
+    const COMP_MAP = Object.fromEntries(IR.components.map((c) => [c.id, c]));
+    const state = {
+      tab:"sandbox", l0ScenarioId:IR.l0_loop.scenarios[0].id, sbId:IR.storyboards[0].id, sbStepIdx:0,
+      layerFilter:"all", compSearch:"", selectedCompId:IR.components[0].id,
+      truthSuiteId:IR.truth_matrix.suites[0].id, truthRowIdx:0,
+    };
+    const esc = (s) => String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    const el = (svg, tag, attrs, txt) => {
+      const n = document.createElementNS(svg.namespaceURI, tag);
+      for (const [k, v] of Object.entries(attrs || {})) if (v !== undefined && v !== null) n.setAttribute(k, String(v));
+      if (txt !== undefined) n.textContent = txt;
+      return n;
+    };
+    function addArrows(svg, pfx) {
+      const defs = el(svg, "defs");
+      for (const [k, c] of Object.entries(TONE)) {
+        const m = el(defs, "marker", { id:`${pfx}-arr-${k}`, viewBox:"0 0 10 10", refX:"8.5", refY:"5", markerWidth:"6", markerHeight:"6", orient:"auto-start-reverse" });
+        m.appendChild(el(svg, "path", { d:"M 0 1.5 L 9 5 L 0 8.5 z", fill:c }));
+        defs.appendChild(m);
+      }
+      svg.appendChild(defs);
+    }
+    function switchTab(id) {
+      state.tab = id;
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === id));
+      document.querySelectorAll(".view-section").forEach((s) => s.classList.toggle("active", s.id === `tab-${id}`));
+    }
+
+    function textPx(s, px) {
+      let w = 0;
+      for (const ch of String(s || "")) w += /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch) ? px : px * 0.6;
+      return w;
+    }
+    function wrapLabel(text, maxUnits) {
+      const tokens = String(text || "").match(/[A-Za-z0-9_./+-]+|\s+|[^\sA-Za-z0-9_./+-]/g) || [];
+      const lines = []; let cur = "", curW = 0;
+      for (const tk of tokens) {
+        const w = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(tk) ? 1 : tk.trim() ? tk.length * 0.56 : 0.35;
+        if (cur && curW + w > maxUnits && lines.length === 0) { lines.push(cur.trim()); cur = tk.trimStart(); curW = cur ? w : 0; }
+        else { cur += tk; curW += w; }
+      }
+      if (cur.trim()) lines.push(cur.trim());
+      return lines.length ? lines : [text];
+    }
+    function addPill(svg, layerG, cx, cy, text, toneColor, on) {
+      const w = Math.max(46, Math.ceil(textPx(text, 10.5)) + 16), h = 21;
+      const g = el(svg, "g", { opacity:on?"1":"0.72" });
+      g.appendChild(el(svg, "rect", { x:cx-w/2, y:cy-h/2, width:w, height:h, rx:"10.5", fill:"var(--surface)", stroke:on?toneColor:"var(--border)", "stroke-width":on?"1.3":"1" }));
+      g.appendChild(el(svg, "text", { x:cx, y:cy+3.8, "text-anchor":"middle", fill:on?toneColor:"var(--text-2)", "font-size":"10.5", "font-weight":on?"600":"500" }, text));
+      layerG.appendChild(g);
+    }
+
+    function renderL0() {
+      document.getElementById("l0-intro").textContent = IR.meta.l0_intro_zh;
+      const bar = document.getElementById("l0-scenarios");
+      bar.innerHTML = IR.l0_loop.scenarios.map((sc) => `<button type="button" class="choice-btn ${sc.id===state.l0ScenarioId?"active":""}" data-sc="${esc(sc.id)}">${esc(sc.label_zh)}</button>`).join("");
+      bar.querySelectorAll("[data-sc]").forEach((b) => b.addEventListener("click", () => { state.l0ScenarioId = b.dataset.sc; renderL0(); }));
+
+      const sc = IR.l0_loop.scenarios.find((s) => s.id === state.l0ScenarioId) || IR.l0_loop.scenarios[0];
+      const aNodes = new Set(sc.active_nodes), aEdges = new Set(sc.active_edges);
+      const svg = document.getElementById("l0-svg");
+      svg.innerHTML = ""; addArrows(svg, "l0");
+      const edgeG = el(svg, "g"), nodeG = el(svg, "g"), labelG = el(svg, "g");
+
+      const nodes = [...IR.l0_loop.nodes].sort((a, b) => a.order - b.order);
+      const nw = 140, nh = 76, gap = 36, pos = {};
+      nodes.forEach((n, i) => { pos[n.id] = { x: 22 + i * (nw + gap), y: 102 }; });
+
+      let fwdIdx = 0;
+      for (const e of IR.l0_loop.edges) {
+        const a = pos[e.from], b = pos[e.to]; if (!a || !b) continue;
+        const on = aEdges.has(e.id);
+        const t = (e.kind === "loop" || e.kind === "guard") ? "rose" : e.kind === "observe" ? "emerald" : "indigo";
+        const isLoop = e.kind === "loop";
+        if (isLoop) {
+          const x1 = a.x + nw / 2, x2 = b.x + nw / 2, y0 = a.y + nh;
+          const d = `M ${x1} ${y0} C ${x1} ${y0+66}, ${x2} ${y0+66}, ${x2} ${y0+4}`;
+          edgeG.appendChild(el(svg, "path", { d, fill:"none", stroke:TONE[t], "stroke-width":on?"2.6":"1.5", "stroke-dasharray":"5 4", opacity:on?"1":"0.26", "marker-end":`url(#l0-arr-${t})` }));
+          if (on) addPill(svg, labelG, (x1 + x2) / 2, y0 + 76, e.label_zh, TONE[t], true);
+        } else {
+          const x1 = a.x + nw, x2 = b.x - 4, ym = a.y + nh / 2, mx = (x1 + x2) / 2;
+          edgeG.appendChild(el(svg, "path", { d:`M ${x1} ${ym} L ${x2} ${ym}`, fill:"none", stroke:TONE[t], "stroke-width":on?"2.6":"1.5", opacity:on?"1":"0.26", "marker-end":`url(#l0-arr-${t})` }));
+          if (on) {
+            const py = fwdIdx % 2 === 0 ? 44 : 74;
+            edgeG.appendChild(el(svg, "path", { d:`M ${mx} ${py+11} L ${mx} ${ym}`, fill:"none", stroke:TONE[t], "stroke-width":"1", "stroke-dasharray":"2 2", opacity:"0.55" }));
+            addPill(svg, labelG, mx, py, e.label_zh, TONE[t], true);
+          }
+          fwdIdx++;
+        }
+      }
+
+      for (const n of nodes) {
+        const p = pos[n.id], t = (LAYER_MAP[n.layer] || {}).tone || "indigo", on = aNodes.has(n.id);
+        const g = el(svg, "g", { transform:`translate(${p.x},${p.y})`, opacity:on?"1":"0.34", style:"cursor:pointer" });
+        g.appendChild(el(svg, "rect", { width:nw, height:nh, rx:"11", fill:"var(--surface)", stroke:on?TONE[t]:"var(--border)", "stroke-width":on?"2.2":"1.2" }));
+        g.appendChild(el(svg, "rect", { x:"0", y:"0", width:nw, height:"5", rx:"2", fill:TONE[t] }));
+        g.appendChild(el(svg, "text", { x:"11", y:"28", fill:"var(--text)", "font-size":"12.5", "font-weight":"700" }, `${n.order}. ${n.label_zh}`));
+        g.appendChild(el(svg, "text", { x:"11", y:"49", fill:"var(--text-2)", "font-size":"10.5" }, n.short_zh));
+        g.appendChild(el(svg, "text", { x:"11", y:"66", fill:TONE[t], "font-size":"9.5", "font-weight":"600" }, "点击下钻 →"));
+        g.addEventListener("click", () => { state.selectedCompId = n.component_id; switchTab("matrix"); renderL2(); document.getElementById("comp-detail-panel").scrollIntoView({ behavior:"smooth", block:"nearest" }); });
+        nodeG.appendChild(g);
+      }
+      svg.appendChild(edgeG); svg.appendChild(nodeG); svg.appendChild(labelG);
+
+      document.getElementById("l0-verdict-cards").innerHTML = `
+        <div class="card"><h3><span class="pill pill-${esc(sc.tone)}">场景结论</span> ${esc(sc.label_zh)}</h3><p>${esc(sc.verdict_zh)}</p><div style="margin-top:10px"><button type="button" class="btn btn-accent" id="l0-jump-sb">进入 L1 机制故事板拆解 →</button></div></div>
+        <div class="card"><h3><span class="pill pill-rose">真实风险如何不被掩盖</span></h3><p>${esc(sc.risk_note_zh)}</p></div>`;
+      document.getElementById("l0-jump-sb").addEventListener("click", () => { state.sbId = sc.storyboard_id; state.sbStepIdx = 0; switchTab("arch"); renderL1(); });
+    }
+
+    function renderL1() {
+      const bar = document.getElementById("sb-selector");
+      bar.innerHTML = IR.storyboards.map((s) => `<button type="button" class="choice-btn ${s.id===state.sbId?"active":""}" data-sb="${esc(s.id)}">${s.order}. ${esc(s.title_zh)}</button>`).join("");
+      bar.querySelectorAll("[data-sb]").forEach((b) => b.addEventListener("click", () => { state.sbId = b.dataset.sb; state.sbStepIdx = 0; renderL1(); }));
+
+      const sb = IR.storyboards.find((s) => s.id === state.sbId) || IR.storyboards[0];
+      const step = sb.steps[state.sbStepIdx] || sb.steps[0];
+      const hi = new Set(step.highlight_nodes);
+      document.getElementById("sb-title").textContent = `${sb.order}. ${sb.title_zh}`;
+      document.getElementById("sb-question").textContent = `核心问题：${sb.question_zh}`;
+
+      const svg = document.getElementById("sb-svg");
+      svg.innerHTML = ""; addArrows(svg, "sb");
+      const edgeG = el(svg, "g"), nodeG = el(svg, "g"), labelG = el(svg, "g");
+
+      const maxCol = Math.max(...sb.nodes.map((n) => n.col), 1);
+      const nw = 172, nh = 64;
+      const colSpan = Math.floor((1200 - nw) / maxCol);
+      const x0 = Math.floor((1240 - (colSpan * maxCol + nw)) / 2);
+      const pos = {};
+      sb.nodes.forEach((n) => { pos[n.id] = { x: x0 + n.col * colSpan, y: n.row === 0 ? 74 : 234, col: n.col, row: n.row }; });
+
+      for (const e of sb.edges) {
+        const a = pos[e.from], b = pos[e.to]; if (!a || !b) continue;
+        const on = hi.has(e.from) || hi.has(e.to), isRisk = e.kind === "risk", t = isRisk ? "rose" : "indigo";
+        let d, lx, ly;
+        if (a.col === b.col && a.row < b.row) {
+          const x = a.x + nw / 2;
+          d = `M ${x} ${a.y+nh} L ${x} ${b.y-4}`; lx = x; ly = (a.y + nh + b.y) / 2;
+        } else if (a.col === b.col && a.row > b.row) {
+          const x = a.x + nw * 0.72;
+          d = `M ${x} ${a.y} L ${x} ${b.y+nh+4}`; lx = x + 6; ly = (a.y + b.y + nh) / 2;
+        } else if (a.row === b.row && a.col < b.col) {
+          const x1 = a.x + nw, x2 = b.x - 4, ym = a.y + nh / 2, mx = (x1 + x2) / 2;
+          d = `M ${x1} ${ym} L ${x2} ${ym}`;
+          lx = mx; ly = a.row === 0 ? a.y - 22 : a.y + nh + 22;
+          edgeG.appendChild(el(svg, "path", { d:`M ${mx} ${a.row===0?ly+11:ly-11} L ${mx} ${ym}`, fill:"none", stroke:TONE[t], "stroke-width":"1", "stroke-dasharray":"2 2", opacity:on?"0.55":"0.22" }));
+        } else if (a.col < b.col && a.row < b.row) {
+          const x1 = a.x + nw * 0.75, y1 = a.y + nh, x2 = b.x + nw * 0.28, y2 = b.y - 4;
+          d = `M ${x1} ${y1} C ${x1} ${y1+42}, ${x2} ${y2-42}, ${x2} ${y2}`;
+          lx = (x1 + x2) / 2 - 12; ly = (y1 + y2) / 2;
+        } else if (a.col < b.col && a.row > b.row) {
+          const x1 = a.x + nw * 0.75, y1 = a.y, x2 = b.x + nw * 0.28, y2 = b.y + nh + 4;
+          d = `M ${x1} ${y1} C ${x1} ${y1-42}, ${x2} ${y2+42}, ${x2} ${y2}`;
+          lx = (x1 + x2) / 2 + 10; ly = (y1 + y2) / 2;
+        } else {
+          const x1 = a.x + nw / 2, x2 = b.x + nw / 2;
+          d = `M ${x1} ${a.y} C ${x1} 10, ${x2} 10, ${x2} ${b.y-4}`;
+          lx = (x1 + x2) / 2; ly = 24;
+        }
+        edgeG.appendChild(el(svg, "path", { d, fill:"none", stroke:TONE[t], "stroke-width":on?"2.2":"1.4", "stroke-dasharray":isRisk?"5 4":undefined, opacity:on?"0.95":"0.3", "marker-end":`url(#sb-arr-${t})` }));
+        addPill(svg, labelG, lx, ly, e.label_zh, TONE[t], on);
+      }
+
+      const kt = { normal:"blue", check:"amber", gate:"rose", success:"emerald" };
+      for (const n of sb.nodes) {
+        const p = pos[n.id], on = hi.has(n.id), t = kt[n.kind] || "indigo";
+        const g = el(svg, "g", { transform:`translate(${p.x},${p.y})`, opacity:on?"1":"0.42" });
+        g.appendChild(el(svg, "rect", { width:nw, height:nh, rx:"10", fill:"var(--surface)", stroke:on?TONE[t]:"var(--border)", "stroke-width":on?"2.3":"1.2" }));
+        g.appendChild(el(svg, "rect", { width:"5", height:nh, rx:"2", fill:TONE[t] }));
+        const lines = wrapLabel(n.label_zh, 11.2);
+        if (lines.length === 1) {
+          g.appendChild(el(svg, "text", { x:"14", y:"36", fill:"var(--text)", "font-size":"12", "font-weight":"700" }, lines[0]));
+        } else {
+          g.appendChild(el(svg, "text", { x:"14", y:"27", fill:"var(--text)", "font-size":"11.5", "font-weight":"700" }, lines[0]));
+          g.appendChild(el(svg, "text", { x:"14", y:"46", fill:"var(--text)", "font-size":"11.5", "font-weight":"700" }, lines[1]));
+        }
+        nodeG.appendChild(g);
+      }
+      svg.appendChild(edgeG); svg.appendChild(nodeG); svg.appendChild(labelG);
+
+      const sw = document.getElementById("sb-steps");
+      sw.innerHTML = sb.steps.map((st, idx) => `<button type="button" class="step-btn ${idx===state.sbStepIdx?"active":""}" data-st="${idx}"><div class="st-num">STEP ${idx+1} / ${sb.steps.length}</div><div class="st-title">${esc(st.title_zh)}</div></button>`).join("");
+      sw.querySelectorAll("[data-st]").forEach((b) => b.addEventListener("click", () => { state.sbStepIdx = Number(b.dataset.st); renderL1(); }));
+      document.getElementById("sb-step-detail").innerHTML = `
+        <div class="card"><h3>输入</h3><p>${esc(step.input_zh)}</p></div>
+        <div class="card"><h3>关键判断</h3><p>${esc(step.decision_zh)}</p></div>
+        <div class="card"><h3><span class="pill pill-emerald">正常出口</span></h3><p style="margin-top:6px">${esc(step.happy_zh)}</p></div>
+        <div class="card"><h3><span class="pill pill-rose">风险拦截出口</span></h3><p style="margin-top:6px">${esc(step.risk_zh)}</p></div>`;
+      const rw = document.getElementById("sb-related-links");
+      rw.innerHTML = `<span style="font-size:12px;color:var(--muted)">涉及逻辑子系统：</span>` + sb.related_components.map((cid) => COMP_MAP[cid] ? `<button type="button" class="btn" data-jc="${esc(cid)}">${esc(COMP_MAP[cid].name_zh)} →</button>` : "").join("");
+      rw.querySelectorAll("[data-jc]").forEach((b) => b.addEventListener("click", () => { state.selectedCompId = b.dataset.jc; switchTab("matrix"); renderL2(); }));
+    }
+
+    function renderL2() {
+      const fl = document.getElementById("layer-filters");
+      fl.innerHTML = `<button type="button" class="choice-btn ${state.layerFilter==="all"?"active":""}" data-lf="all">全部层级 (${IR.components.length})</button>` +
+        IR.layers.map((l) => `<button type="button" class="choice-btn ${state.layerFilter===l.id?"active":""}" data-lf="${esc(l.id)}">${l.order}. ${esc(l.name_zh)} (${IR.components.filter((c)=>c.layer===l.id).length})</button>`).join("");
+      fl.querySelectorAll("[data-lf]").forEach((b) => b.addEventListener("click", () => { state.layerFilter = b.dataset.lf; renderL2(); }));
+
+      const q = state.compSearch.trim().toLowerCase();
+      const wrap = document.getElementById("comp-layers");
+      wrap.innerHTML = IR.layers.filter((l) => state.layerFilter === "all" || l.id === state.layerFilter).map((layer) => {
+        const items = IR.components.filter((c) => c.layer === layer.id && (!q || [c.id, c.name_zh, c.one_liner, c.anti_goal, ...c.invariants, ...c.files.map((f) => f.path)].join(" ").toLowerCase().includes(q)));
+        if (!items.length) return "";
+        return `<div class="layer-band"><div class="layer-head"><div><span class="pill pill-${esc(layer.tone)}">层级 ${layer.order}</span><strong style="margin-left:6px;font-size:13.5px">${esc(layer.name_zh)}</strong><span style="margin-left:8px;font-size:12px;color:var(--muted)">${esc(layer.subtitle_zh)}</span></div></div>
+          <div class="comp-grid">${items.map((c) => `<button type="button" class="comp-card ${c.id===state.selectedCompId?"active":""}" data-cid="${esc(c.id)}"><div style="display:flex;justify-content:space-between;gap:6px;align-items:center;margin-bottom:4px"><span class="mono" style="font-size:10.5px;color:var(--muted)">${esc(c.id)}</span>${c.files.some((f)=>f.path==="forgecruise/engine.py")?`<span class="pill pill-indigo" style="font-size:10px">engine.py 拆解块</span>`:`<span class="pill" style="font-size:10px">${c.files.length} 文件</span>`}</div><div class="c-name">${esc(c.name_zh)}</div><div class="c-desc">${esc(c.one_liner)}</div></button>`).join("")}</div></div>`;
+      }).join("");
+      wrap.querySelectorAll("[data-cid]").forEach((b) => b.addEventListener("click", () => { state.selectedCompId = b.dataset.cid; renderL2(); }));
+
+      const comp = COMP_MAP[state.selectedCompId] || IR.components[0], layer = LAYER_MAP[comp.layer], fm = comp.failure_modes[0];
+      document.getElementById("comp-detail-panel").innerHTML = `
+        <div class="hero-head"><div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px"><span class="pill pill-${esc(layer.tone)}">${esc(layer.name_zh)}</span><span class="pill mono">${esc(comp.id)}</span></div><h2 class="hero-title" style="margin-bottom:2px">${esc(comp.name_zh)}</h2></div><button type="button" class="btn btn-accent" id="open-l3-btn">打开 L3 代码与测试证据抽屉 →</button></div>
+        <div class="grid-2">
+          <div class="card"><h3>一句话职责 & 明确边界（Anti-Goal）</h3><p><strong style="color:var(--text)">做什么：</strong>${esc(comp.one_liner)}</p><p style="margin-top:8px"><strong style="color:var(--amber)">不做什么：</strong>${esc(comp.anti_goal)}</p><p style="margin-top:8px"><strong style="color:var(--muted)">关联真相源：</strong>${comp.truth_sources.map((t)=>`<code class="mono">${esc(t)}</code>`).join(" · ")}</p></div>
+          <div class="card"><h3><span class="pill pill-emerald">核心不变量（绝不可破坏）</span></h3><ul class="risk-list" style="margin-top:8px">${comp.invariants.map((inv)=>`<li>${esc(inv)}</li>`).join("")}</ul></div>
+        </div>
+        <div class="card" style="margin-top:12px;border-color:color-mix(in srgb,var(--rose) 45%,var(--border))">
+          <h3><span class="pill pill-rose">失效模式与风险兜底</span></h3>
+          <div class="grid-3" style="margin-top:10px"><div><div style="font-size:11px;color:var(--muted)">触发风险</div><div style="font-size:12.5px;margin-top:3px">${esc(fm.trigger)}</div></div><div><div style="font-size:11px;color:var(--muted)">爆炸半径</div><div style="font-size:12.5px;margin-top:3px">${esc(fm.blast_radius)}</div></div><div><div style="font-size:11px;color:var(--muted)">确定性兜底门控</div><div style="font-size:12.5px;margin-top:3px">${esc(fm.guardrail)}</div></div></div>
+          <div style="margin-top:10px;font-size:12px;color:var(--muted)">推荐核查/恢复指令：<span class="cli-box">${esc(fm.recovery_cli)}</span></div>
+        </div>`;
+      document.getElementById("open-l3-btn").addEventListener("click", () => openL3(comp));
+      renderTruth();
+    }
+
+    function renderTruth() {
+      document.getElementById("truth-note").textContent = IR.truth_matrix.source_note_zh;
+      const tabs = document.getElementById("truth-tabs");
+      tabs.innerHTML = IR.truth_matrix.suites.map((s) => `<button type="button" class="choice-btn ${s.id===state.truthSuiteId?"active":""}" data-ts="${esc(s.id)}">${esc(s.title_zh)} (${s.rows.length})</button>`).join("");
+      tabs.querySelectorAll("[data-ts]").forEach((b) => b.addEventListener("click", () => { state.truthSuiteId = b.dataset.ts; state.truthRowIdx = 0; renderTruth(); }));
+
+      const suite = IR.truth_matrix.suites.find((s) => s.id === state.truthSuiteId) || IR.truth_matrix.suites[0];
+      document.getElementById("truth-sources").innerHTML = `<span style="font-size:11.5px;color:var(--muted)">实测 Python 函数：</span>` + suite.python_sources.map((s) => `<span class="pill mono" style="margin-right:6px">${esc(s)}</span>`).join("");
+      const hdrs = {
+        gates_and_paths:["场景","契约与目标分支","实际改动文件","Python 实测裁决"],
+        poc_verdicts:["PoC 执行场景","退出码与策略","分类与处置结果","是否阻塞合入"],
+        epistemic_isolation:["执行阶段","注入经验 ID","过滤 / 隔离实证","状态"],
+        concurrency_overlap:["并发场景","路径规则对比","调度器动作","判定结果"],
+      }[suite.id];
+      const body = suite.rows.map((r, i) => {
+        const cls = `interactive-row ${i === state.truthRowIdx ? "active" : ""}`;
+        if (suite.id === "gates_and_paths") return `<tr class="${cls}" data-tr="${i}"><td><strong>${esc(r.title_zh)}</strong></td><td class="mono">${esc(r.inputs.kind)} → ${esc(r.inputs.target_branch)}</td><td class="mono">${esc(r.inputs.changed_files.join(", "))}</td><td><span class="pill pill-${esc(r.tone)}">${esc(r.status_zh)}</span></td></tr>`;
+        if (suite.id === "poc_verdicts") return `<tr class="${cls}" data-tr="${i}"><td><strong>${esc(r.title_zh)}</strong></td><td class="mono">exit=${r.exit_code} · ${esc(r.inconclusive_policy)}</td><td class="mono">${esc(r.classification)} → ${esc(r.final_severity)} (${esc(r.disposition)})</td><td><span class="pill pill-${esc(r.tone)}">${r.blocks_merge?"阻塞合入":"降级放行"}</span></td></tr>`;
+        if (suite.id === "epistemic_isolation") return `<tr class="${cls}" data-tr="${i}"><td><strong>${esc(r.stage)}</strong></td><td class="mono">${r.selected_ids.length?esc(r.selected_ids.join(", ")):"[] (0 经验)"}</td><td>${esc(r.excluded_reason_zh)}</td><td><span class="pill pill-${esc(r.tone)}">${r.selected_ids.length?"定向注入":"物理隔离"}</span></td></tr>`;
+        return `<tr class="${cls}" data-tr="${i}"><td><strong>${esc(r.title_zh)}</strong></td><td class="mono">${esc(r.paths_a.join(", "))} ∩ ${esc(r.paths_b.join(", "))}</td><td>${esc(r.scheduler_action_zh)}</td><td><span class="pill pill-${esc(r.tone)}">${r.overlaps?"判定重叠":"互不相交"}</span></td></tr>`;
+      }).join("");
+      document.getElementById("truth-table-wrap").innerHTML = `<table><thead><tr>${hdrs.map((h)=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`;
+      document.querySelectorAll("#truth-table-wrap [data-tr]").forEach((tr) => tr.addEventListener("click", () => { state.truthRowIdx = Number(tr.dataset.tr); renderTruth(); }));
+      document.getElementById("truth-row-detail").innerHTML = `<div class="card"><h3>选中用例结构化真值（Python 运行期输出）</h3><pre class="code-sig" style="margin-top:8px">${esc(JSON.stringify(suite.rows[state.truthRowIdx] || suite.rows[0], null, 2))}</pre></div>`;
+    }
+
+    function renderAudit() {
+      const epi = IR.truth_matrix.epistemic_audit, surf = IR.surface_audit, b = IR.budgets;
+      document.getElementById("audit-cards").innerHTML = `
+        <div class="card"><h3><span class="pill pill-emerald">认识论隔离墙</span></h3><p style="margin-top:8px"><code>ReviewRequest</code> 含 <code>lessons</code> 字段：<strong>${epi.review_request_has_lessons?"是（违规）":"否（0 通道）"}</strong></p><p style="margin-top:6px"><code>AgentRunner.run_review</code> 参数：<code class="mono">${esc(epi.run_review_params.join(", "))}</code></p></div>
+        <div class="card"><h3><span class="pill pill-emerald">100% 只读 HTTP 表面</span></h3><p style="margin-top:8px"><code>/api/*</code> 路由数：<strong>${surf.api_routes.length} 条</strong>（全 GET：<strong>${surf.all_api_readonly?"PASS":"FAIL"}</strong>）</p><p style="margin-top:6px" class="mono">${surf.api_routes.map((r)=>esc(r.path)).join(" · ")}</p></div>
+        <div class="card"><h3><span class="pill pill-blue">唯一 CLI 写入口</span></h3><p style="margin-top:8px">顶层命令与命令组（<strong>${surf.cli_entries.length} 个</strong>）：</p><p style="margin-top:6px" class="mono">${surf.cli_entries.map((c)=>esc(c)).join(" · ")}</p></div>`;
+      const items = [
+        { label:"L0 主环节点数", v:b.l0_nodes, m:b.l0_nodes_budget, u:"节点", sub:"首屏严格 ≤ 7 节点" },
+        { label:"L0 首屏说明字数", v:b.l0_intro_cjk, m:b.l0_intro_cjk_budget, u:"字", sub:"零代码宏观导读" },
+        { label:"L1 单机制图上限", v:b.max_storyboard_nodes, m:b.max_storyboard_nodes_budget, u:"节点", sub:"每图聚焦单条控制流" },
+        { label:"解释工具链代码量", v:b.tooling_loc, m:b.tooling_loc_budget, u:"LOC", sub:`model.yaml: ${b.model_loc}/${b.model_loc_budget} LOC` },
+      ];
+      document.getElementById("budget-cards").innerHTML = items.map((x) => `<div class="card"><h3>${esc(x.label)}</h3><div class="mono" style="font-size:17px;font-weight:700;margin-top:4px">${x.v} <span style="font-size:12px;color:var(--muted)">/ ${x.m} ${esc(x.u)}</span></div><div style="font-size:11px;color:var(--muted);margin-top:2px">${esc(x.sub)}</div><div class="meter-track"><div class="meter-fill" style="width:${Math.min(100,Math.round(x.v/x.m*100))}%"></div></div></div>`).join("");
+    }
+
+    function openL3(comp) {
+      document.getElementById("l3-drawer").innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--border);padding-bottom:12px">
+          <div><span class="pill pill-indigo">L3 源码与测试证据抽屉（按需展开）</span><h2 style="margin:6px 0 0;font-size:16px">${esc(comp.name_zh)}</h2></div>
+          <button type="button" class="btn" id="close-l3">关闭 (Esc)</button>
+        </div>
+        <div style="margin-top:14px"><h3 style="font-size:12.5px;color:var(--muted);margin:0 0 8px">归属源码文件（${comp.files.length} 个）</h3><div style="display:flex;flex-wrap:wrap;gap:6px">${comp.files.map((f)=>`<span class="pill mono">${esc(f.path)} · ${f.loc} LOC</span>`).join("")}</div></div>
+        <div style="margin-top:16px"><h3 style="font-size:12.5px;color:var(--muted);margin:0 0 8px">AST 绑定符号与归一化陈旧指纹</h3>${comp.code_bindings.map((b)=>`<div class="card" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><strong class="mono" style="font-size:12px">${esc(b.file)}</strong><span class="pill pill-emerald mono" style="font-size:10.5px">${esc(b.ast_hash)}</span></div>${b.symbols.map((s)=>`<div class="code-sig"><div style="color:var(--muted);font-size:10.5px">${esc(s.symbol)} · L${s.start_line}-${s.end_line}</div><div>${esc(s.signature)}</div></div>`).join("")}</div>`).join("")}</div>
+        <div style="margin-top:16px"><h3 style="font-size:12.5px;color:var(--muted);margin:0 0 8px">自动化验证测试锚点</h3>${comp.test_bindings.map((t)=>`<div class="code-sig">${esc(t.ref)} <span style="color:var(--muted)">(L${esc(t.line)})</span></div>`).join("")}</div>`;
+      document.getElementById("l3-backdrop").classList.add("open");
+      document.getElementById("close-l3").addEventListener("click", closeL3);
+    }
+    const closeL3 = () => document.getElementById("l3-backdrop").classList.remove("open");
+
+    document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    document.getElementById("comp-search").addEventListener("input", (e) => { state.compSearch = e.target.value; renderL2(); });
+    document.getElementById("l3-backdrop").addEventListener("click", (e) => { if (e.target.id === "l3-backdrop") closeL3(); });
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape") closeL3(); });
+
+    const setTheme = (t) => { document.documentElement.setAttribute("data-theme", t); try { localStorage.setItem("fc-showcase-theme", t); } catch {} };
+    try { const s = localStorage.getItem("fc-showcase-theme"); if (s === "light" || s === "dark") setTheme(s); } catch {}
+    document.getElementById("theme-toggle").addEventListener("click", () => setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"));
+
+    document.getElementById("brand-title").textContent = IR.meta.title_zh;
+    document.getElementById("brand-tagline").textContent = IR.meta.tagline_zh;
+    renderL0(); renderL1(); renderL2(); renderAudit();
+  </script>
+</body>
+</html>
