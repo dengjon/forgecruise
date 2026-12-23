@@ -10,6 +10,14 @@ export type RunDetail = components["schemas"]["RunDetail"];
 export type FileDiffStat = components["schemas"]["FileDiffStat"];
 export type RiskAuditItem = components["schemas"]["RiskAuditItem"];
 export type EvidenceBrief = components["schemas"]["EvidenceBrief"];
+export type ArchitectureModuleNode = components["schemas"]["ArchitectureModuleNode"];
+export type ArchitectureEdge = components["schemas"]["ArchitectureEdge"];
+export type ArchitectureLayerSummary = components["schemas"]["ArchitectureLayerSummary"];
+export type ArchitectureSnapshot = components["schemas"]["ArchitectureSnapshot"];
+export type SymbolChange = components["schemas"]["SymbolChange"];
+export type DependencyEdgeChange = components["schemas"]["DependencyEdgeChange"];
+export type BlastRadiusSummary = components["schemas"]["BlastRadiusSummary"];
+export type StructuralDiff = components["schemas"]["StructuralDiff"];
 export type TimelineStep = components["schemas"]["TimelineStep"];
 export type ReviewFinding = components["schemas"]["ReviewFinding"];
 export type HarnessSnapshot = components["schemas"]["HarnessSnapshot"];
@@ -109,6 +117,12 @@ export const apiClient = {
       withQuery("/api/harness", {
         project: filters?.project,
         owner: filters?.owner,
+      }),
+    ),
+  getArchitecture: (filters?: Pick<ScopeFilters, "project">) =>
+    getJson<ArchitectureSnapshot>(
+      withQuery("/api/architecture", {
+        project: filters?.project,
       }),
     ),
 };

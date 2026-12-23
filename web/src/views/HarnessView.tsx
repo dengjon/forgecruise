@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderGit2,
+  Layers,
   Lightbulb,
   Play,
   Search,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { FailureCluster, HarnessSnapshot, Lesson } from "../api/client";
+import { ArchitectureMapPanel } from "../components/ArchitectureMapPanel";
 import { CopyCommand } from "../components/CopyCommand";
 import { StatusBadge } from "../components/StatusBadge";
 import { formatDurationMs } from "../utils/format";
@@ -25,6 +27,7 @@ interface HarnessViewProps {
 }
 
 type SuggestionScope = "unresolved" | "all";
+type HarnessSubView = "diagnostics" | "architecture";
 
 function formatPct(rate: number | undefined): string {
   return `${Math.round((rate ?? 0) * 100)}%`;
@@ -69,6 +72,7 @@ export function HarnessView({
   onSelectSpec,
   onOpenRun,
 }: HarnessViewProps) {
+  const [subView, setSubView] = useState<HarnessSubView>("diagnostics");
   const [suggestionScope, setSuggestionScope] =
     useState<SuggestionScope>("unresolved");
   const [expandedClusters, setExpandedClusters] = useState<
@@ -169,24 +173,65 @@ export function HarnessView({
 
   return (
     <div className="space-y-4">
-      {(activeProject || activeOwner) && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-text-secondary)]">
-          <span>Active Harness scope:</span>
-          {activeProject ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <FolderGit2 className="h-3 w-3 opacity-70" />
-              {activeProject}
-            </span>
-          ) : null}
-          {activeOwner ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <User className="h-3 w-3 opacity-70" />@{activeOwner}
-            </span>
-          ) : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Harness sections"
+          className="inline-flex rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface)] p-0.5 text-xs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === "diagnostics"}
+            onClick={() => setSubView("diagnostics")}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+              subView === "diagnostics"
+                ? "bg-[var(--fc-accent)] text-white"
+                : "text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            Diagnostics &amp; Lessons
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === "architecture"}
+            onClick={() => setSubView("architecture")}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+              subView === "architecture"
+                ? "bg-[var(--fc-accent)] text-white"
+                : "text-[var(--fc-text-secondary)] hover:text-[var(--fc-text)]"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Architecture Map
+          </button>
         </div>
-      )}
 
-      {/* KPI Strip */}
+        {(activeProject || activeOwner) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-text-secondary)]">
+            <span>Active Harness scope:</span>
+            {activeProject ? (
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                <FolderGit2 className="h-3 w-3 opacity-70" />
+                {activeProject}
+              </span>
+            ) : null}
+            {activeOwner ? (
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                <User className="h-3 w-3 opacity-70" />@{activeOwner}
+              </span>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      {subView === "architecture" ? (
+        <ArchitectureMapPanel activeProject={activeProject} />
+      ) : (
+        <>
+          {/* KPI Strip */}
       <section
         aria-label="Harness KPI strip"
         className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6"
@@ -730,6 +775,8 @@ export function HarnessView({
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

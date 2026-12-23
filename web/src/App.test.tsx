@@ -3131,4 +3131,173 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     expect(within(filesPanel).getAllByText("+34").length).toBeGreaterThanOrEqual(1);
     expect(within(filesPanel).getAllByText("-8").length).toBeGreaterThanOrEqual(1);
   });
+
+  it("renders StructuralDiff blast-radius SVG + symbol changes in Runs and interactive Architecture Map in Harness", async () => {
+    const structRun = {
+      ...MOCK_RUNS[0],
+      id: "run-struct-910",
+      spec_id: "FEAT-003",
+      changed_files: ["forgecruise/store/schema.py"],
+    };
+    const structDetail = {
+      ...structRun,
+      steps: [],
+      findings: [],
+      diff_stats: [
+        {
+          path: "forgecruise/store/schema.py",
+          additions: 14,
+          deletions: 3,
+          status: "modified",
+          layer: "store",
+          is_protected: false,
+          outside_allowed: false,
+        },
+      ],
+      structural_diff: {
+        base_sha: "aaaa1111",
+        head_sha: "bbbb2222",
+        symbol_changes: [
+          {
+            file_path: "forgecruise/store/schema.py",
+            symbol_name: "init_schema",
+            symbol_kind: "function",
+            change_type: "modified",
+            signature_changed: true,
+          },
+        ],
+        dependency_changes: [
+          {
+            source: "forgecruise.store.schema",
+            target: "forgecruise.engine.facade",
+            change_type: "added",
+            is_architecture_drift: true,
+          },
+        ],
+        blast_radius: {
+          risk_level: "high",
+          direct_modules: ["forgecruise.store.schema"],
+          impacted_upstream_modules: [
+            "forgecruise.engine.base",
+            "forgecruise.api.routes",
+          ],
+          impacted_depth_1: ["forgecruise.engine.base"],
+          impacted_depth_2: ["forgecruise.api.routes"],
+          public_signature_changes: 1,
+          new_dependency_edges: 1,
+          architecture_drift_edges: 1,
+        },
+      },
+    };
+    const mockArchSnapshot = {
+      generated_at: "2026-12-23T16:00:00Z",
+      head_sha: "abcdef123456",
+      project_id: "forgecruise",
+      total_modules: 2,
+      total_loc: 420,
+      violation_count: 0,
+      layers: [
+        {
+          layer: "L0_foundation",
+          label: "L0 Foundation",
+          module_count: 1,
+          total_loc: 180,
+          hotspot_count: 0,
+        },
+        {
+          layer: "L1_domain",
+          label: "L1 Domain & State",
+          module_count: 1,
+          total_loc: 240,
+          hotspot_count: 0,
+        },
+      ],
+      modules: [
+        {
+          module_id: "forgecruise.models.core",
+          file_path: "forgecruise/models/core.py",
+          layer: "L0_foundation",
+          loc: 180,
+          class_count: 4,
+          function_count: 1,
+          symbols: ["SpecContract", "RunRecord"],
+          imports: [],
+          imported_by: ["forgecruise.store.schema"],
+          health: "healthy",
+          summary: "Core domain contracts.",
+        },
+        {
+          module_id: "forgecruise.store.schema",
+          file_path: "forgecruise/store/schema.py",
+          layer: "L1_domain",
+          loc: 240,
+          class_count: 1,
+          function_count: 2,
+          symbols: ["SCHEMA_SQL"],
+          imports: ["forgecruise.models.core"],
+          imported_by: [],
+          health: "healthy",
+          summary: "SQLite WAL schema and migrations.",
+        },
+      ],
+      edges: [
+        {
+          source: "forgecruise.store.schema",
+          target: "forgecruise.models.core",
+          is_violation: false,
+          violation_reason: "",
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview") payload = MOCK_OVERVIEW;
+        else if (url.pathname === "/api/specs") payload = MOCK_SPECS_SUMMARY;
+        else if (url.pathname === "/api/runs") payload = [structRun];
+        else if (url.pathname.startsWith("/api/runs/")) payload = structDetail;
+        else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
+        else if (url.pathname === "/api/architecture") payload = mockArchSnapshot;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-struct-910");
+    render(<App />);
+
+    const filesTab = await screen.findByRole("tab", { name: "Changed Files (1)" });
+    fireEvent.click(filesTab);
+
+    const structPanel = screen.getByTestId("structural-diff-panel");
+    expect(within(structPanel).getByText("HIGH BLAST")).toBeInTheDocument();
+    expect(within(structPanel).getByText("1 Drift Edge(s)")).toBeInTheDocument();
+    expect(within(structPanel).getByTestId("blast-radius-svg")).toBeInTheDocument();
+    const symTable = within(structPanel).getByTestId("symbol-changes-table");
+    expect(within(symTable).getByText("init_schema")).toBeInTheDocument();
+    expect(within(symTable).getByText("Signature Changed")).toBeInTheDocument();
+
+    // Switch to top-level Harness view -> Architecture Map sub-tab
+    fireEvent.click(screen.getByRole("button", { name: /Harness/i }));
+    const archTab = await screen.findByRole("tab", { name: /Architecture Map/i });
+    fireEvent.click(archTab);
+
+    const archPanel = await screen.findByTestId("architecture-map-panel");
+    const coreNode = await within(archPanel).findByTestId(
+      "arch-node-forgecruise.models.core",
+    );
+    fireEvent.click(coreNode);
+
+    const inspector = within(archPanel).getByTestId("arch-module-inspector");
+    expect(within(inspector).getByText("Core domain contracts.")).toBeInTheDocument();
+    expect(within(inspector).getByText("SpecContract")).toBeInTheDocument();
+    expect(within(inspector).getByText("store.schema")).toBeInTheDocument();
+  });
 });

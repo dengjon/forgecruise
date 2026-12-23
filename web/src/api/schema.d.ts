@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/architecture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Architecture */
+        get: operations["getArchitecture"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -161,6 +178,128 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * ArchitectureEdge
+         * @description Directed internal dependency edge between two modules.
+         */
+        ArchitectureEdge: {
+            /**
+             * Is Violation
+             * @default false
+             */
+            is_violation: boolean;
+            /** Source */
+            source: string;
+            /** Target */
+            target: string;
+            /**
+             * Violation Reason
+             * @default
+             */
+            violation_reason: string;
+        };
+        /**
+         * ArchitectureLayerSummary
+         * @description Aggregated size and hotspot counts for one architectural layer.
+         */
+        ArchitectureLayerSummary: {
+            /**
+             * Hotspot Count
+             * @default 0
+             */
+            hotspot_count: number;
+            /** Label */
+            label: string;
+            /** Layer */
+            layer: string;
+            /**
+             * Module Count
+             * @default 0
+             */
+            module_count: number;
+            /**
+             * Total Loc
+             * @default 0
+             */
+            total_loc: number;
+        };
+        /**
+         * ArchitectureModuleNode
+         * @description Single analyzed source module in an `ArchitectureSnapshot`.
+         */
+        ArchitectureModuleNode: {
+            /**
+             * Class Count
+             * @default 0
+             */
+            class_count: number;
+            /** File Path */
+            file_path: string;
+            /**
+             * Function Count
+             * @default 0
+             */
+            function_count: number;
+            /**
+             * Health
+             * @default healthy
+             * @enum {string}
+             */
+            health: "healthy" | "watch" | "hotspot";
+            /** Imported By */
+            imported_by?: string[];
+            /** Imports */
+            imports?: string[];
+            /** Layer */
+            layer: string;
+            /**
+             * Loc
+             * @default 0
+             */
+            loc: number;
+            /** Module Id */
+            module_id: string;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Symbols */
+            symbols?: string[];
+        };
+        /**
+         * ArchitectureSnapshot
+         * @description Read-only live architecture map derived deterministically from source ASTs.
+         */
+        ArchitectureSnapshot: {
+            /** Edges */
+            edges?: components["schemas"]["ArchitectureEdge"][];
+            /** Generated At */
+            generated_at: string;
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Layers */
+            layers?: components["schemas"]["ArchitectureLayerSummary"][];
+            /** Modules */
+            modules?: components["schemas"]["ArchitectureModuleNode"][];
+            /** Project Id */
+            project_id?: string | null;
+            /**
+             * Total Loc
+             * @default 0
+             */
+            total_loc: number;
+            /**
+             * Total Modules
+             * @default 0
+             */
+            total_modules: number;
+            /**
+             * Violation Count
+             * @default 0
+             */
+            violation_count: number;
+        };
         /**
          * BaseSyncStrategy
          * @description Strategy for keeping a Promotion branch validated against target branch drift.
@@ -1285,6 +1424,38 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getArchitecture: {
+        parameters: {
+            query?: {
+                /** @description Optional Project ID filter */
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArchitectureSnapshot"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     streamEvents: {
         parameters: {
             query?: {

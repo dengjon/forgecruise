@@ -11,11 +11,13 @@ from forgecruise.cli.runtime import (
     JsonOpt,
     ProjectOpt,
     RepoPathOpt,
+    TargetRepoOpt,
     _emit_json,
     _fail,
     _load_workspace,
     console,
 )
+from forgecruise.harness.architecture import build_architecture_snapshot
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import (
     LessonNotFoundError,
@@ -213,6 +215,65 @@ def cmd_lesson_archive(
         console.print(f"[yellow]Archived lesson {updated.id}.[/yellow]")
 
 
+def cmd_harness_arch(
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Inspect deterministic AST architecture layers, hotspots, and dependency violations."""
+    ctx, _spec_store, _lesson_store = _load_workspace(
+        path,
+        project=project,
+        repo_override=repo,
+        json_mode=json_mode,
+    )
+    proj_id = ctx.project_id or ctx.config.project_name
+    snapshot = build_architecture_snapshot(ctx.target_repo, project_id=proj_id)
+
+    if json_mode:
+        _emit_json(snapshot.model_dump(mode="json"))
+        return
+
+    sha_label = snapshot.head_sha[:8] if snapshot.head_sha else "working-tree"
+    viol_style = "red" if snapshot.violation_count > 0 else "green"
+    console.print(
+        f"[bold]Architecture Map ({proj_id})[/bold] — "
+        f"Modules: {snapshot.total_modules} | LOC: {snapshot.total_loc:,} | "
+        f"HEAD: {sha_label} | "
+        f"Violations: [{viol_style}]{snapshot.violation_count}[/{viol_style}]"
+    )
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Layer")
+    table.add_column("Modules", justify="right")
+    table.add_column("LOC", justify="right")
+    table.add_column("Hotspots", justify="right")
+    for layer in snapshot.layers:
+        table.add_row(
+            layer.label,
+            str(layer.module_count),
+            f"{layer.total_loc:,}",
+            str(layer.hotspot_count),
+        )
+    console.print(table)
+
+    hotspots = [m for m in snapshot.modules if m.health == "hotspot"]
+    if hotspots:
+        console.print("[bold yellow]Hotspot Modules:[/bold yellow]")
+        for mod in sorted(hotspots, key=lambda item: -item.loc)[:10]:
+            console.print(
+                f"  - {mod.file_path} ({mod.loc} LOC, fan-in={len(mod.imported_by)}, "
+                f"fan-out={len(mod.imports)})"
+            )
+
+    violations = [edge for edge in snapshot.edges if edge.is_violation]
+    if violations:
+        console.print("[bold red]Dependency Violations:[/bold red]")
+        for edge in violations[:15]:
+            console.print(f"  - {edge.source} -> {edge.target}: {edge.violation_reason}")
+
+
 def register_harness_commands(
     harness_app: typer.Typer,
     lesson_app: typer.Typer,
@@ -220,6 +281,7 @@ def register_harness_commands(
     """Register `harness *` and `lesson *` subcommands."""
     harness_app.command("report")(cmd_harness_report)
     harness_app.command("diagnose")(cmd_harness_diagnose)
+    harness_app.command("arch")(cmd_harness_arch)
     lesson_app.command("list")(cmd_lesson_list)
     lesson_app.command("distill")(cmd_lesson_distill)
     lesson_app.command("activate")(cmd_lesson_activate)

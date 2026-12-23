@@ -578,6 +578,7 @@ export function RunsView({
                   changedFiles={changedFiles}
                   diffStats={diffStats}
                   findings={detail.findings ?? []}
+                  structuralDiff={detail.structural_diff ?? null}
                 />
               ) : (
                 <div className="space-y-3 p-4">

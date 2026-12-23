@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +23,12 @@ from forgecruise.api.workspace_loader import (
     normalize_filter,
     parse_phase_filter,
 )
+from forgecruise.harness.architecture import _read_head_sha, build_architecture_snapshot
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
+    ArchitectureSnapshot,
     FailureCluster,
     HarnessSnapshot,
     Lesson,
@@ -37,8 +41,41 @@ from forgecruise.models import (
     SpecStatus,
     SpecView,
     Suggestion,
+    utc_now_iso,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
+
+_ARCH_CACHE_LOCK = threading.Lock()
+_ARCH_CACHE_MAX = 32
+_ARCH_SNAPSHOT_CACHE: OrderedDict[tuple[str, str | None, str | None], ArchitectureSnapshot] = (
+    OrderedDict()
+)
+
+
+def _cached_architecture_snapshot(
+    repo_root: Path,
+    *,
+    project_id: str | None,
+) -> ArchitectureSnapshot:
+    resolved = repo_root.expanduser().resolve()
+    if not resolved.is_dir():
+        return ArchitectureSnapshot(generated_at=utc_now_iso(), project_id=project_id)
+    head_sha = _read_head_sha(resolved)
+    cache_key = (str(resolved), head_sha, project_id)
+    if head_sha is not None:
+        with _ARCH_CACHE_LOCK:
+            cached = _ARCH_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                _ARCH_SNAPSHOT_CACHE.move_to_end(cache_key)
+                return cached
+    snapshot = build_architecture_snapshot(resolved, project_id=project_id)
+    if head_sha is not None:
+        with _ARCH_CACHE_LOCK:
+            _ARCH_SNAPSHOT_CACHE[cache_key] = snapshot
+            _ARCH_SNAPSHOT_CACHE.move_to_end(cache_key)
+            while len(_ARCH_SNAPSHOT_CACHE) > _ARCH_CACHE_MAX:
+                _ARCH_SNAPSHOT_CACHE.popitem(last=False)
+    return snapshot
 
 
 class HealthResponse(BaseModel):
@@ -423,6 +460,24 @@ def register_read_only_routes(app: FastAPI, provider: ReadOnlyDataProvider) -> N
             suggestions=merged_suggestions,
             lessons=all_lessons,
         )
+
+    @app.get(
+        "/api/architecture",
+        response_model=ArchitectureSnapshot,
+        operation_id="getArchitecture",
+    )
+    def get_architecture(
+        project: str | None = Query(default=None, description="Optional Project ID filter"),
+    ) -> ArchitectureSnapshot:
+        contexts = provider.resolve_contexts(project)
+        if not contexts:
+            return ArchitectureSnapshot(
+                generated_at=utc_now_iso(),
+                project_id=normalize_filter(project),
+            )
+        selected = next((ctx for ctx in contexts if ctx.target_repo.is_dir()), contexts[0])
+        proj_id = selected.project_id or selected.config.project_name
+        return _cached_architecture_snapshot(selected.target_repo, project_id=proj_id)
 
     @app.get("/api/events", operation_id="streamEvents")
     async def stream_events(
