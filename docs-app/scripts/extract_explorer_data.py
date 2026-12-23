@@ -2221,6 +2221,22 @@ def _record_trace_review_convergence_poc() -> dict[str, Any]:
         spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
         spec_store.ensure_dirs()
 
+        lesson_store = FilesystemLessonStore(specs_root_path(repo, cfg) / "lessons")
+        lesson_store.save_lesson(
+            Lesson(
+                id="LES-001",
+                title="Verify arithmetic operators with boundary assertions",
+                status=LessonStatus.ACTIVE,
+                applies_to_kinds=[SpecKind.FIX],
+                path_globs=["app/**"],
+                cue="Editing arithmetic or calculation helpers under app/",
+                guidance=(
+                    "Double-check binary operators and verify sample inputs before handing off."
+                ),
+            )
+        )
+        injector = LessonInjector(lesson_store)
+
         runner = _DynamicPocMockRunner(
             {
                 "FIX-001": MockScenario(
@@ -2275,6 +2291,7 @@ def _record_trace_review_convergence_poc() -> dict[str, Any]:
                 sandbox=sandbox,
                 runner=runner,
                 host=host,
+                lesson_provider=injector.select_for_coding,
             )
 
             spec = spec_store.create_spec(
@@ -2291,16 +2308,18 @@ def _record_trace_review_convergence_poc() -> dict[str, Any]:
                     f"trace-review-convergence-poc expected 1 MERGED run after round 1, got {runs}"
                 )
 
-            return _normalize_trace_snapshot(
+            snapshot = _normalize_trace_snapshot(
                 trace_id="trace-review-convergence-poc",
                 title_zh="三层收敛审查 + 临时沙箱 PoC 门控与自动修复闭环",
                 subtitle_zh=(
-                    "Round 0 Skeptic 反驳误报 + PoC 实锤阻塞缺陷 -> Round 1 Auto-Fix 收敛合入"
+                    "Round 0 Skeptic 反驳误报 + PoC 实锤阻塞缺陷 -> "
+                    "Round 1 Auto-Fix (LES-001) 收敛合入"
                 ),
                 scenario_summary_zh=(
-                    "Round 0 独立审查报告 2 条阻塞级发现：Skeptic Verifier 过滤 1 条误报，"
-                    "剩余 1 条真实缺陷在临时隔离工作树中通过 pytest PoC 复现确认并附带失败摘录，"
-                    "驱动 Round 1 Auto-Fix 精准修复并通过二轮审查与验证合入。"
+                    "Round 0 编码与 Round 1 Auto-Fix 注入激活经验 [LES-001]，而独立审查保持零经验"
+                    "隔离（lessons_injected: []）：Round 0 独立审查报告 2 条阻塞级发现，Skeptic "
+                    "Verifier 过滤 1 条误报，剩余 1 条真实缺陷在临时隔离工作树中通过 pytest PoC "
+                    "复现确认并附带失败摘录，驱动 Round 1 Auto-Fix 精准修复后通过二轮审查并合入。"
                 ),
                 tmp_root=tmp_root,
                 repo_dir=repo,
@@ -2308,6 +2327,20 @@ def _record_trace_review_convergence_poc() -> dict[str, Any]:
                 spec_store=spec_store,
                 expected_spec_order=["FIX-001"],
             )
+            coding_or_autofix = [
+                s for s in snapshot["timeline_steps"] if s["kind"] in ("coding", "autofix")
+            ]
+            if not any(s["lessons_injected"] == ["LES-001"] for s in coding_or_autofix):
+                raise ExplorerExtractionError(
+                    "trace-review-convergence-poc expected LES-001 injected into coding/autofix"
+                )
+            if any(
+                s["lessons_injected"] for s in snapshot["timeline_steps"] if s["kind"] == "review"
+            ):
+                raise ExplorerExtractionError(
+                    "trace-review-convergence-poc violated epistemic isolation on review step"
+                )
+            return snapshot
 
 
 def _record_trace_concurrent_merge_queue() -> dict[str, Any]:

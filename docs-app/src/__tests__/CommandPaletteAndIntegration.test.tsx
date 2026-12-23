@@ -214,7 +214,36 @@ describe("End-to-end Explorer integration against real .generated/explorer-data.
     );
     expect(screen.getByTestId("policy-lab-view")).toBeInTheDocument();
     expect(screen.getByTestId("sim-epistemic-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("epistemic-routing-diagram")).toBeInTheDocument();
     expect(screen.getByTestId("ref-panel-api")).toBeInTheDocument();
+  });
+
+  it("integrates upgraded TracePlayer Live HUD/Funnel and PolicyLab GatePipeline/Curated Configs end-to-end", () => {
+    const data = loadRealExplorerData();
+    window.history.replaceState(
+      null,
+      "",
+      "/?view=traces&trace=trace-review-convergence-poc",
+    );
+    render(
+      <App initialData={data} initialMeta={{ repoRoot: "", mode: "static" }} />,
+    );
+
+    expect(screen.getByTestId("trace-live-hud")).toBeInTheDocument();
+    expect(screen.getByTestId("review-funnel-diagram")).toBeInTheDocument();
+    expect(screen.getByTestId("trace-epistemic-proof")).toHaveTextContent(
+      "[LES-001]",
+    );
+    expect(screen.getByTestId("trace-cursor-badge")).toHaveTextContent(
+      "事件 3 / 11",
+    );
+
+    // Navigate to Policy Lab via topbar tab
+    fireEvent.click(screen.getByTestId("nav-tab-contracts"));
+    expect(screen.getByTestId("gate-pipeline-diagram")).toBeInTheDocument();
+    expect(screen.getByTestId("config-visible-count")).toHaveTextContent(
+      "当前显示 16 / 219 项",
+    );
   });
 
   it("enforces docs-app naming & hygiene guardrails (zero legacy tags, zero workstation paths, zero write endpoints)", () => {

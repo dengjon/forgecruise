@@ -2,13 +2,19 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Bookmark,
   Check,
   CheckCircle2,
   Clock,
+  Code2,
   Copy,
+  Cpu,
   Database,
+  Eye,
   FastForward,
+  FlaskConical,
   GitMerge,
+  GitPullRequest,
   Layers,
   Lock,
   Pause,
@@ -21,8 +27,13 @@ import {
   SkipForward,
   Sparkles,
   Terminal,
+  Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import {
+  ReviewFunnelDiagram,
+  type FunnelStageItem,
+} from "../components/ReviewFunnelDiagram";
 import type {
   GoldenTrace,
   TourDocument,
@@ -45,51 +56,71 @@ export interface TracePlayerViewProps {
   onJumpToModule: (modulePath: string, symbolName?: string) => void;
 }
 
-const STEP_KIND_META: Record<
-  string,
-  { label: string; colorVar: string; bgVar: string; pillClass: string }
-> = {
+interface StepKindMeta {
+  label: string;
+  shortLabel: string;
+  colorVar: string;
+  bgVar: string;
+  pillClass: string;
+  icon: typeof Code2;
+}
+
+const STEP_KIND_META: Record<string, StepKindMeta> = {
   coding: {
     label: "Coding",
+    shortLabel: "Code",
     colorVar: "var(--fc-accent)",
     bgVar: "var(--fc-accent-bg)",
     pillClass: "fc-pill-accent",
+    icon: Code2,
   },
   autofix: {
     label: "Auto-Fix",
+    shortLabel: "Fix",
     colorVar: "var(--fc-violet)",
     bgVar: "var(--fc-violet-bg)",
     pillClass: "fc-pill-violet",
+    icon: Wrench,
   },
   path_check: {
     label: "Path Guard",
+    shortLabel: "Guard",
     colorVar: "var(--fc-amber)",
     bgVar: "var(--fc-amber-bg)",
     pillClass: "fc-pill-amber",
+    icon: ShieldCheck,
   },
   review: {
     label: "Review",
+    shortLabel: "Rev",
     colorVar: "var(--fc-blue)",
     bgVar: "var(--fc-blue-bg)",
     pillClass: "fc-pill-blue",
+    icon: Eye,
   },
   verify: {
     label: "Verify",
+    shortLabel: "Test",
     colorVar: "var(--fc-emerald)",
     bgVar: "var(--fc-emerald-bg)",
     pillClass: "fc-pill-emerald",
+    icon: FlaskConical,
   },
   pr_sync: {
     label: "PR Sync",
+    shortLabel: "PR",
     colorVar: "var(--fc-text-secondary)",
     bgVar: "var(--fc-surface-muted)",
     pillClass: "fc-pill-neutral",
+    icon: GitPullRequest,
   },
   merge: {
     label: "Merge Queue",
+    shortLabel: "Merge",
     colorVar: "var(--fc-emerald)",
     bgVar: "var(--fc-emerald-bg)",
     pillClass: "fc-pill-emerald",
+    icon: GitMerge,
   },
 };
 
@@ -211,6 +242,26 @@ interface SwimlaneTrack {
   mergeReverifiedEvent: TraceEvent | null;
 }
 
+interface TraceBookmark {
+  id: string;
+  label: string;
+  eventIndex: number;
+  tone: "amber" | "blue" | "violet" | "rose" | "emerald" | "accent";
+}
+
+interface HudSlotState {
+  slotIndex: number;
+  specId: string | null;
+  stepLabel: string | null;
+  status: "active" | "idle";
+}
+
+interface HudLockBadge {
+  id: string;
+  label: string;
+  tone: "amber" | "blue" | "rose" | "emerald" | "violet" | "neutral";
+}
+
 function getDispositionMeta(disposition: string) {
   return (
     DISPOSITION_META[disposition] ?? {
@@ -240,6 +291,207 @@ function computeDisplayDisposition(
   return finding.disposition;
 }
 
+function extractBlockingSpecFromDeferMessage(message: string): string | null {
+  const match = message.match(/active Spec\s+([A-Z]+-\d+)/i);
+  return match ? match[1] : null;
+}
+
+function computeTurningPointBookmarks(trace: GoldenTrace): TraceBookmark[] {
+  const events = trace.events;
+  if (events.length === 0) return [];
+
+  const bookmarks: TraceBookmark[] = [];
+  const usedIndices = new Set<number>();
+
+  const pushUnique = (bm: TraceBookmark) => {
+    if (
+      bm.eventIndex < 0 ||
+      bm.eventIndex >= events.length ||
+      usedIndices.has(bm.eventIndex)
+    ) {
+      return;
+    }
+    usedIndices.add(bm.eventIndex);
+    bookmarks.push(bm);
+  };
+
+  // 1. Path overlap deferral
+  const deferIdx = events.findIndex(
+    (e) => e.event_type === "scheduler.deferred",
+  );
+  if (deferIdx >= 0) {
+    pushUnique({
+      id: "bm-defer",
+      label: "⚡ 触发路径重叠避让",
+      eventIndex: deferIdx,
+      tone: "amber",
+    });
+  }
+
+  // 2. Skeptic Verifier refutation
+  const skepticIdx = events.findIndex(
+    (e) => e.event_type === "review.skeptic_verified",
+  );
+  if (skepticIdx >= 0) {
+    pushUnique({
+      id: "bm-skeptic",
+      label: "🔍 Skeptic 反驳误报",
+      eventIndex: skepticIdx,
+      tone: "blue",
+    });
+  }
+
+  // 3. PoC red-light confirmation
+  const pocIdx = events.findIndex(
+    (e) => e.event_type === "review.poc_verified",
+  );
+  if (pocIdx >= 0) {
+    pushUnique({
+      id: "bm-poc",
+      label: "🧪 PoC 红灯实锤",
+      eventIndex: pocIdx,
+      tone: "amber",
+    });
+  }
+
+  // 4. Round 1 Auto-Fix convergence
+  const autofixIdx = events.findIndex(
+    (e) =>
+      e.event_type === "run.phase_changed" &&
+      e.message.toLowerCase().includes("auto-fix"),
+  );
+  if (autofixIdx >= 0 && trace.id === "trace-review-convergence-poc") {
+    pushUnique({
+      id: "bm-autofix",
+      label: "🔁 Round 1 Auto-Fix 收敛",
+      eventIndex: autofixIdx,
+      tone: "violet",
+    });
+  }
+
+  // 5. Needs You human gates
+  const gateEvents = events
+    .map((ev, idx) => ({ ev, idx }))
+    .filter(({ ev }) => ev.event_type === "run.needs_human");
+  for (const { ev, idx } of gateEvents) {
+    const specGate = trace.spec_gates.find((g) => g.spec_id === ev.spec_id);
+    const gateName = specGate?.active_gate ?? "needs_human";
+    const shortTag =
+      gateName === "path_boundary_violation"
+        ? "🚦 触发 path_boundary_violation"
+        : gateName === "circuit_breaker_tripped"
+          ? "🔥 触发 circuit_breaker_tripped"
+          : gateName === "awaiting_pr_approval"
+            ? "🛡️ 触发 awaiting_pr_approval"
+            : `🚦 触发 ${gateName}`;
+    pushUnique({
+      id: `bm-gate-${gateName}-${idx}`,
+      label: shortTag,
+      eventIndex: idx,
+      tone: "rose",
+    });
+  }
+
+  // 6. Trial-merge freshness re-verification
+  const reverifyIdx = events.findIndex(
+    (e) => e.event_type === "run.merge_reverified",
+  );
+  if (reverifyIdx >= 0) {
+    pushUnique({
+      id: "bm-reverify",
+      label: "🔄 Trial-Merge 试合并复验",
+      eventIndex: reverifyIdx,
+      tone: "blue",
+    });
+  }
+
+  // 7. Isolated zero-lesson review (for clean zero-touch trace)
+  if (bookmarks.length === 0) {
+    const inReviewIdx = events.findIndex(
+      (e) =>
+        e.event_type === "run.phase_changed" &&
+        e.message.includes("in_review"),
+    );
+    if (inReviewIdx >= 0) {
+      pushUnique({
+        id: "bm-review-iso",
+        label: "🔒 独立审查 (0 经验隔离)",
+        eventIndex: inReviewIdx,
+        tone: "blue",
+      });
+    }
+  }
+
+  // 8. Deferred spec backfill start (if concurrent trace)
+  if (deferIdx >= 0) {
+    const deferredSpecId = events[deferIdx]?.spec_id;
+    if (deferredSpecId) {
+      const backfillIdx = events.findIndex(
+        (e) => e.spec_id === deferredSpecId && e.event_type === "run.started",
+      );
+      if (backfillIdx >= 0) {
+        pushUnique({
+          id: "bm-backfill",
+          label: `🚀 ${deferredSpecId} 解除避让补位`,
+          eventIndex: backfillIdx,
+          tone: "accent",
+        });
+      }
+    }
+  }
+
+  // 9. Serialized Merge Queue
+  const mergeQueueIdx = events.findIndex(
+    (e) => e.event_type === "run.merge_queued",
+  );
+  if (mergeQueueIdx >= 0 && bookmarks.length < 4) {
+    pushUnique({
+      id: "bm-merge-queue",
+      label: "✅ Merge Queue 串行合入",
+      eventIndex: mergeQueueIdx,
+      tone: "emerald",
+    });
+  }
+
+  // 10. Final merge completion (if room for <= 4 milestones)
+  const lastMergedIdx = (() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i].event_type === "run.merged") return i;
+    }
+    return -1;
+  })();
+  if (lastMergedIdx >= 0 && bookmarks.length < 4) {
+    pushUnique({
+      id: "bm-merged",
+      label: "📦 验证通过并自动归档",
+      eventIndex: lastMergedIdx,
+      tone: "emerald",
+    });
+  }
+
+  bookmarks.sort((a, b) => a.eventIndex - b.eventIndex);
+  return bookmarks.slice(0, 4);
+}
+
+function getTonePillClass(tone: TraceBookmark["tone"] | HudLockBadge["tone"]): string {
+  switch (tone) {
+    case "amber":
+      return "fc-pill-amber";
+    case "blue":
+      return "fc-pill-blue";
+    case "violet":
+      return "fc-pill-violet";
+    case "rose":
+      return "fc-pill-rose";
+    case "emerald":
+      return "fc-pill-emerald";
+    case "accent":
+      return "fc-pill-accent";
+    default:
+      return "fc-pill-neutral";
+  }
+}
+
 export function TracePlayerView({
   traces,
   tours,
@@ -253,8 +505,12 @@ export function TracePlayerView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 2>(1);
   const [selectedStepId, setSelectedStepId] = useState<string>("");
+  const [hoveredStepId, setHoveredStepId] = useState<string>("");
   const [copiedCli, setCopiedCli] = useState<string | null>(null);
   const [expandedPocId, setExpandedPocId] = useState<string>("");
+  const [highlightedFindingId, setHighlightedFindingId] = useState<string>("");
+  const [selectedFunnelStageId, setSelectedFunnelStageId] =
+    useState<string>("");
 
   const activeTrace = useMemo(() => {
     if (traces.length === 0) return null;
@@ -263,11 +519,26 @@ export function TracePlayerView({
 
   const events = activeTrace?.events ?? [];
   const maxCursor = Math.max(0, events.length - 1);
+
+  const bookmarks = useMemo(
+    () => (activeTrace ? computeTurningPointBookmarks(activeTrace) : []),
+    [activeTrace],
+  );
+
+  // Smart default cursor: start on the first high-signal turning point rather than the idle final frame
+  const defaultCursor = useMemo(() => {
+    if (events.length === 0) return 0;
+    if (bookmarks.length > 0 && bookmarks[0].eventIndex < maxCursor) {
+      return bookmarks[0].eventIndex;
+    }
+    return Math.min(1, maxCursor);
+  }, [events.length, bookmarks, maxCursor]);
+
   const safeCursor =
     events.length === 0
       ? 0
       : cursor === null
-        ? maxCursor
+        ? defaultCursor
         : Math.max(0, Math.min(maxCursor, cursor));
 
   const currentEvent = events[safeCursor] ?? null;
@@ -280,11 +551,14 @@ export function TracePlayerView({
     Math.max(0, (playheadMs / totalDurationMs) * 100),
   );
 
-  // Stop playback when switching trace
+  // Reset transient selection state when switching trace
   useEffect(() => {
     setIsPlaying(false);
     setSelectedStepId("");
+    setHoveredStepId("");
     setExpandedPocId("");
+    setHighlightedFindingId("");
+    setSelectedFunnelStageId("");
   }, [activeTrace?.id]);
 
   // Playback timer
@@ -359,6 +633,195 @@ export function TracePlayerView({
     });
   }, [activeTrace]);
 
+  // Live Frame HUD computation: active concurrency slots & held locks/guards at playheadMs
+  const liveHud = useMemo(() => {
+    if (!activeTrace) {
+      return {
+        capacity: 1,
+        occupiedCount: 0,
+        slots: [] as HudSlotState[],
+        locks: [] as HudLockBadge[],
+      };
+    }
+
+    const isConcurrentTrace =
+      activeTrace.id === "trace-concurrent-merge-queue" ||
+      activeTrace.events.some((e) => e.event_type === "scheduler.deferred");
+    const capacity = isConcurrentTrace ? 2 : 1;
+
+    const findStepLabelForSpec = (specId: string): string => {
+      const specSteps = activeTrace.timeline_steps.filter(
+        (s) => s.spec_id === specId,
+      );
+      const overlapping = specSteps.find(
+        (s) => s.offset_ms <= playheadMs && playheadMs <= s.end_offset_ms,
+      );
+      if (overlapping) {
+        return STEP_KIND_META[overlapping.kind]?.label ?? overlapping.kind;
+      }
+      const latestStarted = [...specSteps]
+        .reverse()
+        .find((s) => s.offset_ms <= playheadMs);
+      if (latestStarted) {
+        return STEP_KIND_META[latestStarted.kind]?.label ?? latestStarted.kind;
+      }
+      if (currentEvent?.spec_id === specId) {
+        if (currentEvent.event_type === "run.needs_human") return "Needs You";
+        if (currentEvent.event_type === "run.merged") return "Merged";
+        if (currentEvent.event_type === "run.merge_queued") return "Merge Queue";
+        if (currentEvent.event_type === "review.poc_verified") return "PoC Sandbox";
+        if (currentEvent.event_type === "review.skeptic_verified") return "Skeptic";
+      }
+      return specSteps[0]
+        ? (STEP_KIND_META[specSteps[0].kind]?.label ?? specSteps[0].kind)
+        : "Coding";
+    };
+
+    const activeSpecIds: string[] = [];
+
+    // 1. Overlapping runs at playheadMs
+    for (const run of activeTrace.runs) {
+      if (run.offset_ms <= playheadMs && playheadMs <= run.end_offset_ms) {
+        if (!activeSpecIds.includes(run.spec_id)) {
+          activeSpecIds.push(run.spec_id);
+        }
+      }
+    }
+
+    // 2. When scrubbed onto a `scheduler.deferred` event, both the blocking Spec and the parallel disjoint Spec occupy the 2 slots
+    if (currentEvent?.event_type === "scheduler.deferred") {
+      const blockingSpec = extractBlockingSpecFromDeferMessage(
+        currentEvent.message,
+      );
+      if (blockingSpec && !activeSpecIds.includes(blockingSpec)) {
+        activeSpecIds.unshift(blockingSpec);
+      }
+      for (const run of activeTrace.runs) {
+        if (
+          run.spec_id !== currentEvent.spec_id &&
+          !activeSpecIds.includes(run.spec_id) &&
+          activeSpecIds.length < capacity
+        ) {
+          activeSpecIds.push(run.spec_id);
+        }
+      }
+    } else if (
+      activeSpecIds.length === 0 &&
+      currentEvent?.spec_id &&
+      currentEvent.event_type !== "run.merged" &&
+      currentEvent.event_type !== "run.needs_human"
+    ) {
+      activeSpecIds.push(currentEvent.spec_id);
+    }
+
+    const boundedActive = activeSpecIds.slice(0, capacity);
+    const slots: HudSlotState[] = Array.from({ length: capacity }, (_, idx) => {
+      const specId = boundedActive[idx] ?? null;
+      return {
+        slotIndex: idx + 1,
+        specId,
+        stepLabel: specId ? findStepLabelForSpec(specId) : null,
+        status: specId ? "active" : "idle",
+      };
+    });
+
+    // Live lock / exclusivity / guard badges
+    const locks: HudLockBadge[] = [];
+
+    // Check active defer wait windows
+    for (const lane of swimlanes) {
+      if (!lane.deferredEvent) continue;
+      const deferStart = lane.deferredEvent.offset_ms;
+      const runStart = lane.run?.offset_ms ?? activeTrace.total_duration_ms;
+      if (
+        currentEvent?.event_type === "scheduler.deferred" ||
+        (playheadMs >= deferStart && playheadMs < runStart)
+      ) {
+        const blocker = extractBlockingSpecFromDeferMessage(
+          lane.deferredEvent.message,
+        );
+        locks.push({
+          id: `lock-defer-${lane.specId}`,
+          label: blocker
+            ? `path_overlap_policy: defer (${lane.specId} 避让 ${blocker})`
+            : `path_overlap_policy: defer (${lane.specId} 排队避让)`,
+          tone: "amber",
+        });
+      }
+    }
+
+    const evType = currentEvent?.event_type ?? "";
+    const evMsg = (currentEvent?.message ?? "").toLowerCase();
+
+    if (
+      evType === "run.merge_queued" ||
+      evType === "run.merge_reverified" ||
+      evType === "run.merged" ||
+      evMsg.includes("merging")
+    ) {
+      locks.push({
+        id: "lock-merge-queue",
+        label: "GitRepoLocks.merge_branch 串行合入",
+        tone: "emerald",
+      });
+    }
+    if (evType === "run.merge_reverified") {
+      locks.push({
+        id: "lock-trial-merge",
+        label: "merge_freshness: trial_merge_verify",
+        tone: "blue",
+      });
+    }
+    if (evType === "review.poc_verified") {
+      locks.push({
+        id: "lock-poc-sandbox",
+        label: "Ephemeral PoC Sandbox · 隔离复现验证",
+        tone: "amber",
+      });
+    }
+    if (evType === "review.skeptic_verified" || evMsg.includes("in_review")) {
+      locks.push({
+        id: "lock-epistemic-wall",
+        label: "Epistemic Firewall · 独立审查 0 经验注入",
+        tone: "blue",
+      });
+    }
+    if (evType === "run.needs_human") {
+      const gateInfo = activeTrace.spec_gates.find(
+        (g) => g.spec_id === currentEvent?.spec_id,
+      );
+      locks.push({
+        id: "lock-needs-human",
+        label: gateInfo?.active_gate
+          ? `Needs You 门控拦截 · ${gateInfo.active_gate}`
+          : "Needs You 门控拦截",
+        tone: "rose",
+      });
+    }
+    if (evMsg.includes("auto-fix")) {
+      locks.push({
+        id: "lock-autofix",
+        label: "Bounded Auto-Fix · 有界修复注入证据",
+        tone: "violet",
+      });
+    }
+
+    if (locks.length === 0) {
+      locks.push({
+        id: "lock-worktree-sandbox",
+        label: "GitWorktreeSandbox 隔离工作树 (Hooks 已禁用)",
+        tone: "neutral",
+      });
+    }
+
+    return {
+      capacity,
+      occupiedCount: boundedActive.length,
+      slots,
+      locks,
+    };
+  }, [activeTrace, playheadMs, currentEvent, swimlanes]);
+
   const inspectedStep = useMemo(() => {
     if (!activeTrace || activeTrace.timeline_steps.length === 0) return null;
     if (selectedStepId) {
@@ -367,7 +830,6 @@ export function TracePlayerView({
       );
       if (exact) return exact;
     }
-    // Otherwise pick the latest step started at or before playheadMs
     const started = activeTrace.timeline_steps.filter(
       (s) => s.offset_ms <= playheadMs,
     );
@@ -449,6 +911,17 @@ export function TracePlayerView({
     );
   }, [activeTrace]);
 
+  const timeTicks = useMemo(() => {
+    const dur = activeTrace?.total_duration_ms ?? 0;
+    return [
+      { pct: 0, label: "0ms" },
+      { pct: 25, label: `${Math.round(dur * 0.25)}ms` },
+      { pct: 50, label: `${Math.round(dur * 0.5)}ms` },
+      { pct: 75, label: `${Math.round(dur * 0.75)}ms` },
+      { pct: 100, label: `${dur}ms` },
+    ];
+  }, [activeTrace?.total_duration_ms]);
+
   const handleCopyCli = async (cli: string) => {
     try {
       if (navigator.clipboard?.writeText) {
@@ -470,6 +943,25 @@ export function TracePlayerView({
         onCursorChange(0);
       }
       setIsPlaying(true);
+    }
+  };
+
+  const handleFunnelStageSelect = (stage: FunnelStageItem) => {
+    setIsPlaying(false);
+    setSelectedFunnelStageId(stage.id);
+    if (stage.eventIndex !== null) {
+      onCursorChange(stage.eventIndex);
+    }
+    if (stage.stepId) {
+      setSelectedStepId(stage.stepId);
+    }
+    if (stage.findingId) {
+      setHighlightedFindingId(stage.findingId);
+      if (stage.expandPoc) {
+        setExpandedPocId(stage.findingId);
+      }
+    } else {
+      setHighlightedFindingId("");
     }
   };
 
@@ -503,7 +995,7 @@ export function TracePlayerView({
           <div className="flex items-center gap-2">
             <Activity className="h-4 w-4 text-[var(--fc-amber)]" />
             <h1 className="m-0 text-[15px] font-semibold text-[var(--fc-text)]">
-              真实执行轨迹时间旅行回放器（Golden Traces）
+              实时执行轨迹调试器（Live Execution Trace Debugger）
             </h1>
             <span className="fc-pill fc-pill-emerald text-[10.5px]">
               真实 WorkflowEngine + SQLite WAL 录制
@@ -576,129 +1068,316 @@ export function TracePlayerView({
         </p>
       </section>
 
-      {/* Time-Travel Transport Controls */}
+      {/* Live Frame HUD Strip (Synchronized with Playback Cursor) */}
       <section
-        className="fc-panel flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between"
-        data-testid="trace-controls"
+        className="fc-panel space-y-3 border-[var(--fc-accent-border)] p-4"
+        data-testid="trace-live-hud"
+        aria-label="实时帧状态监控 HUD"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleTogglePlay}
-            disabled={events.length <= 1}
-            data-testid="trace-play-pause"
-            className="fc-btn fc-btn-accent px-3 py-1.5 text-[12px]"
-          >
-            {isPlaying ? (
-              <>
-                <Pause className="h-3.5 w-3.5" />
-                <span>暂停</span>
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5" />
-                <span>播放</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setIsPlaying(false);
-              onCursorChange(Math.max(0, safeCursor - 1));
-            }}
-            disabled={safeCursor <= 0}
-            data-testid="trace-step-prev"
-            aria-label="上一步事件"
-            className="fc-btn px-2.5 py-1.5 text-[12px]"
-          >
-            <SkipBack className="h-3.5 w-3.5" />
-            <span>上一步</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setIsPlaying(false);
-              onCursorChange(Math.min(maxCursor, safeCursor + 1));
-            }}
-            disabled={safeCursor >= maxCursor}
-            data-testid="trace-step-next"
-            aria-label="下一步事件"
-            className="fc-btn px-2.5 py-1.5 text-[12px]"
-          >
-            <span>下一步</span>
-            <SkipForward className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setIsPlaying(false);
-              onCursorChange(0);
-            }}
-            disabled={events.length === 0}
-            data-testid="trace-reset"
-            className="fc-btn px-2.5 py-1.5 text-[12px]"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>重置</span>
-          </button>
-
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
+          {/* Active Concurrency Slots */}
           <div
-            className="inline-flex items-center rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-0.5"
-            role="group"
-            aria-label="回放倍速"
+            className="fc-panel-recessed p-3 lg:col-span-5"
+            data-testid="hud-concurrency-slots"
           >
-            {([1, 2] as const).map((rate) => (
-              <button
-                key={rate}
-                type="button"
-                data-testid={`trace-speed-${rate}x`}
-                onClick={() => setSpeed(rate)}
-                className={`inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
-                  speed === rate
-                    ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
-                    : "bg-transparent text-[var(--fc-text-secondary)]"
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--fc-text)]">
+                <Cpu className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                <span>活跃并发槽位（Concurrency Slots）</span>
+              </span>
+              <span
+                data-testid="hud-slot-occupancy"
+                className={`fc-pill fc-mono text-[10px] font-semibold ${
+                  liveHud.occupiedCount >= liveHud.capacity
+                    ? "fc-pill-amber"
+                    : liveHud.occupiedCount > 0
+                      ? "fc-pill-emerald"
+                      : "fc-pill-neutral"
                 }`}
               >
-                <FastForward className="h-3 w-3" />
-                {rate}x
-              </button>
-            ))}
+                {liveHud.occupiedCount} / {liveHud.capacity}{" "}
+                {liveHud.occupiedCount >= liveHud.capacity
+                  ? "占满"
+                  : liveHud.occupiedCount > 0
+                    ? "活跃"
+                    : "空闲"}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {liveHud.slots.map((slot) => (
+                <div
+                  key={`slot-${slot.slotIndex}`}
+                  data-testid={`hud-slot-${slot.slotIndex}`}
+                  className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11px] ${
+                    slot.status === "active"
+                      ? "border-[var(--fc-accent-border)] bg-[var(--fc-accent-bg)]/50 text-[var(--fc-text)]"
+                      : "border-dashed border-[var(--fc-border)] bg-[var(--fc-surface)] text-[var(--fc-text-muted)]"
+                  }`}
+                >
+                  <span className="fc-mono font-semibold">
+                    Slot {slot.slotIndex}:{" "}
+                    {slot.specId ? `${slot.specId} · ${slot.stepLabel}` : "空闲"}
+                  </span>
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      slot.status === "active"
+                        ? "bg-[var(--fc-emerald)]"
+                        : "bg-[var(--fc-border-strong)]"
+                    }`}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Lock & Exclusivity Guards */}
+          <div
+            className="fc-panel-recessed p-3 lg:col-span-7"
+            data-testid="hud-lock-indicators"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--fc-text)]">
+                <Lock className="h-3.5 w-3.5 text-[var(--fc-emerald)]" />
+                <span>实时锁状态与互斥守卫（Active Guards & Locks）</span>
+              </span>
+              <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                @{playheadMs}ms
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {liveHud.locks.map((lock) => (
+                <span
+                  key={lock.id}
+                  data-testid={`hud-lock-${lock.id}`}
+                  className={`fc-pill fc-mono text-[10.5px] ${getTonePillClass(lock.tone)}`}
+                >
+                  {lock.label}
+                </span>
+              ))}
+            </div>
           </div>
         </div>
 
-        {/* Scrubber */}
-        <div className="flex flex-1 flex-wrap items-center gap-3 lg:max-w-xl">
-          <input
-            type="range"
-            min={0}
-            max={maxCursor}
-            value={safeCursor}
-            disabled={events.length <= 1}
-            aria-label="轨迹时间轴滑块"
-            data-testid="trace-scrubber"
-            onChange={(e) => {
-              setIsPlaying(false);
-              onCursorChange(Number.parseInt(e.target.value, 10) || 0);
-            }}
-            className="h-2 flex-1 cursor-pointer accent-[var(--fc-accent)]"
-          />
-          <div className="flex shrink-0 items-center gap-2">
-            <span
-              className="fc-pill fc-pill-accent fc-mono"
-              data-testid="trace-cursor-badge"
+        {/* Current Focused Event Single-Row Banner */}
+        {currentEvent ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-muted)] px-3 py-2"
+            data-testid="hud-focused-event"
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <span className="fc-pill fc-pill-accent fc-mono text-[10.5px] font-semibold">
+                #{currentEvent.seq} · {currentEvent.event_type}
+              </span>
+              {currentEvent.spec_id ? (
+                <span className="fc-pill fc-pill-neutral fc-mono text-[10.5px]">
+                  {currentEvent.spec_id}
+                </span>
+              ) : null}
+              <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
+                +{currentEvent.offset_ms}ms
+              </span>
+              <span className="min-w-0 truncate text-[12px] text-[var(--fc-text)]">
+                {currentEvent.message}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {sourceAnchors[0] ? (
+                <button
+                  type="button"
+                  data-testid="hud-jump-primary-module"
+                  onClick={() =>
+                    onJumpToModule(
+                      sourceAnchors[0].modulePath,
+                      sourceAnchors[0].symbol,
+                    )
+                  }
+                  className="fc-btn px-2 py-0.5 text-[11px]"
+                >
+                  <Code2 className="h-3 w-3 text-[var(--fc-accent)]" />
+                  <span className="fc-mono">{sourceAnchors[0].label}</span>
+                </button>
+              ) : null}
+              {relatedTours[0] ? (
+                <button
+                  type="button"
+                  data-testid="hud-jump-primary-tour"
+                  onClick={() => onJumpToTour(relatedTours[0].id)}
+                  className="fc-btn fc-btn-accent px-2 py-0.5 text-[11px]"
+                >
+                  <Route className="h-3 w-3" />
+                  <span>打开导览</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Time-Travel Transport Controls + Turning-Point Bookmarks */}
+      <section
+        className="fc-panel space-y-3 p-4"
+        data-testid="trace-controls"
+      >
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleTogglePlay}
+              disabled={events.length <= 1}
+              data-testid="trace-play-pause"
+              className="fc-btn fc-btn-accent px-3 py-1.5 text-[12px]"
             >
-              事件 {events.length > 0 ? safeCursor + 1 : 0} / {events.length}
-            </span>
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <Clock className="h-3 w-3" />
-              {playheadMs}ms / {activeTrace.total_duration_ms}ms
-            </span>
+              {isPlaying ? (
+                <>
+                  <Pause className="h-3.5 w-3.5" />
+                  <span>暂停</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" />
+                  <span>播放</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlaying(false);
+                onCursorChange(Math.max(0, safeCursor - 1));
+              }}
+              disabled={safeCursor <= 0}
+              data-testid="trace-step-prev"
+              aria-label="上一步事件"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
+            >
+              <SkipBack className="h-3.5 w-3.5" />
+              <span>上一步</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlaying(false);
+                onCursorChange(Math.min(maxCursor, safeCursor + 1));
+              }}
+              disabled={safeCursor >= maxCursor}
+              data-testid="trace-step-next"
+              aria-label="下一步事件"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
+            >
+              <span>下一步</span>
+              <SkipForward className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlaying(false);
+                onCursorChange(0);
+              }}
+              disabled={events.length === 0}
+              data-testid="trace-reset"
+              className="fc-btn px-2.5 py-1.5 text-[12px]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>重置</span>
+            </button>
+
+            <div
+              className="inline-flex items-center rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-0.5"
+              role="group"
+              aria-label="回放倍速"
+            >
+              {([1, 2] as const).map((rate) => (
+                <button
+                  key={rate}
+                  type="button"
+                  data-testid={`trace-speed-${rate}x`}
+                  onClick={() => setSpeed(rate)}
+                  className={`inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
+                    speed === rate
+                      ? "bg-[var(--fc-surface)] text-[var(--fc-accent)] shadow-xs"
+                      : "bg-transparent text-[var(--fc-text-secondary)]"
+                  }`}
+                >
+                  <FastForward className="h-3 w-3" />
+                  {rate}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Scrubber */}
+          <div className="flex flex-1 flex-wrap items-center gap-3 lg:max-w-xl">
+            <input
+              type="range"
+              min={0}
+              max={maxCursor}
+              value={safeCursor}
+              disabled={events.length <= 1}
+              aria-label="轨迹时间轴滑块"
+              data-testid="trace-scrubber"
+              onChange={(e) => {
+                setIsPlaying(false);
+                onCursorChange(Number.parseInt(e.target.value, 10) || 0);
+              }}
+              className="h-2 flex-1 cursor-pointer accent-[var(--fc-accent)]"
+            />
+            <div className="flex shrink-0 items-center gap-2">
+              <span
+                className="fc-pill fc-pill-accent fc-mono"
+                data-testid="trace-cursor-badge"
+              >
+                事件 {events.length > 0 ? safeCursor + 1 : 0} / {events.length}
+              </span>
+              <span className="fc-pill fc-pill-neutral fc-mono">
+                <Clock className="h-3 w-3" />
+                {playheadMs}ms / {activeTrace.total_duration_ms}ms
+              </span>
+            </div>
           </div>
         </div>
+
+        {/* Key Turning-Point Bookmarks */}
+        {bookmarks.length > 0 ? (
+          <div
+            className="flex flex-wrap items-center gap-1.5 border-t border-[var(--fc-border)] pt-2.5"
+            data-testid="trace-bookmarks"
+            role="group"
+            aria-label="关键转折点书签"
+          >
+            <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--fc-text-muted)]">
+              <Bookmark className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+              <span>关键转折点：</span>
+            </span>
+            {bookmarks.map((bm) => {
+              const isActive = safeCursor === bm.eventIndex;
+              return (
+                <button
+                  key={bm.id}
+                  type="button"
+                  data-testid={`trace-bookmark-${bm.id}`}
+                  aria-pressed={isActive}
+                  onClick={() => {
+                    setIsPlaying(false);
+                    onCursorChange(bm.eventIndex);
+                  }}
+                  className={`fc-pill cursor-pointer text-[11px] transition-all ${
+                    isActive
+                      ? `${getTonePillClass(bm.tone)} font-semibold ring-1 ring-[var(--fc-accent)]`
+                      : "fc-pill-neutral hover:border-[var(--fc-accent)]"
+                  }`}
+                >
+                  <span>{bm.label}</span>
+                  <span className="fc-mono text-[10px] opacity-75">
+                    #{bm.eventIndex + 1}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </section>
 
       {/* Concurrent Swimlane Gantt Timeline */}
@@ -714,12 +1393,65 @@ export function TracePlayerView({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-            <span className="fc-pill fc-pill-accent">Coding</span>
-            <span className="fc-pill fc-pill-amber">Path Guard / Defer</span>
-            <span className="fc-pill fc-pill-blue">Review (0 Lessons)</span>
-            <span className="fc-pill fc-pill-violet">Auto-Fix</span>
-            <span className="fc-pill fc-pill-emerald">Verify / Merge Queue</span>
-            <span className="fc-pill fc-pill-rose">Needs You Gate</span>
+            <span className="fc-pill fc-pill-accent">
+              <Code2 className="h-3 w-3" />
+              Coding
+            </span>
+            <span className="fc-pill fc-pill-amber">
+              <ShieldCheck className="h-3 w-3" />
+              Path Guard / Defer
+            </span>
+            <span className="fc-pill fc-pill-blue">
+              <Eye className="h-3 w-3" />
+              Review (0 Lessons)
+            </span>
+            <span className="fc-pill fc-pill-violet">
+              <Wrench className="h-3 w-3" />
+              Auto-Fix
+            </span>
+            <span className="fc-pill fc-pill-emerald">
+              <GitMerge className="h-3 w-3" />
+              Verify / Merge Queue
+            </span>
+            <span className="fc-pill fc-pill-rose">
+              <ShieldAlert className="h-3 w-3" />
+              Needs You
+            </span>
+          </div>
+        </div>
+
+        {/* Synchronized Horizontal Time-Axis Ruler + Playhead Marker */}
+        <div
+          className="relative mb-2.5 h-7 rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-3"
+          data-testid="trace-time-axis"
+        >
+          <div className="relative h-full w-full">
+            {timeTicks.map((tick) => (
+              <div
+                key={tick.pct}
+                style={{ left: `${tick.pct}%` }}
+                className={`absolute top-0 flex h-full flex-col justify-between py-0.5 ${
+                  tick.pct === 100
+                    ? "-translate-x-full items-end"
+                    : tick.pct === 0
+                      ? "items-start"
+                      : "-translate-x-1/2 items-center"
+                }`}
+              >
+                <span className="fc-mono text-[10px] text-[var(--fc-text-muted)]">
+                  {tick.label}
+                </span>
+                <span className="h-1.5 w-px bg-[var(--fc-border-strong)]" />
+              </div>
+            ))}
+            {/* Moving Playhead Pill on Axis */}
+            <div
+              data-testid="trace-playhead-marker"
+              style={{ left: `${playheadPct}%` }}
+              className="pointer-events-none absolute top-0.5 z-20 -translate-x-1/2 rounded bg-[var(--fc-rose)] px-1.5 py-0.5 text-[9.5px] font-semibold text-white shadow-xs fc-mono"
+            >
+              +{playheadMs}ms
+            </div>
           </div>
         </div>
 
@@ -793,33 +1525,48 @@ export function TracePlayerView({
                   </div>
                 </div>
 
-                {/* Gantt Track Bar */}
-                <div className="relative h-9 w-full overflow-hidden rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)]">
-                  {/* Vertical Playhead Cursor */}
+                {/* Gantt Track Bar (overflow-visible for crisp hover/focus popover tooltips) */}
+                <div className="relative h-10 w-full rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)]">
+                  {/* Subtle vertical grid lines matching ruler ticks */}
+                  {[25, 50, 75].map((pct) => (
+                    <div
+                      key={pct}
+                      aria-hidden="true"
+                      style={{ left: `${pct}%` }}
+                      className="pointer-events-none absolute bottom-0 top-0 w-px bg-[var(--fc-border)]/60"
+                    />
+                  ))}
+
+                  {/* Vertical Playhead Scanline */}
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute bottom-0 top-0 z-20 w-0.5 bg-[var(--fc-rose)]"
+                    data-testid={`swimlane-playhead-${lane.specId}`}
+                    className="pointer-events-none absolute bottom-0 top-0 z-20 w-0.5 bg-[var(--fc-rose)] shadow-[0_0_6px_var(--fc-rose)]"
                     style={{ left: `${playheadPct}%` }}
                   />
 
                   {/* Deferred Waiting Window */}
-                  {hasDeferWindow && deferStartMs !== null && runStartMs !== null ? (
+                  {hasDeferWindow &&
+                  deferStartMs !== null &&
+                  runStartMs !== null ? (
                     <div
                       data-testid={`swimlane-defer-bar-${lane.specId}`}
                       title={`path_overlap_policy=defer 等待窗口 (${deferStartMs}ms - ${runStartMs}ms)`}
                       style={{
                         left: `${(deferStartMs / totalDurationMs) * 100}%`,
                         width: `${Math.max(
-                          3,
+                          4,
                           ((runStartMs - deferStartMs) / totalDurationMs) * 100,
                         )}%`,
                         backgroundImage:
                           "repeating-linear-gradient(45deg, var(--fc-amber-bg), var(--fc-amber-bg) 6px, transparent 6px, transparent 12px)",
                         borderColor: "var(--fc-amber-border)",
                       }}
-                      className="absolute bottom-1 top-1 flex items-center justify-center overflow-hidden rounded border border-dashed px-1 text-[10px] font-medium text-[var(--fc-amber)]"
+                      className="absolute bottom-1 top-1 flex items-center justify-center overflow-hidden rounded border border-dashed px-1.5 text-[10px] font-medium text-[var(--fc-amber)]"
                     >
-                      <span className="truncate">defer 等待避让</span>
+                      <span className="whitespace-nowrap">
+                        defer 避让 ({runStartMs - deferStartMs}ms)
+                      </span>
                     </div>
                   ) : null}
 
@@ -829,58 +1576,128 @@ export function TracePlayerView({
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                       <span className="truncate font-medium">
                         {GATE_LABELS[activeGateName] ?? activeGateName}：
-                        {lane.gate?.gate_reason || "尚未启动 Worktree，等待人工审批"}
+                        {lane.gate?.gate_reason ||
+                          "尚未启动 Worktree，等待人工审批"}
                       </span>
                     </div>
                   ) : null}
 
-                  {/* Timeline Step Segments */}
+                  {/* Timeline Step Segments: semantic icons + non-truncated labels + rich hover/focus tooltips */}
                   {lane.steps.map((step) => {
                     const meta = STEP_KIND_META[step.kind] ?? {
                       label: step.kind,
+                      shortLabel: step.kind.slice(0, 4),
                       colorVar: "var(--fc-accent)",
                       bgVar: "var(--fc-surface-muted)",
                       pillClass: "fc-pill-neutral",
+                      icon: Activity,
                     };
+                    const StepIcon = meta.icon;
                     const leftPct = (step.offset_ms / totalDurationMs) * 100;
-                    const widthPct = Math.max(
-                      2.4,
-                      ((Math.max(1, step.end_offset_ms - step.offset_ms)) /
+                    const rawWidthPct =
+                      (Math.max(1, step.end_offset_ms - step.offset_ms) /
                         totalDurationMs) *
-                        100,
-                    );
+                      100;
+                    const widthPct = Math.max(2.6, rawWidthPct);
                     const isFailed = step.status === "failed";
                     const isReached = step.offset_ms <= playheadMs;
                     const isInspected = inspectedStep?.id === step.id;
+                    const isHovered = hoveredStepId === step.id;
+                    const isWide = widthPct >= 14;
+                    const isMedium = widthPct >= 7 && widthPct < 14;
+                    const tooltipAlignRight = leftPct > 65;
 
                     return (
-                      <button
+                      <div
                         key={step.id}
-                        type="button"
-                        data-testid={`swimlane-step-${step.id}`}
-                        onClick={() => setSelectedStepId(step.id)}
-                        title={`${lane.specId} · ${meta.label} (R${step.round_num}, ${step.offset_ms}-${step.end_offset_ms}ms): ${step.summary}`}
                         style={{
                           left: `${leftPct}%`,
                           width: `${widthPct}%`,
-                          backgroundColor: isFailed
-                            ? "var(--fc-rose-bg)"
-                            : meta.bgVar,
-                          borderColor: isInspected
-                            ? "var(--fc-text)"
-                            : isFailed
-                              ? "var(--fc-rose)"
-                              : meta.colorVar,
-                          color: isFailed ? "var(--fc-rose)" : meta.colorVar,
-                          opacity: isReached ? 1 : 0.32,
                         }}
-                        className="absolute bottom-1 top-1 z-10 flex cursor-pointer items-center justify-center overflow-hidden rounded border px-1 text-[10px] font-semibold transition-opacity hover:opacity-100"
+                        className="absolute bottom-1 top-1 z-10"
                       >
-                        <span className="truncate">
-                          {meta.label}
-                          {step.round_num > 0 ? ` R${step.round_num}` : ""}
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          data-testid={`swimlane-step-${step.id}`}
+                          aria-label={`${lane.specId} ${meta.label} R${step.round_num} (${step.offset_ms}-${step.end_offset_ms}ms, ${step.status})`}
+                          onClick={() => setSelectedStepId(step.id)}
+                          onMouseEnter={() => setHoveredStepId(step.id)}
+                          onMouseLeave={() =>
+                            setHoveredStepId((prev) =>
+                              prev === step.id ? "" : prev,
+                            )
+                          }
+                          onFocus={() => setHoveredStepId(step.id)}
+                          onBlur={() =>
+                            setHoveredStepId((prev) =>
+                              prev === step.id ? "" : prev,
+                            )
+                          }
+                          title={`${lane.specId} · ${meta.label} (R${step.round_num}, ${step.offset_ms}-${step.end_offset_ms}ms): ${step.summary}`}
+                          style={{
+                            backgroundColor: isFailed
+                              ? "var(--fc-rose-bg)"
+                              : meta.bgVar,
+                            borderColor: isInspected
+                              ? "var(--fc-text)"
+                              : isFailed
+                                ? "var(--fc-rose)"
+                                : meta.colorVar,
+                            color: isFailed ? "var(--fc-rose)" : meta.colorVar,
+                            opacity: isReached || isHovered ? 1 : 0.35,
+                          }}
+                          className="flex h-full w-full cursor-pointer items-center justify-center gap-1 overflow-hidden rounded border px-1 text-[10px] font-semibold transition-all hover:opacity-100"
+                        >
+                          <StepIcon className="h-3 w-3 shrink-0" />
+                          {isWide ? (
+                            <span className="whitespace-nowrap">
+                              {meta.label}
+                              {step.round_num > 0 ? ` R${step.round_num}` : ""}
+                            </span>
+                          ) : isMedium ? (
+                            <span className="whitespace-nowrap">
+                              {meta.shortLabel}
+                            </span>
+                          ) : null}
+                        </button>
+
+                        {/* Rich Accessible Popover Tooltip */}
+                        {isHovered ? (
+                          <div
+                            role="tooltip"
+                            data-testid={`step-tooltip-${step.id}`}
+                            className={`pointer-events-none absolute bottom-full z-40 mb-2 w-72 rounded-lg border border-[var(--fc-border-strong)] bg-[var(--fc-surface)] p-2.5 text-left shadow-lg ${
+                              tooltipAlignRight ? "right-0" : "left-0"
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1">
+                              <span className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[var(--fc-text)]">
+                                <StepIcon className="h-3.5 w-3.5 text-[var(--fc-accent)]" />
+                                {lane.specId} · {meta.label} (R{step.round_num})
+                              </span>
+                              <span
+                                className={`fc-pill fc-mono text-[9.5px] ${
+                                  isFailed
+                                    ? "fc-pill-rose"
+                                    : "fc-pill-emerald"
+                                }`}
+                              >
+                                {step.status}
+                              </span>
+                            </div>
+                            <div className="fc-mono mt-1 text-[10px] text-[var(--fc-text-muted)]">
+                              {step.offset_ms}ms – {step.end_offset_ms}ms (
+                              {step.duration_ms}ms) · lessons_injected:{" "}
+                              {step.lessons_injected.length > 0
+                                ? `[${step.lessons_injected.join(", ")}]`
+                                : "[]"}
+                            </div>
+                            <div className="mt-1 text-[11px] leading-snug text-[var(--fc-text-secondary)]">
+                              {step.summary}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
                     );
                   })}
                 </div>
@@ -951,16 +1768,21 @@ export function TracePlayerView({
         ) : null}
       </section>
 
-      {/* Bottom 2-Column Precision Grid: Review Convergence & Epistemic Proof + WAL Event Ledger */}
+      {/* Prominent Visual Review Convergence Funnel (Above the fold for traces with review_findings) */}
+      <ReviewFunnelDiagram
+        trace={activeTrace}
+        activeCursor={safeCursor}
+        selectedStageId={selectedFunnelStageId}
+        onSelectStage={handleFunnelStageSelect}
+      />
+
+      {/* Bottom 2-Column Precision Grid: Epistemic Proof & Review Evidence + WAL Event Ledger */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Left: Epistemic Proof & Review Convergence Panel */}
         <section className="space-y-4 xl:col-span-6">
           {/* Epistemic Isolation Proof */}
-          <div
-            className="fc-panel p-4"
-            data-testid="trace-epistemic-proof"
-          >
-            <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="fc-panel p-4" data-testid="trace-epistemic-proof">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Lock className="h-4 w-4 text-[var(--fc-emerald)]" />
                 <h2 className="m-0 text-[13.5px] font-semibold text-[var(--fc-text)]">
@@ -974,9 +1796,16 @@ export function TracePlayerView({
               </span>
             </div>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="fc-panel-muted p-3">
-                <div className="text-[11px] font-semibold text-[var(--fc-text-muted)]">
-                  编码 / 自动修复阶段（{epistemicSummary.codingSteps.length} 步）
+              <div className="rounded-lg border border-[var(--fc-accent-border)] bg-[var(--fc-accent-bg)]/35 p-3">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-semibold text-[var(--fc-accent)]">
+                    Coding / Auto-Fix（{epistemicSummary.codingSteps.length} 步）
+                  </span>
+                  <span className="fc-pill fc-pill-accent fc-mono text-[10px]">
+                    {epistemicSummary.codingLessons.length > 0
+                      ? `[${epistemicSummary.codingLessons.join(", ")}]`
+                      : "[]"}
+                  </span>
                 </div>
                 <div className="fc-mono mt-1.5 text-[12px] font-semibold text-[var(--fc-text)]">
                   lessons_injected:{" "}
@@ -985,12 +1814,18 @@ export function TracePlayerView({
                     : "[]"}
                 </div>
                 <p className="m-0 mt-1 text-[11px] text-[var(--fc-text-secondary)]">
-                  仅对已激活（active）且路径作用域匹配的经验注入编码提示词。
+                  仅对已激活（active）且路径作用域匹配的经验注入编码与 Auto-Fix 提示词。
                 </p>
               </div>
               <div className="fc-boundary-wall bg-[var(--fc-emerald-bg)]/45 p-3">
-                <div className="text-[11px] font-semibold text-[var(--fc-emerald)]">
-                  独立审查阶段（{epistemicSummary.reviewSteps.length} 步）
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-semibold text-[var(--fc-emerald)]">
+                    Independent Review（{epistemicSummary.reviewSteps.length} 步）
+                  </span>
+                  <span className="fc-pill fc-pill-emerald fc-mono text-[10px]">
+                    <Lock className="h-2.5 w-2.5" />
+                    物理隔离墙
+                  </span>
                 </div>
                 <div className="fc-mono mt-1.5 text-[12px] font-semibold text-[var(--fc-emerald)]">
                   lessons_injected: []
@@ -1003,10 +1838,7 @@ export function TracePlayerView({
           </div>
 
           {/* Round-by-Round Review Convergence Diff */}
-          <div
-            className="fc-panel p-4"
-            data-testid="trace-review-convergence"
-          >
+          <div className="fc-panel p-4" data-testid="trace-review-convergence">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-[var(--fc-blue)]" />
@@ -1023,7 +1855,9 @@ export function TracePlayerView({
               <div className="rounded-lg border border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] p-4 text-[12px] text-[var(--fc-text-secondary)]">
                 <div className="flex items-center gap-2 font-medium text-[var(--fc-emerald)]">
                   <ShieldCheck className="h-4 w-4" />
-                  <span>首轮独立审查零阻塞发现，直接进入确定性验证与合入队列。</span>
+                  <span>
+                    首轮独立审查零阻塞发现，直接进入确定性验证与合入队列。
+                  </span>
                 </div>
               </div>
             ) : (
@@ -1062,12 +1896,18 @@ export function TracePlayerView({
                       );
                       const dispMeta = getDispositionMeta(effectiveDisposition);
                       const isPocExpanded = expandedPocId === finding.id;
+                      const isHighlighted = highlightedFindingId === finding.id;
 
                       return (
                         <div
                           key={finding.id}
                           data-testid={`trace-finding-${finding.id}`}
-                          className="rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)] p-2.5"
+                          data-highlighted={isHighlighted ? "true" : "false"}
+                          className={`rounded-md border p-2.5 transition-all ${
+                            isHighlighted
+                              ? "border-[var(--fc-accent)] bg-[var(--fc-accent-bg)]/35 ring-2 ring-[var(--fc-accent-border)]"
+                              : "border-[var(--fc-border)] bg-[var(--fc-surface)]"
+                          }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex flex-wrap items-center gap-1.5">
