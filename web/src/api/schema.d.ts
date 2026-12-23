@@ -195,6 +195,12 @@ export interface components {
             sample_title: string;
         };
         /**
+         * FindingDelta
+         * @description Backend lifecycle delta classification for a review finding across rounds.
+         * @enum {string}
+         */
+        FindingDelta: "new" | "open" | "recurred" | "fixed" | "escalated";
+        /**
          * FindingDisposition
          * @description Control-plane disposition tracking for an independent review finding.
          * @enum {string}
@@ -463,6 +469,12 @@ export interface components {
             specs_count: number;
         };
         /**
+         * ReasoningEffort
+         * @description Runner-agnostic reasoning effort level for autonomous coding and review stages.
+         * @enum {string}
+         */
+        ReasoningEffort: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+        /**
          * ReviewFinding
          * @description Structured finding emitted by the Independent Reviewer.
          */
@@ -472,6 +484,7 @@ export interface components {
              * @default correctness
              */
             category: string;
+            delta?: components["schemas"]["FindingDelta"] | null;
             /**
              * Detail
              * @default
@@ -498,6 +511,7 @@ export interface components {
             /** Origin Finding Id */
             origin_finding_id?: string | null;
             original_severity?: components["schemas"]["FindingSeverity"] | null;
+            previous_severity?: components["schemas"]["FindingSeverity"] | null;
             /** Round Num */
             round_num: number;
             /** Run Id */
@@ -546,10 +560,16 @@ export interface components {
             findings?: components["schemas"]["ReviewFinding"][];
             /** Finished At */
             finished_at?: string | null;
+            /** Had Human Intervention */
+            had_human_intervention?: boolean;
             /** Head Sha */
             head_sha?: string | null;
             /** Id */
             id: string;
+            /** Lease Expires At */
+            lease_expires_at?: string | null;
+            /** Lease Owner Pid */
+            lease_owner_pid?: number | null;
             /** Lessons Used */
             lessons_used?: string[];
             /**
@@ -609,7 +629,7 @@ export interface components {
          * @description Execution state machine phases for an autonomous run.
          * @enum {string}
          */
-        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "needs_human" | "merged" | "aborted";
+        RunPhase: "coding" | "in_review" | "auto_fixing" | "verifying" | "merging" | "handed_off" | "needs_human" | "merged" | "aborted";
         /**
          * RunRecord
          * @description Durable runtime summary for a Spec execution attempt.
@@ -646,10 +666,16 @@ export interface components {
             executor_host?: string | null;
             /** Finished At */
             finished_at?: string | null;
+            /** Had Human Intervention */
+            had_human_intervention?: boolean;
             /** Head Sha */
             head_sha?: string | null;
             /** Id */
             id: string;
+            /** Lease Expires At */
+            lease_expires_at?: string | null;
+            /** Lease Owner Pid */
+            lease_owner_pid?: number | null;
             /** Lessons Used */
             lessons_used?: string[];
             /**
@@ -761,6 +787,9 @@ export interface components {
              * @default 0
              */
             branch_total_count: number;
+            coding_effort?: components["schemas"]["ReasoningEffort"] | null;
+            /** Coding Model */
+            coding_model?: string | null;
             /** Coding Timeout Sec */
             coding_timeout_sec?: number | null;
             /** Dependents */
@@ -793,6 +822,8 @@ export interface components {
              * @default true
              */
             integration_review: boolean;
+            /** Is Live */
+            is_live?: boolean;
             /** @default feat */
             kind: components["schemas"]["SpecKind"];
             /**
@@ -808,6 +839,8 @@ export interface components {
             /** Max Coding Continuations */
             max_coding_continuations?: number | null;
             merge_strategy?: components["schemas"]["MergeStrategy"] | null;
+            /** Needs You */
+            needs_you?: boolean;
             /** Owner */
             owner?: string | null;
             /** Pending Branch Specs */
@@ -816,12 +849,17 @@ export interface components {
             pr_number?: number | null;
             /** Pr Url */
             pr_url?: string | null;
+            /** Project Default Branch */
+            project_default_branch?: string | null;
             /** Project Id */
             project_id?: string | null;
             /** Promote From */
             promote_from?: string | null;
             /** Promotion Spec Id */
             promotion_spec_id?: string | null;
+            review_effort?: components["schemas"]["ReasoningEffort"] | null;
+            /** Review Model */
+            review_model?: string | null;
             /** Review Timeout Sec */
             review_timeout_sec?: number | null;
             /** Reviewers */

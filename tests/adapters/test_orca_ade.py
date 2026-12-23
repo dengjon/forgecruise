@@ -623,8 +623,6 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
             coding_agent="antigravity",
             coding_model="gemini-pro",
             coding_effort="high",
-            review_agent="codex",
-            review_model="gpt-5",
             turn_timeout_sec=120,
         ),
         client=client,
@@ -722,7 +720,7 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
     assert rev_res.findings[0].severity == FindingSeverity.MAJOR
     rev_launch = calls[0]
     assert rev_launch[1:3] == ["agent", "launch"]
-    assert "codex" in rev_launch
+    assert "antigravity" in rev_launch
     assert "LES-042" not in rev_launch[rev_launch.index("--prompt") + 1]
     assert "orca_session_id:code-1" not in " ".join(rev_launch)
 

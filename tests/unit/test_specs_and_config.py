@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 import yaml
 from forgecruise.config import (
-    ENV_ANTIGRAVITY_MODEL,
+    ENV_CODING_EFFORT,
+    ENV_CODING_MODEL,
     ENV_CODING_TIMEOUT_SEC,
+    ENV_CONVERGE_EFFORT,
+    ENV_CONVERGE_MODEL,
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
@@ -21,6 +24,8 @@ from forgecruise.config import (
     ENV_HOST_ID,
     ENV_MAX_CODING_CONTINUATIONS,
     ENV_OWNER,
+    ENV_REVIEW_EFFORT,
+    ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
     ENV_WORKER_ROLE,
@@ -54,6 +59,7 @@ from forgecruise.models import (
     FindingSeverity,
     MergeStrategy,
     NeedsHumanGate,
+    ReasoningEffort,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -376,12 +382,23 @@ def test_config_env_overrides_runner_host_and_model_without_mutating_yaml(
         env={
             ENV_RUNNER: "codex",
             ENV_HOST: "local",
-            ENV_ANTIGRAVITY_MODEL: "gemini-2.5-pro",
+            ENV_CODING_MODEL: "gemini-2.5-pro",
+            ENV_CODING_EFFORT: "high",
+            ENV_REVIEW_MODEL: "gpt-5",
+            ENV_REVIEW_EFFORT: "medium",
+            ENV_CONVERGE_MODEL: "claude-opus",
+            ENV_CONVERGE_EFFORT: "max",
         },
     )
     assert overridden.runner == RunnerKind.CODEX
     assert overridden.host == HostKind.LOCAL
+    assert overridden.coding_model == "gemini-2.5-pro"
     assert overridden.antigravity_model == "gemini-2.5-pro"
+    assert overridden.coding_effort == ReasoningEffort.HIGH
+    assert overridden.review_model == "gpt-5"
+    assert overridden.review_effort == ReasoningEffort.MEDIUM
+    assert overridden.converge_model == "claude-opus"
+    assert overridden.converge_effort == ReasoningEffort.MAX
 
     # Disk YAML remains untouched and can be loaded raw via apply_overrides=False
     raw = load_config(
@@ -591,7 +608,7 @@ def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: 
         dispatch_verify_cmd="pytest tests/unit -q",
         converge_verify_cmd="pytest -q",
         converge_runner=RunnerKind.CODEX,
-        converge_antigravity_model="gemini-2.5-pro",
+        converge_model="gemini-2.5-pro",
         host_auth=HostAuthConfig(
             provider="bitbucket",
             flavor="server",
@@ -618,6 +635,7 @@ def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: 
     assert reloaded.dispatch_verify_cmd == "pytest tests/unit -q"
     assert reloaded.converge_verify_cmd == "pytest -q"
     assert reloaded.converge_runner == RunnerKind.CODEX
+    assert reloaded.converge_model == "gemini-2.5-pro"
     assert reloaded.converge_antigravity_model == "gemini-2.5-pro"
     assert reloaded.resolved_host_id()  # falls back to non-empty hostname
     assert reloaded.host_auth is not None
@@ -1196,6 +1214,8 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     default_policy = ReviewPolicyConfig()
     assert default_policy.skeptic_verifier_mode == "auto"
     assert default_policy.skeptic_verifier_runner is None
+    assert default_policy.skeptic_verifier_model is None
+    assert default_policy.skeptic_verifier_effort is None
     assert default_policy.skeptic_verifier_antigravity_model is None
     assert default_policy.shard_large_diffs is True
     assert default_policy.shard_diff_threshold_bytes == 48 * 1024
@@ -1245,12 +1265,12 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
         assert isinstance(engine.review_orchestrator.skeptic_verifier_runner, CodexRunner)
 
-    # Antigravity skeptic_verifier_antigravity_model override
+    # Antigravity skeptic_verifier_model override
     cfg_agy = cfg.model_copy(
         update={
             "review_policy": ReviewPolicyConfig(
                 skeptic_verifier_runner=RunnerKind.ANTIGRAVITY,
-                skeptic_verifier_antigravity_model="Gemini Neon (Medium)",
+                skeptic_verifier_model="Gemini Neon (Medium)",
             )
         }
     )
@@ -1655,6 +1675,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert default_proj.sandbox == SandboxKind.GIT
     assert default_proj.runner == RunnerKind.MOCK
     assert default_proj.review_runner is None
+    assert default_proj.review_model is None
     assert default_proj.review_antigravity_model is None
     assert default_proj.orca is None
 
@@ -1734,7 +1755,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
                 "sandbox": "orca",
                 "runner": "orca",
                 "review_runner": "antigravity",
-                "review_antigravity_model": "Gemini Neon (High)",
+                "review_model": "Gemini Neon (High)",
                 "orca": {"cli_bin": "orca-ide", "turn_timeout_sec": 600},
                 "projects": {
                     "svc": {
@@ -1749,6 +1770,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert ctx_local.config.sandbox == SandboxKind.ORCA
     assert ctx_local.config.runner == RunnerKind.ORCA
     assert ctx_local.config.review_runner == RunnerKind.ANTIGRAVITY
+    assert ctx_local.config.review_model == "Gemini Neon (High)"
     assert ctx_local.config.review_antigravity_model == "Gemini Neon (High)"
     assert ctx_local.config.orca is not None
     assert ctx_local.config.orca.cli_bin == "orca-ide"

@@ -367,11 +367,9 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert sandbox_a.attached_refs[0][1] == dispatch_run.pr_url
 
         # Embedded PullRequestMetadata comment was written to PR body
-        pr_row = shared_pr_store._conn.execute(  # noqa: SLF001
-            "SELECT body FROM local_prs WHERE number = ?", (dispatch_run.pr_number,)
-        ).fetchone()
-        assert pr_row is not None
-        parsed_meta = parse_pr_metadata_comment(str(pr_row["body"]))
+        pr_body = host_a.pr_store.get_local_pr_body(pr_number=dispatch_run.pr_number)
+        assert pr_body is not None
+        parsed_meta = parse_pr_metadata_comment(pr_body)
         assert parsed_meta is not None
         assert parsed_meta.spec_id == spec.id
         assert parsed_meta.dispatch_host == "laptop-a"
@@ -546,7 +544,7 @@ def test_hybrid_dispatch_failures_push_zero_prs_and_share_failure_via_fc_state(
         assert by_spec[spec_breaker_fail.id].pr_number is None
 
         # ZERO broken PRs created and ZERO fc/* branches pushed to bare_target
-        assert shared_pr_store.list_open_local_prs() == []
+        assert engine_a.host.list_open_pull_requests() == []
         remote_heads = _git(env["bare_target"], "for-each-ref", "--format=%(refname:short)")
         assert "fc/" not in remote_heads
 
@@ -1188,13 +1186,13 @@ def test_manual_push_recovery_refreshes_mergeability_and_invalidates_approval(
         assert runs_b2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert runs_b2[0].head_sha == resolved_sha
 
-        pr_after_resolve = shared_pr_store.get_local_pr(branch_name=branch_name)
+        pr_after_resolve = engine_b.host.get_pull_request(branch_name=branch_name)
         assert pr_after_resolve is not None
         assert pr_after_resolve.head_sha == resolved_sha
 
         # 6. Mark PR approved at resolved_sha, then engineer pushes another commit before merge
         engine_b.host.approve_pull_request(pr_number=pr_after_resolve.number, approver="reviewer")
-        approved_pr = shared_pr_store.get_local_pr(branch_name=branch_name)
+        approved_pr = engine_b.host.get_pull_request(branch_name=branch_name)
         assert approved_pr is not None and approved_pr.approved is True
 
         (eng_clone / "app" / "extra.py").write_text("X = 2\n", encoding="utf-8")
@@ -1211,7 +1209,7 @@ def test_manual_push_recovery_refreshes_mergeability_and_invalidates_approval(
         assert runs_b3[0].head_sha == followup_sha
         assert runs_b3[0].pr_approved is False
 
-        pr_after_followup = shared_pr_store.get_local_pr(branch_name=branch_name)
+        pr_after_followup = engine_b.host.get_pull_request(branch_name=branch_name)
         assert pr_after_followup is not None
         assert pr_after_followup.head_sha == followup_sha
         assert pr_after_followup.approved is False

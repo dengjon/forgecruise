@@ -4,27 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import threading
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from forgecruise.models import (
     BaseSyncStrategy,
-    CheckStatus,
+    ControlIntent,
+    ControlIntentKind,
+    ControlIntentStatus,
     DispatchMode,
+    FindingDelta,
     FindingDisposition,
     FindingSeverity,
     HandoffEnvelope,
-    HandoffStage,
-    HandoffState,
     MergeStrategy,
     NeedsHumanGate,
-    PullRequestInfo,
-    PullRequestState,
+    ReasoningEffort,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -40,295 +41,360 @@ from forgecruise.models import (
     TimelineStep,
     utc_now_iso,
 )
+from forgecruise.projections import build_spec_views as _project_build_spec_views
+from forgecruise.projections import parse_iso_utc
 
-_ACTIVE_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
-    {
-        HandoffState.CLAIMING,
-        HandoffState.RUNNING,
-        HandoffState.CONVERGING,
-        HandoffState.READY_FOR_CONVERGE,
-    }
+LATEST_SCHEMA_VERSION = 2
+DEFAULT_RUN_LEASE_TTL_SEC = 600
+SSE_QUEUE_MAXSIZE = 256
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _enqueue_bounded(queue: asyncio.Queue[RuntimeEvent], event: RuntimeEvent) -> None:
+    """Enqueue an SSE event without blocking or leaking memory when a client lags."""
+    if queue.full():
+        with suppress(asyncio.QueueEmpty):
+            queue.get_nowait()
+    with suppress(asyncio.QueueFull):
+        queue.put_nowait(event)
+
+
+_V1_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS specs_index (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        base_branch TEXT,
+        promote_from TEXT,
+        wait_for_branch_specs INTEGER NOT NULL DEFAULT 1,
+        merge_strategy TEXT,
+        integration_review INTEGER NOT NULL DEFAULT 1,
+        base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge',
+        spec_review INTEGER NOT NULL,
+        spec_approved INTEGER NOT NULL,
+        depends_on_json TEXT NOT NULL,
+        allowed_paths_json TEXT NOT NULL,
+        authorized_protected_paths_json TEXT NOT NULL,
+        verify_cmd TEXT,
+        owner TEXT,
+        reviewers_json TEXT NOT NULL DEFAULT '[]',
+        dispatch_mode TEXT NOT NULL DEFAULT 'any',
+        coding_timeout_sec INTEGER,
+        review_timeout_sec INTEGER,
+        max_coding_continuations INTEGER,
+        coding_model TEXT,
+        coding_effort TEXT,
+        review_model TEXT,
+        review_effort TEXT,
+        file_path TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        body_markdown TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        spec_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        stage TEXT NOT NULL DEFAULT 'full',
+        branch_name TEXT NOT NULL,
+        target_branch TEXT NOT NULL,
+        worktree_path TEXT,
+        base_sha TEXT,
+        head_sha TEXT,
+        autofix_round INTEGER NOT NULL DEFAULT 0,
+        max_autofix_rounds INTEGER NOT NULL DEFAULT 2,
+        pr_number INTEGER,
+        pr_url TEXT,
+        pr_approved INTEGER NOT NULL DEFAULT 0,
+        merge_sha TEXT,
+        needs_human_gate TEXT,
+        status_reason TEXT NOT NULL DEFAULT '',
+        suggested_cli TEXT,
+        executor_host TEXT,
+        ade_provider TEXT,
+        ade_workspace_ref TEXT,
+        coding_session_ref TEXT,
+        lessons_used_json TEXT NOT NULL DEFAULT '[]',
+        changed_files_json TEXT NOT NULL DEFAULT '[]',
+        coding_ms INTEGER NOT NULL DEFAULT 0,
+        review_ms INTEGER NOT NULL DEFAULT 0,
+        autofix_ms INTEGER NOT NULL DEFAULT 0,
+        verify_ms INTEGER NOT NULL DEFAULT 0,
+        had_human_intervention INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at TEXT,
+        lease_owner_pid INTEGER,
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_runs_spec_id ON runs(spec_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase)",
+    """
+    CREATE TABLE IF NOT EXISTS timeline_steps (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        round_num INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        output_excerpt TEXT NOT NULL DEFAULT '',
+        diff_excerpt TEXT NOT NULL DEFAULT '',
+        lessons_injected_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_steps_run_seq ON timeline_steps(run_id, seq)",
+    """
+    CREATE TABLE IF NOT EXISTS review_findings (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        round_num INTEGER NOT NULL,
+        severity TEXT NOT NULL,
+        category TEXT NOT NULL,
+        file_path TEXT,
+        line INTEGER,
+        title TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        evidence_trace TEXT NOT NULL DEFAULT '',
+        spec_clause TEXT,
+        origin_finding_id TEXT,
+        original_severity TEXT,
+        disposition TEXT NOT NULL DEFAULT 'active',
+        disposition_reason TEXT NOT NULL DEFAULT '',
+        delta TEXT,
+        previous_severity TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_findings_run_round ON review_findings(run_id, round_num)",
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        spec_id TEXT,
+        run_id TEXT,
+        message TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
+_V1_LEGACY_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (
+        ("owner", "TEXT"),
+        ("reviewers_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("dispatch_mode", "TEXT NOT NULL DEFAULT 'any'"),
+        ("base_branch", "TEXT"),
+        ("promote_from", "TEXT"),
+        ("wait_for_branch_specs", "INTEGER NOT NULL DEFAULT 1"),
+        ("merge_strategy", "TEXT"),
+        ("integration_review", "INTEGER NOT NULL DEFAULT 1"),
+        ("base_sync_strategy", "TEXT NOT NULL DEFAULT 'trial_merge'"),
+        ("coding_timeout_sec", "INTEGER"),
+        ("review_timeout_sec", "INTEGER"),
+        ("max_coding_continuations", "INTEGER"),
+    ),
+    "review_findings": (
+        ("evidence_trace", "TEXT NOT NULL DEFAULT ''"),
+        ("spec_clause", "TEXT"),
+        ("origin_finding_id", "TEXT"),
+        ("original_severity", "TEXT"),
+        ("disposition", "TEXT NOT NULL DEFAULT 'active'"),
+        ("disposition_reason", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "runs": (
+        ("stage", "TEXT NOT NULL DEFAULT 'full'"),
+        ("executor_host", "TEXT"),
+        ("ade_provider", "TEXT"),
+        ("ade_workspace_ref", "TEXT"),
+        ("coding_session_ref", "TEXT"),
+    ),
+}
 
-def _parse_iso_utc(raw: str | None) -> datetime | None:
-    if not raw or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
-def _pick_newer_iso(first: str | None, second: str | None) -> str | None:
-    if not first:
-        return second
-    if not second:
-        return first
-    first_dt = _parse_iso_utc(first)
-    second_dt = _parse_iso_utc(second)
-    if first_dt is not None and second_dt is not None:
-        return second if second_dt > first_dt else first
-    return second if second > first else first
-
-
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS specs_index (
-    id TEXT PRIMARY KEY,
-    slug TEXT NOT NULL,
-    title TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    status TEXT NOT NULL,
-    target_branch TEXT NOT NULL,
-    base_branch TEXT,
-    promote_from TEXT,
-    wait_for_branch_specs INTEGER NOT NULL DEFAULT 1,
-    merge_strategy TEXT,
-    integration_review INTEGER NOT NULL DEFAULT 1,
-    base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge',
-    spec_review INTEGER NOT NULL,
-    spec_approved INTEGER NOT NULL,
-    depends_on_json TEXT NOT NULL,
-    allowed_paths_json TEXT NOT NULL,
-    authorized_protected_paths_json TEXT NOT NULL,
-    verify_cmd TEXT,
-    owner TEXT,
-    reviewers_json TEXT NOT NULL DEFAULT '[]',
-    dispatch_mode TEXT NOT NULL DEFAULT 'any',
-    coding_timeout_sec INTEGER,
-    review_timeout_sec INTEGER,
-    max_coding_continuations INTEGER,
-    file_path TEXT NOT NULL,
-    archived INTEGER NOT NULL DEFAULT 0,
-    body_markdown TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS runs (
-    id TEXT PRIMARY KEY,
-    spec_id TEXT NOT NULL,
-    phase TEXT NOT NULL,
-    stage TEXT NOT NULL DEFAULT 'full',
-    branch_name TEXT NOT NULL,
-    target_branch TEXT NOT NULL,
-    worktree_path TEXT,
-    base_sha TEXT,
-    head_sha TEXT,
-    autofix_round INTEGER NOT NULL DEFAULT 0,
-    max_autofix_rounds INTEGER NOT NULL DEFAULT 2,
-    pr_number INTEGER,
-    pr_url TEXT,
-    pr_approved INTEGER NOT NULL DEFAULT 0,
-    merge_sha TEXT,
-    needs_human_gate TEXT,
-    status_reason TEXT NOT NULL DEFAULT '',
-    suggested_cli TEXT,
-    executor_host TEXT,
-    ade_provider TEXT,
-    ade_workspace_ref TEXT,
-    coding_session_ref TEXT,
-    lessons_used_json TEXT NOT NULL DEFAULT '[]',
-    changed_files_json TEXT NOT NULL DEFAULT '[]',
-    coding_ms INTEGER NOT NULL DEFAULT 0,
-    review_ms INTEGER NOT NULL DEFAULT 0,
-    autofix_ms INTEGER NOT NULL DEFAULT 0,
-    verify_ms INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    finished_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_runs_spec_id ON runs(spec_id, started_at);
-CREATE INDEX IF NOT EXISTS idx_runs_phase ON runs(phase);
-
-CREATE TABLE IF NOT EXISTS timeline_steps (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    round_num INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    status TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    output_excerpt TEXT NOT NULL DEFAULT '',
-    diff_excerpt TEXT NOT NULL DEFAULT '',
-    lessons_injected_json TEXT NOT NULL DEFAULT '[]',
-    started_at TEXT NOT NULL,
-    finished_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_steps_run_seq ON timeline_steps(run_id, seq);
-
-CREATE TABLE IF NOT EXISTS review_findings (
-    id TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-    round_num INTEGER NOT NULL,
-    severity TEXT NOT NULL,
-    category TEXT NOT NULL,
-    file_path TEXT,
-    line INTEGER,
-    title TEXT NOT NULL,
-    detail TEXT NOT NULL,
-    evidence_trace TEXT NOT NULL DEFAULT '',
-    spec_clause TEXT,
-    origin_finding_id TEXT,
-    original_severity TEXT,
-    disposition TEXT NOT NULL DEFAULT 'active',
-    disposition_reason TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_findings_run_round ON review_findings(run_id, round_num);
-
-CREATE TABLE IF NOT EXISTS events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_type TEXT NOT NULL,
-    spec_id TEXT,
-    run_id TEXT,
-    message TEXT NOT NULL,
-    payload_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS local_prs (
-    number INTEGER PRIMARY KEY AUTOINCREMENT,
-    spec_id TEXT NOT NULL,
-    branch_name TEXT NOT NULL UNIQUE,
-    target_branch TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    head_sha TEXT NOT NULL,
-    state TEXT NOT NULL,
-    approved INTEGER NOT NULL DEFAULT 0,
-    approver TEXT,
-    checks_status TEXT NOT NULL DEFAULT 'passed',
-    checks_summary TEXT NOT NULL DEFAULT '',
-    merge_sha TEXT,
-    comments_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS local_commit_statuses (
-    sha TEXT NOT NULL,
-    context TEXT NOT NULL,
-    state TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    target_url TEXT,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (sha, context)
-);
-"""
+_V2_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "specs_index": (
+        ("coding_model", "TEXT"),
+        ("coding_effort", "TEXT"),
+        ("review_model", "TEXT"),
+        ("review_effort", "TEXT"),
+    ),
+    "runs": (
+        ("had_human_intervention", "INTEGER NOT NULL DEFAULT 0"),
+        ("lease_expires_at", "TEXT"),
+        ("lease_owner_pid", "INTEGER"),
+    ),
+    "review_findings": (
+        ("delta", "TEXT"),
+        ("previous_severity", "TEXT"),
+    ),
+}
 
 
 class RuntimeStore:
-    """Thread-safe single-writer SQLite WAL runtime store with async SSE event broker."""
+    """Thread-safe transactional SQLite WAL runtime store with async SSE event broker."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = (
             set()
         )
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._configure_connection()
-        self._init_schema()
+        if read_only:
+            uri = f"{self.db_path.expanduser().resolve().as_uri()}?mode=ro"
+            self._conn = sqlite3.connect(
+                uri,
+                uri=True,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._configure_read_only_connection()
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                str(self.db_path),
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._configure_connection()
+            self._migrate_schema()
+
+    def _configure_read_only_connection(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA query_only=ON;")
 
     def _configure_connection(self) -> None:
         with self._lock:
+            # Set busy_timeout FIRST so WAL mode acquisition waits instead of failing busy.
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
 
-    def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.executescript(SCHEMA_SQL)
-            rows = self._conn.execute("PRAGMA table_info(specs_index)").fetchall()
-            existing_cols = {str(row["name"]) for row in rows}
-            if "owner" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN owner TEXT")
-            if "reviewers_json" not in existing_cols:
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Acquire the process lock and run a single `BEGIN IMMEDIATE` transaction."""
+        if self.read_only:
+            raise sqlite3.OperationalError("Cannot execute write transaction on read-only store")
+        with self._lock:
+            is_outer = self._tx_depth == 0
+            if is_outer:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if is_outer and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._tx_depth -= 1
+                if is_outer and self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
+
+    def _ensure_columns(
+        self,
+        table: str,
+        columns: tuple[tuple[str, str], ...],
+    ) -> None:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        existing = {str(row["name"]) for row in rows}
+        for col_name, col_def in columns:
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+    def _schema_version(self) -> int:
+        row = self._conn.execute("PRAGMA user_version;").fetchone()
+        return int(row[0]) if row else 0
+
+    def _migrate_schema(self) -> None:
+        """Apply versioned `PRAGMA user_version` migrations atomically under `BEGIN IMMEDIATE`."""
+        with self._lock:
+            if self._schema_version() >= LATEST_SCHEMA_VERSION:
+                return
+
+        with self._write_tx():
+            version = self._schema_version()
+            if version >= LATEST_SCHEMA_VERSION:
+                return
+
+            if version < 1:
+                for stmt in _V1_DDL_STATEMENTS:
+                    self._conn.execute(stmt)
+                for table, cols in _V1_LEGACY_COLUMNS.items():
+                    self._ensure_columns(table, cols)
                 self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN reviewers_json TEXT NOT NULL DEFAULT '[]'"
+                    "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
                 )
-            if "dispatch_mode" not in existing_cols:
+                self._conn.execute("PRAGMA user_version = 1;")
+                version = 1
+
+            if version < 2:
+                for table, cols in _V2_COLUMNS.items():
+                    self._ensure_columns(table, cols)
                 self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN dispatch_mode TEXT NOT NULL DEFAULT 'any'"
+                    """
+                    CREATE TABLE IF NOT EXISTS run_counters (
+                        name TEXT PRIMARY KEY,
+                        value INTEGER NOT NULL
+                    )
+                    """
                 )
-            if "base_branch" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN base_branch TEXT")
-            if "promote_from" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN promote_from TEXT")
-            if "wait_for_branch_specs" not in existing_cols:
+                existing_run_rows = self._conn.execute("SELECT id FROM runs").fetchall()
+                max_run_num = 0
+                for row in existing_run_rows:
+                    raw_id = str(row["id"])
+                    if raw_id.startswith("run-") and raw_id[4:].isdigit():
+                        max_run_num = max(max_run_num, int(raw_id[4:]))
                 self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN "
-                    "wait_for_branch_specs INTEGER NOT NULL DEFAULT 1"
+                    """
+                    INSERT INTO run_counters (name, value) VALUES ('run', ?)
+                    ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)
+                    """,
+                    (max_run_num,),
                 )
-            if "merge_strategy" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN merge_strategy TEXT")
-            if "integration_review" not in existing_cols:
                 self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN "
-                    "integration_review INTEGER NOT NULL DEFAULT 1"
+                    """
+                    CREATE TABLE IF NOT EXISTS control_intents (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL,
+                        spec_id TEXT NOT NULL,
+                        payload_json TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        error TEXT,
+                        created_at TEXT NOT NULL,
+                        processed_at TEXT
+                    )
+                    """
                 )
-            if "base_sync_strategy" not in existing_cols:
                 self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN "
-                    "base_sync_strategy TEXT NOT NULL DEFAULT 'trial_merge'"
+                    "CREATE INDEX IF NOT EXISTS idx_control_intents_status "
+                    "ON control_intents(status, id)"
                 )
-            if "coding_timeout_sec" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN coding_timeout_sec INTEGER")
-            if "review_timeout_sec" not in existing_cols:
-                self._conn.execute("ALTER TABLE specs_index ADD COLUMN review_timeout_sec INTEGER")
-            if "max_coding_continuations" not in existing_cols:
-                self._conn.execute(
-                    "ALTER TABLE specs_index ADD COLUMN max_coding_continuations INTEGER"
-                )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_specs_index_owner ON specs_index(owner)"
-            )
-            finding_rows = self._conn.execute("PRAGMA table_info(review_findings)").fetchall()
-            existing_finding_cols = {str(row["name"]) for row in finding_rows}
-            if "evidence_trace" not in existing_finding_cols:
-                self._conn.execute(
-                    "ALTER TABLE review_findings ADD COLUMN evidence_trace TEXT NOT NULL DEFAULT ''"
-                )
-            if "spec_clause" not in existing_finding_cols:
-                self._conn.execute("ALTER TABLE review_findings ADD COLUMN spec_clause TEXT")
-            if "origin_finding_id" not in existing_finding_cols:
-                self._conn.execute("ALTER TABLE review_findings ADD COLUMN origin_finding_id TEXT")
-            if "original_severity" not in existing_finding_cols:
-                self._conn.execute("ALTER TABLE review_findings ADD COLUMN original_severity TEXT")
-            if "disposition" not in existing_finding_cols:
-                self._conn.execute(
-                    "ALTER TABLE review_findings ADD COLUMN "
-                    "disposition TEXT NOT NULL DEFAULT 'active'"
-                )
-            if "disposition_reason" not in existing_finding_cols:
-                self._conn.execute(
-                    "ALTER TABLE review_findings ADD COLUMN "
-                    "disposition_reason TEXT NOT NULL DEFAULT ''"
-                )
-            run_rows = self._conn.execute("PRAGMA table_info(runs)").fetchall()
-            existing_run_cols = {str(row["name"]) for row in run_rows}
-            if "stage" not in existing_run_cols:
-                self._conn.execute("ALTER TABLE runs ADD COLUMN stage TEXT NOT NULL DEFAULT 'full'")
-            if "executor_host" not in existing_run_cols:
-                self._conn.execute("ALTER TABLE runs ADD COLUMN executor_host TEXT")
-            if "ade_provider" not in existing_run_cols:
-                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_provider TEXT")
-            if "ade_workspace_ref" not in existing_run_cols:
-                self._conn.execute("ALTER TABLE runs ADD COLUMN ade_workspace_ref TEXT")
-            if "coding_session_ref" not in existing_run_cols:
-                self._conn.execute("ALTER TABLE runs ADD COLUMN coding_session_ref TEXT")
+                self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+
+    def schema_version(self) -> int:
+        """Return current SQLite `PRAGMA user_version`."""
+        with self._lock:
+            return self._schema_version()
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""
@@ -354,7 +420,7 @@ class RuntimeStore:
     def upsert_spec(self, spec: SpecContract) -> None:
         """Insert or update a single `SpecContract` row in `specs_index`."""
         now = utc_now_iso()
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO specs_index (
@@ -365,10 +431,11 @@ class RuntimeStore:
                     allowed_paths_json, authorized_protected_paths_json,
                     verify_cmd, owner, reviewers_json, dispatch_mode,
                     coding_timeout_sec, review_timeout_sec, max_coding_continuations,
+                    coding_model, coding_effort, review_model, review_effort,
                     file_path, archived, body_markdown, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     slug=excluded.slug,
@@ -394,6 +461,10 @@ class RuntimeStore:
                     coding_timeout_sec=excluded.coding_timeout_sec,
                     review_timeout_sec=excluded.review_timeout_sec,
                     max_coding_continuations=excluded.max_coding_continuations,
+                    coding_model=excluded.coding_model,
+                    coding_effort=excluded.coding_effort,
+                    review_model=excluded.review_model,
+                    review_effort=excluded.review_effort,
                     file_path=excluded.file_path,
                     archived=excluded.archived,
                     body_markdown=excluded.body_markdown,
@@ -424,6 +495,10 @@ class RuntimeStore:
                     spec.coding_timeout_sec,
                     spec.review_timeout_sec,
                     spec.max_coding_continuations,
+                    spec.coding_model,
+                    spec.coding_effort.value if spec.coding_effort else None,
+                    spec.review_model,
+                    spec.review_effort.value if spec.review_effort else None,
                     spec.file_path,
                     int(spec.archived),
                     spec.body_markdown,
@@ -435,7 +510,7 @@ class RuntimeStore:
         """Synchronize `specs_index` atomically with filesystem `specs`."""
         now = utc_now_iso()
         keep_ids = [spec.id for spec in specs]
-        with self._lock, self._conn:
+        with self._write_tx():
             if keep_ids:
                 placeholders = ",".join("?" for _ in keep_ids)
                 self._conn.execute(
@@ -456,10 +531,11 @@ class RuntimeStore:
                         allowed_paths_json, authorized_protected_paths_json,
                         verify_cmd, owner, reviewers_json, dispatch_mode,
                         coding_timeout_sec, review_timeout_sec, max_coding_continuations,
+                        coding_model, coding_effort, review_model, review_effort,
                         file_path, archived, body_markdown, updated_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         slug=excluded.slug,
@@ -485,6 +561,10 @@ class RuntimeStore:
                         coding_timeout_sec=excluded.coding_timeout_sec,
                         review_timeout_sec=excluded.review_timeout_sec,
                         max_coding_continuations=excluded.max_coding_continuations,
+                        coding_model=excluded.coding_model,
+                        coding_effort=excluded.coding_effort,
+                        review_model=excluded.review_model,
+                        review_effort=excluded.review_effort,
                         file_path=excluded.file_path,
                         archived=excluded.archived,
                         body_markdown=excluded.body_markdown,
@@ -515,6 +595,10 @@ class RuntimeStore:
                         OR specs_index.review_timeout_sec IS NOT excluded.review_timeout_sec
                         OR specs_index.max_coding_continuations
                             IS NOT excluded.max_coding_continuations
+                        OR specs_index.coding_model IS NOT excluded.coding_model
+                        OR specs_index.coding_effort IS NOT excluded.coding_effort
+                        OR specs_index.review_model IS NOT excluded.review_model
+                        OR specs_index.review_effort IS NOT excluded.review_effort
                         OR specs_index.file_path IS NOT excluded.file_path
                         OR specs_index.archived IS NOT excluded.archived
                         OR specs_index.body_markdown IS NOT excluded.body_markdown
@@ -544,6 +628,10 @@ class RuntimeStore:
                         spec.coding_timeout_sec,
                         spec.review_timeout_sec,
                         spec.max_coding_continuations,
+                        spec.coding_model,
+                        spec.coding_effort.value if spec.coding_effort else None,
+                        spec.review_model,
+                        spec.review_effort.value if spec.review_effort else None,
                         spec.file_path,
                         int(spec.archived),
                         spec.body_markdown,
@@ -553,7 +641,10 @@ class RuntimeStore:
 
     @staticmethod
     def _row_to_spec(row: sqlite3.Row) -> SpecContract:
+        keys = set(row.keys())
         raw_strategy = row["merge_strategy"]
+        raw_coding_effort = row["coding_effort"] if "coding_effort" in keys else None
+        raw_review_effort = row["review_effort"] if "review_effort" in keys else None
         return SpecContract(
             id=row["id"],
             slug=row["slug"],
@@ -581,6 +672,10 @@ class RuntimeStore:
             coding_timeout_sec=row["coding_timeout_sec"],
             review_timeout_sec=row["review_timeout_sec"],
             max_coding_continuations=row["max_coding_continuations"],
+            coding_model=row["coding_model"] if "coding_model" in keys else None,
+            coding_effort=ReasoningEffort(raw_coding_effort) if raw_coding_effort else None,
+            review_model=row["review_model"] if "review_model" in keys else None,
+            review_effort=ReasoningEffort(raw_review_effort) if raw_review_effort else None,
             file_path=row["file_path"],
             archived=bool(row["archived"]),
             body_markdown=row["body_markdown"],
@@ -602,22 +697,41 @@ class RuntimeStore:
         return self._row_to_spec(row) if row else None
 
     # ------------------------------------------------------------------
-    # Runs, Timeline Steps & Review Findings
+    # Runs, Leases, Timeline Steps & Review Findings
     # ------------------------------------------------------------------
 
     def next_run_id(self) -> str:
-        """Generate the next sequential human-readable run identifier (`run-001`, ...)."""
+        """Preview the next sequential human-readable run identifier (`run-001`, ...) in O(1)."""
         with self._lock:
-            rows = self._conn.execute("SELECT id FROM runs").fetchall()
-        max_num = 0
-        for row in rows:
-            raw_id = str(row["id"])
-            if raw_id.startswith("run-") and raw_id[4:].isdigit():
-                max_num = max(max_num, int(raw_id[4:]))
-        return f"run-{max_num + 1:03d}"
+            row = self._conn.execute("SELECT value FROM run_counters WHERE name = 'run'").fetchone()
+        current = int(row["value"]) if row else 0
+        return f"run-{current + 1:03d}"
+
+    def _allocate_run_id_in_tx(self) -> str:
+        """Atomically increment and return the next `run-NNN` identifier in O(1)."""
+        row = self._conn.execute(
+            """
+            INSERT INTO run_counters (name, value) VALUES ('run', 1)
+            ON CONFLICT(name) DO UPDATE SET value = value + 1
+            RETURNING value
+            """
+        ).fetchone()
+        assert row is not None
+        return f"run-{int(row['value']):03d}"
+
+    def _sync_counter_for_run_id_in_tx(self, run_id: str) -> None:
+        if run_id.startswith("run-") and run_id[4:].isdigit():
+            num = int(run_id[4:])
+            self._conn.execute(
+                """
+                INSERT INTO run_counters (name, value) VALUES ('run', ?)
+                ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)
+                """,
+                (num,),
+            )
 
     def _insert_run_row(self, run: RunRecord) -> None:
-        """Insert a `RunRecord` row into `runs` within an active lock/transaction."""
+        """Insert a `RunRecord` row into `runs` within an active write transaction."""
         self._conn.execute(
             """
             INSERT INTO runs (
@@ -629,10 +743,11 @@ class RuntimeStore:
                 executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
                 lessons_used_json, changed_files_json,
                 coding_ms, review_ms, autofix_ms, verify_ms,
+                had_human_intervention, lease_expires_at, lease_owner_pid,
                 started_at, updated_at, finished_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -664,15 +779,19 @@ class RuntimeStore:
                 run.review_ms,
                 run.autofix_ms,
                 run.verify_ms,
+                int(run.had_human_intervention),
+                run.lease_expires_at,
+                run.lease_owner_pid,
                 run.started_at,
                 run.updated_at,
                 run.finished_at,
             ),
         )
+        self._sync_counter_for_run_id_in_tx(run.id)
 
     def create_run(self, run: RunRecord) -> RunRecord:
         """Insert a new `RunRecord` row into `runs`."""
-        with self._lock, self._conn:
+        with self._write_tx():
             self._insert_run_row(run)
         return run
 
@@ -687,66 +806,131 @@ class RuntimeStore:
         lessons_used: list[str] | None = None,
         stage: RunStage = RunStage.FULL,
         executor_host: str | None = None,
+        lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
+        lease_owner_pid: int | None = None,
+        allow_resumable_needs_human: bool = False,
+        resumable_gates: frozenset[NeedsHumanGate] | set[NeedsHumanGate] | None = None,
     ) -> RunRecord | None:
-        """Atomically claim `spec_id`, allocate `run-NNN`, and insert the new `RunRecord`.
+        """Atomically claim `spec_id`, allocate `run-NNN` in O(1), and insert a new `RunRecord`.
 
-        Returns `None` if the latest run for `spec_id` is currently transient (active) or
-        paused at `RunPhase.NEEDS_HUMAN`. Uses an explicit `BEGIN IMMEDIATE` transaction
-        so concurrent dispatchers can never collide on `run-NNN` IDs or double-dispatch.
+        - Blocks re-claiming `RunPhase.MERGED`.
+        - Blocks live transient runs whose lease has not expired.
+        - Reclaims stale transient runs whose `lease_expires_at < now` (marking them `ABORTED`).
+        - Allows claiming over `RunPhase.HANDED_OFF` and `RunPhase.ABORTED`.
+        - Allows claiming over `RunPhase.NEEDS_HUMAN` only when `allow_resumable_needs_human=True`
+          (optionally constrained to `resumable_gates`).
+        - Records `lease_expires_at` and `lease_owner_pid` under `BEGIN IMMEDIATE`.
         """
         normalized_spec_id = spec_id.strip().upper()
-        with self._lock:
-            started_tx = False
-            if not self._conn.in_transaction:
-                self._conn.execute("BEGIN IMMEDIATE")
-                started_tx = True
-            try:
-                latest_row = self._conn.execute(
-                    "SELECT phase FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",
-                    (normalized_spec_id,),
-                ).fetchone()
-                if latest_row is not None:
-                    latest_phase = RunPhase(latest_row["phase"])
-                    if latest_phase.is_transient or latest_phase == RunPhase.NEEDS_HUMAN:
-                        if started_tx and self._conn.in_transaction:
-                            self._conn.rollback()
+        now_dt = datetime.now(UTC)
+        now = _format_utc_iso(now_dt)
+        owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
+        lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
+
+        with self._write_tx():
+            latest_row = self._conn.execute(
+                """
+                SELECT id, phase, needs_human_gate, lease_expires_at
+                FROM runs
+                WHERE spec_id = ?
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (normalized_spec_id,),
+            ).fetchone()
+
+            if latest_row is not None:
+                latest_phase = RunPhase(latest_row["phase"])
+                if latest_phase == RunPhase.MERGED:
+                    return None
+
+                if latest_phase.is_transient:
+                    raw_expiry = latest_row["lease_expires_at"]
+                    expiry_dt = parse_iso_utc(raw_expiry)
+                    if expiry_dt is None or expiry_dt >= now_dt:
                         return None
+                    # Lease expired: reclaim by aborting the stale run atomically.
+                    self._conn.execute(
+                        """
+                        UPDATE runs
+                        SET phase = ?, status_reason = ?, updated_at = ?, finished_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            RunPhase.ABORTED.value,
+                            "Run lease expired before completion; reclaimed.",
+                            now,
+                            now,
+                            latest_row["id"],
+                        ),
+                    )
+                elif latest_phase == RunPhase.NEEDS_HUMAN:
+                    if not allow_resumable_needs_human and resumable_gates is None:
+                        return None
+                    if resumable_gates is not None:
+                        raw_gate = latest_row["needs_human_gate"]
+                        latest_gate = NeedsHumanGate(raw_gate) if raw_gate else None
+                        if latest_gate not in resumable_gates:
+                            return None
 
-                rows = self._conn.execute("SELECT id FROM runs").fetchall()
-                max_num = 0
-                for row in rows:
-                    raw_id = str(row["id"])
-                    if raw_id.startswith("run-") and raw_id[4:].isdigit():
-                        max_num = max(max_num, int(raw_id[4:]))
-                run_id = f"run-{max_num + 1:03d}"
+            run_id = self._allocate_run_id_in_tx()
+            run = RunRecord(
+                id=run_id,
+                spec_id=normalized_spec_id,
+                phase=phase,
+                stage=stage,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                max_autofix_rounds=max_autofix_rounds,
+                executor_host=executor_host,
+                lessons_used=list(lessons_used or []),
+                lease_expires_at=lease_expires_at,
+                lease_owner_pid=owner_pid,
+                started_at=now,
+                updated_at=now,
+            )
+            self._insert_run_row(run)
+            return run
 
-                now = utc_now_iso()
-                run = RunRecord(
-                    id=run_id,
-                    spec_id=normalized_spec_id,
-                    phase=phase,
-                    stage=stage,
-                    branch_name=branch_name,
-                    target_branch=target_branch,
-                    max_autofix_rounds=max_autofix_rounds,
-                    executor_host=executor_host,
-                    lessons_used=list(lessons_used or []),
-                    started_at=now,
-                    updated_at=now,
-                )
-                self._insert_run_row(run)
-                if started_tx:
-                    self._conn.commit()
-                return run
-            except Exception:
-                if started_tx and self._conn.in_transaction:
-                    self._conn.rollback()
-                raise
+    def renew_run_lease(
+        self,
+        run_id: str,
+        ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
+        *,
+        owner_pid: int | None = None,
+    ) -> RunRecord | None:
+        """Extend the lease on an active transient run under `BEGIN IMMEDIATE`."""
+        now_dt = datetime.now(UTC)
+        now = _format_utc_iso(now_dt)
+        new_expiry = _format_utc_iso(now_dt + timedelta(seconds=float(ttl_sec)))
+        resolved_pid = os.getpid() if owner_pid is None else owner_pid
+        with self._write_tx():
+            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                return None
+            current = self._row_to_run(row)
+            if not current.phase.is_transient:
+                return None
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET lease_expires_at = ?, lease_owner_pid = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_expiry, resolved_pid, now, run_id),
+            )
+            return current.model_copy(
+                update={
+                    "lease_expires_at": new_expiry,
+                    "lease_owner_pid": resolved_pid,
+                    "updated_at": now,
+                }
+            )
 
     def update_run(self, run: RunRecord) -> RunRecord:
         """Persist updates to an existing `RunRecord`."""
         updated = run.model_copy(update={"updated_at": utc_now_iso()})
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 UPDATE runs SET
@@ -776,6 +960,9 @@ class RuntimeStore:
                     review_ms=?,
                     autofix_ms=?,
                     verify_ms=?,
+                    had_human_intervention=?,
+                    lease_expires_at=?,
+                    lease_owner_pid=?,
                     updated_at=?,
                     finished_at=?
                 WHERE id=?
@@ -807,6 +994,9 @@ class RuntimeStore:
                     updated.review_ms,
                     updated.autofix_ms,
                     updated.verify_ms,
+                    int(updated.had_human_intervention),
+                    updated.lease_expires_at,
+                    updated.lease_owner_pid,
                     updated.updated_at,
                     updated.finished_at,
                     updated.id,
@@ -816,6 +1006,7 @@ class RuntimeStore:
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> RunRecord:
+        keys = set(row.keys())
         gate_raw = row["needs_human_gate"]
         stage_raw = row["stage"]
         return RunRecord(
@@ -847,6 +1038,11 @@ class RuntimeStore:
             review_ms=int(row["review_ms"]),
             autofix_ms=int(row["autofix_ms"]),
             verify_ms=int(row["verify_ms"]),
+            had_human_intervention=(
+                bool(row["had_human_intervention"]) if "had_human_intervention" in keys else False
+            ),
+            lease_expires_at=row["lease_expires_at"] if "lease_expires_at" in keys else None,
+            lease_owner_pid=row["lease_owner_pid"] if "lease_owner_pid" in keys else None,
             started_at=row["started_at"],
             updated_at=row["updated_at"],
             finished_at=row["finished_at"],
@@ -894,8 +1090,8 @@ class RuntimeStore:
         return runs[0] if runs else None
 
     def add_step(self, step: TimelineStep) -> TimelineStep:
-        """Append an ordered timeline step to `run_id`."""
-        with self._lock, self._conn:
+        """Append an ordered timeline step to `run_id` atomically under `BEGIN IMMEDIATE`."""
+        with self._write_tx():
             seq_row = self._conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM timeline_steps WHERE run_id = ?",
                 (step.run_id,),
@@ -929,7 +1125,7 @@ class RuntimeStore:
 
     def update_step(self, step: TimelineStep) -> TimelineStep:
         """Update status, timing, and excerpts of an existing timeline step."""
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 UPDATE timeline_steps SET
@@ -985,15 +1181,16 @@ class RuntimeStore:
         """Persist a batch of `ReviewFinding` rows."""
         if not findings:
             return
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.executemany(
                 """
                 INSERT OR REPLACE INTO review_findings (
                     id, run_id, round_num, severity, category,
                     file_path, line, title, detail,
                     evidence_trace, spec_clause, origin_finding_id,
-                    original_severity, disposition, disposition_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_severity, disposition, disposition_reason,
+                    delta, previous_severity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -1012,6 +1209,8 @@ class RuntimeStore:
                         item.original_severity.value if item.original_severity else None,
                         item.disposition.value,
                         item.disposition_reason,
+                        item.delta.value if item.delta else None,
+                        item.previous_severity.value if item.previous_severity else None,
                     )
                     for item in findings
                 ],
@@ -1019,12 +1218,15 @@ class RuntimeStore:
 
     @staticmethod
     def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
+        keys = set(row.keys())
         raw_orig_severity = row["original_severity"]
         raw_disposition = row["disposition"]
         if raw_disposition in FindingDisposition._value2member_map_:
             disposition = FindingDisposition(raw_disposition)
         else:
             disposition = FindingDisposition.ACTIVE
+        raw_delta = row["delta"] if "delta" in keys else None
+        raw_prev_sev = row["previous_severity"] if "previous_severity" in keys else None
         return ReviewFinding(
             id=row["id"],
             run_id=row["run_id"],
@@ -1041,6 +1243,12 @@ class RuntimeStore:
             original_severity=(FindingSeverity(raw_orig_severity) if raw_orig_severity else None),
             disposition=disposition,
             disposition_reason=row["disposition_reason"] or "",
+            delta=(
+                FindingDelta(raw_delta)
+                if isinstance(raw_delta, str) and raw_delta in FindingDelta._value2member_map_
+                else None
+            ),
+            previous_severity=(FindingSeverity(raw_prev_sev) if raw_prev_sev else None),
         )
 
     def list_findings(self, run_id: str, *, round_num: int | None = None) -> list[ReviewFinding]:
@@ -1080,27 +1288,124 @@ class RuntimeStore:
         )
 
     # ------------------------------------------------------------------
-    # Enriched SpecView Projection
+    # Control Intents (CLI -> Daemon Safe Mutation Queue)
     # ------------------------------------------------------------------
 
-    def build_spec_views(
+    @staticmethod
+    def _row_to_intent(row: sqlite3.Row) -> ControlIntent:
+        return ControlIntent(
+            id=int(row["id"]),
+            kind=ControlIntentKind(row["kind"]),
+            spec_id=str(row["spec_id"]),
+            payload=json.loads(row["payload_json"] or "{}"),
+            status=ControlIntentStatus(row["status"]),
+            error=row["error"],
+            created_at=str(row["created_at"]),
+            processed_at=row["processed_at"],
+        )
+
+    def enqueue_intent(
         self,
-        specs: list[SpecContract],
         *,
-        cli_project_flag: str = "",
-        default_branch: str | None = None,
-        handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
-        include_body: bool = True,
-    ) -> list[SpecView]:
-        """Join `specs` with dependency edges, local runs, and remote `fc/state` envelopes."""
-        if not specs:
+        kind: ControlIntentKind,
+        spec_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> ControlIntent:
+        """Persist a new `PENDING` control intent under `BEGIN IMMEDIATE`."""
+        normalized_spec_id = spec_id.strip().upper()
+        if not normalized_spec_id:
+            raise ValueError("spec_id cannot be empty")
+        clean_payload = dict(payload or {})
+        created_at = utc_now_iso()
+        with self._write_tx():
+            cursor = self._conn.execute(
+                """
+                INSERT INTO control_intents (
+                    kind, spec_id, payload_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    kind.value,
+                    normalized_spec_id,
+                    json.dumps(clean_payload),
+                    ControlIntentStatus.PENDING.value,
+                    created_at,
+                ),
+            )
+            intent_id = int(cursor.lastrowid or 0)
+        return ControlIntent(
+            id=intent_id,
+            kind=kind,
+            spec_id=normalized_spec_id,
+            payload=clean_payload,
+            status=ControlIntentStatus.PENDING,
+            error=None,
+            created_at=created_at,
+            processed_at=None,
+        )
+
+    def list_pending_intents(self, *, limit: int = 100) -> list[ControlIntent]:
+        """List pending control intents in FIFO insertion order."""
+        if limit <= 0:
             return []
+        if self.read_only:
+            with self._lock:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM control_intents
+                    WHERE status = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (ControlIntentStatus.PENDING.value, int(limit)),
+                ).fetchall()
+            return [self._row_to_intent(row) for row in rows]
+        with self._write_tx():
+            rows = self._conn.execute(
+                """
+                SELECT * FROM control_intents
+                WHERE status = ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (ControlIntentStatus.PENDING.value, int(limit)),
+            ).fetchall()
+        return [self._row_to_intent(row) for row in rows]
 
-        envelope_map: dict[str, HandoffEnvelope] = {}
-        if handoff_envelopes:
-            for key, env in handoff_envelopes.items():
-                envelope_map[key.strip().upper()] = env
+    def complete_intent(
+        self,
+        intent_id: int,
+        *,
+        status: ControlIntentStatus = ControlIntentStatus.APPLIED,
+        error: str | None = None,
+    ) -> ControlIntent | None:
+        """Mark a control intent as `APPLIED` or `FAILED` under `BEGIN IMMEDIATE`."""
+        if status not in {ControlIntentStatus.APPLIED, ControlIntentStatus.FAILED}:
+            raise ValueError(f"Terminal intent status must be applied or failed, got {status!r}")
+        processed_at = utc_now_iso()
+        with self._write_tx():
+            self._conn.execute(
+                """
+                UPDATE control_intents
+                SET status = ?, error = ?, processed_at = ?
+                WHERE id = ?
+                """,
+                (status.value, error, processed_at, intent_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM control_intents WHERE id = ?",
+                (intent_id,),
+            ).fetchone()
+        return self._row_to_intent(row) if row else None
 
+    # ------------------------------------------------------------------
+    # Projection Query Support & Compatibility Shim
+    # ------------------------------------------------------------------
+
+    def fetch_spec_projection_inputs(
+        self,
+    ) -> tuple[dict[str, RunRecord], dict[str, int], dict[str, str]]:
+        """Fetch latest runs, run counts, and spec timestamps in two batch SQL queries."""
         latest_runs_by_spec: dict[str, RunRecord] = {}
         run_counts_by_spec: dict[str, int] = {}
         spec_updated_by_id: dict[str, str] = {}
@@ -1128,244 +1433,29 @@ class RuntimeStore:
             run_counts_by_spec[spec_key] = int(row["runs_count"])
         for ts_row in spec_ts_rows:
             spec_updated_by_id[str(ts_row["id"]).strip().upper()] = str(ts_row["updated_at"])
+        return latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id
 
-        by_id = {spec.id: spec for spec in specs}
-        dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
-        promos_by_source: dict[str, list[SpecContract]] = {}
-        members_by_branch: dict[str, list[SpecContract]] = {}
-        for spec in specs:
-            for dep_id in spec.depends_on:
-                if dep_id in dependents_map:
-                    dependents_map[dep_id].append(spec.id)
-            if spec.status != SpecStatus.CLOSED:
-                members_by_branch.setdefault(spec.target_branch, []).append(spec)
-                if spec.is_promotion and spec.promote_from is not None:
-                    promos_by_source.setdefault(spec.promote_from, []).append(spec)
-
-        def _match_promotion(item: SpecContract) -> SpecContract | None:
-            candidates = [
-                promo
-                for promo in promos_by_source.get(item.target_branch, [])
-                if promo.id != item.id
-            ]
-            if not candidates:
-                return None
-            if len(candidates) == 1:
-                return candidates[0]
-
-            active_candidates = [
-                promo
-                for promo in candidates
-                if not promo.archived and promo.status != SpecStatus.MERGED
-            ]
-            merged_candidates = [promo for promo in candidates if promo.status == SpecStatus.MERGED]
-            if item.status == SpecStatus.MERGED:
-                for promo in merged_candidates:
-                    if item.id in promo.depends_on:
-                        return promo
-                for promo in active_candidates:
-                    if item.id in promo.depends_on:
-                        return promo
-                if active_candidates:
-                    return active_candidates[-1]
-                if merged_candidates:
-                    return merged_candidates[-1]
-            else:
-                for promo in active_candidates:
-                    if item.id in promo.depends_on:
-                        return promo
-                if active_candidates:
-                    return active_candidates[-1]
-            return candidates[-1]
-
-        def _has_landed_on_default(item: SpecContract, visited: set[str] | None = None) -> bool:
-            if item.status != SpecStatus.MERGED:
-                return False
-            if default_branch is not None and item.target_branch == default_branch:
-                return True
-            seen = set(visited) if visited is not None else set()
-            if item.id in seen:
-                return False
-            seen.add(item.id)
-            promo = _match_promotion(item)
-            if promo is None or promo.status != SpecStatus.MERGED:
-                return False
-            if default_branch is None:
-                return True
-            return _has_landed_on_default(promo, seen)
-
-        views: list[SpecView] = []
-        for spec in specs:
-            spec_key = spec.id.strip().upper()
-            latest_run = latest_runs_by_spec.get(spec_key)
-            runs_count = run_counts_by_spec.get(spec_key, 0)
-            unmet = [
-                dep_id
-                for dep_id in spec.depends_on
-                if dep_id not in by_id or by_id[dep_id].status != SpecStatus.MERGED
-            ]
-
-            branch_member_ids: list[str] = []
-            branch_merged_count = 0
-            branch_total_count = 0
-            pending_branch_specs: list[str] = []
-            if spec.is_promotion and spec.promote_from is not None:
-                members = sorted(
-                    (
-                        member
-                        for member in members_by_branch.get(spec.promote_from, [])
-                        if member.id != spec.id
-                    ),
-                    key=lambda member: member.id,
-                )
-                branch_member_ids = [member.id for member in members]
-                branch_total_count = len(members)
-                branch_merged_count = sum(
-                    1 for member in members if member.status == SpecStatus.MERGED
-                )
-                pending_branch_specs = [
-                    member.id for member in members if member.status != SpecStatus.MERGED
-                ]
-                if spec.wait_for_branch_specs:
-                    for pending_id in pending_branch_specs:
-                        if pending_id not in unmet:
-                            unmet.append(pending_id)
-
-            matching_promo = _match_promotion(spec)
-            promotion_spec_id = matching_promo.id if matching_promo is not None else None
-            envelope = envelope_map.get(spec.id.upper())
-
-            # Project transient runtime status from SQLite and remote `fc/state` without
-            # mutating `spec.md` on disk
-            use_handoff = False
-            if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
-                effective_status = spec.status
-            else:
-                local_has_projection = latest_run is not None and (
-                    latest_run.phase.is_transient or latest_run.phase == RunPhase.NEEDS_HUMAN
-                )
-                if envelope is not None:
-                    if not local_has_projection:
-                        use_handoff = True
-                    else:
-                        assert latest_run is not None
-                        run_dt = _parse_iso_utc(latest_run.updated_at)
-                        env_dt = _parse_iso_utc(envelope.updated_at)
-                        if run_dt is not None and env_dt is not None:
-                            use_handoff = env_dt > run_dt
-                        else:
-                            use_handoff = envelope.updated_at > latest_run.updated_at
-
-                if use_handoff and envelope is not None:
-                    if envelope.state in _ACTIVE_HANDOFF_STATES:
-                        effective_status = SpecStatus.ACTIVE
-                    elif envelope.state == HandoffState.NEEDS_HUMAN:
-                        effective_status = SpecStatus.NEEDS_HUMAN
-                    else:
-                        effective_status = spec.status
-                elif latest_run is not None and latest_run.phase.is_transient:
-                    effective_status = SpecStatus.ACTIVE
-                elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
-                    effective_status = SpecStatus.NEEDS_HUMAN
-                else:
-                    effective_status = spec.status
-
-            landed_on_default_branch = (
-                effective_status == SpecStatus.MERGED and _has_landed_on_default(spec)
-            )
-
-            active_gate: NeedsHumanGate | None = None
-            gate_reason = ""
-            suggested_cli: str | None = None
-            handoff_stage: HandoffStage | None = None
-            handoff_state: HandoffState | None = None
-            executor_host: str | None = None
-            dispatch_error_excerpt: str | None = None
-            projected_handoff: HandoffEnvelope | None = None
-            pr_number = latest_run.pr_number if latest_run else None
-            pr_url = latest_run.pr_url if latest_run else None
-            autofix_round = latest_run.autofix_round if latest_run else 0
-
-            if use_handoff and envelope is not None:
-                handoff_stage = envelope.stage
-                handoff_state = envelope.state
-                executor_host = envelope.executor_host
-                dispatch_error_excerpt = envelope.error_excerpt or None
-                projected_handoff = envelope
-                pr_number = envelope.pr_number
-                pr_url = envelope.pr_url
-                autofix_round = envelope.dispatch_rounds
-
-            if effective_status == SpecStatus.REVIEW_REQUIRED:
-                active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
-                gate_reason = "Spec contract requires human approval before autonomous dispatch."
-                suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
-            elif effective_status == SpecStatus.NEEDS_HUMAN:
-                if (
-                    use_handoff
-                    and envelope is not None
-                    and envelope.state == HandoffState.NEEDS_HUMAN
-                ):
-                    active_gate = envelope.gate
-                    gate_reason = envelope.reason
-                    if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-                        suggested_cli = f"forgecruise pr approve {spec.id}{cli_project_flag}"
-                    elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
-                        suggested_cli = f"forgecruise spec approve {spec.id}{cli_project_flag}"
-                    else:
-                        suggested_cli = f"forgecruise run retry {spec.id}{cli_project_flag}"
-                elif latest_run is not None:
-                    active_gate = latest_run.needs_human_gate
-                    gate_reason = latest_run.status_reason
-                    suggested_cli = latest_run.suggested_cli
-            elif effective_status == SpecStatus.DRAFT:
-                suggested_cli = f"forgecruise spec ready {spec.id}{cli_project_flag}"
-            elif effective_status == SpecStatus.READY and not unmet:
-                suggested_cli = f"forgecruise run once --spec {spec.id}{cli_project_flag}"
-
-            effective_updated_at = spec_updated_by_id.get(spec_key)
-            if latest_run is not None:
-                effective_updated_at = _pick_newer_iso(effective_updated_at, latest_run.updated_at)
-            if use_handoff and envelope is not None:
-                effective_updated_at = _pick_newer_iso(effective_updated_at, envelope.updated_at)
-
-            base_payload = spec.model_dump()
-            base_payload["status"] = effective_status
-            if not include_body:
-                base_payload["body_markdown"] = ""
-            views.append(
-                SpecView(
-                    **base_payload,
-                    dependents=sorted(dependents_map.get(spec.id, [])),
-                    unmet_dependencies=unmet,
-                    active_gate=active_gate,
-                    gate_reason=gate_reason,
-                    suggested_cli=suggested_cli,
-                    latest_run_id=latest_run.id if latest_run else None,
-                    latest_run_phase=latest_run.phase if latest_run else None,
-                    autofix_round=autofix_round,
-                    pr_number=pr_number,
-                    pr_url=pr_url,
-                    updated_at=effective_updated_at,
-                    runs_count=runs_count,
-                    latest_run_started_at=latest_run.started_at if latest_run else None,
-                    branch_member_ids=branch_member_ids,
-                    branch_merged_count=branch_merged_count,
-                    branch_total_count=branch_total_count,
-                    pending_branch_specs=pending_branch_specs,
-                    promotion_spec_id=promotion_spec_id,
-                    landed_on_default_branch=landed_on_default_branch,
-                    handoff_stage=handoff_stage,
-                    handoff_state=handoff_state,
-                    executor_host=executor_host,
-                    dispatch_error_excerpt=dispatch_error_excerpt,
-                    handoff=projected_handoff,
-                )
-            )
-        return views
+    def build_spec_views(
+        self,
+        specs: list[SpecContract],
+        *,
+        cli_project_flag: str = "",
+        default_branch: str | None = None,
+        handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
+        include_body: bool = True,
+    ) -> list[SpecView]:
+        """Thin forwarding shim to `forgecruise.projections.build_spec_views`."""
+        return _project_build_spec_views(
+            self,
+            specs,
+            cli_project_flag=cli_project_flag,
+            default_branch=default_branch,
+            handoff_envelopes=handoff_envelopes,
+            include_body=include_body,
+        )
 
     # ------------------------------------------------------------------
-    # Event Ledger & Async SSE Pub/Sub Broker
+    # Event Ledger & Bounded Async SSE Pub/Sub Broker
     # ------------------------------------------------------------------
 
     def append_event(
@@ -1377,10 +1467,10 @@ class RuntimeStore:
         run_id: str | None = None,
         payload: dict[str, Any] | None = None,
     ) -> RuntimeEvent:
-        """Persist an event to SQLite and broadcast it to all live async SSE subscribers."""
+        """Persist an event to SQLite and broadcast it to all live bounded SSE subscribers."""
         created_at = utc_now_iso()
         clean_payload = payload or {}
-        with self._lock, self._conn:
+        with self._write_tx():
             cursor = self._conn.execute(
                 """
                 INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
@@ -1408,9 +1498,20 @@ class RuntimeStore:
             created_at=created_at,
         )
 
+        dead_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
         for loop, queue in subscribers_snapshot:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(queue.put_nowait, event)
+            if loop.is_closed():
+                dead_subscribers.append((loop, queue))
+                continue
+            try:
+                loop.call_soon_threadsafe(_enqueue_bounded, queue, event)
+            except RuntimeError:
+                dead_subscribers.append((loop, queue))
+
+        if dead_subscribers:
+            with self._lock:
+                for entry in dead_subscribers:
+                    self._subscribers.discard(entry)
 
         return event
 
@@ -1446,10 +1547,12 @@ class RuntimeStore:
         return int(row["max_id"]) if row else 0
 
     @asynccontextmanager
-    async def subscribe(self) -> AsyncIterator[asyncio.Queue[RuntimeEvent]]:
-        """Register an async queue receiving live `RuntimeEvent` broadcasts."""
+    async def subscribe(
+        self, *, maxsize: int = SSE_QUEUE_MAXSIZE
+    ) -> AsyncIterator[asyncio.Queue[RuntimeEvent]]:
+        """Register a bounded async queue (`maxsize=256`) for live `RuntimeEvent` broadcasts."""
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue()
+        queue: asyncio.Queue[RuntimeEvent] = asyncio.Queue(maxsize=maxsize)
         entry = (loop, queue)
         with self._lock:
             self._subscribers.add(entry)
@@ -1458,279 +1561,3 @@ class RuntimeStore:
         finally:
             with self._lock:
                 self._subscribers.discard(entry)
-
-    # ------------------------------------------------------------------
-    # Local Pull Request Metadata Persistence (for `LocalGitAdapter`)
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _row_to_pr(row: sqlite3.Row) -> PullRequestInfo:
-        number = int(row["number"])
-        return PullRequestInfo(
-            number=number,
-            url=f"local://pr/{number}",
-            branch_name=row["branch_name"],
-            target_branch=row["target_branch"],
-            head_sha=row["head_sha"],
-            state=PullRequestState(row["state"]),
-            approved=bool(row["approved"]),
-            checks_status=CheckStatus(row["checks_status"]),
-            checks_summary=row["checks_summary"],
-            mergeable=True,
-        )
-
-    def upsert_local_pr(
-        self,
-        *,
-        spec_id: str,
-        branch_name: str,
-        target_branch: str,
-        title: str,
-        body: str,
-        head_sha: str,
-    ) -> PullRequestInfo:
-        """Create or update an offline simulated Pull Request record."""
-        now = utc_now_iso()
-        with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT * FROM local_prs WHERE branch_name = ?",
-                (branch_name,),
-            ).fetchone()
-            if existing is None:
-                self._conn.execute(
-                    """
-                    INSERT INTO local_prs (
-                        spec_id, branch_name, target_branch, title, body,
-                        head_sha, state, approved, checks_status, checks_summary,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'passed', 'Local checks clean', ?, ?)
-                    """,
-                    (
-                        spec_id,
-                        branch_name,
-                        target_branch,
-                        title,
-                        body,
-                        head_sha,
-                        PullRequestState.OPEN.value,
-                        now,
-                        now,
-                    ),
-                )
-            else:
-                reopening_for_new_cycle = (
-                    existing["state"] != PullRequestState.OPEN.value
-                    or existing["spec_id"] != spec_id
-                )
-                if reopening_for_new_cycle:
-                    self._conn.execute(
-                        """
-                        UPDATE local_prs SET
-                            spec_id=?,
-                            target_branch=?,
-                            title=?,
-                            body=?,
-                            head_sha=?,
-                            state=?,
-                            approved=0,
-                            approver=NULL,
-                            merge_sha=NULL,
-                            comments_json='[]',
-                            updated_at=?
-                        WHERE branch_name=?
-                        """,
-                        (
-                            spec_id,
-                            target_branch,
-                            title,
-                            body,
-                            head_sha,
-                            PullRequestState.OPEN.value,
-                            now,
-                            branch_name,
-                        ),
-                    )
-                else:
-                    # Reset approval if a new commit was pushed to the PR branch
-                    keep_approved = (
-                        int(existing["approved"]) if existing["head_sha"] == head_sha else 0
-                    )
-                    self._conn.execute(
-                        """
-                        UPDATE local_prs SET
-                            target_branch=?,
-                            title=?,
-                            body=?,
-                            head_sha=?,
-                            state=?,
-                            approved=?,
-                            updated_at=?
-                        WHERE branch_name=?
-                        """,
-                        (
-                            target_branch,
-                            title,
-                            body,
-                            head_sha,
-                            PullRequestState.OPEN.value,
-                            keep_approved,
-                            now,
-                            branch_name,
-                        ),
-                    )
-            row = self._conn.execute(
-                "SELECT * FROM local_prs WHERE branch_name = ?",
-                (branch_name,),
-            ).fetchone()
-        assert row is not None
-        return self._row_to_pr(row)
-
-    def get_local_pr(
-        self, *, branch_name: str | None = None, pr_number: int | None = None
-    ) -> PullRequestInfo | None:
-        """Fetch an offline Pull Request by `pr_number` or `branch_name`."""
-        with self._lock:
-            if pr_number is not None:
-                row = self._conn.execute(
-                    "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
-                ).fetchone()
-            elif branch_name is not None:
-                row = self._conn.execute(
-                    "SELECT * FROM local_prs WHERE branch_name = ?", (branch_name,)
-                ).fetchone()
-            else:
-                row = None
-        return self._row_to_pr(row) if row else None
-
-    def append_local_pr_comment(self, *, pr_number: int, body: str) -> None:
-        """Record a review/verification comment on an offline Pull Request."""
-        now = utc_now_iso()
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT comments_json FROM local_prs WHERE number = ?", (pr_number,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Local PR #{pr_number} not found")
-            comments: list[dict[str, str]] = json.loads(row["comments_json"])
-            comments.append({"body": body, "created_at": now})
-            self._conn.execute(
-                "UPDATE local_prs SET comments_json=?, updated_at=? WHERE number=?",
-                (json.dumps(comments), now, pr_number),
-            )
-
-    def list_local_pr_comments(self, *, pr_number: int) -> list[dict[str, str]]:
-        """List comments recorded on an offline Pull Request."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT comments_json FROM local_prs WHERE number = ?", (pr_number,)
-            ).fetchone()
-        if row is None:
-            return []
-        result: list[dict[str, str]] = json.loads(row["comments_json"])
-        return result
-
-    def set_local_pr_approved(
-        self, *, pr_number: int, approver: str = "engineer"
-    ) -> PullRequestInfo:
-        """Mark an offline Pull Request as approved by a human reviewer."""
-        now = utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE local_prs SET approved=1, approver=?, updated_at=? WHERE number=?",
-                (approver, now, pr_number),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
-            ).fetchone()
-        if row is None:
-            raise KeyError(f"Local PR #{pr_number} not found")
-        return self._row_to_pr(row)
-
-    def set_local_pr_merged(self, *, pr_number: int, merge_sha: str) -> PullRequestInfo:
-        """Mark an offline Pull Request as merged with `merge_sha`."""
-        now = utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                UPDATE local_prs
-                SET state=?, merge_sha=?, updated_at=?
-                WHERE number=?
-                """,
-                (PullRequestState.MERGED.value, merge_sha, now, pr_number),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM local_prs WHERE number = ?", (pr_number,)
-            ).fetchone()
-        if row is None:
-            raise KeyError(f"Local PR #{pr_number} not found")
-        return self._row_to_pr(row)
-
-    def list_open_local_prs(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
-        """List open offline Pull Requests whose branch starts with `branch_prefix`."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM local_prs WHERE state = ? ORDER BY number ASC",
-                (PullRequestState.OPEN.value,),
-            ).fetchall()
-        prs = [self._row_to_pr(row) for row in rows]
-        if branch_prefix:
-            prs = [pr for pr in prs if pr.branch_name.startswith(branch_prefix)]
-        return prs
-
-    def set_local_commit_status(
-        self,
-        sha: str,
-        state: str,
-        context: str,
-        description: str = "",
-        target_url: str | None = None,
-    ) -> None:
-        """Persist or update a local commit status keyed by `(sha, context)`."""
-        clean_sha = sha.strip()
-        clean_context = context.strip()
-        clean_state = state.strip().lower()
-        if not clean_sha:
-            raise ValueError("Commit SHA cannot be empty")
-        if not clean_context:
-            raise ValueError("Commit status context cannot be empty")
-        if not clean_state:
-            raise ValueError("Commit status state cannot be empty")
-        now = utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO local_commit_statuses (
-                    sha, context, state, description, target_url, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(sha, context) DO UPDATE SET
-                    state=excluded.state,
-                    description=excluded.description,
-                    target_url=excluded.target_url,
-                    updated_at=excluded.updated_at
-                """,
-                (clean_sha, clean_context, clean_state, description, target_url, now),
-            )
-
-    def list_local_commit_statuses(self, sha: str | None = None) -> list[dict[str, Any]]:
-        """List recorded local commit statuses, optionally filtered by commit `sha`."""
-        with self._lock:
-            if sha is not None:
-                rows = self._conn.execute(
-                    "SELECT * FROM local_commit_statuses WHERE sha = ? ORDER BY context ASC",
-                    (sha.strip(),),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM local_commit_statuses ORDER BY sha ASC, context ASC"
-                ).fetchall()
-        return [
-            {
-                "sha": str(row["sha"]),
-                "context": str(row["context"]),
-                "state": str(row["state"]),
-                "description": str(row["description"]),
-                "target_url": row["target_url"],
-                "updated_at": str(row["updated_at"]),
-            }
-            for row in rows
-        ]

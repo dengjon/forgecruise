@@ -32,6 +32,46 @@ def validate_relative_repo_path(raw: str) -> str:
     return cleaned
 
 
+_FORBIDDEN_REFNAME_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+
+
+def validate_git_branch_name(raw: str, *, field_name: str = "branch") -> str:
+    """Validate and strip a Git branch name according to `git check-ref-format` rules."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty")
+    if cleaned.startswith("-"):
+        raise ValueError(f"{field_name} cannot start with '-': {raw!r}")
+    if cleaned == "@":
+        raise ValueError(f"{field_name} cannot be '@': {raw!r}")
+    if cleaned.startswith("/") or cleaned.endswith("/") or "//" in cleaned:
+        raise ValueError(f"{field_name} cannot start/end with '/' or contain '//': {raw!r}")
+    if ".." in cleaned or "@{" in cleaned:
+        raise ValueError(f"{field_name} cannot contain '..' or '@{{': {raw!r}")
+    for ch in cleaned:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _FORBIDDEN_REFNAME_CHARS:
+            raise ValueError(f"{field_name} contains invalid Git refname character: {raw!r}")
+    for segment in cleaned.split("/"):
+        if not segment or segment.startswith(".") or segment.endswith("."):
+            raise ValueError(
+                f"{field_name} has invalid path component {segment!r} in Git refname: {raw!r}"
+            )
+        if segment.endswith(".lock"):
+            raise ValueError(f"{field_name} component cannot end with '.lock': {raw!r}")
+    return cleaned
+
+
+class ReasoningEffort(StrEnum):
+    """Runner-agnostic reasoning effort level for autonomous coding and review stages."""
+
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+
+
 class SpecKind(StrEnum):
     """Semantic classification of a unified Spec contract."""
 
@@ -122,6 +162,7 @@ class RunPhase(StrEnum):
     AUTO_FIXING = "auto_fixing"
     VERIFYING = "verifying"
     MERGING = "merging"
+    HANDED_OFF = "handed_off"
     NEEDS_HUMAN = "needs_human"
     MERGED = "merged"
     ABORTED = "aborted"
@@ -136,6 +177,55 @@ class RunPhase(StrEnum):
             RunPhase.VERIFYING,
             RunPhase.MERGING,
         }
+
+
+class ControlIntentKind(StrEnum):
+    """Supported CLI-to-daemon control mutation intents persisted in SQLite WAL."""
+
+    ABORT = "abort"
+    RETRY = "retry"
+    APPROVE_PR = "approve_pr"
+
+
+class ControlIntentStatus(StrEnum):
+    """Execution status of a persisted `ControlIntent`."""
+
+    PENDING = "pending"
+    APPLIED = "applied"
+    FAILED = "failed"
+
+
+class ControlIntent(BaseModel):
+    """Durable CLI-to-daemon control mutation intent persisted in SQLite WAL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    kind: ControlIntentKind
+    spec_id: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    status: ControlIntentStatus = Field(default=ControlIntentStatus.PENDING)
+    error: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    processed_at: str | None = None
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+
+class FindingDelta(StrEnum):
+    """Backend lifecycle delta classification for a review finding across rounds."""
+
+    NEW = "new"
+    OPEN = "open"
+    RECURRED = "recurred"
+    FIXED = "fixed"
+    ESCALATED = "escalated"
 
 
 class FindingSeverity(StrEnum):
@@ -258,6 +348,10 @@ class SpecFrontmatter(BaseModel):
     coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
+    coding_model: str | None = Field(default=None)
+    coding_effort: ReasoningEffort | None = Field(default=None)
+    review_model: str | None = Field(default=None)
+    review_effort: ReasoningEffort | None = Field(default=None)
 
     @property
     def is_promotion(self) -> bool:
@@ -277,8 +371,14 @@ class SpecFrontmatter(BaseModel):
                 else:
                     raw_kind = copied.get("kind", SpecKind.FEAT)
                     copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
-            if copied.get("reviewers") is None and "reviewers" in copied:
-                copied["reviewers"] = []
+            for list_field in (
+                "depends_on",
+                "allowed_paths",
+                "authorized_protected_paths",
+                "reviewers",
+            ):
+                if list_field in copied and copied[list_field] is None:
+                    copied[list_field] = []
             if copied.get("dispatch_mode") is None and "dispatch_mode" in copied:
                 copied["dispatch_mode"] = DispatchMode.ANY
             if copied.get("wait_for_branch_specs") is None and "wait_for_branch_specs" in copied:
@@ -287,6 +387,11 @@ class SpecFrontmatter(BaseModel):
                 copied["integration_review"] = True
             if copied.get("base_sync_strategy") is None and "base_sync_strategy" in copied:
                 copied["base_sync_strategy"] = BaseSyncStrategy.TRIAL_MERGE
+            for effort_field in ("coding_effort", "review_effort"):
+                raw_eff = copied.get(effort_field)
+                if isinstance(raw_eff, str):
+                    stripped_eff = raw_eff.strip().lower()
+                    copied[effort_field] = stripped_eff or None
             return copied
         return data
 
@@ -300,6 +405,29 @@ class SpecFrontmatter(BaseModel):
                 f"(e.g. 'FEAT-001' or 'FEAT-DS-001'), got {value!r}"
             )
         return cleaned
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Spec title cannot be empty or whitespace")
+        return cleaned
+
+    @field_validator("target_branch")
+    @classmethod
+    def _validate_target_branch(cls, value: str) -> str:
+        return validate_git_branch_name(value, field_name="target_branch")
+
+    @field_validator("base_branch", "promote_from")
+    @classmethod
+    def _validate_optional_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_git_branch_name(cleaned, field_name="branch")
 
     @field_validator("depends_on")
     @classmethod
@@ -320,7 +448,7 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner", "base_branch", "promote_from")
+    @field_validator("verify_cmd", "owner", "coding_model", "review_model")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -399,6 +527,10 @@ class SpecContract(SpecFrontmatter):
             coding_timeout_sec=self.coding_timeout_sec,
             review_timeout_sec=self.review_timeout_sec,
             max_coding_continuations=self.max_coding_continuations,
+            coding_model=self.coding_model,
+            coding_effort=self.coding_effort,
+            review_model=self.review_model,
+            review_effort=self.review_effort,
         )
 
 
@@ -508,6 +640,9 @@ class SpecView(SpecContract):
     executor_host: str | None = None
     dispatch_error_excerpt: str | None = None
     handoff: HandoffEnvelope | None = None
+    is_live: bool = Field(default_factory=lambda: False)
+    needs_you: bool = Field(default_factory=lambda: False)
+    project_default_branch: str | None = None
 
 
 class PathBoundaryCheck(BaseModel):
@@ -565,6 +700,8 @@ class ReviewFinding(BaseModel):
     original_severity: FindingSeverity | None = None
     disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
     disposition_reason: str = Field(default="")
+    delta: FindingDelta | None = None
+    previous_severity: FindingSeverity | None = None
 
 
 class TimelineStep(BaseModel):
@@ -620,9 +757,17 @@ class RunRecord(BaseModel):
     review_ms: int = Field(default=0, ge=0)
     autofix_ms: int = Field(default=0, ge=0)
     verify_ms: int = Field(default=0, ge=0)
+    had_human_intervention: bool = Field(default_factory=lambda: False)
+    lease_expires_at: str | None = None
+    lease_owner_pid: int | None = None
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+
+    @property
+    def is_live(self) -> bool:
+        """Return True when this run is in an active transient execution phase."""
+        return self.phase.is_transient
 
 
 class RunDetail(RunRecord):
@@ -756,6 +901,8 @@ class CodingRequest(BaseModel):
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     continuation_attempt: int = Field(default=0, ge=0)
     continuation_context: str = Field(default="")
+    model: str | None = Field(default=None)
+    effort: ReasoningEffort | None = Field(default=None)
 
 
 class CodingResult(BaseModel):
@@ -813,6 +960,8 @@ class ReviewRequest(BaseModel):
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    model: str | None = Field(default=None)
+    effort: ReasoningEffort | None = Field(default=None)
 
 
 class ReviewResult(BaseModel):
@@ -829,8 +978,11 @@ class ReviewResult(BaseModel):
 
     @property
     def passed(self) -> bool:
-        """Return True when zero Blocker and zero Major findings exist."""
-        return not any(finding.severity.blocks_merge for finding in self.findings)
+        """Return True when zero active Blocker and zero active Major findings exist."""
+        return not any(
+            finding.disposition == FindingDisposition.ACTIVE and finding.severity.blocks_merge
+            for finding in self.findings
+        )
 
 
 class StageLatencyStats(BaseModel):
