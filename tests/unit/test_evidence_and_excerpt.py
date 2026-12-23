@@ -270,3 +270,58 @@ def test_workspace_get_diff_numstat_includes_tracked_and_untracked(tmp_path: Pat
     assert by_path["app.py"].status == "modified"
     assert by_path["extra.py"].additions == 2
     assert by_path["extra.py"].status == "added"
+
+
+def test_render_evidence_brief_markdown_and_pr_body_preserve_risks_and_metadata() -> None:
+    from forgecruise.engine import WorkflowEngine
+    from forgecruise.harness.evidence import render_evidence_brief_markdown
+    from forgecruise.models import PullRequestMetadata, parse_pr_metadata_comment
+
+    spec = _make_spec()
+    run = _make_run()
+    findings = [
+        ReviewFinding(
+            id="f-down",
+            run_id=run.id,
+            round_num=0,
+            severity=FindingSeverity.MINOR,
+            original_severity=FindingSeverity.BLOCKER,
+            category="security",
+            file_path="forgecruise/engine.py",
+            title="Refuted injection risk",
+            detail="Checked",
+            disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            disposition_reason="Parameterized query verified",
+        )
+    ]
+    stats = [
+        FileDiffStat(
+            path="forgecruise/engine.py",
+            additions=18,
+            deletions=4,
+            status="modified",
+            layer="engine",
+        )
+    ]
+    brief = build_evidence_brief(
+        spec=spec,
+        run=run,
+        steps=[],
+        findings=findings,
+        diff_stats=stats,
+        protected_paths=["tests/"],
+    )
+    md = render_evidence_brief_markdown(brief, stats)
+    assert "### Intent & Acceptance Criteria" in md
+    assert "### Control-Plane Verification Truth" in md
+    assert "### Risk & Downgrade Audit" in md
+    assert "downgraded_blocker" in md
+    assert "Refuted injection risk" in md
+    assert "### Changed Files by Layer (1)" in md
+
+    meta = PullRequestMetadata(spec_id=spec.id, spec_sha="abc123")
+    pr_body = WorkflowEngine._render_pr_body(spec, meta, brief=brief, diff_stats=stats)
+    assert "### Risk & Downgrade Audit" in pr_body
+    parsed = parse_pr_metadata_comment(pr_body)
+    assert parsed is not None
+    assert parsed.spec_id == spec.id

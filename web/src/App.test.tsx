@@ -2979,4 +2979,156 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("renders EvidenceBriefCard with non-silenced Risk & Downgrade Audit and layered Changed Files stats", async () => {
+    const briefRun = {
+      ...MOCK_RUNS[1],
+      id: "run-brief-900",
+      spec_id: "FEAT-003",
+      phase: "needs_human",
+      needs_human_gate: "awaiting_pr_approval",
+      changed_files: ["forgecruise/engine.py", "tests/unit/test_security.py"],
+    };
+
+    const briefDetail = {
+      ...briefRun,
+      steps: [
+        {
+          id: "step-p",
+          run_id: "run-brief-900",
+          round_num: 0,
+          kind: "path_check",
+          status: "passed",
+          summary: "Path boundary check clean (2 file(s))",
+          duration_ms: 42,
+          output_excerpt: "",
+          diff_excerpt: "",
+          lessons_injected: [],
+        },
+        {
+          id: "step-v",
+          run_id: "run-brief-900",
+          round_num: 0,
+          kind: "verify",
+          status: "passed",
+          summary: "Verification passed (exit=0)",
+          duration_ms: 910,
+          output_excerpt: "",
+          diff_excerpt: "",
+          lessons_injected: [],
+        },
+      ],
+      findings: [
+        {
+          id: "find-down-sec",
+          run_id: "run-brief-900",
+          round_num: 0,
+          severity: "minor",
+          original_severity: "blocker",
+          category: "security",
+          file_path: "forgecruise/engine.py",
+          line: 88,
+          title: "Unescaped shell arg claim",
+          detail: "Verifier confirmed list-form subprocess args.",
+          disposition: "refuted_by_verifier",
+          disposition_reason: "Subprocess uses argv list, no shell interpolation.",
+          evidence_trace: "",
+        },
+      ],
+      diff_stats: [
+        {
+          path: "forgecruise/engine.py",
+          additions: 34,
+          deletions: 8,
+          status: "modified",
+          layer: "engine",
+          is_protected: false,
+          outside_allowed: false,
+        },
+        {
+          path: "tests/unit/test_security.py",
+          additions: 22,
+          deletions: 0,
+          status: "added",
+          layer: "tests",
+          is_protected: true,
+          outside_allowed: false,
+        },
+      ],
+      evidence_brief: {
+        spec_id: "FEAT-003",
+        spec_title: "Harden subprocess isolation",
+        spec_goal: "Ensure subprocess boundaries are deterministically audited.",
+        acceptance_criteria: [
+          "Surface downgraded security blockers in Evidence Brief.",
+        ],
+        risk_level: "high",
+        path_boundary_passed: true,
+        verify_passed: true,
+        verify_exit_code: 0,
+        verify_highlights: [],
+        blocking_findings_count: 0,
+        downgraded_blocking_count: 1,
+        inconclusive_poc_count: 0,
+        total_additions: 56,
+        total_deletions: 8,
+        changed_layers: ["engine", "tests"],
+        risk_audit_items: [
+          {
+            kind: "downgraded_blocker",
+            severity: "high",
+            title: "Unescaped shell arg claim",
+            detail: "Subprocess uses argv list, no shell interpolation.",
+            file_path: "forgecruise/engine.py",
+            finding_id: "find-down-sec",
+            original_severity: "blocker",
+            disposition: "refuted_by_verifier",
+            poc_status: null,
+          },
+        ],
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        let payload: unknown = {};
+        if (url.pathname === "/api/projects") payload = [];
+        else if (url.pathname === "/api/overview") payload = MOCK_OVERVIEW;
+        else if (url.pathname === "/api/specs") payload = MOCK_SPECS_SUMMARY;
+        else if (url.pathname === "/api/runs") payload = [briefRun];
+        else if (url.pathname.startsWith("/api/runs/")) payload = briefDetail;
+        else if (url.pathname === "/api/harness") payload = MOCK_HARNESS;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as Response;
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-brief-900");
+    render(<App />);
+
+    const briefCard = await screen.findByTestId("evidence-brief-card");
+    expect(within(briefCard).getByText("HIGH RISK")).toBeInTheDocument();
+    expect(within(briefCard).getByText("1 downgraded blocker")).toBeInTheDocument();
+    const auditSection = within(briefCard).getByTestId("risk-audit-section");
+    expect(
+      within(auditSection).getByText("Unescaped shell arg claim"),
+    ).toBeInTheDocument();
+    expect(
+      within(auditSection).getByText(/Subprocess uses argv list/i),
+    ).toBeInTheDocument();
+
+    // Switch to Changed Files (2) -> grouped by layer with +/- and Protected badge
+    fireEvent.click(screen.getByRole("tab", { name: "Changed Files (2)" }));
+    const filesPanel = screen.getByTestId("changed-files-panel");
+    expect(within(filesPanel).getByText("engine")).toBeInTheDocument();
+    expect(within(filesPanel).getByText("tests")).toBeInTheDocument();
+    expect(within(filesPanel).getByText("Protected")).toBeInTheDocument();
+    expect(within(filesPanel).getAllByText("+34").length).toBeGreaterThanOrEqual(1);
+    expect(within(filesPanel).getAllByText("-8").length).toBeGreaterThanOrEqual(1);
+  });
 });

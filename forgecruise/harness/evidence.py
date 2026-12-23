@@ -477,3 +477,117 @@ def build_evidence_brief(
         changed_layers=changed_layers,
         risk_audit_items=risk_audit_items,
     )
+
+
+def render_evidence_brief_markdown(
+    brief: EvidenceBrief,
+    diff_stats: list[FileDiffStat] | None = None,
+) -> str:
+    """Render a scannable, risk-transparent Markdown decision brief for Pull Requests."""
+    stats = list(diff_stats or [])
+    risk_badge = brief.risk_level.upper()
+    path_label = (
+        "PASSED"
+        if brief.path_boundary_passed is True
+        else ("FAILED" if brief.path_boundary_passed is False else "PENDING")
+    )
+    if brief.verify_passed is True:
+        verify_label = (
+            f"PASSED (exit={brief.verify_exit_code})"
+            if brief.verify_exit_code is not None
+            else "PASSED"
+        )
+    elif brief.verify_passed is False:
+        verify_label = (
+            f"FAILED (exit={brief.verify_exit_code})"
+            if brief.verify_exit_code is not None
+            else "FAILED"
+        )
+    else:
+        verify_label = "PENDING"
+
+    layers_label = ", ".join(f"`{layer}`" for layer in brief.changed_layers) or "-"
+    lines: list[str] = []
+
+    if brief.spec_goal or brief.acceptance_criteria:
+        lines.append("### Intent & Acceptance Criteria")
+        lines.append("")
+        if brief.spec_goal:
+            lines.append(brief.spec_goal)
+            lines.append("")
+        for criterion in brief.acceptance_criteria:
+            lines.append(f"- [ ] {criterion}")
+        if brief.acceptance_criteria:
+            lines.append("")
+
+    lines.extend(
+        [
+            "### Control-Plane Verification Truth",
+            "",
+            "| Signal | Status |",
+            "| --- | --- |",
+            f"| Risk Posture | **{risk_badge}** |",
+            f"| Path Boundary Guard | {path_label} |",
+            (
+                f"| Independent Review (0 Lessons) | "
+                f"{brief.blocking_findings_count} active blocking"
+                f" · {brief.downgraded_blocking_count} downgraded"
+                f" · {brief.inconclusive_poc_count} inconclusive PoC |"
+            ),
+            f"| Deterministic Verification | {verify_label} |",
+            (
+                f"| Change Footprint | `+{brief.total_additions} / -{brief.total_deletions}` "
+                f"across {layers_label} |"
+            ),
+            "",
+            "### Risk & Downgrade Audit",
+            "",
+        ]
+    )
+
+    if brief.risk_audit_items:
+        for item in brief.risk_audit_items:
+            loc = f" (`{item.file_path}`)" if item.file_path else ""
+            transition = ""
+            if item.original_severity and item.disposition:
+                transition = f" [{item.original_severity.value} -> {item.disposition.value}]"
+            detail = f" — {item.detail}" if item.detail else ""
+            prefix = f"- **[{item.severity.upper()} · {item.kind}]**"
+            lines.append(f"{prefix} {item.title}{loc}{transition}{detail}")
+    else:
+        lines.append("_No elevated risks or downgraded blocking findings recorded._")
+
+    if brief.verify_highlights:
+        lines.extend(["", "#### Verification Highlights", ""])
+        for hl in brief.verify_highlights[:5]:
+            lines.append(f"- `{hl.replace('`', '')}`")
+
+    if stats:
+        lines.extend(
+            [
+                "",
+                f"### Changed Files by Layer ({len(stats)})",
+                "",
+                "| Layer | File | Status | Delta | Notes |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        ordered = sorted(
+            stats,
+            key=lambda item: (item.layer, -(item.additions + item.deletions), item.path),
+        )
+        for stat in ordered[:30]:
+            notes: list[str] = []
+            if stat.outside_allowed:
+                notes.append("OUTSIDE_ALLOWED")
+            if stat.is_protected:
+                notes.append("protected")
+            note_str = ", ".join(notes) if notes else "-"
+            lines.append(
+                f"| `{stat.layer}` | `{stat.path}` | `{stat.status}` "
+                f"| `+{stat.additions}/-{stat.deletions}` | {note_str} |"
+            )
+        if len(ordered) > 30:
+            lines.append(f"| ... | _+{len(ordered) - 30} more file(s)_ | - | - | - |")
+
+    return "\n".join(lines).strip()

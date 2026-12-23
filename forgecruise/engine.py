@@ -35,6 +35,7 @@ from forgecruise.harness.evidence import (
     build_evidence_brief,
     enrich_diff_stats,
     parse_unified_diff_stats,
+    render_evidence_brief_markdown,
     smart_excerpt,
 )
 from forgecruise.hosts.local import LocalGitAdapter
@@ -513,7 +514,29 @@ class WorkflowEngine:
             review_profile=eff_review_profile,
             verify_profile=eff_verify_profile,
         )
-        pr_body = self._render_pr_body(spec, pr_meta)
+        diff_stats = self._collect_diff_stats(worktree_path, resolved_base, spec)
+        latest_run = self.store.get_latest_run_for_spec(spec.id)
+        brief_for_pr: EvidenceBrief | None = None
+        if latest_run is not None:
+            brief_for_pr = self._persist_run_evidence(spec, latest_run, diff_stats=diff_stats)
+        else:
+            synthetic_run = RunRecord(
+                id="handoff",
+                spec_id=spec.id,
+                phase=RunPhase.IN_REVIEW,
+                branch_name=resolved_branch,
+                target_branch=spec.target_branch,
+                changed_files=boundary.changed_files,
+            )
+            brief_for_pr = build_evidence_brief(
+                spec=spec,
+                run=synthetic_run,
+                steps=[],
+                findings=[],
+                diff_stats=diff_stats,
+                protected_paths=self.config.protected_paths,
+            )
+        pr_body = self._render_pr_body(spec, pr_meta, brief=brief_for_pr, diff_stats=diff_stats)
 
         pr_info: PullRequestInfo | None = None
         pr_number: int | None = None
@@ -2924,8 +2947,12 @@ class WorkflowEngine:
                 review_profile=self._resolve_review_profile(stage="converge"),
                 verify_profile=self._resolve_verify_profile(spec, stage="converge"),
             )
-            pr_body = self._render_pr_body(spec, pr_meta)
             diff_text = self.sandbox.get_diff(worktree_path, base_sha)
+            diff_stats = self._collect_diff_stats(
+                worktree_path, base_sha, spec, diff_text=diff_text
+            )
+            brief_for_pr = self._persist_run_evidence(spec, run, diff_stats=diff_stats)
+            pr_body = self._render_pr_body(spec, pr_meta, brief=brief_for_pr, diff_stats=diff_stats)
             try:
                 current_pr = self.host.ensure_pull_request(
                     spec=spec,
@@ -3061,13 +3088,10 @@ class WorkflowEngine:
                 )
                 head_sha = self.sandbox.commit_all(worktree_path, commit_msg)
                 diff_text = self.sandbox.get_diff(worktree_path, base_sha)
-                self._persist_run_evidence(
-                    spec,
-                    run,
-                    diff_stats=self._collect_diff_stats(
-                        worktree_path, base_sha, spec, diff_text=diff_text
-                    ),
+                diff_stats = self._collect_diff_stats(
+                    worktree_path, base_sha, spec, diff_text=diff_text
                 )
+                brief_for_pr = self._persist_run_evidence(spec, run, diff_stats=diff_stats)
                 pr_meta = PullRequestMetadata(
                     spec_id=spec.id,
                     spec_sha=current_spec_sha,
@@ -3091,7 +3115,9 @@ class WorkflowEngine:
                         branch_name=branch_name,
                         target_branch=spec.target_branch,
                         head_sha=head_sha,
-                        body=self._render_pr_body(spec, pr_meta),
+                        body=self._render_pr_body(
+                            spec, pr_meta, brief=brief_for_pr, diff_stats=diff_stats
+                        ),
                     )
                     if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():
                         self._push_target_branch_to_origin(worktree_path, branch_name, force=True)
@@ -4695,12 +4721,23 @@ class WorkflowEngine:
         )
 
     @staticmethod
-    def _render_pr_body(spec: SpecContract, metadata: PullRequestMetadata) -> str:
-        return (
-            f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
-            f"Target branch: `{spec.target_branch}`\n\n"
-            f"{render_pr_metadata_comment(metadata)}"
-        )
+    def _render_pr_body(
+        spec: SpecContract,
+        metadata: PullRequestMetadata,
+        *,
+        brief: EvidenceBrief | None = None,
+        diff_stats: list[FileDiffStat] | None = None,
+    ) -> str:
+        sections = [
+            f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).",
+            f"Target branch: `{spec.target_branch}`",
+        ]
+        if brief is not None:
+            brief_md = render_evidence_brief_markdown(brief, diff_stats)
+            if brief_md:
+                sections.append(brief_md)
+        sections.append(render_pr_metadata_comment(metadata))
+        return "\n\n".join(sections)
 
     def _run_target_git(
         self,
@@ -5009,18 +5046,28 @@ class WorkflowEngine:
         )
 
     def _render_promotion_pr_body(
-        self, spec: SpecContract, merged_members: list[SpecContract]
+        self,
+        spec: SpecContract,
+        merged_members: list[SpecContract],
+        *,
+        brief: EvidenceBrief | None = None,
+        diff_stats: list[FileDiffStat] | None = None,
     ) -> str:
         header = (
             f"Consolidated Promotion Pull Request for **{spec.id}**: "
             f"`{spec.promote_from}` -> `{spec.target_branch}`."
         )
         if not merged_members:
-            return (
+            base = (
                 f"{header}\n\n"
                 f"_No merged member Specs recorded; promoting commits directly from "
                 f"`{spec.promote_from}`._"
             )
+            if brief is not None:
+                brief_md = render_evidence_brief_markdown(brief, diff_stats)
+                if brief_md:
+                    return f"{base}\n\n{brief_md}"
+            return base
 
         lines = [
             header,
@@ -5038,7 +5085,12 @@ class WorkflowEngine:
             merge_sha = f"`{m_run.merge_sha[:8]}`" if m_run and m_run.merge_sha else "-"
             safe_title = member.title.replace("|", "\\|")
             lines.append(f"| `{member.id}` | {safe_title} | {owner} | {sub_pr} | {merge_sha} |")
-        return "\n".join(lines)
+        body = "\n".join(lines)
+        if brief is not None:
+            brief_md = render_evidence_brief_markdown(brief, diff_stats)
+            if brief_md:
+                return f"{body}\n\n{brief_md}"
+        return body
 
     def _resolve_merge_strategy(self, spec: SpecContract) -> MergeStrategy:
         if spec.merge_strategy is not None:

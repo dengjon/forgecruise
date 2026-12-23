@@ -11,6 +11,7 @@ from forgecruise.harness.evidence import (
     enrich_diff_stats,
     extract_failure_highlights,
     parse_unified_diff_stats,
+    render_evidence_brief_markdown,
     smart_excerpt,
 )
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector, LessonNotFoundError
@@ -30,5 +31,6 @@ __all__ = [
     "extract_failure_highlights",
     "generate_suggestions",
     "parse_unified_diff_stats",
+    "render_evidence_brief_markdown",
     "smart_excerpt",
 ]
