@@ -43,6 +43,12 @@ class WorkspaceSandbox(Protocol):
     def branch_exists(self, branch: str) -> bool:
         """Return True if `branch` exists in remote-tracking or local refs."""
 
+    def resolve_branch_sha(self, branch: str) -> str:
+        """Resolve `origin/<branch>` or local `<branch>` tip SHA."""
+
+    def worktree_path_for(self, spec_id: str) -> Path:
+        """Return the canonical isolated worktree directory path for `spec_id`."""
+
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:

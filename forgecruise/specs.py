@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 from pydantic import ValidationError
@@ -167,6 +172,19 @@ def render_spec_markdown(spec: SpecContract) -> str:
     return f"---\n{yaml_text}\n---\n"
 
 
+def _atomic_write_text(dest_file: Path, content: str) -> None:
+    """Write UTF-8 text via a same-directory hidden temp file and atomic `os.replace()`."""
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = dest_file.parent / f".{dest_file.name}.{uuid4().hex}.tmp"
+    try:
+        tmp_file.write_text(content, encoding="utf-8")
+        os.replace(tmp_file, dest_file)
+    except BaseException:
+        with suppress(OSError):
+            tmp_file.unlink(missing_ok=True)
+        raise
+
+
 class FilesystemSpecStore:
     """Git-native Spec store backed by `specs/active/` and `specs/archive/`."""
 
@@ -176,12 +194,20 @@ class FilesystemSpecStore:
         self.active_dir = self.specs_root / "active"
         self.archive_dir = self.specs_root / "archive"
         self.lessons_dir = self.specs_root / "lessons"
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Acquire the store's reentrant lock for compound read/sync operations."""
+        with self._lock:
+            yield
 
     def ensure_dirs(self) -> None:
         """Ensure `active/`, `archive/`, and `lessons/` subdirectories exist."""
-        self.active_dir.mkdir(parents=True, exist_ok=True)
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
-        self.lessons_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.active_dir.mkdir(parents=True, exist_ok=True)
+            self.archive_dir.mkdir(parents=True, exist_ok=True)
+            self.lessons_dir.mkdir(parents=True, exist_ok=True)
 
     def _rel_path(self, path: Path) -> str:
         try:
@@ -219,26 +245,28 @@ class FilesystemSpecStore:
 
     def list_specs(self, *, include_archived: bool = True) -> list[SpecContract]:
         """List specs from `active/` (and optionally `archive/`), ensuring unique IDs."""
-        specs = self._scan_bucket(self.active_dir, archived=False)
-        if include_archived:
-            specs.extend(self._scan_bucket(self.archive_dir, archived=True))
+        with self._lock:
+            specs = self._scan_bucket(self.active_dir, archived=False)
+            if include_archived:
+                specs.extend(self._scan_bucket(self.archive_dir, archived=True))
 
-        seen: dict[str, str] = {}
-        for spec in specs:
-            if spec.id in seen:
-                raise SpecValidationError(
-                    f"Duplicate Spec ID {spec.id} in {seen[spec.id]} and {spec.file_path}"
-                )
-            seen[spec.id] = spec.file_path
+            seen: dict[str, str] = {}
+            for spec in specs:
+                if spec.id in seen:
+                    raise SpecValidationError(
+                        f"Duplicate Spec ID {spec.id} in {seen[spec.id]} and {spec.file_path}"
+                    )
+                seen[spec.id] = spec.file_path
 
-        return sorted(specs, key=lambda item: item.id)
+            return sorted(specs, key=lambda item: item.id)
 
     def get_spec(self, spec_id: str) -> SpecContract:
         """Return a single `SpecContract` by ID or raise `SpecNotFoundError`."""
         target = spec_id.strip().upper()
-        for spec in self.list_specs(include_archived=True):
-            if spec.id == target:
-                return spec
+        with self._lock:
+            for spec in self.list_specs(include_archived=True):
+                if spec.id == target:
+                    return spec
         raise SpecNotFoundError(f"Spec {target!r} not found under {self.specs_root}")
 
     def _next_spec_id(
@@ -402,14 +430,20 @@ class FilesystemSpecStore:
         return self.save_spec(spec)
 
     def save_spec(self, spec: SpecContract) -> SpecContract:
-        """Write `spec` to its canonical `spec.md` file path."""
-        self.ensure_dirs()
-        clean_slug = spec.slug or slugify(spec.title)
-        updated = spec.model_copy(update={"slug": clean_slug})
-        dest_file = self._spec_file_for(updated)
-        dest_file.parent.mkdir(parents=True, exist_ok=True)
-        dest_file.write_text(render_spec_markdown(updated), encoding="utf-8")
-        return updated.model_copy(update={"file_path": self._rel_path(dest_file)})
+        """Atomically write `spec` to its canonical `spec.md` file path."""
+        with self._lock:
+            self.ensure_dirs()
+            clean_slug = spec.slug or slugify(spec.title)
+            updated = spec.model_copy(update={"slug": clean_slug})
+            dest_file = self._spec_file_for(updated)
+            _atomic_write_text(dest_file, render_spec_markdown(updated))
+            return updated.model_copy(update={"file_path": self._rel_path(dest_file)})
+
+    def restore_spec_raw(self, spec: SpecContract, original_raw: str) -> None:
+        """Atomically restore raw `spec.md` content under the store lock."""
+        with self._lock:
+            dest_file = self._spec_file_for(spec)
+            _atomic_write_text(dest_file, original_raw)
 
     def retarget_specs(
         self,
@@ -490,7 +524,7 @@ class FilesystemSpecStore:
                 saved.append(self.save_spec(updated_spec))
         except Exception:
             for path, raw_text in originals.items():
-                path.write_text(raw_text, encoding="utf-8")
+                _atomic_write_text(path, raw_text)
             raise
         return saved
 
@@ -768,26 +802,28 @@ class FilesystemSpecStore:
 
     def set_status(self, spec_id: str, status: SpecStatus) -> SpecContract:
         """Update `status` field in frontmatter while preserving all other contract fields."""
-        spec = self.get_spec(spec_id)
-        if spec.status == status:
-            return spec
-        return self.save_spec(spec.model_copy(update={"status": status}))
+        with self._lock:
+            spec = self.get_spec(spec_id)
+            if spec.status == status:
+                return spec
+            return self.save_spec(spec.model_copy(update={"status": status}))
 
     def archive_spec(self, spec_id: str) -> SpecContract:
         """Mark `spec_id` as `merged` and move its folder from `active/` to `archive/`."""
-        self.ensure_dirs()
-        spec = self.get_spec(spec_id)
-        old_file = self._spec_file_for(spec)
-        old_dir = old_file.parent
+        with self._lock:
+            self.ensure_dirs()
+            spec = self.get_spec(spec_id)
+            old_file = self._spec_file_for(spec)
+            old_dir = old_file.parent
 
-        archived_spec = spec.model_copy(update={"status": SpecStatus.MERGED, "archived": True})
-        dest_file = self._spec_file_for(archived_spec)
-        dest_dir = dest_file.parent
+            archived_spec = spec.model_copy(update={"status": SpecStatus.MERGED, "archived": True})
+            dest_file = self._spec_file_for(archived_spec)
+            dest_dir = dest_file.parent
 
-        if not spec.archived and old_dir.is_dir() and old_dir != dest_dir:
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir)
-            dest_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(old_dir), str(dest_dir))
+            if not spec.archived and old_dir.is_dir() and old_dir != dest_dir:
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+                dest_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old_dir), str(dest_dir))
 
-        return self.save_spec(archived_spec)
+            return self.save_spec(archived_spec)
