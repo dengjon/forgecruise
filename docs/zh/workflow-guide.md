@@ -72,7 +72,7 @@ forgecruise serve --host 0.0.0.0 --port 8787
 
 | 场景 | 核心 CLI / 配置要点 | 对应源码深度导览 |
 | --- | --- | --- |
-| **单人本地模式（Solo）** | `forgecruise run once --drain --concurrency 4` 或 `forgecruise run daemon` | [01 · 自主闭环](tours/01-spec-lifecycle-and-gates.md) · [03 · 并发调度与 Merge Queue](tours/03-concurrent-scheduler-and-merge-queue.md) |
+| **单人本地模式（Solo）** | `forgecruise run once --drain` 或 `forgecruise run daemon`（并发槽位由 `max_concurrent_runs` 配置驱动） | [01 · 自主闭环](tours/01-spec-lifecycle-and-gates.md) · [03 · 并发调度与 Merge Queue](tours/03-concurrent-scheduler-and-merge-queue.md) |
 | **共享主机多仓模式（Shared-Host）** | `forgecruise run daemon --all-projects` + `forgecruise serve --host 0.0.0.0 --port 8787`，支持在同一工作区混合托管 GitHub / GitLab / Bitbucket | [04 · 多项目与跨平台托管](tours/04-multi-project-dual-loop-handoff.md) |
 | **混合分阶段双循环（Hybrid）** | 开启 `handoff_mode: git_state`；本机运行 `forgecruise run daemon --all-projects --role dispatch --owner me`，共享主机运行 `--role converge` | [04 · 双循环与 `fc/state` 交接](tours/04-multi-project-dual-loop-handoff.md) |
 | **多 Spec 集成分支与提升（Promotion）** | 子 Spec 设置 `target_branch: feat/<topic>` 与 `base_branch: main`（或执行 `forgecruise spec retarget`）；收尾运行 `forgecruise spec promote feat/<topic> --into main --merge-strategy merge` | [05 · 集成分支与 Promotion](tours/05-integration-branches-and-promotion.md) |

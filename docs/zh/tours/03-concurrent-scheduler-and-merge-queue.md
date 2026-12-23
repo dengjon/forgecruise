@@ -5,7 +5,7 @@ title: 事件驱动并发调度器、排他规则与按分支串行化 Merge Que
 subtitle: 从 ProcessFileLock 单写者互斥、无队头阻塞线程池与 SQLite 原子认领，到资源信号量与试合并新鲜度守卫
 category: concurrency
 estimated_minutes: 14
-entry_trigger: forgecruise run once --drain --concurrency 4
+entry_trigger: forgecruise run once --drain
 related_trace_id: trace-concurrent-merge-queue
 graph:
   nodes:
@@ -83,7 +83,7 @@ graph:
 steps:
   - id: step-01-cli-entry
     title: "CLI 入口统一收敛 `run daemon` 与 `run once --drain`"
-    summary: "`cmd_run_daemon` 与 `cmd_run_once`（在 `--drain` 或 `--concurrency > 1` 时）共享同一套锁、共享 `GitRepoLocks`、资源信号量与事件驱动调度器，消除单次与守护模式的行为割裂。"
+    summary: "`cmd_run_daemon` 与 `cmd_run_once --drain`（未指定 `--spec` 时，并发槽位数由配置 `max_concurrent_runs` 驱动）共享同一套锁、共享 `GitRepoLocks`、资源信号量与事件驱动调度器，消除单次排空与守护模式的行为割裂。"
     why: "无论是 CI/脚本触发的一波流 `--drain`，还是长期驻留的 `daemon`，都应遵守一致的并发、信号停机与合并队列语义。"
     active_nodes:
       - node-cli-run
