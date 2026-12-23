@@ -22,6 +22,8 @@ from forgecruise.config import (
     ENV_REVIEW_MODEL,
     ENV_REVIEW_RUNNER,
     ConfigError,
+    GitHubAppConfig,
+    LocalOverridesConfig,
     OrcaConfig,
     ProjectConfig,
     ReviewPolicyConfig,
@@ -997,3 +999,183 @@ def test_local_pr_store_isolation_reopen_checks_reset_and_closed_merged_guards(
                 pr_store.set_local_pr_merged(pr_number=merged.number, merge_sha="e" * 40)
         finally:
             adapter.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Auto-Fix Round 1 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_local_overrides_partial_github_app_does_not_crash_and_resolves_against_base() -> None:
+    partial = LocalOverridesConfig.model_validate(
+        {"github_app": {"private_key_path": "/local/override.pem"}}
+    )
+    # Partial overlay missing app_id/installation_id must not crash with ValidationError
+    assert partial.github_app is None
+
+    base = GitHubAppConfig(
+        app_id=101,
+        installation_id=202,
+        bot_name="ws-bot[bot]",
+        bot_email="ws-bot@example.com",
+        private_key_path="/ws/default.pem",
+    )
+    resolved = partial.resolve_github_app(base)
+    assert resolved is not None
+    assert resolved.app_id == 101
+    assert resolved.installation_id == 202
+    assert resolved.private_key_path == "/local/override.pem"
+    assert resolved.bot_email == "ws-bot@example.com"
+
+    # Explicit null clearing inside partial overlay or top-level github_app
+    clear_email = LocalOverridesConfig.model_validate({"github_app": {"bot_email": None}})
+    assert clear_email.github_app is None
+    resolved_cleared = clear_email.resolve_github_app(base)
+    assert resolved_cleared is not None
+    assert resolved_cleared.bot_email is None
+
+    clear_all = LocalOverridesConfig.model_validate({"github_app": None})
+    assert clear_all.github_app is None
+    assert clear_all.resolve_github_app(base) is None
+
+    # Complete local override returns GitHubAppConfig directly
+    full = LocalOverridesConfig.model_validate(
+        {"github_app": {"app_id": 303, "installation_id": 404}}
+    )
+    assert full.github_app is not None
+    assert full.github_app.app_id == 303
+    assert full.github_app.installation_id == 404
+
+    # Resolving an incomplete overlay with no base raises ConfigError cleanly
+    with pytest.raises(ConfigError, match="github_app"):
+        partial.resolve_github_app(None)
+
+
+def test_projections_handed_off_run_keeps_handoff_when_updated_at_lags_envelope(
+    tmp_path: Path,
+) -> None:
+    with RuntimeStore(tmp_path / "proj_handed_off.db") as store:
+        spec = SpecContract(
+            id="FIX-010",
+            slug="handoff-clock-skew",
+            title="Handoff Clock Skew",
+            kind=SpecKind.FIX,
+            status=SpecStatus.READY,
+            target_branch="main",
+            spec_review=False,
+        )
+        # Local run stamped 2 seconds AFTER envelope.updated_at (cross-second push / NTP skew)
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id="FIX-010",
+                phase=RunPhase.HANDED_OFF,
+                stage=RunStage.DISPATCH,
+                branch_name="fc/FIX-010-handoff-clock-skew",
+                target_branch="main",
+                started_at="2026-12-23T09:59:50Z",
+                updated_at="2026-12-23T10:00:02Z",
+            )
+        )
+        envelope = HandoffEnvelope(
+            project_id="proj",
+            spec_id="FIX-010",
+            spec_sha=compute_spec_sha(spec),
+            executor_host="laptop-a",
+            stage=HandoffStage.HANDOFF,
+            state=HandoffState.READY_FOR_CONVERGE,
+            updated_at="2026-12-23T10:00:00Z",
+        )
+
+        views = build_spec_views(
+            store,
+            [spec],
+            default_branch="main",
+            handoff_envelopes={"FIX-010": envelope},
+        )
+        assert len(views) == 1
+        view = views[0]
+        assert view.status == SpecStatus.ACTIVE
+        assert view.is_live is True
+        assert view.handoff is not None
+        assert view.handoff_state == HandoffState.READY_FOR_CONVERGE
+        assert view.handoff_stage == HandoffStage.HANDOFF
+        assert view.suggested_cli is None
+
+
+def test_spec_store_scoped_id_prefix_does_not_collide_or_corrupt_unscoped_id(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemSpecStore(tmp_path / "specs", repo_root=tmp_path)
+
+    # Create scoped FIX-001-002 first (lexicographically sorts BEFORE FIX-001-zeta)
+    scoped = store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001-002",
+        slug="alpha",
+        title="Scoped Fix",
+        target_branch="main",
+    )
+    # Creating unscoped FIX-001 must NOT overwrite FIX-001-002-alpha/spec.md
+    unscoped = store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-001",
+        slug="zeta",
+        title="Unscoped Fix",
+        target_branch="main",
+    )
+    assert scoped.file_path != unscoped.file_path
+    assert {s.id for s in store.list_specs()} == {"FIX-001", "FIX-001-002"}
+
+    # Mutating FIX-001 must leave FIX-001-002 completely untouched
+    store.mark_ready("FIX-001")
+    store.retarget_specs(["FIX-001"], target_branch="release/v1")
+    assert store.get_spec("FIX-001").target_branch == "release/v1"
+    assert store.get_spec("FIX-001").status == SpecStatus.READY
+    assert store.get_spec("FIX-001-002").target_branch == "main"
+    assert store.get_spec("FIX-001-002").status == SpecStatus.DRAFT
+
+    # Archiving FIX-001-002 first, then archiving FIX-001 must NOT delete FIX-001-002 archive
+    arch_scoped = store.archive_spec("FIX-001-002")
+    arch_unscoped = store.archive_spec("FIX-001")
+    assert arch_scoped.archived is True
+    assert arch_unscoped.archived is True
+    assert (tmp_path / arch_scoped.file_path).is_file()
+    assert (tmp_path / arch_unscoped.file_path).is_file()
+    assert {s.id for s in store.list_specs(include_archived=True)} == {"FIX-001", "FIX-001-002"}
+
+    # Directory-name collision guard: FIX-2612 with slug "001-foo" vs existing FIX-2612-001-foo
+    store.create_spec(
+        kind=SpecKind.FIX,
+        spec_id="FIX-2612-001",
+        slug="foo",
+        title="Scoped YYMM Fix",
+    )
+    with pytest.raises(SpecValidationError, match="already belongs to Spec 'FIX-2612-001'"):
+        store.create_spec(
+            kind=SpecKind.FIX,
+            spec_id="FIX-2612",
+            slug="001-foo",
+            title="Colliding Dir Name",
+        )
+    assert store.get_spec("FIX-2612-001").title == "Scoped YYMM Fix"
+
+
+def test_runtime_store_closes_connection_when_init_configuration_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "fail_init.db"
+    captured_conns: list[sqlite3.Connection] = []
+
+    def _failing_configure(self: RuntimeStore) -> None:
+        captured_conns.append(self._conn)  # noqa: SLF001
+        raise sqlite3.OperationalError("simulated init failure")
+
+    monkeypatch.setattr(RuntimeStore, "_configure_connection", _failing_configure)
+    with pytest.raises(sqlite3.OperationalError, match="simulated init failure"):
+        RuntimeStore(db_path)
+
+    assert len(captured_conns) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        captured_conns[0].execute("SELECT 1")

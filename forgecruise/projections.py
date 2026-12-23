@@ -91,6 +91,11 @@ def _should_use_handoff(
     if latest_run is None:
         return True
 
+    # Local dispatch explicitly handed off to remote converge; `fc/state` is authoritative
+    # regardless of 1-second timestamp boundaries or cross-host clock skew.
+    if latest_run.phase == RunPhase.HANDED_OFF:
+        return True
+
     run_dt = parse_iso_utc(latest_run.updated_at)
     env_dt = parse_iso_utc(envelope.updated_at)
     if run_dt is not None and env_dt is not None:
@@ -115,10 +120,6 @@ def _should_use_handoff(
     # A stale or same-second handoff must NEVER hijack an explicit local ABORTED run.
     if latest_run.phase == RunPhase.ABORTED:
         return cmp > 0
-
-    # Local dispatch explicitly handed off to remote converge.
-    if latest_run.phase == RunPhase.HANDED_OFF:
-        return cmp >= 0
 
     # Active transient or NEEDS_HUMAN local run: strictly newer wins, ties break by stage progress.
     if cmp > 0:

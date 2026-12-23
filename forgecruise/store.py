@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import sqlite3
 import threading
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -243,6 +245,34 @@ _V2_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+def enable_sqlite_wal_mode(conn: sqlite3.Connection, *, timeout_sec: float = 5.0) -> None:
+    """Switch a read-write SQLite connection to WAL mode with jittered retry on `SQLITE_BUSY`.
+
+    Concurrent connections opening a fresh rollback-journal database can deadlock when upgrading
+    SHARED -> EXCLUSIVE during `PRAGMA journal_mode=WAL;`, causing SQLite to raise `SQLITE_BUSY`
+    immediately despite `PRAGMA busy_timeout`. Checking the current mode first avoids write locks
+    on already-WAL databases and retrying with brief jitter resolves startup races cleanly.
+    """
+    deadline = time.monotonic() + timeout_sec
+    attempt = 0
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode;").fetchone()
+            if row is not None and str(row[0]).strip().lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            attempt += 1
+            backoff = min(0.005 * (1.5 ** min(attempt, 10)), 0.1)
+            time.sleep(backoff + random.uniform(0.0, 0.015))
+
+
 class RuntimeStore:
     """Thread-safe transactional SQLite WAL runtime store with async SSE event broker."""
 
@@ -262,8 +292,12 @@ class RuntimeStore:
                 check_same_thread=False,
                 isolation_level=None,
             )
-            self._conn.row_factory = sqlite3.Row
-            self._configure_read_only_connection()
+            try:
+                self._conn.row_factory = sqlite3.Row
+                self._configure_read_only_connection()
+            except BaseException:
+                self._conn.close()
+                raise
         else:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(
@@ -271,9 +305,13 @@ class RuntimeStore:
                 check_same_thread=False,
                 isolation_level=None,
             )
-            self._conn.row_factory = sqlite3.Row
-            self._configure_connection()
-            self._migrate_schema()
+            try:
+                self._conn.row_factory = sqlite3.Row
+                self._configure_connection()
+                self._migrate_schema()
+            except BaseException:
+                self._conn.close()
+                raise
 
     def _configure_read_only_connection(self) -> None:
         with self._lock:
@@ -284,7 +322,7 @@ class RuntimeStore:
         with self._lock:
             # Set busy_timeout FIRST so WAL mode acquisition waits instead of failing busy.
             self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.execute("PRAGMA journal_mode=WAL;")
+            enable_sqlite_wal_mode(self._conn)
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
 

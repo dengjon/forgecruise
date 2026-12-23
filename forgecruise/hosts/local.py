@@ -20,7 +20,7 @@ from forgecruise.models import (
     SpecContract,
     utc_now_iso,
 )
-from forgecruise.store import RuntimeStore
+from forgecruise.store import RuntimeStore, enable_sqlite_wal_mode
 from forgecruise.workspace import GitRepoLocks, build_sanitized_env
 
 LOCAL_HOST_DB_FILENAME = "local_host.db"
@@ -44,9 +44,13 @@ class LocalPrStore:
             check_same_thread=False,
             isolation_level=None,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._configure_connection()
-        self._migrate_schema()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._configure_connection()
+            self._migrate_schema()
+        except BaseException:
+            self._conn.close()
+            raise
 
     @classmethod
     def for_runtime_store(cls, store: RuntimeStore) -> LocalPrStore:
@@ -56,7 +60,7 @@ class LocalPrStore:
     def _configure_connection(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.execute("PRAGMA journal_mode=WAL;")
+            enable_sqlite_wal_mode(self._conn)
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
 

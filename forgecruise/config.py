@@ -1261,7 +1261,28 @@ class LocalOverridesConfig(BaseModel):
             return None
         if isinstance(val, GitHubAppConfig):
             return val
-        return GitHubAppConfig.model_validate(val)
+        if not isinstance(val, Mapping):
+            return None
+        try:
+            return GitHubAppConfig.model_validate(val)
+        except ValidationError:
+            return None
+
+    def resolve_github_app(self, base: GitHubAppConfig | None = None) -> GitHubAppConfig | None:
+        """Overlay `local.yaml` `github_app` onto `base`, supporting partial & null layers."""
+        if "github_app" not in self.overrides:
+            return base
+        val = self.overrides["github_app"]
+        if val is None:
+            return None
+        if isinstance(val, GitHubAppConfig):
+            return val
+        base_dict: dict[str, Any] = base.model_dump(mode="python") if base is not None else {}
+        merged = deep_merge_config_dicts(base_dict, val, source="local.yaml.github_app")
+        try:
+            return GitHubAppConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid effective `github_app` configuration: {exc}") from exc
 
 
 class WorkspaceContext(BaseModel):

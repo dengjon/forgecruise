@@ -273,6 +273,24 @@ class FilesystemSpecStore:
         except SpecValidationError:
             return spec.id.lower()
 
+    def _read_frontmatter_id(self, spec_file: Path) -> str | None:
+        """Read and normalize the frontmatter `id` from `spec_file`, or return None."""
+        if not spec_file.is_file():
+            return None
+        try:
+            raw = spec_file.read_text(encoding="utf-8")
+            yaml_block, _body = _split_frontmatter(raw, label=self._rel_path(spec_file))
+            loaded: Any = yaml.safe_load(yaml_block)
+        except (OSError, SpecValidationError, yaml.YAMLError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        raw_id = loaded.get("id")
+        if raw_id is None:
+            return None
+        cleaned = str(raw_id).strip().upper()
+        return cleaned or None
+
     def _find_existing_spec_file(
         self,
         spec_id: str,
@@ -290,7 +308,7 @@ class FilesystemSpecStore:
                 continue
             if entry.name == target_id or entry.name.startswith(prefix):
                 spec_file = entry / "spec.md"
-                if spec_file.is_file():
+                if spec_file.is_file() and self._read_frontmatter_id(spec_file) == target_id:
                     return spec_file
         return None
 
@@ -537,6 +555,13 @@ class FilesystemSpecStore:
             clean_slug = spec.slug or self._derive_safe_slug(spec)
             updated = spec.model_copy(update={"slug": clean_slug})
             dest_file = self._spec_file_for(updated)
+            if dest_file.is_file():
+                existing_id = self._read_frontmatter_id(dest_file)
+                if existing_id is not None and existing_id != updated.id:
+                    raise SpecValidationError(
+                        f"Spec file {self._rel_path(dest_file)!r} already belongs to Spec "
+                        f"{existing_id!r}, cannot overwrite with {updated.id!r}"
+                    )
             _atomic_write_text(dest_file, render_spec_markdown(updated))
             return updated.model_copy(update={"file_path": self._rel_path(dest_file)})
 
@@ -1017,6 +1042,12 @@ class FilesystemSpecStore:
 
             if not spec.archived and old_dir.is_dir() and old_dir != dest_dir:
                 if dest_dir.exists():
+                    existing_dest_id = self._read_frontmatter_id(dest_dir / "spec.md")
+                    if existing_dest_id is not None and existing_dest_id != spec.id:
+                        raise SpecValidationError(
+                            f"Archive directory {dest_dir.name!r} already belongs to Spec "
+                            f"{existing_dest_id!r}, cannot archive {spec.id!r} there"
+                        )
                     shutil.rmtree(dest_dir)
                 dest_dir.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(old_dir), str(dest_dir))
