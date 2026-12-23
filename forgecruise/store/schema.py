@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS runs (
     changed_files_json TEXT NOT NULL DEFAULT '[]',
     diff_stats_json TEXT NOT NULL DEFAULT '[]',
     evidence_brief_json TEXT,
+    structural_diff_json TEXT,
     coding_ms INTEGER NOT NULL DEFAULT 0,
     review_ms INTEGER NOT NULL DEFAULT 0,
     autofix_ms INTEGER NOT NULL DEFAULT 0,
@@ -316,6 +317,8 @@ class _StoreBase:
                 )
             if "evidence_brief_json" not in existing_run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN evidence_brief_json TEXT")
+            if "structural_diff_json" not in existing_run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN structural_diff_json TEXT")
 
     def journal_mode(self) -> str:
         """Return active SQLite journal mode (expected `'wal'`)."""

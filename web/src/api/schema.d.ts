@@ -168,6 +168,61 @@ export interface components {
          */
         BaseSyncStrategy: "trial_merge" | "merge_base" | "none";
         /**
+         * BlastRadiusSummary
+         * @description 2-hop upstream blast-radius and interface-risk summary for a Run diff.
+         */
+        BlastRadiusSummary: {
+            /**
+             * Architecture Drift Edges
+             * @default 0
+             */
+            architecture_drift_edges: number;
+            /** Direct Modules */
+            direct_modules?: string[];
+            /** Impacted Depth 1 */
+            impacted_depth_1?: string[];
+            /** Impacted Depth 2 */
+            impacted_depth_2?: string[];
+            /** Impacted Upstream Modules */
+            impacted_upstream_modules?: string[];
+            /**
+             * New Dependency Edges
+             * @default 0
+             */
+            new_dependency_edges: number;
+            /**
+             * Public Signature Changes
+             * @default 0
+             */
+            public_signature_changes: number;
+            /**
+             * Risk Level
+             * @default low
+             * @enum {string}
+             */
+            risk_level: "low" | "medium" | "high";
+        };
+        /**
+         * DependencyEdgeChange
+         * @description Added or removed internal module dependency edge between base and head.
+         */
+        DependencyEdgeChange: {
+            /**
+             * Change Type
+             * @enum {string}
+             */
+            change_type: "added" | "removed";
+            /**
+             * Is Architecture Drift
+             * @default false
+             */
+            is_architecture_drift: boolean;
+            /** Source */
+            source: string;
+            /** Target */
+            target: string;
+        };
+        /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
          * @enum {string}
@@ -730,6 +785,7 @@ export interface components {
             status_reason: string;
             /** Steps */
             steps?: components["schemas"]["TimelineStep"][];
+            structural_diff?: components["schemas"]["StructuralDiff"] | null;
             /** Suggested Cli */
             suggested_cli?: string | null;
             /** Target Branch */
@@ -1038,6 +1094,21 @@ export interface components {
          */
         StepStatus: "running" | "passed" | "failed" | "skipped";
         /**
+         * StructuralDiff
+         * @description Deterministic symbol, dependency, and 2-hop blast-radius diff attached to a Run.
+         */
+        StructuralDiff: {
+            /** Base Sha */
+            base_sha?: string | null;
+            blast_radius?: components["schemas"]["BlastRadiusSummary"];
+            /** Dependency Changes */
+            dependency_changes?: components["schemas"]["DependencyEdgeChange"][];
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Symbol Changes */
+            symbol_changes?: components["schemas"]["SymbolChange"][];
+        };
+        /**
          * Suggestion
          * @description Deterministic read-only improvement suggestion produced by Harness diagnostics.
          */
@@ -1067,6 +1138,31 @@ export interface components {
          * @enum {string}
          */
         SuggestionSeverity: "high" | "medium" | "low";
+        /**
+         * SymbolChange
+         * @description Single class/function/method/export symbol diff detected between base and head.
+         */
+        SymbolChange: {
+            /**
+             * Change Type
+             * @enum {string}
+             */
+            change_type: "added" | "removed" | "modified";
+            /** File Path */
+            file_path: string;
+            /**
+             * Signature Changed
+             * @default false
+             */
+            signature_changed: boolean;
+            /**
+             * Symbol Kind
+             * @enum {string}
+             */
+            symbol_kind: "class" | "function" | "method" | "export";
+            /** Symbol Name */
+            symbol_name: string;
+        };
         /**
          * TelemetryReport
          * @description Aggregated Harness execution KPIs and stage latency distribution.

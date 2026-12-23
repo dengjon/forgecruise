@@ -59,7 +59,6 @@ PYTHON_SIZE_RATCHET_CAPS: dict[str, int] = {
     "forgecruise/workspace.py": 1235,  # Git worktree sandbox, path guard & ephemeral PoC runner
     "forgecruise/hosts/github.py": 1061,  # Single-platform GitHub App JWT + gh CLI adapter
     "forgecruise/hosts/gitlab.py": 1060,  # Single-platform GitLab REST API adapter
-    "forgecruise/models.py": 1054,  # Core Pydantic domain contract catalog
 }
 
 

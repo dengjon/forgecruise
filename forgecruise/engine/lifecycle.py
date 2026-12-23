@@ -14,6 +14,7 @@ from forgecruise.harness.evidence import (
     enrich_diff_stats,
     parse_unified_diff_stats,
 )
+from forgecruise.harness.structural_diff import compute_structural_diff
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodingRequest,
@@ -32,6 +33,7 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
+    StructuralDiff,
     TimelineStep,
     utc_now_iso,
 )
@@ -556,17 +558,63 @@ class _LifecycleMixin(_WorkflowEngineBase):
             authorized_protected_paths=spec.authorized_protected_paths,
         )
 
+    def _collect_structural_diff(
+        self,
+        run: RunRecord,
+        *,
+        worktree_path: Path | None = None,
+        changed_files: list[str] | None = None,
+    ) -> StructuralDiff | None:
+        files = list(changed_files if changed_files is not None else run.changed_files)
+        if not files:
+            return None
+        candidate_root: Path | None = None
+        if worktree_path is not None and worktree_path.is_dir():
+            candidate_root = worktree_path
+        elif run.worktree_path and Path(run.worktree_path).is_dir():
+            candidate_root = Path(run.worktree_path)
+        elif self.repo_root.is_dir():
+            candidate_root = self.repo_root
+        if candidate_root is None:
+            return None
+        with contextlib.suppress(Exception):
+            return compute_structural_diff(
+                candidate_root,
+                base_sha=run.base_sha,
+                head_sha=run.head_sha,
+                changed_files=files,
+            )
+        return None
+
     def _persist_run_evidence(
         self,
         spec: SpecContract,
         run: RunRecord,
         *,
         diff_stats: list[FileDiffStat] | None = None,
+        structural_diff: StructuralDiff | None = None,
+        worktree_path: Path | None = None,
     ) -> EvidenceBrief:
+        existing = (
+            self.store.get_run_detail(run.id)
+            if (diff_stats is None or structural_diff is None)
+            else None
+        )
         resolved_stats = diff_stats
         if resolved_stats is None:
-            existing = self.store.get_run_detail(run.id)
             resolved_stats = list(existing.diff_stats) if existing is not None else []
+        changed_for_struct = (
+            [s.path for s in resolved_stats] if resolved_stats else list(run.changed_files)
+        )
+        resolved_structural = structural_diff
+        if resolved_structural is None and changed_for_struct:
+            resolved_structural = self._collect_structural_diff(
+                run,
+                worktree_path=worktree_path,
+                changed_files=changed_for_struct,
+            )
+        if resolved_structural is None and existing is not None:
+            resolved_structural = existing.structural_diff
         steps = self.store.list_steps(run.id)
         findings = self.store.list_findings(run.id)
         brief = build_evidence_brief(
@@ -576,11 +624,13 @@ class _LifecycleMixin(_WorkflowEngineBase):
             findings=findings,
             diff_stats=resolved_stats,
             protected_paths=self.config.protected_paths,
+            structural_diff=resolved_structural,
         )
         self.store.save_run_evidence(
             run.id,
             diff_stats=resolved_stats if diff_stats is not None else None,
             evidence_brief=brief,
+            structural_diff=resolved_structural,
         )
         return brief
 

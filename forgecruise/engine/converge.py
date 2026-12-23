@@ -410,8 +410,25 @@ class _ConvergeMixin(_PromotionMixin):
             diff_stats = self._collect_diff_stats(
                 worktree_path, base_sha, spec, diff_text=diff_text
             )
-            brief_for_pr = self._persist_run_evidence(spec, run, diff_stats=diff_stats)
-            pr_body = self._render_pr_body(spec, pr_meta, brief=brief_for_pr, diff_stats=diff_stats)
+            structural_for_pr = self._collect_structural_diff(
+                run.model_copy(update={"base_sha": base_sha, "head_sha": head_sha}),
+                worktree_path=worktree_path,
+                changed_files=[s.path for s in diff_stats] or run.changed_files,
+            )
+            brief_for_pr = self._persist_run_evidence(
+                spec,
+                run,
+                diff_stats=diff_stats,
+                structural_diff=structural_for_pr,
+                worktree_path=worktree_path,
+            )
+            pr_body = self._render_pr_body(
+                spec,
+                pr_meta,
+                brief=brief_for_pr,
+                diff_stats=diff_stats,
+                structural_diff=structural_for_pr,
+            )
             try:
                 current_pr = self.host.ensure_pull_request(
                     spec=spec,
@@ -550,7 +567,18 @@ class _ConvergeMixin(_PromotionMixin):
                 diff_stats = self._collect_diff_stats(
                     worktree_path, base_sha, spec, diff_text=diff_text
                 )
-                brief_for_pr = self._persist_run_evidence(spec, run, diff_stats=diff_stats)
+                structural_for_pr = self._collect_structural_diff(
+                    run.model_copy(update={"base_sha": base_sha, "head_sha": head_sha}),
+                    worktree_path=worktree_path,
+                    changed_files=[s.path for s in diff_stats] or run.changed_files,
+                )
+                brief_for_pr = self._persist_run_evidence(
+                    spec,
+                    run,
+                    diff_stats=diff_stats,
+                    structural_diff=structural_for_pr,
+                    worktree_path=worktree_path,
+                )
                 pr_meta = PullRequestMetadata(
                     spec_id=spec.id,
                     spec_sha=current_spec_sha,
@@ -575,7 +603,11 @@ class _ConvergeMixin(_PromotionMixin):
                         target_branch=spec.target_branch,
                         head_sha=head_sha,
                         body=self._render_pr_body(
-                            spec, pr_meta, brief=brief_for_pr, diff_stats=diff_stats
+                            spec,
+                            pr_meta,
+                            brief=brief_for_pr,
+                            diff_stats=diff_stats,
+                            structural_diff=structural_for_pr,
                         ),
                     )
                     if isinstance(self.host, LocalGitAdapter) and self._handoff_enabled():

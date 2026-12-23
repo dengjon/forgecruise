@@ -141,6 +141,7 @@ def ensure_run_detail_evidence(
             findings=detail.findings,
             diff_stats=diff_stats,
             protected_paths=protected_paths,
+            structural_diff=detail.structural_diff,
         )
 
     return detail.model_copy(update={"diff_stats": diff_stats, "evidence_brief": brief})

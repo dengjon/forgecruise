@@ -324,6 +324,7 @@ def register_read_only_routes(app: FastAPI, provider: ReadOnlyDataProvider) -> N
                     runs = [r for r in runs if r.spec_id in matching_ids]
                 run_ids = {r.id for r in runs}
                 findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
+                structural_diffs = store.list_run_structural_diffs(run_ids)
             lessons = lesson_store.list_lessons()
             return build_harness_snapshot(
                 runs=runs,
@@ -331,6 +332,7 @@ def register_read_only_routes(app: FastAPI, provider: ReadOnlyDataProvider) -> N
                 lessons=lessons,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=resolved_spec_ids,
+                structural_diffs_by_run=structural_diffs,
             )
 
         namespaced_runs: list[RunRecord] = []
@@ -356,6 +358,7 @@ def register_read_only_routes(app: FastAPI, provider: ReadOnlyDataProvider) -> N
                     runs = [r for r in runs if r.spec_id in matching_ids]
                 run_ids = {r.id for r in runs}
                 findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
+                structural_diffs = store.list_run_structural_diffs(run_ids)
             lessons = lesson_store.list_lessons()
             all_lessons.extend(lessons)
 
@@ -372,6 +375,7 @@ def register_read_only_routes(app: FastAPI, provider: ReadOnlyDataProvider) -> N
                 lessons=lessons,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=resolved_spec_ids,
+                structural_diffs_by_run=structural_diffs,
             )
             for cluster in snap.clusters:
                 entry = merged_clusters.setdefault(

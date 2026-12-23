@@ -16,6 +16,7 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
+    StructuralDiff,
     TimelineStep,
 )
 
@@ -301,6 +302,7 @@ def build_evidence_brief(
     findings: list[ReviewFinding],
     diff_stats: list[FileDiffStat],
     protected_paths: list[str] | None = None,
+    structural_diff: StructuralDiff | None = None,
 ) -> EvidenceBrief:
     """Build a deterministic human-review decision brief without hiding downgraded risks."""
     spec_title = spec.title if spec is not None else ""
@@ -439,6 +441,39 @@ def build_evidence_brief(
             )
         )
 
+    if structural_diff is not None:
+        blast = structural_diff.blast_radius
+        if blast.architecture_drift_edges > 0:
+            drift_edges = [
+                f"{edge.source} -> {edge.target}"
+                for edge in structural_diff.dependency_changes
+                if edge.change_type == "added" and edge.is_architecture_drift
+            ]
+            risk_audit_items.append(
+                RiskAuditItem(
+                    kind="architecture_drift",
+                    severity="high",
+                    title=(
+                        f"Architecture layer drift detected "
+                        f"({blast.architecture_drift_edges} edge(s))"
+                    ),
+                    detail=", ".join(drift_edges[:6]),
+                )
+            )
+        if blast.risk_level == "high":
+            upstream_preview = ", ".join(blast.impacted_upstream_modules[:6])
+            risk_audit_items.append(
+                RiskAuditItem(
+                    kind="high_blast_radius",
+                    severity="high",
+                    title=(
+                        f"High blast radius ({len(blast.impacted_upstream_modules)} upstream "
+                        f"module(s), {blast.public_signature_changes} public signature change(s))"
+                    ),
+                    detail=upstream_preview or ", ".join(blast.direct_modules[:6]),
+                )
+            )
+
     total_additions = sum(item.additions for item in resolved_stats)
     total_deletions = sum(item.deletions for item in resolved_stats)
     changed_layers = sorted({item.layer for item in resolved_stats if item.layer})
@@ -454,7 +489,12 @@ def build_evidence_brief(
         or total_churn >= 800
     ):
         risk_level: str = "high"
-    elif has_medium_audit or len(changed_layers) >= 3 or total_churn >= 250:
+    elif (
+        has_medium_audit
+        or len(changed_layers) >= 3
+        or total_churn >= 250
+        or (structural_diff is not None and structural_diff.blast_radius.risk_level == "medium")
+    ):
         risk_level = "medium"
     else:
         risk_level = "low"
@@ -482,6 +522,8 @@ def build_evidence_brief(
 def render_evidence_brief_markdown(
     brief: EvidenceBrief,
     diff_stats: list[FileDiffStat] | None = None,
+    *,
+    structural_diff: StructuralDiff | None = None,
 ) -> str:
     """Render a scannable, risk-transparent Markdown decision brief for Pull Requests."""
     stats = list(diff_stats or [])
@@ -561,6 +603,39 @@ def render_evidence_brief_markdown(
         lines.extend(["", "#### Verification Highlights", ""])
         for hl in brief.verify_highlights[:5]:
             lines.append(f"- `{hl.replace('`', '')}`")
+
+    if structural_diff is not None and (
+        structural_diff.symbol_changes
+        or structural_diff.dependency_changes
+        or structural_diff.blast_radius.impacted_upstream_modules
+    ):
+        blast = structural_diff.blast_radius
+        lines.extend(
+            [
+                "",
+                "### Architecture Impact & Blast Radius",
+                "",
+                (
+                    f"- **Blast Risk**: `{blast.risk_level.upper()}` · "
+                    f"**Direct Modules**: {len(blast.direct_modules)} · "
+                    f"**Upstream Impacted (2-hop)**: {len(blast.impacted_upstream_modules)} "
+                    f"(hop1={len(blast.impacted_depth_1)}, hop2={len(blast.impacted_depth_2)}) · "
+                    f"**Public Sig Changes**: {blast.public_signature_changes} · "
+                    f"**Drift Edges**: {blast.architecture_drift_edges}"
+                ),
+            ]
+        )
+        if blast.impacted_depth_1:
+            preview = ", ".join(f"`{m}`" for m in blast.impacted_depth_1[:10])
+            lines.append(f"- **Direct Upstream Callers (Hop 1)**: {preview}")
+        if structural_diff.symbol_changes:
+            lines.append(f"- **Symbol Changes ({len(structural_diff.symbol_changes)})**:")
+            for sym in structural_diff.symbol_changes[:12]:
+                sig_note = " *(signature changed)*" if sym.signature_changed else ""
+                lines.append(
+                    f"  - `{sym.change_type}` `{sym.symbol_kind}` `{sym.symbol_name}` "
+                    f"in `{sym.file_path}`{sig_note}"
+                )
 
     if stats:
         lines.extend(

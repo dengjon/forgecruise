@@ -19,6 +19,7 @@ from forgecruise.models import (
     RunStage,
     StepKind,
     StepStatus,
+    StructuralDiff,
     TimelineStep,
     utc_now_iso,
 )
@@ -500,8 +501,9 @@ class _RunsMixin(_StoreBase):
         *,
         diff_stats: list[FileDiffStat] | None = None,
         evidence_brief: EvidenceBrief | None = None,
+        structural_diff: StructuralDiff | None = None,
     ) -> None:
-        """Persist deterministic `diff_stats` and/or `evidence_brief` snapshots on a run."""
+        """Persist deterministic `diff_stats`, `evidence_brief`, and/or `structural_diff`."""
         updates: list[str] = []
         params: list[Any] = []
         if diff_stats is not None:
@@ -510,6 +512,9 @@ class _RunsMixin(_StoreBase):
         if evidence_brief is not None:
             updates.append("evidence_brief_json=?")
             params.append(evidence_brief.model_dump_json())
+        if structural_diff is not None:
+            updates.append("structural_diff_json=?")
+            params.append(structural_diff.model_dump_json())
         if not updates:
             return
         updates.append("updated_at=?")
@@ -521,8 +526,32 @@ class _RunsMixin(_StoreBase):
                 params,
             )
 
+    def list_run_structural_diffs(
+        self,
+        run_ids: set[str] | None = None,
+    ) -> dict[str, StructuralDiff]:
+        """Return persisted `StructuralDiff` payloads keyed by `run_id` for Harness diagnostics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, structural_diff_json FROM runs "
+                "WHERE structural_diff_json IS NOT NULL AND structural_diff_json != ''"
+            ).fetchall()
+        result: dict[str, StructuralDiff] = {}
+        for row in rows:
+            rid = str(row["id"])
+            if run_ids is not None and rid not in run_ids:
+                continue
+            raw = row["structural_diff_json"]
+            if not raw:
+                continue
+            try:
+                result[rid] = StructuralDiff.model_validate_json(raw)
+            except ValueError:
+                continue
+        return result
+
     def get_run_detail(self, run_id: str) -> RunDetail | None:
-        """Load a `RunDetail` including ordered steps, findings, diff stats, and evidence brief."""
+        """Load a `RunDetail` including steps, findings, diff stats, brief, and structural diff."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
@@ -549,10 +578,19 @@ class _RunsMixin(_StoreBase):
             except ValueError:
                 evidence_brief = None
 
+        raw_sdiff = row["structural_diff_json"]
+        structural_diff: StructuralDiff | None = None
+        if raw_sdiff:
+            try:
+                structural_diff = StructuralDiff.model_validate_json(raw_sdiff)
+            except ValueError:
+                structural_diff = None
+
         return RunDetail(
             **run.model_dump(),
             steps=steps,
             findings=findings,
             diff_stats=diff_stats,
             evidence_brief=evidence_brief,
+            structural_diff=structural_diff,
         )

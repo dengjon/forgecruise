@@ -14,6 +14,7 @@ from forgecruise.models import (
     NeedsHumanGate,
     ReviewFinding,
     RunRecord,
+    StructuralDiff,
     Suggestion,
     SuggestionSeverity,
     TelemetryReport,
@@ -105,6 +106,7 @@ def generate_suggestions(
     lessons: list[Lesson],
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
+    structural_diffs_by_run: dict[str, StructuralDiff] | None = None,
 ) -> list[Suggestion]:
     """Produce deterministic read-only engineering improvement suggestions."""
     suggestions: list[Suggestion] = []
@@ -262,6 +264,62 @@ def generate_suggestions(
             cli_command=f"forgecruise harness report{cli_project_flag}",
         )
 
+    if structural_diffs_by_run:
+        run_by_id = {run.id: run for run in runs}
+        drift_runs: list[str] = []
+        high_blast_runs: list[str] = []
+        for run_id, sdiff in structural_diffs_by_run.items():
+            if run_id not in run_by_id:
+                continue
+            if sdiff.blast_radius.architecture_drift_edges > 0:
+                drift_runs.append(run_id)
+            elif sdiff.blast_radius.risk_level == "high":
+                high_blast_runs.append(run_id)
+        if drift_runs:
+            affected = sorted({run_by_id[rid].spec_id for rid in drift_runs})
+            all_res = bool(
+                resolved_ids
+                and affected
+                and all(spec_id.strip().upper() in resolved_ids for spec_id in affected)
+            )
+            _add(
+                category="architecture",
+                severity=SuggestionSeverity.LOW if all_res else SuggestionSeverity.HIGH,
+                title="Resolve architecture layer drift introduced in recent runs",
+                evidence=(
+                    f"{len(drift_runs)} run(s) introduced cross-layer or lateral dependency drift "
+                    f"({', '.join(affected)})."
+                ),
+                action_hint=(
+                    "Inspect the Architecture Map and refactor upward or cross-adapter imports "
+                    "into shared lower-layer modules."
+                ),
+                cli_command=f"forgecruise harness arch{cli_project_flag}",
+                resolved=all_res,
+            )
+        elif len(high_blast_runs) >= 2:
+            affected = sorted({run_by_id[rid].spec_id for rid in high_blast_runs})
+            all_res = bool(
+                resolved_ids
+                and affected
+                and all(spec_id.strip().upper() in resolved_ids for spec_id in affected)
+            )
+            _add(
+                category="architecture",
+                severity=SuggestionSeverity.LOW if all_res else SuggestionSeverity.MEDIUM,
+                title="Recurring high blast-radius diffs across core modules",
+                evidence=(
+                    f"{len(high_blast_runs)} recent runs touched high-fan-in modules or "
+                    f"changed multiple public signatures ({', '.join(affected)})."
+                ),
+                action_hint=(
+                    "Decompose large shared modules or isolate contract changes behind narrow "
+                    "Specs with explicit `depends_on`."
+                ),
+                cli_command=f"forgecruise harness arch{cli_project_flag}",
+                resolved=all_res,
+            )
+
     return suggestions
 
 
@@ -272,6 +330,7 @@ def build_harness_snapshot(
     lessons: list[Lesson],
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
+    structural_diffs_by_run: dict[str, StructuralDiff] | None = None,
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
     telemetry = compute_telemetry(runs, findings)
@@ -283,6 +342,7 @@ def build_harness_snapshot(
         lessons=lessons,
         cli_project_flag=cli_project_flag,
         resolved_spec_ids=resolved_spec_ids,
+        structural_diffs_by_run=structural_diffs_by_run,
     )
     return HarnessSnapshot(
         telemetry=telemetry,

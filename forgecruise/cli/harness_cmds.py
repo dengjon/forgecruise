@@ -38,6 +38,7 @@ def cmd_harness_report(
             findings=store.list_all_findings(),
             lessons=lesson_store.list_lessons(),
             cli_project_flag=ctx.cli_project_flag,
+            structural_diffs_by_run=store.list_run_structural_diffs(),
         )
 
     if json_mode:
@@ -66,6 +67,7 @@ def cmd_harness_diagnose(
             findings=store.list_all_findings(),
             lessons=lesson_store.list_lessons(),
             cli_project_flag=ctx.cli_project_flag,
+            structural_diffs_by_run=store.list_run_structural_diffs(),
         )
 
     if json_mode:

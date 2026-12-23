@@ -36,6 +36,7 @@ from forgecruise.models import (
     RunRecord,
     SpecContract,
     SpecStatus,
+    StructuralDiff,
     compute_spec_sha,
     render_pr_metadata_comment,
 )
@@ -195,13 +196,16 @@ class _WorkflowEngineBase:
         *,
         brief: EvidenceBrief | None = None,
         diff_stats: list[FileDiffStat] | None = None,
+        structural_diff: StructuralDiff | None = None,
     ) -> str:
         sections = [
             f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).",
             f"Target branch: `{spec.target_branch}`",
         ]
         if brief is not None:
-            brief_md = render_evidence_brief_markdown(brief, diff_stats)
+            brief_md = render_evidence_brief_markdown(
+                brief, diff_stats, structural_diff=structural_diff
+            )
             if brief_md:
                 sections.append(brief_md)
         sections.append(render_pr_metadata_comment(metadata))
@@ -520,6 +524,7 @@ class _WorkflowEngineBase:
         *,
         brief: EvidenceBrief | None = None,
         diff_stats: list[FileDiffStat] | None = None,
+        structural_diff: StructuralDiff | None = None,
     ) -> str:
         header = (
             f"Consolidated Promotion Pull Request for **{spec.id}**: "
@@ -532,7 +537,9 @@ class _WorkflowEngineBase:
                 f"`{spec.promote_from}`._"
             )
             if brief is not None:
-                brief_md = render_evidence_brief_markdown(brief, diff_stats)
+                brief_md = render_evidence_brief_markdown(
+                    brief, diff_stats, structural_diff=structural_diff
+                )
                 if brief_md:
                     return f"{base}\n\n{brief_md}"
             return base
@@ -555,7 +562,9 @@ class _WorkflowEngineBase:
             lines.append(f"| `{member.id}` | {safe_title} | {owner} | {sub_pr} | {merge_sha} |")
         body = "\n".join(lines)
         if brief is not None:
-            brief_md = render_evidence_brief_markdown(brief, diff_stats)
+            brief_md = render_evidence_brief_markdown(
+                brief, diff_stats, structural_diff=structural_diff
+            )
             if brief_md:
                 return f"{body}\n\n{brief_md}"
         return body
