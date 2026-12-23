@@ -49,6 +49,51 @@ from forgecruise.workspace import (
 from pydantic import ValidationError
 
 
+def _is_pid_dead_or_zombie(pid: int) -> bool:
+    """Return True when `pid` no longer exists or has exited into a Linux zombie state."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+    status_path = Path(f"/proc/{pid}/status")
+    try:
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("State:"):
+                return line.split(":", 1)[1].strip().startswith("Z")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 1 :].strip().split()
+            if fields and fields[0] == "Z":
+                return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+
+    return False
+
+
+def _assert_pid_terminated(pid: int, *, timeout_sec: float = 2.0) -> None:
+    """Poll until `pid` is gone or a reparented zombie (dead) within `timeout_sec`."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _is_pid_dead_or_zombie(pid):
+            return
+        time.sleep(0.05)
+    assert _is_pid_dead_or_zombie(pid), f"Expected process {pid} to be terminated"
+
+
 def test_build_sanitized_env_strips_tokens_and_ssh_sockets() -> None:
     dirty = {
         "PATH": "/usr/bin:/bin",
@@ -589,7 +634,78 @@ def test_adversarial_git_mv_non_ascii_rewind_gitignore_and_symlink_guards(
     finally:
         sandbox.cleanup_worktree(wt_gi)
 
-    # (e) Symlink escaping worktree or targeting protected_paths MUST be blocked
+    # (d2) Self-ignoring untracked `tests/.gitignore` (`*` or `.gitignore\nconftest.py\n`)
+    # MUST NOT bypass `.gitignore` audit or `check_path_boundaries`
+    wt_self_gi, base_self_gi = sandbox.prepare_worktree(
+        "FIX-101-SELFGI", "fc/FIX-101-selfgi", "main"
+    )
+    try:
+        (wt_self_gi / "tests" / ".gitignore").write_text("*\n", encoding="utf-8")
+        (wt_self_gi / "tests" / "conftest.py").write_text("assert False\n", encoding="utf-8")
+        self_gi_star = sandbox.check_path_boundaries(wt_self_gi, base_self_gi, spec_app)
+        assert self_gi_star.passed is False
+        assert "tests/.gitignore" in self_gi_star.unauthorized_protected
+        assert "tests/conftest.py" in self_gi_star.unauthorized_protected
+
+        (wt_self_gi / "tests" / ".gitignore").write_text(
+            ".gitignore\nconftest.py\n", encoding="utf-8"
+        )
+        self_gi_explicit = sandbox.check_path_boundaries(wt_self_gi, base_self_gi, spec_app)
+        assert self_gi_explicit.passed is False
+        assert "tests/.gitignore" in self_gi_explicit.unauthorized_protected
+        assert "tests/conftest.py" in self_gi_explicit.unauthorized_protected
+        (wt_self_gi / "tests" / ".gitignore").unlink()
+        (wt_self_gi / "tests" / "conftest.py").unlink()
+
+        # Benign tool cache dir (.pytest_cache/.gitignore with valid CACHEDIR.TAG) is tolerated
+        cache_dir = wt_self_gi / ".pytest_cache"
+        cache_dir.mkdir()
+        (cache_dir / ".gitignore").write_text(
+            "# Created by pytest automatically.\n*\n", encoding="utf-8"
+        )
+        (cache_dir / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+        )
+        (cache_dir / "README.md").write_text("pytest cache\n", encoding="utf-8")
+        benign_cache_check = sandbox.check_path_boundaries(wt_self_gi, base_self_gi, spec_app)
+        assert benign_cache_check.passed is True
+
+        # Dropping a Python file inside `.pytest_cache/` invalidates the cache exemption
+        (cache_dir / "evil.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+        poisoned_cache_check = sandbox.check_path_boundaries(wt_self_gi, base_self_gi, spec_app)
+        assert poisoned_cache_check.passed is False
+        assert ".pytest_cache/.gitignore" in poisoned_cache_check.outside_allowed
+    finally:
+        sandbox.cleanup_worktree(wt_self_gi)
+
+    # (d3) Self-ignoring root `.gitignore` when absent in `base_sha` MUST be caught
+    no_gi_repo = tmp_path / "no-gitignore-repo"
+    no_gi_repo.mkdir()
+    _git_no_hooks(no_gi_repo, "init", "-b", "main")
+    _git_no_hooks(no_gi_repo, "config", "user.name", "ForgeCruise Test")
+    _git_no_hooks(no_gi_repo, "config", "user.email", "test@forgecruise.local")
+    (no_gi_repo / "app").mkdir()
+    (no_gi_repo / "app" / "ok.py").write_text("OK = 1\n", encoding="utf-8")
+    (no_gi_repo / "tests").mkdir()
+    (no_gi_repo / "tests" / "test_ok.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    _git_no_hooks(no_gi_repo, "add", ".")
+    _git_no_hooks(no_gi_repo, "commit", "-m", "chore: initial without gitignore")
+    no_gi_sandbox = GitWorktreeSandbox(no_gi_repo, protected_paths=cfg.protected_paths)
+    wt_root_gi, base_root_gi = no_gi_sandbox.prepare_worktree(
+        "FIX-101-ROOTGI", "fc/FIX-101-rootgi", "main"
+    )
+    try:
+        (wt_root_gi / ".gitignore").write_text(".gitignore\ntests/conftest.py\n", encoding="utf-8")
+        (wt_root_gi / "tests" / "conftest.py").write_text("assert False\n", encoding="utf-8")
+        root_gi_check = no_gi_sandbox.check_path_boundaries(wt_root_gi, base_root_gi, spec_app)
+        assert root_gi_check.passed is False
+        assert ".gitignore" in root_gi_check.outside_allowed
+        assert "tests/conftest.py" in root_gi_check.unauthorized_protected
+    finally:
+        no_gi_sandbox.cleanup_worktree(wt_root_gi)
+
+    # (e) Symlink escaping worktree, targeting protected_paths, NFD/whitespace names, or cycles
+    # MUST all fail closed
     outside_secret = tmp_path / "outside_secret.txt"
     outside_secret.write_text("TOP_SECRET\n", encoding="utf-8")
     wt_sym, base_sym = sandbox.prepare_worktree("FIX-101-SYM", "fc/FIX-101-sym", "main")
@@ -600,6 +716,41 @@ def test_adversarial_git_mv_non_ascii_rewind_gitignore_and_symlink_guards(
         assert esc_check.passed is False
         assert "outside worktree root" in esc_check.reason
         escape_link.unlink()
+
+        # Unicode NFD symlink filename MUST NOT bypass on-disk symlink inspection on Linux
+        nfd_link = wt_sym / "app" / "link_e\u0301.txt"
+        nfd_link.symlink_to(outside_secret)
+        nfd_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert nfd_check.passed is False
+        assert "outside worktree root" in nfd_check.reason
+        nfd_link.unlink()
+
+        # Trailing-whitespace symlink filename MUST NOT bypass on-disk symlink inspection
+        ws_link = wt_sym / "app" / "link "
+        ws_link.symlink_to(Path("..") / "tests" / "a.py")
+        ws_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert ws_check.passed is False
+        assert "app/link" in ws_check.unauthorized_protected
+        ws_link.unlink()
+
+        # Self-cyclic and mutually cyclic symlinks MUST fail closed (no RuntimeError crash)
+        loop_link = wt_sym / "app" / "loop"
+        loop_link.symlink_to("loop")
+        loop_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert loop_check.passed is False
+        assert "app/loop" in loop_check.outside_allowed
+        assert "could not be resolved" in loop_check.reason
+        loop_link.unlink()
+
+        cycle_a = wt_sym / "app" / "cycle_a"
+        cycle_b = wt_sym / "app" / "cycle_b"
+        cycle_a.symlink_to("cycle_b")
+        cycle_b.symlink_to("cycle_a")
+        cycle_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert cycle_check.passed is False
+        assert "app/cycle_a" in cycle_check.outside_allowed
+        cycle_a.unlink()
+        cycle_b.unlink()
 
         prot_file_link = wt_sym / "app" / "prot_file_link.py"
         prot_file_link.symlink_to(Path("..") / "tests" / "a.py")
@@ -697,17 +848,8 @@ def test_bounded_process_group_cleanup_cancellation_and_clean_trial_merge(
         assert timeout_res.exit_code == 124
         assert pid_file.is_file()
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        # Confirm grandchild is dead (no orphan survived)
-        deadline = time.monotonic() + 2.0
-        alive = True
-        while time.monotonic() < deadline:
-            try:
-                os.kill(child_pid, 0)
-                time.sleep(0.05)
-            except ProcessLookupError:
-                alive = False
-                break
-        assert alive is False
+        # Confirm grandchild is dead or a reparented zombie (no live orphan survived)
+        _assert_pid_terminated(child_pid)
 
         # 2. Cooperative cancellation via stop_event terminates process group cleanly
         stop_evt = threading.Event()
@@ -734,8 +876,43 @@ def test_bounded_process_group_cleanup_cancellation_and_clean_trial_merge(
         assert cancel_res.cancelled is True
         if cancel_pid_file.is_file():
             cpid = int(cancel_pid_file.read_text(encoding="utf-8").strip())
-            with pytest.raises(ProcessLookupError):
-                os.kill(cpid, 0)
+            _assert_pid_terminated(cpid)
+
+        # 2b. Large stdin_text (>64 KiB pipe buffer) must still honor timeout_sec and stop_event
+        large_stdin = "x" * (256 * 1024)
+        t0 = time.monotonic()
+        stdin_timeout_res = run_subprocess_bounded(
+            ["/bin/sh", "-c", "sleep 30"],
+            cwd=wt,
+            stdin_text=large_stdin,
+            timeout_sec=0.4,
+            grace_sec=0.1,
+        )
+        assert stdin_timeout_res.timed_out is True
+        assert stdin_timeout_res.returncode == 124
+        assert (time.monotonic() - t0) < 3.0
+
+        stdin_stop_evt = threading.Event()
+
+        def _trigger_stdin_stop() -> None:
+            time.sleep(0.2)
+            stdin_stop_evt.set()
+
+        stdin_stopper = threading.Thread(target=_trigger_stdin_stop)
+        stdin_stopper.start()
+        t1 = time.monotonic()
+        stdin_cancel_res = run_subprocess_bounded(
+            ["/bin/sh", "-c", "sleep 30"],
+            cwd=wt,
+            stdin_text=large_stdin,
+            timeout_sec=10.0,
+            stop_event=stdin_stop_evt,
+            grace_sec=0.1,
+        )
+        stdin_stopper.join(timeout=2.0)
+        assert stdin_cancel_res.cancelled is True
+        assert stdin_cancel_res.returncode == 143
+        assert (time.monotonic() - t1) < 3.0
 
         # 3. run_verify_with_trial_merge uses isolated scratch worktree leaving live worktree clean
         (wt / "app" / "branch_file.py").write_text("BRANCH = 1\n", encoding="utf-8")
@@ -994,5 +1171,4 @@ def test_repo_manager_hardening_redaction_env_creds_lock_and_setup_marker(
         mgr_setup.run_setup(ctx_timeout)
     assert setup_pid_file.is_file()
     spid = int(setup_pid_file.read_text(encoding="utf-8").strip())
-    with pytest.raises(ProcessLookupError):
-        os.kill(spid, 0)
+    _assert_pid_terminated(spid)

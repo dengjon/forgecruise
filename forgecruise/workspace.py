@@ -205,21 +205,35 @@ def run_subprocess_bounded(
     stderr_thread = threading.Thread(
         target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True
     )
-    stdout_thread.start()
-    stderr_thread.start()
+    stdin_thread: threading.Thread | None = None
 
-    if stdin_text is not None and proc.stdin is not None:
+    def _feed_stdin(stream: object, payload: str) -> None:
+        if stream is None:
+            return
         try:
-            proc.stdin.write(stdin_text)
-        except BrokenPipeError:
+            chunk_size = 16384
+            for offset in range(0, len(payload), chunk_size):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                stream.write(payload[offset : offset + chunk_size])  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+        except (BrokenPipeError, OSError, ValueError, RuntimeError):
             pass
         finally:
-            with suppress(OSError):
-                proc.stdin.close()
+            with suppress(OSError, ValueError, RuntimeError):
+                stream.close()  # type: ignore[attr-defined]
 
     timed_out = False
     cancelled = False
     try:
+        stdout_thread.start()
+        stderr_thread.start()
+        if stdin_text is not None and proc.stdin is not None:
+            stdin_thread = threading.Thread(
+                target=_feed_stdin, args=(proc.stdin, stdin_text), daemon=True
+            )
+            stdin_thread.start()
+
         while True:
             if stop_event is not None and stop_event.is_set():
                 cancelled = True
@@ -240,23 +254,38 @@ def run_subprocess_bounded(
         if timed_out or cancelled:
             _terminate_process_group(proc, pgid, grace_sec=grace_sec)
         else:
-            # Wait briefly for pipe EOF; if an orphaned grandchild still holds stdout/stderr open,
-            # terminate the process group so we never deadlock on pipe reads.
+            # Wait briefly for pipe EOF; if an orphaned grandchild still holds stdio open,
+            # terminate the process group so we never deadlock on pipe reads/writes.
             drain_wait = 0.5
             if deadline is not None:
                 drain_wait = min(drain_wait, max(0.05, deadline - time.monotonic()))
             stdout_thread.join(timeout=drain_wait)
             stderr_thread.join(timeout=drain_wait)
-            if stdout_thread.is_alive() or stderr_thread.is_alive():
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=drain_wait)
+            if (
+                stdout_thread.is_alive()
+                or stderr_thread.is_alive()
+                or (stdin_thread is not None and stdin_thread.is_alive())
+            ):
                 _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
     finally:
         if proc.poll() is None:
             _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
-        stdout_thread.join(timeout=1.0)
-        stderr_thread.join(timeout=1.0)
+        if stdin_thread is not None and stdin_thread.is_alive():
+            stdin_thread.join(timeout=0.5)
+        if proc.stdin is not None:
+            with suppress(OSError, ValueError, RuntimeError):
+                proc.stdin.close()
+        if stdin_thread is not None and stdin_thread.is_alive():
+            stdin_thread.join(timeout=0.5)
+        if stdout_thread.is_alive():
+            stdout_thread.join(timeout=1.0)
+        if stderr_thread.is_alive():
+            stderr_thread.join(timeout=1.0)
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
-                with suppress(OSError):
+                with suppress(OSError, ValueError, RuntimeError):
                     stream.close()
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
@@ -861,17 +890,223 @@ class GitWorktreeSandbox:
         ).stdout.strip()
         return True, new_base, new_head
 
+    _BENIGN_TOOL_CACHE_DIRS: frozenset[str] = frozenset(
+        {".pytest_cache", ".ruff_cache", ".mypy_cache"}
+    )
+    _CACHEDIR_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+    _DISALLOWED_CACHE_SUFFIXES: frozenset[str] = frozenset(
+        {".py", ".pyi", ".pth", ".sh", ".bash", ".zsh", ".so", ".dylib"}
+    )
+
     @staticmethod
     def _split_nul_paths(raw: str) -> list[str]:
         return [item for item in raw.split("\x00") if item]
 
-    def collect_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
-        """Collect all committed, staged, unstaged, and untracked files since `base_sha`.
+    @staticmethod
+    def _is_gitignore_rel_path(raw_rel: str) -> bool:
+        return raw_rel == ".gitignore" or raw_rel.endswith("/.gitignore")
 
-        Uses 2-dot `git diff --no-renames --name-only -z <base_sha>` (immune to `git mv`
-        rename omission, `git reset --hard HEAD~N` rewinds, and `core.quotePath` quoting)
-        plus NUL-delimited untracked file enumeration.
-        """
+    def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
+        """Return True only for untouched standard pytest/ruff/mypy cache `.gitignore` dirs."""
+        if "/" not in raw_gi_rel:
+            return False
+        cache_name, filename = raw_gi_rel.split("/", 1)
+        if filename != ".gitignore" or cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
+            return False
+        if any(
+            match_repo_path_rule(raw_gi_rel, rule, case_insensitive=True)
+            or match_repo_path_rule(f"{cache_name}/", rule, case_insensitive=True)
+            for rule in self.protected_paths
+        ):
+            return False
+
+        cache_dir = worktree_path / cache_name
+        gi_path = cache_dir / ".gitignore"
+        tag_path = cache_dir / "CACHEDIR.TAG"
+        try:
+            if cache_dir.is_symlink() or not cache_dir.is_dir():
+                return False
+            if gi_path.is_symlink() or not gi_path.is_file():
+                return False
+            if tag_path.is_symlink() or not tag_path.is_file():
+                return False
+            tag_text = tag_path.read_text(encoding="utf-8", errors="ignore")
+            if not tag_text.startswith(self._CACHEDIR_TAG_SIGNATURE):
+                return False
+            gi_lines = [
+                line.strip()
+                for line in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            if gi_lines != ["*"]:
+                return False
+            for dirpath, dirnames, filenames in os.walk(cache_dir, followlinks=False):
+                dir_p = Path(dirpath)
+                for dname in dirnames:
+                    if (dir_p / dname).is_symlink():
+                        return False
+                for fname in filenames:
+                    fpath = dir_p / fname
+                    if fpath.is_symlink():
+                        return False
+                    if fname == ".gitignore" and fpath != gi_path:
+                        return False
+                    if fpath.suffix.casefold() in self._DISALLOWED_CACHE_SUFFIXES:
+                        return False
+        except OSError:
+            return False
+        return True
+
+    def _load_gitignore_diff_state(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        raw_gi_rel: str,
+        cache: dict[str, tuple[set[str] | None, list[str], bool]],
+    ) -> tuple[set[str] | None, list[str], bool]:
+        """Return `(base_lines_or_none, curr_raw_lines, removed_negation)` for `raw_gi_rel`."""
+        cached = cache.get(raw_gi_rel)
+        if cached is not None:
+            return cached
+
+        base_proc = self._run_git(
+            ["show", f"{base_sha}:{raw_gi_rel}"],
+            cwd=worktree_path,
+            check=False,
+        )
+        gi_path = worktree_path / raw_gi_rel
+        curr_raw_lines = (
+            gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if gi_path.is_file()
+            else []
+        )
+        if base_proc.returncode != 0:
+            state: tuple[set[str] | None, list[str], bool] = (None, curr_raw_lines, False)
+        else:
+            base_set = {
+                line.strip()
+                for line in base_proc.stdout.splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+            curr_set = {
+                line.strip()
+                for line in curr_raw_lines
+                if line.strip() and not line.strip().startswith("#")
+            }
+            removed_negation = any(line.startswith("!") for line in (base_set - curr_set))
+            state = (base_set, curr_raw_lines, removed_negation)
+        cache[raw_gi_rel] = state
+        return state
+
+    def _is_ignore_rule_newly_added(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        source: str,
+        linenum_raw: str,
+        pattern: str,
+        cache: dict[str, tuple[set[str] | None, list[str], bool]],
+    ) -> bool:
+        """Return True if the matching rule in `source` was added/altered since `base_sha`."""
+        base_set, curr_raw_lines, removed_negation = self._load_gitignore_diff_state(
+            worktree_path, base_sha, source, cache
+        )
+        if base_set is None or removed_negation:
+            return True
+        raw_line = pattern.strip()
+        if linenum_raw.isdigit():
+            line_idx = int(linenum_raw) - 1
+            if 0 <= line_idx < len(curr_raw_lines):
+                raw_line = curr_raw_lines[line_idx].strip()
+        return raw_line not in base_set
+
+    def _discover_hidden_gitignores(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        raw_changed_files: list[str],
+    ) -> list[str]:
+        """Discover untracked ignored `.gitignore` files (e.g. self-ignoring `tests/.gitignore`)."""
+        ignored_gitignores = self._split_nul_paths(
+            self._run_git(
+                [
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".gitignore",
+                    "**/.gitignore",
+                ],
+                cwd=worktree_path,
+            ).stdout
+        )
+        if not ignored_gitignores:
+            return []
+
+        touched_raw_gitignores = {
+            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
+        }
+        candidates = [gi for gi in ignored_gitignores if gi not in touched_raw_gitignores]
+        if not candidates:
+            return []
+
+        parent_probes = sorted({f"{gi.rsplit('/', 1)[0]}/" for gi in candidates if "/" in gi})
+        probes = [*candidates, *parent_probes]
+        check_proc = self._run_git(
+            ["check-ignore", "-v", "-z", "--stdin"],
+            cwd=worktree_path,
+            stdin_text="\x00".join(probes) + "\x00",
+            check=False,
+        )
+        if check_proc.returncode not in {0, 1}:
+            return sorted(
+                gi
+                for gi in candidates
+                if not self._is_clean_tool_cache_gitignore(worktree_path, gi)
+            )
+
+        ignore_info: dict[str, tuple[str, str, str]] = {}
+        tokens = check_proc.stdout.split("\x00")
+        for idx in range(0, len(tokens) - 3, 4):
+            src, linenum_raw, pattern, pathname = (
+                tokens[idx],
+                tokens[idx + 1],
+                tokens[idx + 2],
+                tokens[idx + 3],
+            )
+            if pathname:
+                ignore_info[pathname] = (src, linenum_raw, pattern)
+
+        ignored_set = set(ignored_gitignores)
+        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
+        hidden: list[str] = []
+        for gi in candidates:
+            if self._is_clean_tool_cache_gitignore(worktree_path, gi):
+                continue
+            if "/" in gi:
+                parent_probe = f"{gi.rsplit('/', 1)[0]}/"
+                parent_match = ignore_info.get(parent_probe)
+                if parent_match is not None:
+                    parent_source, parent_linenum, parent_pattern = parent_match
+                    if parent_source not in ignored_set:
+                        if parent_source not in touched_raw_gitignores:
+                            continue
+                        if not self._is_ignore_rule_newly_added(
+                            worktree_path,
+                            base_sha,
+                            parent_source,
+                            parent_linenum,
+                            parent_pattern,
+                            diff_state_cache,
+                        ):
+                            continue
+            hidden.append(gi)
+        return sorted(set(hidden))
+
+    def _collect_raw_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
+        """Collect raw NUL-delimited changed, untracked, and hidden `.gitignore` paths."""
         working_vs_base = self._split_nul_paths(
             self._run_git(
                 ["diff", "--no-renames", "--name-only", "-z", base_sha, "--"],
@@ -890,24 +1125,41 @@ class GitWorktreeSandbox:
                 cwd=worktree_path,
             ).stdout
         )
+        raw_changed = sorted(
+            {
+                item
+                for item in (*working_vs_base, *cached_vs_base, *untracked)
+                if item and item != "."
+            }
+        )
+        hidden_gitignores = self._discover_hidden_gitignores(worktree_path, base_sha, raw_changed)
+        if hidden_gitignores:
+            raw_changed = sorted({*raw_changed, *hidden_gitignores})
+        return raw_changed
+
+    def collect_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
+        """Collect all committed, staged, unstaged, and untracked files since `base_sha`.
+
+        Uses 2-dot `git diff --no-renames --name-only -z <base_sha>` (immune to `git mv`
+        rename omission, `git reset --hard HEAD~N` rewinds, and `core.quotePath` quoting)
+        plus NUL-delimited untracked and self-ignoring `.gitignore` file enumeration.
+        """
+        raw_changed = self._collect_raw_changed_files(worktree_path, base_sha)
         combined = {
-            _normalize_repo_rel_path(item)
-            for item in (*working_vs_base, *cached_vs_base, *untracked)
-            if item.strip()
+            norm
+            for item in raw_changed
+            if item.strip() and (norm := _normalize_repo_rel_path(item)) and norm != "."
         }
-        return sorted(item for item in combined if item and item != ".")
+        return sorted(combined)
 
     def _collect_newly_ignored_files(
-        self, worktree_path: Path, base_sha: str, changed_files: list[str]
+        self, worktree_path: Path, base_sha: str, raw_changed_files: list[str]
     ) -> list[str]:
-        """Audit `.gitignore` tampering and return files newly hidden by modified `.gitignore`s."""
-        touched_gitignores = {
-            norm
-            for item in changed_files
-            if (norm := _normalize_repo_rel_path(item))
-            and (norm == ".gitignore" or norm.endswith("/.gitignore"))
+        """Audit `.gitignore` tampering and return raw newly hidden paths."""
+        touched_raw_gitignores = {
+            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
         }
-        if not touched_gitignores:
+        if not touched_raw_gitignores:
             return []
 
         ignored_raw = self._run_git(
@@ -925,69 +1177,26 @@ class GitWorktreeSandbox:
             check=False,
         )
         if check_proc.returncode not in {0, 1}:
-            return sorted(
-                norm
-                for item in ignored_files
-                if (norm := _normalize_repo_rel_path(item)) and norm != "."
-            )
+            return sorted({item for item in ignored_files if item and item != "."})
 
-        # Cache base-commit gitignore lines and negation-removal status per touched `.gitignore`
-        base_lines_cache: dict[str, set[str] | None] = {}
-        curr_lines_cache: dict[str, list[str]] = {}
-        removed_negation_cache: dict[str, bool] = {}
-
-        for gi_rel in touched_gitignores:
-            base_proc = self._run_git(
-                ["show", f"{base_sha}:{gi_rel}"],
-                cwd=worktree_path,
-                check=False,
-            )
-            gi_path = worktree_path / gi_rel
-            curr_raw_lines = (
-                gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if gi_path.is_file()
-                else []
-            )
-            curr_lines_cache[gi_rel] = curr_raw_lines
-            if base_proc.returncode != 0:
-                base_lines_cache[gi_rel] = None
-                removed_negation_cache[gi_rel] = False
-            else:
-                base_set = {
-                    line.strip()
-                    for line in base_proc.stdout.splitlines()
-                    if line.strip() and not line.strip().startswith("#")
-                }
-                curr_set = {
-                    line.strip()
-                    for line in curr_raw_lines
-                    if line.strip() and not line.strip().startswith("#")
-                }
-                base_lines_cache[gi_rel] = base_set
-                removed_negation_cache[gi_rel] = any(
-                    line.startswith("!") for line in (base_set - curr_set)
-                )
-
+        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
         tokens = check_proc.stdout.split("\x00")
         newly_ignored: set[str] = set()
         for idx in range(0, len(tokens) - 3, 4):
-            source = _normalize_repo_rel_path(tokens[idx])
+            source = tokens[idx]
             linenum_raw = tokens[idx + 1]
             pattern = tokens[idx + 2]
-            pathname = _normalize_repo_rel_path(tokens[idx + 3])
-            if not pathname or pathname == "." or source not in touched_gitignores:
+            pathname = tokens[idx + 3]
+            if not pathname or pathname == "." or source not in touched_raw_gitignores:
                 continue
-            cached_base = base_lines_cache.get(source)
-            if cached_base is None or removed_negation_cache.get(source, False):
-                newly_ignored.add(pathname)
-                continue
-            raw_line = pattern.strip()
-            if linenum_raw.isdigit():
-                line_idx = int(linenum_raw) - 1
-                curr_raw = curr_lines_cache.get(source, [])
-                if 0 <= line_idx < len(curr_raw):
-                    raw_line = curr_raw[line_idx].strip()
-            if raw_line not in cached_base:
+            if self._is_ignore_rule_newly_added(
+                worktree_path,
+                base_sha,
+                source,
+                linenum_raw,
+                pattern,
+                diff_state_cache,
+            ):
                 newly_ignored.add(pathname)
 
         return sorted(newly_ignored)
@@ -995,10 +1204,14 @@ class GitWorktreeSandbox:
     def _validate_symlink_boundaries(
         self,
         worktree_path: Path,
-        changed_files: list[str],
+        raw_paths: list[str],
         spec: SpecContract,
     ) -> tuple[list[str], list[str], list[str]]:
         """Validate changed/untracked symlinks stay inside worktree and authorized boundaries.
+
+        Uses raw repo-relative paths from Git so on-disk lookups work on byte-exact
+        filesystems even for Unicode NFD or whitespace-padded filenames, while using
+        normalized paths for policy matching and reporting.
 
         Returns `(unauthorized_protected, outside_allowed, reasons)`.
         """
@@ -1007,30 +1220,42 @@ class GitWorktreeSandbox:
         extra_outside: set[str] = set()
         reasons: list[str] = []
 
-        for rel_file in changed_files:
-            norm = _normalize_repo_rel_path(rel_file)
-            if not norm or norm == ".":
+        for raw_rel in raw_paths:
+            if not raw_rel or raw_rel == ".":
                 continue
-            parts = norm.split("/")
+            norm = _normalize_repo_rel_path(raw_rel)
+            report_name = norm if (norm and norm != ".") else raw_rel
+            parts = [part for part in raw_rel.split("/") if part not in {"", "."}]
+            if not parts:
+                continue
             cur = worktree_path
             for part in parts:
                 cur = cur / part
-                if not cur.is_symlink():
+                try:
+                    is_sym = cur.is_symlink()
+                except OSError:
+                    is_sym = False
+                if not is_sym:
                     continue
-                resolved_target = cur.resolve(strict=False)
+                try:
+                    resolved_target = cur.resolve(strict=False)
+                except (RuntimeError, OSError) as exc:
+                    extra_outside.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} could not be resolved ({exc})")
+                    break
                 if not resolved_target.is_relative_to(resolved_root):
-                    extra_outside.add(norm)
-                    reasons.append(f"Symlink {norm!r} resolves outside worktree root")
+                    extra_outside.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} resolves outside worktree root")
                     break
                 target_rel = resolved_target.relative_to(resolved_root).as_posix()
                 if target_rel in {"", "."}:
-                    extra_protected.add(norm)
-                    reasons.append(f"Symlink {norm!r} targets worktree root")
+                    extra_protected.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} targets worktree root")
                     break
                 target_cf = target_rel.casefold()
                 if target_cf == ".git" or target_cf.startswith(".git/"):
-                    extra_protected.add(norm)
-                    reasons.append(f"Symlink {norm!r} targets forbidden '.git' path")
+                    extra_protected.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} targets forbidden '.git' path")
                     break
                 is_protected = any(
                     match_repo_path_rule(target_rel, rule, case_insensitive=True)
@@ -1043,9 +1268,10 @@ class GitWorktreeSandbox:
                     for rule in spec.authorized_protected_paths
                 )
                 if is_protected and not is_authorized:
-                    extra_protected.add(norm)
+                    extra_protected.add(report_name)
                     reasons.append(
-                        f"Symlink {norm!r} targets unauthorized protected path {target_rel!r}"
+                        f"Symlink {report_name!r} targets unauthorized protected "
+                        f"path {target_rel!r}"
                     )
                     break
                 if spec.allowed_paths:
@@ -1055,9 +1281,10 @@ class GitWorktreeSandbox:
                         for rule in spec.allowed_paths
                     )
                     if not (in_allowed or is_authorized):
-                        extra_outside.add(norm)
+                        extra_outside.add(report_name)
                         reasons.append(
-                            f"Symlink {norm!r} targets path outside allowed_paths ({target_rel!r})"
+                            f"Symlink {report_name!r} targets path outside "
+                            f"allowed_paths ({target_rel!r})"
                         )
                         break
         return sorted(extra_protected), sorted(extra_outside), reasons
@@ -1066,31 +1293,34 @@ class GitWorktreeSandbox:
         self, worktree_path: Path, base_sha: str, spec: SpecContract
     ) -> PathBoundaryCheck:
         """Inspect diff paths against `spec.allowed_paths` and project `protected_paths`."""
-        changed = self.collect_changed_files(worktree_path, base_sha)
-        newly_ignored = self._collect_newly_ignored_files(worktree_path, base_sha, changed)
-        if newly_ignored:
+        raw_changed = self._collect_raw_changed_files(worktree_path, base_sha)
+        raw_newly_ignored = self._collect_newly_ignored_files(worktree_path, base_sha, raw_changed)
+        if raw_newly_ignored:
             suspicious_ignored: list[str] = []
-            for rel in newly_ignored:
-                is_prot = any(
-                    match_repo_path_rule(rel, rule, case_insensitive=True)
+            for raw_rel in raw_newly_ignored:
+                norm_rel = _normalize_repo_rel_path(raw_rel)
+                is_prot = bool(norm_rel) and any(
+                    match_repo_path_rule(norm_rel, rule, case_insensitive=True)
                     for rule in self.protected_paths
                 )
-                outside = bool(spec.allowed_paths) and not any(
-                    match_repo_path_rule(rel, rule) for rule in spec.allowed_paths
+                outside = bool(spec.allowed_paths) and (
+                    not norm_rel
+                    or not any(match_repo_path_rule(norm_rel, rule) for rule in spec.allowed_paths)
                 )
                 if is_prot or outside:
-                    suspicious_ignored.append(rel)
+                    suspicious_ignored.append(raw_rel)
             if suspicious_ignored:
-                changed = sorted({*changed, *suspicious_ignored})
+                raw_changed = sorted({*raw_changed, *suspicious_ignored})
 
         base_check = evaluate_path_boundaries(
-            changed_files=changed,
+            changed_files=raw_changed,
             protected_paths=self.protected_paths,
             allowed_paths=spec.allowed_paths,
             authorized_protected_paths=spec.authorized_protected_paths,
         )
+        symlink_candidates = sorted({*raw_changed, *raw_newly_ignored})
         sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(
-            worktree_path, base_check.changed_files, spec
+            worktree_path, symlink_candidates, spec
         )
         if not sym_prot and not sym_out and not sym_reasons:
             return base_check
