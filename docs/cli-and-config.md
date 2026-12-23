@@ -56,6 +56,11 @@ protected_paths:
   - .github/
   - .forgecruise/
 max_concurrent_runs: 2
+max_concurrent_verify: null         # optional cap on simultaneous verify_cmd runs (1..32)
+max_concurrent_agent_calls: null    # optional cap on simultaneous coding/review calls (1..64)
+path_overlap_policy: defer          # defer | allow
+merge_freshness_policy: trial_merge_verify  # trial_merge_verify | merge_if_clean
+shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTERM (0..3600)
 max_autofix_rounds: 2
 coding_timeout_sec: 1800
 review_timeout_sec: 900
@@ -164,6 +169,11 @@ protected_paths:
   - .forgecruise/
 default_verify_cmd: "pytest -q"
 max_concurrent_runs: 2
+max_concurrent_verify: null         # optional cap on simultaneous verify_cmd runs (1..32)
+max_concurrent_agent_calls: null    # optional cap on simultaneous coding/review calls (1..64)
+path_overlap_policy: defer          # defer | allow
+merge_freshness_policy: trial_merge_verify  # trial_merge_verify | merge_if_clean
+shutdown_grace_sec: 60              # graceful drain wait budget on SIGINT/SIGTERM (0..3600)
 max_autofix_rounds: 2
 spec_dir: specs
 runner: mock          # mock | codex | antigravity
@@ -183,7 +193,12 @@ host: local           # local | github
 | `setup_cmd` | `null` | Optional language-agnostic shell command run by `project sync` or initial managed clone. |
 | `default_verify_cmd` | `"pytest -q"` | Shell command run by the control plane during `verifying` when `spec.verify_cmd` is `null`. |
 | `prepend_worktree_pythonpath` | `false` | Prepend active worktree path to `PYTHONPATH` during `verify_cmd` (essential for Python self-hosting). |
-| `max_concurrent_runs` | `2` | Maximum simultaneous active runs dispatched per orchestration tick (also caps global concurrency in `WorkspaceDaemon`). |
+| `max_concurrent_runs` | `2` | Maximum simultaneous active Specs executed concurrently in the persistent event-driven worker pool (`1`–`32`; also caps global concurrency in `WorkspaceDaemon`). |
+| `max_concurrent_verify` | `null` | Optional semaphore capping simultaneous `verify_cmd` executions across parallel workers (`1`–`32`; unlimited when `null`). |
+| `max_concurrent_agent_calls` | `null` | Optional semaphore capping simultaneous coding/review agent invocations across parallel workers (`1`–`64`; unlimited when `null`). |
+| `path_overlap_policy` | `"defer"` | Conflict-avoidance policy for concurrent Specs targeting the same branch: `defer` (hold overlapping `allowed_paths` and backfill free slots with disjoint Specs) or `allow`. |
+| `merge_freshness_policy` | `"trial_merge_verify"` | Per-branch Merge Queue freshness policy when `target_branch` advances before merge: `trial_merge_verify` (re-verify against updated target tip) or `merge_if_clean`. |
+| `shutdown_grace_sec` | `60` | Graceful shutdown wait budget in seconds on first `SIGINT`/`SIGTERM` for in-flight runs to finish (`0`–`3600`; a second signal forces immediate exit). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
 | `coding_timeout_sec` | `1800` | Per-invocation coding agent timeout in seconds (`30`–`7200`; env: `FORGECRUISE_CODING_TIMEOUT_SEC`). |
 | `review_timeout_sec` | `900` | Per-invocation independent review timeout in seconds (`30`–`7200`; env: `FORGECRUISE_REVIEW_TIMEOUT_SEC`). |
@@ -348,9 +363,12 @@ orca-ide automations create \
 ### Autonomous Execution, Multi-Project Daemon & Recovery
 
 ```bash
-# Single-project or single-repo execution
-forgecruise run once [--spec <ID>] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+# Single-project or single-repo execution (protected by single-writer ProcessFileLock on <state_dir>/orchestrator.lock)
+forgecruise run once [--spec <ID>] [--drain] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 forgecruise run daemon [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
+
+# Drain an entire multi-wave parallel + dependent Spec DAG to completion in one batch invocation
+forgecruise run once --drain [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 # Multi-project shared-host or laptop daemon across all registered projects in workspace.yaml
 forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]

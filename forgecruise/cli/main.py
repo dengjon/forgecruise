@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -105,6 +106,7 @@ from forgecruise.models import (
     LessonStatus,
     MergeStrategy,
     NeedsHumanGate,
+    RunRecord,
     SpecKind,
     SpecStatus,
     compute_spec_sha,
@@ -115,9 +117,15 @@ from forgecruise.review import ReadOnlyReviewViolationError
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, RunnerExecutionError
 from forgecruise.runners.mock import MockRunner
+from forgecruise.scheduler import (
+    ConcurrentScheduler,
+    OrchestratorLockError,
+    ProcessFileLock,
+    SchedulerSummary,
+)
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox, WorkspaceError
 from forgecruise.workspace_daemon import WorkspaceDaemon
 
 app = typer.Typer(
@@ -250,6 +258,8 @@ def _build_sandbox(
     *,
     author_name: str | None = None,
     author_email: str | None = None,
+    repo_locks: GitRepoLocks | None = None,
+    verify_semaphore: threading.Semaphore | None = None,
 ) -> WorkspaceSandbox:
     cfg = ctx.config
     resolved_author_name = (
@@ -265,7 +275,7 @@ def _build_sandbox(
         or "agent@forgecruise.local"
     )
     if cfg.sandbox == SandboxKind.ORCA:
-        return OrcaWorktreeSandbox(
+        orca_sandbox = OrcaWorktreeSandbox(
             ctx.target_repo,
             protected_paths=cfg.protected_paths,
             orca_config=cfg.orca,
@@ -277,6 +287,11 @@ def _build_sandbox(
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
+        if repo_locks is not None:
+            orca_sandbox.repo_locks = repo_locks
+        if verify_semaphore is not None:
+            orca_sandbox.verify_semaphore = verify_semaphore
+        return orca_sandbox
     return GitWorktreeSandbox(
         ctx.target_repo,
         protected_paths=cfg.protected_paths,
@@ -287,6 +302,8 @@ def _build_sandbox(
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
+        repo_locks=repo_locks,
+        verify_semaphore=verify_semaphore,
     )
 
 
@@ -331,13 +348,18 @@ def _build_host(
     store: RuntimeStore,
     *,
     token_provider: GitHubAppTokenProvider | None = None,
+    repo_locks: GitRepoLocks | None = None,
 ) -> GitHostAdapter:
     cfg = ctx.config
     if cfg.host == HostKind.GITHUB:
         resolved_provider = (
             token_provider if token_provider is not None else _build_github_token_provider(cfg)
         )
-        return GitHubCLIAdapter(ctx.target_repo, token_provider=resolved_provider)
+        return GitHubCLIAdapter(
+            ctx.target_repo,
+            token_provider=resolved_provider,
+            repo_locks=repo_locks,
+        )
     if cfg.host == HostKind.GITLAB:
         return GitLabAdapter(
             ctx.target_repo,
@@ -351,7 +373,7 @@ def _build_host(
             repo_url=cfg.repo_url,
         )
     if cfg.host == HostKind.LOCAL:
-        return LocalGitAdapter(ctx.target_repo, store)
+        return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
     raise GitHostError(
         f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
     )
@@ -367,16 +389,35 @@ def _build_engine(
 ) -> WorkflowEngine:
     cfg = ctx.config
     token_provider = _build_github_token_provider(cfg)
+    repo_locks = GitRepoLocks()
+    verify_semaphore = (
+        threading.Semaphore(cfg.max_concurrent_verify)
+        if cfg.max_concurrent_verify is not None
+        else None
+    )
+    agent_call_semaphore = (
+        threading.Semaphore(cfg.max_concurrent_agent_calls)
+        if cfg.max_concurrent_agent_calls is not None
+        else None
+    )
 
     if ensure_repo and ctx.is_managed_checkout:
-        RepoManager(token_provider=token_provider, host_auth=cfg.host_auth).ensure_ready(
+        RepoManager(
+            token_provider=token_provider,
+            host_auth=cfg.host_auth,
+            repo_locks=repo_locks,
+        ).ensure_ready(
             ctx,
             fetch=True,
             run_setup=False,
             run_setup_on_clone=True,
         )
 
-    sandbox = _build_sandbox(ctx)
+    sandbox = _build_sandbox(
+        ctx,
+        repo_locks=repo_locks,
+        verify_semaphore=verify_semaphore,
+    )
     runner = _build_runner(
         cfg.runner,
         antigravity_model=cfg.antigravity_model,
@@ -464,7 +505,7 @@ def _build_engine(
             specs_root=ctx.specs_root,
         )
 
-    host = _build_host(ctx, store, token_provider=token_provider)
+    host = _build_host(ctx, store, token_provider=token_provider, repo_locks=repo_locks)
     injector = LessonInjector(lesson_store)
     return WorkflowEngine(
         repo_root=ctx.target_repo,
@@ -482,6 +523,8 @@ def _build_engine(
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
         project_id=ctx.project_id or cfg.project_name,
+        repo_locks=repo_locks,
+        agent_call_semaphore=agent_call_semaphore,
     )
 
 
@@ -2661,6 +2704,13 @@ def cmd_run_precheck(
 @run_app.command("once")
 def cmd_run_once(
     spec: Annotated[str | None, typer.Option("--spec", help="Optional target Spec ID.")] = None,
+    drain: Annotated[
+        bool,
+        typer.Option(
+            "--drain",
+            help="Continuously drain all parallel and dependent ready Specs to completion.",
+        ),
+    ] = False,
     role: Annotated[
         WorkerRole | None,
         typer.Option("--role", help="Worker role for this pass (all, dispatch, converge)."),
@@ -2700,6 +2750,14 @@ def cmd_run_once(
         if repo is not None:
             _fail(
                 "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if drain:
+            _fail(
+                "Cannot combine `--all-projects` with `--drain`; "
+                "use `--project <id> --drain` or `forgecruise run daemon --all-projects`.",
                 json_mode=json_mode,
                 exit_code=2,
             )
@@ -2759,18 +2817,52 @@ def cmd_run_once(
     )
     resolved_role = role if role is not None else ctx.config.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
+    lock_path = ctx.state_dir / "orchestrator.lock"
     try:
-        with RuntimeStore(ctx.runtime_db) as store:
+        with ProcessFileLock(lock_path, mode="run_once"), RuntimeStore(ctx.runtime_db) as store:
             engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
             if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
                 engine.sync_control_plane()
             recovered = engine.reconcile_interrupted_runs()
-            executed = engine.tick(
-                spec_id=spec,
-                worker_role=resolved_role,
-                owner_filter=resolved_owner,
-            )
-    except (WorkspaceError, GitHostError, HandoffError) as exc:
+            if drain and spec is None:
+                stop_event = threading.Event()
+                force_stop_event = threading.Event()
+                scheduler = ConcurrentScheduler(
+                    engine,
+                    interval=0.5,
+                    worker_role=resolved_role,
+                    owner_filter=resolved_owner,
+                    stop_event=stop_event,
+                    force_stop_event=force_stop_event,
+                )
+
+                def _handle_drain_stop(_signum: int, _frame: Any) -> None:
+                    if not stop_event.is_set():
+                        stop_event.set()
+                        scheduler.request_stop(force=False)
+                    else:
+                        force_stop_event.set()
+                        scheduler.request_stop(force=True)
+
+                is_main = threading.current_thread() is threading.main_thread()
+                prev_sigterm = (
+                    signal.signal(signal.SIGTERM, _handle_drain_stop) if is_main else None
+                )
+                prev_sigint = signal.signal(signal.SIGINT, _handle_drain_stop) if is_main else None
+                try:
+                    scheduler.run_forever(drain=True)
+                finally:
+                    if is_main:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                        signal.signal(signal.SIGINT, prev_sigint)
+                executed = scheduler.completed_runs
+            else:
+                executed = engine.tick(
+                    spec_id=spec,
+                    worker_role=resolved_role,
+                    owner_filter=resolved_owner,
+                )
+    except (OrchestratorLockError, WorkspaceError, GitHostError, HandoffError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
@@ -2945,86 +3037,148 @@ def cmd_run_daemon(
     cfg = ctx.config
     resolved_role = role if role is not None else cfg.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
-    cycles = 0
-    total_executed = 0
-    stop_requested = False
+    lock_path = ctx.state_dir / "orchestrator.lock"
+
+    console_lock = threading.Lock()
+    stop_event = threading.Event()
+    force_stop_event = threading.Event()
+    scheduler_ref: list[ConcurrentScheduler] = []
 
     def _handle_stop(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
-    prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+        if not stop_event.is_set():
+            stop_event.set()
+            if scheduler_ref:
+                scheduler_ref[0].request_stop(force=False)
+        else:
+            force_stop_event.set()
+            if scheduler_ref:
+                scheduler_ref[0].request_stop(force=True)
 
     token_provider = _build_github_token_provider(cfg)
-    repo_manager = RepoManager(token_provider=token_provider, host_auth=cfg.host_auth)
+    summary = SchedulerSummary()
 
     try:
-        with RuntimeStore(ctx.runtime_db) as store:
-            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-            if not json_mode:
-                owner_note = f", owner={resolved_owner}" if resolved_owner else ""
-                console.print(
-                    f"[green]Daemon started[/green] (project={cfg.project_name}, "
-                    f"role={resolved_role.value}{owner_note}, "
-                    f"runner={cfg.runner.value}, host={cfg.host.value}, interval={interval}s)"
-                )
-                sys.stdout.flush()
+        with ProcessFileLock(lock_path, mode="daemon"):
+            is_main = threading.current_thread() is threading.main_thread()
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
+            prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
             try:
-                if ctx.is_managed_checkout:
-                    repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                    engine.sync_control_plane()
-                recovered = engine.reconcile_interrupted_runs()
-                if recovered and not json_mode:
-                    console.print(f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]")
-                    sys.stdout.flush()
-            except Exception as exc:
-                err_msg = f"Startup reconciliation error: {exc}"
-                if not json_mode:
-                    err_console.print(f"[yellow]{err_msg}[/yellow]")
-                store.append_event("daemon.error", err_msg)
+                with RuntimeStore(ctx.runtime_db) as store:
+                    engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                    repo_manager = RepoManager(
+                        token_provider=token_provider,
+                        host_auth=cfg.host_auth,
+                        repo_locks=engine.repo_locks,
+                    )
 
-            while not stop_requested:
-                try:
-                    if ctx.is_managed_checkout:
-                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                        engine.sync_control_plane()
-                    runs = engine.tick(
+                    def _on_run_complete(run: RunRecord) -> None:
+                        if not json_mode:
+                            with console_lock:
+                                console.print(
+                                    f"Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
+                                    f"[cyan]{run.phase.value}[/cyan]"
+                                )
+                                sys.stdout.flush()
+
+                    def _on_error(err_msg: str) -> None:
+                        if not json_mode:
+                            with console_lock:
+                                err_console.print(f"[yellow]{err_msg}[/yellow]")
+                                sys.stderr.flush()
+
+                    def _on_draining(in_flight_count: int, grace_sec: float) -> None:
+                        if not json_mode and stop_event.is_set():
+                            with console_lock:
+                                console.print(
+                                    f"[yellow]Graceful shutdown:[/yellow] waiting up to "
+                                    f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
+                                    "(send SIGINT/SIGTERM again to force stop)."
+                                )
+                                sys.stdout.flush()
+
+                    if not json_mode:
+                        owner_note = f", owner={resolved_owner}" if resolved_owner else ""
+                        with console_lock:
+                            console.print(
+                                f"[green]Daemon started[/green] (project={cfg.project_name}, "
+                                f"role={resolved_role.value}{owner_note}, "
+                                f"concurrency={cfg.max_concurrent_runs}, "
+                                f"runner={cfg.runner.value}, host={cfg.host.value}, "
+                                f"interval={interval}s)"
+                            )
+                            sys.stdout.flush()
+
+                    try:
+                        if ctx.is_managed_checkout:
+                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                            engine.sync_control_plane()
+                        recovered = engine.reconcile_interrupted_runs()
+                        if recovered and not json_mode:
+                            with console_lock:
+                                console.print(
+                                    f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
+                                )
+                                sys.stdout.flush()
+                    except Exception as exc:
+                        err_msg = f"Startup reconciliation error: {exc}"
+                        _on_error(err_msg)
+                        store.append_event("daemon.error", err_msg)
+
+                    def _fetch_remotes() -> None:
+                        if ctx.is_managed_checkout:
+                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                            engine.sync_control_plane()
+                            engine._fetch_target_origin()
+
+                    fetch_cb = (
+                        _fetch_remotes
+                        if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
+                        else None
+                    )
+                    scheduler = ConcurrentScheduler(
+                        engine,
+                        interval=interval,
+                        fetch_fn=fetch_cb,
                         worker_role=resolved_role,
                         owner_filter=resolved_owner,
+                        on_run_complete=_on_run_complete,
+                        on_error=_on_error,
+                        on_draining=_on_draining,
+                        stop_event=stop_event,
+                        force_stop_event=force_stop_event,
                     )
-                    total_executed += len(runs)
-                    if not json_mode:
-                        for run in runs:
-                            console.print(
-                                f"Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
-                                f"[cyan]{run.phase.value}[/cyan]"
-                            )
-                        if runs:
-                            sys.stdout.flush()
-                except Exception as exc:
-                    err_msg = f"Daemon tick error: {exc}"
-                    if not json_mode:
-                        err_console.print(f"[yellow]{err_msg}[/yellow]")
-                    store.append_event("daemon.error", err_msg)
-
-                cycles += 1
-                if max_cycles is not None and cycles >= max_cycles:
-                    break
-
-                deadline = time.monotonic() + interval
-                while not stop_requested and time.monotonic() < deadline:
-                    time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
-    finally:
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        signal.signal(signal.SIGINT, prev_sigint)
+                    scheduler_ref.append(scheduler)
+                    summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
+            finally:
+                if is_main:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                    signal.signal(signal.SIGINT, prev_sigint)
+    except OrchestratorLockError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
 
     if json_mode:
-        _emit_json({"ok": True, "cycles": cycles, "executed_runs": total_executed})
+        _emit_json(
+            {
+                "ok": True,
+                "role": resolved_role.value,
+                "owner": resolved_owner,
+                "cycles": summary.cycles,
+                "executed_runs": summary.executed_runs,
+                "interrupted_in_flight": summary.interrupted_in_flight,
+            }
+        )
     else:
-        console.print(f"[green]Daemon stopped[/green] after {cycles} cycle(s).")
+        interrupted_note = (
+            f" ({summary.interrupted_in_flight} in-flight interrupted)"
+            if summary.interrupted_in_flight
+            else ""
+        )
+        console.print(
+            f"[green]Daemon stopped[/green] after {summary.cycles} cycle(s){interrupted_note}."
+        )
 
 
 @run_app.command("status")
