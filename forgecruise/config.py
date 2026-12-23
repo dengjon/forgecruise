@@ -14,13 +14,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from forgecruise.models import (
     DispatchMode,
     MergeStrategy,
-    PocGateMode,
-    PocInconclusivePolicy,
     ReviewScopePolicy,
 )
 
@@ -243,6 +241,20 @@ class MergeFreshnessPolicy(StrEnum):
     MERGE_IF_CLEAN = "merge_if_clean"
 
 
+def _reject_legacy_poc_keys(data: Any, *, source: str = "review_policy") -> None:
+    """Raise an actionable `ConfigError` when removed `poc_*` configuration keys are present."""
+    if not isinstance(data, Mapping):
+        return
+    legacy_keys = sorted(str(key) for key in data if str(key).startswith("poc_"))
+    if legacy_keys:
+        joined = ", ".join(legacy_keys)
+        raise ConfigError(
+            f"Unsupported legacy host PoC gate key(s) in {source}: {joined}. "
+            "The unsandboxed host PoC execution gate was removed; delete all `poc_*` "
+            "keys from your configuration."
+        )
+
+
 class ReviewPolicyConfig(BaseModel):
     """Control-plane policy governing review scoping, evidence, and convergence."""
 
@@ -259,49 +271,20 @@ class ReviewPolicyConfig(BaseModel):
     shard_diff_threshold_bytes: int = Field(default=48 * 1024, ge=8192, le=512 * 1024)
     max_review_shards: int = Field(default=6, ge=1, le=16)
     max_parallel_shards: int = Field(default=3, ge=1, le=8)
-    poc_gate_mode: PocGateMode = Field(default=PocGateMode.OFF)
-    poc_path_globs: list[str] = Field(default_factory=lambda: ["**"])
-    poc_categories: list[str] = Field(
-        default_factory=lambda: ["correctness", "boundary", "security"]
-    )
-    poc_inconclusive_policy: PocInconclusivePolicy = Field(
-        default=PocInconclusivePolicy.KEEP_BLOCKING
-    )
-    poc_timeout_sec: int = Field(default=120, ge=10, le=600)
-    poc_max_findings_per_round: int = Field(default=5, ge=1, le=20)
-    poc_test_cmd_template: str | None = Field(default=None)
 
-    @field_validator("skeptic_verifier_antigravity_model", "poc_test_cmd_template")
+    @model_validator(mode="before")
+    @classmethod
+    def _check_no_legacy_poc_keys(cls, data: Any) -> Any:
+        _reject_legacy_poc_keys(data, source="review_policy")
+        return data
+
+    @field_validator("skeptic_verifier_antigravity_model")
     @classmethod
     def _strip_optional_model(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
-
-    @field_validator("poc_categories")
-    @classmethod
-    def _normalize_poc_categories(cls, values: list[str]) -> list[str]:
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for item in values:
-            cleaned = item.strip().lower()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                normalized.append(cleaned)
-        return normalized
-
-    @field_validator("poc_path_globs")
-    @classmethod
-    def _normalize_poc_path_globs(cls, values: list[str]) -> list[str]:
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for item in values:
-            cleaned = item.strip().replace("\\", "/")
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                normalized.append(cleaned)
-        return normalized
 
 
 class OrcaConfig(BaseModel):
@@ -963,6 +946,17 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
         return {}
     if not isinstance(raw_data, dict):
         raise ConfigError(f"Expected YAML mapping in {file_path}, got {type(raw_data).__name__}")
+    _reject_legacy_poc_keys(raw_data, source=str(file_path))
+    _reject_legacy_poc_keys(raw_data.get("review_policy"), source=f"{file_path} (review_policy)")
+    raw_projects = raw_data.get("projects")
+    if isinstance(raw_projects, Mapping):
+        for proj_key, proj_val in raw_projects.items():
+            if isinstance(proj_val, Mapping):
+                _reject_legacy_poc_keys(proj_val, source=f"{file_path} (projects.{proj_key})")
+                _reject_legacy_poc_keys(
+                    proj_val.get("review_policy"),
+                    source=f"{file_path} (projects.{proj_key}.review_policy)",
+                )
     return dict(raw_data)
 
 

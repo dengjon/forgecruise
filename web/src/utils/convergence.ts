@@ -54,7 +54,6 @@ const MICRO_STEP_KINDS = new Set<TimelineStep["kind"]>([
 const FILTERED_DISPOSITIONS = new Set<string>([
   "downgraded_out_of_scope",
   "refuted_by_verifier",
-  "refuted_by_poc",
 ]);
 
 const SEVERITY_RANK: Record<string, number> = {

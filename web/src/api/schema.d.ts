@@ -199,7 +199,7 @@ export interface components {
          * @description Control-plane disposition tracking for an independent review finding.
          * @enum {string}
          */
-        FindingDisposition: "active" | "downgraded_out_of_scope" | "refuted_by_verifier" | "refuted_by_poc" | "confirmed_by_poc";
+        FindingDisposition: "active" | "downgraded_out_of_scope" | "refuted_by_verifier";
         /**
          * FindingSeverity
          * @description Independent code review finding severity levels.
@@ -498,10 +498,6 @@ export interface components {
             /** Origin Finding Id */
             origin_finding_id?: string | null;
             original_severity?: components["schemas"]["FindingSeverity"] | null;
-            /** Poc Status */
-            poc_status?: ("skipped" | "confirmed" | "refuted" | "inconclusive") | null;
-            /** Poc Test Excerpt */
-            poc_test_excerpt?: string;
             /** Round Num */
             round_num: number;
             /** Run Id */

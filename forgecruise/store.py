@@ -180,9 +180,7 @@ CREATE TABLE IF NOT EXISTS review_findings (
     origin_finding_id TEXT,
     original_severity TEXT,
     disposition TEXT NOT NULL DEFAULT 'active',
-    disposition_reason TEXT NOT NULL DEFAULT '',
-    poc_status TEXT,
-    poc_test_excerpt TEXT NOT NULL DEFAULT ''
+    disposition_reason TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_findings_run_round ON review_findings(run_id, round_num);
@@ -318,13 +316,6 @@ class RuntimeStore:
                 self._conn.execute(
                     "ALTER TABLE review_findings ADD COLUMN "
                     "disposition_reason TEXT NOT NULL DEFAULT ''"
-                )
-            if "poc_status" not in existing_finding_cols:
-                self._conn.execute("ALTER TABLE review_findings ADD COLUMN poc_status TEXT")
-            if "poc_test_excerpt" not in existing_finding_cols:
-                self._conn.execute(
-                    "ALTER TABLE review_findings ADD COLUMN "
-                    "poc_test_excerpt TEXT NOT NULL DEFAULT ''"
                 )
             run_rows = self._conn.execute("PRAGMA table_info(runs)").fetchall()
             existing_run_cols = {str(row["name"]) for row in run_rows}
@@ -1001,9 +992,8 @@ class RuntimeStore:
                     id, run_id, round_num, severity, category,
                     file_path, line, title, detail,
                     evidence_trace, spec_clause, origin_finding_id,
-                    original_severity, disposition, disposition_reason,
-                    poc_status, poc_test_excerpt
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    original_severity, disposition, disposition_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -1022,8 +1012,6 @@ class RuntimeStore:
                         item.original_severity.value if item.original_severity else None,
                         item.disposition.value,
                         item.disposition_reason,
-                        item.poc_status,
-                        item.poc_test_excerpt,
                     )
                     for item in findings
                 ],
@@ -1033,6 +1021,10 @@ class RuntimeStore:
     def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
         raw_orig_severity = row["original_severity"]
         raw_disposition = row["disposition"]
+        if raw_disposition in FindingDisposition._value2member_map_:
+            disposition = FindingDisposition(raw_disposition)
+        else:
+            disposition = FindingDisposition.ACTIVE
         return ReviewFinding(
             id=row["id"],
             run_id=row["run_id"],
@@ -1047,14 +1039,8 @@ class RuntimeStore:
             spec_clause=row["spec_clause"],
             origin_finding_id=row["origin_finding_id"],
             original_severity=(FindingSeverity(raw_orig_severity) if raw_orig_severity else None),
-            disposition=(
-                FindingDisposition(raw_disposition)
-                if raw_disposition
-                else FindingDisposition.ACTIVE
-            ),
+            disposition=disposition,
             disposition_reason=row["disposition_reason"] or "",
-            poc_status=row["poc_status"],
-            poc_test_excerpt=row["poc_test_excerpt"] or "",
         )
 
     def list_findings(self, run_id: str, *, round_num: int | None = None) -> list[ReviewFinding]:

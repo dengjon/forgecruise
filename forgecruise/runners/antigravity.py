@@ -26,10 +26,8 @@ from forgecruise.runners.codex import (
     RunnerExecutionError,
     RunnerTimeoutError,
     _format_timeout_partial_output,
-    _parse_poc_proposals_json,
     _parse_review_json,
     _parse_skeptic_verdicts_json,
-    _poc_proposals_from_structured,
     _verdicts_from_structured,
     build_coding_prompt,
     build_review_prompt,
@@ -115,32 +113,6 @@ SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
             },
         },
         "required": ["summary", "verdicts"],
-    },
-    separators=(",", ":"),
-)
-
-POC_GENERATION_JSON_SCHEMA: str = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "summary": {"type": "string"},
-            "poc_proposals": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "finding_id": {"type": "string"},
-                        "repro_possible": {"type": "boolean"},
-                        "rel_test_path": {"type": "string"},
-                        "test_code": {"type": "string"},
-                        "test_cmd": {"type": "string"},
-                        "rationale": {"type": "string"},
-                    },
-                    "required": ["finding_id", "repro_possible", "rationale"],
-                },
-            },
-        },
-        "required": ["summary", "poc_proposals"],
     },
     separators=(",", ":"),
 )
@@ -368,8 +340,6 @@ class AntigravityRunner:
         prompt = build_review_prompt(request)
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             schema = SKEPTIC_VERIFY_JSON_SCHEMA
-        elif request.review_mode == ReviewMode.POC_GENERATION:
-            schema = POC_GENERATION_JSON_SCHEMA
         else:
             schema = REVIEW_JSON_SCHEMA
         argv = [
@@ -401,18 +371,6 @@ class AntigravityRunner:
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
-                output_log=text,
-                duration_ms=elapsed_ms,
-            )
-        if request.review_mode == ReviewMode.POC_GENERATION:
-            if isinstance(structured, dict):
-                summary, proposals = _poc_proposals_from_structured(structured)
-            else:
-                summary, proposals = _parse_poc_proposals_json(text)
-            return ReviewResult(
-                summary=summary,
-                findings=[],
-                poc_proposals=proposals,
                 output_log=text,
                 duration_ms=elapsed_ms,
             )

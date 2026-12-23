@@ -290,15 +290,15 @@ def test_harness_telemetry_refuted_count_and_false_positive_filter_rate() -> Non
             disposition_reason="Untouched file.",
             title="Out-of-scope gripe",
         ),
-        # 3. Refuted by PoC (originally MAJOR -> MINOR)
+        # 3. Second finding refuted by Skeptic Verifier (originally MAJOR -> MINOR)
         ReviewFinding(
             id="f-3",
             run_id="run-002",
             round_num=0,
             severity=FindingSeverity.MINOR,
             original_severity=FindingSeverity.MAJOR,
-            disposition=FindingDisposition.REFUTED_BY_POC,
-            title="PoC passed",
+            disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            title="Verifier confirmed guard exists",
         ),
         # 4. Active blocking finding (remains MAJOR)
         ReviewFinding(

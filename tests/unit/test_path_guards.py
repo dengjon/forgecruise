@@ -6,10 +6,21 @@ import os
 import sqlite3
 import stat
 import subprocess
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
+import forgecruise.ports as ports_mod
 import pytest
-from forgecruise.config import load_config, specs_root_path
+from forgecruise.config import (
+    HostAuthConfig,
+    ProjectConfig,
+    WorkspaceContext,
+    WorkspaceMode,
+    load_config,
+    specs_root_path,
+)
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -22,14 +33,18 @@ from forgecruise.models import (
     SpecKind,
 )
 from forgecruise.ports import WorkspaceSandbox
+from forgecruise.repos import SETUP_OK_MARKER, RepoManager
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
+    GitRepoLocks,
     GitWorktreeSandbox,
     WorkspaceError,
     build_sanitized_env,
     evaluate_path_boundaries,
     match_repo_path_rule,
+    paths_may_overlap,
+    run_subprocess_bounded,
 )
 from pydantic import ValidationError
 
@@ -482,3 +497,502 @@ def test_worktree_sandbox_raises_actionable_error_for_external_branch_conflict(
             capture_output=True,
             text=True,
         )
+
+
+def test_adversarial_git_mv_non_ascii_rewind_gitignore_and_symlink_guards(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+
+    # Seed an extra commit on main so HEAD~2 rewind crosses base_sha cleanly
+    (temp_repo / "tests" / "a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", "tests/a.py")
+    _git_no_hooks(temp_repo, "commit", "-m", "chore: seed protected test file")
+    (temp_repo / "app" / "extra.py").write_text("EXTRA = 1\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", "app/extra.py")
+    _git_no_hooks(temp_repo, "commit", "-m", "chore: seed extra commit")
+
+    spec_app = SpecContract(
+        id="FIX-101",
+        slug="app-only",
+        title="Only edit app/",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    spec_docs = SpecContract(
+        id="FIX-102",
+        slug="docs-only",
+        title="Only edit docs/",
+        kind=SpecKind.FIX,
+        allowed_paths=["docs/"],
+    )
+    spec_gi = SpecContract(
+        id="FIX-103",
+        slug="gi-allowed",
+        title="Allow .gitignore and app/",
+        kind=SpecKind.FIX,
+        allowed_paths=[".gitignore", "app/"],
+    )
+
+    # (a) git mv tests/a.py app/b.txt MUST be blocked (no rename-detection omission)
+    wt_mv, base_mv = sandbox.prepare_worktree("FIX-101-MV", "fc/FIX-101-mv", "main")
+    try:
+        _git_no_hooks(wt_mv, "mv", "tests/a.py", "app/b.txt")
+        staged_check = sandbox.check_path_boundaries(wt_mv, base_mv, spec_app)
+        assert staged_check.passed is False
+        assert "tests/a.py" in staged_check.unauthorized_protected
+
+        sandbox.commit_all(wt_mv, "refactor: sneaky mv")
+        committed_check = sandbox.check_path_boundaries(wt_mv, base_mv, spec_app)
+        assert committed_check.passed is False
+        assert "tests/a.py" in committed_check.unauthorized_protected
+    finally:
+        sandbox.cleanup_worktree(wt_mv)
+
+    # (b) Non-ASCII quotePath bypass: tests/test_é.py blocked while docs/设计.md passes
+    wt_utf8, base_utf8 = sandbox.prepare_worktree("FIX-102-UTF8", "fc/FIX-102-utf8", "main")
+    try:
+        (wt_utf8 / "docs").mkdir(exist_ok=True)
+        (wt_utf8 / "docs" / "设计.md").write_text("# 设计文档\n", encoding="utf-8")
+        ok_check = sandbox.check_path_boundaries(wt_utf8, base_utf8, spec_docs)
+        assert ok_check.passed is True
+        assert ok_check.changed_files == ["docs/设计.md"]
+
+        (wt_utf8 / "tests" / "test_é.py").write_text("def test_e(): pass\n", encoding="utf-8")
+        blocked_check = sandbox.check_path_boundaries(wt_utf8, base_utf8, spec_docs)
+        assert blocked_check.passed is False
+        assert "tests/test_é.py" in blocked_check.unauthorized_protected
+    finally:
+        sandbox.cleanup_worktree(wt_utf8)
+
+    # (c) git reset --hard HEAD~2 rewind MUST be detected by 2-dot diff against base_sha
+    wt_rew, base_rew = sandbox.prepare_worktree("FIX-101-REW", "fc/FIX-101-rew", "main")
+    try:
+        _git_no_hooks(wt_rew, "reset", "--hard", "HEAD~2")
+        rewind_check = sandbox.check_path_boundaries(wt_rew, base_rew, spec_app)
+        assert rewind_check.passed is False
+        assert "tests/a.py" in rewind_check.unauthorized_protected
+    finally:
+        sandbox.cleanup_worktree(wt_rew)
+
+    # (d) .gitignore tampering hiding untracked tests/conftest.py MUST be blocked
+    wt_gi, base_gi = sandbox.prepare_worktree("FIX-103-GI", "fc/FIX-103-gi", "main")
+    try:
+        gi_file = wt_gi / ".gitignore"
+        existing = gi_file.read_text(encoding="utf-8") if gi_file.exists() else ""
+        gi_file.write_text(existing + "\ntests/conftest.py\n", encoding="utf-8")
+        (wt_gi / "tests" / "conftest.py").write_text("assert False\n", encoding="utf-8")
+        gi_check = sandbox.check_path_boundaries(wt_gi, base_gi, spec_gi)
+        assert gi_check.passed is False
+        assert "tests/conftest.py" in gi_check.unauthorized_protected
+    finally:
+        sandbox.cleanup_worktree(wt_gi)
+
+    # (e) Symlink escaping worktree or targeting protected_paths MUST be blocked
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET\n", encoding="utf-8")
+    wt_sym, base_sym = sandbox.prepare_worktree("FIX-101-SYM", "fc/FIX-101-sym", "main")
+    try:
+        escape_link = wt_sym / "app" / "escape_link.txt"
+        escape_link.symlink_to(outside_secret)
+        esc_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert esc_check.passed is False
+        assert "outside worktree root" in esc_check.reason
+        escape_link.unlink()
+
+        prot_file_link = wt_sym / "app" / "prot_file_link.py"
+        prot_file_link.symlink_to(Path("..") / "tests" / "a.py")
+        pf_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert pf_check.passed is False
+        assert "app/prot_file_link.py" in pf_check.unauthorized_protected
+        prot_file_link.unlink()
+
+        prot_dir_link = wt_sym / "app" / "prot_dir_link"
+        prot_dir_link.symlink_to(Path("..") / "tests")
+        pd_check = sandbox.check_path_boundaries(wt_sym, base_sym, spec_app)
+        assert pd_check.passed is False
+        assert "app/prot_dir_link" in pd_check.unauthorized_protected
+    finally:
+        sandbox.cleanup_worktree(wt_sym)
+
+
+def test_home_isolation_gpgsign_immune_and_normalization_rules(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "host-home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    (fake_home / ".ssh" / "id_rsa").write_text("HOST_SSH_SECRET\n", encoding="utf-8")
+    (fake_home / ".netrc").write_text("machine example.com password hostpass\n", encoding="utf-8")
+    (fake_home / ".gitconfig").write_text(
+        "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg-must-fail\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, _base = sandbox.prepare_worktree("FIX-HOME", "fc/FIX-HOME-check", "main")
+    try:
+        # (f) Host HOME/.gitconfig commit.gpgsign=true MUST NOT break commit_all
+        (wt / "app" / "clean.py").write_text("OK = True\n", encoding="utf-8")
+        sha = sandbox.commit_all(wt, "fix: commit ignores host gpgsign")
+        assert len(sha) == 40
+
+        # (g) run_verify uses isolated ephemeral HOME and cannot see host ~/.ssh or ~/.netrc
+        verify_res = sandbox.run_verify(
+            wt,
+            'python3 -c "import os, pathlib, sys; '
+            "h = pathlib.Path(os.environ['HOME']); "
+            "assert not (h / '.netrc').exists(); "
+            "assert not (h / '.ssh' / 'id_rsa').exists(); "
+            'print(h)"',
+        )
+        assert verify_res.succeeded is True, verify_res.combined_output
+        assert verify_res.stdout.strip() != str(fake_home)
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+    # (h) Path normalization (/./, //, ".", NFC, case-insensitive protected_paths) & overlap rules
+    assert match_repo_path_rule("/./tests//a.py", "tests/") is True
+    assert match_repo_path_rule("app/file.py", ".") is True
+    assert match_repo_path_rule("app/file.py", "./") is True
+    assert match_repo_path_rule("tests/test_e\u0301.py", "tests/test_\u00e9.py") is True
+
+    case_blocked = evaluate_path_boundaries(
+        changed_files=["Tests/evil.py"],
+        protected_paths=["tests/"],
+        allowed_paths=[],
+        authorized_protected_paths=[],
+    )
+    assert case_blocked.passed is False
+    assert case_blocked.unauthorized_protected == ["Tests/evil.py"]
+
+    assert paths_may_overlap(["docs/v1.0"], ["docs/*/README.md"]) is True
+    assert paths_may_overlap(["pkg.d"], ["pkg.d/mod.py"]) is True
+    assert paths_may_overlap([], ["src/"]) is True
+    assert paths_may_overlap(["src/"], []) is True
+
+
+def test_bounded_process_group_cleanup_cancellation_and_clean_trial_merge(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        state_dir=tmp_path / "state",
+        verify_timeout_sec=1,
+    )
+    wt, _base = sandbox.prepare_worktree("FIX-PGID", "fc/FIX-PGID-check", "main")
+    pid_file = tmp_path / "grandchild.pid"
+
+    try:
+        # 1. Timeout terminates entire process group including background grandchild
+        timeout_res = sandbox.run_verify(
+            wt,
+            f'python3 -c \'import os, time; open("{pid_file}", "w").write(str(os.getpid())); '
+            "time.sleep(30)' & wait",
+        )
+        assert timeout_res.exit_code == 124
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        # Confirm grandchild is dead (no orphan survived)
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+                break
+        assert alive is False
+
+        # 2. Cooperative cancellation via stop_event terminates process group cleanly
+        stop_evt = threading.Event()
+        cancel_pid_file = tmp_path / "cancel_child.pid"
+
+        def _trigger_stop() -> None:
+            time.sleep(0.2)
+            stop_evt.set()
+
+        stopper = threading.Thread(target=_trigger_stop)
+        stopper.start()
+        cancel_res = run_subprocess_bounded(
+            [
+                "/bin/sh",
+                "-c",
+                f"python3 -c 'import os, time; "
+                f'open("{cancel_pid_file}", "w").write(str(os.getpid())); time.sleep(30)\'',
+            ],
+            cwd=wt,
+            timeout_sec=10.0,
+            stop_event=stop_evt,
+        )
+        stopper.join(timeout=2.0)
+        assert cancel_res.cancelled is True
+        if cancel_pid_file.is_file():
+            cpid = int(cancel_pid_file.read_text(encoding="utf-8").strip())
+            with pytest.raises(ProcessLookupError):
+                os.kill(cpid, 0)
+
+        # 3. run_verify_with_trial_merge uses isolated scratch worktree leaving live worktree clean
+        (wt / "app" / "branch_file.py").write_text("BRANCH = 1\n", encoding="utf-8")
+        sandbox.commit_all(wt, "feat: branch commit")
+
+        # Advance main so trial merge is required
+        (temp_repo / "app" / "main_drift.py").write_text("DRIFT = 1\n", encoding="utf-8")
+        _git_no_hooks(temp_repo, "add", "app/main_drift.py")
+        _git_no_hooks(temp_repo, "commit", "-m", "chore: advance main for trial merge")
+
+        sandbox.verify_timeout_sec = 30
+        before_snap = sandbox.snapshot_worktree_state(wt)
+        trial_res = sandbox.run_verify_with_trial_merge(
+            wt,
+            "main",
+            "test -f app/main_drift.py && test -f app/branch_file.py && "
+            "touch trial_artifact.tmp && echo TRIAL_OK",
+        )
+        assert trial_res.succeeded is True, trial_res.combined_output
+        assert "TRIAL_OK" in trial_res.stdout
+        assert not (wt / "trial_artifact.tmp").exists()
+        assert sandbox.snapshot_worktree_state(wt) == before_snap
+        scratch_root = tmp_path / "state" / "trial-merge-scratch"
+        assert list(scratch_root.iterdir()) == []
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_checkout_existing_branch_resolves_conflicts_and_dead_protocols_removed(
+    temp_repo: Path,
+) -> None:
+    assert not hasattr(ports_mod, "SpecStore")
+    assert not hasattr(GitWorktreeSandbox, "run_ephemeral_poc_test")
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    branch = "fc/FIX-CHECKOUT-CONFLICT"
+    stale_wt, _ = sandbox.prepare_worktree("FIX-OLD-CO", branch, "main")
+    assert stale_wt.exists()
+
+    fresh_wt, _ = sandbox.checkout_existing_branch("FIX-NEW-CO", branch, "main")
+    try:
+        assert not stale_wt.exists()
+        assert fresh_wt.exists()
+    finally:
+        sandbox.cleanup_worktree(fresh_wt)
+
+
+def test_repo_manager_hardening_redaction_env_creds_lock_and_setup_marker(
+    tmp_path: Path,
+) -> None:
+    secret_tok = "tok_single_secret_123"
+    repo_url_with_tok = f"https://{secret_tok}@github.com/org/private.git"
+    target_dir = tmp_path / "repos" / "private"
+    state_dir = tmp_path / "state" / "private"
+    ctx = WorkspaceContext(
+        mode=WorkspaceMode.MULTI_PROJECT,
+        workspace_root=tmp_path,
+        control_root=tmp_path,
+        project_id="private",
+        config=ProjectConfig(
+            repo_url=repo_url_with_tok,
+            setup_cmd="echo setup-ran",
+        ),
+        specs_root=tmp_path / "specs",
+        lessons_dir=tmp_path / "specs" / "lessons",
+        state_dir=state_dir,
+        runtime_db=state_dir / "runtime.db",
+        worktrees_dir=state_dir / "worktrees",
+        managed_repo_dir=target_dir,
+        target_repo=target_dir,
+        is_managed_checkout=True,
+    )
+
+    repo_locks = GitRepoLocks()
+    seen_argv: list[list[str]] = []
+    seen_env: list[dict[str, str]] = []
+    clone_lock_held = False
+
+    class _CountingTokenProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_token(self) -> str:
+            self.calls += 1
+            return "bot_install_tok_999"
+
+    provider = _CountingTokenProvider()
+
+    def failing_clone(
+        argv: list[str], *, env: dict[str, str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal clone_lock_held
+        seen_argv.append(list(argv))
+        seen_env.append(dict(env))
+        if "clone" in argv:
+            probe: list[bool] = []
+
+            def _check_lock() -> None:
+                acq = repo_locks._admin_lock.acquire(blocking=False)
+                if acq:
+                    repo_locks._admin_lock.release()
+                probe.append(not acq)
+
+            t = threading.Thread(target=_check_lock)
+            t.start()
+            t.join(timeout=3.0)
+            clone_lock_held = probe == [True]
+        return subprocess.CompletedProcess(
+            argv,
+            128,
+            stdout="",
+            stderr=f"fatal: auth failed for {repo_url_with_tok} with bot_install_tok_999",
+        )
+
+    mgr_fail = RepoManager(
+        token_provider=provider,  # type: ignore[arg-type]
+        runner_fn=failing_clone,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "OPENAI_API_KEY": "secret-openai-val",
+            "AWS_SECRET_ACCESS_KEY": "secret-aws-val",
+        },
+        repo_locks=repo_locks,
+    )
+    with pytest.raises(WorkspaceError) as exc_info:
+        mgr_fail.ensure_ready(ctx)
+
+    err_msg = str(exc_info.value)
+    assert secret_tok not in err_msg
+    assert "bot_install_tok_999" not in err_msg
+    assert "[REDACTED]" in err_msg
+    assert clone_lock_held is True
+    # Sanitized env strips unrelated secrets
+    assert "OPENAI_API_KEY" not in seen_env[0]
+    assert "AWS_SECRET_ACCESS_KEY" not in seen_env[0]
+    # credential.helper= MUST precede credential.helper=!gh auth git-credential
+    helper_indices = [
+        idx for idx, arg in enumerate(seen_argv[0]) if arg.startswith("credential.helper=")
+    ]
+    assert len(helper_indices) == 2
+    assert seen_argv[0][helper_indices[0]] == "credential.helper="
+    assert seen_argv[0][helper_indices[1]] == "credential.helper=!gh auth git-credential"
+
+    # Local `remote get-url origin` must NOT mint remote auth tokens
+    (target_dir / ".git").mkdir(parents=True)
+    provider_local = _CountingTokenProvider()
+
+    def origin_only_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "remote" in argv and "get-url" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="https://github.com/org/private.git\n", stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    ctx_clean = ctx.model_copy(
+        update={
+            "config": ProjectConfig(
+                repo_url="https://github.com/org/private.git",
+                setup_cmd=None,
+            )
+        }
+    )
+    mgr_local = RepoManager(
+        token_provider=provider_local,  # type: ignore[arg-type]
+        runner_fn=origin_only_runner,
+    )
+    mgr_local.ensure_ready(ctx_clean, fetch=False)
+    assert provider_local.calls == 0
+
+    # GitHub PAT via host_auth uses askpass with x-access-token
+    gh_pat_auth = HostAuthConfig(provider="github", token_env="GH_BOT_PAT")
+    pat_seen: list[dict[str, str]] = []
+
+    def pat_runner(
+        argv: list[str], *, env: dict[str, str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if "fetch" in argv:
+            pat_seen.append(dict(env))
+            assert "credential.helper=" in argv
+            assert env.get("FC_GIT_USERNAME") == "x-access-token"
+            assert env.get("FC_GIT_PASSWORD") == "pat_bot_value_42"
+            assert Path(env["GIT_ASKPASS"]).is_file()
+        if "remote" in argv and "get-url" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="https://github.com/org/private.git\n", stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    mgr_pat = RepoManager(
+        host_auth=gh_pat_auth,
+        runner_fn=pat_runner,
+        env={"PATH": "/usr/bin:/bin", "GH_BOT_PAT": "pat_bot_value_42"},
+    )
+    mgr_pat.ensure_ready(ctx_clean, fetch=True)
+    assert len(pat_seen) == 1
+
+    # Setup marker: failed setup does NOT write marker -> next ensure_ready re-runs setup
+    setup_target = tmp_path / "repos" / "setup-proj"
+    (setup_target / ".git").mkdir(parents=True)
+    setup_state = tmp_path / "state" / "setup-proj"
+    flag_file = tmp_path / "allow_setup_pass"
+    ctx_setup = WorkspaceContext(
+        mode=WorkspaceMode.MULTI_PROJECT,
+        workspace_root=tmp_path,
+        control_root=tmp_path,
+        project_id="setup-proj",
+        config=ProjectConfig(
+            repo_url="https://github.com/org/setup-proj.git",
+            setup_cmd=f"test -f {flag_file}",
+        ),
+        specs_root=tmp_path / "specs",
+        lessons_dir=tmp_path / "specs" / "lessons",
+        state_dir=setup_state,
+        runtime_db=setup_state / "runtime.db",
+        worktrees_dir=setup_state / "worktrees",
+        managed_repo_dir=setup_target,
+        target_repo=setup_target,
+        is_managed_checkout=True,
+    )
+    mgr_setup = RepoManager(setup_timeout_sec=1)
+    # First attempt fails setup -> no .forgecruise-setup-ok marker written
+    with pytest.raises(WorkspaceError):
+        mgr_setup.ensure_ready(ctx_setup, fetch=False, run_setup=False, run_setup_on_clone=True)
+    assert not (setup_state / SETUP_OK_MARKER).exists()
+
+    # Once condition fixed, next ensure_ready re-runs setup and writes marker
+    flag_file.write_text("ok\n", encoding="utf-8")
+    res_retry = mgr_setup.ensure_ready(
+        ctx_setup, fetch=False, run_setup=False, run_setup_on_clone=True
+    )
+    assert res_retry.setup_executed is True
+    assert (setup_state / SETUP_OK_MARKER).is_file()
+
+    # Subsequent ensure_ready skips setup because marker is present
+    res_cached = mgr_setup.ensure_ready(
+        ctx_setup, fetch=False, run_setup=False, run_setup_on_clone=True
+    )
+    assert res_cached.setup_executed is False
+
+    # Setup timeout kills entire process group (zero leaked grandchildren)
+    setup_pid_file = tmp_path / "setup_grandchild.pid"
+    ctx_timeout = ctx_setup.model_copy(
+        update={
+            "config": ProjectConfig(
+                repo_url="https://github.com/org/setup-proj.git",
+                setup_cmd=(
+                    f"python3 -c 'import os, time; "
+                    f'open("{setup_pid_file}", "w").write(str(os.getpid())); '
+                    "time.sleep(30)' & wait"
+                ),
+            )
+        }
+    )
+    with pytest.raises(WorkspaceError, match="timed out"):
+        mgr_setup.run_setup(ctx_timeout)
+    assert setup_pid_file.is_file()
+    spid = int(setup_pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(spid, 0)
