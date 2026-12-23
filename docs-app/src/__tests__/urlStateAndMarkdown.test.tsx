@@ -8,17 +8,21 @@ import {
 } from "../utils/urlState";
 
 describe("urlState codec", () => {
-  it("parses and serializes explorer query params cleanly", () => {
+  it("parses and serializes all explorer query params cleanly", () => {
     const parsed = parseUrlState(
-      "?view=tours&tour=tour-a&step=step-b&detail=dd-c&module=forgecruise/engine.py&zoom=graph",
+      "?view=traces&tour=tour-a&step=step-b&detail=dd-c&module=forgecruise/engine.py&zoom=graph&trace=trace-human-gates&cursor=5&lab=api&policy=poc",
     );
     expect(parsed).toEqual({
-      view: "tours",
+      view: "traces",
       tour: "tour-a",
       step: "step-b",
       detail: "dd-c",
       module: "forgecruise/engine.py",
       zoom: "graph",
+      trace: "trace-human-gates",
+      cursor: 5,
+      lab: "api",
+      policy: "poc",
     });
 
     const rebuilt = buildSearchFromState(parsed);
@@ -26,10 +30,15 @@ describe("urlState codec", () => {
     expect(buildSearchFromState(DEFAULT_URL_STATE)).toBe("");
   });
 
-  it("falls back safely on invalid view or zoom values", () => {
-    const parsed = parseUrlState("?view=unknown&zoom=invalid");
+  it("falls back safely on invalid view, zoom, cursor, lab, or policy values", () => {
+    const parsed = parseUrlState(
+      "?view=unknown&zoom=invalid&cursor=-3&lab=bad&policy=nope",
+    );
     expect(parsed.view).toBe("overview");
     expect(parsed.zoom).toBe("panorama");
+    expect(parsed.cursor).toBeNull();
+    expect(parsed.lab).toBe("configs");
+    expect(parsed.policy).toBe("gates");
   });
 });
 
