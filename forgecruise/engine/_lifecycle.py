@@ -164,7 +164,10 @@ def prepare_coding_execution(
             branch_name=branch_name,
         )
         try:
-            runtime.handoff_channel.claim_spec(claim_env)
+            runtime.handoff_channel.claim_spec(
+                claim_env,
+                execution_id=claimed_run.id if claimed_run is not None else None,
+            )
         except ClaimConflictError:
             if claimed_run is not None:
                 runtime.store.update_run(

@@ -730,7 +730,7 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
 
     assert isinstance(_build_runner(RunnerKind.MOCK), MockRunner)
     assert isinstance(_build_runner(RunnerKind.CODEX), CodexRunner)
-    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, antigravity_model="Gemini Neon (Medium)")
+    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, model="Gemini Neon (Medium)")
     assert isinstance(agy_runner, AntigravityRunner)
     assert agy_runner.model == "Gemini Neon (Medium)"
 
@@ -1439,12 +1439,12 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
 
     observed_roles: list[tuple[str, WorkerRole]] = []
-    seen_tick_arg: list[Any] = []
-    orig_tick = WorkspaceDaemon.tick
+    seen_run_forever_role: list[Any] = []
+    orig_run_forever = WorkspaceDaemon.run_forever
 
-    def _spy_tick(self: WorkspaceDaemon, **kwargs: Any) -> Any:
-        seen_tick_arg.append(kwargs.get("worker_role"))
-        return orig_tick(self, **kwargs)
+    def _spy_run_forever(self: WorkspaceDaemon, **kwargs: Any) -> Any:
+        seen_run_forever_role.append(kwargs.get("worker_role"))
+        return orig_run_forever(self, **kwargs)
 
     orig_build_engine = sys.modules["forgecruise.cli.main"]._build_engine
 
@@ -1453,20 +1453,19 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
         spec_store: Any,
         lesson_store: Any,
         store: Any,
-        *,
-        ensure_repo: bool = False,
+        **kwargs: Any,
     ) -> Any:
-        engine = orig_build_engine(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)
-        orig_engine_tick = engine.tick
+        engine = orig_build_engine(ctx, spec_store, lesson_store, store, **kwargs)
+        orig_select = engine.select_dispatchable_specs
 
-        def _capture_engine_tick(**kwargs: Any) -> Any:
-            observed_roles.append((ctx.project_id, kwargs["worker_role"]))
-            return orig_engine_tick(**kwargs)
+        def _capture_select(*args: Any, **select_kwargs: Any) -> Any:
+            observed_roles.append((ctx.project_id, select_kwargs["worker_role"]))
+            return orig_select(*args, **select_kwargs)
 
-        engine.tick = _capture_engine_tick
+        engine.select_dispatchable_specs = _capture_select
         return engine
 
-    monkeypatch.setattr(WorkspaceDaemon, "tick", _spy_tick)
+    monkeypatch.setattr(WorkspaceDaemon, "run_forever", _spy_run_forever)
     monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "_build_engine", _spy_build_engine)
     monkeypatch.delenv(ENV_WORKER_ROLE, raising=False)
 
@@ -1487,7 +1486,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
     assert res_local.exit_code == 0, res_local.stdout
     assert "role=dispatch" in res_local.stdout
-    assert seen_tick_arg == [None]
+    assert seen_run_forever_role == [None]
     assert dict(observed_roles) == {
         "alpha": WorkerRole.DISPATCH,
         "beta": WorkerRole.CONVERGE,
@@ -1495,7 +1494,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
 
     # 2. With FORGECRUISE_WORKER_ROLE env override: banner and projects reflect env override
     observed_roles.clear()
-    seen_tick_arg.clear()
+    seen_run_forever_role.clear()
     monkeypatch.setenv(ENV_WORKER_ROLE, "converge")
 
     res_env = cli_runner.invoke(
@@ -1514,7 +1513,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
     assert res_env.exit_code == 0, res_env.stdout
     assert "role=converge" in res_env.stdout
-    assert seen_tick_arg == [None]
+    assert seen_run_forever_role == [None]
     assert dict(observed_roles) == {
         "alpha": WorkerRole.CONVERGE,
         "beta": WorkerRole.CONVERGE,

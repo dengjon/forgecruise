@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import shutil
+import threading
 from pathlib import Path
 from uuid import uuid4
 
-from forgecruise.engine._helpers import _excerpt, _format_local_verify_failure
+from forgecruise.engine._helpers import (
+    _excerpt,
+    _format_local_verify_failure,
+    call_with_optional_stop_event,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -81,6 +86,8 @@ def _detached_trial_merge_against_sha(
     target_sha: str,
     target_branch: str,
     verify_cmd: str,
+    *,
+    stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
     base_dir = (
         (runtime.sandbox.state_dir or runtime.sandbox.worktrees_root.parent)
@@ -118,7 +125,9 @@ def _detached_trial_merge_against_sha(
                 stderr=f"Trial merge with {target_branch!r} failed: {detail}",
                 duration_ms=0,
             )
-        return runtime.sandbox.run_verify(scratch, verify_cmd)
+        return call_with_optional_stop_event(
+            runtime.sandbox.run_verify, scratch, verify_cmd, stop_event=stop_event
+        )
     finally:
         with runtime.repo_locks.git_admin():
             if scratch.exists():
@@ -138,13 +147,20 @@ def _execute_scratch_trial_merge(
     cur_target_sha: str,
     head_sha: str | None,
     verify_cmd: str,
+    *,
+    stop_event: threading.Event | None = None,
 ) -> CommandExecutionResult:
     sandbox_sha: str | None = None
     with contextlib.suppress(WorkspaceError):
         sandbox_sha = runtime.sandbox.resolve_branch_sha(spec.target_branch)
     if isinstance(runtime.host, LocalGitAdapter) and sandbox_sha != cur_target_sha and head_sha:
         return _detached_trial_merge_against_sha(
-            runtime, head_sha, cur_target_sha, spec.target_branch, verify_cmd
+            runtime,
+            head_sha,
+            cur_target_sha,
+            spec.target_branch,
+            verify_cmd,
+            stop_event=stop_event,
         )
     temp_wt: Path | None = None
     wt = worktree_path
@@ -162,7 +178,13 @@ def _execute_scratch_trial_merge(
                 duration_ms=0,
             )
     try:
-        return runtime.sandbox.run_verify_with_trial_merge(wt, spec.target_branch, verify_cmd)
+        return call_with_optional_stop_event(
+            runtime.sandbox.run_verify_with_trial_merge,
+            wt,
+            spec.target_branch,
+            verify_cmd,
+            stop_event=stop_event,
+        )
     finally:
         if temp_wt is not None:
             runtime.sandbox.cleanup_worktree(temp_wt)
@@ -177,6 +199,8 @@ def run_trial_merge_verify(
     head_sha: str | None,
     verify_cmd: str,
     round_num: int,
+    *,
+    stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, bool, str]:
     step = runtime.record_step(
         run.id,
@@ -190,7 +214,14 @@ def run_trial_merge_verify(
         finished=False,
     )
     res = _execute_scratch_trial_merge(
-        runtime, spec, run, worktree_path, cur_target_sha, head_sha, verify_cmd
+        runtime,
+        spec,
+        run,
+        worktree_path,
+        cur_target_sha,
+        head_sha,
+        verify_cmd,
+        stop_event=stop_event,
     )
     fail_log = _format_local_verify_failure(res) if not res.succeeded else ""
     summary = (

@@ -938,38 +938,53 @@ class RuntimeStore:
         *,
         owner_pid: int | None = None,
     ) -> RunRecord | None:
-        """Extend the lease on an active transient run under `BEGIN IMMEDIATE`."""
+        """Conditionally extend lease only for matching `(run_id, lease_owner_pid, transient)`."""
         now_dt = datetime.now(UTC)
         now = _format_utc_iso(now_dt)
         new_expiry = _format_utc_iso(now_dt + timedelta(seconds=float(ttl_sec)))
         resolved_pid = os.getpid() if owner_pid is None else owner_pid
+        transient_phases = tuple(phase.value for phase in RunPhase if phase.is_transient)
+        placeholders = ",".join("?" for _ in transient_phases)
         with self._write_tx():
-            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-            if row is None:
-                return None
-            current = self._row_to_run(row)
-            if not current.phase.is_transient:
-                return None
-            self._conn.execute(
-                """
+            cursor = self._conn.execute(
+                f"""
                 UPDATE runs
-                SET lease_expires_at = ?, lease_owner_pid = ?, updated_at = ?
+                SET lease_expires_at = ?, updated_at = ?
                 WHERE id = ?
+                  AND lease_owner_pid = ?
+                  AND phase IN ({placeholders})
                 """,
-                (new_expiry, resolved_pid, now, run_id),
+                (new_expiry, now, run_id, resolved_pid, *transient_phases),
             )
-            return current.model_copy(
-                update={
-                    "lease_expires_at": new_expiry,
-                    "lease_owner_pid": resolved_pid,
-                    "updated_at": now,
-                }
-            )
+            if cursor.rowcount == 0:
+                return None
+            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            return self._row_to_run(row) if row else None
 
-    def update_run(self, run: RunRecord) -> RunRecord:
-        """Persist updates to an existing `RunRecord`."""
+    def update_run(self, run: RunRecord, *, preserve_newer_lease: bool = True) -> RunRecord:
+        """Persist updates to an existing `RunRecord` without clobbering a newer lease."""
         updated = run.model_copy(update={"updated_at": utc_now_iso()})
         with self._write_tx():
+            effective_lease_expires = updated.lease_expires_at
+            effective_lease_pid = updated.lease_owner_pid
+            if preserve_newer_lease:
+                existing_row = self._conn.execute(
+                    "SELECT lease_expires_at, lease_owner_pid FROM runs WHERE id = ?",
+                    (updated.id,),
+                ).fetchone()
+                if existing_row is not None:
+                    db_exp = existing_row["lease_expires_at"]
+                    db_pid = existing_row["lease_owner_pid"]
+                    if db_exp is not None:
+                        db_dt = parse_iso_utc(db_exp)
+                        upd_dt = parse_iso_utc(updated.lease_expires_at)
+                        if db_dt is not None and (upd_dt is None or db_dt > upd_dt):
+                            effective_lease_expires = str(db_exp)
+                            if db_pid is not None:
+                                effective_lease_pid = int(db_pid)
+                    if effective_lease_pid is None and db_pid is not None:
+                        effective_lease_pid = int(db_pid)
+
             self._conn.execute(
                 """
                 UPDATE runs SET
@@ -1034,14 +1049,19 @@ class RuntimeStore:
                     updated.autofix_ms,
                     updated.verify_ms,
                     int(updated.had_human_intervention),
-                    updated.lease_expires_at,
-                    updated.lease_owner_pid,
+                    effective_lease_expires,
+                    effective_lease_pid,
                     updated.updated_at,
                     updated.finished_at,
                     updated.id,
                 ),
             )
-        return updated
+        return updated.model_copy(
+            update={
+                "lease_expires_at": effective_lease_expires,
+                "lease_owner_pid": effective_lease_pid,
+            }
+        )
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> RunRecord:
@@ -1349,12 +1369,28 @@ class RuntimeStore:
         kind: ControlIntentKind,
         spec_id: str,
         payload: dict[str, Any] | None = None,
+        project_id: str | None = None,
+        expected_run_id: str | None = None,
+        head_sha: str | None = None,
+        requester: str | None = None,
+        expires_at: str | None = None,
+        dedupe_key: str | None = None,
     ) -> ControlIntent:
         """Persist a new `PENDING` control intent under `BEGIN IMMEDIATE`."""
         normalized_spec_id = spec_id.strip().upper()
         if not normalized_spec_id:
             raise ValueError("spec_id cannot be empty")
         clean_payload = dict(payload or {})
+        for key, val in (
+            ("project_id", project_id),
+            ("expected_run_id", expected_run_id),
+            ("head_sha", head_sha),
+            ("requester", requester),
+            ("expires_at", expires_at),
+            ("dedupe_key", dedupe_key),
+        ):
+            if val is not None:
+                clean_payload[key] = val
         created_at = utc_now_iso()
         with self._write_tx():
             cursor = self._conn.execute(
@@ -1382,6 +1418,15 @@ class RuntimeStore:
             created_at=created_at,
             processed_at=None,
         )
+
+    def get_intent(self, intent_id: int) -> ControlIntent | None:
+        """Return a single `ControlIntent` by ID, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM control_intents WHERE id = ?",
+                (intent_id,),
+            ).fetchone()
+        return self._row_to_intent(row) if row else None
 
     def list_pending_intents(self, *, limit: int = 100) -> list[ControlIntent]:
         """List pending control intents in FIFO insertion order."""
@@ -1418,19 +1463,21 @@ class RuntimeStore:
         status: ControlIntentStatus = ControlIntentStatus.APPLIED,
         error: str | None = None,
     ) -> ControlIntent | None:
-        """Mark a control intent as `APPLIED` or `FAILED` under `BEGIN IMMEDIATE`."""
+        """Atomically transition a `PENDING` intent to `APPLIED` or `FAILED`."""
         if status not in {ControlIntentStatus.APPLIED, ControlIntentStatus.FAILED}:
             raise ValueError(f"Terminal intent status must be applied or failed, got {status!r}")
         processed_at = utc_now_iso()
         with self._write_tx():
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 UPDATE control_intents
                 SET status = ?, error = ?, processed_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = ?
                 """,
-                (status.value, error, processed_at, intent_id),
+                (status.value, error, processed_at, intent_id, ControlIntentStatus.PENDING.value),
             )
+            if cursor.rowcount == 0:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM control_intents WHERE id = ?",
                 (intent_id,),

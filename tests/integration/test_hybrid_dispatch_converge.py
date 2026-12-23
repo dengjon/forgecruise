@@ -149,32 +149,31 @@ def _init_hybrid_two_host_env(
     }
 
 
-class _RecordingAdeSandbox(GitWorktreeSandbox):
-    """GitWorktreeSandbox subclass recording ADE metadata, status, and PR ref hooks."""
+class _RecordingWorktreeObserver:
+    """WorktreeObserver recording status, PR references, and ADE metadata."""
 
-    def __init__(self, repo_root: Path, *, protected_paths: list[str], provider: str = "orca"):
-        super().__init__(repo_root, protected_paths=protected_paths)
+    def __init__(self, *, provider: str = "orca") -> None:
         self.provider = provider
         self.status_reports: list[tuple[Path, str, str, bool]] = []
         self.attached_refs: list[tuple[Path, str, str]] = []
 
-    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+    def worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
         return {
             "ade_provider": self.provider,
             "ade_workspace_ref": f"{self.provider}-ws-{worktree_path.name}",
         }
 
-    def report_worktree_status(
+    def on_worktree_status(
         self,
         worktree_path: Path,
         *,
         status: str,
         comment: str = "",
-        needs_attention: bool = False,
+        needs_human: bool = False,
     ) -> None:
-        self.status_reports.append((worktree_path, status, comment, needs_attention))
+        self.status_reports.append((worktree_path, status, comment, needs_human))
 
-    def attach_worktree_reference(
+    def on_worktree_reference(
         self,
         worktree_path: Path,
         *,
@@ -182,6 +181,16 @@ class _RecordingAdeSandbox(GitWorktreeSandbox):
         kind: str = "pull_request",
     ) -> None:
         self.attached_refs.append((worktree_path, url, kind))
+
+
+class _RecordingAdeSandbox(GitWorktreeSandbox):
+    """GitWorktreeSandbox paired with a recording WorktreeObserver for hybrid tests."""
+
+    def __init__(self, repo_root: Path, *, protected_paths: list[str], provider: str = "orca"):
+        super().__init__(repo_root, protected_paths=protected_paths)
+        self.observer = _RecordingWorktreeObserver(provider=provider)
+        self.status_reports = self.observer.status_reports
+        self.attached_refs = self.observer.attached_refs
 
 
 class _SessionMockRunner(MockRunner):
@@ -326,6 +335,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
             spec_store=spec_store_a,
             store=store_a,
             sandbox=sandbox_a,
+            worktree_observer=sandbox_a.observer,
             runner=runner_a,
             host=host_a,
             lesson_provider=lambda _s: [active_lesson],
@@ -406,6 +416,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
             spec_store=spec_store_b,
             store=store_b,
             sandbox=sandbox_b,
+            worktree_observer=sandbox_b.observer,
             runner=MockRunner(),
             converge_runner=converge_fix_runner,
             converge_review_runner=converge_review_runner,

@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -28,10 +27,8 @@ from rich.table import Table
 
 from forgecruise import __version__
 from forgecruise.ade.orca import (
-    OrcaAgentRunner,
     OrcaCLIClient,
     OrcaCLIError,
-    OrcaWorktreeSandbox,
     resolve_orca_cli_bin,
 )
 from forgecruise.api.app import create_app, create_demo_workspace, create_workspace_app
@@ -74,9 +71,23 @@ from forgecruise.config import (
     workspace_config_path,
 )
 from forgecruise.engine import PathBoundaryViolationError, WorkflowEngine
+from forgecruise.factory import (
+    build_engine as _factory_build_engine,
+)
+from forgecruise.factory import (
+    build_github_token_provider as _build_github_token_provider,
+)
+from forgecruise.factory import (
+    build_host as _build_host,  # noqa: F401
+)
+from forgecruise.factory import (
+    build_runner as _build_runner,
+)
+from forgecruise.factory import (
+    build_sandbox as _build_sandbox,  # noqa: F401
+)
 from forgecruise.handoff import (
     ClaimConflictError,
-    ControlPlaneSyncer,
     GitStateChannel,
     HandoffError,
 )
@@ -87,16 +98,12 @@ from forgecruise.harness.lessons import (
     LessonNotFoundError,
     LessonValidationError,
 )
-from forgecruise.hosts.bitbucket import BitbucketAdapter
 from forgecruise.hosts.github import (
     GitHostError,
     GitHubAppTokenProvider,
     GitHubAppVerification,
-    GitHubCLIAdapter,
     decode_private_key_material,
 )
-from forgecruise.hosts.gitlab import GitLabAdapter
-from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
     DispatchMode,
@@ -111,12 +118,10 @@ from forgecruise.models import (
     SpecStatus,
     compute_spec_sha,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.ports import AgentRunner
 from forgecruise.repos import RepoManager
 from forgecruise.review import ReadOnlyReviewViolationError
-from forgecruise.runners.antigravity import AntigravityRunner
-from forgecruise.runners.codex import CodexRunner, RunnerExecutionError
-from forgecruise.runners.mock import MockRunner
+from forgecruise.runners.codex import RunnerExecutionError
 from forgecruise.scheduler import (
     ConcurrentScheduler,
     OrchestratorLockError,
@@ -125,7 +130,7 @@ from forgecruise.scheduler import (
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace import WorkspaceError
 from forgecruise.workspace_daemon import WorkspaceDaemon
 
 app = typer.Typer(
@@ -253,132 +258,6 @@ class VerifyStage(StrEnum):
     CONVERGE = "converge"
 
 
-def _build_sandbox(
-    ctx: WorkspaceContext,
-    *,
-    author_name: str | None = None,
-    author_email: str | None = None,
-    repo_locks: GitRepoLocks | None = None,
-    verify_semaphore: threading.Semaphore | None = None,
-) -> WorkspaceSandbox:
-    cfg = ctx.config
-    resolved_author_name = (
-        author_name
-        or (cfg.github_app.bot_name if cfg.github_app else None)
-        or (cfg.host_auth.bot_name if cfg.host_auth and cfg.host_auth.bot_name else None)
-        or "ForgeCruise Agent"
-    )
-    resolved_author_email = (
-        author_email
-        or (cfg.github_app.bot_email if cfg.github_app and cfg.github_app.bot_email else None)
-        or (cfg.host_auth.bot_email if cfg.host_auth and cfg.host_auth.bot_email else None)
-        or "agent@forgecruise.local"
-    )
-    if cfg.sandbox == SandboxKind.ORCA:
-        orca_sandbox = OrcaWorktreeSandbox(
-            ctx.target_repo,
-            protected_paths=cfg.protected_paths,
-            orca_config=cfg.orca,
-            worktrees_root=ctx.worktrees_dir,
-            state_dir=ctx.state_dir,
-            project_id=ctx.project_id,
-            include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-            prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
-            author_name=resolved_author_name,
-            author_email=resolved_author_email,
-        )
-        if repo_locks is not None:
-            orca_sandbox.repo_locks = repo_locks
-        if verify_semaphore is not None:
-            orca_sandbox.verify_semaphore = verify_semaphore
-        return orca_sandbox
-    return GitWorktreeSandbox(
-        ctx.target_repo,
-        protected_paths=cfg.protected_paths,
-        worktrees_root=ctx.worktrees_dir,
-        state_dir=ctx.state_dir,
-        project_id=ctx.project_id,
-        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
-        author_name=resolved_author_name,
-        author_email=resolved_author_email,
-        repo_locks=repo_locks,
-        verify_semaphore=verify_semaphore,
-    )
-
-
-def _build_runner(
-    runner_kind: RunnerKind,
-    *,
-    antigravity_model: str | None = None,
-    coding_timeout_sec: int | None = None,
-    review_timeout_sec: int | None = None,
-    orca_config: OrcaConfig | None = None,
-    sandbox: WorkspaceSandbox | None = None,
-) -> AgentRunner:
-    if runner_kind == RunnerKind.ORCA:
-        return OrcaAgentRunner(
-            orca_config=orca_config,
-            coding_timeout_sec=coding_timeout_sec,
-            review_timeout_sec=review_timeout_sec,
-            sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
-        )
-    if runner_kind == RunnerKind.ANTIGRAVITY:
-        return AntigravityRunner(
-            model=antigravity_model,
-            coding_timeout_sec=coding_timeout_sec,
-            review_timeout_sec=review_timeout_sec,
-        )
-    if runner_kind == RunnerKind.CODEX:
-        return CodexRunner(
-            coding_timeout_sec=coding_timeout_sec,
-            review_timeout_sec=review_timeout_sec,
-        )
-    return MockRunner()
-
-
-def _build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | None:
-    if cfg.host == HostKind.GITHUB and cfg.github_app:
-        return GitHubAppTokenProvider(cfg.github_app)
-    return None
-
-
-def _build_host(
-    ctx: WorkspaceContext,
-    store: RuntimeStore,
-    *,
-    token_provider: GitHubAppTokenProvider | None = None,
-    repo_locks: GitRepoLocks | None = None,
-) -> GitHostAdapter:
-    cfg = ctx.config
-    if cfg.host == HostKind.GITHUB:
-        resolved_provider = (
-            token_provider if token_provider is not None else _build_github_token_provider(cfg)
-        )
-        return GitHubCLIAdapter(
-            ctx.target_repo,
-            token_provider=resolved_provider,
-            repo_locks=repo_locks,
-        )
-    if cfg.host == HostKind.GITLAB:
-        return GitLabAdapter(
-            ctx.target_repo,
-            host_auth=cfg.host_auth,
-            repo_url=cfg.repo_url,
-        )
-    if cfg.host == HostKind.BITBUCKET:
-        return BitbucketAdapter(
-            ctx.target_repo,
-            host_auth=cfg.host_auth,
-            repo_url=cfg.repo_url,
-        )
-    if cfg.host == HostKind.LOCAL:
-        return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
-    raise GitHostError(
-        f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
-    )
-
-
 def _build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore,
@@ -387,144 +266,13 @@ def _build_engine(
     *,
     ensure_repo: bool = False,
 ) -> WorkflowEngine:
-    cfg = ctx.config
-    token_provider = _build_github_token_provider(cfg)
-    repo_locks = GitRepoLocks()
-    verify_semaphore = (
-        threading.Semaphore(cfg.max_concurrent_verify)
-        if cfg.max_concurrent_verify is not None
-        else None
-    )
-    agent_call_semaphore = (
-        threading.Semaphore(cfg.max_concurrent_agent_calls)
-        if cfg.max_concurrent_agent_calls is not None
-        else None
-    )
-
-    if ensure_repo and ctx.is_managed_checkout:
-        RepoManager(
-            token_provider=token_provider,
-            host_auth=cfg.host_auth,
-            repo_locks=repo_locks,
-        ).ensure_ready(
-            ctx,
-            fetch=True,
-            run_setup=False,
-            run_setup_on_clone=True,
-        )
-
-    sandbox = _build_sandbox(
+    """Thin delegation to the single DI composition root `forgecruise.factory.build_engine`."""
+    return _factory_build_engine(
         ctx,
-        repo_locks=repo_locks,
-        verify_semaphore=verify_semaphore,
-    )
-    runner = _build_runner(
-        cfg.runner,
-        antigravity_model=cfg.antigravity_model,
-        coding_timeout_sec=cfg.coding_timeout_sec,
-        review_timeout_sec=cfg.review_timeout_sec,
-        orca_config=cfg.orca,
-        sandbox=sandbox,
-    )
-
-    review_runner: AgentRunner | None = None
-    if cfg.review_runner is not None:
-        review_runner = _build_runner(
-            cfg.review_runner,
-            antigravity_model=cfg.review_antigravity_model or cfg.antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-            orca_config=cfg.orca,
-            sandbox=sandbox,
-        )
-    elif (
-        cfg.review_antigravity_model
-        and cfg.review_antigravity_model != cfg.antigravity_model
-        and cfg.runner == RunnerKind.ANTIGRAVITY
-    ):
-        review_runner = _build_runner(
-            RunnerKind.ANTIGRAVITY,
-            antigravity_model=cfg.review_antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-
-    converge_runner: AgentRunner | None = None
-    if cfg.converge_runner is not None:
-        converge_runner = _build_runner(
-            cfg.converge_runner,
-            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-            orca_config=cfg.orca,
-            sandbox=sandbox,
-        )
-    elif (
-        cfg.converge_antigravity_model
-        and cfg.converge_antigravity_model != cfg.antigravity_model
-        and cfg.runner == RunnerKind.ANTIGRAVITY
-    ):
-        converge_runner = _build_runner(
-            RunnerKind.ANTIGRAVITY,
-            antigravity_model=cfg.converge_antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-
-    skeptic_verifier_runner: AgentRunner | None = None
-    review_policy = cfg.review_policy
-    if review_policy.skeptic_verifier_runner is not None:
-        skeptic_verifier_runner = _build_runner(
-            review_policy.skeptic_verifier_runner,
-            antigravity_model=(
-                review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
-            ),
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-            orca_config=cfg.orca,
-            sandbox=sandbox,
-        )
-    elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
-        skeptic_verifier_runner = _build_runner(
-            RunnerKind.ANTIGRAVITY,
-            antigravity_model=review_policy.skeptic_verifier_antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-
-    handoff_channel: GitStateChannel | None = None
-    control_plane_syncer: ControlPlaneSyncer | None = None
-    if cfg.handoff_mode == HandoffMode.GIT_STATE:
-        handoff_channel = GitStateChannel(
-            ctx.workspace_root,
-            handoff_branch=cfg.handoff_branch,
-            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        )
-        control_plane_syncer = ControlPlaneSyncer(
-            ctx.workspace_root,
-            specs_root=ctx.specs_root,
-        )
-
-    host = _build_host(ctx, store, token_provider=token_provider, repo_locks=repo_locks)
-    injector = LessonInjector(lesson_store)
-    return WorkflowEngine(
-        repo_root=ctx.target_repo,
-        config=cfg,
-        spec_store=spec_store,
-        store=store,
-        sandbox=sandbox,
-        runner=runner,
-        host=host,
-        lesson_provider=injector.select_for_coding,
-        cli_project_flag=ctx.cli_project_flag,
-        skeptic_verifier_runner=skeptic_verifier_runner,
-        review_runner=review_runner,
-        converge_runner=converge_runner,
-        handoff_channel=handoff_channel,
-        control_plane_syncer=control_plane_syncer,
-        project_id=ctx.project_id or cfg.project_name,
-        repo_locks=repo_locks,
-        agent_call_semaphore=agent_call_semaphore,
+        spec_store,
+        lesson_store,
+        store,
+        ensure_repo=ensure_repo,
     )
 
 
@@ -2443,9 +2191,8 @@ def cmd_review(
             if runner is not None:
                 override_runner = _build_runner(
                     runner,
-                    antigravity_model=(
-                        ctx.config.review_antigravity_model or ctx.config.antigravity_model
-                    ),
+                    model=ctx.config.review_model or ctx.config.coding_model,
+                    effort=ctx.config.review_effort or ctx.config.coding_effort,
                     coding_timeout_sec=ctx.config.coding_timeout_sec,
                     review_timeout_sec=ctx.config.review_timeout_sec,
                     orca_config=ctx.config.orca,
@@ -2618,7 +2365,7 @@ def cmd_run_precheck(
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
             daemon = WorkspaceDaemon(ws_root, engine_factory=_build_engine, ensure_repos=False)
-            pending = daemon.inspect_pending_work(
+            pending, inspect_errors = daemon.inspect_pending_work_with_errors(
                 worker_role=role,
                 owner_filter=resolved_owner,
             )
@@ -2639,21 +2386,26 @@ def cmd_run_precheck(
             "owner": resolved_owner,
             "count": len(pending),
             "pending": pending,
+            "errors": inspect_errors,
         }
         if json_mode:
             _emit_json(payload)
-        elif actionable:
-            console.print(
-                f"[green]Actionable work found[/green] ({len(pending)} item(s) across workspace)."
-            )
-            for item in pending:
-                proj_label = f"[{item.get('project_id')}] " if item.get("project_id") else ""
-                console.print(
-                    f"  - {proj_label}{item.get('spec_id')} ({item.get('action')}, "
-                    f"stage={item.get('stage')})"
-                )
         else:
-            console.print("[dim]Idle: no actionable Specs found across workspace.[/dim]")
+            for proj_id, err_msg in inspect_errors.items():
+                err_console.print(f"[yellow][{proj_id}] Precheck error:[/yellow] {err_msg}")
+            if actionable:
+                console.print(
+                    f"[green]Actionable work found[/green] "
+                    f"({len(pending)} item(s) across workspace)."
+                )
+                for item in pending:
+                    proj_label = f"[{item.get('project_id')}] " if item.get("project_id") else ""
+                    console.print(
+                        f"  - {proj_label}{item.get('spec_id')} ({item.get('action')}, "
+                        f"stage={item.get('stage')})"
+                    )
+            else:
+                console.print("[dim]Idle: no actionable Specs found across workspace.[/dim]")
 
         if not actionable:
             raise typer.Exit(code=1)
@@ -2726,6 +2478,13 @@ def cmd_run_once(
             help="Orchestrate all registered projects in a multi-project workspace.",
         ),
     ] = False,
+    skip_if_locked: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-locked",
+            help="Exit cleanly without error if another orchestrator already holds the lock.",
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -2771,11 +2530,12 @@ def cmd_run_once(
                 worker_role=role,
                 owner_filter=resolved_owner,
                 reconcile=True,
+                skip_if_locked=skip_if_locked,
             )
         except ConfigError as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=2)
             return
-        except (WorkspaceError, GitHostError, HandoffError) as exc:
+        except (OrchestratorLockError, WorkspaceError, GitHostError, HandoffError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
@@ -2785,6 +2545,9 @@ def cmd_run_once(
             "workspace_root": tick_result.workspace_root,
             "role": tick_result.role,
             "owner": tick_result.owner,
+            "skipped": tick_result.skipped,
+            "skipped_scope": tick_result.skipped_scope,
+            "skip_reason": tick_result.skip_reason,
             "control_plane_synced": tick_result.control_plane_synced,
             "control_plane_error": tick_result.control_plane_error,
             "projects": [p.model_dump(mode="json") for p in tick_result.projects],
@@ -2794,6 +2557,8 @@ def cmd_run_once(
         }
         if json_mode:
             _emit_json(payload)
+        elif tick_result.skipped:
+            console.print(f"[dim]{tick_result.skip_reason}[/dim]")
         else:
             if tick_result.control_plane_error:
                 err_console.print(
@@ -2819,46 +2584,74 @@ def cmd_run_once(
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     lock_path = ctx.state_dir / "orchestrator.lock"
     try:
-        with ProcessFileLock(lock_path, mode="run_once"), RuntimeStore(ctx.runtime_db) as store:
-            engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
-            if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
-                engine.sync_control_plane()
-            recovered = engine.reconcile_interrupted_runs()
-            if drain and spec is None:
-                scheduler = ConcurrentScheduler(
-                    engine,
-                    interval=0.5,
-                    worker_role=resolved_role,
-                    owner_filter=resolved_owner,
+        with ProcessFileLock(
+            lock_path,
+            mode="run_once",
+            skip_if_locked=skip_if_locked,
+            scope=f"project:{ctx.project_id or ctx.config.project_name}",
+        ) as lock:
+            if lock.skipped:
+                skip_msg = f"Skipped run once because {lock.scope} is locked" + (
+                    f" ({lock.holder_details})" if lock.holder_details else ""
                 )
-                drain_stop_requested = False
+                if json_mode:
+                    _emit_json(
+                        {
+                            "ok": True,
+                            "skipped": True,
+                            "skipped_scope": lock.scope,
+                            "skip_reason": skip_msg,
+                            "role": resolved_role.value,
+                            "owner": resolved_owner,
+                            "recovered_runs": [],
+                            "executed_runs": [],
+                        }
+                    )
+                else:
+                    console.print(f"[dim]{skip_msg}[/dim]")
+                return
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = _build_engine(ctx, spec_store, lesson_store, store, ensure_repo=True)
+                if ctx.config.handoff_mode == HandoffMode.GIT_STATE:
+                    engine.sync_control_plane()
+                recovered = engine.reconcile_interrupted_runs()
+                if drain and spec is None:
+                    scheduler = ConcurrentScheduler(
+                        engine,
+                        interval=0.5,
+                        worker_role=resolved_role,
+                        owner_filter=resolved_owner,
+                    )
+                    drain_stop_requested = False
 
-                def _handle_drain_stop(_signum: int, _frame: Any) -> None:
-                    nonlocal drain_stop_requested
-                    if not drain_stop_requested:
-                        drain_stop_requested = True
-                        scheduler.request_stop(force=False)
-                    else:
-                        scheduler.request_stop(force=True)
+                    def _handle_drain_stop(_signum: int, _frame: Any) -> None:
+                        nonlocal drain_stop_requested
+                        if not drain_stop_requested:
+                            drain_stop_requested = True
+                            scheduler.request_stop(force=False)
+                        else:
+                            scheduler.request_stop(force=True)
 
-                is_main = threading.current_thread() is threading.main_thread()
-                prev_sigterm = (
-                    signal.signal(signal.SIGTERM, _handle_drain_stop) if is_main else None
-                )
-                prev_sigint = signal.signal(signal.SIGINT, _handle_drain_stop) if is_main else None
-                try:
-                    scheduler.run_forever(drain=True)
-                finally:
-                    if is_main:
-                        signal.signal(signal.SIGTERM, prev_sigterm)
-                        signal.signal(signal.SIGINT, prev_sigint)
-                executed = scheduler.completed_runs
-            else:
-                executed = engine.tick(
-                    spec_id=spec,
-                    worker_role=resolved_role,
-                    owner_filter=resolved_owner,
-                )
+                    is_main = threading.current_thread() is threading.main_thread()
+                    prev_sigterm = (
+                        signal.signal(signal.SIGTERM, _handle_drain_stop) if is_main else None
+                    )
+                    prev_sigint = (
+                        signal.signal(signal.SIGINT, _handle_drain_stop) if is_main else None
+                    )
+                    try:
+                        scheduler.run_forever(drain=True)
+                    finally:
+                        if is_main:
+                            signal.signal(signal.SIGTERM, prev_sigterm)
+                            signal.signal(signal.SIGINT, prev_sigint)
+                    executed = scheduler.completed_runs
+                else:
+                    executed = engine.tick(
+                        spec_id=spec,
+                        worker_role=resolved_role,
+                        owner_filter=resolved_owner,
+                    )
     except (OrchestratorLockError, WorkspaceError, GitHostError, HandoffError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
@@ -2900,6 +2693,13 @@ def cmd_run_daemon(
             help="Continuously orchestrate all registered projects in a multi-project workspace.",
         ),
     ] = False,
+    skip_if_locked: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-locked",
+            help="Exit cleanly without error if another orchestrator already holds the lock.",
+        ),
+    ] = False,
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
     repo: TargetRepoOpt = None,
@@ -2933,99 +2733,103 @@ def cmd_run_daemon(
             _fail(str(exc), json_mode=json_mode, exit_code=2)
             return
 
-        cycles = 0
-        total_executed = 0
-        last_errors: dict[str, str] = {}
-        stop_requested = False
+        console_lock = threading.Lock()
+        ws_stop_requested = False
+        ws_force_requested = False
+        ws_scheduler_ref: list[ConcurrentScheduler] = []
 
         def _handle_ws_stop(_signum: int, _frame: Any) -> None:
-            nonlocal stop_requested
-            stop_requested = True
+            nonlocal ws_stop_requested, ws_force_requested
+            if not ws_stop_requested:
+                ws_stop_requested = True
+                if ws_scheduler_ref:
+                    ws_scheduler_ref[0].request_stop(force=False)
+            else:
+                ws_force_requested = True
+                if ws_scheduler_ref:
+                    ws_scheduler_ref[0].request_stop(force=True)
 
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_ws_stop)
-        prev_sigint = signal.signal(signal.SIGINT, _handle_ws_stop)
+        def _on_ws_run_complete(run: RunRecord) -> None:
+            if not json_mode:
+                with console_lock:
+                    proj_label = f"[{run.project_id}] " if run.project_id else ""
+                    console.print(
+                        f"{proj_label}Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
+                        f"[cyan]{run.phase.value}[/cyan]"
+                    )
+                    sys.stdout.flush()
+
+        def _on_ws_error(err_msg: str) -> None:
+            if not json_mode:
+                with console_lock:
+                    err_console.print(f"[yellow]{err_msg}[/yellow]")
+                    sys.stderr.flush()
+
+        def _on_ws_project_error(proj_id: str, err_msg: str) -> None:
+            if not json_mode:
+                with console_lock:
+                    err_console.print(f"[yellow][{proj_id}] Tick error:[/yellow] {err_msg}")
+                    sys.stderr.flush()
+
+        def _on_ws_scheduler_ready(sched: ConcurrentScheduler) -> None:
+            ws_scheduler_ref.append(sched)
+            if ws_stop_requested:
+                sched.request_stop(force=ws_force_requested)
+
+        is_main = threading.current_thread() is threading.main_thread()
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_ws_stop) if is_main else None
+        prev_sigint = signal.signal(signal.SIGINT, _handle_ws_stop) if is_main else None
 
         try:
             if not json_mode:
                 owner_note = f", owner={resolved_owner}" if resolved_owner else ""
+                eff_cap = local_cfg.max_concurrent_runs or ws_cfg.max_concurrent_runs
                 console.print(
                     f"[green]Workspace daemon started[/green] (workspace={ws_root.name}, "
                     f"role={banner_role.value}{owner_note}, "
-                    f"max_concurrent_runs={ws_cfg.max_concurrent_runs}, interval={interval}s)"
+                    f"max_concurrent_runs={eff_cap}, interval={interval}s)"
                 )
                 sys.stdout.flush()
 
-            try:
-                recovered, rec_errors = daemon.reconcile_interrupted_runs()
-                if recovered and not json_mode:
-                    console.print(
-                        f"[cyan]Recovered {len(recovered)} interrupted run(s) "
-                        "across workspace.[/cyan]"
-                    )
-                    sys.stdout.flush()
-                for proj_id, err_msg in rec_errors.items():
-                    if not json_mode:
-                        err_console.print(
-                            f"[yellow][{proj_id}] Startup reconciliation error:[/yellow] {err_msg}"
-                        )
-            except Exception as exc:
-                if not json_mode:
-                    err_console.print(f"[yellow]Startup reconciliation error: {exc}[/yellow]")
-
-            while not stop_requested:
-                try:
-                    tick_result = daemon.tick(
-                        worker_role=role,
-                        owner_filter=resolved_owner,
-                        reconcile=False,
-                        start_index=cycles,
-                    )
-                    total_executed += len(tick_result.executed_runs)
-                    last_errors = dict(tick_result.errors)
-                    if not json_mode:
-                        if tick_result.control_plane_error:
-                            err_console.print(
-                                f"[yellow]Control-plane sync warning:[/yellow] "
-                                f"{tick_result.control_plane_error}"
-                            )
-                        for proj_id, err_msg in tick_result.errors.items():
-                            err_console.print(f"[yellow][{proj_id}] Tick error:[/yellow] {err_msg}")
-                        for run in tick_result.executed_runs:
-                            proj_label = f"[{run.project_id}] " if run.project_id else ""
-                            console.print(
-                                f"{proj_label}Run [bold]{run.id}[/bold] ({run.spec_id}) -> "
-                                f"[cyan]{run.phase.value}[/cyan]"
-                            )
-                        if tick_result.executed_runs or tick_result.errors:
-                            sys.stdout.flush()
-                except Exception as exc:
-                    last_errors = {"_workspace": str(exc)}
-                    if not json_mode:
-                        err_console.print(f"[yellow]Workspace daemon tick error: {exc}[/yellow]")
-
-                cycles += 1
-                if max_cycles is not None and cycles >= max_cycles:
-                    break
-
-                deadline = time.monotonic() + interval
-                while not stop_requested and time.monotonic() < deadline:
-                    time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+            ws_summary, ws_skipped, ws_skip_reason = daemon.run_forever(
+                interval=interval,
+                max_cycles=max_cycles,
+                worker_role=role,
+                owner_filter=resolved_owner,
+                reconcile=True,
+                skip_if_locked=skip_if_locked,
+                on_run_complete=_on_ws_run_complete,
+                on_error=_on_ws_error,
+                on_project_error=_on_ws_project_error,
+                on_scheduler_ready=_on_ws_scheduler_ready,
+            )
+        except OrchestratorLockError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
         finally:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
+            if is_main:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
 
         if json_mode:
             _emit_json(
                 {
                     "ok": True,
                     "all_projects": True,
-                    "cycles": cycles,
-                    "executed_runs": total_executed,
-                    "errors": last_errors,
+                    "skipped": ws_skipped,
+                    "skip_reason": ws_skip_reason,
+                    "cycles": ws_summary.cycles,
+                    "executed_runs": ws_summary.executed_runs,
+                    "interrupted_in_flight": ws_summary.interrupted_in_flight,
+                    "errors": ws_summary.project_errors,
                 }
             )
+        elif ws_skipped:
+            console.print(f"[dim]{ws_skip_reason}[/dim]")
         else:
-            console.print(f"[green]Workspace daemon stopped[/green] after {cycles} cycle(s).")
+            console.print(
+                f"[green]Workspace daemon stopped[/green] after {ws_summary.cycles} cycle(s)."
+            )
         return
 
     ctx, spec_store, lesson_store = _load_workspace(
@@ -3056,7 +2860,33 @@ def cmd_run_daemon(
     summary = SchedulerSummary()
 
     try:
-        with ProcessFileLock(lock_path, mode="daemon"):
+        with ProcessFileLock(
+            lock_path,
+            mode="daemon",
+            skip_if_locked=skip_if_locked,
+            scope=f"project:{ctx.project_id or cfg.project_name}",
+        ) as lock:
+            if lock.skipped:
+                skip_msg = f"Skipped daemon because {lock.scope} is locked" + (
+                    f" ({lock.holder_details})" if lock.holder_details else ""
+                )
+                if json_mode:
+                    _emit_json(
+                        {
+                            "ok": True,
+                            "skipped": True,
+                            "skipped_scope": lock.scope,
+                            "skip_reason": skip_msg,
+                            "role": resolved_role.value,
+                            "owner": resolved_owner,
+                            "cycles": 0,
+                            "executed_runs": 0,
+                            "interrupted_in_flight": 0,
+                        }
+                    )
+                else:
+                    console.print(f"[dim]{skip_msg}[/dim]")
+                return
             is_main = threading.current_thread() is threading.main_thread()
             prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
             prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None

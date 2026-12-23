@@ -27,7 +27,12 @@ from forgecruise.engine._helpers import (
     safe_post_comment,
     safe_report_worktree_status,
 )
-from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel, HandoffError
+from forgecruise.handoff import (
+    ArchiveVersionMismatchError,
+    ControlPlaneSyncer,
+    GitStateChannel,
+    HandoffError,
+)
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -43,9 +48,10 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
     TimelineStep,
+    compute_spec_sha,
     utc_now_iso,
 )
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -77,9 +83,11 @@ class EngineRuntime:
         cli_flag: str,
         repo_locks: GitRepoLocks,
         agent_call_semaphore: threading.Semaphore | None,
+        worktree_observer: WorktreeObserver | None = None,
     ) -> None:
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store, self.sandbox = spec_store, store, sandbox
+        self.worktree_observer = worktree_observer
         self.runner, self.review_runner = runner, review_runner
         self.converge_runner, self.converge_review_runner = converge_runner, converge_review_runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
@@ -212,7 +220,9 @@ class EngineRuntime:
         return resolve_review_profile(self.config, stage=stage, spec=spec)
 
     def safe_get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
-        return safe_get_worktree_metadata(self.sandbox, worktree_path)
+        return safe_get_worktree_metadata(
+            self.sandbox, worktree_path, observer=self.worktree_observer
+        )
 
     def safe_report_worktree_status(
         self,
@@ -223,7 +233,7 @@ class EngineRuntime:
         needs_attention: bool = False,
     ) -> None:
         safe_report_worktree_status(
-            self.sandbox,
+            self.worktree_observer,
             worktree_path,
             status=status,
             comment=comment,
@@ -233,7 +243,7 @@ class EngineRuntime:
     def safe_attach_worktree_reference(
         self, worktree_path: Path | str | None, *, url: str | None, kind: str = "pull_request"
     ) -> None:
-        safe_attach_worktree_reference(self.sandbox, worktree_path, url=url, kind=kind)
+        safe_attach_worktree_reference(self.worktree_observer, worktree_path, url=url, kind=kind)
 
     def publish_handoff_state(
         self,
@@ -260,9 +270,95 @@ class EngineRuntime:
             reason=reason,
             error_excerpt=error_excerpt,
         )
-        self.handoff_channel.publish_envelope(env)
+        self.handoff_channel.publish_envelope(env, execution_id=run.id)
 
-    def finalize_archived_spec(self, spec_id: str) -> None:
+    def finalize_archived_spec(
+        self,
+        spec_id: str,
+        *,
+        spec: SpecContract | None = None,
+        run: RunRecord | None = None,
+    ) -> None:
+        """Archive a merged Spec safely (ephemeral worktree when remote) and clear `fc/state`.
+
+        When remote archival is active, publishes `HandoffState.MERGED` first and keeps it
+        visible until remote archival succeeds; records `archive.pending_compensation` on
+        archival failure or version mismatch rather than dropping state.
+        """
+        resolved_spec = spec
+        if resolved_spec is None:
+            with contextlib.suppress(Exception):
+                resolved_spec = self.spec_store.get_spec(spec_id)
+
+        if (
+            self.handoff_enabled()
+            and resolved_spec is not None
+            and run is not None
+            and self.control_plane_syncer is not None
+            and self.control_plane_syncer.has_remote()
+        ):
+            with contextlib.suppress(HandoffError):
+                self.publish_handoff_state(
+                    spec=resolved_spec,
+                    run=run,
+                    stage=HandoffStage.DONE,
+                    state=HandoffState.MERGED,
+                    reason=run.status_reason or f"Merged {spec_id}; pending remote archival.",
+                )
+
+        if self.control_plane_syncer is not None and self.control_plane_syncer.has_remote():
+            expected_sha = compute_spec_sha(resolved_spec) if resolved_spec is not None else None
+            try:
+                archive_res = self.control_plane_syncer.archive_and_push_spec(
+                    spec_id,
+                    expected_spec_sha=expected_sha,
+                    specs_root=self.spec_store.specs_root,
+                )
+            except ArchiveVersionMismatchError as exc:
+                self.store.append_event(
+                    "archive.pending_compensation",
+                    f"Paused remote archival for {spec_id} due to Spec version mismatch: {exc}",
+                    spec_id=spec_id,
+                    run_id=run.id if run is not None else None,
+                    payload={"error": str(exc), "version_mismatch": True},
+                )
+                return
+            except HandoffError as exc:
+                self.store.append_event(
+                    "archive.pending_compensation",
+                    f"Remote archival failed for {spec_id}; keeping MERGED handoff state: {exc}",
+                    spec_id=spec_id,
+                    run_id=run.id if run is not None else None,
+                    payload={"error": str(exc), "version_mismatch": False},
+                )
+                return
+
+            if not archive_res.pushed:
+                self.store.append_event(
+                    "archive.pending_compensation",
+                    (
+                        f"Remote archival did not push for {spec_id}; "
+                        f"keeping MERGED handoff state ({archive_res.reason})."
+                    ),
+                    spec_id=spec_id,
+                    run_id=run.id if run is not None else None,
+                    payload={"reason": archive_res.reason, "version_mismatch": False},
+                )
+                return
+
+            if self.handoff_enabled():
+                assert self.handoff_channel is not None
+                with contextlib.suppress(HandoffError):
+                    self.handoff_channel.clear_envelope(
+                        self.channel_project_id(),
+                        spec_id,
+                        expected_state=HandoffState.MERGED,
+                    )
+            return
+
+        # Local-only repository (no remote): archive directly in local specs_root
+        with contextlib.suppress(Exception):
+            self.spec_store.archive_spec(spec_id)
         if self.handoff_enabled():
             assert self.handoff_channel is not None
             with contextlib.suppress(HandoffError):

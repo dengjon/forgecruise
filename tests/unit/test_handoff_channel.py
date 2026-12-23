@@ -719,22 +719,45 @@ def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
     ch_a.claim_spec(base_env)
     assert ch_b.pull() is True
 
-    # 1. Cross-host non-overlapping edit: host-b takes over (edits executor_host on line 9)
-    # while host-a publishes a non-overlapping field change (coding_ms on line 5).
+    # 1. Unauthorized cross-host publish over active RUNNING envelope is rejected immediately
+    with pytest.raises(ClaimConflictError) as unauth_exc:
+        ch_b.publish_envelope(
+            base_env.model_copy(update={"executor_host": "laptop-b", "updated_at": base_ts})
+        )
+    assert unauth_exc.value.spec_id == "FEAT-022"
+    assert unauth_exc.value.owner_host == "laptop-a"
+
+    # 2. Valid READY_FOR_CONVERGE takeover by host-b causes host-a's racing publish to fail
+    handoff_env = base_env.model_copy(
+        update={
+            "stage": HandoffStage.HANDOFF,
+            "state": HandoffState.READY_FOR_CONVERGE,
+            "pr_number": 7,
+        }
+    )
+    ch_a.publish_envelope(handoff_env)
+    assert ch_b.pull() is True
+
     orig_push_a = ch_a._push_once
     raced_cross = {"done": False}
 
     def _host_b_takes_over_first() -> subprocess.CompletedProcess[str]:
         if not raced_cross["done"]:
             raced_cross["done"] = True
-            ch_b.publish_envelope(
-                base_env.model_copy(update={"executor_host": "laptop-b", "updated_at": base_ts})
+            ch_b.claim_spec(
+                handoff_env.model_copy(
+                    update={
+                        "executor_host": "laptop-b",
+                        "stage": HandoffStage.CONVERGE,
+                        "state": HandoffState.CONVERGING,
+                    }
+                )
             )
         return orig_push_a()
 
     ch_a._push_once = _host_b_takes_over_first  # type: ignore[method-assign]
     with pytest.raises(ClaimConflictError) as cross_exc:
-        ch_a.publish_envelope(base_env.model_copy(update={"coding_ms": 5000}))
+        ch_a.publish_envelope(handoff_env.model_copy(update={"coding_ms": 5000}))
     assert cross_exc.value.spec_id == "FEAT-022"
     assert cross_exc.value.owner_host == "laptop-b"
 
@@ -744,9 +767,7 @@ def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
     assert after_cross.executor_host == "laptop-b"
     assert after_cross.coding_ms == 0
 
-    # 2. Same-host non-overlapping edit: host-b publishes coding_ms=9000 (pr_number=None)
-    # while another writer for laptop-b concurrently pushes pr_number=42.
-    # Remote must match the returned envelope verbatim, never a hybrid merge.
+    # 3. Same-host concurrent modification is rejected (no blind overwrite or hybrid merge)
     ch_a._push_once = orig_push_a  # type: ignore[method-assign]
     assert ch_a.pull() is True
     assert ch_b.pull() is True
@@ -766,14 +787,16 @@ def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
 
     ch_b._push_once = _same_host_pr_update_first  # type: ignore[method-assign]
     desired = after_cross.model_copy(update={"coding_ms": 9000, "pr_number": None, "pr_url": None})
-    returned = ch_b.publish_envelope(desired)
-    assert returned == desired
+    with pytest.raises(ClaimConflictError) as same_exc:
+        ch_b.publish_envelope(desired)
+    assert same_exc.value.spec_id == "FEAT-022"
+    assert same_exc.value.owner_host == "laptop-b"
 
     observer.pull()
     after_same = observer.get_envelope("forgecruise", "FEAT-022")
-    assert after_same == desired
-    assert after_same.coding_ms == 9000
-    assert after_same.pr_number is None
+    assert after_same is not None
+    assert after_same.pr_number == 42
+    assert after_same.coding_ms == 0
 
 
 def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path) -> None:
@@ -836,18 +859,21 @@ def test_claim_spec_unrelated_rebase_failure_raises_handoff_error(tmp_path: Path
         return orig_push_b()
 
     ch_b._push_once = _conflict_on_other_file  # type: ignore[method-assign]
-    with pytest.raises(HandoffError) as exc_info:
-        ch_b.claim_spec(
-            _sample_envelope(
-                "FEAT-023",
-                executor_host="laptop-b",
-                state=HandoffState.CLAIMING,
-                updated_at=_recent_utc_iso(0),
-            )
+    # Unpushed diverged local worktree state auto-resets to authoritative remote tip so
+    # handoff-worktree never wedges permanently; FEAT-023 claim succeeds cleanly while
+    # OTHER-001 preserves remote-diverged state.
+    claimed = ch_b.claim_spec(
+        _sample_envelope(
+            "FEAT-023",
+            executor_host="laptop-b",
+            state=HandoffState.CLAIMING,
+            updated_at=_recent_utc_iso(0),
         )
-    assert not isinstance(exc_info.value, ClaimConflictError)
-    assert "Rebase failed while claiming FEAT-023" in str(exc_info.value)
+    )
+    assert claimed.executor_host == "laptop-b"
     assert _git(ch_b.worktree_path, "status", "--porcelain").stdout.strip() == ""
+    other_after = ch_b.get_envelope("forgecruise", "OTHER-001", pull_first=True)
+    assert other_after is not None and other_after.reason == "remote-diverged"
 
 
 def test_failed_push_rolls_back_worktree_without_stranding_local_commits(tmp_path: Path) -> None:
@@ -879,7 +905,7 @@ def test_failed_push_rolls_back_worktree_without_stranding_local_commits(tmp_pat
 
     # 2. Retries exhausted (max_retries=0) before refs/remotes/origin/fc/state exists
     ch_b._push_once = _rejected_push  # type: ignore[method-assign]
-    with pytest.raises(HandoffError, match="Exhausted 0 rebase retries publishing FEAT-031"):
+    with pytest.raises(HandoffError, match="Exhausted 0 retries pushing envelope for FEAT-031"):
         ch_b.publish_envelope(_sample_envelope("FEAT-031", executor_host="laptop-b"))
 
     assert ch_b.list_envelopes(pull_first=False) == []

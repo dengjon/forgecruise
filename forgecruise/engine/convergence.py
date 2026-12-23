@@ -239,6 +239,7 @@ class ConvergenceLoop:
                     current_pr=current_pr,
                     post_review_comments=cfg.post_review_comments,
                     handoff_stage=cfg.handoff_stage,
+                    stop_event=stop_event,
                 )
                 if rev_status == "paused":
                     return _fail(run)
@@ -303,6 +304,7 @@ class ConvergenceLoop:
                 handoff_stage=cfg.handoff_stage,
                 ci_poll_attempts=cfg.ci_poll_attempts,
                 ci_poll_sleep_sec=cfg.ci_poll_sleep_sec,
+                stop_event=stop_event,
             )
             current_pr = refreshed_pr
             if v_status == "paused":

@@ -34,7 +34,11 @@ from forgecruise.runners._protocol import (
     truncate_utf8_bytes,
     verdicts_from_structured,
 )
-from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
+from forgecruise.workspace import (
+    build_sanitized_env,
+    combine_stop_events,
+    run_subprocess_bounded,
+)
 
 # Backward-compatible re-exports for existing callers/imports
 _parse_review_json = parse_review_json
@@ -130,9 +134,13 @@ class CodexRunner:
         prompt: str,
         cwd: Any,
         timeout_sec: int,
+        stop_event: threading.Event | None = None,
     ) -> tuple[str, int]:
         env = build_sanitized_env(extra_allow=set(CODEX_EXTRA_ENV_KEYS))
+        effective_stop = combine_stop_events(self._stop_event, stop_event)
         if self._runner_fn is not None:
+            if effective_stop is not None and effective_stop.is_set():
+                raise RunnerExecutionError("codex exec cancelled by stop_event")
             start = time.monotonic()
             try:
                 proc = self._runner_fn(
@@ -165,7 +173,7 @@ class CodexRunner:
             cwd=cwd,
             env=env,
             timeout_sec=timeout_sec,
-            stop_event=self._stop_event,
+            stop_event=effective_stop,
             stdin_text=prompt,
         )
         if bounded.timed_out:
@@ -185,7 +193,13 @@ class CodexRunner:
             raise RunnerExecutionError(f"codex exec failed: {detail}")
         return bounded.stdout, bounded.duration_ms
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
         """Invoke `codex exec --json --full-auto -- -` piping prompt over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
         prompt = build_coding_prompt(request, lessons)
@@ -203,6 +217,7 @@ class CodexRunner:
             prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
+            stop_event=stop_event,
         )
         text = _extract_codex_text(stdout)
         summary_line = text.splitlines()[0][:160] if text else "Codex coding completed"
@@ -212,7 +227,12 @@ class CodexRunner:
             duration_ms=elapsed_ms,
         )
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Invoke `codex exec --json --sandbox read-only -- -` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
         prompt = build_review_prompt(request)
@@ -231,6 +251,7 @@ class CodexRunner:
             prompt=prompt,
             cwd=request.worktree_path,
             timeout_sec=effective_timeout,
+            stop_event=stop_event,
         )
         text = _extract_codex_text(stdout)
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:

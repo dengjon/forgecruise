@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,6 +60,7 @@ class MergeQueue:
         round_num: int | None = None,
         handoff_stage: HandoffStage = HandoffStage.CONVERGE,
         pause_on_drift: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> MergeOutcome:
         """Land PR: fetch -> deps -> live SHA -> freshness -> cleanup -> merge -> MERGED."""
         step_round = run.autofix_round if round_num is None else round_num
@@ -224,6 +226,7 @@ class MergeQueue:
                         live_sha or run.head_sha,
                         resolved_cmd,
                         step_round,
+                        stop_event=stop_event,
                     )
                     if not passed:
                         drift_failure = trial_fail
@@ -301,9 +304,7 @@ class MergeQueue:
                 self.runtime.safe_report_worktree_status(
                     active_wt, status="completed", comment=merged_summary
                 )
-            with contextlib.suppress(Exception):
-                self.runtime.spec_store.archive_spec(spec.id)
-            self.runtime.finalize_archived_spec(spec.id)
+            self.runtime.finalize_archived_spec(spec.id, spec=spec, run=merged_run)
             with contextlib.suppress(Exception):
                 self.runtime.sync_specs()
             return MergeOutcome(run=merged_run, merged=True)
@@ -369,9 +370,7 @@ class MergeQueue:
             run_id=run.id,
             payload={"merge_sha": merge_sha, "pr_number": pr.number},
         )
-        with contextlib.suppress(Exception):
-            self.runtime.spec_store.archive_spec(spec.id)
-        self.runtime.finalize_archived_spec(spec.id)
+        self.runtime.finalize_archived_spec(spec.id, spec=spec, run=finished)
         with contextlib.suppress(Exception):
             self.runtime.sync_specs()
         return finished

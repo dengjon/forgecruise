@@ -173,23 +173,17 @@ class PromotionCoordinator:
                 f"{header}\n\n_No merged member Specs recorded; "
                 f"promoting commits directly from `{spec.promote_from}`._"
             )
+        hdr = f"{header}\n\n### Included Specs ({len(merged_members)})\n\n"
         lines = [
-            header,
-            "",
-            f"### Included Specs ({len(merged_members)})",
-            "",
-            "| Spec | Title | Owner | Sub-PR | Merge SHA |",
-            "| --- | --- | --- | --- | --- |",
+            hdr + "| Spec | Title | Owner | Sub-PR | Merge SHA |\n| --- | --- | --- | --- | --- |"
         ]
         for member in merged_members:
             runs = self.runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
             m_run = runs[0] if runs else self.runtime.store.get_latest_run_for_spec(member.id)
             sub_pr = f"#{m_run.pr_number}" if m_run and m_run.pr_number is not None else "-"
             sha = f"`{m_run.merge_sha[:8]}`" if m_run and m_run.merge_sha else "-"
-            safe_title = member.title.replace("|", "\\|")
-            lines.append(
-                f"| `{member.id}` | {safe_title} | {member.owner or '-'} | {sub_pr} | {sha} |"
-            )
+            title = member.title.replace("|", "\\|")
+            lines.append(f"| `{member.id}` | {title} | {member.owner or '-'} | {sub_pr} | {sha} |")
         return "\n".join(lines)
 
     def execute_promotion(
@@ -223,7 +217,10 @@ class PromotionCoordinator:
                 branch_name=source_branch,
             )
             try:
-                self.runtime.handoff_channel.claim_spec(claim, allow_same_host_reclaim=True)
+                exec_id = claimed_run.id if claimed_run is not None else None
+                self.runtime.handoff_channel.claim_spec(
+                    claim, allow_same_host_reclaim=True, execution_id=exec_id
+                )
             except ClaimConflictError:
                 if claimed_run is not None:
                     upd = {
@@ -413,18 +410,19 @@ class PromotionCoordinator:
             and outcome.pr.head_sha != outcome.run.head_sha
         )
         if head_lag or not self.runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
-            if self.runtime.config.is_protected_branch(target_branch):
-                reason = (
-                    f"All promotion checks and holistic review passed; awaiting human PR "
-                    f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
-                )
-                cli = f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-            else:
-                reason = (
-                    f"Waiting for CI checks to pass on {target_branch!r} "
-                    f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
-                )
-                cli = f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
+            is_prot = self.runtime.config.is_protected_branch(target_branch)
+            reason = (
+                f"All promotion checks and holistic review passed; awaiting human PR "
+                f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
+                if is_prot
+                else f"Waiting for CI checks to pass on {target_branch!r} "
+                f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
+            )
+            cli = (
+                f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
+                if is_prot
+                else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
+            )
             return self.runtime.pause_needs_human(
                 spec=spec,
                 run=outcome.run,
@@ -445,4 +443,5 @@ class PromotionCoordinator:
             allow_drift_autofix=False,
             round_num=outcome.round_num,
             handoff_stage=h_stage,
+            stop_event=stop_event,
         ).run

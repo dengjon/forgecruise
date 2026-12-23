@@ -90,8 +90,15 @@ class MockRunner:
         """Register or replace a deterministic `MockScenario` for `spec_id`."""
         self.scenarios[spec_id.strip().upper()] = scenario
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
         """Write deterministic file edits into `request.worktree_path`."""
+        _ = stop_event
         with self._lock:
             self.coding_calls.append((request, list(lessons)))
         scenario = self.scenarios.get(request.spec.id)
@@ -197,8 +204,14 @@ class MockRunner:
             duration_ms=duration_ms,
         )
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Produce deterministic review findings or skeptic verdicts with zero lesson inputs."""
+        _ = stop_event
         with self._lock:
             self.review_calls.append(request)
         scenario = self.scenarios.get(request.spec.id)

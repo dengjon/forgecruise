@@ -80,6 +80,11 @@ _LEGACY_ORCA_REVIEW_KEYS: frozenset[str] = frozenset(
     {"review_agent", "review_model", "review_effort"}
 )
 
+_LEGACY_ORCA_CODING_KEYS: dict[str, str] = {
+    "coding_model": "coding_model",
+    "coding_effort": "coding_effort",
+}
+
 
 class ConfigError(RuntimeError):
     """Raised when ForgeCruise workspace or project configuration is missing or invalid."""
@@ -193,18 +198,29 @@ def _reject_legacy_model_keys(data: Any, *, source: str = "config") -> None:
         )
 
 
-def _reject_legacy_orca_review_keys(data: Any, *, source: str = "orca") -> None:
-    """Raise an actionable `ConfigError` when removed `orca.review_*` keys are present."""
+def _reject_legacy_orca_keys(data: Any, *, source: str = "orca") -> None:
+    """Raise an actionable `ConfigError` when removed `orca.review_*` or `orca.coding_*` exist."""
     if not isinstance(data, Mapping):
         return
-    bad = sorted(_LEGACY_ORCA_REVIEW_KEYS.intersection(str(k) for k in data))
-    if bad:
-        joined = ", ".join(f"orca.{k}" for k in bad)
+    bad_review = sorted(_LEGACY_ORCA_REVIEW_KEYS.intersection(str(k) for k in data))
+    if bad_review:
+        joined = ", ".join(f"orca.{k}" for k in bad_review)
         raise ConfigError(
             f"Unsupported legacy Orca review key(s) in {source}: {joined}. "
             "Independent Review always runs headless; configure `review_runner`, "
             "`review_model`, and `review_effort` instead."
         )
+    bad_coding = sorted(k for k in _LEGACY_ORCA_CODING_KEYS if k in data)
+    if bad_coding:
+        joined = ", ".join(f"orca.{k}" for k in bad_coding)
+        replacements = ", ".join(f"`{_LEGACY_ORCA_CODING_KEYS[k]}`" for k in bad_coding)
+        raise ConfigError(
+            f"Unsupported duplicate Orca key(s) in {source}: {joined}. "
+            f"Configure top-level {replacements} (or per-Spec frontmatter) instead."
+        )
+
+
+_reject_legacy_orca_review_keys = _reject_legacy_orca_keys
 
 
 def _reject_orca_review_runner(value: Any, *, source: str = "config") -> None:
@@ -310,8 +326,6 @@ class OrcaConfig(BaseModel):
     cli_bin: str | None = None
     repo_selector: str | None = None
     coding_agent: str = Field(default="antigravity", min_length=1)
-    coding_model: str | None = None
-    coding_effort: str | None = None
     surface: Literal["chat", "terminal"] = Field(default="chat")
     setup_policy: Literal["inherit", "run", "skip"] = Field(default="skip")
     environment: str | None = None
@@ -320,25 +334,10 @@ class OrcaConfig(BaseModel):
     keep_worktree_on_needs_human: bool = Field(default=True)
     auto_register_repo: bool = Field(default=True)
 
-    @property
-    def review_agent(self) -> str | None:
-        """Temporary read-only compatibility shim until Orca review path is removed."""
-        return None
-
-    @property
-    def review_model(self) -> str | None:
-        """Temporary read-only compatibility shim until Orca review path is removed."""
-        return None
-
-    @property
-    def review_effort(self) -> str | None:
-        """Temporary read-only compatibility shim until Orca review path is removed."""
-        return None
-
     @model_validator(mode="before")
     @classmethod
-    def _reject_removed_review_fields(cls, data: Any) -> Any:
-        _reject_legacy_orca_review_keys(data, source="orca")
+    def _reject_removed_orca_fields(cls, data: Any) -> Any:
+        _reject_legacy_orca_keys(data, source="orca")
         return data
 
     @field_validator("coding_agent")
@@ -352,8 +351,6 @@ class OrcaConfig(BaseModel):
     @field_validator(
         "cli_bin",
         "repo_selector",
-        "coding_model",
-        "coding_effort",
         "environment",
     )
     @classmethod
@@ -1208,6 +1205,11 @@ class LocalOverridesConfig(BaseModel):
         return self.projects.get(project_id.strip().lower())
 
     # Typed read-only accessors for CLI, API, and WorkspaceDaemon callers.
+    @property
+    def max_concurrent_runs(self) -> int | None:
+        val = self.overrides.get("max_concurrent_runs")
+        return int(val) if val is not None else None
+
     @property
     def host(self) -> HostKind | None:
         val = self.overrides.get("host")

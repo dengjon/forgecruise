@@ -313,14 +313,10 @@ def test_sandbox_checkout_existing_branch_resolve_base_sha_and_ade_hooks(
         _git_no_hooks(temp_repo, "update-ref", "refs/remotes/origin/main", main_sha)
         assert sandbox.resolve_base_sha(wt_path, "main") == initial_base
 
-        # Optional ADE no-op hooks
-        sandbox.report_worktree_status(
-            wt_path, status="in_review", comment="Checking diff", needs_attention=False
-        )
-        sandbox.attach_worktree_reference(
-            wt_path, url="https://example.test/pr/42", kind="pull_request"
-        )
-        assert sandbox.get_worktree_metadata(wt_path) == {}
+        # ADE UI hooks were removed from WorkspaceSandbox (moved to WorktreeObserver)
+        assert not hasattr(sandbox, "report_worktree_status")
+        assert not hasattr(sandbox, "attach_worktree_reference")
+        assert not hasattr(sandbox, "get_worktree_metadata")
     finally:
         sandbox.cleanup_worktree(wt_path)
 

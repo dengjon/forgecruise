@@ -1,9 +1,12 @@
-"""Multi-project workspace daemon orchestrating all registered projects with isolated state."""
+"""Multi-project workspace daemon delegating scheduling to the unified `ConcurrentScheduler`."""
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import logging
 import os
+import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -14,42 +17,40 @@ from forgecruise.config import (
     ENV_OWNER,
     ENV_WORKER_ROLE,
     HandoffMode,
-    HostKind,
     LocalOverridesConfig,
-    ProjectConfig,
-    RunnerKind,
     WorkerRole,
     WorkspaceConfig,
     WorkspaceContext,
-    WorkspaceMode,
     list_workspace_projects,
     load_local_overrides,
     load_workspace_config,
     load_workspace_project_context,
+    state_dir_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.factory import build_engine, build_github_token_provider
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
-from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
-from forgecruise.hosts.bitbucket import BitbucketAdapter
-from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubCLIAdapter
-from forgecruise.hosts.gitlab import GitLabAdapter
-from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import RunPhase, RunRecord, RunStage
-from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox
+from forgecruise.harness.lessons import FilesystemLessonStore
+from forgecruise.models import RunRecord
 from forgecruise.repos import RepoManager
-from forgecruise.runners.antigravity import AntigravityRunner
-from forgecruise.runners.codex import CodexRunner
-from forgecruise.runners.mock import MockRunner
+from forgecruise.scheduler import (
+    ConcurrentScheduler,
+    ProcessFileLockSet,
+    ScheduledProject,
+    SchedulerSummary,
+)
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox
+
+logger = logging.getLogger(__name__)
 
 EngineFactory = Callable[
     [WorkspaceContext, FilesystemSpecStore, FilesystemLessonStore, RuntimeStore],
     WorkflowEngine,
 ]
 
-_MERGE_ONLY_ACTIONS: frozenset[str] = frozenset({"record_external_merge", "complete_merge"})
+# Backward-compatible alias backed directly by the single DI composition root `factory.py`
+build_project_engine = build_engine
 
 
 class ProjectTickOutcome(BaseModel):
@@ -73,204 +74,13 @@ class WorkspaceTickResult(BaseModel):
     owner: str | None = None
     control_plane_synced: bool = False
     control_plane_error: str | None = None
+    skipped: bool = False
+    skipped_scope: str | None = None
+    skip_reason: str = ""
     projects: list[ProjectTickOutcome] = Field(default_factory=list)
     recovered_runs: list[RunRecord] = Field(default_factory=list)
     executed_runs: list[RunRecord] = Field(default_factory=list)
     errors: dict[str, str] = Field(default_factory=dict)
-
-
-def _build_default_sandbox(ctx: WorkspaceContext) -> WorkspaceSandbox:
-    cfg = ctx.config
-    resolved_author_name = (
-        (cfg.github_app.bot_name if cfg.github_app else None)
-        or (cfg.host_auth.bot_name if cfg.host_auth and cfg.host_auth.bot_name else None)
-        or "ForgeCruise Agent"
-    )
-    resolved_author_email = (
-        (cfg.github_app.bot_email if cfg.github_app else None)
-        or (cfg.host_auth.bot_email if cfg.host_auth and cfg.host_auth.bot_email else None)
-        or "agent@forgecruise.local"
-    )
-    return GitWorktreeSandbox(
-        ctx.target_repo,
-        protected_paths=cfg.protected_paths,
-        worktrees_root=ctx.worktrees_dir,
-        state_dir=ctx.state_dir,
-        project_id=ctx.project_id,
-        include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
-        author_name=resolved_author_name,
-        author_email=resolved_author_email,
-    )
-
-
-def _build_default_runner(
-    runner_kind: RunnerKind,
-    *,
-    antigravity_model: str | None = None,
-    coding_timeout_sec: int | None = None,
-    review_timeout_sec: int | None = None,
-) -> AgentRunner:
-    if runner_kind == RunnerKind.ANTIGRAVITY:
-        return AntigravityRunner(
-            model=antigravity_model,
-            coding_timeout_sec=coding_timeout_sec,
-            review_timeout_sec=review_timeout_sec,
-        )
-    if runner_kind == RunnerKind.CODEX:
-        return CodexRunner(
-            coding_timeout_sec=coding_timeout_sec,
-            review_timeout_sec=review_timeout_sec,
-        )
-    return MockRunner()
-
-
-def _build_github_token_provider(cfg: ProjectConfig) -> GitHubAppTokenProvider | None:
-    if cfg.host == HostKind.GITHUB and cfg.github_app:
-        return GitHubAppTokenProvider(cfg.github_app)
-    return None
-
-
-def _build_default_host(
-    ctx: WorkspaceContext,
-    store: RuntimeStore,
-    *,
-    token_provider: GitHubAppTokenProvider | None = None,
-) -> GitHostAdapter:
-    cfg = ctx.config
-    if cfg.host == HostKind.GITHUB:
-        resolved_provider = (
-            token_provider if token_provider is not None else _build_github_token_provider(cfg)
-        )
-        return GitHubCLIAdapter(ctx.target_repo, token_provider=resolved_provider)
-    if cfg.host == HostKind.GITLAB:
-        return GitLabAdapter(
-            ctx.target_repo,
-            host_auth=cfg.host_auth,
-            repo_url=cfg.repo_url,
-        )
-    if cfg.host == HostKind.BITBUCKET:
-        return BitbucketAdapter(
-            ctx.target_repo,
-            host_auth=cfg.host_auth,
-            repo_url=cfg.repo_url,
-        )
-    if cfg.host == HostKind.LOCAL:
-        return LocalGitAdapter(ctx.target_repo, store)
-    raise GitHostError(
-        f"Host adapter for {cfg.host.value!r} is not yet implemented in this engine version."
-    )
-
-
-def build_project_engine(
-    ctx: WorkspaceContext,
-    spec_store: FilesystemSpecStore,
-    lesson_store: FilesystemLessonStore,
-    store: RuntimeStore,
-    *,
-    ensure_repo: bool = False,
-) -> WorkflowEngine:
-    """Default engine factory constructing a per-project `WorkflowEngine`."""
-    cfg = ctx.config
-    token_provider = _build_github_token_provider(cfg)
-
-    if ensure_repo and ctx.is_managed_checkout:
-        RepoManager(token_provider=token_provider, host_auth=cfg.host_auth).ensure_ready(
-            ctx,
-            fetch=True,
-            run_setup=False,
-            run_setup_on_clone=True,
-        )
-
-    sandbox = _build_default_sandbox(ctx)
-    runner = _build_default_runner(
-        cfg.runner,
-        antigravity_model=cfg.antigravity_model,
-        coding_timeout_sec=cfg.coding_timeout_sec,
-        review_timeout_sec=cfg.review_timeout_sec,
-    )
-
-    converge_runner: AgentRunner | None = None
-    if cfg.converge_runner is not None:
-        converge_runner = _build_default_runner(
-            cfg.converge_runner,
-            antigravity_model=cfg.converge_antigravity_model or cfg.antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-    elif (
-        cfg.converge_antigravity_model
-        and cfg.converge_antigravity_model != cfg.antigravity_model
-        and cfg.runner == RunnerKind.ANTIGRAVITY
-    ):
-        converge_runner = _build_default_runner(
-            RunnerKind.ANTIGRAVITY,
-            antigravity_model=cfg.converge_antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-
-    skeptic_verifier_runner: AgentRunner | None = None
-    review_policy = cfg.review_policy
-    if review_policy.skeptic_verifier_runner is not None:
-        skeptic_verifier_runner = _build_default_runner(
-            review_policy.skeptic_verifier_runner,
-            antigravity_model=(
-                review_policy.skeptic_verifier_antigravity_model or cfg.antigravity_model
-            ),
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-    elif review_policy.skeptic_verifier_antigravity_model and cfg.runner == RunnerKind.ANTIGRAVITY:
-        skeptic_verifier_runner = _build_default_runner(
-            RunnerKind.ANTIGRAVITY,
-            antigravity_model=review_policy.skeptic_verifier_antigravity_model,
-            coding_timeout_sec=cfg.coding_timeout_sec,
-            review_timeout_sec=cfg.review_timeout_sec,
-        )
-
-    handoff_channel: GitStateChannel | None = None
-    control_plane_syncer: ControlPlaneSyncer | None = None
-    if cfg.handoff_mode == HandoffMode.GIT_STATE:
-        handoff_channel = GitStateChannel(
-            ctx.workspace_root,
-            handoff_branch=cfg.handoff_branch,
-            single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-        )
-        control_plane_syncer = ControlPlaneSyncer(
-            ctx.workspace_root,
-            specs_root=ctx.specs_root,
-        )
-
-    host = _build_default_host(ctx, store, token_provider=token_provider)
-    injector = LessonInjector(lesson_store)
-    return WorkflowEngine(
-        repo_root=ctx.target_repo,
-        config=cfg,
-        spec_store=spec_store,
-        store=store,
-        sandbox=sandbox,
-        runner=runner,
-        host=host,
-        lesson_provider=injector.select_for_coding,
-        cli_project_flag=ctx.cli_project_flag,
-        skeptic_verifier_runner=skeptic_verifier_runner,
-        converge_runner=converge_runner,
-        handoff_channel=handoff_channel,
-        control_plane_syncer=control_plane_syncer,
-        project_id=ctx.project_id or cfg.project_name,
-    )
-
-
-def _count_active_runs(store: RuntimeStore) -> int:
-    transient = [phase for phase in RunPhase if phase.is_transient]
-    return len(
-        [
-            run
-            for run in store.list_runs(phases=transient)
-            if not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
-        ]
-    )
 
 
 def _normalize_role(
@@ -307,7 +117,7 @@ def _invoke_engine_factory(
 
 
 class WorkspaceDaemon:
-    """Multi-project coordinator ticking all projects in `.forgecruise/workspace.yaml`."""
+    """Thin multi-project coordinator over workspace discovery and `ConcurrentScheduler`."""
 
     def __init__(
         self,
@@ -318,23 +128,31 @@ class WorkspaceDaemon:
         env: Mapping[str, str] | None = None,
     ) -> None:
         self.workspace_root = workspace_root.expanduser().resolve()
-        # Validate workspace config early so misconfigured roots fail fast
         load_workspace_config(self.workspace_root)
-        self._engine_factory = (
-            engine_factory if engine_factory is not None else build_project_engine
-        )
+        self._engine_factory = engine_factory if engine_factory is not None else build_engine
         self._ensure_repos = ensure_repos
         self._env = env
+        self.last_inspect_errors: dict[str, str] = {}
 
     def _load_workspace_defaults(self) -> WorkspaceConfig:
         return load_workspace_config(self.workspace_root)
+
+    def _effective_global_cap(
+        self,
+        ws_cfg: WorkspaceConfig,
+        local_cfg: LocalOverridesConfig,
+    ) -> int:
+        raw_local = local_cfg.overrides.get("max_concurrent_runs")
+        if raw_local is not None:
+            return max(1, int(raw_local))
+        return max(1, int(ws_cfg.max_concurrent_runs))
 
     def _discover_project_contexts(
         self,
     ) -> tuple[list[WorkspaceContext], dict[str, str]]:
         contexts: list[WorkspaceContext] = []
         errors: dict[str, str] = {}
-        for proj_id in list_workspace_projects(self.workspace_root):
+        for proj_id in sorted(list_workspace_projects(self.workspace_root)):
             try:
                 ctx = load_workspace_project_context(
                     self.workspace_root,
@@ -346,11 +164,33 @@ class WorkspaceDaemon:
                 errors[proj_id] = str(exc)
         return contexts, errors
 
+    def _build_lock_set(
+        self,
+        contexts: list[WorkspaceContext],
+        *,
+        mode: str,
+        skip_if_locked: bool = False,
+    ) -> ProcessFileLockSet:
+        ws_lock_path = state_dir_path(self.workspace_root) / "scheduler.lock"
+        project_locks = [
+            (
+                ctx.project_id or ctx.config.project_name,
+                ctx.state_dir / "orchestrator.lock",
+            )
+            for ctx in contexts
+        ]
+        return ProcessFileLockSet(
+            workspace_lock_path=ws_lock_path,
+            project_lock_paths=project_locks,
+            mode=mode,
+            skip_if_locked=skip_if_locked,
+        )
+
     def sync_control_plane(
         self,
         contexts: list[WorkspaceContext] | None = None,
     ) -> bool:
-        """Sync control-plane `main` and `fc/state` once per cycle when `git_state` is enabled."""
+        """Sync control-plane specs branch and `fc/state` once per cycle if `git_state` active."""
         ws_cfg = self._load_workspace_defaults()
         local_cfg = load_local_overrides(self.workspace_root)
         handoff_branches: list[str] = []
@@ -379,14 +219,14 @@ class WorkspaceDaemon:
             ).pull()
         return True
 
-    def inspect_pending_work(
+    def inspect_pending_work_with_errors(
         self,
         *,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Side-effect-free aggregation of `inspect_pending_work()` across all projects."""
-        contexts, _errors = self._discover_project_contexts()
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """Side-effect-free aggregation returning `(pending_items, per_project_errors)`."""
+        contexts, errors = self._discover_project_contexts()
         aggregated: list[dict[str, Any]] = []
         for ctx in contexts:
             proj_id = ctx.project_id or ctx.config.project_name
@@ -416,9 +256,31 @@ class WorkspaceDaemon:
                         enriched = dict(item)
                         enriched["project_id"] = proj_id
                         aggregated.append(enriched)
-            except Exception:
-                continue
-        return aggregated
+            except Exception as exc:
+                err_msg = str(exc)
+                errors[proj_id] = err_msg
+                logger.warning(
+                    "Failed inspecting pending work for project %s: %s", proj_id, err_msg
+                )
+        self.last_inspect_errors = dict(errors)
+        return aggregated, errors
+
+    def inspect_pending_work(
+        self,
+        *,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+        strict: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Side-effect-free pending-work aggregation, surfacing errors via `last_inspect_errors`."""
+        items, errors = self.inspect_pending_work_with_errors(
+            worker_role=worker_role,
+            owner_filter=owner_filter,
+        )
+        if strict and errors:
+            joined = "; ".join(f"{pid}: {msg}" for pid, msg in sorted(errors.items()))
+            raise RuntimeError(f"Failed to inspect pending work for project(s): {joined}")
+        return items
 
     def reconcile_interrupted_runs(self) -> tuple[list[RunRecord], dict[str, str]]:
         """Reconcile interrupted runs across all projects with per-project error isolation."""
@@ -464,6 +326,82 @@ class WorkspaceDaemon:
             return local_cfg.worker_role
         return ws_cfg.worker_role
 
+    def _open_scheduled_projects(
+        self,
+        contexts: list[WorkspaceContext],
+        *,
+        worker_role: WorkerRole | str | None,
+        owner_filter: str | None,
+        errors: dict[str, str],
+    ) -> tuple[list[ScheduledProject], list[RuntimeStore]]:
+        scheduled: list[ScheduledProject] = []
+        opened_stores: list[RuntimeStore] = []
+        for ctx in contexts:
+            proj_id = ctx.project_id or ctx.config.project_name
+            if proj_id in errors:
+                continue
+            store: RuntimeStore | None = None
+            try:
+                if self._ensure_repos and ctx.is_managed_checkout:
+                    token_provider = build_github_token_provider(ctx.config)
+                    RepoManager(
+                        token_provider=token_provider,
+                        host_auth=ctx.config.host_auth,
+                    ).ensure_ready(
+                        ctx,
+                        fetch=True,
+                        run_setup=False,
+                        run_setup_on_clone=True,
+                    )
+                spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+                store = RuntimeStore(ctx.runtime_db)
+                engine = _invoke_engine_factory(
+                    self._engine_factory,
+                    ctx,
+                    spec_store,
+                    lesson_store,
+                    store,
+                    ensure_repo=False,
+                )
+                proj_role = _normalize_role(worker_role, ctx.config.worker_role)
+                proj_owner = (
+                    owner_filter.strip() or None
+                    if owner_filter is not None
+                    else ctx.config.owner_filter
+                )
+                opened_stores.append(store)
+                scheduled.append(
+                    ScheduledProject(
+                        project_id=proj_id,
+                        engine=engine,
+                        worker_role=proj_role,
+                        owner_filter=proj_owner,
+                        max_concurrent_runs=ctx.config.max_concurrent_runs,
+                    )
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                errors[proj_id] = err_msg
+                if store is not None:
+                    with contextlib.suppress(Exception):
+                        store.append_event(
+                            "daemon.error",
+                            f"Workspace daemon error for project {proj_id}: {err_msg}",
+                        )
+                    with contextlib.suppress(Exception):
+                        store.close()
+                else:
+                    with (
+                        contextlib.suppress(Exception),
+                        RuntimeStore(ctx.runtime_db) as err_store,
+                    ):
+                        err_store.append_event(
+                            "daemon.error",
+                            f"Workspace daemon error for project {proj_id}: {err_msg}",
+                        )
+        return scheduled, opened_stores
+
     def tick(
         self,
         *,
@@ -471,8 +409,9 @@ class WorkspaceDaemon:
         owner_filter: str | None = None,
         reconcile: bool = False,
         start_index: int = 0,
+        skip_if_locked: bool = False,
     ) -> WorkspaceTickResult:
-        """Execute one isolated multi-project cycle respecting global and per-project caps."""
+        """Execute one unified `ConcurrentScheduler` cycle across all workspace projects."""
         ws_cfg = self._load_workspace_defaults()
         local_cfg = load_local_overrides(self.workspace_root)
         contexts, errors = self._discover_project_contexts()
@@ -488,59 +427,97 @@ class WorkspaceDaemon:
                 or ws_cfg.owner_filter
             )
         )
+        global_cap = self._effective_global_cap(ws_cfg, local_cfg)
 
-        # 1. Sync Spec control-plane `main` and `fc/state` once per cycle
+        lock_set = self._build_lock_set(
+            contexts, mode="workspace_tick", skip_if_locked=skip_if_locked
+        )
+        lock_set.acquire()
+        if lock_set.skipped:
+            return WorkspaceTickResult(
+                workspace_root=str(self.workspace_root),
+                role=effective_ws_role.value,
+                owner=normalized_owner,
+                skipped=True,
+                skipped_scope=lock_set.blocked_scope,
+                skip_reason=(
+                    f"Skipped workspace tick because {lock_set.blocked_scope} is locked"
+                    + (f" ({lock_set.holder_details})" if lock_set.holder_details else "")
+                ),
+            )
+
+        opened_stores: list[RuntimeStore] = []
         control_plane_synced = False
         control_plane_error: str | None = None
-        try:
-            control_plane_synced = self.sync_control_plane(contexts)
-        except Exception as exc:
-            control_plane_error = str(exc)
-
-        # Rotate start order for multi-cycle fairness while keeping cycle 0 deterministic
-        if contexts and start_index > 0:
-            offset = start_index % len(contexts)
-            ordered_contexts = [*contexts[offset:], *contexts[:offset]]
-        else:
-            ordered_contexts = list(contexts)
-
-        # 1.5 Optional startup reconciliation before measuring active concurrency slots
         recovered_by_project: dict[str, list[RunRecord]] = {}
         all_recovered: list[RunRecord] = []
-        if reconcile:
-            recovered_list, rec_errors = self.reconcile_interrupted_runs()
-            for run in recovered_list:
-                all_recovered.append(run)
-                if run.project_id:
-                    recovered_by_project.setdefault(run.project_id, []).append(run)
-            for proj_id, err_msg in rec_errors.items():
-                errors.setdefault(proj_id, err_msg)
-
-        # 2. Measure current active runs across all projects for global concurrency cap
-        active_by_project: dict[str, int] = {}
-        total_active = 0
-        for ctx in ordered_contexts:
-            proj_id = ctx.project_id or ctx.config.project_name
-            if proj_id in errors:
-                active_by_project[proj_id] = 0
-                continue
-            try:
-                with RuntimeStore(ctx.runtime_db) as store:
-                    active_cnt = _count_active_runs(store)
-                    active_by_project[proj_id] = active_cnt
-                    total_active += active_cnt
-            except Exception as exc:
-                errors[proj_id] = str(exc)
-                active_by_project[proj_id] = 0
-
-        remaining_global_slots = max(0, ws_cfg.max_concurrent_runs - total_active)
-
-        outcomes: list[ProjectTickOutcome] = []
+        executed_by_project: dict[str, list[RunRecord]] = {}
         all_executed: list[RunRecord] = []
 
-        # Record any projects that failed during config discovery
-        for failed_id, err_msg in list(errors.items()):
-            if all((c.project_id or c.config.project_name) != failed_id for c in ordered_contexts):
+        try:
+            try:
+                control_plane_synced = self.sync_control_plane(contexts)
+            except Exception as exc:
+                control_plane_error = str(exc)
+
+            scheduled, opened_stores = self._open_scheduled_projects(
+                contexts,
+                worker_role=worker_role,
+                owner_filter=owner_filter,
+                errors=errors,
+            )
+
+            if reconcile:
+                for proj in scheduled:
+                    try:
+                        recovered = proj.engine.reconcile_interrupted_runs()
+                        for run in recovered:
+                            tagged = run.model_copy(update={"project_id": proj.project_id})
+                            all_recovered.append(tagged)
+                            recovered_by_project.setdefault(proj.project_id, []).append(tagged)
+                    except Exception as exc:
+                        errors.setdefault(proj.project_id, str(exc))
+
+            if scheduled:
+                scheduler = ConcurrentScheduler(
+                    projects=scheduled,
+                    global_max_concurrent_runs=global_cap,
+                    interval=0.05,
+                    start_index=start_index,
+                )
+                summary = scheduler.run_forever(
+                    max_cycles=1,
+                    drain=False,
+                    wait_in_flight_on_max_cycles=True,
+                )
+                for proj_id, err_msg in summary.project_errors.items():
+                    errors.setdefault(proj_id, err_msg)
+                for run in scheduler.completed_runs:
+                    all_executed.append(run)
+                    if run.project_id:
+                        executed_by_project.setdefault(run.project_id, []).append(run)
+        finally:
+            # Strict teardown: workers already joined -> close all SQLite stores -> release locks
+            for store in opened_stores:
+                with contextlib.suppress(Exception):
+                    store.close()
+            lock_set.release()
+
+        outcomes: list[ProjectTickOutcome] = []
+        seen_ids: set[str] = set()
+        for ctx in contexts:
+            proj_id = ctx.project_id or ctx.config.project_name
+            seen_ids.add(proj_id)
+            outcomes.append(
+                ProjectTickOutcome(
+                    project_id=proj_id,
+                    recovered_runs=recovered_by_project.get(proj_id, []),
+                    executed_runs=executed_by_project.get(proj_id, []),
+                    error=errors.get(proj_id),
+                )
+            )
+        for failed_id, err_msg in errors.items():
+            if failed_id not in seen_ids:
                 outcomes.append(
                     ProjectTickOutcome(
                         project_id=failed_id,
@@ -548,136 +525,6 @@ class WorkspaceDaemon:
                         error=err_msg,
                     )
                 )
-
-        for ctx in ordered_contexts:
-            proj_id = ctx.project_id or ctx.config.project_name
-            proj_recovered = list(recovered_by_project.get(proj_id, []))
-            if proj_id in errors:
-                outcomes.append(
-                    ProjectTickOutcome(
-                        project_id=proj_id,
-                        recovered_runs=proj_recovered,
-                        error=errors[proj_id],
-                    )
-                )
-                continue
-
-            proj_executed: list[RunRecord] = []
-            proj_error: str | None = None
-
-            try:
-                if self._ensure_repos and ctx.is_managed_checkout:
-                    token_provider = _build_github_token_provider(ctx.config)
-                    RepoManager(
-                        token_provider=token_provider,
-                        host_auth=ctx.config.host_auth,
-                    ).ensure_ready(
-                        ctx,
-                        fetch=True,
-                        run_setup=False,
-                        run_setup_on_clone=True,
-                    )
-
-                proj_active = active_by_project.get(proj_id, 0)
-                proj_available = max(0, ctx.config.max_concurrent_runs - proj_active)
-                allowed_new_runs = min(proj_available, remaining_global_slots)
-
-                spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-
-                with RuntimeStore(ctx.runtime_db) as store:
-                    pre_existing_run_ids = {run.id for run in store.list_runs()}
-
-                    # Clamp per-project concurrency budget to remaining global workspace budget
-                    effective_ctx = ctx
-                    if allowed_new_runs > 0 or proj_active > 0:
-                        capped_limit = max(1, proj_active + allowed_new_runs)
-                        if capped_limit != ctx.config.max_concurrent_runs:
-                            effective_ctx = ctx.model_copy(
-                                update={
-                                    "config": ctx.config.model_copy(
-                                        update={"max_concurrent_runs": capped_limit}
-                                    )
-                                }
-                            )
-
-                    engine = _invoke_engine_factory(
-                        self._engine_factory,
-                        effective_ctx,
-                        spec_store,
-                        lesson_store,
-                        store,
-                        ensure_repo=False,
-                    )
-
-                    proj_role = _normalize_role(worker_role, effective_ctx.config.worker_role)
-                    proj_owner = (
-                        owner_filter.strip() or None
-                        if owner_filter is not None
-                        else effective_ctx.config.owner_filter
-                    )
-
-                    # Suppress duplicate per-project control-plane pulls when already synced
-                    restored_sync = None
-                    if control_plane_synced and type(engine) is WorkflowEngine:
-                        restored_sync = engine.sync_control_plane
-                        engine.sync_control_plane = lambda: None  # type: ignore[method-assign]
-
-                    try:
-                        if allowed_new_runs > 0:
-                            executed = engine.tick(
-                                worker_role=proj_role,
-                                owner_filter=proj_owner,
-                            )
-                        else:
-                            # Global/project budget exhausted: allow merge completions only
-                            executed = []
-                            pending_items = engine.inspect_pending_work(
-                                worker_role=proj_role,
-                                owner_filter=proj_owner,
-                            )
-                            for item in pending_items:
-                                if item.get("action") in _MERGE_ONLY_ACTIONS:
-                                    executed.extend(
-                                        engine.tick(
-                                            spec_id=str(item["spec_id"]),
-                                            worker_role=proj_role,
-                                            owner_filter=proj_owner,
-                                        )
-                                    )
-                    finally:
-                        if restored_sync is not None:
-                            engine.sync_control_plane = restored_sync  # type: ignore[method-assign]
-
-                    slot_consuming = 0
-                    for run in executed:
-                        tagged = run.model_copy(update={"project_id": proj_id})
-                        proj_executed.append(tagged)
-                        all_executed.append(tagged)
-                        if run.id not in pre_existing_run_ids:
-                            slot_consuming += 1
-
-                    remaining_global_slots = max(0, remaining_global_slots - slot_consuming)
-            except Exception as exc:
-                proj_error = str(exc)
-                errors[proj_id] = proj_error
-                try:
-                    with RuntimeStore(ctx.runtime_db) as err_store:
-                        err_store.append_event(
-                            "daemon.error",
-                            f"Workspace daemon error for project {proj_id}: {proj_error}",
-                        )
-                except Exception:
-                    pass
-
-            outcomes.append(
-                ProjectTickOutcome(
-                    project_id=proj_id,
-                    recovered_runs=proj_recovered,
-                    executed_runs=proj_executed,
-                    error=proj_error,
-                )
-            )
 
         return WorkspaceTickResult(
             workspace_root=str(self.workspace_root),
@@ -690,3 +537,126 @@ class WorkspaceDaemon:
             executed_runs=all_executed,
             errors=errors,
         )
+
+    def run_forever(
+        self,
+        *,
+        interval: float = 5.0,
+        max_cycles: int | None = None,
+        worker_role: WorkerRole | str | None = None,
+        owner_filter: str | None = None,
+        reconcile: bool = True,
+        skip_if_locked: bool = False,
+        on_run_complete: Callable[[RunRecord], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+        on_project_error: Callable[[str, str], None] | None = None,
+        on_draining: Callable[[int, float], None] | None = None,
+        on_scheduler_ready: Callable[[ConcurrentScheduler], None] | None = None,
+        stop_event: threading.Event | None = None,
+        force_stop_event: threading.Event | None = None,
+    ) -> tuple[SchedulerSummary, bool, str]:
+        """Run persistent multi-project orchestration on ONE unified `ConcurrentScheduler`.
+
+        Returns `(summary, skipped, skip_reason)`.
+        """
+        ws_cfg = self._load_workspace_defaults()
+        local_cfg = load_local_overrides(self.workspace_root)
+        contexts, errors = self._discover_project_contexts()
+        global_cap = self._effective_global_cap(ws_cfg, local_cfg)
+
+        lock_set = self._build_lock_set(
+            contexts, mode="workspace_daemon", skip_if_locked=skip_if_locked
+        )
+        lock_set.acquire()
+        if lock_set.skipped:
+            reason = f"Skipped workspace daemon because {lock_set.blocked_scope} is locked" + (
+                f" ({lock_set.holder_details})" if lock_set.holder_details else ""
+            )
+            return SchedulerSummary(), True, reason
+
+        opened_stores: list[RuntimeStore] = []
+        try:
+            scheduled, opened_stores = self._open_scheduled_projects(
+                contexts,
+                worker_role=worker_role,
+                owner_filter=owner_filter,
+                errors=errors,
+            )
+            for proj_id, err_msg in errors.items():
+                if on_project_error is not None:
+                    with contextlib.suppress(Exception):
+                        on_project_error(proj_id, err_msg)
+
+            if reconcile:
+                with contextlib.suppress(Exception):
+                    self.sync_control_plane(contexts)
+                for proj in scheduled:
+                    try:
+                        proj.engine.reconcile_interrupted_runs()
+                    except Exception as exc:
+                        errors.setdefault(proj.project_id, str(exc))
+                        if on_project_error is not None:
+                            with contextlib.suppress(Exception):
+                                on_project_error(proj.project_id, str(exc))
+
+            ctx_by_project_id = {
+                (ctx.project_id or ctx.config.project_name): ctx for ctx in contexts
+            }
+
+            def _fetch_all() -> None:
+                self.sync_control_plane(contexts)
+                for proj in scheduled:
+                    ctx = ctx_by_project_id.get(proj.project_id)
+                    if self._ensure_repos and ctx is not None and ctx.is_managed_checkout:
+                        try:
+                            token_provider = build_github_token_provider(ctx.config)
+                            RepoManager(
+                                token_provider=token_provider,
+                                host_auth=ctx.config.host_auth,
+                                repo_locks=proj.engine.repo_locks,
+                            ).ensure_ready(ctx, fetch=True, run_setup=False)
+                        except Exception as exc:
+                            err_msg = (
+                                f"Failed fetching managed checkout for {proj.project_id}: {exc}"
+                            )
+                            logger.warning(err_msg)
+                            with contextlib.suppress(Exception):
+                                proj.engine.store.append_event("daemon.error", err_msg)
+                            if on_project_error is not None:
+                                with contextlib.suppress(Exception):
+                                    on_project_error(proj.project_id, err_msg)
+                            continue
+                    elif proj.engine.runtime.handoff_enabled():
+                        with contextlib.suppress(Exception):
+                            proj.engine._fetch_target_origin()
+
+            scheduler = ConcurrentScheduler(
+                projects=scheduled,
+                global_max_concurrent_runs=global_cap,
+                interval=interval,
+                fetch_fn=_fetch_all,
+                on_run_complete=on_run_complete,
+                on_error=on_error,
+                on_project_error=on_project_error,
+                on_draining=on_draining,
+                stop_event=stop_event,
+                force_stop_event=force_stop_event,
+                managed_stores=opened_stores,
+                managed_lock=lock_set,
+            )
+            if on_scheduler_ready is not None:
+                on_scheduler_ready(scheduler)
+            summary = scheduler.run_forever(
+                max_cycles=max_cycles,
+                drain=False,
+                wait_in_flight_on_max_cycles=True,
+            )
+            for proj_id, err_msg in errors.items():
+                summary.project_errors.setdefault(proj_id, err_msg)
+            return summary, False, ""
+        except BaseException:
+            for store in opened_stores:
+                with contextlib.suppress(Exception):
+                    store.close()
+            lock_set.release()
+            raise

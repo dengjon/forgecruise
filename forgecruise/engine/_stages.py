@@ -142,7 +142,7 @@ def run_dispatch_stage(
     if runtime.handoff_enabled():
         assert runtime.handoff_channel is not None
         try:
-            envelope = runtime.handoff_channel.publish_envelope(envelope)
+            envelope = runtime.handoff_channel.publish_envelope(envelope, execution_id=run.id)
         except Exception as exc:
             return runtime.pause_cb(
                 spec,
@@ -254,7 +254,7 @@ def run_full_stage(
     else:
         dispatch_cfg = ConvergenceConfig(
             stage="dispatch",
-            handoff_stage=HandoffStage.DISPATCH,
+            handoff_stage=HandoffStage.CONVERGE,
             max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
             verify_cmd=d_cmd,
             coding_runner=runtime.runner,

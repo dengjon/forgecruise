@@ -176,7 +176,7 @@ def _load_handoff_envelopes_for_context(
     )
     project_filter = ctx.project_id if ctx.mode == WorkspaceMode.MULTI_PROJECT else None
     try:
-        envelopes = channel.list_envelopes(project_id=project_filter, pull_first=False)
+        envelopes = channel.read_envelopes_snapshot(project_id=project_filter)
     except HandoffError:
         return {}
     return {item.spec_id.upper(): item for item in envelopes}
