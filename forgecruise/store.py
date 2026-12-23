@@ -625,61 +625,132 @@ class RuntimeStore:
                 max_num = max(max_num, int(raw_id[4:]))
         return f"run-{max_num + 1:03d}"
 
+    def _insert_run_row(self, run: RunRecord) -> None:
+        """Insert a `RunRecord` row into `runs` within an active lock/transaction."""
+        self._conn.execute(
+            """
+            INSERT INTO runs (
+                id, spec_id, phase, stage, branch_name, target_branch,
+                worktree_path, base_sha, head_sha,
+                autofix_round, max_autofix_rounds,
+                pr_number, pr_url, pr_approved, merge_sha,
+                needs_human_gate, status_reason, suggested_cli,
+                executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
+                lessons_used_json, changed_files_json,
+                coding_ms, review_ms, autofix_ms, verify_ms,
+                started_at, updated_at, finished_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
+            """,
+            (
+                run.id,
+                run.spec_id,
+                run.phase.value,
+                run.stage.value,
+                run.branch_name,
+                run.target_branch,
+                run.worktree_path,
+                run.base_sha,
+                run.head_sha,
+                run.autofix_round,
+                run.max_autofix_rounds,
+                run.pr_number,
+                run.pr_url,
+                int(run.pr_approved),
+                run.merge_sha,
+                run.needs_human_gate.value if run.needs_human_gate else None,
+                run.status_reason,
+                run.suggested_cli,
+                run.executor_host,
+                run.ade_provider,
+                run.ade_workspace_ref,
+                run.coding_session_ref,
+                json.dumps(run.lessons_used),
+                json.dumps(run.changed_files),
+                run.coding_ms,
+                run.review_ms,
+                run.autofix_ms,
+                run.verify_ms,
+                run.started_at,
+                run.updated_at,
+                run.finished_at,
+            ),
+        )
+
     def create_run(self, run: RunRecord) -> RunRecord:
         """Insert a new `RunRecord` row into `runs`."""
         with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO runs (
-                    id, spec_id, phase, stage, branch_name, target_branch,
-                    worktree_path, base_sha, head_sha,
-                    autofix_round, max_autofix_rounds,
-                    pr_number, pr_url, pr_approved, merge_sha,
-                    needs_human_gate, status_reason, suggested_cli,
-                    executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
-                    lessons_used_json, changed_files_json,
-                    coding_ms, review_ms, autofix_ms, verify_ms,
-                    started_at, updated_at, finished_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                """,
-                (
-                    run.id,
-                    run.spec_id,
-                    run.phase.value,
-                    run.stage.value,
-                    run.branch_name,
-                    run.target_branch,
-                    run.worktree_path,
-                    run.base_sha,
-                    run.head_sha,
-                    run.autofix_round,
-                    run.max_autofix_rounds,
-                    run.pr_number,
-                    run.pr_url,
-                    int(run.pr_approved),
-                    run.merge_sha,
-                    run.needs_human_gate.value if run.needs_human_gate else None,
-                    run.status_reason,
-                    run.suggested_cli,
-                    run.executor_host,
-                    run.ade_provider,
-                    run.ade_workspace_ref,
-                    run.coding_session_ref,
-                    json.dumps(run.lessons_used),
-                    json.dumps(run.changed_files),
-                    run.coding_ms,
-                    run.review_ms,
-                    run.autofix_ms,
-                    run.verify_ms,
-                    run.started_at,
-                    run.updated_at,
-                    run.finished_at,
-                ),
-            )
+            self._insert_run_row(run)
         return run
+
+    def claim_and_create_run(
+        self,
+        *,
+        spec_id: str,
+        phase: RunPhase,
+        branch_name: str,
+        target_branch: str,
+        max_autofix_rounds: int,
+        lessons_used: list[str] | None = None,
+        stage: RunStage = RunStage.FULL,
+        executor_host: str | None = None,
+    ) -> RunRecord | None:
+        """Atomically claim `spec_id`, allocate `run-NNN`, and insert the new `RunRecord`.
+
+        Returns `None` if the latest run for `spec_id` is currently transient (active) or
+        paused at `RunPhase.NEEDS_HUMAN`. Uses an explicit `BEGIN IMMEDIATE` transaction
+        so concurrent dispatchers can never collide on `run-NNN` IDs or double-dispatch.
+        """
+        normalized_spec_id = spec_id.strip().upper()
+        with self._lock:
+            started_tx = False
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            try:
+                latest_row = self._conn.execute(
+                    "SELECT phase FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (normalized_spec_id,),
+                ).fetchone()
+                if latest_row is not None:
+                    latest_phase = RunPhase(latest_row["phase"])
+                    if latest_phase.is_transient or latest_phase == RunPhase.NEEDS_HUMAN:
+                        if started_tx and self._conn.in_transaction:
+                            self._conn.rollback()
+                        return None
+
+                rows = self._conn.execute("SELECT id FROM runs").fetchall()
+                max_num = 0
+                for row in rows:
+                    raw_id = str(row["id"])
+                    if raw_id.startswith("run-") and raw_id[4:].isdigit():
+                        max_num = max(max_num, int(raw_id[4:]))
+                run_id = f"run-{max_num + 1:03d}"
+
+                now = utc_now_iso()
+                run = RunRecord(
+                    id=run_id,
+                    spec_id=normalized_spec_id,
+                    phase=phase,
+                    stage=stage,
+                    branch_name=branch_name,
+                    target_branch=target_branch,
+                    max_autofix_rounds=max_autofix_rounds,
+                    executor_host=executor_host,
+                    lessons_used=list(lessons_used or []),
+                    started_at=now,
+                    updated_at=now,
+                )
+                self._insert_run_row(run)
+                if started_tx:
+                    self._conn.commit()
+                return run
+            except Exception:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def update_run(self, run: RunRecord) -> RunRecord:
         """Persist updates to an existing `RunRecord`."""

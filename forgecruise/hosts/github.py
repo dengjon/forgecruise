@@ -34,6 +34,7 @@ from forgecruise.models import (
     PullRequestState,
     SpecContract,
 )
+from forgecruise.workspace import GitRepoLocks
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 SignFn = Callable[[bytes, Path], bytes]
@@ -71,6 +72,27 @@ FAILED_CHECK_CONCLUSIONS = frozenset(
         "TIMED_OUT",
     }
 )
+
+_GENUINE_MERGE_CONFLICT_MARKERS: tuple[str, ...] = (
+    "merge conflict",
+    "conflict",
+    "cannot be cleanly",
+    "dirty",
+)
+_TRANSIENT_MERGE_ERROR_MARKERS: tuple[str, ...] = (
+    "base branch was modified",
+    "head branch was modified",
+    "not mergeable",
+    "mergeability",
+    "try again",
+)
+
+
+def _is_transient_merge_error(detail: str) -> bool:
+    lowered = detail.lower()
+    if any(marker in lowered for marker in _GENUINE_MERGE_CONFLICT_MARKERS):
+        return False
+    return any(marker in lowered for marker in _TRANSIENT_MERGE_ERROR_MARKERS)
 
 
 class GitHostError(RuntimeError):
@@ -310,6 +332,11 @@ class GitHubAppTokenProvider:
                 return self._cached_token
             token, _data, _source = self._mint_locked(now)
             return token
+
+    def get_cached_token(self) -> str | None:
+        """Return the currently cached installation token thread-safely, or None."""
+        with self._lock:
+            return self._cached_token
 
     def verify_installation(self) -> GitHubAppVerification:
         """Mint a fresh installation token and query accessible repositories (read-only)."""
@@ -589,6 +616,8 @@ class GitHubCLIAdapter:
         push_branch: bool = True,
         token_provider: GitHubAppTokenProvider | None = None,
         runner_fn: SubprocessFn | None = None,
+        repo_locks: GitRepoLocks | None = None,
+        merge_retry_delays: tuple[float, ...] = (1.5, 3.0),
     ) -> None:
         self.repo_root = repo_root
         self.gh_bin = shutil.which(gh_bin) or gh_bin
@@ -596,6 +625,8 @@ class GitHubCLIAdapter:
         self.push_branch = push_branch
         self.token_provider = token_provider
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
+        self.repo_locks = repo_locks or GitRepoLocks()
+        self.merge_retry_delays = tuple(merge_retry_delays)
 
     def _build_env(self, *, use_bot_token: bool) -> dict[str, str] | None:
         if self.token_provider is None:
@@ -632,7 +663,7 @@ class GitHubCLIAdapter:
         return proc
 
     def _git_remote_prefix(self) -> list[str]:
-        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null"]
+        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
         if self.token_provider is not None:
             prefix.extend(["-c", "credential.helper=!gh auth git-credential"])
         return prefix
@@ -795,8 +826,10 @@ class GitHubCLIAdapter:
                 return ""
 
             extra_secrets: tuple[str, ...] = ()
-            if self.token_provider is not None and self.token_provider._cached_token:
-                extra_secrets = (self.token_provider._cached_token,)
+            if self.token_provider is not None:
+                cached_token = self.token_provider.get_cached_token()
+                if cached_token:
+                    extra_secrets = (cached_token,)
 
             fetched_logs: list[tuple[str, str]] = []
             for run_id in run_ids:
@@ -845,100 +878,106 @@ class GitHubCLIAdapter:
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""
-        existing = self._exec(
-            [
-                *self._git_remote_prefix(),
-                "rev-parse",
-                "--verify",
-                f"refs/remotes/origin/{branch_name}",
-            ],
-            check=False,
-            use_bot_token=True,
-        )
-        if existing.returncode == 0 and existing.stdout.strip():
-            return existing.stdout.strip()
-
-        base_sha: str | None = None
-        for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
-            proc = self._exec(
-                [*self._git_remote_prefix(), "rev-parse", "--verify", ref],
-                check=False,
-                use_bot_token=True,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                base_sha = proc.stdout.strip()
-                break
-
-        if base_sha is None and self.push_branch:
-            self._exec(
-                [*self._git_remote_prefix(), "fetch", "origin", base_branch],
-                check=False,
-                use_bot_token=True,
-            )
-            proc = self._exec(
+        with self.repo_locks.git_admin():
+            existing = self._exec(
                 [
                     *self._git_remote_prefix(),
                     "rev-parse",
                     "--verify",
-                    f"refs/remotes/origin/{base_branch}",
+                    f"refs/remotes/origin/{branch_name}",
                 ],
                 check=False,
                 use_bot_token=True,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                base_sha = proc.stdout.strip()
+            if existing.returncode == 0 and existing.stdout.strip():
+                return existing.stdout.strip()
 
-        if base_sha is None:
-            raise GitHostError(f"Base branch {base_branch!r} not found in {self.repo_root}")
+            base_sha: str | None = None
+            for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
+                proc = self._exec(
+                    [*self._git_remote_prefix(), "rev-parse", "--verify", ref],
+                    check=False,
+                    use_bot_token=True,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    base_sha = proc.stdout.strip()
+                    break
 
-        if not self.push_branch:
-            self._exec(
-                [*self._git_remote_prefix(), "branch", branch_name, base_sha],
+            if base_sha is None and self.push_branch:
+                self._exec(
+                    [*self._git_remote_prefix(), "fetch", "origin", base_branch],
+                    check=False,
+                    use_bot_token=True,
+                )
+                proc = self._exec(
+                    [
+                        *self._git_remote_prefix(),
+                        "rev-parse",
+                        "--verify",
+                        f"refs/remotes/origin/{base_branch}",
+                    ],
+                    check=False,
+                    use_bot_token=True,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    base_sha = proc.stdout.strip()
+
+            if base_sha is None:
+                raise GitHostError(f"Base branch {base_branch!r} not found in {self.repo_root}")
+
+            if not self.push_branch:
+                self._exec(
+                    [*self._git_remote_prefix(), "branch", branch_name, base_sha],
+                    check=False,
+                    use_bot_token=True,
+                )
+                return base_sha
+
+            push_proc = self._exec(
+                [
+                    *self._git_remote_prefix(),
+                    "push",
+                    "origin",
+                    f"{base_sha}:refs/heads/{branch_name}",
+                ],
                 check=False,
                 use_bot_token=True,
             )
-            return base_sha
+            fetch_proc = self._exec(
+                [*self._git_remote_prefix(), "fetch", "origin", branch_name],
+                check=False,
+                use_bot_token=True,
+            )
+            ref_proc = self._exec(
+                [
+                    *self._git_remote_prefix(),
+                    "rev-parse",
+                    "--verify",
+                    f"refs/remotes/origin/{branch_name}",
+                ],
+                check=False,
+                use_bot_token=True,
+            )
+            if push_proc.returncode != 0:
+                if (
+                    fetch_proc.returncode == 0
+                    and ref_proc.returncode == 0
+                    and ref_proc.stdout.strip()
+                ):
+                    return ref_proc.stdout.strip()
+                detail = (
+                    push_proc.stderr.strip()
+                    or push_proc.stdout.strip()
+                    or f"exit {push_proc.returncode}"
+                )
+                raise GitHostError(
+                    f"Failed to provision remote branch {branch_name!r} "
+                    f"from {base_branch!r}: {detail}"
+                )
 
-        push_proc = self._exec(
-            [
-                *self._git_remote_prefix(),
-                "push",
-                "origin",
-                f"{base_sha}:refs/heads/{branch_name}",
-            ],
-            check=False,
-            use_bot_token=True,
-        )
-        fetch_proc = self._exec(
-            [*self._git_remote_prefix(), "fetch", "origin", branch_name],
-            check=False,
-            use_bot_token=True,
-        )
-        ref_proc = self._exec(
-            [
-                *self._git_remote_prefix(),
-                "rev-parse",
-                "--verify",
-                f"refs/remotes/origin/{branch_name}",
-            ],
-            check=False,
-            use_bot_token=True,
-        )
-        if push_proc.returncode != 0:
-            if fetch_proc.returncode == 0 and ref_proc.returncode == 0 and ref_proc.stdout.strip():
+            if ref_proc.returncode == 0 and ref_proc.stdout.strip():
                 return ref_proc.stdout.strip()
-            detail = (
-                push_proc.stderr.strip()
-                or push_proc.stdout.strip()
-                or f"exit {push_proc.returncode}"
-            )
-            raise GitHostError(
-                f"Failed to provision remote branch {branch_name!r} from {base_branch!r}: {detail}"
-            )
-
-        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
-            return ref_proc.stdout.strip()
-        return base_sha
+            return base_sha
 
     def ensure_pull_request(
         self,
@@ -1091,25 +1130,41 @@ class GitHubCLIAdapter:
                 commit_title,
             ]
 
-        self._exec(merge_cmd, use_bot_token=True)
-        view_proc = self._exec(
-            [self.gh_bin, "pr", "view", str(pr_number), "--json", "mergeCommit"],
-            use_bot_token=True,
-        )
-        try:
-            payload = json.loads(view_proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise GitHostError(f"Invalid JSON from gh pr view mergeCommit: {exc}") from exc
+        with self.repo_locks.merge_branch(target_branch):
+            max_attempts = len(self.merge_retry_delays) + 1
+            for attempt in range(max_attempts):
+                try:
+                    self._exec(merge_cmd, use_bot_token=True)
+                    break
+                except GitHostError as exc:
+                    if attempt < len(self.merge_retry_delays) and _is_transient_merge_error(
+                        str(exc)
+                    ):
+                        delay = self.merge_retry_delays[attempt]
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    raise
 
-        # Best-effort refresh of origin/<target_branch> so next Spec branches from latest merged tip
-        if self.push_branch and target_branch:
-            self._exec(
-                [*self._git_remote_prefix(), "fetch", "origin", target_branch],
-                check=False,
+            view_proc = self._exec(
+                [self.gh_bin, "pr", "view", str(pr_number), "--json", "mergeCommit"],
                 use_bot_token=True,
             )
+            try:
+                payload = json.loads(view_proc.stdout)
+            except json.JSONDecodeError as exc:
+                raise GitHostError(f"Invalid JSON from gh pr view mergeCommit: {exc}") from exc
 
-        merge_commit = payload.get("mergeCommit") if isinstance(payload, dict) else None
-        if isinstance(merge_commit, dict) and merge_commit.get("oid"):
-            return str(merge_commit["oid"])
-        return "merged"
+            # Best-effort refresh of origin/<target_branch> so next Spec branches from merged tip
+            if self.push_branch and target_branch:
+                with self.repo_locks.git_admin():
+                    self._exec(
+                        [*self._git_remote_prefix(), "fetch", "origin", target_branch],
+                        check=False,
+                        use_bot_token=True,
+                    )
+
+            merge_commit = payload.get("mergeCommit") if isinstance(payload, dict) else None
+            if isinstance(merge_commit, dict) and merge_commit.get("oid"):
+                return str(merge_commit["oid"])
+            return "merged"

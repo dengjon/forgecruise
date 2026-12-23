@@ -52,6 +52,11 @@ _SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
         "protected_branches",
         "protected_paths",
         "max_concurrent_runs",
+        "max_concurrent_verify",
+        "max_concurrent_agent_calls",
+        "path_overlap_policy",
+        "merge_freshness_policy",
+        "shutdown_grace_sec",
         "max_autofix_rounds",
         "coding_timeout_sec",
         "review_timeout_sec",
@@ -113,6 +118,12 @@ _LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
     "coding_timeout_sec",
     "review_timeout_sec",
     "max_coding_continuations",
+    "max_concurrent_runs",
+    "max_concurrent_verify",
+    "max_concurrent_agent_calls",
+    "path_overlap_policy",
+    "merge_freshness_policy",
+    "shutdown_grace_sec",
 )
 
 _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
@@ -144,6 +155,12 @@ _LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
     "coding_timeout_sec",
     "review_timeout_sec",
     "max_coding_continuations",
+    "max_concurrent_runs",
+    "max_concurrent_verify",
+    "max_concurrent_agent_calls",
+    "path_overlap_policy",
+    "merge_freshness_policy",
+    "shutdown_grace_sec",
 )
 
 
@@ -210,6 +227,20 @@ class WorkspaceMode(StrEnum):
 
     SINGLE_REPO = "single_repo"
     MULTI_PROJECT = "multi_project"
+
+
+class PathOverlapPolicy(StrEnum):
+    """Conflict-avoidance policy for concurrent Specs targeting the same branch."""
+
+    DEFER = "defer"
+    ALLOW = "allow"
+
+
+class MergeFreshnessPolicy(StrEnum):
+    """Freshness verification policy when the target branch advances before merge."""
+
+    TRIAL_MERGE_VERIFY = "trial_merge_verify"
+    MERGE_IF_CLEAN = "merge_if_clean"
 
 
 class ReviewPolicyConfig(BaseModel):
@@ -531,6 +562,13 @@ class ProjectConfig(BaseModel):
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
     prepend_worktree_pythonpath: bool = Field(default=False)
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
+    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
+    path_overlap_policy: PathOverlapPolicy = Field(default=PathOverlapPolicy.DEFER)
+    merge_freshness_policy: MergeFreshnessPolicy = Field(
+        default=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+    )
+    shutdown_grace_sec: int = Field(default=60, ge=0, le=3600)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
@@ -622,6 +660,13 @@ class WorkspaceConfig(BaseModel):
         default_factory=lambda: ["tests/", ".github/", ".forgecruise/"]
     )
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
+    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
+    path_overlap_policy: PathOverlapPolicy = Field(default=PathOverlapPolicy.DEFER)
+    merge_freshness_policy: MergeFreshnessPolicy = Field(
+        default=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+    )
+    shutdown_grace_sec: int = Field(default=60, ge=0, le=3600)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
     coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
@@ -723,6 +768,12 @@ class LocalProjectOverride(BaseModel):
     coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
+    max_concurrent_runs: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
+    path_overlap_policy: PathOverlapPolicy | None = None
+    merge_freshness_policy: MergeFreshnessPolicy | None = None
+    shutdown_grace_sec: int | None = Field(default=None, ge=0, le=3600)
 
     @field_validator(
         "repo_path",
@@ -776,6 +827,12 @@ class LocalOverridesConfig(BaseModel):
     coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
+    max_concurrent_runs: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
+    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
+    path_overlap_policy: PathOverlapPolicy | None = None
+    merge_freshness_policy: MergeFreshnessPolicy | None = None
+    shutdown_grace_sec: int | None = Field(default=None, ge=0, le=3600)
     projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
 
     @field_validator(

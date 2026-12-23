@@ -26,7 +26,7 @@ from forgecruise.config import (
 )
 from forgecruise.hosts.github import GitHubAppTokenProvider
 from forgecruise.models import CommandExecutionResult
-from forgecruise.workspace import WorkspaceError, build_sanitized_env
+from forgecruise.workspace import GitRepoLocks, WorkspaceError, build_sanitized_env
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -77,6 +77,7 @@ class RepoManager:
         setup_timeout_sec: int = 600,
         runner_fn: SubprocessFn | None = None,
         env: Mapping[str, str] | None = None,
+        repo_locks: GitRepoLocks | None = None,
     ) -> None:
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.token_provider = token_provider
@@ -84,6 +85,7 @@ class RepoManager:
         self.setup_timeout_sec = setup_timeout_sec
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
         self._env_override = env
+        self.repo_locks = repo_locks or GitRepoLocks()
 
     def _base_env(self) -> Mapping[str, str]:
         return os.environ if self._env_override is None else self._env_override
@@ -132,7 +134,7 @@ class RepoManager:
         self, repo_url: str | None, host_auth: HostAuthConfig | None = None
     ) -> tuple[dict[str, str], list[str], tuple[str, ...]]:
         effective_auth = host_auth if host_auth is not None else self.host_auth
-        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null"]
+        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
         env = dict(self._base_env())
         env.pop(ENV_GITHUB_APP_PRIVATE_KEY, None)
         env.pop(ENV_GITHUB_APP_PRIVATE_KEY_B64, None)
@@ -335,13 +337,14 @@ class RepoManager:
                 )
 
         if fetch:
-            self._run_git(
-                ["fetch", "--prune", "origin"],
-                cwd=target_dir,
-                repo_url=repo_url,
-                host_auth=effective_auth,
-                check=True,
-            )
+            with self.repo_locks.git_admin():
+                self._run_git(
+                    ["fetch", "--prune", "origin"],
+                    cwd=target_dir,
+                    repo_url=repo_url,
+                    host_auth=effective_auth,
+                    check=True,
+                )
 
         setup_res = self.run_setup(ctx) if (run_setup and ctx.config.setup_cmd) else None
         return RepoSyncResult(

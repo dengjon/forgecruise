@@ -1936,3 +1936,122 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
         assert saved["run-001-r0-f2"].poc_status == "confirmed"
         assert "AssertionError" in saved["run-001-r0-f2"].poc_test_excerpt
         assert saved["run-001-r0-f2"].disposition == FindingDisposition.CONFIRMED_BY_POC
+
+
+def test_concurrency_config_defaults_bounds_and_layered_override_precedence(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    from forgecruise.config import MergeFreshnessPolicy, PathOverlapPolicy
+
+    # 1. Backward-compatible defaults on ProjectConfig & WorkspaceConfig
+    default_proj = ProjectConfig()
+    assert default_proj.max_concurrent_runs == 2
+    assert default_proj.max_concurrent_verify is None
+    assert default_proj.max_concurrent_agent_calls is None
+    assert default_proj.path_overlap_policy == PathOverlapPolicy.DEFER
+    assert default_proj.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+    assert default_proj.shutdown_grace_sec == 60
+
+    default_ws = WorkspaceConfig()
+    assert default_ws.max_concurrent_verify is None
+    assert default_ws.max_concurrent_agent_calls is None
+    assert default_ws.path_overlap_policy == PathOverlapPolicy.DEFER
+    assert default_ws.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+    assert default_ws.shutdown_grace_sec == 60
+
+    # 2. Bounds validation
+    for bad_kwargs in (
+        {"max_concurrent_verify": 0},
+        {"max_concurrent_verify": 33},
+        {"max_concurrent_agent_calls": 0},
+        {"max_concurrent_agent_calls": 65},
+        {"shutdown_grace_sec": -1},
+        {"shutdown_grace_sec": 3601},
+        {"path_overlap_policy": "invalid"},
+        {"merge_freshness_policy": "invalid"},
+    ):
+        with pytest.raises(ValueError):
+            ProjectConfig(**bad_kwargs)
+        with pytest.raises(ValueError):
+            WorkspaceConfig(**bad_kwargs)
+
+    # 3. Single-repo local.yaml override precedence
+    save_config(tmp_path, ProjectConfig(project_name="single-concurrency"))
+    local_overrides_path(tmp_path).write_text(
+        yaml.safe_dump(
+            {
+                "max_concurrent_runs": 4,
+                "max_concurrent_verify": 2,
+                "max_concurrent_agent_calls": 6,
+                "path_overlap_policy": "allow",
+                "merge_freshness_policy": "merge_if_clean",
+                "shutdown_grace_sec": 120,
+            }
+        ),
+        encoding="utf-8",
+    )
+    single_loaded = load_config(tmp_path, env={})
+    assert single_loaded.max_concurrent_runs == 4
+    assert single_loaded.max_concurrent_verify == 2
+    assert single_loaded.max_concurrent_agent_calls == 6
+    assert single_loaded.path_overlap_policy == PathOverlapPolicy.ALLOW
+    assert single_loaded.merge_freshness_policy == MergeFreshnessPolicy.MERGE_IF_CLEAN
+    assert single_loaded.shutdown_grace_sec == 120
+
+    # 4. Multi-project workspace -> project -> local global -> local project precedence
+    ws_root = tmp_path / "ws-concurrency"
+    ws_cfg = WorkspaceConfig(
+        max_concurrent_runs=3,
+        max_concurrent_verify=2,
+        max_concurrent_agent_calls=8,
+        path_overlap_policy=PathOverlapPolicy.ALLOW,
+        merge_freshness_policy=MergeFreshnessPolicy.MERGE_IF_CLEAN,
+        shutdown_grace_sec=90,
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "max_concurrent_verify": 3,
+                "path_overlap_policy": "defer",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_no_local = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_no_local.config.max_concurrent_runs == 3
+    assert ctx_no_local.config.max_concurrent_verify == 3
+    assert ctx_no_local.config.max_concurrent_agent_calls == 8
+    assert ctx_no_local.config.path_overlap_policy == PathOverlapPolicy.DEFER
+    assert ctx_no_local.config.merge_freshness_policy == MergeFreshnessPolicy.MERGE_IF_CLEAN
+    assert ctx_no_local.config.shutdown_grace_sec == 90
+
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "max_concurrent_runs": 5,
+                "max_concurrent_agent_calls": 10,
+                "shutdown_grace_sec": 30,
+                "projects": {
+                    "svc": {
+                        "max_concurrent_verify": 1,
+                        "merge_freshness_policy": "trial_merge_verify",
+                        "shutdown_grace_sec": 15,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_with_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_with_local.config.max_concurrent_runs == 5
+    assert ctx_with_local.config.max_concurrent_verify == 1
+    assert ctx_with_local.config.max_concurrent_agent_calls == 10
+    assert ctx_with_local.config.path_overlap_policy == PathOverlapPolicy.DEFER
+    assert ctx_with_local.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
+    assert ctx_with_local.config.shutdown_grace_sec == 15
