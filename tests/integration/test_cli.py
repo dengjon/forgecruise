@@ -1985,3 +1985,192 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     assert down_data["orca_status_ok"] is False
     assert "app.running=false" in str(down_data["orca_error"])
     assert all("open" not in cmd for cmd in seen_calls)
+
+
+def test_cli_run_once_drain_executes_multi_wave_parallel_and_dependent_dag(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """`forgecruise run once --drain --json` drains multi-wave parallel + dependent Specs."""
+    import subprocess
+
+    repo = git_repo_factory(tmp_path / "drain-cli-repo")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "branch", "feat/drain"],
+        cwd=repo,
+        check=True,
+    )
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="drain-demo",
+            default_branch="main",
+            max_concurrent_runs=2,
+            max_concurrent_verify=1,
+            max_concurrent_agent_calls=2,
+            default_verify_cmd="pytest -q",
+            prepend_worktree_pythonpath=True,
+        ),
+    )
+    p_args = ["--path", str(repo)]
+
+    s1 = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "wave-one-a",
+                "--target-branch",
+                "feat/drain",
+                "--allowed-path",
+                "app/",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s2 = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "wave-one-b",
+                "--target-branch",
+                "feat/drain",
+                "--allowed-path",
+                "docs/",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    s3 = json.loads(
+        cli_runner.invoke(
+            app,
+            [
+                "spec",
+                "new",
+                "fix",
+                "wave-two-dep",
+                "--target-branch",
+                "feat/drain",
+                "--depends-on",
+                s1,
+                "--depends-on",
+                s2,
+                "--allowed-path",
+                "app/",
+                *p_args,
+                "--json",
+            ],
+        ).stdout
+    )["id"]
+    for spec_id in (s1, s2, s3):
+        assert cli_runner.invoke(app, ["spec", "ready", spec_id, *p_args, "--json"]).exit_code == 0
+
+    drain_res = cli_runner.invoke(app, ["run", "once", "--drain", *p_args, "--json"])
+    assert drain_res.exit_code == 0, drain_res.stdout
+    drain_data = json.loads(drain_res.stdout)
+    assert drain_data["ok"] is True
+    executed = drain_data["executed_runs"]
+    assert {run["spec_id"] for run in executed} == {s1, s2, s3}
+    assert all(run["phase"] == "merged" for run in executed)
+
+    for spec_id in (s1, s2, s3):
+        show_data = json.loads(
+            cli_runner.invoke(app, ["spec", "show", spec_id, *p_args, "--json"]).stdout
+        )
+        assert show_data["archived"] is True
+
+
+def test_cli_process_file_lock_blocks_concurrent_run_once_and_daemon(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Active `ProcessFileLock` causes concurrent `run once` and `run daemon` to exit 1."""
+    from forgecruise.config import resolve_workspace
+    from forgecruise.scheduler import ProcessFileLock
+
+    repo = git_repo_factory(tmp_path / "lock-cli-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    ctx = resolve_workspace(repo, explicit_path=True)
+    lock_path = ctx.state_dir / "orchestrator.lock"
+
+    with ProcessFileLock(lock_path, mode="daemon"):
+        once_res = cli_runner.invoke(app, ["run", "once", *p_args, "--json"])
+        assert once_res.exit_code == 1
+        once_data = json.loads(once_res.stdout)
+        assert once_data["ok"] is False
+        assert "already running" in once_data["error"]
+        assert "mode=daemon" in once_data["error"]
+
+        daemon_res = cli_runner.invoke(
+            app, ["run", "daemon", "--max-cycles", "1", *p_args, "--json"]
+        )
+        assert daemon_res.exit_code == 1
+        daemon_data = json.loads(daemon_res.stdout)
+        assert daemon_data["ok"] is False
+        assert "already running" in daemon_data["error"]
+        assert "mode=daemon" in daemon_data["error"]
+
+    # After lock release, daemon runs cleanly and preserves the additive JSON contract
+    ok_daemon = cli_runner.invoke(
+        app, ["run", "daemon", "--interval", "0.2", "--max-cycles", "1", *p_args, "--json"]
+    )
+    assert ok_daemon.exit_code == 0, ok_daemon.stdout
+    ok_data = json.loads(ok_daemon.stdout)
+    assert ok_data["ok"] is True
+    assert ok_data["role"] == "all"
+    assert ok_data["owner"] is None
+    assert ok_data["cycles"] == 1
+    assert ok_data["executed_runs"] == 0
+    assert ok_data["interrupted_in_flight"] == 0
+
+    # Non-JSON startup banner includes concurrency=<N>
+    banner_res = cli_runner.invoke(
+        app, ["run", "daemon", "--interval", "0.2", "--max-cycles", "1", *p_args]
+    )
+    assert banner_res.exit_code == 0, banner_res.stdout
+    assert "concurrency=2" in banner_res.stdout
+
+
+def test_cli_build_engine_wires_shared_locks_and_semaphores(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """`_build_engine` shares one `GitRepoLocks` plus verify/agent semaphores across adapters."""
+    from forgecruise.cli.main import _build_engine
+    from forgecruise.config import resolve_workspace
+    from forgecruise.harness.lessons import FilesystemLessonStore
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    repo = git_repo_factory(tmp_path / "wired-locks-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="wired-locks",
+            default_branch="main",
+            max_concurrent_runs=3,
+            max_concurrent_verify=1,
+            max_concurrent_agent_calls=2,
+        ),
+    )
+    ctx = resolve_workspace(repo, explicit_path=True)
+    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+
+    with RuntimeStore(ctx.runtime_db) as store:
+        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        assert isinstance(engine.sandbox, GitWorktreeSandbox)
+        assert engine.repo_locks is engine.sandbox.repo_locks
+        assert engine.repo_locks is engine.host.repo_locks  # type: ignore[attr-defined]
+        assert engine.sandbox.verify_semaphore is not None
+        assert engine.review_orchestrator.agent_call_semaphore is not None
