@@ -786,16 +786,16 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         assert isinstance(engine.host, LocalGitAdapter)
         assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
 
-        # 3. Antigravity primary + skeptic_verifier_antigravity_model without explicit runner
+        # 3. Antigravity primary + skeptic_verifier_model without explicit runner
         agy_ctx = ctx.model_copy(
             update={
                 "config": ctx.config.model_copy(
                     update={
                         "runner": RunnerKind.ANTIGRAVITY,
-                        "antigravity_model": "Gemini Neon (High)",
+                        "coding_model": "Gemini Neon (High)",
                         "review_policy": ReviewPolicyConfig(
                             skeptic_verifier_runner=None,
-                            skeptic_verifier_antigravity_model="Gemini Neon (Low)",
+                            skeptic_verifier_model="Gemini Neon (Low)",
                         ),
                     }
                 )
@@ -816,7 +816,7 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
                 "config": ctx.config.model_copy(
                     update={
                         "runner": RunnerKind.ANTIGRAVITY,
-                        "antigravity_model": "Gemini Neon (Medium)",
+                        "coding_model": "Gemini Neon (Medium)",
                         "converge_runner": RunnerKind.CODEX,
                         "coding_timeout_sec": 2400,
                         "review_timeout_sec": 1200,
@@ -1553,7 +1553,7 @@ def test_cli_hybrid_orca_engine_wiring_from_local_yaml(
                 "sandbox": "orca",
                 "runner": "orca",
                 "review_runner": "antigravity",
-                "review_antigravity_model": "Gemini Neon (High)",
+                "review_model": "Gemini Neon (High)",
                 "orca": {
                     "cli_bin": "orca-ide",
                     "coding_agent": "codex",

@@ -738,7 +738,7 @@ def test_local_git_adapter_list_open_prs_and_commit_statuses(
         head_sha=sha_c,
         body="PR C",
     )
-    runtime_store.set_local_pr_merged(pr_number=pr_c.number, merge_sha="11112222")
+    adapter.pr_store.set_local_pr_merged(pr_number=pr_c.number, merge_sha="11112222")
 
     open_fc = adapter.list_open_pull_requests()
     assert [pr.number for pr in open_fc] == [pr_a.number]
@@ -767,7 +767,7 @@ def test_local_git_adapter_list_open_prs_and_commit_statuses(
         description="0 blockers",
     )
 
-    statuses = runtime_store.list_local_commit_statuses(sha=sha_a)
+    statuses = adapter.pr_store.list_local_commit_statuses(sha=sha_a)
     assert [item["context"] for item in statuses] == ["forgecruise/review", "forgecruise/verify"]
     verify_status = next(item for item in statuses if item["context"] == "forgecruise/verify")
     assert verify_status["state"] == "success"

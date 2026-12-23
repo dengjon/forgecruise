@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from forgecruise.models import (
     DispatchMode,
     MergeStrategy,
+    ReasoningEffort,
     ReviewScopePolicy,
 )
 
@@ -26,7 +27,12 @@ ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_SANDBOX = "FORGECRUISE_SANDBOX"
 ENV_REVIEW_RUNNER = "FORGECRUISE_REVIEW_RUNNER"
 ENV_HOST = "FORGECRUISE_HOST"
-ENV_ANTIGRAVITY_MODEL = "FORGECRUISE_ANTIGRAVITY_MODEL"
+ENV_CODING_MODEL = "FORGECRUISE_CODING_MODEL"
+ENV_CODING_EFFORT = "FORGECRUISE_CODING_EFFORT"
+ENV_REVIEW_MODEL = "FORGECRUISE_REVIEW_MODEL"
+ENV_REVIEW_EFFORT = "FORGECRUISE_REVIEW_EFFORT"
+ENV_CONVERGE_MODEL = "FORGECRUISE_CONVERGE_MODEL"
+ENV_CONVERGE_EFFORT = "FORGECRUISE_CONVERGE_EFFORT"
 ENV_WORKSPACE = "FORGECRUISE_WORKSPACE"
 ENV_PROJECT = "FORGECRUISE_PROJECT"
 ENV_REPO_PATH = "FORGECRUISE_REPO_PATH"
@@ -41,124 +47,37 @@ ENV_GITHUB_APP_PRIVATE_KEY = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY"
 ENV_GITHUB_APP_PRIVATE_KEY_B64 = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_B64"
 ENV_GITHUB_APP_PRIVATE_KEY_PATH = "FORGECRUISE_GITHUB_APP_PRIVATE_KEY_PATH"
 
+_LEGACY_ENV_ANTIGRAVITY_MODEL = "FORGECRUISE_ANTIGRAVITY_MODEL"
+
 DEFAULT_USER_WORKSPACE_FILE = "~/.config/forgecruise/workspace"
 
 PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
-_SHARED_WORKSPACE_FIELDS: frozenset[str] = frozenset(
+_NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
+    {"orca", "host_auth", "github_app", "review_policy"}
+)
+
+_PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
     {
-        "protected_branches",
-        "protected_paths",
-        "max_concurrent_runs",
-        "max_concurrent_verify",
-        "max_concurrent_agent_calls",
-        "path_overlap_policy",
-        "merge_freshness_policy",
-        "shutdown_grace_sec",
-        "max_autofix_rounds",
-        "coding_timeout_sec",
-        "review_timeout_sec",
-        "max_coding_continuations",
-        "sandbox",
-        "runner",
-        "review_runner",
-        "review_antigravity_model",
-        "orca",
-        "host",
-        "antigravity_model",
-        "github_app",
-        "worker_role",
-        "handoff_mode",
-        "handoff_branch",
-        "pr_creation_mode",
-        "default_dispatch_mode",
-        "spec_id_strategy",
-        "max_dispatch_autofix_rounds",
-        "dispatch_verify_cmd",
-        "converge_verify_cmd",
-        "converge_runner",
-        "converge_antigravity_model",
-        "owner_filter",
-        "host_id",
-        "host_auth",
-        "default_merge_strategy",
-        "default_promotion_merge_strategy",
-        "promotion_autofix",
-        "require_checks_on_unprotected",
-        "review_policy",
+        "project_name",
+        "repo_url",
+        "repo_path",
+        "default_branch",
+        "setup_cmd",
+        "default_verify_cmd",
+        "prepend_worktree_pythonpath",
+        "spec_dir",
     }
 )
 
-_LOCAL_GLOBAL_OVERRIDE_FIELDS: tuple[str, ...] = (
-    "sandbox",
-    "runner",
-    "review_runner",
-    "review_antigravity_model",
-    "orca",
-    "host",
-    "antigravity_model",
-    "github_app",
-    "worker_role",
-    "handoff_mode",
-    "handoff_branch",
-    "pr_creation_mode",
-    "default_dispatch_mode",
-    "spec_id_strategy",
-    "max_dispatch_autofix_rounds",
-    "dispatch_verify_cmd",
-    "converge_verify_cmd",
-    "converge_runner",
-    "converge_antigravity_model",
-    "owner_filter",
-    "host_id",
-    "host_auth",
-    "review_policy",
-    "coding_timeout_sec",
-    "review_timeout_sec",
-    "max_coding_continuations",
-    "max_concurrent_runs",
-    "max_concurrent_verify",
-    "max_concurrent_agent_calls",
-    "path_overlap_policy",
-    "merge_freshness_policy",
-    "shutdown_grace_sec",
-)
+_LEGACY_MODEL_KEY_REPLACEMENTS: dict[str, str] = {
+    "antigravity_model": "coding_model",
+    "review_antigravity_model": "review_model",
+    "converge_antigravity_model": "converge_model",
+}
 
-_LOCAL_PROJECT_OVERRIDE_FIELDS: tuple[str, ...] = (
-    "repo_path",
-    "setup_cmd",
-    "default_verify_cmd",
-    "sandbox",
-    "runner",
-    "review_runner",
-    "review_antigravity_model",
-    "orca",
-    "host",
-    "antigravity_model",
-    "worker_role",
-    "handoff_mode",
-    "handoff_branch",
-    "pr_creation_mode",
-    "default_dispatch_mode",
-    "spec_id_strategy",
-    "max_dispatch_autofix_rounds",
-    "dispatch_verify_cmd",
-    "converge_verify_cmd",
-    "converge_runner",
-    "converge_antigravity_model",
-    "owner_filter",
-    "host_id",
-    "host_auth",
-    "review_policy",
-    "coding_timeout_sec",
-    "review_timeout_sec",
-    "max_coding_continuations",
-    "max_concurrent_runs",
-    "max_concurrent_verify",
-    "max_concurrent_agent_calls",
-    "path_overlap_policy",
-    "merge_freshness_policy",
-    "shutdown_grace_sec",
+_LEGACY_ORCA_REVIEW_KEYS: frozenset[str] = frozenset(
+    {"review_agent", "review_model", "review_effort"}
 )
 
 
@@ -255,6 +174,88 @@ def _reject_legacy_poc_keys(data: Any, *, source: str = "review_policy") -> None
         )
 
 
+def _reject_legacy_model_keys(data: Any, *, source: str = "config") -> None:
+    """Raise an actionable `ConfigError` when removed `*_antigravity_model` keys are present."""
+    if not isinstance(data, Mapping):
+        return
+    for old_key, new_key in _LEGACY_MODEL_KEY_REPLACEMENTS.items():
+        if old_key in data:
+            raise ConfigError(
+                f"Unsupported legacy key `{old_key}` in {source}. "
+                f"Use the unified runner-agnostic field `{new_key}` "
+                "(and optional `*_effort`) instead."
+            )
+    if "skeptic_verifier_antigravity_model" in data:
+        raise ConfigError(
+            f"Unsupported legacy key `skeptic_verifier_antigravity_model` in {source}. "
+            "Use `review_policy.skeptic_verifier_model` "
+            "(and optional `review_policy.skeptic_verifier_effort`) instead."
+        )
+
+
+def _reject_legacy_orca_review_keys(data: Any, *, source: str = "orca") -> None:
+    """Raise an actionable `ConfigError` when removed `orca.review_*` keys are present."""
+    if not isinstance(data, Mapping):
+        return
+    bad = sorted(_LEGACY_ORCA_REVIEW_KEYS.intersection(str(k) for k in data))
+    if bad:
+        joined = ", ".join(f"orca.{k}" for k in bad)
+        raise ConfigError(
+            f"Unsupported legacy Orca review key(s) in {source}: {joined}. "
+            "Independent Review always runs headless; configure `review_runner`, "
+            "`review_model`, and `review_effort` instead."
+        )
+
+
+def _reject_orca_review_runner(value: Any, *, source: str = "config") -> None:
+    """Reject `review_runner: orca` with a clear `ConfigError`."""
+    if value is None:
+        return
+    normalized = value.value if isinstance(value, RunnerKind) else str(value).strip().lower()
+    if normalized == RunnerKind.ORCA.value:
+        raise ConfigError(
+            f"Invalid `review_runner: orca` in {source}: Independent Review always runs "
+            "headless. Set `review_runner` to `antigravity`, `codex`, or `mock`."
+        )
+
+
+def _normalize_optional_effort(value: Any) -> Any:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        return cleaned or None
+    return value
+
+
+def _validate_nested_mapping_types(data: Mapping[str, Any], *, source: str) -> None:
+    """Ensure nested section keys hold mappings (or `None`), never scalars like `orca: true`."""
+    for field_name in _NESTED_MAPPING_FIELDS:
+        if field_name not in data:
+            continue
+        val = data[field_name]
+        if val is None or isinstance(val, (Mapping, BaseModel)):
+            continue
+        raise ConfigError(
+            f"Invalid configuration in {source}: `{field_name}` must be a YAML mapping "
+            f"or null, got {type(val).__name__}."
+        )
+
+
+def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None:
+    """Run legacy-key, nested-type, and review_runner checks on a single config mapping."""
+    _reject_legacy_poc_keys(data, source=source)
+    _reject_legacy_model_keys(data, source=source)
+    _validate_nested_mapping_types(data, source=source)
+    if "review_runner" in data:
+        _reject_orca_review_runner(data["review_runner"], source=source)
+    rp = data.get("review_policy")
+    if isinstance(rp, Mapping):
+        _reject_legacy_poc_keys(rp, source=f"{source} (review_policy)")
+        _reject_legacy_model_keys(rp, source=f"{source} (review_policy)")
+    orca = data.get("orca")
+    if isinstance(orca, Mapping):
+        _reject_legacy_orca_review_keys(orca, source=f"{source} (orca)")
+
+
 class ReviewPolicyConfig(BaseModel):
     """Control-plane policy governing review scoping, evidence, and convergence."""
 
@@ -266,19 +267,33 @@ class ReviewPolicyConfig(BaseModel):
     max_stagnant_rounds: int = Field(default=1, ge=1, le=5)
     skeptic_verifier_mode: Literal["auto", "off", "blocking_only", "all"] = Field(default="auto")
     skeptic_verifier_runner: RunnerKind | None = Field(default=None)
-    skeptic_verifier_antigravity_model: str | None = Field(default=None)
+    skeptic_verifier_model: str | None = Field(default=None)
+    skeptic_verifier_effort: ReasoningEffort | None = Field(default=None)
     shard_large_diffs: bool = Field(default=True)
     shard_diff_threshold_bytes: int = Field(default=48 * 1024, ge=8192, le=512 * 1024)
     max_review_shards: int = Field(default=6, ge=1, le=16)
     max_parallel_shards: int = Field(default=3, ge=1, le=8)
 
+    @property
+    def skeptic_verifier_antigravity_model(self) -> str | None:
+        """Temporary read-only compatibility shim until REFACTOR-006 removes legacy callers."""
+        return self.skeptic_verifier_model
+
     @model_validator(mode="before")
     @classmethod
-    def _check_no_legacy_poc_keys(cls, data: Any) -> Any:
-        _reject_legacy_poc_keys(data, source="review_policy")
+    def _check_legacy_keys(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            _reject_legacy_poc_keys(data, source="review_policy")
+            _reject_legacy_model_keys(data, source="review_policy")
+            copied = dict(data)
+            if "skeptic_verifier_effort" in copied:
+                copied["skeptic_verifier_effort"] = _normalize_optional_effort(
+                    copied["skeptic_verifier_effort"]
+                )
+            return copied
         return data
 
-    @field_validator("skeptic_verifier_antigravity_model")
+    @field_validator("skeptic_verifier_model")
     @classmethod
     def _strip_optional_model(cls, value: str | None) -> str | None:
         if value is None:
@@ -288,7 +303,7 @@ class ReviewPolicyConfig(BaseModel):
 
 
 class OrcaConfig(BaseModel):
-    """Optional Orca ADE integration configuration for worktrees and visible agent sessions."""
+    """Optional Orca ADE integration configuration for worktrees and visible coding sessions."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -298,15 +313,33 @@ class OrcaConfig(BaseModel):
     coding_model: str | None = None
     coding_effort: str | None = None
     surface: Literal["chat", "terminal"] = Field(default="chat")
-    review_agent: str | None = None
-    review_model: str | None = None
-    review_effort: str | None = None
     setup_policy: Literal["inherit", "run", "skip"] = Field(default="skip")
     environment: str | None = None
     turn_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     poll_interval_sec: float = Field(default=2.0, ge=0.2, le=30.0)
     keep_worktree_on_needs_human: bool = Field(default=True)
     auto_register_repo: bool = Field(default=True)
+
+    @property
+    def review_agent(self) -> str | None:
+        """Temporary read-only compatibility shim until Orca review path is removed."""
+        return None
+
+    @property
+    def review_model(self) -> str | None:
+        """Temporary read-only compatibility shim until Orca review path is removed."""
+        return None
+
+    @property
+    def review_effort(self) -> str | None:
+        """Temporary read-only compatibility shim until Orca review path is removed."""
+        return None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_removed_review_fields(cls, data: Any) -> Any:
+        _reject_legacy_orca_review_keys(data, source="orca")
+        return data
 
     @field_validator("coding_agent")
     @classmethod
@@ -321,9 +354,6 @@ class OrcaConfig(BaseModel):
         "repo_selector",
         "coding_model",
         "coding_effort",
-        "review_agent",
-        "review_model",
-        "review_effort",
         "environment",
     )
     @classmethod
@@ -485,47 +515,156 @@ def validate_project_id(raw: str) -> str:
     return cleaned
 
 
+def _strip_default_port(host: str, scheme: str) -> str:
+    """Strip standard default ports (`:443` for https, `:80` for http, `:22` for ssh)."""
+    lower_host = host.lower()
+    default_ports = {"https": ":443", "http": ":80", "ssh": ":22"}
+    suffix = default_ports.get(scheme.lower())
+    if suffix and lower_host.endswith(suffix):
+        return lower_host[: -len(suffix)]
+    return lower_host
+
+
 def normalize_git_url(raw: str) -> str:
-    """Normalize HTTPS/SSH Git remote URLs to a canonical `<host>/<owner>/<repo>` key."""
+    """Normalize HTTPS/SSH/file Git remote URLs to a canonical `<host>/<owner>/<repo>` key."""
     cleaned = raw.strip()
     if not cleaned:
         return ""
+
+    # file:// URL syntax: file:///path/to/repo.git or file://localhost/path/to/repo.git
+    if cleaned.lower().startswith("file://"):
+        file_rest = cleaned[7:]
+        if file_rest.lower().startswith("localhost/"):
+            file_rest = file_rest[len("localhost") :]
+        try:
+            resolved = Path(file_rest).expanduser().resolve().as_posix().rstrip("/")
+        except OSError:
+            resolved = file_rest.rstrip("/")
+        return resolved.lower().removesuffix(".git").rstrip("/")
+
+    # Standard URL syntax: https://..., http://..., ssh://git@...
+    scheme_match = re.match(
+        r"^([a-zA-Z][a-zA-Z0-9+.-]*)://(?:[^@/\s]+@)?([^/\s]+)/(.+)$",
+        cleaned,
+    )
+    if scheme_match:
+        scheme = scheme_match.group(1)
+        host = scheme_match.group(2)
+        path_part = scheme_match.group(3)
+        norm_host = _strip_default_port(host, scheme)
+        norm_path = path_part.strip("/").lower().removesuffix(".git").rstrip("/")
+        return f"{norm_host}/{norm_path}"
 
     # SCP-like syntax: git@github.com:org/repo.git
     scp_match = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$", cleaned)
     if scp_match and "://" not in cleaned:
         host, path_part = scp_match.group(1), scp_match.group(2)
-        norm_path = path_part.strip("/").removesuffix(".git")
-        return f"{host.lower()}/{norm_path.lower()}"
-
-    # Standard URL syntax: https://..., ssh://git@..., file:///...
-    scheme_match = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/\s]+@)?([^/\s]+)/(.+)$", cleaned)
-    if scheme_match:
-        host, path_part = scheme_match.group(1), scheme_match.group(2)
-        norm_path = path_part.strip("/").removesuffix(".git")
-        return f"{host.lower()}/{norm_path.lower()}"
+        norm_host = _strip_default_port(host, "ssh")
+        norm_path = path_part.strip("/").lower().removesuffix(".git").rstrip("/")
+        return f"{norm_host}/{norm_path}"
 
     # Local filesystem path fallback
     try:
         resolved = Path(cleaned).expanduser().resolve().as_posix().rstrip("/")
     except OSError:
         resolved = cleaned.rstrip("/")
-    return resolved.removesuffix(".git").lower()
+    return resolved.lower().removesuffix(".git").rstrip("/")
 
 
-def _parse_version_tuple(raw: str) -> tuple[int, ...]:
-    parts = [int(seg) for seg in re.findall(r"\d+", raw)]
-    return tuple(parts) if parts else (0,)
+_SEMVER_RE = re.compile(
+    r"^\s*v?(?P<core>\d+(?:\.\d+)*)"
+    r"(?:(?P<sep>[-.]?)(?P<pre>[A-Za-z][0-9A-Za-z.-]*)|-(?P<dash_pre>[0-9A-Za-z.-]+))?"
+    r"(?:\+.*)?\s*$"
+)
+
+_PRERELEASE_STAGE_ORDER: dict[str, int] = {
+    "dev": 0,
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "c": 3,
+    "pre": 3,
+    "preview": 3,
+    "rc": 3,
+}
+
+
+def _parse_prerelease_tokens(raw_pre: str) -> tuple[int, tuple[tuple[int, int, str], ...]]:
+    """Parse pre-release / post-release tags into a totally ordered comparison key.
+
+    Returns `(release_rank, tokens)` where `release_rank` is:
+    - `0` for pre-releases (`dev`, `alpha`, `beta`, `rc`, `-...`)
+    - `1` for final releases (no pre-release suffix)
+    - `2` for post-releases (`post1`, `.post2`)
+    """
+    parts = [seg for seg in re.split(r"[.-]", raw_pre) if seg]
+    expanded: list[str] = []
+    for part in parts:
+        # Split PEP-440 combined tokens like `rc1`, `a2`, `beta10`, `post1`
+        split_match = re.match(r"^([A-Za-z]+)(\d+)$", part)
+        if split_match:
+            expanded.append(split_match.group(1))
+            expanded.append(split_match.group(2))
+        else:
+            expanded.append(part)
+
+    if expanded and expanded[0].lower() == "post":
+        post_tokens: list[tuple[int, int, str]] = []
+        for tok in expanded[1:]:
+            if tok.isdigit():
+                post_tokens.append((0, int(tok), ""))
+            else:
+                post_tokens.append((1, 0, tok.lower()))
+        return 2, tuple(post_tokens)
+
+    tokens: list[tuple[int, int, str]] = []
+    for tok in expanded:
+        if tok.isdigit():
+            tokens.append((0, int(tok), ""))
+        else:
+            lower = tok.lower()
+            stage_rank = _PRERELEASE_STAGE_ORDER.get(lower, 10)
+            canonical = {
+                "a": "alpha",
+                "b": "beta",
+                "c": "rc",
+                "pre": "rc",
+                "preview": "rc",
+            }.get(lower, lower)
+            tokens.append((1, stage_rank, canonical))
+    return 0, tuple(tokens)
+
+
+def _parse_semver_key(
+    raw: str,
+) -> tuple[tuple[int, int, int, tuple[int, ...]], int, tuple[tuple[int, int, str], ...]]:
+    """Parse a SemVer / PEP-440 version string into a strictly comparable tuple."""
+    match = _SEMVER_RE.match(raw)
+    if not match:
+        nums = [int(seg) for seg in re.findall(r"\d+", raw)]
+        major = nums[0] if len(nums) > 0 else 0
+        minor = nums[1] if len(nums) > 1 else 0
+        patch = nums[2] if len(nums) > 2 else 0
+        extra = tuple(nums[3:])
+        return ((major, minor, patch, extra), 1, ())
+
+    core_nums = [int(seg) for seg in match.group("core").split(".")]
+    major = core_nums[0] if len(core_nums) > 0 else 0
+    minor = core_nums[1] if len(core_nums) > 1 else 0
+    patch = core_nums[2] if len(core_nums) > 2 else 0
+    extra = tuple(core_nums[3:])
+    raw_pre = match.group("pre") or match.group("dash_pre")
+    if raw_pre:
+        rank, tokens = _parse_prerelease_tokens(raw_pre)
+    else:
+        rank, tokens = 1, ()
+    return ((major, minor, patch, extra), rank, tokens)
 
 
 def is_engine_version_compatible(current: str, minimum: str) -> bool:
-    """Return True when `current` engine version is >= `minimum`."""
-    cur_t = _parse_version_tuple(current)
-    min_t = _parse_version_tuple(minimum)
-    width = max(len(cur_t), len(min_t))
-    padded_cur = cur_t + (0,) * (width - len(cur_t))
-    padded_min = min_t + (0,) * (width - len(min_t))
-    return padded_cur >= padded_min
+    """Return True when `current` engine version is >= `minimum` under SemVer/PEP-440 order."""
+    return _parse_semver_key(current) >= _parse_semver_key(minimum)
 
 
 class ProjectConfig(BaseModel):
@@ -560,10 +699,14 @@ class ProjectConfig(BaseModel):
     sandbox: SandboxKind = Field(default=SandboxKind.GIT)
     runner: RunnerKind = Field(default=RunnerKind.MOCK)
     review_runner: RunnerKind | None = None
-    review_antigravity_model: str | None = None
+    coding_model: str | None = None
+    coding_effort: ReasoningEffort | None = None
+    review_model: str | None = None
+    review_effort: ReasoningEffort | None = None
+    converge_model: str | None = None
+    converge_effort: ReasoningEffort | None = None
     orca: OrcaConfig | None = None
     host: HostKind = Field(default=HostKind.LOCAL)
-    antigravity_model: str | None = None
     github_app: GitHubAppConfig | None = None
     worker_role: WorkerRole = Field(default=WorkerRole.ALL)
     handoff_mode: HandoffMode = Field(default=HandoffMode.NONE)
@@ -575,7 +718,6 @@ class ProjectConfig(BaseModel):
     dispatch_verify_cmd: str | None = None
     converge_verify_cmd: str | None = None
     converge_runner: RunnerKind | None = None
-    converge_antigravity_model: str | None = None
     owner_filter: str | None = None
     host_id: str | None = None
     host_auth: HostAuthConfig | None = None
@@ -584,6 +726,39 @@ class ProjectConfig(BaseModel):
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
+
+    # Temporary read-only compatibility shims until REFACTOR-006 migrates CLI/engine callers.
+    @property
+    def antigravity_model(self) -> str | None:
+        return self.coding_model
+
+    @property
+    def review_antigravity_model(self) -> str | None:
+        return self.review_model
+
+    @property
+    def converge_antigravity_model(self) -> str | None:
+        return self.converge_model
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_raw_project_config(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        _validate_layer_constraints(data, source="project config")
+        copied = dict(data)
+        if "review_policy" in copied and copied["review_policy"] is None:
+            copied.pop("review_policy")
+        for effort_key in ("coding_effort", "review_effort", "converge_effort"):
+            if effort_key in copied:
+                copied[effort_key] = _normalize_optional_effort(copied[effort_key])
+        return copied
+
+    @field_validator("review_runner")
+    @classmethod
+    def _validate_review_runner(cls, value: RunnerKind | None) -> RunnerKind | None:
+        _reject_orca_review_runner(value, source="project config")
+        return value
 
     @field_validator("protected_paths")
     @classmethod
@@ -607,11 +782,11 @@ class ProjectConfig(BaseModel):
         "repo_url",
         "repo_path",
         "setup_cmd",
-        "antigravity_model",
-        "review_antigravity_model",
+        "coding_model",
+        "review_model",
+        "converge_model",
         "dispatch_verify_cmd",
         "converge_verify_cmd",
-        "converge_antigravity_model",
         "owner_filter",
         "host_id",
     )
@@ -631,209 +806,483 @@ class ProjectConfig(BaseModel):
         return self.host_id or socket.gethostname()
 
 
+_ALL_PROJECT_FIELDS: frozenset[str] = frozenset(ProjectConfig.model_fields)
+_WORKSPACE_DEFAULT_FIELDS: frozenset[str] = _ALL_PROJECT_FIELDS - _PROJECT_ONLY_FIELDS
+_LOCAL_OVERRIDE_ALLOWED_FIELDS: frozenset[str] = _ALL_PROJECT_FIELDS - {"project_name"}
+
+
+def deep_merge_config_dicts(
+    base: Mapping[str, Any],
+    override: Mapping[str, Any],
+    *,
+    source: str = "override",
+) -> dict[str, Any]:
+    """Recursively overlay `override` onto `base`, supporting explicit `None` clearing.
+
+    - Absent key in `override`: inherited value in `base` is preserved.
+    - Explicit `None` in `override`: clears the inherited scalar or nested mapping to `None`.
+    - Non-mapping value for a nested config section (`orca`, `host_auth`, `github_app`,
+      `review_policy`): raises `ConfigError` cleanly instead of `TypeError`.
+    - `host_auth` with a different `provider`: replaces the lower-layer `host_auth` dict cleanly.
+    """
+    _validate_layer_constraints(override, source=source)
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        if val is None:
+            merged[key] = None
+            continue
+
+        if isinstance(val, BaseModel):
+            val = val.model_dump(mode="python", exclude_unset=True)
+
+        if key in _NESTED_MAPPING_FIELDS:
+            if not isinstance(val, Mapping):
+                raise ConfigError(
+                    f"Invalid configuration in {source}: `{key}` must be a YAML mapping "
+                    f"or null, got {type(val).__name__}."
+                )
+            base_val = merged.get(key)
+            if isinstance(base_val, BaseModel):
+                base_val = base_val.model_dump(mode="python")
+            if isinstance(base_val, Mapping):
+                if key == "host_auth":
+                    over_provider = val.get("provider")
+                    base_provider = base_val.get("provider")
+                    if over_provider and base_provider and str(over_provider) != str(base_provider):
+                        merged[key] = dict(val)
+                        continue
+                merged[key] = deep_merge_config_dicts(base_val, val, source=f"{source}.{key}")
+            else:
+                merged[key] = dict(val)
+        elif isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
+            merged[key] = deep_merge_config_dicts(merged[key], val, source=f"{source}.{key}")
+        else:
+            merged[key] = val
+    return merged
+
+
+def _extract_workspace_defaults_dict(raw_ws: Mapping[str, Any], *, source: str) -> dict[str, Any]:
+    """Extract layered default keys from raw `workspace.yaml` (flat and/or `defaults:` block)."""
+    _validate_layer_constraints(raw_ws, source=source)
+    defaults_block = raw_ws.get("defaults")
+    base: dict[str, Any] = {}
+    if defaults_block is not None:
+        if isinstance(defaults_block, BaseModel):
+            base = defaults_block.model_dump(mode="python", exclude_unset=True)
+        elif isinstance(defaults_block, Mapping):
+            _validate_layer_constraints(defaults_block, source=f"{source} (defaults)")
+            base = dict(defaults_block)
+        else:
+            raise ConfigError(
+                f"Invalid configuration in {source}: `defaults` must be a YAML mapping "
+                f"or null, got {type(defaults_block).__name__}."
+            )
+
+    flat_overrides = {key: val for key, val in raw_ws.items() if key in _WORKSPACE_DEFAULT_FIELDS}
+    if not flat_overrides:
+        return base
+    return deep_merge_config_dicts(base, flat_overrides, source=source)
+
+
 class WorkspaceConfig(BaseModel):
-    """Top-level shared configuration stored at `.forgecruise/workspace.yaml`."""
+    """Thin workspace wrapper at `.forgecruise/workspace.yaml` delegating to `ProjectConfig`."""
 
     model_config = ConfigDict(extra="forbid")
 
     projects_dir: str = Field(default="projects", min_length=1)
     min_engine_version: str | None = None
-    protected_branches: list[str] = Field(default_factory=lambda: ["main", "master", "release/*"])
-    protected_paths: list[str] = Field(
-        default_factory=lambda: ["tests/", ".github/", ".forgecruise/"]
-    )
-    max_concurrent_runs: int = Field(default=2, ge=1, le=32)
-    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
-    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
-    path_overlap_policy: PathOverlapPolicy = Field(default=PathOverlapPolicy.DEFER)
-    merge_freshness_policy: MergeFreshnessPolicy = Field(
-        default=MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
-    )
-    shutdown_grace_sec: int = Field(default=60, ge=0, le=3600)
-    max_autofix_rounds: int = Field(default=2, ge=0, le=10)
-    coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
-    review_timeout_sec: int = Field(default=900, ge=30, le=7200)
-    max_coding_continuations: int = Field(default=2, ge=0, le=5)
-    sandbox: SandboxKind = Field(default=SandboxKind.GIT)
-    runner: RunnerKind = Field(default=RunnerKind.MOCK)
-    review_runner: RunnerKind | None = None
-    review_antigravity_model: str | None = None
-    orca: OrcaConfig | None = None
-    host: HostKind = Field(default=HostKind.LOCAL)
-    antigravity_model: str | None = None
-    github_app: GitHubAppConfig | None = None
-    worker_role: WorkerRole = Field(default=WorkerRole.ALL)
-    handoff_mode: HandoffMode = Field(default=HandoffMode.NONE)
-    handoff_branch: str = Field(default="fc/state", min_length=1)
-    pr_creation_mode: PrCreationMode = Field(default=PrCreationMode.LOCAL_BOT)
-    default_dispatch_mode: DispatchMode = Field(default=DispatchMode.ANY)
-    spec_id_strategy: SpecIdStrategy = Field(default=SpecIdStrategy.SEQUENTIAL)
-    max_dispatch_autofix_rounds: int = Field(default=2, ge=0, le=10)
-    dispatch_verify_cmd: str | None = None
-    converge_verify_cmd: str | None = None
-    converge_runner: RunnerKind | None = None
-    converge_antigravity_model: str | None = None
-    owner_filter: str | None = None
-    host_id: str | None = None
-    host_auth: HostAuthConfig | None = None
-    default_merge_strategy: MergeStrategy = Field(default=MergeStrategy.SQUASH)
-    default_promotion_merge_strategy: MergeStrategy = Field(default=MergeStrategy.MERGE)
-    promotion_autofix: bool = Field(default=True)
-    require_checks_on_unprotected: bool = Field(default=False)
-    review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
+    defaults: ProjectConfig = Field(default_factory=ProjectConfig)
+
+    def __init__(self, **data: Any) -> None:
+        super().__init__(**data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_workspace_defaults(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        _validate_layer_constraints(data, source="workspace.yaml")
+        wrapper: dict[str, Any] = {}
+        raw_defaults: dict[str, Any] = {}
+
+        if "defaults" in data and data["defaults"] is not None:
+            raw_block = data["defaults"]
+            if isinstance(raw_block, ProjectConfig):
+                raw_defaults = raw_block.model_dump(mode="python")
+            elif isinstance(raw_block, Mapping):
+                _validate_layer_constraints(raw_block, source="workspace.yaml (defaults)")
+                unknown_in_defaults = sorted(set(raw_block.keys()) - _WORKSPACE_DEFAULT_FIELDS)
+                if unknown_in_defaults:
+                    raise ConfigError(
+                        "Invalid workspace default key(s) in workspace.yaml (defaults): "
+                        f"{', '.join(unknown_in_defaults)}"
+                    )
+                raw_defaults = dict(raw_block)
+            else:
+                raise ConfigError(
+                    "Invalid configuration in workspace.yaml: `defaults` must be a YAML "
+                    f"mapping or null, got {type(raw_block).__name__}."
+                )
+
+        flat_defaults: dict[str, Any] = {}
+        for key, val in data.items():
+            if key in {"projects_dir", "min_engine_version"}:
+                wrapper[key] = val
+            elif key == "defaults":
+                continue
+            elif key in _WORKSPACE_DEFAULT_FIELDS:
+                flat_defaults[key] = val
+            else:
+                # Preserve unknown / project-only keys so extra="forbid" rejects them cleanly
+                wrapper[key] = val
+
+        if flat_defaults:
+            raw_defaults = deep_merge_config_dicts(
+                raw_defaults, flat_defaults, source="workspace.yaml"
+            )
+        if raw_defaults:
+            wrapper["defaults"] = raw_defaults
+        return wrapper
 
     @field_validator("projects_dir")
     @classmethod
     def _validate_projects_dir(cls, value: str) -> str:
         return _normalize_rel_prefix(value).rstrip("/")
 
-    @field_validator("protected_paths")
+    @field_validator("min_engine_version")
     @classmethod
-    def _validate_protected_paths(cls, values: list[str]) -> list[str]:
-        return [_normalize_rel_prefix(item) for item in values]
-
-    @field_validator("handoff_branch")
-    @classmethod
-    def _strip_handoff_branch(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("handoff_branch cannot be empty")
-        return cleaned
-
-    @field_validator(
-        "min_engine_version",
-        "antigravity_model",
-        "review_antigravity_model",
-        "dispatch_verify_cmd",
-        "converge_verify_cmd",
-        "converge_antigravity_model",
-        "owner_filter",
-        "host_id",
-    )
-    @classmethod
-    def _strip_optional_str(cls, value: str | None) -> str | None:
+    def _strip_optional_version(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
 
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> WorkspaceConfig:
+        """Copy `WorkspaceConfig`, routing shared default field updates into `self.defaults`."""
+        if not update:
+            return super().model_copy(deep=deep)
+        wrapper_updates: dict[str, Any] = {}
+        default_updates: dict[str, Any] = {}
+        for key, val in update.items():
+            if key in {"projects_dir", "min_engine_version", "defaults"}:
+                wrapper_updates[key] = val
+            elif key in _WORKSPACE_DEFAULT_FIELDS:
+                default_updates[key] = val
+            else:
+                wrapper_updates[key] = val
+        if default_updates:
+            base_defaults = wrapper_updates.get("defaults", self.defaults)
+            if isinstance(base_defaults, ProjectConfig):
+                wrapper_updates["defaults"] = base_defaults.model_copy(
+                    update=default_updates, deep=deep
+                )
+        return super().model_copy(update=wrapper_updates, deep=deep)
 
-class LocalProjectOverride(BaseModel):
-    """Machine-local per-project override entry in `.forgecruise/local.yaml`."""
+    # Typed read-only forwarders for callers accessing shared workspace defaults directly.
+    @property
+    def protected_branches(self) -> list[str]:
+        return self.defaults.protected_branches
 
-    model_config = ConfigDict(extra="forbid")
+    @property
+    def protected_paths(self) -> list[str]:
+        return self.defaults.protected_paths
 
-    repo_path: str | None = None
-    setup_cmd: str | None = None
-    default_verify_cmd: str | None = None
-    sandbox: SandboxKind | None = None
-    runner: RunnerKind | None = None
-    review_runner: RunnerKind | None = None
-    review_antigravity_model: str | None = None
-    orca: OrcaConfig | None = None
-    host: HostKind | None = None
-    antigravity_model: str | None = None
-    worker_role: WorkerRole | None = None
-    handoff_mode: HandoffMode | None = None
-    handoff_branch: str | None = None
-    pr_creation_mode: PrCreationMode | None = None
-    default_dispatch_mode: DispatchMode | None = None
-    spec_id_strategy: SpecIdStrategy | None = None
-    max_dispatch_autofix_rounds: int | None = Field(default=None, ge=0, le=10)
-    dispatch_verify_cmd: str | None = None
-    converge_verify_cmd: str | None = None
-    converge_runner: RunnerKind | None = None
-    converge_antigravity_model: str | None = None
-    owner_filter: str | None = None
-    host_id: str | None = None
-    host_auth: HostAuthConfig | None = None
-    review_policy: ReviewPolicyConfig | None = None
-    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
-    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
-    max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
-    max_concurrent_runs: int | None = Field(default=None, ge=1, le=32)
-    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
-    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
-    path_overlap_policy: PathOverlapPolicy | None = None
-    merge_freshness_policy: MergeFreshnessPolicy | None = None
-    shutdown_grace_sec: int | None = Field(default=None, ge=0, le=3600)
+    @property
+    def max_concurrent_runs(self) -> int:
+        return self.defaults.max_concurrent_runs
 
-    @field_validator(
-        "repo_path",
-        "setup_cmd",
-        "default_verify_cmd",
-        "antigravity_model",
-        "review_antigravity_model",
-        "handoff_branch",
-        "dispatch_verify_cmd",
-        "converge_verify_cmd",
-        "converge_antigravity_model",
-        "owner_filter",
-        "host_id",
-    )
-    @classmethod
-    def _strip_optional(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned or None
+    @property
+    def max_autofix_rounds(self) -> int:
+        return self.defaults.max_autofix_rounds
+
+    @property
+    def runner(self) -> RunnerKind:
+        return self.defaults.runner
+
+    @property
+    def host(self) -> HostKind:
+        return self.defaults.host
+
+    @property
+    def github_app(self) -> GitHubAppConfig | None:
+        return self.defaults.github_app
+
+    @property
+    def worker_role(self) -> WorkerRole:
+        return self.defaults.worker_role
+
+    @property
+    def handoff_mode(self) -> HandoffMode:
+        return self.defaults.handoff_mode
+
+    @property
+    def handoff_branch(self) -> str:
+        return self.defaults.handoff_branch
+
+    @property
+    def pr_creation_mode(self) -> PrCreationMode:
+        return self.defaults.pr_creation_mode
+
+    @property
+    def default_dispatch_mode(self) -> DispatchMode:
+        return self.defaults.default_dispatch_mode
+
+    @property
+    def owner_filter(self) -> str | None:
+        return self.defaults.owner_filter
+
+    def __getattr__(self, name: str) -> Any:
+        if name in _WORKSPACE_DEFAULT_FIELDS:
+            return getattr(self.defaults, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def to_flat_dict(self) -> dict[str, Any]:
+        """Serialize workspace config as flat YAML-compatible dict (omitting `None` defaults)."""
+        payload: dict[str, Any] = {"projects_dir": self.projects_dir}
+        if self.min_engine_version is not None:
+            payload["min_engine_version"] = self.min_engine_version
+        dumped_defaults = self.defaults.model_dump(mode="json", exclude_none=True)
+        for key, val in dumped_defaults.items():
+            if key in _WORKSPACE_DEFAULT_FIELDS:
+                payload[key] = val
+        return payload
+
+
+def _validate_overlay_mapping(
+    raw: Mapping[str, Any],
+    *,
+    allowed_keys: frozenset[str],
+    source: str,
+) -> dict[str, Any]:
+    """Validate a raw partial override dict (preserving explicit `None` keys for clearing)."""
+    _validate_layer_constraints(raw, source=source)
+
+    unknown = sorted(set(raw.keys()) - allowed_keys)
+    if unknown:
+        raise ConfigError(f"Unknown configuration key(s) in {source}: {', '.join(unknown)}")
+
+    cleaned: dict[str, Any] = {}
+    probe_top: dict[str, Any] = {}
+
+    for key, val in raw.items():
+        if val is None:
+            cleaned[key] = None
+            continue
+
+        if isinstance(val, BaseModel):
+            val = val.model_dump(mode="python", exclude_unset=True)
+
+        if key == "orca":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(OrcaConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(f"Unknown key(s) in {source} (orca): {', '.join(sub_unknown)}")
+            non_null = {k: v for k, v in val.items() if v is not None}
+            try:
+                OrcaConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `orca` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        elif key == "review_policy":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(ReviewPolicyConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(
+                    f"Unknown key(s) in {source} (review_policy): {', '.join(sub_unknown)}"
+                )
+            non_null = {k: v for k, v in val.items() if v is not None}
+            try:
+                ReviewPolicyConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `review_policy` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        elif key == "host_auth":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(HostAuthConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(
+                    f"Unknown key(s) in {source} (host_auth): {', '.join(sub_unknown)}"
+                )
+            non_null = {k: v for k, v in val.items() if v is not None}
+            if "provider" not in non_null:
+                non_null["provider"] = "github"
+            try:
+                HostAuthConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `host_auth` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        elif key == "github_app":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(GitHubAppConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(
+                    f"Unknown key(s) in {source} (github_app): {', '.join(sub_unknown)}"
+                )
+            non_null = {k: v for k, v in val.items() if v is not None}
+            non_null.setdefault("app_id", 1)
+            non_null.setdefault("installation_id", 1)
+            try:
+                GitHubAppConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `github_app` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        else:
+            cleaned[key] = val
+            probe_top[key] = val
+
+    if probe_top:
+        try:
+            ProjectConfig.model_validate(probe_top)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid override value in {source}: {exc}") from exc
+
+    return cleaned
 
 
 class LocalOverridesConfig(BaseModel):
-    """Gitignored per-machine override file stored at `.forgecruise/local.yaml`."""
+    """Thin validated wrapper around gitignored `.forgecruise/local.yaml` overlay dicts."""
 
     model_config = ConfigDict(extra="forbid")
 
-    sandbox: SandboxKind | None = None
-    runner: RunnerKind | None = None
-    review_runner: RunnerKind | None = None
-    review_antigravity_model: str | None = None
-    orca: OrcaConfig | None = None
-    host: HostKind | None = None
-    antigravity_model: str | None = None
-    github_app: GitHubAppConfig | None = None
-    worker_role: WorkerRole | None = None
-    handoff_mode: HandoffMode | None = None
-    handoff_branch: str | None = None
-    pr_creation_mode: PrCreationMode | None = None
-    default_dispatch_mode: DispatchMode | None = None
-    spec_id_strategy: SpecIdStrategy | None = None
-    max_dispatch_autofix_rounds: int | None = Field(default=None, ge=0, le=10)
-    dispatch_verify_cmd: str | None = None
-    converge_verify_cmd: str | None = None
-    converge_runner: RunnerKind | None = None
-    converge_antigravity_model: str | None = None
-    owner_filter: str | None = None
-    host_id: str | None = None
-    host_auth: HostAuthConfig | None = None
-    review_policy: ReviewPolicyConfig | None = None
-    coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
-    review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
-    max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
-    max_concurrent_runs: int | None = Field(default=None, ge=1, le=32)
-    max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
-    max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
-    path_overlap_policy: PathOverlapPolicy | None = None
-    merge_freshness_policy: MergeFreshnessPolicy | None = None
-    shutdown_grace_sec: int | None = Field(default=None, ge=0, le=3600)
-    projects: dict[str, LocalProjectOverride] = Field(default_factory=dict)
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    projects: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
-    @field_validator(
-        "antigravity_model",
-        "review_antigravity_model",
-        "handoff_branch",
-        "dispatch_verify_cmd",
-        "converge_verify_cmd",
-        "converge_antigravity_model",
-        "owner_filter",
-        "host_id",
-    )
+    def __init__(self, **data: Any) -> None:
+        super().__init__(**data)
+
+    @model_validator(mode="before")
     @classmethod
-    def _strip_optional(cls, value: str | None) -> str | None:
-        if value is None:
+    def _parse_raw_local_overrides(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+
+        raw_projects_val = data.get("projects")
+        normalized_projects: dict[str, dict[str, Any]] = {}
+        if raw_projects_val is not None:
+            if not isinstance(raw_projects_val, Mapping):
+                raise ConfigError(
+                    "Invalid configuration in local.yaml: `projects` must be a YAML mapping, "
+                    f"got {type(raw_projects_val).__name__}."
+                )
+            for raw_pid, raw_proj in raw_projects_val.items():
+                norm_pid = validate_project_id(str(raw_pid))
+                if norm_pid in normalized_projects:
+                    raise ConfigError(
+                        f"Duplicate case-insensitive project key {raw_pid!r} in local.yaml"
+                    )
+                if raw_proj is None:
+                    normalized_projects[norm_pid] = {}
+                    continue
+                if not isinstance(raw_proj, Mapping):
+                    raise ConfigError(
+                        f"Invalid configuration in local.yaml (projects.{raw_pid}): "
+                        f"expected YAML mapping, got {type(raw_proj).__name__}."
+                    )
+                normalized_projects[norm_pid] = _validate_overlay_mapping(
+                    raw_proj,
+                    allowed_keys=_LOCAL_OVERRIDE_ALLOWED_FIELDS,
+                    source=f"local.yaml (projects.{raw_pid})",
+                )
+
+        if "overrides" in data and len(data) <= 2 and set(data).issubset({"overrides", "projects"}):
+            raw_global = data.get("overrides") or {}
+            if not isinstance(raw_global, Mapping):
+                raise ConfigError("Invalid `overrides` block in local.yaml: expected mapping")
+        else:
+            raw_global = {k: v for k, v in data.items() if k != "projects"}
+
+        validated_global = _validate_overlay_mapping(
+            raw_global,
+            allowed_keys=_LOCAL_OVERRIDE_ALLOWED_FIELDS,
+            source="local.yaml",
+        )
+        return {"overrides": validated_global, "projects": normalized_projects}
+
+    def project_override(self, project_id: str) -> dict[str, Any] | None:
+        """Return raw override mapping for `project_id` (case-insensitive), or None."""
+        return self.projects.get(project_id.strip().lower())
+
+    # Typed read-only accessors for CLI, API, and WorkspaceDaemon callers.
+    @property
+    def host(self) -> HostKind | None:
+        val = self.overrides.get("host")
+        return HostKind(val) if val is not None else None
+
+    @property
+    def runner(self) -> RunnerKind | None:
+        val = self.overrides.get("runner")
+        return RunnerKind(val) if val is not None else None
+
+    @property
+    def handoff_mode(self) -> HandoffMode | None:
+        val = self.overrides.get("handoff_mode")
+        return HandoffMode(val) if val is not None else None
+
+    @property
+    def handoff_branch(self) -> str | None:
+        val = self.overrides.get("handoff_branch")
+        if val is None:
             return None
-        cleaned = value.strip()
+        cleaned = str(val).strip()
         return cleaned or None
+
+    @property
+    def worker_role(self) -> WorkerRole | None:
+        val = self.overrides.get("worker_role")
+        return WorkerRole(val) if val is not None else None
+
+    @property
+    def pr_creation_mode(self) -> PrCreationMode | None:
+        val = self.overrides.get("pr_creation_mode")
+        return PrCreationMode(val) if val is not None else None
+
+    @property
+    def default_dispatch_mode(self) -> DispatchMode | None:
+        val = self.overrides.get("default_dispatch_mode")
+        return DispatchMode(val) if val is not None else None
+
+    @property
+    def owner_filter(self) -> str | None:
+        val = self.overrides.get("owner_filter")
+        if val is None:
+            return None
+        cleaned = str(val).strip()
+        return cleaned or None
+
+    @property
+    def github_app(self) -> GitHubAppConfig | None:
+        val = self.overrides.get("github_app")
+        if val is None:
+            return None
+        if isinstance(val, GitHubAppConfig):
+            return val
+        if not isinstance(val, Mapping):
+            return None
+        try:
+            return GitHubAppConfig.model_validate(val)
+        except ValidationError:
+            return None
+
+    def resolve_github_app(self, base: GitHubAppConfig | None = None) -> GitHubAppConfig | None:
+        """Overlay `local.yaml` `github_app` onto `base`, supporting partial & null layers."""
+        if "github_app" not in self.overrides:
+            return base
+        val = self.overrides["github_app"]
+        if val is None:
+            return None
+        if isinstance(val, GitHubAppConfig):
+            return val
+        base_dict: dict[str, Any] = base.model_dump(mode="python") if base is not None else {}
+        merged = deep_merge_config_dicts(base_dict, val, source="local.yaml.github_app")
+        try:
+            return GitHubAppConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid effective `github_app` configuration: {exc}") from exc
 
 
 class WorkspaceContext(BaseModel):
@@ -946,81 +1395,13 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
         return {}
     if not isinstance(raw_data, dict):
         raise ConfigError(f"Expected YAML mapping in {file_path}, got {type(raw_data).__name__}")
-    _reject_legacy_poc_keys(raw_data, source=str(file_path))
-    _reject_legacy_poc_keys(raw_data.get("review_policy"), source=f"{file_path} (review_policy)")
+    _validate_layer_constraints(raw_data, source=str(file_path))
     raw_projects = raw_data.get("projects")
     if isinstance(raw_projects, Mapping):
         for proj_key, proj_val in raw_projects.items():
             if isinstance(proj_val, Mapping):
-                _reject_legacy_poc_keys(proj_val, source=f"{file_path} (projects.{proj_key})")
-                _reject_legacy_poc_keys(
-                    proj_val.get("review_policy"),
-                    source=f"{file_path} (projects.{proj_key}.review_policy)",
-                )
+                _validate_layer_constraints(proj_val, source=f"{file_path} (projects.{proj_key})")
     return dict(raw_data)
-
-
-def _merge_host_auth(base: Any, override: Any) -> Any:
-    """Merge layered `host_auth` mappings when targeting the same provider; replace otherwise."""
-    if override is None:
-        return base
-    if base is None:
-        return override
-    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
-    over_dict = (
-        override.model_dump(mode="python") if isinstance(override, BaseModel) else dict(override)
-    )
-    over_provider = over_dict.get("provider")
-    base_provider = base_dict.get("provider")
-    if over_provider and base_provider and str(over_provider) != str(base_provider):
-        return over_dict
-    merged = dict(base_dict)
-    for key, val in over_dict.items():
-        if val is not None:
-            merged[key] = val
-    return merged
-
-
-def _merge_review_policy(base: Any, override: Any) -> Any:
-    """Merge layered `review_policy` mappings, preserving unset fields from lower layers."""
-    if override is None:
-        return base
-    if base is None:
-        if isinstance(override, BaseModel):
-            return override.model_dump(mode="python")
-        return dict(override)
-    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
-    over_dict = (
-        override.model_dump(mode="python", exclude_unset=True)
-        if isinstance(override, BaseModel)
-        else dict(override)
-    )
-    merged = dict(base_dict)
-    for key, val in over_dict.items():
-        if val is not None:
-            merged[key] = val
-    return merged
-
-
-def _merge_orca_config(base: Any, override: Any) -> Any:
-    """Merge layered `orca` mappings, preserving unset fields from lower layers."""
-    if override is None:
-        return base
-    if base is None:
-        if isinstance(override, BaseModel):
-            return override.model_dump(mode="python")
-        return dict(override)
-    base_dict = base.model_dump(mode="python") if isinstance(base, BaseModel) else dict(base)
-    over_dict = (
-        override.model_dump(mode="python", exclude_unset=True)
-        if isinstance(override, BaseModel)
-        else dict(override)
-    )
-    merged = dict(base_dict)
-    for key, val in over_dict.items():
-        if val is not None:
-            merged[key] = val
-    return merged
 
 
 def apply_env_overrides(
@@ -1030,6 +1411,12 @@ def apply_env_overrides(
     """Apply transient per-machine environment overrides without mutating YAML on disk."""
     source = os.environ if env is None else env
     updates: dict[str, Any] = {}
+
+    if source.get(_LEGACY_ENV_ANTIGRAVITY_MODEL, "").strip():
+        raise ConfigError(
+            f"Unsupported legacy environment variable `{_LEGACY_ENV_ANTIGRAVITY_MODEL}`. "
+            f"Use `{ENV_CODING_MODEL}` (and optional `{ENV_CODING_EFFORT}`) instead."
+        )
 
     raw_sandbox = source.get(ENV_SANDBOX, "").strip().lower()
     if raw_sandbox:
@@ -1054,12 +1441,14 @@ def apply_env_overrides(
     raw_review_runner = source.get(ENV_REVIEW_RUNNER, "").strip().lower()
     if raw_review_runner:
         try:
-            updates["review_runner"] = RunnerKind(raw_review_runner)
+            parsed_rr = RunnerKind(raw_review_runner)
         except ValueError as exc:
-            valid = ", ".join(item.value for item in RunnerKind)
+            valid = ", ".join(item.value for item in RunnerKind if item != RunnerKind.ORCA)
             raise ConfigError(
                 f"Invalid {ENV_REVIEW_RUNNER}={raw_review_runner!r}; expected one of: {valid}"
             ) from exc
+        _reject_orca_review_runner(parsed_rr, source=ENV_REVIEW_RUNNER)
+        updates["review_runner"] = parsed_rr
 
     raw_host = source.get(ENV_HOST, "").strip().lower()
     if raw_host:
@@ -1069,9 +1458,29 @@ def apply_env_overrides(
             valid = ", ".join(item.value for item in HostKind)
             raise ConfigError(f"Invalid {ENV_HOST}={raw_host!r}; expected one of: {valid}") from exc
 
-    raw_model = source.get(ENV_ANTIGRAVITY_MODEL, "").strip()
-    if raw_model:
-        updates["antigravity_model"] = raw_model
+    for env_key, field_name in (
+        (ENV_CODING_MODEL, "coding_model"),
+        (ENV_REVIEW_MODEL, "review_model"),
+        (ENV_CONVERGE_MODEL, "converge_model"),
+    ):
+        raw_val = source.get(env_key, "").strip()
+        if raw_val:
+            updates[field_name] = raw_val
+
+    for env_key, field_name in (
+        (ENV_CODING_EFFORT, "coding_effort"),
+        (ENV_REVIEW_EFFORT, "review_effort"),
+        (ENV_CONVERGE_EFFORT, "converge_effort"),
+    ):
+        raw_effort = source.get(env_key, "").strip().lower()
+        if raw_effort:
+            try:
+                updates[field_name] = ReasoningEffort(raw_effort)
+            except ValueError as exc:
+                valid = ", ".join(item.value for item in ReasoningEffort)
+                raise ConfigError(
+                    f"Invalid {env_key}={raw_effort!r}; expected one of: {valid}"
+                ) from exc
 
     raw_repo_path = source.get(ENV_REPO_PATH, "").strip()
     if raw_repo_path:
@@ -1143,22 +1552,17 @@ def load_config(
         raise ConfigError(
             f"Configuration file not found at {cfg_path}. Run `forgecruise init` first."
         )
-    raw_data = _read_yaml_mapping(cfg_path, required=True)
+    merged = _read_yaml_mapping(cfg_path, required=True)
     if apply_overrides:
         local_cfg = load_local_overrides(repo_root)
-        for global_key in _LOCAL_GLOBAL_OVERRIDE_FIELDS:
-            val = getattr(local_cfg, global_key)
-            if val is not None:
-                if global_key == "host_auth":
-                    raw_data[global_key] = _merge_host_auth(raw_data.get(global_key), val)
-                elif global_key == "review_policy":
-                    raw_data[global_key] = _merge_review_policy(raw_data.get(global_key), val)
-                elif global_key == "orca":
-                    raw_data[global_key] = _merge_orca_config(raw_data.get(global_key), val)
-                else:
-                    raw_data[global_key] = val
+        if local_cfg.overrides:
+            merged = deep_merge_config_dicts(
+                merged,
+                local_cfg.overrides,
+                source=str(local_overrides_path(repo_root)),
+            )
     try:
-        loaded = ProjectConfig.model_validate(raw_data)
+        loaded = ProjectConfig.model_validate(merged)
     except ValidationError as exc:
         raise ConfigError(f"Invalid configuration in {cfg_path}: {exc}") from exc
 
@@ -1197,8 +1601,7 @@ def save_workspace_config(workspace_root: Path, config: WorkspaceConfig) -> Path
     ws_path.parent.mkdir(parents=True, exist_ok=True)
     state_dir_path(workspace_root).mkdir(parents=True, exist_ok=True)
     (workspace_root / config.projects_dir).mkdir(parents=True, exist_ok=True)
-    payload = config.model_dump(mode="json", exclude_none=True)
-    rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    rendered = yaml.safe_dump(config.to_flat_dict(), sort_keys=False, allow_unicode=True)
     ws_path.write_text(rendered, encoding="utf-8")
     return ws_path
 
@@ -1226,7 +1629,7 @@ def save_project_config(project_dir: Path, config: ProjectConfig) -> Path:
 
 
 def list_workspace_projects(workspace_root: Path) -> list[str]:
-    """Return sorted project IDs registered under `workspace_root / projects_dir`."""
+    """Return sorted valid project IDs registered under `workspace_root / projects_dir`."""
     ws_cfg = load_workspace_config(workspace_root)
     projects_root = workspace_root / ws_cfg.projects_dir
     if not projects_root.is_dir():
@@ -1236,6 +1639,7 @@ def list_workspace_projects(workspace_root: Path) -> list[str]:
         if (
             entry.is_dir()
             and not entry.name.startswith(".")
+            and PROJECT_ID_PATTERN.match(entry.name)
             and project_config_path(entry).is_file()
         ):
             found.append(entry.name)
@@ -1291,63 +1695,25 @@ def read_default_workspace_hint(
     return None
 
 
-def _read_origin_from_git_config(start_path: Path) -> str | None:
-    current = start_path.resolve()
-    if current.is_file():
-        current = current.parent
-    for candidate in (current, *current.parents):
-        git_entry = candidate / ".git"
-        git_cfg: Path | None = None
-        if git_entry.is_dir():
-            git_cfg = git_entry / "config"
-        elif git_entry.is_file():
-            text = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
-            if text.startswith("gitdir:"):
-                gitdir = Path(text.split(":", 1)[1].strip())
-                if not gitdir.is_absolute():
-                    gitdir = (candidate / gitdir).resolve()
-                # Worktree gitdir points to .git/worktrees/<name>; common dir has config
-                commondir_file = gitdir / "commondir"
-                if commondir_file.is_file():
-                    common = Path(commondir_file.read_text(encoding="utf-8").strip())
-                    if not common.is_absolute():
-                        common = (gitdir / common).resolve()
-                    git_cfg = common / "config"
-                else:
-                    git_cfg = gitdir / "config"
-        if git_cfg is not None and git_cfg.is_file():
-            in_origin = False
-            for raw_line in git_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = raw_line.strip()
-                if line.startswith("[") and line.endswith("]"):
-                    in_origin = line.lower() == '[remote "origin"]'
-                    continue
-                if in_origin and line.lower().startswith("url"):
-                    _, _, value = line.partition("=")
-                    url = value.strip()
-                    if url:
-                        return url
-            return None
-    return None
-
-
 def detect_git_origin_url(start_path: Path) -> str | None:
     """Return `origin` remote URL for the Git repo containing `start_path`, or None."""
-    # Try parsing .git/config directly first (zero subprocess overhead & sandbox-safe)
-    from_file = _read_origin_from_git_config(start_path)
-    if from_file:
-        return from_file
-
     git_bin = shutil.which("git")
     if not git_bin:
         return None
-    cwd = start_path.resolve()
+    cwd = start_path.expanduser().resolve()
     if cwd.is_file():
         cwd = cwd.parent
     if not cwd.is_dir():
         return None
     proc = subprocess.run(
-        [git_bin, "-c", "core.hooksPath=/dev/null", "remote", "get-url", "origin"],
+        [
+            git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "config",
+            "--get",
+            "remote.origin.url",
+        ],
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -1372,7 +1738,10 @@ def _infer_project_from_subdir(
     if not rel.parts:
         return None
     candidate = rel.parts[0]
-    if project_config_path(projects_root / candidate).is_file():
+    if (
+        PROJECT_ID_PATTERN.match(candidate)
+        and project_config_path(projects_root / candidate).is_file()
+    ):
         return candidate
     return None
 
@@ -1411,7 +1780,13 @@ def load_workspace_project_context(
 ) -> WorkspaceContext:
     """Resolve merged config and runtime paths for `project_id` inside `workspace_root`."""
     ws_root = workspace_root.resolve()
-    ws_cfg = load_workspace_config(ws_root)
+    ws_path = workspace_config_path(ws_root)
+    raw_ws = _read_yaml_mapping(ws_path, required=True)
+    try:
+        ws_cfg = WorkspaceConfig.model_validate(raw_ws)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid workspace configuration in {ws_path}: {exc}") from exc
+
     clean_id = validate_project_id(project_id)
     proj_dir = project_dir_path(ws_root, ws_cfg, clean_id)
     proj_cfg_file = project_config_path(proj_dir)
@@ -1420,56 +1795,32 @@ def load_workspace_project_context(
         hint = f" Available projects: {', '.join(available)}." if available else ""
         raise ConfigError(f"Project {clean_id!r} not found at {proj_cfg_file}.{hint}")
 
-    # Layer 1: workspace shared defaults
-    merged: dict[str, Any] = {
-        key: value
-        for key, value in ws_cfg.model_dump(mode="python").items()
-        if key in _SHARED_WORKSPACE_FIELDS
-    }
+    # Layer 1: raw workspace.yaml shared defaults
+    merged: dict[str, Any] = _extract_workspace_defaults_dict(raw_ws, source=str(ws_path))
     merged["project_name"] = clean_id
 
     # Layer 2: per-project config.yaml
     proj_raw = _read_yaml_mapping(proj_cfg_file, required=True)
-    for key, val in proj_raw.items():
-        if key == "host_auth":
-            merged[key] = _merge_host_auth(merged.get(key), val)
-        elif key == "review_policy":
-            merged[key] = _merge_review_policy(merged.get(key), val)
-        elif key == "orca":
-            merged[key] = _merge_orca_config(merged.get(key), val)
-        else:
-            merged[key] = val
+    merged = deep_merge_config_dicts(merged, proj_raw, source=str(proj_cfg_file))
     repo_path_anchor = proj_dir
 
-    # Layer 3: optional gitignored .forgecruise/local.yaml
+    # Layer 3: optional gitignored .forgecruise/local.yaml (global -> project[case-insensitive])
     if apply_overrides:
         local_cfg = load_local_overrides(ws_root)
-        for global_key in _LOCAL_GLOBAL_OVERRIDE_FIELDS:
-            val = getattr(local_cfg, global_key)
-            if val is not None:
-                if global_key == "host_auth":
-                    merged[global_key] = _merge_host_auth(merged.get(global_key), val)
-                elif global_key == "review_policy":
-                    merged[global_key] = _merge_review_policy(merged.get(global_key), val)
-                elif global_key == "orca":
-                    merged[global_key] = _merge_orca_config(merged.get(global_key), val)
-                else:
-                    merged[global_key] = val
-        proj_local = local_cfg.projects.get(clean_id)
-        if proj_local is not None:
-            for field_name in _LOCAL_PROJECT_OVERRIDE_FIELDS:
-                val = getattr(proj_local, field_name)
-                if val is not None:
-                    if field_name == "host_auth":
-                        merged[field_name] = _merge_host_auth(merged.get(field_name), val)
-                    elif field_name == "review_policy":
-                        merged[field_name] = _merge_review_policy(merged.get(field_name), val)
-                    elif field_name == "orca":
-                        merged[field_name] = _merge_orca_config(merged.get(field_name), val)
-                    else:
-                        merged[field_name] = val
-                    if field_name == "repo_path":
-                        repo_path_anchor = ws_root
+        local_path_str = str(local_overrides_path(ws_root))
+        if local_cfg.overrides:
+            merged = deep_merge_config_dicts(merged, local_cfg.overrides, source=local_path_str)
+            if "repo_path" in local_cfg.overrides and local_cfg.overrides["repo_path"] is not None:
+                repo_path_anchor = ws_root
+        proj_local = local_cfg.project_override(clean_id)
+        if proj_local:
+            merged = deep_merge_config_dicts(
+                merged,
+                proj_local,
+                source=f"{local_path_str} (projects.{clean_id})",
+            )
+            if "repo_path" in proj_local and proj_local["repo_path"] is not None:
+                repo_path_anchor = ws_root
 
     try:
         effective = ProjectConfig.model_validate(merged)
@@ -1523,6 +1874,41 @@ def load_workspace_project_context(
     )
 
 
+def _build_single_repo_context(
+    single_root: Path,
+    *,
+    repo_override: Path | None,
+    apply_overrides: bool,
+    source_env: Mapping[str, str],
+) -> WorkspaceContext:
+    cfg = load_config(single_root, apply_overrides=apply_overrides, env=source_env)
+    specs_root = specs_root_path(single_root, cfg)
+    s_dir = state_dir_path(single_root)
+    target_repo = repo_override.expanduser().resolve() if repo_override else single_root
+    if not repo_override:
+        env_repo = source_env.get(ENV_REPO_PATH, "").strip() if apply_overrides else ""
+        if env_repo:
+            target_repo = Path(env_repo).expanduser().resolve()
+        elif cfg.repo_path:
+            target_repo = _resolve_path_entry(cfg.repo_path, anchor=single_root)
+    return WorkspaceContext(
+        mode=WorkspaceMode.SINGLE_REPO,
+        workspace_root=single_root,
+        control_root=single_root,
+        project_id=None,
+        config=cfg,
+        workspace_config=None,
+        specs_root=specs_root,
+        lessons_dir=specs_root / "lessons",
+        state_dir=s_dir,
+        runtime_db=runtime_db_path(single_root),
+        worktrees_dir=worktrees_dir_path(single_root),
+        managed_repo_dir=None,
+        target_repo=target_repo,
+        is_managed_checkout=False,
+    )
+
+
 def resolve_workspace(
     path: Path = Path("."),
     *,
@@ -1537,8 +1923,25 @@ def resolve_workspace(
     source_env = os.environ if env is None else env
     start = path.expanduser().resolve()
 
-    # 1. Check multi-project workspace at/above `start`
+    # 1. Discover nearest multi-project workspace.yaml vs single-repo config.yaml
     ws_root = find_workspace_root(start)
+    single_root = find_single_repo_root(start)
+
+    # Prefer whichever root is strictly closer (deeper) to `start`; ties prefer workspace.yaml
+    prefer_single = (
+        single_root is not None
+        and (ws_root is None or len(single_root.parts) > len(ws_root.parts))
+        and not (project and project.strip() and ws_root is not None)
+    )
+
+    if prefer_single and single_root is not None:
+        return _build_single_repo_context(
+            single_root,
+            repo_override=repo_override,
+            apply_overrides=apply_overrides,
+            source_env=source_env,
+        )
+
     if ws_root is not None:
         ws_cfg = load_workspace_config(ws_root)
         selected = (
@@ -1563,37 +1966,15 @@ def resolve_workspace(
             env=source_env,
         )
 
-    # 2. Check standalone single-repo mode at/above `start`
-    single_root = find_single_repo_root(start)
     if single_root is not None:
-        cfg = load_config(single_root, apply_overrides=apply_overrides, env=source_env)
-        specs_root = specs_root_path(single_root, cfg)
-        s_dir = state_dir_path(single_root)
-        target_repo = repo_override.expanduser().resolve() if repo_override else single_root
-        if not repo_override and apply_overrides:
-            env_repo = source_env.get(ENV_REPO_PATH, "").strip()
-            if env_repo:
-                target_repo = Path(env_repo).expanduser().resolve()
-            elif cfg.repo_path:
-                target_repo = _resolve_path_entry(cfg.repo_path, anchor=single_root)
-        return WorkspaceContext(
-            mode=WorkspaceMode.SINGLE_REPO,
-            workspace_root=single_root,
-            control_root=single_root,
-            project_id=None,
-            config=cfg,
-            workspace_config=None,
-            specs_root=specs_root,
-            lessons_dir=specs_root / "lessons",
-            state_dir=s_dir,
-            runtime_db=runtime_db_path(single_root),
-            worktrees_dir=worktrees_dir_path(single_root),
-            managed_repo_dir=None,
-            target_repo=target_repo,
-            is_managed_checkout=False,
+        return _build_single_repo_context(
+            single_root,
+            repo_override=repo_override,
+            apply_overrides=apply_overrides,
+            source_env=source_env,
         )
 
-    # 3. Fallback to machine-local default workspace hint (ONLY when --path was NOT explicit)
+    # 2. Fallback to machine-local default workspace hint (ONLY when --path was NOT explicit)
     if not explicit_path:
         hint_ws = read_default_workspace_hint(env=source_env, user_file=user_workspace_file)
         if hint_ws is not None and workspace_config_path(hint_ws).is_file():
