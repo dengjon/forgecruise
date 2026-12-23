@@ -3724,15 +3724,21 @@ class WorkflowEngine:
                 )
 
             # Advance BOTH base_sha and prev_head_sha so sibling edits never pollute
-            # path boundary checks or Round >= 1 frozen-delta review
+            # path boundary checks or Round >= 1 frozen-delta review.
+            # Keep persisted `run.head_sha` aligned with the live PR / origin ref until
+            # `ensure_pull_request` pushes the Auto-Fix commit so pausing at NEEDS_HUMAN
+            # never triggers a false `live_sha != latest.head_sha` auto-resume loop.
             base_sha = new_base_sha
             head_sha = new_head_sha
             prev_head_sha = new_head_sha
+            tracked_head_sha = (
+                self._resolve_live_pr_head_sha(branch_name, refreshed_pr) or run.head_sha
+            )
             run = self.store.update_run(
                 run.model_copy(
                     update={
                         "base_sha": base_sha,
-                        "head_sha": head_sha,
+                        "head_sha": tracked_head_sha,
                     }
                 )
             )

@@ -7,11 +7,11 @@ import errno
 import fcntl
 import json
 import os
+import selectors
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
-from concurrent.futures import wait as wait_futures
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -155,6 +155,89 @@ class _InFlightEntry:
     future: Future[RunRecord | None]
 
 
+class _CooperativeStopEvent(threading.Event):
+    """`threading.Event` view whose `is_set()` reflects a lock-free stop predicate."""
+
+    def __init__(self, predicate: Callable[[], bool]) -> None:
+        super().__init__()
+        self._predicate = predicate
+
+    def is_set(self) -> bool:
+        return self._predicate() or super().is_set()
+
+
+class _WakeupPipe:
+    """Async-signal-safe and thread-safe wakeup notification backed by a non-blocking pipe."""
+
+    def __init__(self) -> None:
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        self._r_fd: int | None = r_fd
+        self._w_fd: int | None = w_fd
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(r_fd, selectors.EVENT_READ)
+        self._close_lock = threading.Lock()
+
+    def notify_from_signal(self) -> None:
+        """Wake the scheduler loop without acquiring any lock (async-signal-safe)."""
+        fd = self._w_fd
+        if fd is None:
+            return
+        with contextlib.suppress(OSError):
+            os.write(fd, b"\x01")
+
+    def notify_from_thread(self) -> None:
+        """Wake the scheduler loop safely from a background worker thread."""
+        with self._close_lock:
+            fd = self._w_fd
+            if fd is None:
+                return
+            with contextlib.suppress(OSError):
+                os.write(fd, b"\x01")
+
+    def drain(self) -> None:
+        """Consume all pending wakeup bytes on the scheduler thread."""
+        fd = self._r_fd
+        if fd is None:
+            return
+        while True:
+            try:
+                chunk = os.read(fd, 1024)
+                if not chunk:
+                    break
+            except OSError:
+                break
+
+    def wait(self, timeout: float) -> bool:
+        """Block up to `timeout` seconds until notified or timed out."""
+        if self._r_fd is None:
+            return False
+        try:
+            return bool(self._selector.select(timeout=max(0.0, timeout)))
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        """Close the selector and pipe endpoints safely with respect to worker threads."""
+        with self._close_lock:
+            r_fd = self._r_fd
+            w_fd = self._w_fd
+            self._r_fd = None
+            self._w_fd = None
+            with contextlib.suppress(Exception):
+                if r_fd is not None:
+                    self._selector.unregister(r_fd)
+            with contextlib.suppress(Exception):
+                self._selector.close()
+            if w_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(w_fd)
+            if r_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(r_fd)
+
+
 class ConcurrentScheduler:
     """Event-driven persistent-pool scheduler eliminating head-of-line barrier blocking."""
 
@@ -181,11 +264,14 @@ class ConcurrentScheduler:
         self._on_error = on_error
         self._on_draining = on_draining
 
-        self._wakeup = threading.Event()
+        self._stop_requested = False
+        self._force_stop_requested = False
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._force_stop_event = (
             force_stop_event if force_stop_event is not None else threading.Event()
         )
+        self._worker_stop_event = _CooperativeStopEvent(self._is_stop_requested)
+        self._wakeup_pipe: _WakeupPipe | None = None
         self._in_flight: dict[str, _InFlightEntry] = {}
         self._last_fetch_monotonic: float | None = None
         self._last_deferred: dict[str, str] = {}
@@ -197,12 +283,27 @@ class ConcurrentScheduler:
         """Return copies of all `RunRecord` results produced during the latest run."""
         return list(self._completed_runs)
 
-    def request_stop(self, force: bool = False) -> None:
-        """Signal graceful (or forced) shutdown without acquiring any user-level locks."""
-        self._stop_event.set()
-        if force:
+    def _is_stop_requested(self) -> bool:
+        return self._stop_requested or self._stop_event.is_set()
+
+    def _is_force_stop_requested(self) -> bool:
+        return self._force_stop_requested or self._force_stop_event.is_set()
+
+    def _sync_stop_events(self) -> None:
+        """Propagate lock-free signal flags to `threading.Event`s outside signal handlers."""
+        if self._stop_requested and not self._stop_event.is_set():
+            self._stop_event.set()
+        if self._force_stop_requested and not self._force_stop_event.is_set():
             self._force_stop_event.set()
-        self._wakeup.set()
+
+    def request_stop(self, force: bool = False) -> None:
+        """Signal graceful (or forced) shutdown using async-signal-safe primitives only."""
+        self._stop_requested = True
+        if force:
+            self._force_stop_requested = True
+        pipe = self._wakeup_pipe
+        if pipe is not None:
+            pipe.notify_from_signal()
 
     def _record_completed_run(self, run: RunRecord) -> None:
         self._executed_runs += 1
@@ -270,7 +371,7 @@ class ConcurrentScheduler:
                 spec,
                 run,
                 active_lessons,
-                stop_event=self._stop_event,
+                stop_event=self._worker_stop_event,
                 worker_role=self._worker_role,
             )
         except ClaimConflictError:
@@ -332,7 +433,8 @@ class ConcurrentScheduler:
                 self._record_completed_run(finished)
         return len(completed_ids)
 
-    def _drain_gracefully(self, executor: ThreadPoolExecutor) -> int:
+    def _drain_gracefully(self, executor: ThreadPoolExecutor, wakeup_pipe: _WakeupPipe) -> int:
+        self._sync_stop_events()
         self._reap_completed()
         if self._in_flight:
             grace_sec = max(0.0, float(self.engine.config.shutdown_grace_sec))
@@ -340,17 +442,15 @@ class ConcurrentScheduler:
                 with contextlib.suppress(Exception):
                     self._on_draining(len(self._in_flight), grace_sec)
             deadline = time.monotonic() + grace_sec
-            while self._in_flight and not self._force_stop_event.is_set():
+            while self._in_flight and not self._is_force_stop_requested():
+                wakeup_pipe.drain()
+                self._reap_completed()
+                if not self._in_flight or self._is_force_stop_requested():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                pending_futures = [entry.future for entry in self._in_flight.values()]
-                wait_futures(
-                    pending_futures,
-                    timeout=min(0.25, remaining),
-                    return_when=FIRST_COMPLETED,
-                )
-                self._reap_completed()
+                wakeup_pipe.wait(timeout=min(0.25, remaining))
 
         self._reap_completed()
         interrupted = len(self._in_flight)
@@ -378,14 +478,19 @@ class ConcurrentScheduler:
             max_workers=max_workers,
             thread_name_prefix="fc-worker",
         )
+        wakeup_pipe = _WakeupPipe()
+        self._wakeup_pipe = wakeup_pipe
         cycles = 0
         interrupted = 0
 
+        def _notify_worker_done(_fut: Future[RunRecord | None]) -> None:
+            wakeup_pipe.notify_from_thread()
+
         try:
-            while not self._stop_event.is_set():
-                # Clear wakeup BEFORE reaping and dispatching so no done-callback wakeup is lost
-                self._wakeup.clear()
-                if self._stop_event.is_set():
+            while not self._is_stop_requested():
+                # Drain wakeup pipe before reaping/dispatching so no callback wakeup is lost
+                wakeup_pipe.drain()
+                if self._is_stop_requested():
                     break
 
                 self._reap_completed()
@@ -403,7 +508,7 @@ class ConcurrentScheduler:
                         self._record_completed_run(run)
 
                     free_slots = max(0, max_workers - len(self._in_flight))
-                    if free_slots > 0 and not self._stop_event.is_set():
+                    if free_slots > 0 and not self._is_stop_requested():
                         in_flight_specs = [entry.spec for entry in self._in_flight.values()]
                         selected, deferred = self.engine.select_dispatchable_specs(
                             max_slots=free_slots,
@@ -416,7 +521,7 @@ class ConcurrentScheduler:
                         if selected:
                             envelopes = self.engine._read_handoff_envelopes(pull_first=False)
                             for candidate in selected:
-                                if candidate.id in self._in_flight or self._stop_event.is_set():
+                                if candidate.id in self._in_flight or self._is_stop_requested():
                                     continue
                                 claim_stage = self.engine._resolve_claim_stage(
                                     candidate,
@@ -441,7 +546,7 @@ class ConcurrentScheduler:
                                     run=run_record,
                                     future=fut,
                                 )
-                                fut.add_done_callback(lambda _f: self._wakeup.set())
+                                fut.add_done_callback(_notify_worker_done)
                                 dispatched_count += 1
                 except Exception as exc:
                     if drain:
@@ -451,14 +556,19 @@ class ConcurrentScheduler:
                 cycles += 1
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                if self._stop_event.is_set():
+                if self._is_stop_requested():
                     break
                 if drain and not self._in_flight and dispatched_count == 0 and not approved_runs:
                     break
 
-                self._wakeup.wait(timeout=self.interval)
+                wakeup_pipe.wait(timeout=self.interval)
         finally:
-            interrupted = self._drain_gracefully(executor)
+            try:
+                interrupted = self._drain_gracefully(executor, wakeup_pipe)
+            finally:
+                self._wakeup_pipe = None
+                wakeup_pipe.close()
+                self._sync_stop_events()
 
         return SchedulerSummary(
             cycles=cycles,

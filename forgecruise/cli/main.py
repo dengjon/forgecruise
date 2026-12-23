@@ -2825,23 +2825,20 @@ def cmd_run_once(
                 engine.sync_control_plane()
             recovered = engine.reconcile_interrupted_runs()
             if drain and spec is None:
-                stop_event = threading.Event()
-                force_stop_event = threading.Event()
                 scheduler = ConcurrentScheduler(
                     engine,
                     interval=0.5,
                     worker_role=resolved_role,
                     owner_filter=resolved_owner,
-                    stop_event=stop_event,
-                    force_stop_event=force_stop_event,
                 )
+                drain_stop_requested = False
 
                 def _handle_drain_stop(_signum: int, _frame: Any) -> None:
-                    if not stop_event.is_set():
-                        stop_event.set()
+                    nonlocal drain_stop_requested
+                    if not drain_stop_requested:
+                        drain_stop_requested = True
                         scheduler.request_stop(force=False)
                     else:
-                        force_stop_event.set()
                         scheduler.request_stop(force=True)
 
                 is_main = threading.current_thread() is threading.main_thread()
@@ -3040,17 +3037,18 @@ def cmd_run_daemon(
     lock_path = ctx.state_dir / "orchestrator.lock"
 
     console_lock = threading.Lock()
-    stop_event = threading.Event()
-    force_stop_event = threading.Event()
+    stop_requested = False
+    force_stop_requested = False
     scheduler_ref: list[ConcurrentScheduler] = []
 
     def _handle_stop(_signum: int, _frame: Any) -> None:
-        if not stop_event.is_set():
-            stop_event.set()
+        nonlocal stop_requested, force_stop_requested
+        if not stop_requested:
+            stop_requested = True
             if scheduler_ref:
                 scheduler_ref[0].request_stop(force=False)
         else:
-            force_stop_event.set()
+            force_stop_requested = True
             if scheduler_ref:
                 scheduler_ref[0].request_stop(force=True)
 
@@ -3087,7 +3085,7 @@ def cmd_run_daemon(
                                 sys.stderr.flush()
 
                     def _on_draining(in_flight_count: int, grace_sec: float) -> None:
-                        if not json_mode and stop_event.is_set():
+                        if not json_mode and stop_requested:
                             with console_lock:
                                 console.print(
                                     f"[yellow]Graceful shutdown:[/yellow] waiting up to "
@@ -3146,10 +3144,10 @@ def cmd_run_daemon(
                         on_run_complete=_on_run_complete,
                         on_error=_on_error,
                         on_draining=_on_draining,
-                        stop_event=stop_event,
-                        force_stop_event=force_stop_event,
                     )
                     scheduler_ref.append(scheduler)
+                    if stop_requested:
+                        scheduler.request_stop(force=force_stop_requested)
                     summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
             finally:
                 if is_main:
