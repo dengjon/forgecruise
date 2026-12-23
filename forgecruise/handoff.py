@@ -48,7 +48,6 @@ _HANDOFF_GIT_EXTRA_ENV_KEYS: frozenset[str] = frozenset(
         "ALL_PROXY",
         "GH_CONFIG_DIR",
         "GIT_ASKPASS",
-        "GIT_CONFIG_COUNT",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_NOSYSTEM",
         "GIT_SSH",
@@ -180,6 +179,21 @@ def _git_subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, st
         "LANG": "C.UTF-8",
     }
     extra_allow = set(_HANDOFF_GIT_EXTRA_ENV_KEYS) | set(merged_extra)
+    source_env = os.environ if not extra_env else {**os.environ, **extra_env}
+    raw_config_count = source_env.get("GIT_CONFIG_COUNT")
+    if raw_config_count is not None:
+        try:
+            config_count = int(raw_config_count.strip())
+        except ValueError:
+            config_count = -1
+        if 0 <= config_count <= 1024 and all(
+            f"GIT_CONFIG_KEY_{idx}" in source_env and f"GIT_CONFIG_VALUE_{idx}" in source_env
+            for idx in range(config_count)
+        ):
+            extra_allow.add("GIT_CONFIG_COUNT")
+            for idx in range(config_count):
+                extra_allow.add(f"GIT_CONFIG_KEY_{idx}")
+                extra_allow.add(f"GIT_CONFIG_VALUE_{idx}")
     if extra_env:
         merged_extra.update(extra_env)
         extra_allow |= set(extra_env)
@@ -298,7 +312,14 @@ def _can_publish_over(
 ) -> bool:
     """Strict ownership-enforcing publish predicate without unsafe same-host overwrite."""
     if existing is None:
-        return True
+        if concurrent_change:
+            return False
+        return not (
+            expected_owner is not None
+            or expected_spec_sha is not None
+            or expected_stage is not None
+            or expected_state is not None
+        )
     if existing.state == HandoffState.MERGED and incoming.state != HandoffState.MERGED:
         return False
     if expected_owner is not None and existing.owner != expected_owner:
@@ -319,25 +340,22 @@ def _can_publish_over(
     # Same executor_host: enforce strict ownership & forward-progress invariants (no blind clobber)
     if concurrent_change:
         return False
-    if existing.state in _ACTIVE_CLAIM_STATES:
-        if existing.owner != incoming.owner:
-            return False
-        if existing.spec_sha and incoming.spec_sha and existing.spec_sha != incoming.spec_sha:
-            return False
-        if (
-            incoming_execution_id is not None
-            and existing_execution_id is not None
-            and existing_execution_id != incoming_execution_id
-        ):
-            return False
-        if _STAGE_ORDER[incoming.stage] < _STAGE_ORDER[existing.stage]:
-            return False
-        if (
-            existing.state == HandoffState.READY_FOR_CONVERGE
-            and incoming.stage == HandoffStage.DISPATCH
-        ):
-            return False
-    return True
+    if existing.owner != incoming.owner:
+        return False
+    if existing.spec_sha and incoming.spec_sha and existing.spec_sha != incoming.spec_sha:
+        return False
+    if (
+        incoming_execution_id is not None
+        and existing_execution_id is not None
+        and existing_execution_id != incoming_execution_id
+    ):
+        return False
+    if _STAGE_ORDER[incoming.stage] < _STAGE_ORDER[existing.stage]:
+        return False
+    return not (
+        existing.state == HandoffState.READY_FOR_CONVERGE
+        and incoming.stage == HandoffStage.DISPATCH
+    )
 
 
 def _render_envelope_json(envelope: HandoffEnvelope) -> str:

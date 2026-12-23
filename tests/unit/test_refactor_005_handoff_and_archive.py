@@ -19,6 +19,7 @@ from forgecruise.handoff import (
     ControlPlaneSyncer,
     GitStateChannel,
     HandoffError,
+    _git_subprocess_env,
     handoff_lock_path,
     handoff_worktree_path,
 )
@@ -31,7 +32,7 @@ from forgecruise.models import (
     SpecKind,
     compute_spec_sha,
 )
-from forgecruise.runners.mock import MockRunner
+from forgecruise.runners.mock import MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import GitWorktreeSandbox
@@ -489,3 +490,194 @@ def test_ephemeral_remote_archival_preserves_dirty_checkout_and_handles_compensa
         )
         # Past timestamp helper sanity
         _ = timedelta(seconds=1)
+
+
+def test_git_subprocess_env_handles_git_config_count_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valid GIT_CONFIG_COUNT pairs are preserved; incomplete GIT_CONFIG_COUNT is stripped."""
+    _bare, clones = _init_bare_and_clones(tmp_path, ("host-a",))
+    channel = GitStateChannel(clones["host-a"])
+
+    # Complete GIT_CONFIG_COUNT + KEY/VALUE pairs pass through and Git succeeds
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "CI Config User")
+    env_valid = _git_subprocess_env()
+    assert env_valid.get("GIT_CONFIG_COUNT") == "1"
+    assert env_valid.get("GIT_CONFIG_KEY_0") == "user.name"
+    assert env_valid.get("GIT_CONFIG_VALUE_0") == "CI Config User"
+    channel.claim_spec(_env("FIX-201", executor_host="laptop-a"), execution_id="run-201")
+    assert channel.get_envelope("forgecruise", "FIX-201") is not None
+
+    # Incomplete GIT_CONFIG_COUNT (missing KEY/VALUE) must NOT be leaked to break Git with exit 128
+    monkeypatch.delenv("GIT_CONFIG_KEY_0", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_VALUE_0", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    env_incomplete = _git_subprocess_env()
+    assert "GIT_CONFIG_COUNT" not in env_incomplete
+    channel.claim_spec(_env("FIX-202", executor_host="laptop-a"), execution_id="run-202")
+    assert channel.get_envelope("forgecruise", "FIX-202") is not None
+
+
+def test_publish_envelope_cas_when_absent_or_needs_human(tmp_path: Path) -> None:
+    """Verify absent-envelope CAS (expected_* & concurrent delete) and NEEDS_HUMAN ownership."""
+    _bare, clones = _init_bare_and_clones(tmp_path, ("host-a", "host-b"))
+    ch_a = GitStateChannel(clones["host-a"])
+    ch_b = GitStateChannel(clones["host-b"])
+
+    # 1. Explicit expected_* predicates fail when envelope is absent
+    absent_env = _env("FIX-301", executor_host="laptop-a")
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(absent_env, expected_owner="alice")
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(absent_env, expected_spec_sha=absent_env.spec_sha)
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(absent_env, expected_stage=HandoffStage.DISPATCH)
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(absent_env, expected_state=HandoffState.RUNNING)
+    assert ch_a.get_envelope("forgecruise", "FIX-301") is None
+
+    # 2. Concurrent remote deletion during push-conflict retry must NOT resurrect envelope
+    seeded = _env("FIX-302", executor_host="laptop-a", state=HandoffState.RUNNING)
+    ch_a.claim_spec(seeded, execution_id="run-302")
+    assert ch_b.pull() is True
+
+    orig_push = ch_a._push_once
+    injected_delete = False
+
+    def _delete_before_first_push() -> subprocess.CompletedProcess[str]:
+        nonlocal injected_delete
+        if not injected_delete:
+            injected_delete = True
+            assert ch_b.clear_envelope("forgecruise", "FIX-302") is True
+        return orig_push()
+
+    ch_a._push_once = _delete_before_first_push  # type: ignore[method-assign]
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(
+            seeded.model_copy(update={"coding_ms": 42}),
+            execution_id="run-302",
+        )
+    ch_a._push_once = orig_push  # type: ignore[method-assign]
+    assert ch_b.get_envelope("forgecruise", "FIX-302", pull_first=True) is None
+
+    # 3. NEEDS_HUMAN enforces same-host owner, spec_sha, execution_id, and stage monotonicity
+    nh_env = _env(
+        "FIX-303",
+        executor_host="laptop-a",
+        owner="alice",
+        spec_sha="sha-v2",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+    )
+    ch_a.publish_envelope(nh_env, execution_id="run-2")
+
+    # Stale execution_id rejected
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(
+            nh_env.model_copy(update={"reason": "stale-run"}),
+            execution_id="run-1",
+        )
+    # Stale spec_sha rejected
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(
+            nh_env.model_copy(update={"spec_sha": "sha-v1", "reason": "stale-sha"}),
+            execution_id="run-2",
+        )
+    # Different owner rejected
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(
+            nh_env.model_copy(update={"owner": "bob", "reason": "other-owner"}),
+            execution_id="run-2",
+        )
+    # Stage regression (DISPATCH < CONVERGE) rejected
+    with pytest.raises(ClaimConflictError):
+        ch_a.publish_envelope(
+            nh_env.model_copy(update={"stage": HandoffStage.DISPATCH, "reason": "regressed"}),
+            execution_id="run-2",
+        )
+
+    # Legitimate retry via claim_spec over NEEDS_HUMAN still succeeds
+    reclaimed = ch_a.claim_spec(
+        nh_env.model_copy(update={"state": HandoffState.RUNNING}),
+        allow_same_host_reclaim=True,
+        execution_id="run-3",
+    )
+    assert reclaimed.state == HandoffState.RUNNING
+
+    # Legitimate manual `pr handoff` (execution_id=None, HANDOFF >= DISPATCH) over NEEDS_HUMAN
+    disp_nh = _env(
+        "FIX-304",
+        executor_host="laptop-a",
+        owner="alice",
+        spec_sha="sha-304",
+        stage=HandoffStage.DISPATCH,
+        state=HandoffState.NEEDS_HUMAN,
+    )
+    ch_a.publish_envelope(disp_nh, execution_id="run-304")
+    manual_handoff = ch_a.publish_envelope(
+        disp_nh.model_copy(
+            update={
+                "stage": HandoffStage.HANDOFF,
+                "state": HandoffState.READY_FOR_CONVERGE,
+            }
+        )
+    )
+    assert manual_handoff.state == HandoffState.READY_FOR_CONVERGE
+
+
+def test_run_full_stage_distinct_profiles_publishes_needs_human_under_cas(
+    tmp_path: Path,
+) -> None:
+    """`run_full_stage` with distinct dispatch/converge profiles keeps stage monotonic on pause."""
+    _bare, clones = _init_bare_and_clones(tmp_path, ("full-host",))
+    repo = clones["full-host"]
+    (repo / "app").mkdir(exist_ok=True)
+    (repo / "app" / "x.py").write_text("X = 0\n", encoding="utf-8")
+    _git(repo, "add", "app/x.py")
+    _git(repo, "commit", "-m", "chore: seed app")
+    _git(repo, "push", "origin", "main")
+
+    cfg = ProjectConfig(
+        project_name="full-proj",
+        default_branch="main",
+        handoff_mode="git_state",
+        worker_role=WorkerRole.ALL,
+        host_id="full-host",
+        dispatch_verify_cmd="false",
+        converge_verify_cmd="true",
+        max_dispatch_autofix_rounds=0,
+        max_autofix_rounds=0,
+    )
+    save_config(repo, cfg)
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="distinct-profiles-pause",
+        target_branch="main",
+        allowed_paths=["app/x.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    channel = GitStateChannel(repo, single_repo=True)
+    with RuntimeStore(runtime_db_path(repo)) as rstore:
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=rstore,
+            sandbox=GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths),
+            runner=MockRunner({spec.id: MockScenario(initial_files={"app/x.py": "X = 1\n"})}),
+            host=LocalGitAdapter(repo, rstore),
+            handoff_channel=channel,
+            control_plane_syncer=ControlPlaneSyncer(repo, specs_root=repo / "specs"),
+        )
+        runs = engine.tick()
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.NEEDS_HUMAN
+        env = channel.get_envelope(None, spec.id, pull_first=True)
+        assert env is not None
+        assert env.state == HandoffState.NEEDS_HUMAN
+        assert env.stage == HandoffStage.CONVERGE

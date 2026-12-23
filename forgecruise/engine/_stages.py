@@ -254,7 +254,7 @@ def run_full_stage(
     else:
         dispatch_cfg = ConvergenceConfig(
             stage="dispatch",
-            handoff_stage=HandoffStage.DISPATCH,
+            handoff_stage=HandoffStage.CONVERGE,
             max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
             verify_cmd=d_cmd,
             coding_runner=runtime.runner,

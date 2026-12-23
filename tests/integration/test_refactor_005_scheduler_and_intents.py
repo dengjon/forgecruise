@@ -621,3 +621,406 @@ def test_workspace_daemon_inspect_surfaces_project_errors(
     assert "good" not in errors
     assert daemon.last_inspect_errors == errors
     assert isinstance(ScheduledProject(project_id="good", engine=None), ScheduledProject)  # type: ignore[arg-type]
+
+
+def test_abort_intent_finalized_when_arriving_during_in_flight_approve_pr(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """ABORT arriving during approve_pr finalizes cleanly (APPLIED on cancel, FAILED on merge)."""
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 2,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+        }
+    )
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/a.py": "A = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/b.py": "B = 1\n"}),
+        }
+    )
+    engine, spec_store = _build_engine(temp_repo, runtime_store, runner=runner, config=cfg)
+
+    spec_cancel = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="approve-cancel", target_branch="main", allowed_paths=["app/a.py"]
+    )
+    spec_merge = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="approve-merge", target_branch="main", allowed_paths=["app/b.py"]
+    )
+    spec_store.mark_ready(spec_cancel.id)
+    spec_store.mark_ready(spec_merge.id)
+
+    # Advance both specs to AWAITING_PR_APPROVAL
+    runs = engine.tick()
+    assert len(runs) == 2
+    assert all(r.phase == RunPhase.NEEDS_HUMAN for r in runs)
+
+    # Sub-case A: approve_pr stops on abort_event without merging -> ABORT intent becomes APPLIED
+    cancel_entered = threading.Event()
+    orig_approve = engine.approve_pr
+
+    def _cancellable_approve(
+        spec_id: str,
+        *,
+        approver: str = "engineer",
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        if spec_id == spec_cancel.id:
+            cancel_entered.set()
+            assert stop_event is not None
+            assert stop_event.wait(timeout=10.0)
+            raise RuntimeError("approve_pr cancelled by abort")
+        return orig_approve(spec_id, approver=approver, stop_event=stop_event)
+
+    engine.approve_pr = _cancellable_approve  # type: ignore[method-assign]
+    ap_intent_a = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_PR,
+        spec_id=spec_cancel.id,
+        project_id=cfg.project_name,
+        payload={"approver": "alice"},
+    )
+    abort_intent_a_id: list[str] = []
+
+    def _enqueue_abort_a() -> None:
+        assert cancel_entered.wait(timeout=10.0)
+        ab = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.ABORT,
+            spec_id=spec_cancel.id,
+            project_id=cfg.project_name,
+        )
+        abort_intent_a_id.append(ab.id)
+
+    scheduler_a = ConcurrentScheduler(engine, interval=0.05)
+    t_a = threading.Thread(target=_enqueue_abort_a, daemon=True)
+    t_a.start()
+    scheduler_a.run_forever(drain=True)
+    t_a.join(timeout=10.0)
+
+    assert len(abort_intent_a_id) == 1
+    ap_row_a = runtime_store.get_intent(ap_intent_a.id)
+    ab_row_a = runtime_store.get_intent(abort_intent_a_id[0])
+    assert ap_row_a is not None and ap_row_a.status == ControlIntentStatus.FAILED
+    assert ab_row_a is not None and ab_row_a.status == ControlIntentStatus.APPLIED
+    assert spec_store.get_spec(spec_cancel.id).status == SpecStatus.CLOSED
+    assert scheduler_a._pending_aborts == {}
+
+    # Sub-case B: approve_pr completes merge while ABORT is queued -> ABORT intent becomes FAILED
+    merge_entered = threading.Event()
+    merge_proceed = threading.Event()
+
+    def _merging_approve(
+        spec_id: str,
+        *,
+        approver: str = "engineer",
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        if spec_id == spec_merge.id:
+            merge_entered.set()
+            assert merge_proceed.wait(timeout=10.0)
+            return orig_approve(spec_id, approver=approver, stop_event=None)
+        return orig_approve(spec_id, approver=approver, stop_event=stop_event)
+
+    engine.approve_pr = _merging_approve  # type: ignore[method-assign]
+    ap_intent_b = runtime_store.enqueue_intent(
+        kind=ControlIntentKind.APPROVE_PR,
+        spec_id=spec_merge.id,
+        project_id=cfg.project_name,
+        payload={"approver": "alice"},
+    )
+    abort_intent_b_id: list[str] = []
+
+    def _enqueue_abort_b() -> None:
+        assert merge_entered.wait(timeout=10.0)
+        ab = runtime_store.enqueue_intent(
+            kind=ControlIntentKind.ABORT,
+            spec_id=spec_merge.id,
+            project_id=cfg.project_name,
+        )
+        abort_intent_b_id.append(ab.id)
+        # Wait until scheduler picks up ABORT into _pending_aborts before letting merge finish
+        deadline = time.monotonic() + 5.0
+        while not scheduler_b._pending_aborts and time.monotonic() < deadline:
+            time.sleep(0.02)
+        merge_proceed.set()
+
+    scheduler_b = ConcurrentScheduler(engine, interval=0.05)
+    t_b = threading.Thread(target=_enqueue_abort_b, daemon=True)
+    t_b.start()
+    scheduler_b.run_forever(drain=True)
+    t_b.join(timeout=10.0)
+
+    assert len(abort_intent_b_id) == 1
+    ap_row_b = runtime_store.get_intent(ap_intent_b.id)
+    ab_row_b = runtime_store.get_intent(abort_intent_b_id[0])
+    assert ap_row_b is not None and ap_row_b.status == ControlIntentStatus.APPLIED
+    assert ab_row_b is not None and ab_row_b.status == ControlIntentStatus.FAILED
+    assert scheduler_b._pending_aborts == {}
+
+
+def test_drain_teardown_joins_workers_on_callback_error_and_keyboard_interrupt(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Teardown must force-stop & join workers before store.close / lock.release on errors."""
+    # Sub-case A: on_run_complete raises while sibling worker is still running
+    events_a: list[str] = []
+    worker2_started = threading.Event()
+    worker1_release = threading.Event()
+
+    class _TrackedStore(RuntimeStore):
+        def __init__(self, path: Path, sink: list[str]) -> None:
+            super().__init__(path)
+            self._sink = sink
+
+        def close(self) -> None:
+            self._sink.append("store.close")
+            super().close()
+
+    class _TrackedLock(ProcessFileLock):
+        def __init__(self, path: Path, sink: list[str]) -> None:
+            super().__init__(path)
+            self._sink = sink
+
+        def release(self) -> None:
+            self._sink.append("lock.release")
+            super().release()
+
+    class _TwoWorkerRunner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            if request.spec.id == "FIX-001":
+                assert worker1_release.wait(timeout=10.0)
+                return super().run_coding(request, lessons)
+            worker2_started.set()
+            worker1_release.set()
+            try:
+                assert stop_event is not None
+                deadline = time.monotonic() + 10.0
+                while not getattr(stop_event, "immediate", False) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert getattr(stop_event, "immediate", False) is True
+            finally:
+                events_a.append("worker2.exit")
+            raise RuntimeError("worker2 force-stopped")
+
+    _create_branch(temp_repo, "feat/td")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 2,
+            "default_verify_cmd": "true",
+            "protected_branches": ["main"],
+            "shutdown_grace_sec": 5,
+        }
+    )
+    store_a = _TrackedStore(tmp_path / "td_a.db", events_a)
+    lock_a = _TrackedLock(tmp_path / "td_a.lock", events_a).acquire()
+    engine_a, spec_store_a = _build_engine(
+        temp_repo,
+        store_a,
+        runner=_TwoWorkerRunner({"FIX-001": MockScenario(initial_files={"app/t1.py": "T = 1\n"})}),
+        config=cfg,
+    )
+    s1 = spec_store_a.create_spec(
+        kind=SpecKind.FIX, slug="td-fast", target_branch="feat/td", allowed_paths=["app/t1.py"]
+    )
+    s2 = spec_store_a.create_spec(
+        kind=SpecKind.FIX, slug="td-slow", target_branch="feat/td", allowed_paths=["app/t2.py"]
+    )
+    spec_store_a.mark_ready(s1.id)
+    spec_store_a.mark_ready(s2.id)
+
+    def _boom_on_complete(run: RunRecord) -> None:
+        if run.spec_id == s1.id:
+            raise RuntimeError("on_run_complete boom")
+
+    sched_a = ConcurrentScheduler(
+        engine_a,
+        interval=0.05,
+        on_run_complete=_boom_on_complete,
+        managed_stores=[store_a],
+        managed_lock=lock_a,
+    )
+    with pytest.raises(RuntimeError, match="on_run_complete boom"):
+        sched_a.run_forever(max_cycles=1)
+
+    assert "worker2.exit" in events_a
+    assert (
+        events_a.index("worker2.exit")
+        < events_a.index("store.close")
+        < events_a.index("lock.release")
+    )
+    assert lock_a.locked is False
+
+    # Sub-case B: KeyboardInterrupt during teardown wakeup_pipe.wait() still joins worker first
+    from forgecruise.scheduler import _WakeupPipe
+
+    events_b: list[str] = []
+    w_started = threading.Event()
+
+    class _BlockingRunner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            _ = (request, lessons)
+            w_started.set()
+            try:
+                assert stop_event is not None
+                deadline = time.monotonic() + 10.0
+                while not getattr(stop_event, "immediate", False) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert getattr(stop_event, "immediate", False) is True
+            finally:
+                events_b.append("worker.exit")
+            raise RuntimeError("interrupted")
+
+    store_b = _TrackedStore(tmp_path / "td_b.db", events_b)
+    lock_b = _TrackedLock(tmp_path / "td_b.lock", events_b).acquire()
+    engine_b, spec_store_b = _build_engine(temp_repo, store_b, runner=_BlockingRunner(), config=cfg)
+    s3 = spec_store_b.create_spec(
+        kind=SpecKind.FIX, slug="td-kb", target_branch="feat/td", allowed_paths=["app/t3.py"]
+    )
+    spec_store_b.mark_ready(s3.id)
+
+    orig_wait = _WakeupPipe.wait
+    raised_kb = False
+
+    def _interrupt_once(self: _WakeupPipe, timeout: float) -> bool:
+        nonlocal raised_kb
+        if w_started.is_set() and not raised_kb:
+            raised_kb = True
+            raise KeyboardInterrupt("simulated SIGINT during teardown")
+        return orig_wait(self, timeout)
+
+    monkeypatch.setattr(_WakeupPipe, "wait", _interrupt_once)
+    sched_b = ConcurrentScheduler(
+        engine_b,
+        interval=0.05,
+        managed_stores=[store_b],
+        managed_lock=lock_b,
+    )
+    with pytest.raises(KeyboardInterrupt, match="simulated SIGINT"):
+        sched_b.run_forever(max_cycles=1)
+
+    assert "worker.exit" in events_b
+    assert (
+        events_b.index("worker.exit")
+        < events_b.index("store.close")
+        < events_b.index("lock.release")
+    )
+    assert lock_b.locked is False
+
+
+def test_workspace_daemon_run_forever_fetches_managed_target_checkouts_periodically(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`WorkspaceDaemon.run_forever()` must fetch managed target checkouts via RepoManager."""
+    from forgecruise.repos import RepoManager
+
+    bare_target = tmp_path / "remote-target.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_target)], check=True)
+    seed_repo = git_repo_factory(tmp_path / "seed-target")
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "remote", "add", "origin", str(bare_target)],
+        cwd=seed_repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "push", "-u", "origin", "main"],
+        cwd=seed_repo,
+        check=True,
+    )
+
+    ws = tmp_path / "ws"
+    ws_cfg = WorkspaceConfig(runner=RunnerKind.MOCK)
+    save_workspace_config(ws, ws_cfg)
+    proj_dir = project_dir_path(ws, ws_cfg, "managed")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        f"project_name: managed\nrepo_url: {bare_target}\ndefault_branch: main\n",
+        encoding="utf-8",
+    )
+    (proj_dir / "specs" / "active").mkdir(parents=True, exist_ok=True)
+
+    fetch_calls: list[tuple[bool, bool, bool]] = []
+    pushed_new_commit = False
+    new_commit_sha: list[str] = []
+    orig_ensure_ready = RepoManager.ensure_ready
+
+    def _spied_ensure_ready(
+        self: RepoManager,
+        ctx: Any,
+        *,
+        fetch: bool = True,
+        run_setup: bool = False,
+        run_setup_on_clone: bool = True,
+    ) -> Any:
+        nonlocal pushed_new_commit
+        res = orig_ensure_ready(
+            self,
+            ctx,
+            fetch=fetch,
+            run_setup=run_setup,
+            run_setup_on_clone=run_setup_on_clone,
+        )
+        fetch_calls.append((fetch, run_setup, self.repo_locks is not None))
+        if not pushed_new_commit:
+            # After startup clone/fetch completes, push a new commit to bare_target
+            pushed_new_commit = True
+            (seed_repo / "REMOTE_UPDATE.txt").write_text("fresh\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "add", "REMOTE_UPDATE.txt"],
+                cwd=seed_repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "feat: remote update"],
+                cwd=seed_repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "push", "origin", "main"],
+                cwd=seed_repo,
+                check=True,
+            )
+            sha = subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "rev-parse", "HEAD"],
+                cwd=seed_repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            new_commit_sha.append(sha)
+        return res
+
+    monkeypatch.setattr(RepoManager, "ensure_ready", _spied_ensure_ready)
+
+    daemon = WorkspaceDaemon(ws, ensure_repos=True)
+    _summary, skipped, _reason = daemon.run_forever(interval=0.05, max_cycles=3)
+    assert skipped is False
+    # At least startup + 1 periodic fetch occurred
+    assert len(fetch_calls) >= 2
+    assert any(
+        fetch and (not run_setup) and has_locks for fetch, run_setup, has_locks in fetch_calls[1:]
+    )
+
+    # Managed checkout's origin/main MUST have fetched the post-startup commit
+    from forgecruise.config import load_workspace_project_context
+
+    managed_checkout = load_workspace_project_context(ws, "managed").target_repo
+    origin_main_sha = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "rev-parse", "refs/remotes/origin/main"],
+        cwd=managed_checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert new_commit_sha and origin_main_sha == new_commit_sha[0]

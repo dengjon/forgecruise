@@ -599,10 +599,34 @@ class WorkspaceDaemon:
                             with contextlib.suppress(Exception):
                                 on_project_error(proj.project_id, str(exc))
 
+            ctx_by_project_id = {
+                (ctx.project_id or ctx.config.project_name): ctx for ctx in contexts
+            }
+
             def _fetch_all() -> None:
                 self.sync_control_plane(contexts)
                 for proj in scheduled:
-                    if proj.engine.runtime.handoff_enabled():
+                    ctx = ctx_by_project_id.get(proj.project_id)
+                    if self._ensure_repos and ctx is not None and ctx.is_managed_checkout:
+                        try:
+                            token_provider = build_github_token_provider(ctx.config)
+                            RepoManager(
+                                token_provider=token_provider,
+                                host_auth=ctx.config.host_auth,
+                                repo_locks=proj.engine.repo_locks,
+                            ).ensure_ready(ctx, fetch=True, run_setup=False)
+                        except Exception as exc:
+                            err_msg = (
+                                f"Failed fetching managed checkout for {proj.project_id}: {exc}"
+                            )
+                            logger.warning(err_msg)
+                            with contextlib.suppress(Exception):
+                                proj.engine.store.append_event("daemon.error", err_msg)
+                            if on_project_error is not None:
+                                with contextlib.suppress(Exception):
+                                    on_project_error(proj.project_id, err_msg)
+                            continue
+                    elif proj.engine.runtime.handoff_enabled():
                         with contextlib.suppress(Exception):
                             proj.engine._fetch_target_origin()
 

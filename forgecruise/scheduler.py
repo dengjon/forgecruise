@@ -838,9 +838,15 @@ class ConcurrentScheduler:
             entry = self._in_flight.pop(key)
             engine = entry.project.engine
             if entry.kind == "approve_pr":
+                preserve_worktree = False
+                preserve_reason = ""
+                finished: RunRecord | None = None
                 try:
                     finished = entry.future.result()
                 except Exception as exc:
+                    if getattr(exc, "preserve_worktree", False):
+                        preserve_worktree = True
+                        preserve_reason = str(exc)
                     if entry.intent_id is not None and engine.store.complete_intent(
                         entry.intent_id,
                         status=ControlIntentStatus.FAILED,
@@ -854,6 +860,13 @@ class ConcurrentScheduler:
                         run_id=entry.run.id,
                     )
                 else:
+                    if (
+                        finished is not None
+                        and finished.phase == RunPhase.NEEDS_HUMAN
+                        and "cancellation could not be confirmed" in finished.status_reason.lower()
+                    ):
+                        preserve_worktree = True
+                        preserve_reason = finished.status_reason
                     if entry.intent_id is not None:
                         intent_row = engine.store.get_intent(entry.intent_id)
                         if engine.store.complete_intent(
@@ -863,8 +876,14 @@ class ConcurrentScheduler:
                             self._intents_applied += 1
                             if intent_row is not None:
                                 self._remember_dedupe(entry.project.project_id, intent_row)
-                    if finished is not None:
-                        self._record_completed_run(entry.project, finished)
+                if (entry.project.project_id, entry.spec.id) in self._pending_aborts:
+                    self._finalize_pending_aborts(
+                        entry,
+                        preserve_worktree=preserve_worktree,
+                        preserve_reason=preserve_reason,
+                    )
+                if finished is not None:
+                    self._record_completed_run(entry.project, finished)
                 continue
 
             preserve_worktree = False
@@ -1199,55 +1218,81 @@ class ConcurrentScheduler:
         natural_max_cycles: bool,
     ) -> int:
         """Strict teardown: stop/wait -> killpg on force/grace expiry -> join -> reap."""
-        self._reap_completed()
+        interrupted = 0
+        pending_exc: BaseException | None = None
+        try:
+            self._reap_completed()
 
-        if natural_max_cycles and self._in_flight and not self._is_stop_requested():
-            # Clean 1-cycle / max_cycles exit: let workers dispatched in the final cycle finish
-            # naturally while renewing leases and draining any abort intents, unless stop arrives.
-            while self._in_flight and not self._is_stop_requested():
-                wakeup_pipe.drain()
-                self._reap_completed()
-                if not self._in_flight or self._is_stop_requested():
-                    break
-                self._renew_in_flight_leases()
-                self._drain_control_intents(
-                    executor,
-                    lambda _fut: wakeup_pipe.notify_from_thread(),
-                )
-                wakeup_pipe.wait(timeout=0.05)
+            if natural_max_cycles and self._in_flight and not self._is_stop_requested():
+                # Clean 1-cycle / max_cycles exit: let workers finish naturally while renewing
+                # leases and draining any abort intents, unless a stop signal arrives.
+                while self._in_flight and not self._is_stop_requested():
+                    wakeup_pipe.drain()
+                    self._reap_completed()
+                    if not self._in_flight or self._is_stop_requested():
+                        break
+                    self._renew_in_flight_leases()
+                    self._drain_control_intents(
+                        executor,
+                        lambda _fut: wakeup_pipe.notify_from_thread(),
+                    )
+                    wakeup_pipe.wait(timeout=0.05)
 
-        # Signal graceful stop so no new rounds/continuations start
-        self._stop_requested = True
-        self._sync_stop_events()
-        self._reap_completed()
+            # Signal graceful stop so no new rounds/continuations start
+            self._stop_requested = True
+            self._sync_stop_events()
+            self._reap_completed()
 
-        if self._in_flight:
-            grace_sec = self._shutdown_grace_sec()
-            if self._on_draining is not None:
-                with contextlib.suppress(Exception):
-                    self._on_draining(len(self._in_flight), grace_sec)
-            deadline = time.monotonic() + grace_sec
-            while self._in_flight and not self._is_force_stop_requested():
-                wakeup_pipe.drain()
-                self._reap_completed()
-                if not self._in_flight or self._is_force_stop_requested():
-                    break
-                self._renew_in_flight_leases()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                wakeup_pipe.wait(timeout=min(0.05, remaining))
+            if self._in_flight:
+                grace_sec = self._shutdown_grace_sec()
+                if self._on_draining is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_draining(len(self._in_flight), grace_sec)
+                deadline = time.monotonic() + grace_sec
+                while self._in_flight and not self._is_force_stop_requested():
+                    wakeup_pipe.drain()
+                    self._reap_completed()
+                    if not self._in_flight or self._is_force_stop_requested():
+                        break
+                    self._renew_in_flight_leases()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wakeup_pipe.wait(timeout=min(0.05, remaining))
 
-        self._reap_completed()
-        interrupted = len(self._in_flight)
-        if interrupted > 0:
-            # Force-terminate active child process groups via worker_stop.immediate -> killpg
-            self._force_stop_requested = True
+            self._reap_completed()
+        except BaseException as exc:
+            pending_exc = exc
+        finally:
+            self._stop_requested = True
+            interrupted = len(self._in_flight)
+            if interrupted > 0 or pending_exc is not None:
+                # Force-terminate active child process groups via worker_stop.immediate -> killpg
+                self._force_stop_requested = True
             self._sync_stop_events()
 
-        # ALWAYS join ALL worker threads before closing pipe, SQLite stores, or releasing locks!
-        executor.shutdown(wait=True, cancel_futures=True)
-        self._reap_completed()
+            # ALWAYS join ALL worker threads before closing pipe, SQLite stores, or releasing locks!
+            while True:
+                try:
+                    executor.shutdown(wait=True, cancel_futures=True)
+                    break
+                except KeyboardInterrupt as kb_exc:
+                    if pending_exc is None:
+                        pending_exc = kb_exc
+                    self._stop_requested = True
+                    self._force_stop_requested = True
+                    self._sync_stop_events()
+
+            while self._in_flight:
+                try:
+                    if self._reap_completed() == 0:
+                        break
+                except BaseException as reap_exc:
+                    if pending_exc is None:
+                        pending_exc = reap_exc
+
+        if pending_exc is not None:
+            raise pending_exc
         return interrupted
 
     def _dispatch_round_robin(
