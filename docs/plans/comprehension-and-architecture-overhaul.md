@@ -396,8 +396,8 @@
 | [x] | `WP-2` | P0 | PR 决策简报升级、`RunsView` 拆分与风险不掩盖审计卡 | `81008dc` |
 | [x] | `WP-3` | P1 | 消除 `hosts/` 与 `runners/` 横向耦合，拆分 `config/` 与 `review/` | `ea987bd` |
 | [x] | `WP-4` | P1 | 拆解 `WorkflowEngine`（5,711L → 模块化 `forgecruise/engine/` 包 + 兼容门面） | `6bbefe9` |
-| [x] | `WP-5` | P1 | 拆解 `cli/main.py`、统一 `api/` 路由与拆解 `store/` | completed |
-| [ ] | `WP-6` | P1 | 新增 `tests/hygiene/test_architecture_guard.py` 架构防腐蚀守卫 | — |
+| [x] | `WP-5` | P1 | 拆解 `cli/main.py`、统一 `api/` 路由与拆解 `store/` | `d070f57` |
+| [x] | `WP-6` | P1 | 新增 `tests/hygiene/test_architecture_guard.py` 架构防腐蚀守卫 | completed |
 | [ ] | `WP-7` | P2 | AST 架构快照、`StructuralDiff` 与 2 跳爆炸半径引擎 | — |
 | [ ] | `WP-8` | P2 | `/api/architecture`、`harness arch` CLI 与 `Runs`/`Harness` 可视化升级 | — |
 | [ ] | `WP-9` | P2 | Demo 工作区升级、双语文档同步与全量回归验收 | — |
