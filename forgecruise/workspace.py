@@ -8,7 +8,11 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -61,6 +65,46 @@ SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
 
 class WorkspaceError(RuntimeError):
     """Raised when Git worktree management or verification setup fails."""
+
+
+class GitRepoLocks:
+    """Two-tier reentrant lock registry synchronizing shared Git repository mutations.
+
+    Global lock ordering (must be strictly observed across all callers):
+        ``merge_branch(target_branch)`` -> ``git_admin()`` -> ``spec_store`` -> ``runtime_store``
+
+    - ``merge_branch(target_branch)`` serializes merges targeting the same branch while
+      allowing merges targeting different branches to proceed concurrently.
+    - ``git_admin()`` serializes short shared ``.git`` metadata operations such as
+      ``worktree add/remove/prune``, ``git fetch``, ``git branch``, and ``update-ref``.
+    """
+
+    def __init__(self) -> None:
+        self._admin_lock = threading.RLock()
+        self._branch_registry_lock = threading.Lock()
+        self._branch_locks: dict[str, threading.RLock] = {}
+
+    def _get_branch_lock(self, target_branch: str) -> threading.RLock:
+        key = target_branch.strip()
+        with self._branch_registry_lock:
+            lock = self._branch_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._branch_locks[key] = lock
+            return lock
+
+    @contextmanager
+    def git_admin(self) -> Iterator[None]:
+        """Acquire the reentrant lock guarding shared `.git` metadata operations."""
+        with self._admin_lock:
+            yield
+
+    @contextmanager
+    def merge_branch(self, target_branch: str) -> Iterator[None]:
+        """Acquire the per-branch reentrant lock for merges targeting `target_branch`."""
+        branch_lock = self._get_branch_lock(target_branch)
+        with branch_lock:
+            yield
 
 
 def build_sanitized_env(
@@ -154,6 +198,132 @@ def match_repo_path_rule(rel_path: str, rule: str) -> bool:
         return bool(_glob_to_regex(norm_rule).match(norm_path))
 
     return norm_path == norm_rule or norm_path.startswith(f"{norm_rule}/")
+
+
+def _segment_globs_intersect(pat_a: str, pat_b: str) -> bool:
+    """Return True if two single-segment glob patterns (`*`, `?`, literals) share a match."""
+    len_a = len(pat_a)
+    len_b = len(pat_b)
+
+    @cache
+    def _dp(i: int, j: int) -> bool:
+        if i == len_a and j == len_b:
+            return True
+        if i < len_a and pat_a[i] == "*":
+            return _dp(i + 1, j) or (j < len_b and _dp(i, j + 1))
+        if j < len_b and pat_b[j] == "*":
+            return _dp(i, j + 1) or (i < len_a and _dp(i + 1, j))
+        if i == len_a or j == len_b:
+            return False
+        if pat_a[i] == "?" or pat_b[j] == "?" or pat_a[i] == pat_b[j]:
+            return _dp(i + 1, j + 1)
+        return False
+
+    return _dp(0, 0)
+
+
+def _segments_may_overlap(segs_a: tuple[str, ...], segs_b: tuple[str, ...]) -> bool:
+    """Return True if two path-segment pattern tuples (with `**` wildcards) can match a path."""
+    len_a = len(segs_a)
+    len_b = len(segs_b)
+
+    @cache
+    def _dp(i: int, j: int) -> bool:
+        if i == len_a and j == len_b:
+            return True
+        if i < len_a and segs_a[i] == "**":
+            return _dp(i + 1, j) or (j < len_b and _dp(i, j + 1))
+        if j < len_b and segs_b[j] == "**":
+            return _dp(i, j + 1) or (i < len_a and _dp(i + 1, j))
+        if i == len_a or j == len_b:
+            return False
+        if _segment_globs_intersect(segs_a[i], segs_b[j]):
+            return _dp(i + 1, j + 1)
+        return False
+
+    return _dp(0, 0)
+
+
+def _rule_to_segments(norm_rule: str, *, other_norm: str) -> tuple[str, ...] | None:
+    """Convert a normalized path rule into segment tokens, or None if inline `**` appears."""
+    if norm_rule.endswith("/"):
+        parts = [seg for seg in norm_rule.rstrip("/").split("/") if seg]
+        if not parts:
+            return None
+        if any("**" in seg and seg != "**" for seg in parts):
+            return None
+        return (*parts, "*", "**")
+
+    has_glob = any(ch in norm_rule for ch in ("*", "?"))
+    parts = [seg for seg in norm_rule.split("/") if seg]
+    if not parts:
+        return None
+    if not has_glob:
+        last = parts[-1]
+        looks_like_file = "." in last[1:]
+        if looks_like_file and not other_norm.startswith(f"{norm_rule}/"):
+            return tuple(parts)
+        return (*parts, "**")
+
+    if any("**" in seg and seg != "**" for seg in parts):
+        return None
+    return tuple(parts)
+
+
+def _static_prefix_segments(norm_rule: str) -> list[str]:
+    prefix: list[str] = []
+    for seg in norm_rule.rstrip("/").split("/"):
+        if not seg or "*" in seg or "?" in seg:
+            break
+        prefix.append(seg)
+    return prefix
+
+
+def _path_rules_may_overlap(rule_a: str, rule_b: str) -> bool:
+    norm_a = _normalize_repo_rel_path(rule_a)
+    norm_b = _normalize_repo_rel_path(rule_b)
+    if not norm_a or not norm_b:
+        return False
+
+    has_glob_a = any(ch in norm_a for ch in ("*", "?"))
+    has_glob_b = any(ch in norm_b for ch in ("*", "?"))
+    if not has_glob_a and not has_glob_b:
+        base_a = norm_a.rstrip("/")
+        base_b = norm_b.rstrip("/")
+        if not base_a or not base_b:
+            return False
+        return (
+            base_a == base_b or base_a.startswith(f"{base_b}/") or base_b.startswith(f"{base_a}/")
+        )
+
+    segs_a = _rule_to_segments(norm_a, other_norm=norm_b)
+    segs_b = _rule_to_segments(norm_b, other_norm=norm_a)
+    if segs_a is not None and segs_b is not None:
+        return _segments_may_overlap(segs_a, segs_b)
+
+    # Conservative fallback for exotic inline `**` patterns (e.g. `foo/a**b.py`)
+    prefix_a = _static_prefix_segments(norm_a)
+    prefix_b = _static_prefix_segments(norm_b)
+    return all(seg_a == seg_b for seg_a, seg_b in zip(prefix_a, prefix_b, strict=False))
+
+
+def paths_may_overlap(paths_a: list[str], paths_b: list[str]) -> bool:
+    """Return True if two `allowed_paths` rule lists can match a common repository path.
+
+    Returns False when either list is empty (optimistic non-blocking for unrestricted Specs).
+    Supports normalized directory prefixes, exact paths, dotfiles/dotdirs, and glob rules.
+    """
+    if not paths_a or not paths_b:
+        return False
+    norm_list_a = [norm for raw in paths_a if (norm := _normalize_repo_rel_path(raw))]
+    norm_list_b = [norm for raw in paths_b if (norm := _normalize_repo_rel_path(raw))]
+    if not norm_list_a or not norm_list_b:
+        return False
+    for rule_a in norm_list_a:
+        for rule_b in norm_list_b:
+            if _path_rules_may_overlap(rule_a, rule_b):
+                return True
+    return False
 
 
 def evaluate_path_boundaries(
@@ -256,6 +426,8 @@ class GitWorktreeSandbox:
         verify_timeout_sec: int = 300,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
+        repo_locks: GitRepoLocks | None = None,
+        verify_semaphore: threading.Semaphore | None = None,
     ) -> None:
         self.repo_root = repo_root
         self.protected_paths = list(protected_paths)
@@ -268,6 +440,8 @@ class GitWorktreeSandbox:
         self.verify_timeout_sec = verify_timeout_sec
         self.author_name = author_name
         self.author_email = author_email
+        self.repo_locks = repo_locks or GitRepoLocks()
+        self.verify_semaphore = verify_semaphore
 
     def _run_git(
         self,
@@ -276,7 +450,7 @@ class GitWorktreeSandbox:
         cwd: Path | None = None,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", *args]
         proc = subprocess.run(
             cmd,
             cwd=cwd or self.repo_root,
@@ -310,6 +484,14 @@ class GitWorktreeSandbox:
             if proc.returncode == 0:
                 return True
         return False
+
+    def resolve_branch_sha(self, branch: str) -> str:
+        """Resolve `origin/<branch>` or local `<branch>` tip SHA."""
+        return self._resolve_target_sha(branch)
+
+    def worktree_path_for(self, spec_id: str) -> Path:
+        """Return the canonical isolated worktree directory path for `spec_id`."""
+        return self.worktrees_root / spec_id.strip().upper()
 
     def _resolve_branch_worktree_conflict(self, branch_name: str, target_worktree: Path) -> None:
         """Clean stale internal worktrees holding `branch_name` or fail fast on external ones."""
@@ -359,49 +541,51 @@ class GitWorktreeSandbox:
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Create or reset an isolated Git worktree for `spec_id` off `target_branch`."""
-        self.worktrees_root.mkdir(parents=True, exist_ok=True)
-        base_sha = self._resolve_target_sha(target_branch)
-        worktree_path = self.worktrees_root / spec_id.strip().upper()
+        with self.repo_locks.git_admin():
+            self.worktrees_root.mkdir(parents=True, exist_ok=True)
+            base_sha = self._resolve_target_sha(target_branch)
+            worktree_path = self.worktree_path_for(spec_id)
 
-        if worktree_path.exists():
-            self.cleanup_worktree(worktree_path)
+            if worktree_path.exists():
+                self.cleanup_worktree(worktree_path)
 
-        self._run_git(["worktree", "prune"], check=False)
-        self._resolve_branch_worktree_conflict(branch_name, worktree_path)
-        self._run_git(
-            ["worktree", "add", "-B", branch_name, str(worktree_path), base_sha],
-            check=True,
-        )
-        return worktree_path, base_sha
+            self._run_git(["worktree", "prune"], check=False)
+            self._resolve_branch_worktree_conflict(branch_name, worktree_path)
+            self._run_git(
+                ["worktree", "add", "-B", branch_name, str(worktree_path), base_sha],
+                check=True,
+            )
+            return worktree_path, base_sha
 
     def checkout_existing_branch(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Check out an existing remote/local branch into a clean worktree."""
-        self.worktrees_root.mkdir(parents=True, exist_ok=True)
-        # Validate target_branch before creating a worktree so errors do not leak worktrees
-        self._resolve_target_sha(target_branch)
-        branch_sha = self._resolve_target_sha(branch_name)
-        worktree_path = self.worktrees_root / spec_id.strip().upper()
+        with self.repo_locks.git_admin():
+            self.worktrees_root.mkdir(parents=True, exist_ok=True)
+            # Validate target_branch before creating a worktree so errors do not leak worktrees
+            self._resolve_target_sha(target_branch)
+            branch_sha = self._resolve_target_sha(branch_name)
+            worktree_path = self.worktree_path_for(spec_id)
 
-        if worktree_path.exists():
-            self.cleanup_worktree(worktree_path)
+            if worktree_path.exists():
+                self.cleanup_worktree(worktree_path)
 
-        self._run_git(["worktree", "prune"], check=False)
-        local_proc = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
-            check=False,
-        )
-        if local_proc.returncode == 0 and local_proc.stdout.strip() == branch_sha:
-            self._run_git(["worktree", "add", str(worktree_path), branch_name], check=True)
-        else:
-            self._run_git(
-                ["worktree", "add", "-B", branch_name, str(worktree_path), branch_sha],
-                check=True,
+            self._run_git(["worktree", "prune"], check=False)
+            local_proc = self._run_git(
+                ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
+                check=False,
             )
+            if local_proc.returncode == 0 and local_proc.stdout.strip() == branch_sha:
+                self._run_git(["worktree", "add", str(worktree_path), branch_name], check=True)
+            else:
+                self._run_git(
+                    ["worktree", "add", "-B", branch_name, str(worktree_path), branch_sha],
+                    check=True,
+                )
 
-        merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
-        return worktree_path, merge_base_sha
+            merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
+            return worktree_path, merge_base_sha
 
     def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
         """Compute merge-base against `origin/<target_branch>` or `<target_branch>`."""
@@ -426,33 +610,34 @@ class GitWorktreeSandbox:
         self, spec_id: str, source_branch: str, target_branch: str
     ) -> tuple[Path, str, str]:
         """Check out existing `source_branch` without resetting it to `target_branch`."""
-        self.worktrees_root.mkdir(parents=True, exist_ok=True)
-        target_sha = self._resolve_target_sha(target_branch)
-        source_sha = self._resolve_target_sha(source_branch)
-        worktree_path = self.worktrees_root / spec_id.strip().upper()
+        with self.repo_locks.git_admin():
+            self.worktrees_root.mkdir(parents=True, exist_ok=True)
+            target_sha = self._resolve_target_sha(target_branch)
+            source_sha = self._resolve_target_sha(source_branch)
+            worktree_path = self.worktree_path_for(spec_id)
 
-        if worktree_path.exists():
-            self.cleanup_worktree(worktree_path)
+            if worktree_path.exists():
+                self.cleanup_worktree(worktree_path)
 
-        self._run_git(["worktree", "prune"], check=False)
-        self._resolve_branch_worktree_conflict(source_branch, worktree_path)
-        local_proc = self._run_git(
-            ["rev-parse", "--verify", f"refs/heads/{source_branch}"], check=False
-        )
-        if local_proc.returncode == 0 and local_proc.stdout.strip() == source_sha:
-            self._run_git(["worktree", "add", str(worktree_path), source_branch], check=True)
-        else:
-            self._run_git(
-                ["worktree", "add", "-B", source_branch, str(worktree_path), source_sha],
-                check=True,
+            self._run_git(["worktree", "prune"], check=False)
+            self._resolve_branch_worktree_conflict(source_branch, worktree_path)
+            local_proc = self._run_git(
+                ["rev-parse", "--verify", f"refs/heads/{source_branch}"], check=False
             )
+            if local_proc.returncode == 0 and local_proc.stdout.strip() == source_sha:
+                self._run_git(["worktree", "add", str(worktree_path), source_branch], check=True)
+            else:
+                self._run_git(
+                    ["worktree", "add", "-B", source_branch, str(worktree_path), source_sha],
+                    check=True,
+                )
 
-        head_sha = self.get_head_sha(worktree_path)
-        merge_base_sha = self._run_git(
-            ["merge-base", target_sha, head_sha],
-            cwd=worktree_path,
-        ).stdout.strip()
-        return worktree_path, merge_base_sha, head_sha
+            head_sha = self.get_head_sha(worktree_path)
+            merge_base_sha = self._run_git(
+                ["merge-base", target_sha, head_sha],
+                cwd=worktree_path,
+            ).stdout.strip()
+            return worktree_path, merge_base_sha, head_sha
 
     def check_branch_mergeability(
         self, source_branch: str, target_branch: str
@@ -691,36 +876,38 @@ class GitWorktreeSandbox:
                 f"{worktree_path}{os.pathsep}{existing_pp}" if existing_pp else str(worktree_path)
             )
 
-        start = time.monotonic()
-        try:
-            proc = subprocess.run(
-                ["/bin/sh", "-c", verify_cmd],
-                cwd=worktree_path,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=self.verify_timeout_sec,
-                check=False,
-            )
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            return CommandExecutionResult(
-                command=verify_cmd,
-                exit_code=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
-                duration_ms=elapsed_ms,
-            )
-        except subprocess.TimeoutExpired as exc:
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            return CommandExecutionResult(
-                command=verify_cmd,
-                exit_code=124,
-                stdout=exc.stdout.decode("utf-8", errors="replace")
-                if isinstance(exc.stdout, bytes)
-                else (exc.stdout or ""),
-                stderr=f"Verification timed out after {self.verify_timeout_sec}s",
-                duration_ms=elapsed_ms,
-            )
+        sem_ctx = self.verify_semaphore if self.verify_semaphore is not None else nullcontext()
+        with sem_ctx:
+            start = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", verify_cmd],
+                    cwd=worktree_path,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.verify_timeout_sec,
+                    check=False,
+                )
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    duration_ms=elapsed_ms,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=124,
+                    stdout=exc.stdout.decode("utf-8", errors="replace")
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout or ""),
+                    stderr=f"Verification timed out after {self.verify_timeout_sec}s",
+                    duration_ms=elapsed_ms,
+                )
 
     def run_verify_with_trial_merge(
         self, worktree_path: Path, target_branch: str, verify_cmd: str
@@ -810,10 +997,11 @@ class GitWorktreeSandbox:
         scratch_dir = scratch_root / uuid4().hex
 
         try:
-            self._run_git(
-                ["worktree", "add", "--detach", str(scratch_dir), head_sha],
-                check=True,
-            )
+            with self.repo_locks.git_admin():
+                self._run_git(
+                    ["worktree", "add", "--detach", str(scratch_dir), head_sha],
+                    check=True,
+                )
             resolved_root = scratch_dir.resolve()
             cur = scratch_dir
             for part in parts:
@@ -898,25 +1086,27 @@ class GitWorktreeSandbox:
                     duration_ms=elapsed_ms,
                 )
         finally:
-            if scratch_dir.exists():
-                proc_rm = self._run_git(
-                    ["worktree", "remove", "--force", str(scratch_dir)],
-                    check=False,
-                )
-                if proc_rm.returncode != 0 and scratch_dir.exists():
-                    shutil.rmtree(scratch_dir, ignore_errors=True)
-            self._run_git(["worktree", "prune"], check=False)
+            with self.repo_locks.git_admin():
+                if scratch_dir.exists():
+                    proc_rm = self._run_git(
+                        ["worktree", "remove", "--force", str(scratch_dir)],
+                        check=False,
+                    )
+                    if proc_rm.returncode != 0 and scratch_dir.exists():
+                        shutil.rmtree(scratch_dir, ignore_errors=True)
+                self._run_git(["worktree", "prune"], check=False)
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
-        if worktree_path.exists():
-            proc = self._run_git(
-                ["worktree", "remove", "--force", str(worktree_path)],
-                check=False,
-            )
-            if proc.returncode != 0 and worktree_path.exists():
-                shutil.rmtree(worktree_path, ignore_errors=True)
-        self._run_git(["worktree", "prune"], check=False)
+        with self.repo_locks.git_admin():
+            if worktree_path.exists():
+                proc = self._run_git(
+                    ["worktree", "remove", "--force", str(worktree_path)],
+                    check=False,
+                )
+                if proc.returncode != 0 and worktree_path.exists():
+                    shutil.rmtree(worktree_path, ignore_errors=True)
+            self._run_git(["worktree", "prune"], check=False)
 
     def report_worktree_status(
         self,

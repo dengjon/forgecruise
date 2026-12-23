@@ -1007,3 +1007,85 @@ def test_github_cli_adapter_get_failed_checks_log_fails_safe_on_errors(tmp_path:
 
     adapter_oserr = GitHubCLIAdapter(tmp_path, gh_bin="gh", runner_fn=exploding_runner)
     assert adapter_oserr.get_failed_checks_log(pr_number=19, head_sha="abc1234") == ""
+
+
+def test_github_cli_adapter_merge_retries_transient_errors_and_fails_fast_on_conflict(
+    tmp_path: Path,
+) -> None:
+    # 1. Transient concurrent-merge error ("Base branch was modified") retries and succeeds
+    merge_attempts = 0
+    recorded_cmds: list[list[str]] = []
+
+    def transient_then_ok(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal merge_attempts
+        recorded_cmds.append(list(argv))
+        if argv[1:3] == ["pr", "merge"]:
+            merge_attempts += 1
+            if merge_attempts == 1:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr="GraphQL: Base branch was modified. Review and try the merge again.",
+                )
+            if merge_attempts == 2:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr="Pull Request is not mergeable",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "feedface9999"}}), stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter_retry = GitHubCLIAdapter(
+        tmp_path,
+        gh_bin="gh",
+        git_bin="git",
+        runner_fn=transient_then_ok,
+        merge_retry_delays=(0.0, 0.0),
+    )
+    oid = adapter_retry.merge_pull_request(
+        pr_number=55,
+        target_branch="main",
+        commit_title="feat: retry transient merge",
+    )
+    assert oid == "feedface9999"
+    assert merge_attempts == 3
+    fetch_cmds = [cmd for cmd in recorded_cmds if "fetch" in cmd]
+    assert len(fetch_cmds) == 1
+    assert "gc.auto=0" in fetch_cmds[0]
+
+    # 2. Genuine merge conflict fails immediately with 0 retries (even with 'not mergeable')
+    conflict_attempts = 0
+
+    def genuine_conflict(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal conflict_attempts
+        if argv[1:3] == ["pr", "merge"]:
+            conflict_attempts += 1
+            return subprocess.CompletedProcess(
+                argv,
+                1,
+                stdout="",
+                stderr="Pull Request is not mergeable: merge conflict in forgecruise/config.py",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    adapter_conflict = GitHubCLIAdapter(
+        tmp_path,
+        gh_bin="gh",
+        git_bin="git",
+        runner_fn=genuine_conflict,
+        merge_retry_delays=(0.0, 0.0),
+    )
+    with pytest.raises(GitHostError, match="merge conflict"):
+        adapter_conflict.merge_pull_request(
+            pr_number=56,
+            target_branch="main",
+            commit_title="feat: genuine conflict",
+        )
+    assert conflict_attempts == 1

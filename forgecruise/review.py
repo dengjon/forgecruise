@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -955,12 +956,21 @@ class ReviewOrchestrator:
         skeptic_verifier_runner: AgentRunner | None = None,
         policy: ReviewPolicyConfig | None = None,
         review_timeout_sec: int | None = None,
+        agent_call_semaphore: threading.Semaphore | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.runner = runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
         self.policy = policy or ReviewPolicyConfig()
         self.review_timeout_sec = review_timeout_sec
+        self.agent_call_semaphore = agent_call_semaphore
+
+    def _invoke_review(self, runner: AgentRunner, request: ReviewRequest) -> ReviewResult:
+        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        if self.agent_call_semaphore is None:
+            return runner.run_review(request)
+        with self.agent_call_semaphore:
+            return runner.run_review(request)
 
     def _select_skeptic_candidates(
         self,
@@ -1058,7 +1068,8 @@ class ReviewOrchestrator:
                 max_workers = max(1, min(len(shard_requests), active_policy.max_parallel_shards))
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
                     futures = [
-                        executor.submit(self.runner.run_review, req) for req in shard_requests
+                        executor.submit(self._invoke_review, self.runner, req)
+                        for req in shard_requests
                     ]
                     shard_results = [fut.result() for fut in futures]
                 raw_result = merge_and_dedupe_shard_findings(
@@ -1081,7 +1092,7 @@ class ReviewOrchestrator:
                     prior_findings=ledger if use_delta else [],
                     timeout_sec=effective_review_timeout,
                 )
-                raw_result = self.runner.run_review(request)
+                raw_result = self._invoke_review(self.runner, request)
         except Exception as exc:
             review_exc = exc
 
@@ -1140,7 +1151,7 @@ class ReviewOrchestrator:
             skeptic_exc: Exception | None = None
             skeptic_result: ReviewResult | None = None
             try:
-                skeptic_result = verifier_runner.run_review(skeptic_request)
+                skeptic_result = self._invoke_review(verifier_runner, skeptic_request)
             except Exception as exc:
                 skeptic_exc = exc
 
@@ -1196,7 +1207,7 @@ class ReviewOrchestrator:
                 poc_exc: Exception | None = None
                 poc_result: ReviewResult | None = None
                 try:
-                    poc_result = self.runner.run_review(poc_request)
+                    poc_result = self._invoke_review(self.runner, poc_request)
                 except Exception as exc:
                     poc_exc = exc
 
