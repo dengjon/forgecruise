@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from forgecruise.config import worktrees_dir_path
 from forgecruise.models import CommandExecutionResult, PathBoundaryCheck, SpecContract
@@ -202,6 +203,40 @@ def evaluate_path_boundaries(
         outside_allowed=outside_allowed,
         reason="; ".join(reasons),
     )
+
+
+def validate_poc_rel_test_path(rel_test_path: str) -> tuple[str, list[str]]:
+    """Validate a PoC test path as a safe relative POSIX file path without traversal or `.git`."""
+    cleaned = rel_test_path.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned:
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: must be a non-empty relative POSIX path."
+        )
+    if cleaned.startswith("/") or cleaned.endswith("/"):
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: must be a relative file path."
+        )
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned.startswith("/"):
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: must be a relative file path."
+        )
+
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: path traversal or empty segments forbidden."
+        )
+    if ":" in parts[0]:
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: drive prefixes are forbidden."
+        )
+    if any(part.lower() == ".git" for part in parts):
+        raise WorkspaceError(
+            f"Invalid PoC test path {rel_test_path!r}: targeting '.git' is forbidden."
+        )
+    return "/".join(parts), parts
 
 
 class GitWorktreeSandbox:
@@ -750,6 +785,127 @@ class GitWorktreeSandbox:
                     cwd=worktree_path,
                     check=True,
                 )
+
+    def run_ephemeral_poc_test(
+        self,
+        worktree_path: Path,
+        head_sha: str,
+        *,
+        rel_test_path: str,
+        test_content: str,
+        test_cmd: str,
+        timeout_sec: int = 120,
+    ) -> CommandExecutionResult:
+        """Execute a proposed PoC test in an isolated detached scratch worktree and clean up."""
+        _ = worktree_path
+        norm_rel, parts = validate_poc_rel_test_path(rel_test_path)
+        cleaned_cmd = test_cmd.strip()
+        if not cleaned_cmd:
+            raise WorkspaceError("PoC test_cmd cannot be empty.")
+        effective_timeout = max(1, int(timeout_sec))
+
+        base_state_dir = self.state_dir or self.worktrees_root.parent
+        scratch_root = base_state_dir / "poc-scratch"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        scratch_dir = scratch_root / uuid4().hex
+
+        try:
+            self._run_git(
+                ["worktree", "add", "--detach", str(scratch_dir), head_sha],
+                check=True,
+            )
+            resolved_root = scratch_dir.resolve()
+            cur = scratch_dir
+            for part in parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise WorkspaceError(
+                        f"PoC test path {rel_test_path!r} targets or traverses a symlink."
+                    )
+                if cur.exists():
+                    resolved_cur = cur.resolve()
+                    if not resolved_cur.is_relative_to(resolved_root):
+                        raise WorkspaceError(
+                            f"PoC test path {rel_test_path!r} escapes scratch worktree root."
+                        )
+
+            target_path = scratch_dir / norm_rel
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if target_path.is_symlink():
+                raise WorkspaceError(
+                    f"PoC test path {rel_test_path!r} targets a symlink inside scratch worktree."
+                )
+            if target_path.is_dir():
+                raise WorkspaceError(
+                    f"PoC test path {rel_test_path!r} points to an existing directory."
+                )
+            resolved_target = target_path.resolve()
+            if resolved_target == resolved_root or not resolved_target.is_relative_to(
+                resolved_root
+            ):
+                raise WorkspaceError(
+                    f"PoC test path {rel_test_path!r} escapes scratch worktree root."
+                )
+            target_path.write_text(test_content, encoding="utf-8")
+
+            extra_env: dict[str, str] = {
+                "FORGECRUISE_WORKTREE_DIR": str(scratch_dir),
+                "FORGECRUISE_REPO_DIR": str(self.repo_root),
+            }
+            if self.state_dir is not None:
+                extra_env["FORGECRUISE_STATE_DIR"] = str(self.state_dir)
+            if self.project_id:
+                extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
+
+            env = build_sanitized_env(
+                include_engine_python=self.include_engine_python,
+                extra_env=extra_env,
+            )
+            if self.prepend_worktree_pythonpath:
+                existing_pp = env.get("PYTHONPATH", "").strip()
+                env["PYTHONPATH"] = (
+                    f"{scratch_dir}{os.pathsep}{existing_pp}" if existing_pp else str(scratch_dir)
+                )
+
+            start = time.monotonic()
+            try:
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", cleaned_cmd],
+                    cwd=scratch_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                    check=False,
+                )
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                return CommandExecutionResult(
+                    command=cleaned_cmd,
+                    exit_code=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    duration_ms=elapsed_ms,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                return CommandExecutionResult(
+                    command=cleaned_cmd,
+                    exit_code=124,
+                    stdout=exc.stdout.decode("utf-8", errors="replace")
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout or ""),
+                    stderr=f"PoC test timed out after {effective_timeout}s",
+                    duration_ms=elapsed_ms,
+                )
+        finally:
+            if scratch_dir.exists():
+                proc_rm = self._run_git(
+                    ["worktree", "remove", "--force", str(scratch_dir)],
+                    check=False,
+                )
+                if proc_rm.returncode != 0 and scratch_dir.exists():
+                    shutil.rmtree(scratch_dir, ignore_errors=True)
+            self._run_git(["worktree", "prune"], check=False)
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""

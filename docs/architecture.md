@@ -17,7 +17,10 @@ flowchart TD
     Engine --> Handoff
     Engine --> Sandbox["forgecruise/workspace.py (GitWorktreeSandbox)"]
     Sandbox --> OrcaSandbox["forgecruise/ade/orca.py (OrcaWorktreeSandbox)"]
-    Engine --> Runner["forgecruise/ports.py :: AgentRunner"]
+    Engine --> ReviewOrch["forgecruise/review.py (ReviewOrchestrator)"]
+    ReviewOrch --> Sandbox
+    ReviewOrch --> Runner["forgecruise/ports.py :: AgentRunner"]
+    Engine --> Runner
     Engine --> Host["forgecruise/ports.py :: GitHostAdapter"]
     Engine --> Injector["forgecruise/harness/lessons.py (LessonInjector)"]
     Runner --> MockR["runners/mock.py (MockRunner)"]
@@ -75,8 +78,25 @@ When `forgecruise serve` runs at a multi-project workspace root without `--proje
 `GitWorktreeSandbox` (`forgecruise/workspace.py`) enforces three non-negotiable runtime invariants:
 
 1. **Git Hook Disabling**: Every `git` subprocess passes `-c core.hooksPath=/dev/null` so untrusted or modified repository hooks inside a worktree cannot execute arbitrary host scripts during control-plane inspection or commits.
-2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd` or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
-3. **Control-Plane Verification**: Python never trusts an agent's self-reported test summary. `check_path_boundaries` inspects `git diff` and `git ls-files --others --exclude-standard`, and `run_verify` captures the exact subprocess exit code and duration of `verify_cmd`.
+2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd`, ephemeral PoC tests, or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
+3. **Control-Plane Verification**: Python never trusts an agent's self-reported test summary. `check_path_boundaries` inspects `git diff` and `git ls-files --others --exclude-standard`, `run_verify` captures the exact subprocess exit code and duration of `verify_cmd`, and `run_ephemeral_poc_test` executes proposed PoC reproducers strictly inside an isolated detached scratch worktree (`<state_dir>/poc-scratch/<uuid>`) that is removed unconditionally in `finally:`.
+
+## Three-Layer Convergent Review Architecture
+
+`ReviewOrchestrator` (`forgecruise/review.py`) wraps `AgentRunner.run_review` in a strictly zero-lessons, read-only (`snapshot_worktree_state`-verified) three-layer review pipeline governed by `review_policy`:
+
+1. **Layer 1 — Frozen-Delta Scoping & Monotonic Convergence Guard**:
+   - On Auto-Fix rounds (`round >= 1`), `scope_policy: frozen_delta` restricts blocking verdicts to unresolved items from the Round-0 Issue Ledger (`origin_finding_id` or normalized fingerprint match) or newly introduced defects in `delta_changed_files`; out-of-scope blocking claims on untouched files are deterministically downgraded to `minor` (`disposition: downgraded_out_of_scope`).
+   - `enforce_monotonic_convergence` trips `circuit_breaker_tripped` early if blocking counts stagnate for `max_stagnant_rounds` consecutive Auto-Fix rounds or exhibit ping-pong oscillation, preventing unbounded churn.
+2. **Layer 2 — Sharded Round-0 Review & Independent Skeptic Verifier**:
+   - When Round-0 diffs exceed `shard_diff_threshold_bytes` (`48 KiB` default), `split_unified_diff_by_file` and `partition_diff_shards` group files by module affinity into up to `max_review_shards` bounded shards reviewed in parallel (`max_parallel_shards`), then merge and deduplicate findings deterministically.
+   - An independent `ReviewMode.SKEPTIC_VERIFY` pass (optionally pinned to a separate `skeptic_verifier_runner` / `skeptic_verifier_antigravity_model`) adversarially audits blocking findings against the read-only worktree, refuting false positives (`disposition: refuted_by_verifier`) without ever escalating severity or fabricating findings.
+3. **Layer 3 — Ephemeral Sandbox PoC Verification Gate ("No Repro, No Block")**:
+   - When `poc_gate_mode` is `core_paths` or `blocking_only`, up to `poc_max_findings_per_round` eligible blocking findings matching `poc_categories` (and `poc_path_globs` for `core_paths`) enter a zero-lessons `ReviewMode.POC_GENERATION` pass that proposes minimal reproducer tests without touching the primary worktree.
+   - Each proposal executes in `GitWorktreeSandbox.run_ephemeral_poc_test` inside a detached scratch worktree with path-traversal/symlink/`.git` guards, disabled Git hooks, sanitized env, and `poc_timeout_sec` bounds:
+     - **Exit `0` (or `repro_possible: false`)**: deterministically **refuted** (`poc_status: refuted`, `disposition: refuted_by_poc`, downgraded to `minor`).
+     - **Exit `1` with genuine assertion/runtime failure**: **confirmed** (`poc_status: confirmed`, `disposition: confirmed_by_poc`), remaining blocking with its bounded `poc_test_excerpt` injected into the next Auto-Fix `CodingRequest` prompt.
+     - **Exit `2`/`3`/`4`/`5`/`124`/`127` or syntax/import/collection/setup/timeout error**: classified **inconclusive** (`poc_status: inconclusive`) and governed by `poc_inconclusive_policy` (`keep_blocking` default for safety, or `downgrade` for strict mode).
 
 ## Startup Crash Recovery
 

@@ -16,7 +16,13 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise.models import DispatchMode, MergeStrategy, ReviewScopePolicy
+from forgecruise.models import (
+    DispatchMode,
+    MergeStrategy,
+    PocGateMode,
+    PocInconclusivePolicy,
+    ReviewScopePolicy,
+)
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
 ENV_SANDBOX = "FORGECRUISE_SANDBOX"
@@ -222,14 +228,49 @@ class ReviewPolicyConfig(BaseModel):
     shard_diff_threshold_bytes: int = Field(default=48 * 1024, ge=8192, le=512 * 1024)
     max_review_shards: int = Field(default=6, ge=1, le=16)
     max_parallel_shards: int = Field(default=3, ge=1, le=8)
+    poc_gate_mode: PocGateMode = Field(default=PocGateMode.OFF)
+    poc_path_globs: list[str] = Field(default_factory=lambda: ["**"])
+    poc_categories: list[str] = Field(
+        default_factory=lambda: ["correctness", "boundary", "security"]
+    )
+    poc_inconclusive_policy: PocInconclusivePolicy = Field(
+        default=PocInconclusivePolicy.KEEP_BLOCKING
+    )
+    poc_timeout_sec: int = Field(default=120, ge=10, le=600)
+    poc_max_findings_per_round: int = Field(default=5, ge=1, le=20)
+    poc_test_cmd_template: str | None = Field(default=None)
 
-    @field_validator("skeptic_verifier_antigravity_model")
+    @field_validator("skeptic_verifier_antigravity_model", "poc_test_cmd_template")
     @classmethod
     def _strip_optional_model(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("poc_categories")
+    @classmethod
+    def _normalize_poc_categories(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().lower()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @field_validator("poc_path_globs")
+    @classmethod
+    def _normalize_poc_path_globs(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            cleaned = item.strip().replace("\\", "/")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
 
 
 class OrcaConfig(BaseModel):

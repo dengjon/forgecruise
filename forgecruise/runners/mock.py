@@ -12,6 +12,7 @@ from forgecruise.models import (
     FindingSeverity,
     FindingVerificationVerdict,
     Lesson,
+    PocProposal,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -55,6 +56,7 @@ class MockScenario:
     verifier_verdicts_by_round: dict[int, list[FindingVerificationVerdict]] = field(
         default_factory=dict
     )
+    poc_proposals_by_round: dict[int, list[PocProposal]] = field(default_factory=dict)
     coding_duration_ms: int = 45
     review_duration_ms: int = 30
     coding_timeouts_before_success: int = 0
@@ -220,6 +222,24 @@ class MockRunner:
                 output_log=(
                     f"MockRunner skeptic verify round {request.round_num}: "
                     f"{len(verdicts)} verdict(s)"
+                ),
+                duration_ms=duration_ms,
+            )
+
+        if request.review_mode == ReviewMode.POC_GENERATION:
+            if scenario is not None and request.round_num in scenario.poc_proposals_by_round:
+                proposals = list(scenario.poc_proposals_by_round[request.round_num])
+                duration_ms = scenario.review_duration_ms
+            else:
+                proposals = []
+                duration_ms = scenario.review_duration_ms if scenario is not None else 15
+            return ReviewResult(
+                summary=f"PoC generation produced {len(proposals)} proposal(s).",
+                findings=[],
+                poc_proposals=proposals,
+                output_log=(
+                    f"MockRunner poc generation round {request.round_num}: "
+                    f"{len(proposals)} proposal(s)"
                 ),
                 duration_ms=duration_ms,
             )

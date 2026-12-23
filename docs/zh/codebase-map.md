@@ -17,7 +17,8 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 | [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `HandoffEnvelope`, `ProjectSummary`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源（含 Promotion Spec、超时续跑及可选只读 ADE 元数据字段），前后端通过 OpenAPI 自动共享。 |
 | [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束，并预留 `session_ref` 与 `report_worktree_status` 等面向可选外部 ADE 的扩展钩子。 |
 | [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，支持 `retarget_specs` 与 `create_promotion_spec`、三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
-| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env` | 创建隔离工作区、强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、确定性校验路径边界与 `verify_cmd`。 |
+| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env`, `validate_poc_rel_test_path` | 创建隔离工作区、强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、确定性校验路径边界与 `verify_cmd`，并提供 `run_ephemeral_poc_test` 在 `<state_dir>/poc-scratch/<uuid>` 独立临时工作树中执行 PoC 复现测试并无条件清理。 |
+| [`forgecruise/review.py`](../../forgecruise/review.py) | `ReviewOrchestrator`, `enforce_frozen_delta_scope`, `evaluate_convergence_progress`, `partition_diff_shards`, `apply_skeptic_verdicts`, `select_poc_eligible_findings`, `classify_poc_execution`, `apply_poc_outcome` | 三层零经验收敛审查编排器：冻结增量范围与单调收敛守卫、Round 0 大 Diff 分片与去重、独立 Skeptic Verifier 误报过滤，以及临时沙箱 PoC 复现验证门控（“无复现，不阻塞”）与只读工作区断言。 |
 | [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 与 `local_commit_statuses` 表及异步 SSE 广播队列。 |
 | [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | Dispatch 内循环与 Converge 外循环双状态机、进展感知超时续跑（`coding_timeout_sec`/`review_timeout_sec`/`max_coding_continuations`）、Promotion Spec 集成流转、启动期中断任务对账恢复与契约防篡改守卫。 |
 | [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner`, `AntigravityRunner` | 零算力离线确定性剧本执行器（`mock.py`）、`codex exec --json` 适配器（`codex.py`）与 Antigravity CLI 适配器（`antigravity.py`）。 |
@@ -57,8 +58,8 @@ flowchart TD
     Code --> Guard["check_path_boundaries() + Spec 防篡改校验"]
     Guard -->|"越界"| Pause2["暂停: path_boundary_violation"]
     Guard -->|"通过"| SyncPR["commit_all(禁用 hooks) + host.ensure_pull_request()"]
-    SyncPR --> Review["AgentRunner.run_review(request) (零经验注入)"]
-    Review -->|"发现 Blocker/Major 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
+    SyncPR --> Review["ReviewOrchestrator 三层收敛审查 (零经验注入 + 只读断言 + 可选 PoC 沙箱门控)"]
+    Review -->|"确认 Blocker/Major (附 PoC 失败摘录) 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
     AutoFix --> Guard
     Review -->|"超出 max_autofix_rounds"| Pause3["暂停: circuit_breaker_tripped"]
     Review -->|"0 Blocker & 0 Major"| Verify["run_verify(清洗环境变量) + 检查托管 CI"]

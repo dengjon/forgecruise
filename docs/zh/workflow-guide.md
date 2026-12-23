@@ -86,6 +86,23 @@ forgecruise serve --host 0.0.0.0 --port 8787
 - 编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在 `workspace.yaml`、`config.yaml`、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；
 - 当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
 
+### 三层收敛审查体系（Convergent Review & “无复现，不阻塞”）
+
+ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供三层递进式收敛审查防线，杜绝审查发散与幻觉误报：
+
+1. **第一层：冻结增量范围与单调收敛守卫**
+   - `scope_policy: frozen_delta`：从第 1 轮自动修复复审起，仅允许阻塞性结论针对 Round 0 冻结的 Issue Ledger 未解决项（`origin_finding_id` 或规范指纹匹配）或本轮新增改动文件 `delta_changed_files`，对未触碰文件的越界阻塞项确定性降级为 `minor`（`disposition: downgraded_out_of_scope`）；
+   - `enforce_monotonic_convergence: true`：若阻塞发现数连续 `max_stagnant_rounds` 轮未下降或出现“修好又复现”的乒乓震荡，控制面提前熔断至 `circuit_breaker_tripped`，避免无效消耗。
+2. **第二层：Round 0 大 Diff 分片审查与独立质疑验证器（Skeptic Verifier）**
+   - `shard_large_diffs: true`：当 Round 0 变更超过 `shard_diff_threshold_bytes`（默认 48 KiB）时，按模块亲和性确定性切分为至多 `max_review_shards` 个分片并行审查（并发上限 `max_parallel_shards`），并自动去重合并；
+   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立 `skeptic_verifier_runner`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现。
+3. **第三层：临时沙箱 PoC 复现验证门控（“无复现，不阻塞”）**
+   - 配置 `poc_gate_mode: core_paths | blocking_only`（默认 `off`）后，针对匹配 `poc_categories`（默认 `correctness`/`boundary`/`security`）与路径规则 `poc_path_globs` 的至多 `poc_max_findings_per_round` 条阻塞发现，触发零经验的 `ReviewMode.POC_GENERATION` 生成最小复现测试；
+   - 测试严格在独立分离临时工作树（`<state_dir>/poc-scratch/<uuid>`，禁用 Git hooks、脱敏环境变量、严防路径穿越/符号链接/`.git` 越界、硬超时 `poc_timeout_sec`、`finally` 无条件销毁）中运行，主功能工作区 100% 保持原样：
+     - **退出码 `0`（未修复代码上测试通过）或生成器声明不可复现**：确定性证伪（`poc_status: refuted`、`disposition: refuted_by_poc`），降级为 `minor` 建议，直接放行合入；
+     - **退出码 `1` 且为真实断言/运行时失败**：确认缺陷（`poc_status: confirmed`、`disposition: confirmed_by_poc`），维持阻塞并将有界 `Confirmed Failing PoC Reproducer` 复现摘录注入下一轮 Auto-Fix 编码提示，让 Coding Agent 直接围绕红灯测试修复；
+     - **退出码 `2`/`3`/`4`/`5`/`124`/`127` 或语法/导入/收集/环境/超时错误**：归类为 `inconclusive`，按 `poc_inconclusive_policy`（默认 `keep_blocking` 保守拦截，或 `downgrade` 严格模式降级）确定性处理。
+
 ### GitLab 与 Bitbucket 托管配置（`host_auth`）
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。

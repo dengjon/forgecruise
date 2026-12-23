@@ -208,6 +208,57 @@ host: local           # local | github
 | `default_promotion_merge_strategy` | `"merge"` | Default merge strategy for Promotion Specs (`promote_from`). |
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
+| `review_policy` | `ReviewPolicyConfig()` | Three-layer Convergent Review settings (frozen-delta scoping, sharding, Skeptic Verifier, and PoC verification gate; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+
+### Convergent Review Policy (`review_policy`)
+
+Configure `review_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+review_policy:
+  # Layer 1: Frozen-delta scope & monotonic convergence guard
+  scope_policy: frozen_delta              # frozen_delta | full
+  require_evidence_trace: false           # require evidence_trace or file:line on blocking findings
+  enforce_monotonic_convergence: true     # halt stagnant or oscillating review loops early
+  max_stagnant_rounds: 1                  # 1..5 consecutive non-decreasing autofix rounds
+
+  # Layer 2: Round-0 diff sharding & independent Skeptic Verifier
+  shard_large_diffs: true
+  shard_diff_threshold_bytes: 49152       # 8192..524288 bytes
+  max_review_shards: 6                    # 1..16
+  max_parallel_shards: 3                  # 1..8
+  skeptic_verifier_mode: auto             # auto | off | blocking_only | all
+  skeptic_verifier_runner: null           # optional runner override (mock | codex | antigravity | orca)
+  skeptic_verifier_antigravity_model: null
+
+  # Layer 3: Ephemeral sandbox PoC verification gate ("No Repro, No Block")
+  poc_gate_mode: off                      # off | core_paths | blocking_only
+  poc_path_globs: ["**"]                  # matched in core_paths mode
+  poc_categories: ["correctness", "boundary", "security"]
+  poc_inconclusive_policy: keep_blocking  # keep_blocking | downgrade
+  poc_timeout_sec: 120                    # 10..600 seconds per PoC execution
+  poc_max_findings_per_round: 5           # 1..20 findings audited per round
+  poc_test_cmd_template: null             # supports {test_path}; auto-resolves pytest for .py paths
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `scope_policy` | `"frozen_delta"` | Limits Round >= 1 blocking findings to the frozen Issue Ledger and `delta_changed_files` (`frozen_delta` or `full`). |
+| `require_evidence_trace` | `false` | Downgrades blocking findings lacking both `evidence_trace` and explicit `file_path:line` citation. |
+| `enforce_monotonic_convergence` | `true` | Trips Gate 3 early when blocking counts fail to decrease or findings oscillate across rounds. |
+| `max_stagnant_rounds` | `1` | Maximum consecutive Auto-Fix rounds allowed without reducing blocking finding count (`1`–`5`). |
+| `shard_large_diffs` | `true` | Splits large Round-0 diffs by module affinity for parallel shard inspection and deterministic deduplication. |
+| `shard_diff_threshold_bytes` | `49152` | Byte threshold above which Round-0 diffs shard (`8192`–`524288`). |
+| `max_review_shards` / `max_parallel_shards` | `6` / `3` | Upper bounds on Round-0 shard count (`1`–`16`) and concurrent shard workers (`1`–`8`). |
+| `skeptic_verifier_mode` | `"auto"` | Controls adversarial false-positive filtering (`auto` skips `MockRunner`, or `off`, `blocking_only`, `all`). |
+| `skeptic_verifier_runner` / `skeptic_verifier_antigravity_model` | `null` | Optional dedicated runner and Antigravity model for independent Skeptic Verification. |
+| `poc_gate_mode` | `"off"` | Enables Layer 3 ephemeral sandbox PoC execution (`off`, `core_paths`, or `blocking_only`). |
+| `poc_path_globs` | `["**"]` | Repository globs selecting files eligible for PoC verification when `poc_gate_mode: core_paths`. |
+| `poc_categories` | `["correctness", "boundary", "security"]` | Finding categories eligible for PoC verification. |
+| `poc_inconclusive_policy` | `"keep_blocking"` | Handling for syntax/import/collection/timeout PoC errors: `keep_blocking` (safe default) or `downgrade` (strict mode). |
+| `poc_timeout_sec` | `120` | Hard per-PoC execution timeout inside the detached scratch worktree (`10`–`600` seconds). |
+| `poc_max_findings_per_round` | `5` | Maximum blocking findings verified by PoC execution per review round (`1`–`20`). |
+| `poc_test_cmd_template` | `null` | Command template with `{test_path}` placeholder; auto-resolves `$FORGECRUISE_STATE_DIR/venv/bin/pytest -q {test_path}` (or `pytest -q {test_path}`) for `.py` test paths when unset. |
 
 ---
 
