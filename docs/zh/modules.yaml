@@ -1,0 +1,365 @@
+# ForgeCruise Chinese Architecture Module Taxonomy
+# Single declarative source of truth mapping every Python module under `forgecruise/`
+# and core views/components/utilities under `web/src/` into five semantic domains.
+
+domains:
+  - id: domain-surface
+    order: 1
+    name_zh: 意图写入口与 CLI/Git/PR
+    subtitle_zh: Single Mutation Surface, Spec Contracts & Configuration
+    description_zh: 承载工程师声明任务意图、边界与配置覆盖层的所有写入口与唯一契约模型，将全部状态变更收敛至 Git 文件、CLI 子命令与原生 Pull Request。
+
+  - id: domain-control-plane
+    order: 2
+    name_zh: 编排内核、并发调度与持久化
+    subtitle_zh: Orchestration State Machine, Event-Driven Scheduler & SQLite WAL
+    description_zh: 负责双循环编排状态机、事件驱动持久化线程池调度、按目标分支串行化的 Merge Queue、单写者 SQLite WAL 持久化，以及多项目工作区守护与跨机交接同步。
+
+  - id: domain-sandbox-adapters
+    order: 3
+    name_zh: 隔离沙箱、多托管与外部执行/ADE 适配
+    subtitle_zh: Worktree Isolation, Runners, Git Hosts & Optional ADE
+    description_zh: 以禁用 Hook 与环境脱敏的隔离工作树为安全底座，解耦执行后端（Mock/Codex/Antigravity/Orca）与多代码托管平台（Local/GitHub/GitLab/Bitbucket）。
+
+  - id: domain-review-isolation
+    order: 4
+    name_zh: 三层收敛审查与认识论隔离墙
+    subtitle_zh: Convergent Review, Ephemeral PoC Gate & Epistemic Isolation
+    description_zh: 通过冻结增量范围、大 Diff 分片、独立 Skeptic 误报过滤与临时沙箱 PoC 复现门控收敛缺陷，同时从协议与运行期强制切断编码经验流向独立审查器。
+
+  - id: domain-observability-harness
+    order: 5
+    name_zh: 只读 API/SSE、前端运维台与 Harness 自演进
+    subtitle_zh: Read-Only Console, Telemetry & Advisory Diagnostics
+    description_zh: 提供 100% 只读的 FastAPI/SSE 实时观测接口、三视图 React 运维台，以及基于运行遥测与失败聚类的只读 Harness 诊断建议闭环。
+
+modules:
+  # ------------------------------------------------------------------
+  # 1. domain-surface: 意图写入口与 CLI/Git/PR
+  # ------------------------------------------------------------------
+  - path: forgecruise/cli/main.py
+    domain: domain-surface
+    title_zh: 统一命令行入口（Typer + Rich）
+    summary_zh: 提供单仓与多项目工作区的全套 CLI 子命令（init/doctor/serve/workspace/project/spec/check/verify/review/run/pr/harness/lesson/bot），统一支持 `--json` 输出与确定性退出码。
+    invariants_zh:
+      - 所有人工状态变更必须通过 CLI、Git 文件或原生 PR 完成，不绕过控制面写数据库。
+      - "`run daemon` 与 `run once` 共享 `ProcessFileLock` 单写者互斥与无锁信号停机机制。"
+      - 任意 `Needs You` 暂停态均可映射为一条可复制执行的精确 CLI 恢复指令。
+
+  - path: forgecruise/specs.py
+    domain: domain-surface
+    title_zh: Spec 契约解析与文件系统存储
+    summary_zh: 解析与回写 `specs/active/<ID>-<slug>/spec.md` 的 YAML Frontmatter + Markdown 正文，执行三色 DFS 依赖环检测、分支改道、Promotion Spec 创建与合入归档。
+    invariants_zh:
+      - 运行期严禁自动修改 `spec.md` 以拓宽 `allowed_paths` 或写入瞬态状态。
+      - 依赖图必须保持有向无环（DAG），拒绝自依赖或循环 `depends_on`。
+      - 仅在 PR 成功合入后将契约从 `active/` 原子迁移至 `archive/`。
+
+  - path: forgecruise/config.py
+    domain: domain-surface
+    title_zh: 单仓与多项目配置加载器
+    summary_zh: 统一解析 `.forgecruise/workspace.yaml`、`config.yaml`、`local.yaml` 与环境变量覆盖链，支持通过 `FORGECRUISE_WORKSPACE` 与 `git remote origin` 自动反查当前项目。
+    invariants_zh:
+      - 严格遵循 `workspace.yaml -> config.yaml -> local.yaml -> spec.md -> env` 五层确定性优先级。
+      - "`local.yaml` 仅承载本机路径与运行偏好且被 Git 忽略，绝不污染共享仓库。"
+      - 所有配置模型均启用 `extra="forbid"`，提前拦截拼写错误或非法键。
+
+  - path: forgecruise/models.py
+    domain: domain-surface
+    title_zh: 领域模型与状态枚举唯一真源
+    summary_zh: 定义全系统共享的 Pydantic 领域模型与 `StrEnum`（Spec、Run、TimelineStep、ReviewFinding、HandoffEnvelope、Lesson、TelemetryReport 等）及规范化校验器。
+    invariants_zh:
+      - "`ReviewRequest` 模型结构上不包含 `lessons` 字段，从类型边界固化认识论隔离。"
+      - 前后端 API 契约由此模块经 FastAPI OpenAPI 自动推导生成，避免手工双写。
+      - "`compute_spec_sha` 提供稳定契约指纹，用于运行期防篡改比对。"
+
+  - path: forgecruise/ports.py
+    domain: domain-surface
+    title_zh: 四大核心扩展协议接口
+    summary_zh: 以 `typing.Protocol` 定义 `SpecStore`、`WorkspaceSandbox`、`AgentRunner` 与 `GitHostAdapter` 四大结构化扩展契约，解耦内核与外部工具实现。
+    invariants_zh:
+      - "`AgentRunner.run_review(request)` 签名显式禁止传入 `lessons` 参数。"
+      - "`WorkspaceSandbox` 与 `GitHostAdapter` 接口屏蔽底层 Git/ADE/托管平台差异。"
+      - 控制面仅依赖协议方法，不绑定具体第三方 CLI 或云平台 SDK。
+
+  # ------------------------------------------------------------------
+  # 2. domain-control-plane: 编排内核、并发调度与持久化
+  # ------------------------------------------------------------------
+  - path: forgecruise/engine.py
+    domain: domain-control-plane
+    title_zh: 自主编排双状态机与合并队列内核
+    summary_zh: 驱动 Dispatch/Converge 双循环与单仓完整闭环（认领、编码、边界校验、PR 同步、审查、有界自动修复、验证、受保护分支门控与按目标分支串行化的 Merge Queue）。
+    invariants_zh:
+      - 编码结束后先做确定性路径边界与 Spec 防篡改校验，越界即在提交与建 PR 前暂停。
+      - 自动修复严格受 `max_autofix_rounds` 约束，超限或发生真实冲突立即熔断至 `circuit_breaker_tripped`。
+      - 同一目标分支的合入由 `GitRepoLocks.merge_branch` 串行化，并按 `merge_freshness_policy` 执行试合并复验。
+      - 启动阶段调用 `reconcile_interrupted_runs` 对账恢复异常中断的瞬态 Run。
+
+  - path: forgecruise/scheduler.py
+    domain: domain-control-plane
+    title_zh: 事件驱动并发调度器与进程文件锁
+    summary_zh: 基于持久化线程池与无锁唤醒管道（`_WakeupPipe`）实现零队头阻塞并发调度，配合 `fcntl.flock` 的 `ProcessFileLock` 保障单项目单写者互斥与两阶段优雅停机。
+    invariants_zh:
+      - "`ProcessFileLock` 释放时不删除锁文件 inode，彻底规避 POSIX `flock` 竞态条件。"
+      - 任务完成回调立即唤醒调度循环补位与解锁下游依赖，无需等待轮询间隔。
+      - 路径重叠延迟事件经去重后记录为 `scheduler.deferred`，工作线程异常自动降级为 `needs_human`。
+
+  - path: forgecruise/store.py
+    domain: domain-control-plane
+    title_zh: 单写者 SQLite WAL 存储与 SSE 广播器
+    summary_zh: 维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 与 `local_commit_statuses` 表，负责 Spec 视图投影及进程内/跨进程 SSE 事件分发。
+    invariants_zh:
+      - 所有瞬态运行态（`active`、`needs_human`）仅落库 SQLite WAL，绝不写脏 Git 内的 `spec.md`。
+      - "`events` 表提供单调自增事件账本，支撑独立 CLI 进程与 Web 控制台实时同步。"
+      - 默认启用 WAL 模式与外键约束，兼顾只读并发查询与单写者崩溃安全。
+
+  - path: forgecruise/workspace_daemon.py
+    domain: domain-control-plane
+    title_zh: 多项目工作区守护进程
+    summary_zh: 周期性同步控制面仓库与 `fc/state` 状态分支，按全局与单项目并发配额驱动工作区内全部注册项目，并提供无副作用的待办检查 `inspect_pending_work`。
+    invariants_zh:
+      - 各项目的 `RuntimeStore`、托管仓库与 worktree 目录严格隔离在各自项目状态子目录下。
+      - 单项目异常被局部隔离并写入事件账本，不阻塞同工作区其他项目的正常推进。
+
+  - path: forgecruise/handoff.py
+    domain: domain-control-plane
+    title_zh: 孤儿分支跨机交接通道与控制面同步器
+    summary_zh: 基于孤儿分支 `fc/state` 与 `git push` 乐观并发锁实现 Dispatch/Converge 跨机原子认领、租约过期回收、PR 交接元数据同步与远端状态上报。
+    invariants_zh:
+      - 跨机状态同步完全寄宿于 Git 孤儿分支，零外部数据库或消息队列依赖。
+      - 认领冲突通过远端 ref 原子 CAS 拒绝（`ClaimConflictError`），避免多机重复派发同一 Spec。
+
+  - path: forgecruise/repos.py
+    domain: domain-control-plane
+    title_zh: 多项目托管仓库管理器
+    summary_zh: 在多项目控制面模式下负责目标仓库的隔离克隆（`.forgecruise/state/repos/<id>`）、远端分支同步以及语言无关的 `setup_cmd` 初始化执行。
+    invariants_zh:
+      - 所有受管仓库的 `git` 子进程均强制禁用仓库 Hook 并清洗敏感凭据环境变量。
+      - 初始化与同步结果通过结构化 `RepoSyncResult` 反馈给工作区编排层。
+
+  # ------------------------------------------------------------------
+  # 3. domain-sandbox-adapters: 隔离沙箱、多托管与外部执行/ADE 适配
+  # ------------------------------------------------------------------
+  - path: forgecruise/workspace.py
+    domain: domain-sandbox-adapters
+    title_zh: 隔离 Worktree 沙箱与确定性路径边界守卫
+    summary_zh: 管理任务隔离 `git worktree` 生命周期，提供环境变量白名单清洗、路径重叠判定、`evaluate_path_boundaries` 边界守卫、`verify_cmd` 执行与 `run_ephemeral_poc_test` 临时 PoC 沙箱。
+    invariants_zh:
+      - 所有 `git` 子进程强制注入 `-c core.hooksPath=/dev/null`，防止恶意仓库 Hook 执行。
+      - 验证与 Agent 子进程仅继承最小白名单环境变量，严格剥离 Token、SSH Socket 与 Git 覆盖变量。
+      - "`GitRepoLocks` 严格维护 `merge_branch -> git_admin -> spec_store -> runtime_store` 全局锁序。"
+      - PoC 临时工作树路径禁止穿越或触碰 `.git`，执行完毕无条件清理。
+
+  - path: forgecruise/runners/mock.py
+    domain: domain-sandbox-adapters
+    title_zh: 零算力离线确定性剧本执行器（MockRunner）
+    summary_zh: 面向离线演示、回归测试与架构轨迹录制的确定性执行器，支持按轮次脚本化编码修改、超时续跑、审查发现、Skeptic 裁决与 PoC 复现提案。
+    invariants_zh:
+      - 完整实现 `AgentRunner` 协议并记录每次 `coding_calls`（含 lessons）与 `review_calls`（零 lessons）。
+      - 零网络调用与零模型 Token 消耗，确保测试与轨迹录制高速且可复现。
+
+  - path: forgecruise/runners/codex.py
+    domain: domain-sandbox-adapters
+    title_zh: Codex CLI 执行与独立审查适配器
+    summary_zh: 封装 `codex exec --json` 进程调用，构建编码/自动修复 Prompt（注入激活经验）与独立审查/Skeptic/PoC Prompt（零经验注入），处理超时截断与结构化 JSON 解析。
+    invariants_zh:
+      - 编码与审查分别通过独立的 `build_coding_prompt` 与 `build_review_prompt` 构造输入。
+      - 子进程在清洗后的环境中运行，并强制实施可配置的超时控制与结构化错误处理。
+
+  - path: forgecruise/runners/antigravity.py
+    domain: domain-sandbox-adapters
+    title_zh: Antigravity CLI 执行与独立审查适配器
+    summary_zh: 封装 `agy --output-format json` 与严格 JSON Schema 约束输出，支持模型路由、超时续跑与零经验隔离的独立审查、Skeptic 校验及 PoC 提案生成。
+    invariants_zh:
+      - 审查阶段绝不复用编码会话上下文，严格使用无经验提示词与独立输出 Schema。
+      - 所有 CLI 调用均经过最小白名单环境过滤并保留可追溯日志摘录。
+
+  - path: forgecruise/ade/orca.py
+    domain: domain-sandbox-adapters
+    title_zh: 可选 Orca ADE 集成后端
+    summary_zh: 提供 Linux 安全的 Orca CLI 解析、零焦点抢占后台 worktree 编排、`--unread` 状态投影、跨平台 PR/MR 链接挂载及支持续跑与隔离审查会话的 `OrcaAgentRunner`。
+    invariants_zh:
+      - 在 Linux 下自动规避屏幕阅读器 `/usr/bin/orca`，仅绑定真实的 Orca ADE 二进制。
+      - 审查会话与编码会话严格隔离，不共享对话历史以守住认识论隔离墙。
+
+  - path: forgecruise/hosts/local.py
+    domain: domain-sandbox-adapters
+    title_zh: 零网络离线本地 Git 托管适配器
+    summary_zh: 在无外部网络环境下利用 SQLite 模拟 Pull Request、审批与状态检查，并采用 `git merge-tree --write-tree` + `commit-tree` + `read-tree` 无污染落地合入。
+    invariants_zh:
+      - 合入过程不切换主工作区分支，不污染工程师未提交的草稿或本地修改。
+      - 支持 `squash`、`merge`、`rebase` 策略及真实冲突检测。
+
+  - path: forgecruise/hosts/github.py
+    domain: domain-sandbox-adapters
+    title_zh: GitHub CLI 与 GitHub App 凭据适配器
+    summary_zh: 薄封装官方 `gh pr` CLI 管理 Pull Request、CI 状态检查、评论元数据与分支合入，并支持 GitHub App 安装令牌的自动签发与续期。
+    invariants_zh:
+      - 凭据解析与签名全程驻留内存或只读密钥文件，绝不向日志或工作区泄露私钥。
+      - 受保护分支审批严格校验独立人工评审结果，不与 Bot 账号混用。
+
+  - path: forgecruise/hosts/gitlab.py
+    domain: domain-sandbox-adapters
+    title_zh: 纯标准库 GitLab REST API 托管适配器
+    summary_zh: 基于 Python 标准库 HTTP 客户端对接 GitLab SaaS 与自托管实例的 Merge Request 生命周期、Pipeline 状态检查、评论同步与合入操作。
+    invariants_zh:
+      - 零第三方 HTTP SDK 依赖，严格区分 Bot Token 与人工审批 Token 来源。
+      - 统一通过 `PullRequestInfo` 向上层引擎输出平台无关的 PR/MR 视图。
+
+  - path: forgecruise/hosts/bitbucket.py
+    domain: domain-sandbox-adapters
+    title_zh: 纯标准库 Bitbucket Cloud/Server 托管适配器
+    summary_zh: 基于 Python 标准库对接 Bitbucket Cloud 与自托管 Server/Data Center 的 Pull Request、Build Status、任务评论与审批合入流程。
+    invariants_zh:
+      - 自动适配 Cloud 与 Server 两套 REST 语义并映射为统一的 `GitHostAdapter` 协议。
+      - 永不在日志或错误信息中回显访问凭据。
+
+  # ------------------------------------------------------------------
+  # 4. domain-review-isolation: 三层收敛审查与认识论隔离墙
+  # ------------------------------------------------------------------
+  - path: forgecruise/review.py
+    domain: domain-review-isolation
+    title_zh: 三层收敛审查编排与 PoC 门控引擎
+    summary_zh: 编排零经验独立审查全流程：Round 0 大 Diff 分片与去重、后续轮次冻结增量范围与单调收敛守卫、独立 Skeptic 误报过滤，以及临时沙箱 PoC 复现门控与只读断言。
+    invariants_zh:
+      - 每次审查前后执行工作区快照比对，若审查器或 PoC 生成器篡改工作区立即抛出 `ReadOnlyReviewViolationError`。
+      - 独立审查、Skeptic 校验与 PoC 生成三个阶段均零经验注入，彻底阻断共享提示词盲区。
+      - 遵循“无复现，不阻塞”可选门控原则：PoC 测试通过即反驳误报并降级，失败则携带精简复现摘录喂给自动修复。
+
+  - path: forgecruise/harness/lessons.py
+    domain: domain-review-isolation
+    title_zh: 仓内版本化经验存储与认识论隔离注入器
+    summary_zh: 管理 `specs/lessons/<LES-ID>.yaml` 的候选提炼、激活与归档生命周期，并通过 `LessonInjector` 仅向匹配 `kind` 与 `path_globs` 的编码及自动修复阶段注入激活经验。
+    invariants_zh:
+      - "`LessonInjector.select_for_coding` 仅筛选 `status == active` 的版本化经验，绝不自动激活候选经验。"
+      - 经验注入范围严格限定于编码/自动修复，绝不流向 `AgentRunner.run_review`。
+
+  # ------------------------------------------------------------------
+  # 5. domain-observability-harness: 只读 API/SSE、前端运维台与 Harness 自演进
+  # ------------------------------------------------------------------
+  - path: forgecruise/api/app.py
+    domain: domain-observability-harness
+    title_zh: 只读 FastAPI 接口与跨进程 SSE 流服务
+    summary_zh: 暴露单仓与多项目聚合的严格只读 `/api/*` REST 接口、监听进程内队列与 WAL 事件账本的 `/api/events` SSE 推送流、前端静态资源托管及演示工作区工厂。
+    invariants_zh:
+      - "`/api/*` 路由 100% 为只读 `GET` 与 SSE 端点，禁止暴露任何写操作 HTTP 接口。"
+      - OpenAPI Schema 作为前端 `web/src/api/schema.d.ts` 的唯一代码生成源。
+
+  - path: forgecruise/harness/telemetry.py
+    domain: domain-observability-harness
+    title_zh: 运行遥测与阶段延迟分位数聚合器
+    summary_zh: 从历史 `RunRecord` 与 `ReviewFinding` 聚合四态运行分布、一次通过率、平均自动修复轮数、人工介入率、误报过滤率以及编码/审查/修复/验证四阶段 P50/P95 延迟。
+    invariants_zh:
+      - 纯只读确定性聚合函数，不产生任何状态副作用。
+
+  - path: forgecruise/harness/diagnostics.py
+    domain: domain-observability-harness
+    title_zh: 失败聚类分析与只读改进建议顾问
+    summary_zh: 按路径越界、熔断失败、验证瓶颈等维度聚类高频异常，生成附带证据与可执行 CLI 指令的只读 `Suggestion` 列表，并组装完整 `HarnessSnapshot`。
+    invariants_zh:
+      - 所有诊断建议均为只读顾问输出，绝不自动修改配置、Spec 或仓库代码。
+
+  - path: web/src/api/client.ts
+    domain: domain-observability-harness
+    title_zh: 只读类型化 API 客户端与 SSE 订阅 Hook
+    summary_zh: 基于 OpenAPI 生成类型封装纯 `GET` 查询接口（项目、概览、Specs、Runs、Harness）及按事件作用域防抖分发的 `useLiveEvents` 实时更新 Hook。
+    invariants_zh:
+      - 仅发起只读 HTTP `GET` 与 `EventSource` 请求，不承担任何写操作状态变更。
+
+  - path: web/src/App.tsx
+    domain: domain-observability-harness
+    title_zh: 前端运维台顶层壳层与全局筛选协调器
+    summary_zh: 整合 `Specs`/`Runs`/`Harness` 三视图导航、项目切换器、Owner 筛选器、URL 查询参数双向同步、SSE 实时刷新调度与明暗主题切换。
+    invariants_zh:
+      - 保持三视图精简架构，所有视图状态均可经 URL 分享与复现。
+
+  - path: web/src/views/SpecsView.tsx
+    domain: domain-observability-harness
+    title_zh: Live-Ops 三分区 Specs 工作台
+    summary_zh: 呈现顶部实时漏斗与运行中任务直跳胶囊、高对比度 `Needs You` 干预横幅，以及严格隔离的 `Active Pipeline`、`Draft Pool`、`Archive` 三分区视图。
+    invariants_zh:
+      - 无待处理人工门控时 `Needs You` 横幅零占位，聚焦高信噪比信号。
+
+  - path: web/src/components/SpecTable.tsx
+    domain: domain-observability-harness
+    title_zh: 高密度 Specs 表格与分组视图
+    summary_zh: 以紧凑单行表格展示就绪态（`Runnable`/`Blocked`）、集成分支与 Promotion 进度条、阻塞上游跳转及 PR/Run 快捷入口，支持按状态、分支或 Owner 折叠分组。
+    invariants_zh:
+      - 严格基于只读投影渲染就绪态与依赖阻塞关系，避免前端重算状态机。
+
+  - path: web/src/components/StacksDagView.tsx
+    domain: domain-observability-harness
+    title_zh: 集成分支栈与拓扑深度 DAG 视图
+    summary_zh: 在 `Active Pipeline` 内按集成分支栈和左至右拓扑深度绘制 Spec 依赖 DAG，悬停节点无抖动高亮上下游依赖链并展示 Promotion 合并进度。
+    invariants_zh:
+      - 依赖层级完全由 `depends_on` 与 `promote_from` 确定性推导。
+
+  - path: web/src/components/SpecDrawer.tsx
+    domain: domain-observability-harness
+    title_zh: 侧滑 Spec 契约抽屉
+    summary_zh: 按需懒加载单条 Spec 全量正文并提供 `Rendered`/`Raw` 安全切换，展示 Owner、交接状态、Run 历史、外链 PR、依赖导航与一键复制恢复 CLI。
+    invariants_zh:
+      - 全程只读浏览，人工决策通过复制精确 CLI 命令回到终端或 PR 完成。
+
+  - path: web/src/components/StatusBadge.tsx
+    domain: domain-observability-harness
+    title_zh: 统一语义状态与门控徽章组件
+    summary_zh: 为 Spec 状态、Run 阶段、四种 `Needs You` 门控与审查严重级别提供一致的语义色彩与可读标签映射。
+    invariants_zh:
+      - 徽章语义与后端枚举值严格对齐，确保跨视图视觉认知一致。
+
+  - path: web/src/components/CopyCommand.tsx
+    domain: domain-observability-harness
+    title_zh: 一键复制 CLI 命令组件
+    summary_zh: 在 `Needs You` 横幅、抽屉与 Harness 建议卡片中渲染精确的 `forgecruise ...` 命令行并提供无副作用的一键复制反馈。
+    invariants_zh:
+      - 只复制后端下发的只读 `suggested_cli` / `cli_command`，不在浏览器端执行写操作。
+
+  - path: web/src/views/RunsView.tsx
+    domain: domain-observability-harness
+    title_zh: 实时执行监控与轮次收敛调试器
+    summary_zh: 提供可筛选的 Run 侧边栏、运行中实时计时器、跨轮阶段延迟瀑布流、可折叠 `Round N` 卡片、微步骤状态条、内联收敛发现列表与日志/Diff 折叠面板。
+    invariants_zh:
+      - 清晰区分主步骤与轻量校验微步骤，直观暴露跨轮收敛轨迹与 PoC 复现摘录。
+
+  - path: web/src/views/HarnessView.tsx
+    domain: domain-observability-harness
+    title_zh: Harness 遥测诊断与经验目录视图
+    summary_zh: 聚焦未解决风险建议并支持切换历史记录，展示四态运行分布、误报过滤率、四阶段 P50/P95 延迟、可折叠失败聚类及可全文检索的 `specs/lessons/` 目录。
+    invariants_zh:
+      - 所有建议均以只读顾问形态呈现，并提供 `source_run_id` 直跳 `Runs` 溯源。
+
+  - path: web/src/utils/convergence.ts
+    domain: domain-observability-harness
+    title_zh: 轮次归组与审查收敛差分纯函数
+    summary_zh: 将时间线步骤与审查发现按 `round_num` 归组，计算跨轮收敛状态（`fixed`/`recurred`/`escalated`/`new`/`open`）、过滤处置标记与延迟瀑布流分段。
+    invariants_zh:
+      - 100% 无副作用纯函数，便于单元测试覆盖收敛边界条件。
+
+  - path: web/src/utils/specPartitions.ts
+    domain: domain-observability-harness
+    title_zh: Specs 三分区与漏斗归类工具
+    summary_zh: 定义 `Active Pipeline`/`Draft Pool`/`Archive` 分区判定、`Needs You` 识别、`Runnable`/`Blocked` 就绪态判断与多项目复合键构造。
+    invariants_zh:
+      - 保证任意 Spec 精确落入且仅落入三个分区之一。
+
+  - path: web/src/utils/urlState.ts
+    domain: domain-observability-harness
+    title_zh: 控制台 URL 查询状态双向编解码器
+    summary_zh: 在浏览器 URL 查询参数与前端视图、项目、Owner、分区、筛选及抽屉选中状态之间执行无损双向同步。
+    invariants_zh:
+      - 仅写入偏离默认值的参数，保持链接简洁且刷新可还原。
+
+  - path: web/src/utils/markdown.tsx
+    domain: domain-observability-harness
+    title_zh: 安全 Markdown 渲染与验收清单统计
+    summary_zh: 不依赖 `dangerouslySetInnerHTML`，以纯 React AST/块级解析安全渲染 Spec 契约 Markdown，并统计验收清单完成进度。
+    invariants_zh:
+      - 严格过滤不安全 URL 协议，杜绝富文本渲染引发的 XSS 风险。
+
+  - path: web/src/utils/format.ts
+    domain: domain-observability-harness
+    title_zh: 耗时格式化与安全外链校验工具
+    summary_zh: 提供毫秒耗时、运行中经过时间、相对时间戳的人类可读格式化以及 `http(s)` 外部 PR 链接安全校验。
+    invariants_zh:
+      - 仅放行显式安全的 `http://` 与 `https://` 外部链接。
