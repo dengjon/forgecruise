@@ -9,31 +9,39 @@ import time
 from pathlib import Path
 
 from forgecruise.config import (
+    HandoffMode,
     MergeFreshnessPolicy,
     PathOverlapPolicy,
     ProjectConfig,
+    WorkerRole,
     load_config,
     specs_root_path,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
     FindingSeverity,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     Lesson,
     NeedsHumanGate,
     ReviewRequest,
     ReviewResult,
     RunPhase,
     RunRecord,
+    RunStage,
     SpecKind,
     SpecStatus,
     StepKind,
+    utc_now_iso,
 )
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
-from forgecruise.specs import FilesystemSpecStore
+from forgecruise.specs import FilesystemSpecStore, compute_spec_sha
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import GitWorktreeSandbox
 
@@ -841,3 +849,205 @@ def test_merge_freshness_merge_if_clean_and_drift_text_conflict_gate(
     assert runs_2[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "app/shared.py" in runs_2[0].status_reason
     assert trial_merge_calls == 0
+
+
+def test_claim_resumes_pre_pr_needs_human_on_fresh_ready_for_converge_handoff(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Pre-PR NEEDS_HUMAN pauses resume via READY_FOR_CONVERGE handoff unless head_sha matches."""
+    bare_origin = tmp_path / "bare-origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    _git(temp_repo, "push", "-u", "origin", "main")
+    _create_branch(temp_repo, "feat/handoff-resume")
+    _git(temp_repo, "push", "-u", "origin", "feat/handoff-resume")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "handoff_mode": HandoffMode.GIT_STATE,
+            "worker_role": WorkerRole.CONVERGE,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        prepend_worktree_pythonpath=True,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+        handoff_channel=channel,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pre-pr-handoff-resume",
+        title="Resume pre-PR pause from fc/state",
+        target_branch="feat/handoff-resume",
+        allowed_paths=["app/resume.py"],
+    )
+    spec = spec_store.mark_ready(spec.id)
+    branch_name = f"fc/{spec.id}-{spec.slug}"
+    _create_branch(temp_repo, branch_name)
+    new_head_sha = _commit_files_on_branch(
+        temp_repo,
+        branch_name,
+        {"app/resume.py": "RESUMED = True\n"},
+        "feat: dispatch updated branch",
+    )
+    _git(temp_repo, "push", "-u", "origin", branch_name)
+
+    # 1. Pre-PR pause with pr_number=None and same head_sha must NOT resume
+    paused_same = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        stage=RunStage.CONVERGE,
+        branch_name=branch_name,
+        target_branch=spec.target_branch,
+        pr_number=None,
+        head_sha=new_head_sha,
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason="Paused pre-PR on same head.",
+    )
+    runtime_store.create_run(paused_same)
+    channel.publish_envelope(
+        HandoffEnvelope(
+            project_id=cfg.project_name,
+            spec_id=spec.id,
+            spec_sha=compute_spec_sha(spec),
+            executor_host="host-dispatch",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.READY_FOR_CONVERGE,
+            branch_name=branch_name,
+            head_sha=new_head_sha,
+        )
+    )
+    selected_same, _ = engine.select_dispatchable_specs(
+        max_slots=1, worker_role=WorkerRole.CONVERGE
+    )
+    assert selected_same == []
+    assert engine.claim_spec_run(spec, stage=RunStage.CONVERGE) is None
+
+    # 2. Pre-PR pause with pr_number=None and stale head_sha MUST be claimable
+    paused_stale_head = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        stage=RunStage.CONVERGE,
+        branch_name=branch_name,
+        target_branch=spec.target_branch,
+        pr_number=None,
+        head_sha="0" * 40,
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason="Paused pre-PR on older head.",
+    )
+    runtime_store.create_run(paused_stale_head)
+    selected_stale, _ = engine.select_dispatchable_specs(
+        max_slots=1, worker_role=WorkerRole.CONVERGE
+    )
+    assert [item.id for item in selected_stale] == [spec.id]
+    stale_claim = engine.claim_spec_run(spec, stage=RunStage.CONVERGE)
+    assert stale_claim is not None
+    runtime_store.update_run(
+        stale_claim[0].model_copy(update={"phase": RunPhase.ABORTED, "finished_at": utc_now_iso()})
+    )
+
+    # 3. Pre-PR pause with pr_number=None and head_sha=None MUST be selectable, claimable, and run
+    paused_no_head = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        stage=RunStage.CONVERGE,
+        branch_name=branch_name,
+        target_branch=spec.target_branch,
+        pr_number=None,
+        head_sha=None,
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        status_reason="Paused pre-PR before head_sha recorded.",
+    )
+    runtime_store.create_run(paused_no_head)
+    selected, _ = engine.select_dispatchable_specs(max_slots=1, worker_role=WorkerRole.CONVERGE)
+    assert [item.id for item in selected] == [spec.id]
+    runs = engine.tick(worker_role=WorkerRole.CONVERGE)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+
+
+def test_claim_resumes_cleared_fc_state_after_completed_dispatch_under_worker_role_all(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Cleared fc/state after a finished DISPATCH run re-claims under WorkerRole.ALL."""
+    bare_origin = tmp_path / "bare-origin-all.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    _git(temp_repo, "push", "-u", "origin", "main")
+    _create_branch(temp_repo, "feat/cleared-state")
+    _git(temp_repo, "push", "-u", "origin", "feat/cleared-state")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "handoff_mode": HandoffMode.GIT_STATE,
+            "worker_role": WorkerRole.ALL,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        prepend_worktree_pythonpath=True,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = MockRunner(
+        {"FIX-001": MockScenario(initial_files={"app/reclaimed.py": "RECLAIMED = True\n"})}
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        handoff_channel=channel,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cleared-dispatch-all",
+        title="Re-execute cleared dispatch under role all",
+        target_branch="feat/cleared-state",
+        allowed_paths=["app/reclaimed.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Simulate a completed DISPATCH run whose fc/state envelope was later cleared
+    finished_dispatch = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.IN_REVIEW,
+        stage=RunStage.DISPATCH,
+        branch_name=f"fc/{spec.id}-{spec.slug}",
+        target_branch=spec.target_branch,
+        status_reason="Dispatched and handed off to Converge.",
+        finished_at=utc_now_iso(),
+    )
+    runtime_store.create_run(finished_dispatch)
+
+    selected, _ = engine.select_dispatchable_specs(max_slots=1, worker_role=WorkerRole.ALL)
+    assert [item.id for item in selected] == [spec.id]
+    runs = engine.tick(worker_role=WorkerRole.ALL)
+    assert len(runs) == 1
+    assert runs[0].stage == RunStage.FULL
+    assert runs[0].phase == RunPhase.MERGED

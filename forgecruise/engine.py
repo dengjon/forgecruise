@@ -1163,7 +1163,7 @@ class WorkflowEngine:
         ):
             if stage == RunStage.CONVERGE:
                 return True
-            if stage == RunStage.DISPATCH and self._handoff_enabled():
+            if stage in {RunStage.DISPATCH, RunStage.FULL} and self._handoff_enabled():
                 envelopes = self._read_handoff_envelopes(pull_first=False)
                 return spec.id.upper() not in envelopes
 
@@ -1171,29 +1171,29 @@ class WorkflowEngine:
             stage == RunStage.CONVERGE
             and not spec.is_promotion
             and latest.phase == RunPhase.NEEDS_HUMAN
-            and latest.pr_number is not None
-            and latest.head_sha
         ):
-            pr = self.host.get_pull_request(
-                branch_name=latest.branch_name,
-                pr_number=latest.pr_number,
-            )
-            if (
-                pr is not None
-                and pr.state == PullRequestState.OPEN
-                and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
-                and live_sha != latest.head_sha
-            ):
-                return True
+            if latest.pr_number is not None and latest.head_sha:
+                pr = self.host.get_pull_request(
+                    branch_name=latest.branch_name,
+                    pr_number=latest.pr_number,
+                )
+                if (
+                    pr is not None
+                    and pr.state == PullRequestState.OPEN
+                    and (live_sha := self._resolve_live_pr_head_sha(latest.branch_name, pr))
+                    and live_sha != latest.head_sha
+                ):
+                    return True
             envelopes = self._read_handoff_envelopes(pull_first=False)
             envelope = envelopes.get(spec.id.upper())
-            if (
-                envelope is not None
-                and envelope.state == HandoffState.READY_FOR_CONVERGE
-                and envelope.head_sha
-                and envelope.head_sha != latest.head_sha
-            ):
-                return True
+            if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:
+                already_paused_same_head = (
+                    latest.head_sha is not None
+                    and envelope.head_sha is not None
+                    and latest.head_sha == envelope.head_sha
+                )
+                if not already_paused_same_head:
+                    return True
 
         return False
 
