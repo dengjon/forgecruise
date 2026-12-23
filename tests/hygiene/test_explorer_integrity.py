@@ -436,13 +436,75 @@ def test_dual_granularity_tour_anchor_resolution_and_failure_guards(tmp_path: Pa
         )
 
 
+def test_live_tours_and_codebase_map_sync_integrity() -> None:
+    extractor = _load_extractor_module()
+    payload = extractor.extract_explorer_payload(
+        repo_root=REPO_ROOT,
+        require_tours=True,
+        skip_traces=True,
+    )
+
+    tours = payload["tours"]
+    assert len(tours) == 6, f"Expected 6 dual-granularity Chinese tours, found {len(tours)}"
+    assert [tour["order"] for tour in tours] == [1, 2, 3, 4, 5, 6]
+    assert [tour["id"] for tour in tours] == [
+        "tour-01-lifecycle",
+        "tour-02-review-poc",
+        "tour-03-concurrency",
+        "tour-04-multi-project-handoff",
+        "tour-05-promotion-stacks",
+        "tour-06-console-harness-orca",
+    ]
+
+    for tour in tours:
+        assert CJK_RE.search(tour["title"]), f"Expected Chinese title in {tour['id']}"
+        assert CJK_RE.search(tour["body_markdown"]), f"Expected Chinese body in {tour['id']}"
+        steps = tour["steps"]
+        assert len(steps) >= 5, f"Tour {tour['id']} must have >= 5 macro steps, got {len(steps)}"
+        deep_dives = [dd for step in steps for dd in step["deep_dives"]]
+        assert len(deep_dives) >= 2, (
+            f"Tour {tour['id']} must have >= 2 expandable deep_dives, got {len(deep_dives)}"
+        )
+        for step in steps:
+            assert step["code_refs"], f"Tour {tour['id']} step {step['id']} missing code_refs"
+            for ref in [*step["code_refs"], *step["test_refs"]]:
+                assert ref["snippet"].strip(), (
+                    f"Empty AST snippet for {ref['file']}::{ref['symbol']}"
+                )
+                assert ref["start_line"] <= ref["end_line"]
+            for dd in step["deep_dives"]:
+                assert dd["code_refs"], f"Tour {tour['id']} deep_dive {dd['id']} missing code_refs"
+                for ref in [*dd["code_refs"], *dd["test_refs"]]:
+                    assert ref["snippet"].strip(), (
+                        f"Empty AST snippet for {ref['file']}::{ref['symbol']}"
+                    )
+                    assert ref["start_line"] <= ref["end_line"]
+
+    # Strict byte-for-byte sync check for auto-generated docs/zh/codebase-map.md
+    codebase_map_file = REPO_ROOT / "docs" / "zh" / "codebase-map.md"
+    assert codebase_map_file.is_file(), "Missing docs/zh/codebase-map.md"
+    expected_md = extractor.render_codebase_map_markdown(payload)
+    actual_md = codebase_map_file.read_text(encoding="utf-8")
+    assert actual_md == expected_md, (
+        "docs/zh/codebase-map.md is out of sync with AST + docs/zh/modules.yaml. "
+        "Run `python3 docs-app/scripts/extract_explorer_data.py --sync-codebase-map`."
+    )
+
+
 def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) -> None:
     out1 = tmp_path / "explorer-1.json"
     out2 = tmp_path / "explorer-2.json"
 
     t0 = time.monotonic()
     subprocess.run(
-        [sys.executable, str(EXTRACTOR_PATH), "--out", str(out1)],
+        [
+            sys.executable,
+            str(EXTRACTOR_PATH),
+            "--require-tours",
+            "--check-codebase-map",
+            "--out",
+            str(out1),
+        ],
         cwd=REPO_ROOT,
         check=True,
     )
@@ -450,7 +512,7 @@ def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) ->
     assert elapsed_sec < 15.0, f"Extractor took too long ({elapsed_sec:.2f}s)"
 
     subprocess.run(
-        [sys.executable, str(EXTRACTOR_PATH), "--out", str(out2)],
+        [sys.executable, str(EXTRACTOR_PATH), "--require-tours", "--out", str(out2)],
         cwd=REPO_ROOT,
         check=True,
     )
@@ -471,8 +533,12 @@ def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) ->
             f"Legacy identifier {label} ({found.group(0)!r}) found in explorer JSON"
         )
 
-    # Also scan docs/zh/modules.yaml and docs-app/scripts/extract_explorer_data.py for legacy tags
-    for tracked_file in (MODULES_YAML_PATH, EXTRACTOR_PATH):
+    # Also scan docs/zh/modules.yaml, docs/zh/tours/*.md, and extractor script for legacy tags
+    for tracked_file in (
+        MODULES_YAML_PATH,
+        EXTRACTOR_PATH,
+        *sorted((REPO_ROOT / "docs" / "zh" / "tours").glob("*.md")),
+    ):
         content = tracked_file.read_text(encoding="utf-8")
         assert home_prefix not in content, f"Workstation path leaked in {tracked_file.name}"
         for label, pattern in LEGACY_PATTERNS:
@@ -482,6 +548,7 @@ def test_cli_extraction_golden_traces_determinism_and_hygiene(tmp_path: Path) ->
             )
 
     data = json.loads(raw1)
+    assert len(data["tours"]) == 6
     expected_top_keys = {
         "schema_version",
         "stats",

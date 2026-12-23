@@ -1,6 +1,6 @@
 # 实战工作流手册：编写 Spec 与处理四个 Needs You 节点
 
-本文档面向日常使用 ForgeCruise 交付代码的工程师，梳理从初始化项目、编写契约到合入归档的标准操作闭环。
+本文档聚焦日常使用 ForgeCruise 交付代码的 CLI 与运维操作清单。若需深入了解底层状态机、三层审查算法、并发锁序或跨机交接源码实现，请直接跳转对应的[双粒度实现导览](README.md#四六篇双粒度中文实现导览代码锚定ci-零漂移校验)。
 
 ---
 
@@ -24,7 +24,7 @@ forgecruise spec new fix normalize-cursor-parsing \
 forgecruise spec check FIX-001
 forgecruise spec ready FIX-001
 
-# 4. 执行单次同步编排（或运行 forgecruise run daemon 持续监听）
+# 4. 执行单次同步编排（或使用 --drain / daemon 持续并发调度）
 forgecruise run once --spec FIX-001
 
 # 5. 若目标分支为受保护分支 main，人工确认后批准合入
@@ -33,14 +33,14 @@ forgecruise pr approve FIX-001
 
 ### 方式 B：独立多仓库控制面模式（推荐用于纯工具仓自举与多仓团队）
 
-若希望目标代码仓保持 100% 纯净（零 `specs/` 与部署态配置污染），可建立独立控制面仓（如 `engineering-specs`）。执行 `forgecruise workspace init` 时，CLI 会自动写入 `.gitignore` 规则（`.forgecruise/state/`、`.forgecruise/local.yaml`、`*.pem`），并在不存在时生成初始 `README.md` 与 `AGENTS.md`（不覆盖已有文件，可用 `--no-docs` 关闭）：
+若希望目标代码仓保持 100% 纯净（零 `specs/` 与部署态配置污染），可建立独立控制面仓（如 `engineering-specs`）。执行 `forgecruise workspace init` 时，CLI 会自动写入 `.gitignore`（`.forgecruise/state/`、`.forgecruise/local.yaml`、`*.pem`）并在不存在时生成初始 `README.md` 与 `AGENTS.md`（可用 `--no-docs` 关闭）：
 
 ```bash
 # 1. 初始化多项目工作区（可选同步写入 github_app 元数据）
 forgecruise workspace init --runner antigravity --host github \
   --app-id 123456 --installation-id 789012
 
-# 2. 或使用 bot setup 一步持久化 github_app 配置并安全安装 chmod 600 私钥
+# 2. 或使用 bot setup 一步持久化 github_app 配置并安装 chmod 600 私钥
 forgecruise bot setup \
   --app-id 123456 --installation-id 789012 \
   --bot-name "forgecruise-bot[bot]" \
@@ -62,127 +62,29 @@ forgecruise run daemon --all-projects
 forgecruise serve --host 0.0.0.0 --port 8787
 ```
 
-### 方式 C：三种协作模式与双循环（Solo / 共享主机 / 混合分阶段）
+> **防误用护栏**：目录已存在 `.forgecruise/workspace.yaml` 时，`forgecruise init` 会以退出码 `1` 拒绝并提示改用 `forgecruise project add`；反之已存在 `.forgecruise/config.yaml` 时，`forgecruise workspace init` 同样拒绝，避免单仓与多项目配置混用。
 
-无需修改 Spec 编写方式，ForgeCruise 可平滑演进至团队协作：
-
-| 协作模式 | 拓扑说明 | 典型启动命令 |
-| --- | --- | --- |
-| **单人模式（Solo）** | 个人开发机以 `worker_role: all` 运行单仓或本地多项目工作区。 | `forgecruise run once` / `forgecruise run daemon` |
-| **共享主机模式（Shared-Host）** | 一台团队服务器统一托管 GitHub、GitLab 与 Bitbucket（Cloud / Server）多仓库，配合只读团队控制台与反向代理/内网 SSO。 | `forgecruise run daemon --all-projects` + `forgecruise serve` |
-| **混合分阶段模式（Hybrid Split-Stage）** | 工程师本机运行轻量 **Dispatch 内循环**（`--role dispatch --owner me`）完成编码、路径守卫与快速验证，通过无平台锁定的孤儿分支 `fc/state` 交接；共享主机运行 **Converge 外循环**（`--role converge --all-projects`）执行独立审查、完整 CI 校验与合入。 | 本机：`forgecruise run daemon --all-projects --role dispatch --owner me`<br>服务器：`forgecruise run daemon --all-projects --role converge` |
-
-> **跨平台 `fc/state` 交接与远端失败可见性**：开启 `handoff_mode: git_state` 后，本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台的 `Needs You` 横幅与 `/api/events` SSE 会直接展示该失败与恢复命令。
-
-### 集成分支与 Promotion Spec（多 Spec 协同交付）
-
-当多个 Spec 面向同一共享集成分支（如 `feat/multi-mode-collab`）协作开发时：
-1. 在子 Spec 中声明 `target_branch: feat/multi-mode-collab` 与可选 `base_branch: main`（自动创建远端集成分支），或使用 `forgecruise spec retarget <ID...> --target-branch feat/multi-mode-collab --base-branch main` 原子重定目标；
-2. 使用 `forgecruise spec promote feat/multi-mode-collab --into main --merge-strategy merge` 生成 **Promotion Spec**（`promote_from: feat/multi-mode-collab`）；
-3. 默认 `wait_for_branch_specs: true` 会等待该集成分支下所有未关闭子 Spec 合入，按 `base_sync_strategy`（`trial_merge` / `merge_base` / `none`）验证目标分支漂移，并执行零经验注入的整体集成审查（`integration_review: true`）后统一合入 `main`。
-
-### 长任务超时与进展感知续跑（Progress-Aware Continuation）
-
-- 编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在 `workspace.yaml`、`config.yaml`、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；
-- 当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
-
-### 三层收敛审查体系（Convergent Review & “无复现，不阻塞”）
-
-ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供三层递进式收敛审查防线，杜绝审查发散与幻觉误报：
-
-1. **第一层：冻结增量范围与单调收敛守卫**
-   - `scope_policy: frozen_delta`：从第 1 轮自动修复复审起，仅允许阻塞性结论针对 Round 0 冻结的 Issue Ledger 未解决项（`origin_finding_id` 或规范指纹匹配）或本轮新增改动文件 `delta_changed_files`，对未触碰文件的越界阻塞项确定性降级为 `minor`（`disposition: downgraded_out_of_scope`）；
-   - `enforce_monotonic_convergence: true`：若阻塞发现数连续 `max_stagnant_rounds` 轮未下降或出现“修好又复现”的乒乓震荡，控制面提前熔断至 `circuit_breaker_tripped`，避免无效消耗。
-2. **第二层：Round 0 大 Diff 分片审查与独立质疑验证器（Skeptic Verifier）**
-   - `shard_large_diffs: true`：当 Round 0 变更超过 `shard_diff_threshold_bytes`（默认 48 KiB）时，按模块亲和性确定性切分为至多 `max_review_shards` 个分片并行审查（并发上限 `max_parallel_shards`），并自动去重合并；
-   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立 `skeptic_verifier_runner`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现。
-3. **第三层：临时沙箱 PoC 复现验证门控（“无复现，不阻塞”）**
-   - 配置 `poc_gate_mode: core_paths | blocking_only`（默认 `off`）后，针对匹配 `poc_categories`（默认 `correctness`/`boundary`/`security`）与路径规则 `poc_path_globs` 的至多 `poc_max_findings_per_round` 条阻塞发现，触发零经验的 `ReviewMode.POC_GENERATION` 生成最小复现测试；
-   - 测试严格在独立分离临时工作树（`<state_dir>/poc-scratch/<uuid>`，禁用 Git hooks、脱敏环境变量、严防路径穿越/符号链接/`.git` 越界、硬超时 `poc_timeout_sec`、`finally` 无条件销毁）中运行，主功能工作区 100% 保持原样：
-     - **退出码 `0`（未修复代码上测试通过）或生成器声明不可复现**：确定性证伪（`poc_status: refuted`、`disposition: refuted_by_poc`），降级为 `minor` 建议，直接放行合入；
-     - **退出码 `1` 且为真实断言/运行时失败**：确认缺陷（`poc_status: confirmed`、`disposition: confirmed_by_poc`），维持阻塞并将有界 `Confirmed Failing PoC Reproducer` 复现摘录注入下一轮 Auto-Fix 编码提示，让 Coding Agent 直接围绕红灯测试修复；
-     - **退出码 `2`/`3`/`4`/`5`/`124`/`127` 或语法/导入/收集/环境/超时错误**：归类为 `inconclusive`，按 `poc_inconclusive_policy`（默认 `keep_blocking` 保守拦截，或 `downgrade` 严格模式降级）确定性处理。
-
-### GitLab 与 Bitbucket 托管配置（`host_auth`）
-
-除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
-
-### Orca ADE 集成与原子化 CLI 原语（可选扩展）
-
-ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：
-
-1. **方式 A：混合 Orca 后端（推荐用于本机自动 Dispatch 内循环）**
-   在 gitignored 的 `.forgecruise/local.yaml` 中配置 `sandbox: orca`、`runner: orca` 以及独立无头审查后端 `review_runner: antigravity`（或 `codex`）：
-   - `OrcaWorktreeSandbox` 在后台创建受 Orca 追踪的 worktree（不抢占焦点，绝不调用 `orca open`，并在 Linux 端安全解析 `orca-ide` 避免误触 GNOME `/usr/bin/orca`），自动同步卡片状态（`in-progress` / `in-review` / `completed`）、通过 `orca reference add` 挂载 GitHub/GitLab/Bitbucket PR/MR 链接，并在触发 `Needs You` 时点亮 `--unread` 侧边栏提醒；
-   - `OrcaAgentRunner` 让 Coding 与 Auto-Fix 在同一个可见 Orca Chat 会话（`session_ref`）中连续执行，熔断时工程师可即时接管；独立审查则默认保持在 OS 沙箱无头子进程中（零经验注入），也可选择开启隔离的新 Orca 审查会话并受控制面只读 worktree 快照断言保护；
-   - 运行 `forgecruise doctor` 时会自动检查 Orca CLI 解析结果与 `orca status --json` 运行时健康度。
-2. **方式 B：ADE 无关的原子化 `--json` CLI 原语与零 Token 定时调度**
-   任意交互式 ADE 会话（Orca、Cursor、Claude Code、Codex）均可直接调用单阶段确定性治理原语：
-   - `forgecruise spec claim <ID> [--ade-provider orca --workspace-ref <ref> --session-ref <id>] --json`（校验就绪状态与依赖、在 `fc/state` 认领并返回契约、`spec_sha`、分支名与匹配经验）；
-   - `forgecruise check paths <ID> --worktree <dir> --json`（路径边界守卫，干净返回 `0`，越界返回 `1`）；
-   - `forgecruise verify <ID> --worktree <dir> [--stage dispatch|converge] --json`（脱敏环境执行 `verify_cmd`）；
-   - `forgecruise review <ID> --worktree <dir> [--runner antigravity|codex] --json`（零经验独立审查 + 只读 worktree 校验）；
-   - `forgecruise pr handoff <ID> --worktree <dir> --json`（提交前路径守卫 -> Bot 推送/建 PR -> 发布 `ready_for_converge`，越界时零提交并发布失败信封）；
-   - `forgecruise run precheck [--role dispatch --owner me --all-projects] --json`（零 Token、无副作用就绪探测：有可执行任务退出 `0`，空闲退出 `1`，可直接作为 `orca-ide automations create --precheck ...` 门控条件）。
-
-> **防误用护栏**：若目录已存在 `.forgecruise/workspace.yaml`，执行 `forgecruise init` 会以退出码 `1` 拒绝并提示改用 `forgecruise project add`；反之若目录已存在 `.forgecruise/config.yaml`，执行 `forgecruise workspace init` 也会以退出码 `1` 拒绝，防止单仓与多项目配置混用。
-
-#### 标准多项目 Spec 控制面仓目录结构
-
-```text
-engineering-specs/
-├── .gitignore                        # 自动忽略 .forgecruise/state/、.forgecruise/local.yaml、*.pem
-├── README.md                         # 自动生成的控制面说明文档（不会覆盖已有文件）
-├── AGENTS.md                         # 自动生成的控制面 Agent 规范护栏（不会覆盖已有文件）
-├── .forgecruise/
-│   ├── workspace.yaml                # 多项目共享配置（runner、host、github_app、路径/分支守卫）
-│   ├── local.yaml                    # gitignored 本机覆盖配置（本地 repo_path 等）
-│   └── state/                        # gitignored 托管克隆、worktree 与 SQLite WAL
-└── projects/
-    └── my-service/
-        ├── config.yaml               # 单项目仓库地址、默认分支与 setup/verify 命令
-        └── specs/
-            ├── active/               # 进行中的 Spec 契约（<ID>-<slug>/spec.md）
-            ├── archive/              # 已合入归档的 Spec 契约
-            └── lessons/              # Git 持久化的工程教训（仅注入 Coding/Auto-Fix）
-```
-
-最小配置示例：
-
-```yaml
-# .forgecruise/workspace.yaml
-projects_dir: projects
-min_engine_version: "1.1.0"
-runner: antigravity
-host: github
-github_app:
-  app_id: 123456
-  installation_id: 789012
-  private_key_path: ~/.config/forgecruise/bot.pem
-  bot_name: forgecruise-bot[bot]
-```
-
-```yaml
-# projects/my-service/config.yaml
-project_name: my-service
-repo_url: https://github.com/org/my-service.git
-default_branch: main
-default_verify_cmd: "pytest -q"
-```
-
-在开发机设置 `export FORGECRUISE_WORKSPACE=/path/to/engineering-specs` 后，即使直接身处纯净目标代码仓中运行 `forgecruise spec list`，引擎也会依据 `git remote origin` 自动匹配对应项目。运行期间 `active` / `needs_human` 等高频状态仅保存在 SQLite WAL 中，`spec.md` 保持干净无未提交脏文件。
-
-若希望在不改动当前仓库的前提下直观体验完整三视图 Web 控制台，可随时启动内置演示工作区：
-
-```bash
-forgecruise serve --demo-workspace
-```
+在开发机设置 `export FORGECRUISE_WORKSPACE=/path/to/engineering-specs` 后，身处任意纯净目标代码仓中运行 `forgecruise spec list` 都会依据 `git remote origin` 自动匹配对应项目。若想零改动体验完整三视图只读控制台，可直接执行 `forgecruise serve --demo-workspace`。
 
 ---
 
-## 二、如何写好一份统一 Spec 契约
+## 二、常见运行模式与特性命令速查
 
-ForgeCruise 对所有任务类型采用**同一份契约结构**（位于 `specs/active/<ID>-<slug>/spec.md`），不设僵化的分类模板校验器：
+| 场景 | 核心 CLI / 配置要点 | 对应源码深度导览 |
+| --- | --- | --- |
+| **单人本地模式（Solo）** | `forgecruise run once --drain --concurrency 4` 或 `forgecruise run daemon` | [01 · 自主闭环](tours/01-spec-lifecycle-and-gates.md) · [03 · 并发调度与 Merge Queue](tours/03-concurrent-scheduler-and-merge-queue.md) |
+| **共享主机多仓模式（Shared-Host）** | `forgecruise run daemon --all-projects` + `forgecruise serve --host 0.0.0.0 --port 8787`，支持在同一工作区混合托管 GitHub / GitLab / Bitbucket | [04 · 多项目与跨平台托管](tours/04-multi-project-dual-loop-handoff.md) |
+| **混合分阶段双循环（Hybrid）** | 开启 `handoff_mode: git_state`；本机运行 `forgecruise run daemon --all-projects --role dispatch --owner me`，共享主机运行 `--role converge` | [04 · 双循环与 `fc/state` 交接](tours/04-multi-project-dual-loop-handoff.md) |
+| **多 Spec 集成分支与提升（Promotion）** | 子 Spec 设置 `target_branch: feat/<topic>` 与 `base_branch: main`（或执行 `forgecruise spec retarget`）；收尾运行 `forgecruise spec promote feat/<topic> --into main --merge-strategy merge` | [05 · 集成分支与 Promotion](tours/05-integration-branches-and-promotion.md) |
+| **三层收敛审查与 PoC 门控** | 在 `review_policy` 中按需配置 `scope_policy: frozen_delta`、`shard_large_diffs: true`、`skeptic_verifier_mode` 与 `poc_gate_mode: core_paths \| blocking_only` | [02 · 收敛审查与 PoC 门控](tours/02-convergent-review-and-poc-gate.md) |
+| **长任务超时与续跑** | 通过配置或环境变量覆盖 `FORGECRUISE_CODING_TIMEOUT_SEC`（默认 `1800`）、`FORGECRUISE_REVIEW_TIMEOUT_SEC`（默认 `900`）与 `FORGECRUISE_MAX_CODING_CONTINUATIONS`（默认 `2`） | [01 · 进展感知续跑下钻](tours/01-spec-lifecycle-and-gates.md) |
+| **可选 Orca ADE 与原子原语** | 在 `.forgecruise/local.yaml` 设置 `sandbox: orca`、`runner: orca`、`review_runner: antigravity`；或直接调用 `spec claim`、`check paths`、`verify`、`review`、`pr handoff`、`run precheck`（均支持 `--json`） | [06 · 控制台、Harness 与 Orca](tours/06-readonly-console-harness-and-orca.md) |
+
+---
+
+## 三、如何写好一份统一 Spec 契约
+
+ForgeCruise 对所有任务类型采用**同一份契约结构**（`specs/active/<ID>-<slug>/spec.md`）：
 
 ```markdown
 ---
@@ -215,49 +117,30 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 
 ### 实战编写建议
 
-1. **善用 `kind` 与 `spec_review` 的正交配合**：
-   - `kind: feat` 默认开启 `spec_review: true`，防止需求尚未收敛就消耗大量编码与审查轮次；
-   - `kind: fix | refactor | perf` 默认 `spec_review: false`，标记 `ready` 后直接进入自动调度队列；
-   - 若某次重构涉及核心接口调整，可显式在头部声明 `spec_review: true` 强制前置人工把关。
-2. **用 `allowed_paths` 收敛爆炸半径**：
-   - 留空 `[]` 代表允许修改 `protected_paths`（默认 `tests/`、`.github/`、`.forgecruise/`）以外的任意业务代码；
-   - 一旦填写具体目录或文件（如 `["forgecruise/api/"]`），Agent 只要触碰范围外文件就会在提交前被立即拦下。
-3. **禁止 Agent 私自改测试偷跑（`protected_paths`）**：
-   - 默认配置将 `tests/` 列为受保护路径，确保编码 Agent 不能通过删改既有断言让测试“假绿”；
-   - 当某项需求确实需要新增或同步更新某个测试文件时，由工程师显式写入 `authorized_protected_paths: ["tests/unit/test_api.py"]` 精确放行该文件。
-4. **用 `depends_on` 串联多步变更**：
-   - 大需求拆分为多份小 Spec（例如 `FIX-001` 铺底数据结构 → `FEAT-002` 暴露只读接口），下游填写 `depends_on: ["FIX-001"]`。调度器只会在上游彻底 `merged` 后才拉起下游工作区。
-5. **善用 `owner`、`dispatch_mode` 与团队只读控制台筛选**：
-   - 创建契约时可自动或显式标注 `owner` 与 `dispatch_mode: local | shared | any`，在共享主机启动 `forgecruise serve` 后，Web 控制台顶部支持按 **项目（`All Projects` 或单项目）**、**负责人（`All` / `Mine` / 指定成员）** 与 **集成分支** 实时筛选 `Board`、`Runs`、`Harness` 三视图，且保持严格零写接口。
+1. **善用 `kind` 与 `spec_review` 的正交配合**：`kind: feat` 默认开启 `spec_review: true`；`kind: fix | refactor | perf` 默认直接进入调度队列，高风险重构可显式声明 `spec_review: true`。
+2. **用 `allowed_paths` 收敛爆炸半径**：留空 `[]` 表示允许修改 `protected_paths` 之外的任意代码；填写具体目录或文件前缀后，越界修改会在提交与建 PR 前被直接拦截。
+3. **显式放行测试修改（`authorized_protected_paths`）**：默认 `tests/`、`.github/`、`.forgecruise/` 处于受保护状态以防 Agent 篡改断言；确需同步更新测试时，在契约中精确声明允许放行的测试路径。
+4. **用 `depends_on` 串联小步契约**：大需求拆分为多份聚焦的 Spec，调度器自动在依赖上游 `merged` 后拉起下游，并按 `path_overlap_policy` 规避同目录并发踩踏。
+5. **标注 `owner` 与 `dispatch_mode`**：配合只读控制台顶部的项目、Owner 与集成分支筛选器，实现多成员清晰分工且保持零写接口。
 
 ---
 
-## 三、四个 `Needs You` 人工介入节点处置指南
+## 四、四个 `Needs You` 人工介入节点处置指南
 
-### 节点 1：`spec_review_required`（前置方案审批）
-- **触发时机**：对 `spec_review: true` 且尚未批准的契约执行 `forgecruise spec ready <ID>`。
-- **处置方式**：审阅 `spec.md` 的边界与验收标准，确认无误后执行：
-  ```bash
-  forgecruise spec approve <ID>
-  ```
+### 1. `spec_review_required`（前置方案审批）
+- **触发时机**：`spec_review: true` 且尚未批准的契约被标记 `ready`。
+- **处置命令**：审阅 `spec.md` 边界与验收条件无误后执行 `forgecruise spec approve <ID>`。
 
-### 节点 2：`path_boundary_violation`（路径越界拦截）
-- **触发时机**：控制面在提交与创建 PR 前扫描工作区（含未暂存与未跟踪的新文件），发现触碰了未授权的 `protected_paths` 或超出了 `allowed_paths`。
-- **处置方式**：
-  1. 若 Agent 确实误改了无关文件：在契约 `Scope & Non-Goals` 中补充明确约束，执行 `forgecruise run retry <ID>` 重新在干净工作区运行；
-  2. 若该文件变更属于合理需求：由工程师编辑 `spec.md` 扩充 `allowed_paths` 或 `authorized_protected_paths`，再执行 `forgecruise run retry <ID>`。
+### 2. `path_boundary_violation`（路径越界拦截）
+- **触发时机**：控制面在提交与建 PR 前扫描到未授权的 `protected_paths` 或超出 `allowed_paths` 的变更。
+- **处置方式**：误改无关文件时在 `Scope & Non-Goals` 补充约束并执行 `forgecruise run retry <ID>`；若属合理范围扩充，由工程师更新 `spec.md` 的 `allowed_paths` / `authorized_protected_paths` 后再执行 `forgecruise run retry <ID>`。
 
-### 节点 3：`circuit_breaker_tripped`（有界自动修复熔断或 Git 冲突）
-- **触发时机**：经过 `max_autofix_rounds`（默认 `2` 轮）自动修复后，独立审查仍报出 `Blocker`/`Major` 问题、`verify_cmd` 仍返回非零退出码，或分支与 `target_branch` 发生真实 Git 合并冲突。
-- **处置方式**：在 Web 控制台 `Runs` 视图查看每一轮审查发现与验证日志（或运行 `forgecruise run status`），定位根因后拆分过大的 Spec 或细化指引，执行 `forgecruise run retry <ID>`（若决定废弃该任务则执行 `forgecruise run abort <ID>`）。
+### 3. `circuit_breaker_tripped`（自动修复熔断或 Git 冲突）
+- **触发时机**：超出 `max_autofix_rounds`（默认 `2` 轮）、审查单调收敛停滞/震荡，或与 `target_branch` 存在真实 Git 合并冲突。
+- **处置方式**：在只读控制台 `Runs` 视图或 `forgecruise run status` 排查根因，拆分过粗的 Spec 或细化指引后执行 `forgecruise run retry <ID>`（废弃任务执行 `forgecruise run abort <ID>`）。
 
-### 节点 4：`awaiting_pr_approval`（受保护分支合入把关）
-- **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`）。
-- **处置方式**：
-  - 在 GitHub 模式下可直接前往对应 PR 页面点击 Approve，下次 `run once` 或 `daemon` 轮询将自动完成 Squash Merge 并把契约归档至 `specs/archive/`；
-  - 或直接在终端执行：
-    ```bash
-    forgecruise pr approve <ID>
-    ```
+### 4. `awaiting_pr_approval`（受保护分支合入把关）
+- **触发时机**：路径守卫、零经验独立审查、确定性 `verify_cmd` 与托管检查全绿，且目标分支命中 `protected_branches`（如 `main`、`master`、`release/*`）。
+- **处置方式**：在代码托管平台审批 PR（下次调度轮询自动合入并归档），或直接执行 `forgecruise pr approve <ID>`。
 
-关于底层模块如何实现上述状态跃迁，请继续阅读 [架构与源码地图](codebase-map.md)。
+继续阅读：[架构与源码地图](codebase-map.md) · [Harness 自演进详解](harness-evolution.md) · [六篇双粒度实现导览](README.md#四六篇双粒度中文实现导览代码锚定ci-零漂移校验)。
