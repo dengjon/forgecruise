@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -758,7 +759,10 @@ def test_local_git_adapter_rebase_preserves_author_date_and_handles_root_commit(
     assert merge_sha
     assert (temp_repo / "orphan_file.txt").read_text(encoding="utf-8") == "hello from root\n"
     rebased_date = _git(["show", "-s", "--format=%aI", merge_sha])
-    assert rebased_date == original_date
+    assert datetime.fromisoformat(rebased_date) == datetime.fromisoformat(original_date)
+    assert _git(["show", "-s", "--date=raw", "--format=%ad", merge_sha]) == _git(
+        ["show", "-s", "--date=raw", "--format=%ad", root_sha]
+    )
 
     # Verify CAS update-ref runs BEFORE read-tree so CAS failure never mutates working tree
     call_order: list[str] = []

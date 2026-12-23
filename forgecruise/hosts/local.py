@@ -787,7 +787,13 @@ class LocalGitAdapter:
                             )
                         tree_sha = merge_tree.stdout.splitlines()[0].strip()
                         meta = self._run_git(
-                            ["show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit_oid]
+                            [
+                                "show",
+                                "-s",
+                                "--date=raw",
+                                "--format=%an%x00%ae%x00%ad%x00%B",
+                                commit_oid,
+                            ]
                         ).stdout
                         parts = meta.split("\x00", 3)
                         author_name = (
