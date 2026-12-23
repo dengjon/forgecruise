@@ -6,13 +6,16 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
-from functools import cache
+import unicodedata
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -107,12 +110,209 @@ class GitRepoLocks:
             yield
 
 
+@dataclass(frozen=True)
+class BoundedSubprocessResult:
+    """Outcome of a process-group bounded subprocess execution."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    duration_ms: int
+    timed_out: bool = False
+    cancelled: bool = False
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen[str],
+    pgid: int,
+    *,
+    grace_sec: float = 0.5,
+) -> None:
+    """Terminate an entire POSIX process group with SIGTERM -> grace -> SIGKILL."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.02)
+
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+
+
+def run_subprocess_bounded(
+    cmd: list[str] | tuple[str, ...],
+    *,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout_sec: float | None = None,
+    stop_event: threading.Event | None = None,
+    stdin_text: str | None = None,
+    grace_sec: float = 0.5,
+) -> BoundedSubprocessResult:
+    """Execute `cmd` in its own POSIX session/process-group with bounded timeout & cancellation.
+
+    Guarantees that on timeout, cooperative `stop_event` cancellation, or orphaned grandchildren
+    holding stdout/stderr open, the entire process group is terminated (`SIGTERM` -> grace ->
+    `SIGKILL`) with zero leaked child processes or pipe-EOF deadlocks.
+    """
+    start = time.monotonic()
+    deadline = (start + timeout_sec) if timeout_sec is not None else None
+    proc = subprocess.Popen(
+        list(cmd),
+        cwd=cwd,
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    pgid = proc.pid
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain_stream(stream: object, bucket: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(8192)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                bucket.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    stdout_thread = threading.Thread(
+        target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True
+    )
+    stderr_thread = threading.Thread(
+        target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True
+    )
+    stdin_thread: threading.Thread | None = None
+
+    def _feed_stdin(stream: object, payload: str) -> None:
+        if stream is None:
+            return
+        try:
+            chunk_size = 16384
+            for offset in range(0, len(payload), chunk_size):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                stream.write(payload[offset : offset + chunk_size])  # type: ignore[attr-defined]
+            stream.flush()  # type: ignore[attr-defined]
+        except (BrokenPipeError, OSError, ValueError, RuntimeError):
+            pass
+        finally:
+            with suppress(OSError, ValueError, RuntimeError):
+                stream.close()  # type: ignore[attr-defined]
+
+    timed_out = False
+    cancelled = False
+    try:
+        stdout_thread.start()
+        stderr_thread.start()
+        if stdin_text is not None and proc.stdin is not None:
+            stdin_thread = threading.Thread(
+                target=_feed_stdin, args=(proc.stdin, stdin_text), daemon=True
+            )
+            stdin_thread.start()
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                cancelled = True
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                timed_out = True
+                break
+            wait_slice = 0.05 if stop_event is not None else 0.1
+            if deadline is not None:
+                wait_slice = min(wait_slice, max(0.005, deadline - now))
+            try:
+                proc.wait(timeout=wait_slice)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
+        if timed_out or cancelled:
+            _terminate_process_group(proc, pgid, grace_sec=grace_sec)
+        else:
+            # Wait briefly for pipe EOF; if an orphaned grandchild still holds stdio open,
+            # terminate the process group so we never deadlock on pipe reads/writes.
+            drain_wait = 0.5
+            if deadline is not None:
+                drain_wait = min(drain_wait, max(0.05, deadline - time.monotonic()))
+            stdout_thread.join(timeout=drain_wait)
+            stderr_thread.join(timeout=drain_wait)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=drain_wait)
+            if (
+                stdout_thread.is_alive()
+                or stderr_thread.is_alive()
+                or (stdin_thread is not None and stdin_thread.is_alive())
+            ):
+                _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
+    finally:
+        if proc.poll() is None:
+            _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
+        if stdin_thread is not None and stdin_thread.is_alive():
+            stdin_thread.join(timeout=0.5)
+        if proc.stdin is not None:
+            with suppress(OSError, ValueError, RuntimeError):
+                proc.stdin.close()
+        if stdin_thread is not None and stdin_thread.is_alive():
+            stdin_thread.join(timeout=0.5)
+        if stdout_thread.is_alive():
+            stdout_thread.join(timeout=1.0)
+        if stderr_thread.is_alive():
+            stderr_thread.join(timeout=1.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with suppress(OSError, ValueError, RuntimeError):
+                    stream.close()
+
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    if timed_out:
+        returncode = 124
+    elif cancelled:
+        returncode = 143
+    else:
+        returncode = proc.returncode if proc.returncode is not None else 1
+
+    return BoundedSubprocessResult(
+        returncode=returncode,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
+        duration_ms=elapsed_ms,
+        timed_out=timed_out,
+        cancelled=cancelled,
+    )
+
+
 def build_sanitized_env(
     base_env: dict[str, str] | None = None,
     *,
     extra_allow: set[str] | None = None,
     extra_env: dict[str, str] | None = None,
     include_engine_python: bool = True,
+    isolated_home: Path | str | None = None,
 ) -> dict[str, str]:
     """Construct a minimal environment stripping tokens, SSH sockets, and Git overrides."""
     source = dict(os.environ) if base_env is None else dict(base_env)
@@ -136,6 +336,13 @@ def build_sanitized_env(
         path_parts = existing_path.split(os.pathsep) if existing_path else []
         if py_bin_dir not in path_parts:
             clean["PATH"] = f"{py_bin_dir}{os.pathsep}{existing_path}"
+
+    if isolated_home is not None:
+        home_path = Path(isolated_home)
+        clean["HOME"] = str(home_path)
+        clean["XDG_CONFIG_HOME"] = str(home_path / ".config")
+        clean["XDG_CACHE_HOME"] = str(home_path / ".cache")
+        clean["XDG_DATA_HOME"] = str(home_path / ".local" / "share")
 
     if extra_env:
         for key, value in extra_env.items():
@@ -177,19 +384,30 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 
 def _normalize_repo_rel_path(raw: str) -> str:
-    """Normalize a repo-relative path without stripping leading dots on dotfiles/dotdirs."""
-    cleaned = raw.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.lstrip("/")
+    """Normalize a repo-relative path preserving dotfiles/dotdirs and Unicode NFC."""
+    cleaned = unicodedata.normalize("NFC", raw.strip()).replace("\\", "/")
+    if not cleaned:
+        return ""
+    trailing_slash = cleaned.endswith("/")
+    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
+    if not parts:
+        return "." if "." in cleaned else ""
+    joined = "/".join(parts)
+    return f"{joined}/" if trailing_slash else joined
 
 
-def match_repo_path_rule(rel_path: str, rule: str) -> bool:
+def match_repo_path_rule(rel_path: str, rule: str, *, case_insensitive: bool = False) -> bool:
     """Return True if `rel_path` matches directory prefix, exact path, or glob `rule`."""
     norm_path = _normalize_repo_rel_path(rel_path)
     norm_rule = _normalize_repo_rel_path(rule)
-    if not norm_path or not norm_rule:
+    if not norm_path or norm_path == "." or not norm_rule:
         return False
+    if norm_rule == ".":
+        return True
+
+    if case_insensitive:
+        norm_path = norm_path.casefold()
+        norm_rule = norm_rule.casefold()
 
     if norm_rule.endswith("/"):
         return norm_path.startswith(norm_rule)
@@ -200,83 +418,26 @@ def match_repo_path_rule(rel_path: str, rule: str) -> bool:
     return norm_path == norm_rule or norm_path.startswith(f"{norm_rule}/")
 
 
-def _segment_globs_intersect(pat_a: str, pat_b: str) -> bool:
-    """Return True if two single-segment glob patterns (`*`, `?`, literals) share a match."""
-    len_a = len(pat_a)
-    len_b = len(pat_b)
-
-    @cache
-    def _dp(i: int, j: int) -> bool:
-        if i == len_a and j == len_b:
-            return True
-        if i < len_a and pat_a[i] == "*":
-            return _dp(i + 1, j) or (j < len_b and _dp(i, j + 1))
-        if j < len_b and pat_b[j] == "*":
-            return _dp(i, j + 1) or (i < len_a and _dp(i + 1, j))
-        if i == len_a or j == len_b:
-            return False
-        if pat_a[i] == "?" or pat_b[j] == "?" or pat_a[i] == pat_b[j]:
-            return _dp(i + 1, j + 1)
+def _segment_may_overlap(seg_a: str, seg_b: str) -> bool:
+    """Conservatively return True if two single path segments can match a common name."""
+    if seg_a == seg_b:
+        return True
+    glob_a = "*" in seg_a or "?" in seg_a
+    glob_b = "*" in seg_b or "?" in seg_b
+    if not glob_a and not glob_b:
         return False
-
-    return _dp(0, 0)
-
-
-def _segments_may_overlap(segs_a: tuple[str, ...], segs_b: tuple[str, ...]) -> bool:
-    """Return True if two path-segment pattern tuples (with `**` wildcards) can match a path."""
-    len_a = len(segs_a)
-    len_b = len(segs_b)
-
-    @cache
-    def _dp(i: int, j: int) -> bool:
-        if i == len_a and j == len_b:
-            return True
-        if i < len_a and segs_a[i] == "**":
-            return _dp(i + 1, j) or (j < len_b and _dp(i, j + 1))
-        if j < len_b and segs_b[j] == "**":
-            return _dp(i, j + 1) or (i < len_a and _dp(i + 1, j))
-        if i == len_a or j == len_b:
-            return False
-        if _segment_globs_intersect(segs_a[i], segs_b[j]):
-            return _dp(i + 1, j + 1)
+    if not glob_a:
+        return bool(_glob_to_regex(seg_b).match(seg_a))
+    if not glob_b:
+        return bool(_glob_to_regex(seg_a).match(seg_b))
+    pre_a = seg_a.split("*", 1)[0].split("?", 1)[0]
+    pre_b = seg_b.split("*", 1)[0].split("?", 1)[0]
+    if pre_a[: min(len(pre_a), len(pre_b))] != pre_b[: min(len(pre_a), len(pre_b))]:
         return False
-
-    return _dp(0, 0)
-
-
-def _rule_to_segments(norm_rule: str, *, other_norm: str) -> tuple[str, ...] | None:
-    """Convert a normalized path rule into segment tokens, or None if inline `**` appears."""
-    if norm_rule.endswith("/"):
-        parts = [seg for seg in norm_rule.rstrip("/").split("/") if seg]
-        if not parts:
-            return None
-        if any("**" in seg and seg != "**" for seg in parts):
-            return None
-        return (*parts, "*", "**")
-
-    has_glob = any(ch in norm_rule for ch in ("*", "?"))
-    parts = [seg for seg in norm_rule.split("/") if seg]
-    if not parts:
-        return None
-    if not has_glob:
-        last = parts[-1]
-        looks_like_file = "." in last[1:]
-        if looks_like_file and not other_norm.startswith(f"{norm_rule}/"):
-            return tuple(parts)
-        return (*parts, "**")
-
-    if any("**" in seg and seg != "**" for seg in parts):
-        return None
-    return tuple(parts)
-
-
-def _static_prefix_segments(norm_rule: str) -> list[str]:
-    prefix: list[str] = []
-    for seg in norm_rule.rstrip("/").split("/"):
-        if not seg or "*" in seg or "?" in seg:
-            break
-        prefix.append(seg)
-    return prefix
+    suf_a = seg_a.rsplit("*", 1)[-1].rsplit("?", 1)[-1]
+    suf_b = seg_b.rsplit("*", 1)[-1].rsplit("?", 1)[-1]
+    min_suf = min(len(suf_a), len(suf_b))
+    return not min_suf or suf_a[-min_suf:] == suf_b[-min_suf:]
 
 
 def _path_rules_may_overlap(rule_a: str, rule_b: str) -> bool:
@@ -284,46 +445,40 @@ def _path_rules_may_overlap(rule_a: str, rule_b: str) -> bool:
     norm_b = _normalize_repo_rel_path(rule_b)
     if not norm_a or not norm_b:
         return False
-
-    has_glob_a = any(ch in norm_a for ch in ("*", "?"))
-    has_glob_b = any(ch in norm_b for ch in ("*", "?"))
-    if not has_glob_a and not has_glob_b:
-        base_a = norm_a.rstrip("/")
-        base_b = norm_b.rstrip("/")
-        if not base_a or not base_b:
+    if norm_a == "." or norm_b == ".":
+        return True
+    segs_a = [seg for seg in norm_a.rstrip("/").split("/") if seg]
+    segs_b = [seg for seg in norm_b.rstrip("/").split("/") if seg]
+    dir_a, dir_b = norm_a.endswith("/"), norm_b.endswith("/")
+    prefix_a = dir_a or not any(ch in norm_a for ch in ("*", "?")) or segs_a[-1] == "**"
+    prefix_b = dir_b or not any(ch in norm_b for ch in ("*", "?")) or segs_b[-1] == "**"
+    for seg_a, seg_b in zip(segs_a, segs_b, strict=False):
+        if "**" in seg_a or "**" in seg_b:
+            return True
+        if not _segment_may_overlap(seg_a, seg_b):
             return False
-        return (
-            base_a == base_b or base_a.startswith(f"{base_b}/") or base_b.startswith(f"{base_a}/")
-        )
-
-    segs_a = _rule_to_segments(norm_a, other_norm=norm_b)
-    segs_b = _rule_to_segments(norm_b, other_norm=norm_a)
-    if segs_a is not None and segs_b is not None:
-        return _segments_may_overlap(segs_a, segs_b)
-
-    # Conservative fallback for exotic inline `**` patterns (e.g. `foo/a**b.py`)
-    prefix_a = _static_prefix_segments(norm_a)
-    prefix_b = _static_prefix_segments(norm_b)
-    return all(seg_a == seg_b for seg_a, seg_b in zip(prefix_a, prefix_b, strict=False))
+    if len(segs_a) == len(segs_b):
+        return not ((dir_a and not prefix_b) or (dir_b and not prefix_a))
+    if len(segs_a) < len(segs_b):
+        return prefix_a or segs_b[len(segs_a)] == "**"
+    return prefix_b or segs_a[len(segs_b)] == "**"
 
 
 def paths_may_overlap(paths_a: list[str], paths_b: list[str]) -> bool:
-    """Return True if two `allowed_paths` rule lists can match a common repository path.
+    """Conservatively return True if two `allowed_paths` rule lists can match a common path.
 
-    Returns False when either list is empty (optimistic non-blocking for unrestricted Specs).
-    Supports normalized directory prefixes, exact paths, dotfiles/dotdirs, and glob rules.
+    Returns True when either list is empty (unrestricted Spec conservatively conflicts with any
+    sibling Spec on the same branch under `path_overlap_policy: defer`).
     """
     if not paths_a or not paths_b:
-        return False
+        return True
     norm_list_a = [norm for raw in paths_a if (norm := _normalize_repo_rel_path(raw))]
     norm_list_b = [norm for raw in paths_b if (norm := _normalize_repo_rel_path(raw))]
     if not norm_list_a or not norm_list_b:
-        return False
-    for rule_a in norm_list_a:
-        for rule_b in norm_list_b:
-            if _path_rules_may_overlap(rule_a, rule_b):
-                return True
-    return False
+        return True
+    return any(
+        _path_rules_may_overlap(rule_a, rule_b) for rule_a in norm_list_a for rule_b in norm_list_b
+    )
 
 
 def evaluate_path_boundaries(
@@ -345,7 +500,9 @@ def evaluate_path_boundaries(
     outside_allowed: list[str] = []
 
     for rel_file in deduped:
-        is_protected = any(match_repo_path_rule(rel_file, rule) for rule in protected_paths)
+        is_protected = any(
+            match_repo_path_rule(rel_file, rule, case_insensitive=True) for rule in protected_paths
+        )
         is_authorized = any(
             match_repo_path_rule(rel_file, rule) for rule in authorized_protected_paths
         )
@@ -375,40 +532,6 @@ def evaluate_path_boundaries(
     )
 
 
-def validate_poc_rel_test_path(rel_test_path: str) -> tuple[str, list[str]]:
-    """Validate a PoC test path as a safe relative POSIX file path without traversal or `.git`."""
-    cleaned = rel_test_path.strip()
-    if not cleaned or "\x00" in cleaned or "\\" in cleaned:
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: must be a non-empty relative POSIX path."
-        )
-    if cleaned.startswith("/") or cleaned.endswith("/"):
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: must be a relative file path."
-        )
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if not cleaned or cleaned.startswith("/"):
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: must be a relative file path."
-        )
-
-    parts = cleaned.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: path traversal or empty segments forbidden."
-        )
-    if ":" in parts[0]:
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: drive prefixes are forbidden."
-        )
-    if any(part.lower() == ".git" for part in parts):
-        raise WorkspaceError(
-            f"Invalid PoC test path {rel_test_path!r}: targeting '.git' is forbidden."
-        )
-    return "/".join(parts), parts
-
-
 class GitWorktreeSandbox:
     """Control-plane isolated Git worktree sandbox enforcing hook disabling & clean env."""
 
@@ -423,6 +546,7 @@ class GitWorktreeSandbox:
         include_engine_python: bool = True,
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
+        git_timeout_sec: int = 120,
         verify_timeout_sec: int = 300,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
@@ -437,6 +561,7 @@ class GitWorktreeSandbox:
         self.include_engine_python = include_engine_python
         self.prepend_worktree_pythonpath = prepend_worktree_pythonpath
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
+        self.git_timeout_sec = git_timeout_sec
         self.verify_timeout_sec = verify_timeout_sec
         self.author_name = author_name
         self.author_email = author_email
@@ -449,16 +574,45 @@ class GitWorktreeSandbox:
         *,
         cwd: Path | None = None,
         check: bool = True,
+        timeout_sec: float | None = None,
+        stdin_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", *args]
-        proc = subprocess.run(
+        effective_timeout = self.git_timeout_sec if timeout_sec is None else timeout_sec
+        cmd = [
+            self.git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "protocol.ext.allow=never",
+            *args,
+        ]
+        env = build_sanitized_env(
+            extra_env={
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }
+        )
+        res = run_subprocess_bounded(
             cmd,
             cwd=cwd or self.repo_root,
-            env=build_sanitized_env(),
-            capture_output=True,
-            text=True,
-            check=False,
+            env=env,
+            timeout_sec=effective_timeout,
+            stdin_text=stdin_text,
         )
+        stderr = (
+            f"Git command timed out after {effective_timeout}s" if res.timed_out else res.stderr
+        )
+        proc = subprocess.CompletedProcess(cmd, res.returncode, stdout=res.stdout, stderr=stderr)
         if check and proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise WorkspaceError(f"Git command failed ({' '.join(args)}): {detail}")
@@ -552,7 +706,7 @@ class GitWorktreeSandbox:
             self._run_git(["worktree", "prune"], check=False)
             self._resolve_branch_worktree_conflict(branch_name, worktree_path)
             self._run_git(
-                ["worktree", "add", "-B", branch_name, str(worktree_path), base_sha],
+                ["worktree", "add", "-B", branch_name, "--", str(worktree_path), base_sha],
                 check=True,
             )
             return worktree_path, base_sha
@@ -572,15 +726,18 @@ class GitWorktreeSandbox:
                 self.cleanup_worktree(worktree_path)
 
             self._run_git(["worktree", "prune"], check=False)
+            self._resolve_branch_worktree_conflict(branch_name, worktree_path)
             local_proc = self._run_git(
                 ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
                 check=False,
             )
             if local_proc.returncode == 0 and local_proc.stdout.strip() == branch_sha:
-                self._run_git(["worktree", "add", str(worktree_path), branch_name], check=True)
+                self._run_git(
+                    ["worktree", "add", "--", str(worktree_path), branch_name], check=True
+                )
             else:
                 self._run_git(
-                    ["worktree", "add", "-B", branch_name, str(worktree_path), branch_sha],
+                    ["worktree", "add", "-B", branch_name, "--", str(worktree_path), branch_sha],
                     check=True,
                 )
 
@@ -625,10 +782,12 @@ class GitWorktreeSandbox:
                 ["rev-parse", "--verify", f"refs/heads/{source_branch}"], check=False
             )
             if local_proc.returncode == 0 and local_proc.stdout.strip() == source_sha:
-                self._run_git(["worktree", "add", str(worktree_path), source_branch], check=True)
+                self._run_git(
+                    ["worktree", "add", "--", str(worktree_path), source_branch], check=True
+                )
             else:
                 self._run_git(
-                    ["worktree", "add", "-B", source_branch, str(worktree_path), source_sha],
+                    ["worktree", "add", "-B", source_branch, "--", str(worktree_path), source_sha],
                     check=True,
                 )
 
@@ -731,37 +890,450 @@ class GitWorktreeSandbox:
         ).stdout.strip()
         return True, new_base, new_head
 
+    _BENIGN_TOOL_CACHE_DIRS: frozenset[str] = frozenset(
+        {".pytest_cache", ".ruff_cache", ".mypy_cache"}
+    )
+    _CACHEDIR_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+    _DISALLOWED_CACHE_SUFFIXES: frozenset[str] = frozenset(
+        {".py", ".pyi", ".pth", ".sh", ".bash", ".zsh", ".so", ".dylib"}
+    )
+
+    @staticmethod
+    def _split_nul_paths(raw: str) -> list[str]:
+        return [item for item in raw.split("\x00") if item]
+
+    @staticmethod
+    def _is_gitignore_rel_path(raw_rel: str) -> bool:
+        return raw_rel == ".gitignore" or raw_rel.endswith("/.gitignore")
+
+    def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
+        """Return True only for untouched standard pytest/ruff/mypy cache `.gitignore` dirs."""
+        if "/" not in raw_gi_rel:
+            return False
+        cache_name, filename = raw_gi_rel.split("/", 1)
+        if filename != ".gitignore" or cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
+            return False
+        if any(
+            match_repo_path_rule(raw_gi_rel, rule, case_insensitive=True)
+            or match_repo_path_rule(f"{cache_name}/", rule, case_insensitive=True)
+            for rule in self.protected_paths
+        ):
+            return False
+
+        cache_dir = worktree_path / cache_name
+        gi_path = cache_dir / ".gitignore"
+        tag_path = cache_dir / "CACHEDIR.TAG"
+        try:
+            if cache_dir.is_symlink() or not cache_dir.is_dir():
+                return False
+            if gi_path.is_symlink() or not gi_path.is_file():
+                return False
+            if tag_path.is_symlink() or not tag_path.is_file():
+                return False
+            tag_text = tag_path.read_text(encoding="utf-8", errors="ignore")
+            if not tag_text.startswith(self._CACHEDIR_TAG_SIGNATURE):
+                return False
+            gi_lines = [
+                line.strip()
+                for line in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            if gi_lines != ["*"]:
+                return False
+            for dirpath, dirnames, filenames in os.walk(cache_dir, followlinks=False):
+                dir_p = Path(dirpath)
+                for dname in dirnames:
+                    if (dir_p / dname).is_symlink():
+                        return False
+                for fname in filenames:
+                    fpath = dir_p / fname
+                    if fpath.is_symlink():
+                        return False
+                    if fname == ".gitignore" and fpath != gi_path:
+                        return False
+                    if fpath.suffix.casefold() in self._DISALLOWED_CACHE_SUFFIXES:
+                        return False
+        except OSError:
+            return False
+        return True
+
+    def _load_gitignore_diff_state(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        raw_gi_rel: str,
+        cache: dict[str, tuple[set[str] | None, list[str], bool]],
+    ) -> tuple[set[str] | None, list[str], bool]:
+        """Return `(base_lines_or_none, curr_raw_lines, removed_negation)` for `raw_gi_rel`."""
+        cached = cache.get(raw_gi_rel)
+        if cached is not None:
+            return cached
+
+        base_proc = self._run_git(
+            ["show", f"{base_sha}:{raw_gi_rel}"],
+            cwd=worktree_path,
+            check=False,
+        )
+        gi_path = worktree_path / raw_gi_rel
+        curr_raw_lines = (
+            gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if gi_path.is_file()
+            else []
+        )
+        if base_proc.returncode != 0:
+            state: tuple[set[str] | None, list[str], bool] = (None, curr_raw_lines, False)
+        else:
+            base_set = {
+                line.strip()
+                for line in base_proc.stdout.splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+            curr_set = {
+                line.strip()
+                for line in curr_raw_lines
+                if line.strip() and not line.strip().startswith("#")
+            }
+            removed_negation = any(line.startswith("!") for line in (base_set - curr_set))
+            state = (base_set, curr_raw_lines, removed_negation)
+        cache[raw_gi_rel] = state
+        return state
+
+    def _is_ignore_rule_newly_added(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        source: str,
+        linenum_raw: str,
+        pattern: str,
+        cache: dict[str, tuple[set[str] | None, list[str], bool]],
+    ) -> bool:
+        """Return True if the matching rule in `source` was added/altered since `base_sha`."""
+        base_set, curr_raw_lines, removed_negation = self._load_gitignore_diff_state(
+            worktree_path, base_sha, source, cache
+        )
+        if base_set is None or removed_negation:
+            return True
+        raw_line = pattern.strip()
+        if linenum_raw.isdigit():
+            line_idx = int(linenum_raw) - 1
+            if 0 <= line_idx < len(curr_raw_lines):
+                raw_line = curr_raw_lines[line_idx].strip()
+        return raw_line not in base_set
+
+    def _discover_hidden_gitignores(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        raw_changed_files: list[str],
+    ) -> list[str]:
+        """Discover untracked ignored `.gitignore` files (e.g. self-ignoring `tests/.gitignore`)."""
+        ignored_gitignores = self._split_nul_paths(
+            self._run_git(
+                [
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    ".gitignore",
+                    "**/.gitignore",
+                ],
+                cwd=worktree_path,
+            ).stdout
+        )
+        if not ignored_gitignores:
+            return []
+
+        touched_raw_gitignores = {
+            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
+        }
+        candidates = [gi for gi in ignored_gitignores if gi not in touched_raw_gitignores]
+        if not candidates:
+            return []
+
+        parent_probes = sorted({f"{gi.rsplit('/', 1)[0]}/" for gi in candidates if "/" in gi})
+        probes = [*candidates, *parent_probes]
+        check_proc = self._run_git(
+            ["check-ignore", "-v", "-z", "--stdin"],
+            cwd=worktree_path,
+            stdin_text="\x00".join(probes) + "\x00",
+            check=False,
+        )
+        if check_proc.returncode not in {0, 1}:
+            return sorted(
+                gi
+                for gi in candidates
+                if not self._is_clean_tool_cache_gitignore(worktree_path, gi)
+            )
+
+        ignore_info: dict[str, tuple[str, str, str]] = {}
+        tokens = check_proc.stdout.split("\x00")
+        for idx in range(0, len(tokens) - 3, 4):
+            src, linenum_raw, pattern, pathname = (
+                tokens[idx],
+                tokens[idx + 1],
+                tokens[idx + 2],
+                tokens[idx + 3],
+            )
+            if pathname:
+                ignore_info[pathname] = (src, linenum_raw, pattern)
+
+        ignored_set = set(ignored_gitignores)
+        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
+        hidden: list[str] = []
+        for gi in candidates:
+            if self._is_clean_tool_cache_gitignore(worktree_path, gi):
+                continue
+            if "/" in gi:
+                parent_probe = f"{gi.rsplit('/', 1)[0]}/"
+                parent_match = ignore_info.get(parent_probe)
+                if parent_match is not None:
+                    parent_source, parent_linenum, parent_pattern = parent_match
+                    if parent_source not in ignored_set:
+                        if parent_source not in touched_raw_gitignores:
+                            continue
+                        if not self._is_ignore_rule_newly_added(
+                            worktree_path,
+                            base_sha,
+                            parent_source,
+                            parent_linenum,
+                            parent_pattern,
+                            diff_state_cache,
+                        ):
+                            continue
+            hidden.append(gi)
+        return sorted(set(hidden))
+
+    def _collect_raw_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
+        """Collect raw NUL-delimited changed, untracked, and hidden `.gitignore` paths."""
+        working_vs_base = self._split_nul_paths(
+            self._run_git(
+                ["diff", "--no-renames", "--name-only", "-z", base_sha, "--"],
+                cwd=worktree_path,
+            ).stdout
+        )
+        cached_vs_base = self._split_nul_paths(
+            self._run_git(
+                ["diff", "--no-renames", "--name-only", "-z", "--cached", base_sha, "--"],
+                cwd=worktree_path,
+            ).stdout
+        )
+        untracked = self._split_nul_paths(
+            self._run_git(
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                cwd=worktree_path,
+            ).stdout
+        )
+        raw_changed = sorted(
+            {
+                item
+                for item in (*working_vs_base, *cached_vs_base, *untracked)
+                if item and item != "."
+            }
+        )
+        hidden_gitignores = self._discover_hidden_gitignores(worktree_path, base_sha, raw_changed)
+        if hidden_gitignores:
+            raw_changed = sorted({*raw_changed, *hidden_gitignores})
+        return raw_changed
+
     def collect_changed_files(self, worktree_path: Path, base_sha: str) -> list[str]:
-        """Collect all committed, staged, unstaged, and untracked files since `base_sha`."""
-        committed = self._run_git(
-            ["diff", "--name-only", f"{base_sha}...HEAD"],
+        """Collect all committed, staged, unstaged, and untracked files since `base_sha`.
+
+        Uses 2-dot `git diff --no-renames --name-only -z <base_sha>` (immune to `git mv`
+        rename omission, `git reset --hard HEAD~N` rewinds, and `core.quotePath` quoting)
+        plus NUL-delimited untracked and self-ignoring `.gitignore` file enumeration.
+        """
+        raw_changed = self._collect_raw_changed_files(worktree_path, base_sha)
+        combined = {
+            norm
+            for item in raw_changed
+            if item.strip() and (norm := _normalize_repo_rel_path(item)) and norm != "."
+        }
+        return sorted(combined)
+
+    def _collect_newly_ignored_files(
+        self, worktree_path: Path, base_sha: str, raw_changed_files: list[str]
+    ) -> list[str]:
+        """Audit `.gitignore` tampering and return raw newly hidden paths."""
+        touched_raw_gitignores = {
+            item for item in raw_changed_files if self._is_gitignore_rel_path(item)
+        }
+        if not touched_raw_gitignores:
+            return []
+
+        ignored_raw = self._run_git(
+            ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
             cwd=worktree_path,
-        ).stdout.splitlines()
-        unstaged = self._run_git(
-            ["diff", "--name-only", "HEAD"],
+        ).stdout
+        ignored_files = self._split_nul_paths(ignored_raw)
+        if not ignored_files:
+            return []
+
+        check_proc = self._run_git(
+            ["check-ignore", "-v", "-z", "--stdin"],
             cwd=worktree_path,
-        ).stdout.splitlines()
-        staged = self._run_git(
-            ["diff", "--name-only", "--cached"],
-            cwd=worktree_path,
-        ).stdout.splitlines()
-        untracked = self._run_git(
-            ["ls-files", "--others", "--exclude-standard"],
-            cwd=worktree_path,
-        ).stdout.splitlines()
-        combined = {*committed, *unstaged, *staged, *untracked}
-        return sorted(item.strip() for item in combined if item.strip())
+            stdin_text="\x00".join(ignored_files) + "\x00",
+            check=False,
+        )
+        if check_proc.returncode not in {0, 1}:
+            return sorted({item for item in ignored_files if item and item != "."})
+
+        diff_state_cache: dict[str, tuple[set[str] | None, list[str], bool]] = {}
+        tokens = check_proc.stdout.split("\x00")
+        newly_ignored: set[str] = set()
+        for idx in range(0, len(tokens) - 3, 4):
+            source = tokens[idx]
+            linenum_raw = tokens[idx + 1]
+            pattern = tokens[idx + 2]
+            pathname = tokens[idx + 3]
+            if not pathname or pathname == "." or source not in touched_raw_gitignores:
+                continue
+            if self._is_ignore_rule_newly_added(
+                worktree_path,
+                base_sha,
+                source,
+                linenum_raw,
+                pattern,
+                diff_state_cache,
+            ):
+                newly_ignored.add(pathname)
+
+        return sorted(newly_ignored)
+
+    def _validate_symlink_boundaries(
+        self,
+        worktree_path: Path,
+        raw_paths: list[str],
+        spec: SpecContract,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Validate changed/untracked symlinks stay inside worktree and authorized boundaries.
+
+        Uses raw repo-relative paths from Git so on-disk lookups work on byte-exact
+        filesystems even for Unicode NFD or whitespace-padded filenames, while using
+        normalized paths for policy matching and reporting.
+
+        Returns `(unauthorized_protected, outside_allowed, reasons)`.
+        """
+        resolved_root = worktree_path.resolve()
+        extra_protected: set[str] = set()
+        extra_outside: set[str] = set()
+        reasons: list[str] = []
+
+        for raw_rel in raw_paths:
+            if not raw_rel or raw_rel == ".":
+                continue
+            norm = _normalize_repo_rel_path(raw_rel)
+            report_name = norm if (norm and norm != ".") else raw_rel
+            parts = [part for part in raw_rel.split("/") if part not in {"", "."}]
+            if not parts:
+                continue
+            cur = worktree_path
+            for part in parts:
+                cur = cur / part
+                try:
+                    is_sym = cur.is_symlink()
+                except OSError:
+                    is_sym = False
+                if not is_sym:
+                    continue
+                try:
+                    resolved_target = cur.resolve(strict=False)
+                except (RuntimeError, OSError) as exc:
+                    extra_outside.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} could not be resolved ({exc})")
+                    break
+                if not resolved_target.is_relative_to(resolved_root):
+                    extra_outside.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} resolves outside worktree root")
+                    break
+                target_rel = resolved_target.relative_to(resolved_root).as_posix()
+                if target_rel in {"", "."}:
+                    extra_protected.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} targets worktree root")
+                    break
+                target_cf = target_rel.casefold()
+                if target_cf == ".git" or target_cf.startswith(".git/"):
+                    extra_protected.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} targets forbidden '.git' path")
+                    break
+                is_protected = any(
+                    match_repo_path_rule(target_rel, rule, case_insensitive=True)
+                    or match_repo_path_rule(f"{target_rel}/", rule, case_insensitive=True)
+                    for rule in self.protected_paths
+                )
+                is_authorized = any(
+                    match_repo_path_rule(target_rel, rule)
+                    or match_repo_path_rule(f"{target_rel}/", rule)
+                    for rule in spec.authorized_protected_paths
+                )
+                if is_protected and not is_authorized:
+                    extra_protected.add(report_name)
+                    reasons.append(
+                        f"Symlink {report_name!r} targets unauthorized protected "
+                        f"path {target_rel!r}"
+                    )
+                    break
+                if spec.allowed_paths:
+                    in_allowed = any(
+                        match_repo_path_rule(target_rel, rule)
+                        or match_repo_path_rule(f"{target_rel}/", rule)
+                        for rule in spec.allowed_paths
+                    )
+                    if not (in_allowed or is_authorized):
+                        extra_outside.add(report_name)
+                        reasons.append(
+                            f"Symlink {report_name!r} targets path outside "
+                            f"allowed_paths ({target_rel!r})"
+                        )
+                        break
+        return sorted(extra_protected), sorted(extra_outside), reasons
 
     def check_path_boundaries(
         self, worktree_path: Path, base_sha: str, spec: SpecContract
     ) -> PathBoundaryCheck:
         """Inspect diff paths against `spec.allowed_paths` and project `protected_paths`."""
-        changed = self.collect_changed_files(worktree_path, base_sha)
-        return evaluate_path_boundaries(
-            changed_files=changed,
+        raw_changed = self._collect_raw_changed_files(worktree_path, base_sha)
+        raw_newly_ignored = self._collect_newly_ignored_files(worktree_path, base_sha, raw_changed)
+        if raw_newly_ignored:
+            suspicious_ignored: list[str] = []
+            for raw_rel in raw_newly_ignored:
+                norm_rel = _normalize_repo_rel_path(raw_rel)
+                is_prot = bool(norm_rel) and any(
+                    match_repo_path_rule(norm_rel, rule, case_insensitive=True)
+                    for rule in self.protected_paths
+                )
+                outside = bool(spec.allowed_paths) and (
+                    not norm_rel
+                    or not any(match_repo_path_rule(norm_rel, rule) for rule in spec.allowed_paths)
+                )
+                if is_prot or outside:
+                    suspicious_ignored.append(raw_rel)
+            if suspicious_ignored:
+                raw_changed = sorted({*raw_changed, *suspicious_ignored})
+
+        base_check = evaluate_path_boundaries(
+            changed_files=raw_changed,
             protected_paths=self.protected_paths,
             allowed_paths=spec.allowed_paths,
             authorized_protected_paths=spec.authorized_protected_paths,
+        )
+        symlink_candidates = sorted({*raw_changed, *raw_newly_ignored})
+        sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(
+            worktree_path, symlink_candidates, spec
+        )
+        if not sym_prot and not sym_out and not sym_reasons:
+            return base_check
+
+        merged_protected = sorted({*base_check.unauthorized_protected, *sym_prot})
+        merged_outside = sorted({*base_check.outside_allowed, *sym_out})
+        reasons = [r for r in (base_check.reason, *sym_reasons) if r]
+        return PathBoundaryCheck(
+            passed=False,
+            changed_files=base_check.changed_files,
+            unauthorized_protected=merged_protected,
+            outside_allowed=merged_outside,
+            reason="; ".join(reasons),
         )
 
     def commit_all(self, worktree_path: Path, message: str) -> str:
@@ -786,7 +1358,7 @@ class GitWorktreeSandbox:
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
         """Return unified diff between `base_sha` and current worktree state."""
         return self._run_git(
-            ["diff", base_sha],
+            ["diff", "--no-ext-diff", "--no-textconv", base_sha, "--"],
             cwd=worktree_path,
         ).stdout
 
@@ -795,38 +1367,40 @@ class GitWorktreeSandbox:
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
         diff_text = self._run_git(
-            ["diff", from_sha, to_sha],
+            ["diff", "--no-ext-diff", "--no-textconv", from_sha, to_sha, "--"],
             cwd=worktree_path,
         ).stdout
-        raw_names = self._run_git(
-            ["diff", "--name-only", from_sha, to_sha],
-            cwd=worktree_path,
-        ).stdout.splitlines()
-        changed_files_set: set[str] = set()
-        for item in raw_names:
-            cleaned = item.strip().replace("\\", "/")
-            while cleaned.startswith("./"):
-                cleaned = cleaned[2:]
-            if cleaned:
-                changed_files_set.add(cleaned)
+        raw_names = self._split_nul_paths(
+            self._run_git(
+                ["diff", "--no-renames", "--name-only", "-z", from_sha, to_sha, "--"],
+                cwd=worktree_path,
+            ).stdout
+        )
+        changed_files_set = {
+            norm for item in raw_names if (norm := _normalize_repo_rel_path(item)) and norm != "."
+        }
         return diff_text, sorted(changed_files_set)
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""
         head_sha = self.get_head_sha(worktree_path)
         status_out = self._run_git(
-            ["status", "--porcelain", "--untracked-files=all"],
+            ["status", "--porcelain", "--untracked-files=all", "-z"],
             cwd=worktree_path,
         ).stdout
-        diff_head = self._run_git(["diff", "HEAD"], cwd=worktree_path).stdout
-        diff_cached = self._run_git(["diff", "--cached"], cwd=worktree_path).stdout
+        diff_head = self._run_git(
+            ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"], cwd=worktree_path
+        ).stdout
+        diff_cached = self._run_git(
+            ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--"], cwd=worktree_path
+        ).stdout
         untracked = sorted(
-            line.strip()
-            for line in self._run_git(
-                ["ls-files", "--others", "--exclude-standard"],
-                cwd=worktree_path,
-            ).stdout.splitlines()
-            if line.strip()
+            self._split_nul_paths(
+                self._run_git(
+                    ["ls-files", "--others", "--exclude-standard", "-z"],
+                    cwd=worktree_path,
+                ).stdout
+            )
         )
         hasher = hashlib.sha256()
         for label, part in (
@@ -855,64 +1429,74 @@ class GitWorktreeSandbox:
         """Return full HEAD commit SHA inside `worktree_path`."""
         return self._run_git(["rev-parse", "HEAD"], cwd=worktree_path).stdout.strip()
 
-    def run_verify(self, worktree_path: Path, verify_cmd: str) -> CommandExecutionResult:
-        """Execute `verify_cmd` inside `worktree_path` with sanitized environment variables."""
+    def run_verify(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CommandExecutionResult:
+        """Execute `verify_cmd` inside `worktree_path` with sanitized env & isolated HOME."""
         extra_env: dict[str, str] = {
             "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
             "FORGECRUISE_REPO_DIR": str(self.repo_root),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
         }
         if self.state_dir is not None:
             extra_env["FORGECRUISE_STATE_DIR"] = str(self.state_dir)
         if self.project_id:
             extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
 
-        env = build_sanitized_env(
-            include_engine_python=self.include_engine_python,
-            extra_env=extra_env,
-        )
-        if self.prepend_worktree_pythonpath:
-            existing_pp = env.get("PYTHONPATH", "").strip()
-            env["PYTHONPATH"] = (
-                f"{worktree_path}{os.pathsep}{existing_pp}" if existing_pp else str(worktree_path)
-            )
-
         sem_ctx = self.verify_semaphore if self.verify_semaphore is not None else nullcontext()
-        with sem_ctx:
-            start = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", verify_cmd],
-                    cwd=worktree_path,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.verify_timeout_sec,
-                    check=False,
+        with sem_ctx, tempfile.TemporaryDirectory(prefix="fc-verify-home-") as isolated_home:
+            env = build_sanitized_env(
+                include_engine_python=self.include_engine_python,
+                extra_env=extra_env,
+                isolated_home=isolated_home,
+            )
+            if self.prepend_worktree_pythonpath:
+                existing_pp = env.get("PYTHONPATH", "").strip()
+                env["PYTHONPATH"] = (
+                    f"{worktree_path}{os.pathsep}{existing_pp}"
+                    if existing_pp
+                    else str(worktree_path)
                 )
-                elapsed_ms = int((time.monotonic() - start) * 1000)
-                return CommandExecutionResult(
-                    command=verify_cmd,
-                    exit_code=proc.returncode,
-                    stdout=proc.stdout,
-                    stderr=proc.stderr,
-                    duration_ms=elapsed_ms,
-                )
-            except subprocess.TimeoutExpired as exc:
-                elapsed_ms = int((time.monotonic() - start) * 1000)
+            res = run_subprocess_bounded(
+                ["/bin/sh", "-c", verify_cmd],
+                cwd=worktree_path,
+                env=env,
+                timeout_sec=self.verify_timeout_sec,
+                stop_event=stop_event,
+            )
+            if res.timed_out:
                 return CommandExecutionResult(
                     command=verify_cmd,
                     exit_code=124,
-                    stdout=exc.stdout.decode("utf-8", errors="replace")
-                    if isinstance(exc.stdout, bytes)
-                    else (exc.stdout or ""),
+                    stdout=res.stdout,
                     stderr=f"Verification timed out after {self.verify_timeout_sec}s",
-                    duration_ms=elapsed_ms,
+                    duration_ms=res.duration_ms,
                 )
+            if res.cancelled:
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr="Verification cancelled by stop signal",
+                    duration_ms=res.duration_ms,
+                )
+            return CommandExecutionResult(
+                command=verify_cmd,
+                exit_code=res.returncode,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                duration_ms=res.duration_ms,
+            )
 
     def run_verify_with_trial_merge(
         self, worktree_path: Path, target_branch: str, verify_cmd: str
     ) -> CommandExecutionResult:
-        """Run `verify_cmd` against a detached trial-merge with `target_branch` when behind."""
+        """Run `verify_cmd` against an ephemeral detached trial-merge scratch worktree."""
         target_sha = self._resolve_target_sha(target_branch)
         head_sha = self.get_head_sha(worktree_path)
         anc = self._run_git(
@@ -923,15 +1507,17 @@ class GitWorktreeSandbox:
         if anc.returncode == 0:
             return self.run_verify(worktree_path, verify_cmd)
 
-        branch_proc = self._run_git(
-            ["symbolic-ref", "--short", "-q", "HEAD"],
-            cwd=worktree_path,
-            check=False,
-        )
-        original_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+        base_state_dir = self.state_dir or self.worktrees_root.parent
+        scratch_root = base_state_dir / "trial-merge-scratch"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        scratch_dir = scratch_root / uuid4().hex
 
         try:
-            self._run_git(["checkout", "--detach", head_sha], cwd=worktree_path, check=True)
+            with self.repo_locks.git_admin():
+                self._run_git(
+                    ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
+                    check=True,
+                )
             merge_proc = self._run_git(
                 [
                     "-c",
@@ -943,11 +1529,11 @@ class GitWorktreeSandbox:
                     "--no-edit",
                     target_sha,
                 ],
-                cwd=worktree_path,
+                cwd=scratch_dir,
                 check=False,
             )
             if merge_proc.returncode != 0:
-                self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+                self._run_git(["merge", "--abort"], cwd=scratch_dir, check=False)
                 detail = merge_proc.stderr.strip() or merge_proc.stdout.strip()
                 return CommandExecutionResult(
                     command=verify_cmd,
@@ -956,135 +1542,7 @@ class GitWorktreeSandbox:
                     stderr=f"Trial merge with {target_branch!r} failed: {detail}",
                     duration_ms=0,
                 )
-            return self.run_verify(worktree_path, verify_cmd)
-        finally:
-            self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
-            self._run_git(["reset", "--hard", head_sha], cwd=worktree_path, check=False)
-            if original_branch:
-                self._run_git(
-                    ["checkout", "--force", original_branch],
-                    cwd=worktree_path,
-                    check=True,
-                )
-            else:
-                self._run_git(
-                    ["checkout", "--force", "--detach", head_sha],
-                    cwd=worktree_path,
-                    check=True,
-                )
-
-    def run_ephemeral_poc_test(
-        self,
-        worktree_path: Path,
-        head_sha: str,
-        *,
-        rel_test_path: str,
-        test_content: str,
-        test_cmd: str,
-        timeout_sec: int = 120,
-    ) -> CommandExecutionResult:
-        """Execute a proposed PoC test in an isolated detached scratch worktree and clean up."""
-        _ = worktree_path
-        norm_rel, parts = validate_poc_rel_test_path(rel_test_path)
-        cleaned_cmd = test_cmd.strip()
-        if not cleaned_cmd:
-            raise WorkspaceError("PoC test_cmd cannot be empty.")
-        effective_timeout = max(1, int(timeout_sec))
-
-        base_state_dir = self.state_dir or self.worktrees_root.parent
-        scratch_root = base_state_dir / "poc-scratch"
-        scratch_root.mkdir(parents=True, exist_ok=True)
-        scratch_dir = scratch_root / uuid4().hex
-
-        try:
-            with self.repo_locks.git_admin():
-                self._run_git(
-                    ["worktree", "add", "--detach", str(scratch_dir), head_sha],
-                    check=True,
-                )
-            resolved_root = scratch_dir.resolve()
-            cur = scratch_dir
-            for part in parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    raise WorkspaceError(
-                        f"PoC test path {rel_test_path!r} targets or traverses a symlink."
-                    )
-                if cur.exists():
-                    resolved_cur = cur.resolve()
-                    if not resolved_cur.is_relative_to(resolved_root):
-                        raise WorkspaceError(
-                            f"PoC test path {rel_test_path!r} escapes scratch worktree root."
-                        )
-
-            target_path = scratch_dir / norm_rel
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            if target_path.is_symlink():
-                raise WorkspaceError(
-                    f"PoC test path {rel_test_path!r} targets a symlink inside scratch worktree."
-                )
-            if target_path.is_dir():
-                raise WorkspaceError(
-                    f"PoC test path {rel_test_path!r} points to an existing directory."
-                )
-            resolved_target = target_path.resolve()
-            if resolved_target == resolved_root or not resolved_target.is_relative_to(
-                resolved_root
-            ):
-                raise WorkspaceError(
-                    f"PoC test path {rel_test_path!r} escapes scratch worktree root."
-                )
-            target_path.write_text(test_content, encoding="utf-8")
-
-            extra_env: dict[str, str] = {
-                "FORGECRUISE_WORKTREE_DIR": str(scratch_dir),
-                "FORGECRUISE_REPO_DIR": str(self.repo_root),
-            }
-            if self.state_dir is not None:
-                extra_env["FORGECRUISE_STATE_DIR"] = str(self.state_dir)
-            if self.project_id:
-                extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
-
-            env = build_sanitized_env(
-                include_engine_python=self.include_engine_python,
-                extra_env=extra_env,
-            )
-            if self.prepend_worktree_pythonpath:
-                existing_pp = env.get("PYTHONPATH", "").strip()
-                env["PYTHONPATH"] = (
-                    f"{scratch_dir}{os.pathsep}{existing_pp}" if existing_pp else str(scratch_dir)
-                )
-
-            start = time.monotonic()
-            try:
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", cleaned_cmd],
-                    cwd=scratch_dir,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=effective_timeout,
-                    check=False,
-                )
-                elapsed_ms = int((time.monotonic() - start) * 1000)
-                return CommandExecutionResult(
-                    command=cleaned_cmd,
-                    exit_code=proc.returncode,
-                    stdout=proc.stdout,
-                    stderr=proc.stderr,
-                    duration_ms=elapsed_ms,
-                )
-            except subprocess.TimeoutExpired as exc:
-                elapsed_ms = int((time.monotonic() - start) * 1000)
-                return CommandExecutionResult(
-                    command=cleaned_cmd,
-                    exit_code=124,
-                    stdout=exc.stdout.decode("utf-8", errors="replace")
-                    if isinstance(exc.stdout, bytes)
-                    else (exc.stdout or ""),
-                    stderr=f"PoC test timed out after {effective_timeout}s",
-                    duration_ms=elapsed_ms,
-                )
+            return self.run_verify(scratch_dir, verify_cmd)
         finally:
             with self.repo_locks.git_admin():
                 if scratch_dir.exists():

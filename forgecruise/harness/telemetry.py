@@ -17,7 +17,6 @@ _REFUTED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
     {
         FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
         FindingDisposition.REFUTED_BY_VERIFIER,
-        FindingDisposition.REFUTED_BY_POC,
     }
 )
 

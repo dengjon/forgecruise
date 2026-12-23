@@ -1,4 +1,4 @@
-"""Extensibility protocols for Spec storage, worktree sandboxes, agent runners, and Git hosts."""
+"""Extensibility protocols for worktree sandboxes, agent runners, and Git hosts."""
 
 from __future__ import annotations
 
@@ -17,23 +17,6 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
-
-
-@runtime_checkable
-class SpecStore(Protocol):
-    """Persistence contract for unified Markdown + YAML Spec files."""
-
-    def list_specs(self, *, include_archived: bool = True) -> list[SpecContract]:
-        """List all specs ordered deterministically by ID."""
-
-    def get_spec(self, spec_id: str) -> SpecContract:
-        """Load a single spec by ID from active or archive storage."""
-
-    def save_spec(self, spec: SpecContract) -> SpecContract:
-        """Persist frontmatter and body updates to disk."""
-
-    def archive_spec(self, spec_id: str) -> SpecContract:
-        """Mark a spec as merged and relocate it to archive storage."""
 
 
 @runtime_checkable
@@ -109,18 +92,6 @@ class WorkspaceSandbox(Protocol):
         self, worktree_path: Path, target_branch: str, verify_cmd: str
     ) -> CommandExecutionResult:
         """Run `verify_cmd` against an ephemeral detached trial-merge with `target_branch`."""
-
-    def run_ephemeral_poc_test(
-        self,
-        worktree_path: Path,
-        head_sha: str,
-        *,
-        rel_test_path: str,
-        test_content: str,
-        test_cmd: str,
-        timeout_sec: int = 120,
-    ) -> CommandExecutionResult:
-        """Execute a proposed PoC reproducer test inside an isolated detached scratch worktree."""
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""

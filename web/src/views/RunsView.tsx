@@ -92,17 +92,9 @@ const DISPOSITION_BADGE: Record<
     label: "Refuted by Verifier",
     className: "fc-pill fc-pill-neutral",
   },
-  refuted_by_poc: {
-    label: "Refuted by PoC",
-    className: "fc-pill fc-pill-neutral",
-  },
   downgraded_out_of_scope: {
     label: "Downgraded OOS",
     className: "fc-pill fc-pill-neutral",
-  },
-  confirmed_by_poc: {
-    label: "Confirmed by PoC",
-    className: "fc-pill fc-pill-rose",
   },
 };
 

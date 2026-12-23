@@ -16,7 +16,6 @@ from forgecruise.models import (
     FindingSeverity,
     FindingVerificationVerdict,
     Lesson,
-    PocProposal,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -158,13 +157,6 @@ def _continuation_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
     )
 
 
-def _poc_reproducer_truncation_note(omitted_bytes: int, total_bytes: int) -> str:
-    return (
-        f"[Confirmed PoC reproducer truncated: omitted {omitted_bytes} of {total_bytes} UTF-8 "
-        "bytes to stay within CLI argument limits.]"
-    )
-
-
 def _allocate_section_budgets(totals: list[int], remaining: int) -> list[int]:
     """Distribute `remaining` bytes fairly across sections via water-filling."""
     budgets = [0] * len(totals)
@@ -205,9 +197,6 @@ def _assemble_coding_prompt(
     spec_note: str | None,
     lessons_lines: list[str],
     autofix_header_lines: list[str],
-    has_poc_reproducers: bool,
-    poc_text: str,
-    poc_note: str | None,
     has_verify_output: bool,
     verify_text: str,
     verify_note: str | None,
@@ -227,21 +216,6 @@ def _assemble_coding_prompt(
         lines.append(spec_note)
     lines.extend(lessons_lines)
     lines.extend(autofix_header_lines)
-    if has_poc_reproducers:
-        lines.extend(
-            [
-                "",
-                "### Confirmed Failing PoC Reproducer",
-                (
-                    "The following blocking finding(s) were reproduced with failing PoC tests in "
-                    "an isolated sandbox. Fix the underlying defect so these reproducer tests "
-                    "pass:"
-                ),
-                poc_text,
-            ]
-        )
-        if poc_note:
-            lines.append(poc_note)
     if has_verify_output:
         lines.extend(
             [
@@ -326,7 +300,6 @@ def build_coding_prompt(
                 lessons_lines.append(f"- Counterexample to avoid: {lesson.counterexample}")
 
     autofix_header_lines: list[str] = []
-    confirmed_poc_blocks: list[str] = []
     if request.is_autofix:
         autofix_header_lines.extend(["", f"## Auto-Fix Round {request.round_num}"])
         if request.prior_findings:
@@ -336,18 +309,7 @@ def build_coding_prompt(
                 autofix_header_lines.append(
                     f"- [{finding.severity.value.upper()}] {finding.title}{loc}: {finding.detail}"
                 )
-                if (
-                    finding.severity.blocks_merge
-                    and finding.poc_status == "confirmed"
-                    and finding.poc_test_excerpt.strip()
-                ):
-                    confirmed_poc_blocks.append(
-                        f"#### [{finding.id}] {finding.title}{loc}\n"
-                        f"{finding.poc_test_excerpt.strip()}"
-                    )
 
-    raw_poc = "\n\n".join(confirmed_poc_blocks).strip()
-    has_poc_reproducers = bool(request.is_autofix and raw_poc)
     has_verify_output = bool(request.is_autofix and request.verify_failure_output)
     has_continuation = request.continuation_attempt > 0
     continuation_header_lines: list[str] = []
@@ -383,9 +345,6 @@ def build_coding_prompt(
         spec_note=None,
         lessons_lines=lessons_lines,
         autofix_header_lines=autofix_header_lines,
-        has_poc_reproducers=has_poc_reproducers,
-        poc_text=raw_poc,
-        poc_note=None,
         has_verify_output=has_verify_output,
         verify_text=raw_verify,
         verify_note=None,
@@ -405,9 +364,6 @@ def build_coding_prompt(
             spec_note=None,
             lessons_lines=lessons_lines,
             autofix_header_lines=autofix_header_lines,
-            has_poc_reproducers=has_poc_reproducers,
-            poc_text="",
-            poc_note=None,
             has_verify_output=has_verify_output,
             verify_text="",
             verify_note=None,
@@ -423,8 +379,6 @@ def build_coding_prompt(
     section_specs: list[tuple[str, str, Callable[[int, int], str]]] = [
         ("spec", raw_spec, _spec_truncation_note)
     ]
-    if has_poc_reproducers:
-        section_specs.append(("poc", raw_poc, _poc_reproducer_truncation_note))
     if has_verify_output:
         section_specs.append(("verify", raw_verify, _verify_truncation_note))
     if has_continuation_context:
@@ -437,7 +391,6 @@ def build_coding_prompt(
         truncated_sections[name] = _truncate_section_with_note(text, budget, note_fn)
 
     spec_text, spec_note = truncated_sections["spec"]
-    poc_text, poc_note = truncated_sections.get("poc", ("", None))
     verify_text, verify_note = truncated_sections.get("verify", ("", None))
     continuation_text, continuation_note = truncated_sections.get("continuation", ("", None))
 
@@ -447,9 +400,6 @@ def build_coding_prompt(
         spec_note=spec_note,
         lessons_lines=lessons_lines,
         autofix_header_lines=autofix_header_lines,
-        has_poc_reproducers=has_poc_reproducers,
-        poc_text=poc_text,
-        poc_note=poc_note,
         has_verify_output=has_verify_output,
         verify_text=verify_text,
         verify_note=verify_note,
@@ -518,36 +468,6 @@ def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> s
     return "\n".join(lines)
 
 
-def _format_findings_for_poc_generation(candidates: list[ReviewFinding]) -> str:
-    lines = ["## Blocking Findings Requiring Executable PoC Reproducers"]
-    if not candidates:
-        lines.append("(none)")
-        return "\n".join(lines)
-    lines.append(
-        "For each blocking finding below, inspect the read-only worktree and propose a "
-        "minimal reproducer test that fails on the current unfixed code (or set "
-        "`repro_possible: false` if the claimed defect cannot be reproduced). Emit one "
-        "proposal entry per `finding_id`:"
-    )
-    for finding in candidates:
-        loc = ""
-        if finding.file_path:
-            loc = (
-                f" ({finding.file_path}:{finding.line})"
-                if finding.line is not None
-                else f" ({finding.file_path})"
-            )
-        lines.append(
-            f"- finding_id=`{finding.id}` [{finding.severity.value.upper()}] "
-            f"[{finding.category}] {finding.title}{loc}: {finding.detail}"
-        )
-        if finding.evidence_trace:
-            lines.append(f"  Claimed evidence_trace: {finding.evidence_trace}")
-        if finding.spec_clause:
-            lines.append(f"  Claimed spec_clause: {finding.spec_clause}")
-    return "\n".join(lines)
-
-
 def build_review_prompt(
     request: ReviewRequest,
     *,
@@ -558,7 +478,6 @@ def build_review_prompt(
     is_delta = request.review_mode == ReviewMode.DELTA_VERIFY
     is_shard = request.review_mode == ReviewMode.SHARD
     is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
-    is_poc = request.review_mode == ReviewMode.POC_GENERATION
     shard_idx = request.shard_index or 1
     shard_tot = request.shard_total or 1
     changed_str = ", ".join(request.changed_files) or "(none)"
@@ -566,19 +485,6 @@ def build_review_prompt(
     prev_sha = request.prev_head_sha or request.base_sha
 
     def _build_header(changed_display: str, delta_display: str) -> str:
-        if is_poc:
-            return "\n".join(
-                [
-                    f"# Independent PoC Reproducer Generator — {request.spec.id}: "
-                    f"{request.spec.title}",
-                    "You are an independent read-only PoC test author. Do NOT modify any files "
-                    "in the worktree.",
-                    f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
-                    f"- Base SHA: `{request.base_sha}`",
-                    f"- Head SHA: `{request.head_sha}`",
-                    f"- Changed files: `{changed_display}`",
-                ]
-            )
         if is_skeptic:
             return "\n".join(
                 [
@@ -629,21 +535,7 @@ def build_review_prompt(
             ]
         )
 
-    if is_poc:
-        rubric_lines = [
-            "## Executable PoC Reproducer Mandate (No Repro, No Block)",
-            "- Inspect the actual code in the read-only worktree for every blocking finding "
-            "listed below. Never edit or create files in the worktree.",
-            "- When the defect is real and reproducible, set `repro_possible: true` and return "
-            "a minimal, self-contained, deterministic test (e.g. a pytest module at a safe "
-            "relative POSIX path like `tests/test_poc_<slug>.py`) whose assertion or runtime "
-            "failure proves the bug on unfixed code and will pass once fixed.",
-            "- Never use `..`, absolute paths, or `.git/` in `rel_test_path`.",
-            "- If the claimed bug is unreachable, already guarded, or cannot be reproduced, "
-            "set `repro_possible: false` with concrete `rationale` explaining why.",
-            "- Emit one proposal entry per candidate `finding_id`.",
-        ]
-    elif is_skeptic:
+    if is_skeptic:
         rubric_lines = [
             "## Adversarial False-Positive Verification Mandate",
             "- Verify every candidate finding's factual premises directly against the actual "
@@ -692,16 +584,14 @@ def build_review_prompt(
     rubric = "\n".join(rubric_lines)
 
     header = _build_header(changed_str, delta_changed_str)
-    if is_poc:
-        ledger_section = _format_findings_for_poc_generation(request.prior_findings)
-    elif is_skeptic:
+    if is_skeptic:
         ledger_section = _format_candidate_findings_for_skeptic(request.prior_findings)
     elif is_delta:
         ledger_section = _format_prior_findings_ledger(request.prior_findings)
     else:
         ledger_section = ""
 
-    use_delta_diff = is_delta or ((is_skeptic or is_poc) and bool(request.delta_diff_text.strip()))
+    use_delta_diff = is_delta or (is_skeptic and bool(request.delta_diff_text.strip()))
     if use_delta_diff:
         diff_heading = f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
     elif is_shard:
@@ -709,19 +599,7 @@ def build_review_prompt(
     else:
         diff_heading = "## Unified Diff"
 
-    if is_poc:
-        footer = "\n".join(
-            [
-                "Respond with a JSON object matching:",
-                '{"summary": "<concise PoC generation summary>", "poc_proposals": ['
-                '{"finding_id": "<candidate finding id>", "repro_possible": true, '
-                '"rel_test_path": "tests/test_poc_repro.py", '
-                '"test_code": "def test_repro():\\n    ...", '
-                '"test_cmd": null, '
-                '"rationale": "<why this test reproduces or refutes the finding>"}]}',
-            ]
-        )
-    elif is_skeptic:
+    if is_skeptic:
         footer = "\n".join(
             [
                 "Respond with a JSON object matching:",
@@ -1029,89 +907,6 @@ def _parse_skeptic_verdicts_json(
     return _verdicts_from_structured(parsed)
 
 
-def _poc_proposals_from_structured(
-    data: dict[str, Any],
-) -> tuple[str, list[PocProposal]]:
-    """Convert structured PoC proposal JSON mapping into validated `PocProposal` models."""
-    summary = str(data.get("summary") or "PoC generation completed")
-    raw_proposals = data.get("poc_proposals")
-    if raw_proposals is None:
-        raw_proposals = []
-    if not isinstance(raw_proposals, list):
-        raise RunnerExecutionError("Expected 'poc_proposals' array in PoC generation JSON")
-
-    proposals: list[PocProposal] = []
-    for item in raw_proposals:
-        if not isinstance(item, dict):
-            continue
-        raw_fid = item.get("finding_id")
-        finding_id = str(raw_fid).strip() if raw_fid is not None else ""
-        if not finding_id:
-            continue
-
-        raw_possible = item.get("repro_possible")
-        if isinstance(raw_possible, bool):
-            repro_possible = raw_possible
-        elif isinstance(raw_possible, str):
-            repro_possible = raw_possible.strip().lower() == "true"
-        else:
-            repro_possible = False
-
-        raw_rel_path = item.get("rel_test_path")
-        rel_test_path = (
-            str(raw_rel_path).strip()
-            if raw_rel_path is not None and str(raw_rel_path).strip()
-            else None
-        )
-        raw_test_code = item.get("test_code")
-        test_code = str(raw_test_code) if raw_test_code is not None else ""
-        raw_test_cmd = item.get("test_cmd")
-        test_cmd = (
-            str(raw_test_cmd).strip()
-            if raw_test_cmd is not None and str(raw_test_cmd).strip()
-            else None
-        )
-        rationale = str(item.get("rationale") or "").strip()
-        proposals.append(
-            PocProposal(
-                finding_id=finding_id,
-                repro_possible=repro_possible,
-                rel_test_path=rel_test_path,
-                test_code=test_code,
-                test_cmd=test_cmd,
-                rationale=rationale,
-            )
-        )
-    return summary, proposals
-
-
-def _parse_poc_proposals_json(
-    text: str,
-) -> tuple[str, list[PocProposal]]:
-    """Parse structured PoC proposal JSON from assistant response text."""
-    candidate = text.strip()
-    fenced = JSON_BLOCK_RE.search(candidate)
-    if fenced:
-        candidate = fenced.group(1)
-    else:
-        first_brace = candidate.find("{")
-        last_brace = candidate.rfind("}")
-        if first_brace != -1 and last_brace > first_brace:
-            candidate = candidate[first_brace : last_brace + 1]
-
-    try:
-        parsed: Any = json.loads(candidate)
-    except json.JSONDecodeError as exc:
-        raise RunnerExecutionError(
-            f"PoC generator did not emit valid JSON proposals: {exc}"
-        ) from exc
-
-    if not isinstance(parsed, dict):
-        raise RunnerExecutionError("Expected JSON object from PoC generator")
-
-    return _poc_proposals_from_structured(parsed)
-
-
 class CodexRunner:
     """Subprocess adapter around `codex exec --json` enforcing Reviewer epistemic isolation."""
 
@@ -1207,15 +1002,6 @@ class CodexRunner:
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
-                output_log=text,
-                duration_ms=elapsed_ms,
-            )
-        if request.review_mode == ReviewMode.POC_GENERATION:
-            summary, proposals = _parse_poc_proposals_json(text)
-            return ReviewResult(
-                summary=summary,
-                findings=[],
-                poc_proposals=proposals,
                 output_log=text,
                 duration_ms=elapsed_ms,
             )
