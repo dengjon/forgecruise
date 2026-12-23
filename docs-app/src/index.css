@@ -1,0 +1,301 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root,
+[data-theme="light"] {
+  --fc-bg: #f6f7f9;
+  --fc-bg-dot: rgba(15, 23, 42, 0.055);
+  --fc-header-bg: rgba(255, 255, 255, 0.88);
+  --fc-surface: #ffffff;
+  --fc-surface-recessed: #f0f2f6;
+  --fc-surface-muted: #f4f5f8;
+  --fc-border: #e2e5ec;
+  --fc-border-strong: #cbd2df;
+  --fc-text: #0b0e14;
+  --fc-text-secondary: #475467;
+  --fc-text-muted: #768194;
+
+  --fc-accent: #4f46e5;
+  --fc-accent-bg: #eef2ff;
+  --fc-accent-border: #c7d2fe;
+
+  --fc-blue: #2563eb;
+  --fc-blue-bg: #eff6ff;
+  --fc-blue-border: #bfdbfe;
+
+  --fc-amber: #d97706;
+  --fc-amber-bg: #fffbeb;
+  --fc-amber-border: #fde68a;
+
+  --fc-emerald: #059669;
+  --fc-emerald-bg: #ecfdf5;
+  --fc-emerald-border: #a7f3d0;
+
+  --fc-rose: #e11d48;
+  --fc-rose-bg: #fff1f2;
+  --fc-rose-border: #fecdd3;
+
+  --fc-violet: #7c3aed;
+  --fc-violet-bg: #f5f3ff;
+  --fc-violet-border: #ddd6fe;
+
+  --fc-code-bg: #fbfcfe;
+  --fc-code-highlight: rgba(79, 70, 229, 0.09);
+  --fc-code-highlight-bar: #4f46e5;
+  --fc-code-gutter: #8b95a5;
+
+  --fc-shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --fc-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(15, 23, 42, 0.02);
+  --fc-shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="dark"] {
+  --fc-bg: #09090d;
+  --fc-bg-dot: rgba(255, 255, 255, 0.055);
+  --fc-header-bg: rgba(12, 12, 17, 0.86);
+  --fc-surface: #121218;
+  --fc-surface-recessed: #0d0d12;
+  --fc-surface-muted: #191922;
+  --fc-border: #24242f;
+  --fc-border-strong: #373748;
+  --fc-text: #f8f9fb;
+  --fc-text-secondary: #a1a6b4;
+  --fc-text-muted: #6e7485;
+
+  --fc-accent: #818cf8;
+  --fc-accent-bg: rgba(99, 102, 241, 0.16);
+  --fc-accent-border: rgba(129, 140, 248, 0.36);
+
+  --fc-blue: #60a5fa;
+  --fc-blue-bg: rgba(37, 99, 235, 0.16);
+  --fc-blue-border: rgba(96, 165, 250, 0.35);
+
+  --fc-amber: #fbbf24;
+  --fc-amber-bg: rgba(217, 119, 6, 0.16);
+  --fc-amber-border: rgba(251, 191, 36, 0.35);
+
+  --fc-emerald: #34d399;
+  --fc-emerald-bg: rgba(5, 150, 105, 0.16);
+  --fc-emerald-border: rgba(52, 211, 153, 0.35);
+
+  --fc-rose: #fb7185;
+  --fc-rose-bg: rgba(225, 29, 72, 0.17);
+  --fc-rose-border: rgba(251, 113, 133, 0.35);
+
+  --fc-violet: #a78bfa;
+  --fc-violet-bg: rgba(124, 58, 237, 0.16);
+  --fc-violet-border: rgba(167, 139, 250, 0.35);
+
+  --fc-code-bg: #0e0f15;
+  --fc-code-highlight: rgba(129, 140, 248, 0.14);
+  --fc-code-highlight-bar: #818cf8;
+  --fc-code-gutter: #61677a;
+
+  --fc-shadow-panel: 0 1px 3px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --fc-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --fc-shadow-card-hover: 0 8px 18px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--fc-bg);
+  background-image: radial-gradient(var(--fc-bg-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+  color: var(--fc-text);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.fc-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.fc-header {
+  background-color: var(--fc-header-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--fc-border);
+}
+
+.fc-panel {
+  background-color: var(--fc-surface);
+  border: 1px solid var(--fc-border);
+  border-radius: 10px;
+  box-shadow: var(--fc-shadow-panel);
+}
+
+.fc-panel-muted {
+  background-color: var(--fc-surface-muted);
+  border: 1px solid var(--fc-border);
+  border-radius: 8px;
+}
+
+.fc-panel-recessed {
+  background-color: var(--fc-surface-recessed);
+  border: 1px solid var(--fc-border);
+  border-radius: 10px;
+}
+
+.fc-card {
+  background-color: var(--fc-surface);
+  border: 1px solid var(--fc-border);
+  border-radius: 9px;
+  box-shadow: var(--fc-shadow-card);
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+}
+
+.fc-card-interactive {
+  cursor: pointer;
+}
+
+.fc-card-interactive:hover {
+  border-color: var(--fc-border-strong);
+  box-shadow: var(--fc-shadow-card-hover);
+  transform: translateY(-1px);
+}
+
+.fc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--fc-border);
+  background-color: var(--fc-surface);
+  color: var(--fc-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.fc-btn:hover:not(:disabled) {
+  border-color: var(--fc-border-strong);
+  background-color: var(--fc-surface-muted);
+}
+
+.fc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.fc-btn-accent {
+  background-color: var(--fc-accent-bg);
+  color: var(--fc-accent);
+  border-color: var(--fc-accent-border);
+}
+
+.fc-btn-accent:hover:not(:disabled) {
+  border-color: var(--fc-accent);
+  background-color: var(--fc-accent-bg);
+}
+
+.fc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--fc-border);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.fc-pill-neutral {
+  background-color: var(--fc-surface-muted);
+  color: var(--fc-text-secondary);
+  border-color: var(--fc-border);
+}
+
+.fc-pill-accent {
+  background-color: var(--fc-accent-bg);
+  color: var(--fc-accent);
+  border-color: var(--fc-accent-border);
+}
+
+.fc-pill-blue {
+  background-color: var(--fc-blue-bg);
+  color: var(--fc-blue);
+  border-color: var(--fc-blue-border);
+}
+
+.fc-pill-amber {
+  background-color: var(--fc-amber-bg);
+  color: var(--fc-amber);
+  border-color: var(--fc-amber-border);
+}
+
+.fc-pill-emerald {
+  background-color: var(--fc-emerald-bg);
+  color: var(--fc-emerald);
+  border-color: var(--fc-emerald-border);
+}
+
+.fc-pill-rose {
+  background-color: var(--fc-rose-bg);
+  color: var(--fc-rose);
+  border-color: var(--fc-rose-border);
+}
+
+.fc-pill-violet {
+  background-color: var(--fc-violet-bg);
+  color: var(--fc-violet);
+  border-color: var(--fc-violet-border);
+}
+
+/* React Flow precision theme overrides */
+.react-flow__background {
+  background-color: var(--fc-surface-recessed);
+}
+
+.react-flow__controls {
+  border: 1px solid var(--fc-border) !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+  box-shadow: var(--fc-shadow-panel) !important;
+}
+
+.react-flow__controls-button {
+  background-color: var(--fc-surface) !important;
+  border-bottom: 1px solid var(--fc-border) !important;
+  color: var(--fc-text) !important;
+  fill: var(--fc-text) !important;
+}
+
+.react-flow__controls-button:hover {
+  background-color: var(--fc-surface-muted) !important;
+}
+
+.react-flow__minimap {
+  background-color: var(--fc-surface) !important;
+  border: 1px solid var(--fc-border) !important;
+  border-radius: 8px !important;
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+.fc-boundary-wall {
+  border: 1px dashed var(--fc-border-strong);
+  border-radius: 10px;
+  position: relative;
+}
