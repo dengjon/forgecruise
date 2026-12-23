@@ -82,7 +82,7 @@ from forgecruise.review import (
     normalize_finding_fingerprint,
     split_unified_diff_by_file,
 )
-from forgecruise.runners.codex import RunnerTimeoutError
+from forgecruise.runners.base import RunnerTimeoutError
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (

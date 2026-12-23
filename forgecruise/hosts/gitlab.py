@@ -9,11 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +21,22 @@ from forgecruise.config import (
     HostAuthConfig,
     detect_git_origin_url,
 )
-from forgecruise.hosts.github import GitHostError, _bound_ci_log, _truncate_utf8
+from forgecruise.hosts.common import (
+    GitHostError as GitHostError,
+)
+from forgecruise.hosts.common import (
+    HttpRequestFn as HttpRequestFn,
+)
+from forgecruise.hosts.common import (
+    HttpResponse as HttpResponse,
+)
+from forgecruise.hosts.common import (
+    _bound_ci_log,
+    _truncate_utf8,
+)
+from forgecruise.hosts.common import (
+    _default_http_request as _default_http_request,
+)
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -62,47 +74,6 @@ _GITLAB_PASSED_STATUSES = frozenset({"success", "manual", "skipped"})
 _GITLAB_CONFLICT_MERGE_STATUSES = frozenset(
     {"cannot_be_merged", "cannot_be_merged_recheck", "conflict"}
 )
-
-
-@dataclass(frozen=True)
-class HttpResponse:
-    """Minimal HTTP response envelope used by pure-stdlib host adapters."""
-
-    status: int
-    body: bytes
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-    @property
-    def text(self) -> str:
-        """Decode response body as UTF-8 with replacement."""
-        return self.body.decode("utf-8", errors="replace")
-
-    def json(self) -> Any:
-        """Parse response body as JSON."""
-        return json.loads(self.text)
-
-
-HttpRequestFn = Callable[[str, str, dict[str, str], bytes | None, int], HttpResponse]
-
-
-def _default_http_request(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    body: bytes | None,
-    timeout: int,
-) -> HttpResponse:
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return HttpResponse(status=int(resp.status), body=resp.read(), headers=resp_headers)
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read() if exc.fp is not None else b""
-        err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpResponse(status=int(exc.code), body=err_body, headers=err_headers)
-    except OSError as exc:
-        raise GitHostError(f"GitLab HTTP request failed ({method}): {exc}") from exc
 
 
 def _scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:

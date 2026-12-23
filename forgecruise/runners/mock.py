@@ -19,7 +19,7 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
-from forgecruise.runners.codex import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
+from forgecruise.runners.base import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
 
 
 def _norm_rel_path(path: str | None) -> str | None:

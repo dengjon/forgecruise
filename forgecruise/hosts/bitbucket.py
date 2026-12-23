@@ -23,8 +23,14 @@ from forgecruise.config import (
     HostAuthConfig,
     detect_git_origin_url,
 )
-from forgecruise.hosts.github import GitHostError, _bound_ci_log, _truncate_utf8
-from forgecruise.hosts.gitlab import HttpRequestFn, HttpResponse, _default_http_request
+from forgecruise.hosts.common import (
+    GitHostError,
+    HttpRequestFn,
+    HttpResponse,
+    _bound_ci_log,
+    _default_http_request,
+    _truncate_utf8,
+)
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
