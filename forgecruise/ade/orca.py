@@ -23,15 +23,15 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
 )
-from forgecruise.runners.codex import (
+from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
     RunnerExecutionError,
     RunnerTimeoutError,
-    _parse_review_json,
-    _parse_skeptic_verdicts_json,
     build_coding_prompt,
     build_review_prompt,
+    parse_review_json,
+    parse_skeptic_verdicts_json,
 )
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, build_sanitized_env
 
@@ -1284,7 +1284,7 @@ class OrcaAgentRunner:
         )
 
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
-            summary, verdicts = _parse_skeptic_verdicts_json(text)
+            summary, verdicts = parse_skeptic_verdicts_json(text)
             return ReviewResult(
                 summary=summary,
                 findings=[],
@@ -1294,7 +1294,7 @@ class OrcaAgentRunner:
                 session_ref=review_session_ref,
             )
 
-        summary, findings = _parse_review_json(
+        summary, findings = parse_review_json(
             text,
             run_id=request.run_id,
             round_num=request.round_num,

@@ -18,7 +18,7 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
-from forgecruise.runners.codex import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
+from forgecruise.runners._protocol import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
 
 
 def _norm_rel_path(path: str | None) -> str | None:
@@ -66,10 +66,14 @@ class MockScenario:
 def _default_target_file(spec: SpecContract) -> str:
     safe_tag = spec.id.lower().replace("-", "_")
     if spec.allowed_paths:
-        first = spec.allowed_paths[0].rstrip("/")
-        if first.endswith(".py") or "." in Path(first).name:
+        raw = spec.allowed_paths[0].strip()
+        if raw.endswith("/"):
+            dir_path = raw.rstrip("/")
+            return f"{dir_path}/fc_{safe_tag}.py" if dir_path else f"fc_{safe_tag}.py"
+        first = raw.rstrip("/")
+        if first and Path(first).suffix:
             return first
-        return f"{first}/fc_{safe_tag}.py"
+        return f"{first}/fc_{safe_tag}.py" if first else f"app/fc_{safe_tag}.py"
     return f"app/fc_{safe_tag}.py"
 
 

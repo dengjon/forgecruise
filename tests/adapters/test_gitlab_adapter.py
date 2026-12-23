@@ -343,8 +343,8 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
     def fake_git(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         git_cmds.append(list(argv))
         if "rev-parse" in argv and "refs/remotes/origin/feat/collab" in argv:
-            # Missing before push, exists after fetch (simulates race-safe creation)
-            if any("fetch" in cmd for cmd in git_cmds):
+            # Missing on initial fetch+check before push; exists after concurrent push fails
+            if any("push" in cmd for cmd in git_cmds):
                 return subprocess.CompletedProcess(argv, 0, stdout="999aaa111\n", stderr="")
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
         if "rev-parse" in argv and "refs/remotes/origin/main" in argv:
