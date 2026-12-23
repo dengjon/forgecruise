@@ -31,6 +31,9 @@ htmlcov/
 node_modules/
 web/node_modules/
 web/dist/
+docs-app/node_modules/
+docs-app/dist/
+docs-app/.generated/
 *.tsbuildinfo
 
 # IDE & OS
