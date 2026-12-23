@@ -72,13 +72,9 @@ class WorkflowEngine:
         repo_locks: GitRepoLocks | None = None,
         agent_call_semaphore: threading.Semaphore | None = None,
     ) -> None:
-        self.repo_root = repo_root
-        self.config = config
-        self.spec_store = spec_store
-        self.store = store
-        self.sandbox = sandbox
-        self.runner = runner
-        self.host = host
+        self.repo_root, self.config = repo_root, config
+        self.spec_store, self.store = spec_store, store
+        self.sandbox, self.runner, self.host = sandbox, runner, host
         self.skeptic_verifier_runner = skeptic_verifier_runner
         self.review_runner, self.converge_runner, self.converge_review_runner = (
             resolve_runner_wiring(
@@ -89,13 +85,10 @@ class WorkflowEngine:
                 converge_review_runner=converge_review_runner,
             )
         )
-
-        self.handoff_channel = handoff_channel
-        self.control_plane_syncer = control_plane_syncer
+        self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
         self.project_id = (project_id or config.project_name).strip() or config.project_name
         self._lesson_provider: LessonProvider = lesson_provider or (lambda _spec: [])
-        self._cli_flag = cli_project_flag
-        self._claim_lock = threading.Lock()
+        self._cli_flag, self._claim_lock = cli_project_flag, threading.Lock()
         locks: GitRepoLocks = (
             repo_locks
             or getattr(sandbox, "repo_locks", None)
@@ -103,8 +96,8 @@ class WorkflowEngine:
             or GitRepoLocks()
         )
         self.repo_locks = locks
-        for obj in (sandbox, host):
-            if hasattr(obj, "repo_locks"):
+        for obj in (sandbox, host, getattr(host, "_delegate", None)):
+            if obj is not None and hasattr(obj, "repo_locks"):
                 obj.repo_locks = locks
         self._agent_call_semaphore = agent_call_semaphore or (
             threading.Semaphore(config.max_concurrent_agent_calls)
@@ -316,7 +309,8 @@ class WorkflowEngine:
         plan: WorkPlan | None = None,
     ) -> RunRecord:
         role = _normalize_worker_role(worker_role, self.config.worker_role)
-        p = plan or self.planner.get_cached_plan(spec.id)
+        bound = self.planner.consume_claimed_plan(run.id)
+        p = plan if plan is not None else bound
         if spec.is_promotion:
             return self.execute_promotion(spec, claimed_run=run, stop_event=stop_event)
         if run.stage == RunStage.DISPATCH:
@@ -332,7 +326,7 @@ class WorkflowEngine:
                 claimed_run=run,
                 active_lessons=active_lessons,
                 stop_event=stop_event,
-                resume_verified=bool(p and p.resume_verified_converge),
+                resume_verified=bool(p and p.stage == run.stage and p.resume_verified_converge),
             )
         return self.execute_spec(
             spec,
@@ -444,7 +438,9 @@ class WorkflowEngine:
         return run_approve_pr(self.runtime, self.merge_queue, spec_id, approver=approver)
 
     def retry_spec(self, spec_id: str) -> SpecContract:
+        self.planner.invalidate_plan(spec_id)
         return run_retry_spec(self.runtime, spec_id)
 
     def abort_spec(self, spec_id: str) -> SpecContract:
+        self.planner.invalidate_plan(spec_id)
         return run_abort_spec(self.runtime, spec_id)

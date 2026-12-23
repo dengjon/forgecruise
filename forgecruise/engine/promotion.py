@@ -26,6 +26,7 @@ from forgecruise.models import (
     compute_spec_sha,
     utc_now_iso,
 )
+from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
@@ -55,6 +56,10 @@ class PromotionCoordinator:
                 if run.head_sha and run.head_sha not in heads:
                     heads.append(run.head_sha)
         return heads
+
+    def _commit_exists(self, sha: str) -> bool:
+        proc = self.runtime.run_target_git(["rev-parse", "--verify", f"{sha}^{{commit}}"])
+        return proc.returncode == 0
 
     def _is_commit_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
         proc = self.runtime.run_target_git(
@@ -105,9 +110,14 @@ class PromotionCoordinator:
         target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         source_sha = self.runtime.resolve_target_branch_sha(source_branch)
         prior_heads = self._prior_promoted_source_heads(source_branch, target_branch, all_specs)
-        log_proc = self.runtime.run_target_git(
-            ["log", "--format=%s", f"{target_sha}..{source_sha}"], check=False
-        )
+        log_args = [
+            "log",
+            "--format=%s",
+            source_sha,
+            f"^{target_sha}",
+            *(f"^{p}" for p in prior_heads if self._commit_exists(p)),
+        ]
+        log_proc = self.runtime.run_target_git(log_args, check=False)
         unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
 
         candidates = sorted(
@@ -132,7 +142,7 @@ class PromotionCoordinator:
                 if self._is_commit_ancestor(merge_sha, source_sha):
                     unpromoted.append(member)
                 continue
-            if member.id in unmerged_subjects:
+            if _exact_spec_id_in_text(member.id, unmerged_subjects):
                 unpromoted.append(member)
         return unpromoted
 
@@ -216,20 +226,17 @@ class PromotionCoordinator:
                 self.runtime.handoff_channel.claim_spec(claim, allow_same_host_reclaim=True)
             except ClaimConflictError:
                 if claimed_run is not None:
-                    self.runtime.store.update_run(
-                        claimed_run.model_copy(
-                            update={
-                                "phase": RunPhase.ABORTED,
-                                "status_reason": (
-                                    "Skipped promotion due to concurrent fc/state claim."
-                                ),
-                                "finished_at": utc_now_iso(),
-                            }
-                        )
-                    )
+                    upd = {
+                        "phase": RunPhase.ABORTED,
+                        "status_reason": "Skipped promotion due to concurrent fc/state claim.",
+                        "finished_at": utc_now_iso(),
+                    }
+                    self.runtime.store.update_run(claimed_run.model_copy(update=upd))
                 raise
 
         self.runtime.fetch_target_origin()
+        if self.runtime.handoff_enabled():
+            self.runtime.sync_local_target_branch_from_origin(target_branch)
 
         if claimed_run is not None:
             run = claimed_run
@@ -247,19 +254,13 @@ class PromotionCoordinator:
                 lessons_used=[],
             )
             self.runtime.store.create_run(run)
+            msg = (
+                f"Started promotion run {run.id} for {spec.id} "
+                f"({source_branch} -> {target_branch})."
+            )
+            payload = {"branch": source_branch, "target_branch": target_branch, "promotion": True}
             self.runtime.store.append_event(
-                "run.started",
-                (
-                    f"Started promotion run {run.id} for {spec.id} "
-                    f"({source_branch} -> {target_branch})."
-                ),
-                spec_id=spec.id,
-                run_id=run.id,
-                payload={
-                    "branch": source_branch,
-                    "target_branch": target_branch,
-                    "promotion": True,
-                },
+                "run.started", msg, spec_id=spec.id, run_id=run.id, payload=payload
             )
 
         try:

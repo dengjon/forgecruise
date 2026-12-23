@@ -128,10 +128,10 @@ class MergeQueue:
             )
             res_run = (
                 self.runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
-                if (run.phase.is_transient or pause_on_drift)
+                if (run.phase.is_transient or pause_on_drift or spec.is_promotion)
                 else run
             )
-            return MergeOutcome(run=res_run, needs_converge_recheck=True)
+            return MergeOutcome(run=res_run, needs_converge_recheck=not spec.is_promotion)
 
         head_sha_lagging = bool(
             live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
@@ -180,8 +180,10 @@ class MergeQueue:
         merged_summary = ""
 
         with self.runtime.repo_locks.merge_branch(spec.target_branch):
-            if not isinstance(self.runtime.host, LocalGitAdapter):
+            if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.handoff_enabled():
                 self.runtime.fetch_target_origin()
+            if isinstance(self.runtime.host, LocalGitAdapter) and self.runtime.handoff_enabled():
+                self.runtime.sync_local_target_branch_from_origin(spec.target_branch)
             cur_target_sha = self.runtime.resolve_target_branch_sha(spec.target_branch)
             unchanged = is_target_unchanged(
                 self.runtime,

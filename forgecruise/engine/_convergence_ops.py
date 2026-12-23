@@ -329,7 +329,11 @@ def execute_verify_and_ci(
 
     updates: dict[str, Any] = {"verify_ms": run.verify_ms + cmd_res.duration_ms}
     if refreshed_pr is not None:
-        updates["pr_approved"] = refreshed_pr.approved
+        updates.update(
+            pr_number=refreshed_pr.number,
+            pr_url=refreshed_pr.url,
+            pr_approved=refreshed_pr.approved,
+        )
     run = runtime.store.update_run(run.model_copy(update=updates))
 
     if refreshed_pr is not None and not refreshed_pr.mergeable:

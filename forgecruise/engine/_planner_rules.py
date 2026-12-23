@@ -139,13 +139,23 @@ def cached_get_pr(
     return pr_cache[key]
 
 
+def plan_matches_latest_run(plan: Any, latest: RunRecord | None) -> bool:
+    """Return True only when a cached `WorkPlan` still matches current SQLite latest run state."""
+    p_run: RunRecord | None = plan.latest_run
+    if (p_run.id if p_run else None) != (latest.id if latest else None):
+        return False
+    if p_run is not None and latest is not None:
+        return p_run.phase == latest.phase and p_run.head_sha == latest.head_sha
+    return True
+
+
 def has_verified_open_pr_for_resume(
     runtime: EngineRuntime,
     spec: SpecContract,
     latest: RunRecord | None,
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
-) -> tuple[PullRequestInfo, str] | None:
-    """Return `(pr, live_sha)` when a retried Spec already has a verified open PR at head."""
+) -> tuple[PullRequestInfo, str, bool] | None:
+    """Return `(pr, live_sha, can_skip_local_checks)` for a retried Spec with a verified open PR."""
     if (
         spec.is_promotion
         or latest is None
@@ -181,7 +191,24 @@ def has_verified_open_pr_for_resume(
         for s in round_steps[last_v + 1 :]
     ):
         return None
-    return pr, live_sha
+    profiles_match = (
+        runtime.resolve_review_profile(stage="dispatch", spec=spec)
+        == runtime.resolve_review_profile(stage="converge", spec=spec)
+        and runtime.resolve_verify_profile(spec, stage="dispatch")
+        == runtime.resolve_verify_profile(spec, stage="converge")
+        and runtime.converge_review_runner is runtime.review_runner
+    )
+    if latest.stage == RunStage.DISPATCH:
+        can_skip_local = profiles_match
+    elif latest.stage == RunStage.FULL and not profiles_match:
+        last_pr_sync = max(
+            (i for i, s in enumerate(round_steps) if s.kind == StepKind.PR_SYNC),
+            default=-1,
+        )
+        can_skip_local = last_v > last_pr_sync
+    else:
+        can_skip_local = True
+    return pr, live_sha, can_skip_local
 
 
 def plan_ready_phase2(
@@ -224,8 +251,6 @@ def plan_ready_phase2(
             )
         return None
 
-    if not matches_dispatch_mode(runtime, spec, effective_role):
-        return None
     if envelope is not None and (
         envelope.state
         in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
@@ -239,10 +264,15 @@ def plan_ready_phase2(
     if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
         verified = has_verified_open_pr_for_resume(runtime, spec, latest, pr_cache)
         if verified is not None:
-            resumed_pr, live_sha = verified
+            resumed_pr, live_sha, can_skip_local = verified
             reason = (
                 f"Resuming verified open PR #{resumed_pr.number} "
                 f"at {live_sha[:8]} directly into Converge."
+                if can_skip_local
+                else (
+                    f"Resuming open PR #{resumed_pr.number} at {live_sha[:8]} into Converge "
+                    "for Converge review/verification."
+                )
             )
             return make_plan(
                 spec,
@@ -253,8 +283,11 @@ def plan_ready_phase2(
                 latest_run=latest,
                 handoff=envelope,
                 head_sha=live_sha,
-                resume_verified_converge=True,
+                resume_verified_converge=can_skip_local,
             )
+
+    if not matches_dispatch_mode(runtime, spec, effective_role):
+        return None
 
     action = "dispatch" if effective_role == WorkerRole.DISPATCH else "execute"
     stage = RunStage.DISPATCH if action == "dispatch" else RunStage.FULL
@@ -286,6 +319,111 @@ def collect_active_running_specs(
         ):
             running_by_id[env.spec_id] = specs_by_id[env.spec_id]
     return running_by_id
+
+
+def plan_awaiting_or_paused_phase1(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    latest: RunRecord | None,
+    envelope: HandoffEnvelope | None,
+    deps_merged: bool,
+    pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
+    make_plan: Callable[..., Any],
+) -> tuple[bool, Any | None]:
+    """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
+    if (
+        latest is not None
+        and latest.phase == RunPhase.NEEDS_HUMAN
+        and latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    ):
+        pr = cached_get_pr(
+            runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
+        )
+        if pr is None:
+            return True, None
+        if pr.state == PullRequestState.MERGED:
+            msg = f"PR #{pr.number} was merged externally."
+            return True, make_plan(
+                spec,
+                "record_external_merge",
+                RunStage.CONVERGE,
+                msg,
+                pr,
+                latest,
+                envelope,
+                pr.head_sha,
+            )
+        if not deps_merged:
+            return True, None
+        live_sha = (
+            runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
+            if pr.state == PullRequestState.OPEN and latest.head_sha
+            else None
+        )
+        if live_sha and latest.head_sha and live_sha != latest.head_sha:
+            if spec.is_promotion:
+                return True, None
+            msg = f"PR #{pr.number} head_sha advanced ({latest.head_sha[:8]} -> {live_sha[:8]})."
+            return True, make_plan(
+                spec,
+                "converge",
+                RunStage.CONVERGE,
+                msg,
+                pr,
+                latest,
+                envelope,
+                live_sha,
+                allow_resumable_needs_human=True,
+            )
+        if pr.state == PullRequestState.OPEN and runtime.is_pr_ready_to_merge(
+            spec.target_branch, pr
+        ):
+            msg = f"PR #{pr.number} is approved and checks are green."
+            return True, make_plan(
+                spec, "complete_merge", RunStage.CONVERGE, msg, pr, latest, envelope, pr.head_sha
+            )
+        return True, None
+
+    if spec.is_promotion:
+        return True, None
+
+    if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:
+        pr = cached_get_pr(
+            runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
+        )
+        if pr is not None:
+            if pr.state == PullRequestState.MERGED:
+                msg = f"PR #{pr.number} was merged externally."
+                return True, make_plan(
+                    spec,
+                    "record_external_merge",
+                    RunStage.CONVERGE,
+                    msg,
+                    pr,
+                    latest,
+                    envelope,
+                    pr.head_sha,
+                )
+            if deps_merged and pr.state == PullRequestState.OPEN and latest.head_sha:
+                live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
+                if live_sha and live_sha != latest.head_sha:
+                    msg = (
+                        f"Detected manual push on PR #{pr.number} "
+                        f"({latest.head_sha[:8]} -> {live_sha[:8]})."
+                    )
+                    return True, make_plan(
+                        spec,
+                        "converge",
+                        RunStage.CONVERGE,
+                        msg,
+                        pr,
+                        latest,
+                        envelope,
+                        live_sha,
+                        allow_resumable_needs_human=True,
+                    )
+    return False, None
 
 
 def format_pending_work_item(plan: Any) -> dict[str, Any]:

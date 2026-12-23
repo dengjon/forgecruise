@@ -202,6 +202,20 @@ class ConvergenceLoop:
                 )
                 if not pr_ok:
                     return _fail(run)
+            elif current_pr is not None and (
+                run.pr_number != current_pr.number
+                or run.pr_url != current_pr.url
+                or run.pr_approved != current_pr.approved
+            ):
+                run = self.runtime.store.update_run(
+                    run.model_copy(
+                        update={
+                            "pr_number": current_pr.number,
+                            "pr_url": current_pr.url,
+                            "pr_approved": current_pr.approved,
+                        }
+                    )
+                )
             first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review

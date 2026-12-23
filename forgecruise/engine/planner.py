@@ -14,6 +14,8 @@ from forgecruise.engine._planner_rules import (
     find_path_overlap_conflict,
     format_pending_work_item,
     has_branch_promotion_conflict,
+    plan_awaiting_or_paused_phase1,
+    plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
 )
@@ -21,7 +23,6 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffState,
-    NeedsHumanGate,
     PullRequestInfo,
     PullRequestState,
     RunPhase,
@@ -60,6 +61,7 @@ class WorkPlanner:
         self.runtime = runtime
         self._is_promotion_drained = is_promotion_drained
         self._last_plans_by_spec: dict[str, WorkPlan] = {}
+        self._claimed_plans_by_run: dict[str, WorkPlan] = {}
 
     @staticmethod
     def sort_dispatch_candidates(specs: Sequence[SpecContract]) -> list[SpecContract]:
@@ -86,104 +88,17 @@ class WorkPlanner:
         effective_role: WorkerRole,
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
     ) -> WorkPlan | None:
-        # 1a. Awaiting PR approval (regular + Promotion)
-        if (
-            latest is not None
-            and latest.phase == RunPhase.NEEDS_HUMAN
-            and latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-        ):
-            pr = cached_get_pr(
-                self.runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
-            )
-            if pr is None:
-                return None
-            if pr.state == PullRequestState.MERGED:
-                return WorkPlan(
-                    spec,
-                    "record_external_merge",
-                    RunStage.CONVERGE,
-                    f"PR #{pr.number} was merged externally.",
-                    pr,
-                    latest,
-                    envelope,
-                    pr.head_sha,
-                )
-            if not deps_merged:
-                return None
-            if (
-                not spec.is_promotion
-                and pr.state == PullRequestState.OPEN
-                and latest.head_sha
-                and (live_sha := self.runtime.resolve_live_pr_head_sha(latest.branch_name, pr))
-                and live_sha != latest.head_sha
-            ):
-                reason = (
-                    f"PR #{pr.number} head_sha advanced ({latest.head_sha[:8]} -> {live_sha[:8]})."
-                )
-                return WorkPlan(
-                    spec,
-                    "converge",
-                    RunStage.CONVERGE,
-                    reason,
-                    pr,
-                    latest,
-                    envelope,
-                    live_sha,
-                    allow_resumable_needs_human=True,
-                )
-            if self.runtime.is_pr_ready_to_merge(spec.target_branch, pr):
-                msg = f"PR #{pr.number} is approved and checks are green."
-                return WorkPlan(
-                    spec,
-                    "complete_merge",
-                    RunStage.CONVERGE,
-                    msg,
-                    pr,
-                    latest,
-                    envelope,
-                    pr.head_sha,
-                )
-            return None
-
-        if spec.is_promotion:
-            return None
-
-        # 1b. Paused run with open PR: observe external merge or manual push; fall through to 1c!
-        if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:
-            pr = cached_get_pr(
-                self.runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
-            )
-            if pr is not None:
-                if pr.state == PullRequestState.MERGED:
-                    msg = f"PR #{pr.number} was merged externally."
-                    return WorkPlan(
-                        spec,
-                        "record_external_merge",
-                        RunStage.CONVERGE,
-                        msg,
-                        pr,
-                        latest,
-                        envelope,
-                        pr.head_sha,
-                    )
-                if deps_merged and pr.state == PullRequestState.OPEN and latest.head_sha:
-                    live_sha = self.runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
-                    if live_sha and live_sha != latest.head_sha:
-                        reason = (
-                            f"Detected manual push on PR #{pr.number} "
-                            f"({latest.head_sha[:8]} -> {live_sha[:8]})."
-                        )
-                        return WorkPlan(
-                            spec,
-                            "converge",
-                            RunStage.CONVERGE,
-                            reason,
-                            pr,
-                            latest,
-                            envelope,
-                            live_sha,
-                            allow_resumable_needs_human=True,
-                        )
+        handled, phase1_plan = plan_awaiting_or_paused_phase1(
+            self.runtime,
+            spec,
+            latest=latest,
+            envelope=envelope,
+            deps_merged=deps_merged,
+            pr_cache=pr_cache,
+            make_plan=WorkPlan,
+        )
+        if handled:
+            return phase1_plan
 
         # 1c. Handoff envelope marked ready_for_converge on fc/state
         if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:
@@ -382,6 +297,11 @@ class WorkPlanner:
         running_specs = list(running_by_id.values())
         selected: list[WorkPlan] = []
         deferred: list[tuple[str, str]] = []
+        if norm_id is not None:
+            self._last_plans_by_spec.pop(norm_id, None)
+        else:
+            for sid in specs_by_id:
+                self._last_plans_by_spec.pop(sid, None)
         for cand in self.sort_dispatch_candidates([p.spec for p in executable.values()]):
             if len(selected) >= max_slots:
                 break
@@ -413,6 +333,15 @@ class WorkPlanner:
     def get_cached_plan(self, spec_id: str) -> WorkPlan | None:
         return self._last_plans_by_spec.get(spec_id.strip().upper())
 
+    def invalidate_plan(self, spec_id: str) -> None:
+        self._last_plans_by_spec.pop(spec_id.strip().upper(), None)
+
+    def bind_claimed_plan(self, run_id: str, plan: WorkPlan) -> None:
+        self._claimed_plans_by_run[run_id] = plan
+
+    def consume_claimed_plan(self, run_id: str) -> WorkPlan | None:
+        return self._claimed_plans_by_run.pop(run_id, None)
+
     def resolve_claim_stage(
         self,
         spec: SpecContract,
@@ -420,13 +349,20 @@ class WorkPlanner:
         effective_role: WorkerRole,
         envelopes_by_id: dict[str, HandoffEnvelope] | None = None,
     ) -> RunStage:
-        cached = self.get_cached_plan(spec.id)
-        if cached is not None and cached.spec.id == spec.id:
-            return cached.stage
         if spec.is_promotion or effective_role == WorkerRole.CONVERGE:
             return RunStage.CONVERGE
         if effective_role == WorkerRole.DISPATCH:
             return RunStage.DISPATCH
+        cached = self.get_cached_plan(spec.id)
+        if cached is not None:
+            latest = self.runtime.store.get_latest_run_for_spec(spec.id)
+            if (
+                cached.spec.id == spec.id
+                and cached.stage in {RunStage.CONVERGE, RunStage.FULL}
+                and plan_matches_latest_run(cached, latest)
+            ):
+                return cached.stage
+            self.invalidate_plan(spec.id)
         envelopes = (
             envelopes_by_id
             if envelopes_by_id is not None

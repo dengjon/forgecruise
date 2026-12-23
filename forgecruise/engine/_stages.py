@@ -217,9 +217,13 @@ def run_full_stage(
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
     c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
+    d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
+    c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
     profiles_match = (
         d_cmd == c_cmd
         and d_rev_prof == c_rev_prof
+        and d_code_prof == c_code_prof
+        and runtime.converge_runner is runtime.runner
         and runtime.converge_review_runner is runtime.review_runner
     )
 

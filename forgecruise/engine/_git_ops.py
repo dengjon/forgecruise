@@ -28,15 +28,32 @@ class TargetGitOps:
         self.sandbox = sandbox
         self.host = host
         self.repo_locks = repo_locks
-        self._git_bin = shutil.which("git") or "/usr/bin/git"
+        self._git_bin = getattr(sandbox, "git_bin", None) or shutil.which("git") or "/usr/bin/git"
 
     def run_git(
-        self, args: list[str], *, cwd: Path | None = None, check: bool = False
+        self,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        check: bool = False,
+        allow_network: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        is_remote = allow_network or (
+            bool(args) and args[0] in {"fetch", "push", "pull", "ls-remote"}
+        )
         sandbox_git = getattr(self.sandbox, "_run_git", None)
-        if callable(sandbox_git):
+        if not is_remote and callable(sandbox_git):
             return sandbox_git(args, cwd=cwd or self.repo_root, check=check)  # type: ignore[no-any-return]
-        cmd = [self._git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", *args]
+        cmd = [
+            self._git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "protocol.ext.allow=never",
+            *args,
+        ]
         proc = subprocess.run(
             cmd,
             cwd=cwd or self.repo_root,
@@ -58,7 +75,7 @@ class TargetGitOps:
         if not self.has_origin():
             return
         with self.repo_locks.git_admin():
-            self.run_git(["fetch", "origin", "--prune"], check=False)
+            self.run_git(["fetch", "origin", "--prune"], check=False, allow_network=True)
 
     def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         if not self.has_origin():
@@ -76,7 +93,7 @@ class TargetGitOps:
             head_proc = self.run_git(["symbolic-ref", "--short", "HEAD"], check=False)
             checked_out = head_proc.stdout.strip() if head_proc.returncode == 0 else None
             if checked_out == target_branch:
-                st = self.run_git(["status", "--porcelain"], check=False)
+                st = self.run_git(["status", "--porcelain", "--untracked-files=no"], check=False)
                 if st.returncode == 0 and not st.stdout.strip():
                     self.run_git(["merge", "--ff-only", remote_ref], check=False)
             else:
@@ -90,7 +107,7 @@ class TargetGitOps:
             args.append("--force-with-lease")
         args.extend(["origin", f"refs/heads/{branch_name}:refs/heads/{branch_name}"])
         with self.repo_locks.git_admin():
-            self.run_git(args, cwd=cwd, check=True)
+            self.run_git(args, cwd=cwd, check=True, allow_network=True)
 
     def resolve_target_branch_sha(self, target_branch: str) -> str:
         """Resolve authoritative target SHA (invoking sandbox hook; local-first for LocalGit)."""

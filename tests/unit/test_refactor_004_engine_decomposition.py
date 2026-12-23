@@ -1163,3 +1163,508 @@ def test_tick_contains_unexpected_worker_exception_and_engine_factory_wires_di(
     assert res[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "unexpected boom in worker" in res[0].status_reason
     assert boom_engine.runtime.list_active_runs() == []
+
+
+# ---------------------------------------------------------------------------
+# Auto-Fix Round 1 Regressions (Findings 1–11)
+# ---------------------------------------------------------------------------
+
+
+def test_target_git_ops_remote_fetch_push_preserve_credentials_and_bypass_offline_sandbox(
+    tmp_path: Path, git_repo_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 1: remote fetch/push must not delegate to credential-stripped sandbox._run_git."""
+    bare = tmp_path / "bare-net.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    repo = git_repo_factory(tmp_path / "repo-net")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    _create_branch(repo, "feat/net-push")
+
+    cfg = _init_fc_repo(repo)
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        engine, _, sandbox, _ = _make_engine(repo, store, cfg=cfg)
+
+        sandbox_calls: list[list[str]] = []
+        orig_sandbox_git = sandbox._run_git
+
+        def _spy_sandbox_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sandbox_calls.append(list(args))
+            return orig_sandbox_git(args, **kwargs)
+
+        monkeypatch.setattr(sandbox, "_run_git", _spy_sandbox_git)
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/test-ssh-agent.sock")
+
+        remote_envs: list[dict[str, str]] = []
+        orig_subproc_run = subprocess.run
+
+        def _spy_subproc_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, list) and any(tok in cmd for tok in ("fetch", "push")):
+                remote_envs.append(dict(kwargs.get("env") or {}))
+            return orig_subproc_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr("forgecruise.engine._git_ops.subprocess.run", _spy_subproc_run)
+
+        engine.runtime.fetch_target_origin()
+        engine.runtime.push_target_branch_to_origin(repo, "feat/net-push", force=False)
+
+        assert not any(c and c[0] in {"fetch", "push"} for c in sandbox_calls)
+        assert len(remote_envs) == 2
+        for env in remote_envs:
+            assert env.get("SSH_AUTH_SOCK") == "/tmp/test-ssh-agent.sock"
+            assert env.get("GIT_CONFIG_GLOBAL") != "/dev/null"
+            assert env.get("GIT_CONFIG_NOSYSTEM") != "1"
+
+
+def test_stale_cached_plan_never_bypasses_needs_human_or_overrides_worker_role(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Findings 2 & 8: stale WorkPlanner cache must not claim over NEEDS_HUMAN or override role."""
+    _create_branch(temp_repo, "feat/cache-guard")
+    cfg = _init_fc_repo(temp_repo)
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="cache-guard",
+        title="Guard cached plan freshness",
+        target_branch="feat/cache-guard",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # 1. Select under DISPATCH -> caches stage=DISPATCH; resolve under CONVERGE must return CONVERGE
+    sel, _ = engine.select_dispatchable_specs(max_slots=1, worker_role=WorkerRole.DISPATCH)
+    assert [s.id for s in sel] == [spec.id]
+    assert (
+        engine._resolve_claim_stage(spec, effective_role=WorkerRole.CONVERGE) == RunStage.CONVERGE
+    )
+
+    # 2. Simulate paused PR + manual push -> planner caches allow_resumable_needs_human=True
+    branch = f"fc/{spec.id}-{spec.slug}"
+    _create_branch(temp_repo, branch, base="feat/cache-guard")
+    sha1 = _commit_on_branch(temp_repo, branch, "app/a.py", "A = 1\n", "fix: commit 1")
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch,
+        target_branch="feat/cache-guard",
+        head_sha=sha1,
+        body="test",
+    )
+    run1 = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        stage=RunStage.CONVERGE,
+        branch_name=branch,
+        target_branch="feat/cache-guard",
+        head_sha=sha1,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+    )
+    runtime_store.create_run(run1)
+    sha2 = _commit_on_branch(temp_repo, branch, "app/a.py", "A = 2\n", "fix: manual push")
+    host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch,
+        target_branch="feat/cache-guard",
+        head_sha=sha2,
+        body="test",
+    )
+    sel_resume, _ = engine.select_dispatchable_specs(max_slots=1, worker_role=WorkerRole.CONVERGE)
+    assert [s.id for s in sel_resume] == [spec.id]
+
+    # Now a newer run pauses in NEEDS_HUMAN on sha2 without invalidating cache externally
+    run2 = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        stage=RunStage.CONVERGE,
+        branch_name=branch,
+        target_branch="feat/cache-guard",
+        head_sha=sha2,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+    )
+    runtime_store.create_run(run2)
+    # Claiming without explicit plan must NOT trust stale cached allow_resumable_needs_human=True
+    assert engine.claim_spec_run(spec, stage=RunStage.CONVERGE) is None
+
+
+def test_verified_pr_resume_reachable_for_converge_role_and_respects_profile_mismatch(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Findings 3 & 4: CONVERGE resumes verified PRs and re-runs checks on profile mismatch."""
+    _create_branch(temp_repo, "feat/resume-prof")
+    cfg = _init_fc_repo(
+        temp_repo,
+        dispatch_verify_cmd="true",
+        converge_verify_cmd="python3 -c 'import sys; sys.exit(0)'",
+    )
+    review_calls: list[str] = []
+
+    class _TrackingReviewRunner(MockRunner):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self.tag = tag
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_calls.append(self.tag)
+            return super().run_review(request)
+
+    dispatch_rev = _TrackingReviewRunner("dispatch")
+    converge_rev = _TrackingReviewRunner("converge")
+    engine, spec_store, _, host = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, review_runner=dispatch_rev
+    )
+    engine.converge_review_runner = converge_rev
+    engine.runtime.converge_review_runner = converge_rev
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="resume-prof",
+        title="Resume PR under CONVERGE role",
+        target_branch="feat/resume-prof",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    branch = f"fc/{spec.id}-{spec.slug}"
+    _create_branch(temp_repo, branch, base="feat/resume-prof")
+    sha = _commit_on_branch(temp_repo, branch, "app/mod.py", "X = 1\n", "fix: mod")
+    pr = host.ensure_pull_request(
+        spec=spec, branch_name=branch, target_branch="feat/resume-prof", head_sha=sha, body="body"
+    )
+    aborted = RunRecord(
+        id=runtime_store.next_run_id(),
+        spec_id=spec.id,
+        phase=RunPhase.ABORTED,
+        stage=RunStage.DISPATCH,
+        branch_name=branch,
+        target_branch="feat/resume-prof",
+        head_sha=sha,
+        pr_number=pr.number,
+        pr_url=pr.url,
+        autofix_round=0,
+    )
+    runtime_store.create_run(aborted)
+    now = utc_now_iso()
+    for kind in (StepKind.REVIEW, StepKind.VERIFY):
+        runtime_store.add_step(
+            TimelineStep(
+                id=f"s-{kind.value}",
+                run_id=aborted.id,
+                round_num=0,
+                kind=kind,
+                status=StepStatus.PASSED,
+                summary="passed",
+                started_at=now,
+                finished_at=now,
+            )
+        )
+
+    pending = engine.inspect_pending_work(worker_role=WorkerRole.CONVERGE)
+    assert len(pending) == 1
+    assert pending[0]["action"] == "converge"
+
+    runs = engine.tick(spec_id=spec.id, worker_role=WorkerRole.CONVERGE)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    # Because DISPATCH and CONVERGE profiles differed, converge review runner MUST have executed
+    assert "converge" in review_calls
+
+
+def test_full_stage_separates_dispatch_and_converge_coding_runners_when_models_differ(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Finding 5: run_full_stage must not pass converge_model to dispatch runner."""
+    _create_branch(temp_repo, "feat/full-models")
+    cfg = _init_fc_repo(
+        temp_repo,
+        coding_model="dispatch-model",
+        converge_model="converge-model",
+        review_runner=RunnerKind.MOCK,
+        converge_runner=RunnerKind.MOCK,
+    )
+    seen_dispatch_models: list[str | None] = []
+    seen_converge_models: list[str | None] = []
+
+    class _DispatchCodingRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            seen_dispatch_models.append(request.model)
+            return super().run_coding(request, active_lessons)
+
+    class _ConvergeCodingRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, active_lessons: Any) -> CodingResult:
+            seen_converge_models.append(request.model)
+            return super().run_coding(request, active_lessons)
+
+    rev_runner = MockRunner()
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo,
+        runtime_store,
+        cfg=cfg,
+        runner=_DispatchCodingRunner(),
+        review_runner=rev_runner,
+        converge_runner=_ConvergeCodingRunner(),
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="full-models",
+        title="Full stage coding runner alignment",
+        target_branch="feat/full-models",
+        allowed_paths=["app/"],
+    )
+    rev_runner.register_scenario(
+        spec.id,
+        MockScenario(
+            findings_by_round={
+                0: [MockFindingSpec(severity=FindingSeverity.MAJOR, title="Fix doc")]
+            }
+        ),
+    )
+    spec_store.mark_ready(spec.id)
+    run = engine.execute_spec(spec)
+    assert run.phase == RunPhase.MERGED
+    assert seen_dispatch_models
+    assert all(m == "dispatch-model" for m in seen_dispatch_models)
+    assert all(m == "converge-model" for m in seen_converge_models)
+
+
+def test_convergence_loop_persists_pr_number_and_url_when_initial_pr_matches_head(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Finding 6: converge_spec persists pr_number/pr_url even when initial_pr matches head_sha."""
+    cfg = _init_fc_repo(temp_repo, protected_branches=["main"])
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="persist-pr-meta",
+        title="Persist PR metadata on matched head_sha",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    branch = f"fc/{spec.id}-{spec.slug}"
+    _create_branch(temp_repo, branch, base="main")
+    sha = _commit_on_branch(temp_repo, branch, "app/p.py", "P = 1\n", "fix: p")
+    pr = host.ensure_pull_request(
+        spec=spec, branch_name=branch, target_branch="main", head_sha=sha, body="body"
+    )
+
+    # Call converge_spec without pre-populating pr= or handoff=
+    paused = engine.converge_spec(spec)
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert paused.pr_number == pr.number
+    assert paused.pr_url == pr.url
+
+    # approve_pr must succeed cleanly (no ValueError about missing PR)
+    merged = engine.approve_pr(spec.id, approver="reviewer")
+    assert merged.phase == RunPhase.MERGED
+
+
+def test_promotion_live_sha_drift_while_awaiting_approval_trips_circuit_breaker(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Finding 7: Promotion Spec live-SHA drift while AWAITING_PR_APPROVAL must not wedge."""
+    _create_branch(temp_repo, "feat/promo-drift")
+    _commit_on_branch(temp_repo, "feat/promo-drift", "app/p1.py", "P = 1\n", "feat: p1")
+    cfg = _init_fc_repo(temp_repo, protected_branches=["main"])
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-drift",
+        title="Promote feat/promo-drift",
+        target_branch="main",
+        promote_from="feat/promo-drift",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    paused = engine.execute_promotion(promo)
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert paused.pr_number is not None
+
+    # Advance source branch inside active promotion worktree after review and approve PR on host
+    assert paused.worktree_path is not None
+    wt = Path(paused.worktree_path)
+    (wt / "app" / "p2.py").write_text("P = 2\n", encoding="utf-8")
+    _git(wt, "add", "app/p2.py")
+    _git(wt, "commit", "-m", "feat: unreviewed")
+    host.approve_pull_request(pr_number=paused.pr_number, approver="alice")
+
+    # inspect_pending_work must NOT falsely report action="complete_merge"
+    pending = engine.inspect_pending_work(spec_id=promo.id)
+    assert not any(item["action"] == "complete_merge" for item in pending)
+
+    # poll_approved_prs must transition to CIRCUIT_BREAKER_TRIPPED (not stay wedged)
+    polled = engine.poll_approved_prs(spec_id=promo.id)
+    assert len(polled) == 1
+    assert polled[0].phase == RunPhase.NEEDS_HUMAN
+    assert polled[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+
+
+def test_select_unpromoted_members_excludes_prior_squash_heads_and_prefix_collisions(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Finding 9: fallback subject scan excludes prior_heads after squash & matches exact IDs."""
+    _create_branch(temp_repo, "feat/long-lived")
+    cfg = _init_fc_repo(temp_repo)
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+
+    # Historical member FEAT-001 (merged without concrete local merge_sha, e.g. cross-host)
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="old-one",
+        title="Old member",
+        target_branch="feat/long-lived",
+        allowed_paths=["secret_old/"],
+        spec_review=False,
+    )
+    _commit_on_branch(
+        temp_repo, "feat/long-lived", "secret_old/x.py", "X = 1\n", f"feat: old ({s1.id})"
+    )
+    prior_head = _git(temp_repo, "rev-parse", "feat/long-lived")
+    spec_store.archive_spec(s1.id)
+
+    # Simulate prior squash-promotion of feat/long-lived -> main (prior_head NOT ancestor of main)
+    promo1 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-one",
+        title="First squash promotion",
+        target_branch="main",
+        promote_from="feat/long-lived",
+        spec_review=False,
+    )
+    _commit_on_branch(temp_repo, "main", "secret_old/x.py", "X = 1\n", "squash: promo 1")
+    runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=promo1.id,
+            phase=RunPhase.MERGED,
+            stage=RunStage.CONVERGE,
+            branch_name="feat/long-lived",
+            target_branch="main",
+            head_sha=prior_head,
+            merge_sha=_git(temp_repo, "rev-parse", "main"),
+        )
+    )
+    spec_store.archive_spec(promo1.id)
+
+    # New member with ID prefix collision (e.g. FEAT-001 vs FEAT-0010)
+    prefix_member = SpecContract(
+        id=f"{s1.id}0",
+        slug="new-ten",
+        kind=SpecKind.FEAT,
+        title="New member with overlapping prefix",
+        status=SpecStatus.MERGED,
+        target_branch="feat/long-lived",
+        allowed_paths=["app/"],
+        archived=True,
+    )
+    _commit_on_branch(
+        temp_repo,
+        "feat/long-lived",
+        "app/new.py",
+        "N = 1\n",
+        f"feat: new ({prefix_member.id})",
+    )
+    promo2 = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-two",
+        title="Second promotion",
+        target_branch="main",
+        promote_from="feat/long-lived",
+        spec_review=False,
+    )
+    all_specs = [*spec_store.list_specs(include_archived=True), prefix_member]
+    selected = engine.promotion.select_unpromoted_members(promo2, all_specs)
+    assert [m.id for m in selected] == [prefix_member.id]
+
+
+def test_execute_promotion_syncs_local_target_branch_in_local_git_state_mode(
+    tmp_path: Path, git_repo_factory: Any
+) -> None:
+    """Finding 10: execute_promotion syncs local target_branch in LocalGit + git_state mode."""
+    bare = tmp_path / "bare-promo-sync.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    repo = git_repo_factory(tmp_path / "repo-promo-sync")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    _create_branch(repo, "feat/promo-sync")
+    _commit_on_branch(repo, "feat/promo-sync", "app/promo.py", "P = 1\n", "feat: promo change")
+    _git(repo, "push", "-u", "origin", "feat/promo-sync")
+
+    # Simulate another host advancing origin/main from M0 -> M1 while local refs/heads/main stays M0
+    other = tmp_path / "other-host"
+    _git(tmp_path, "clone", str(bare), str(other))
+    _git(other, "config", "user.name", "Other Host")
+    _git(other, "config", "user.email", "other@example.com")
+    (other / "app").mkdir(exist_ok=True)
+    (other / "app" / "remote_main.py").write_text("R = 1\n", encoding="utf-8")
+    _git(other, "add", "app/remote_main.py")
+    _git(other, "commit", "-m", "feat: remote main advance M1")
+    _git(other, "push", "origin", "main")
+    m1_sha = _git(other, "rev-parse", "HEAD")
+    assert _git(repo, "rev-parse", "refs/heads/main") != m1_sha
+
+    cfg = _init_fc_repo(repo, handoff_mode=HandoffMode.GIT_STATE, protected_branches=[])
+    channel = GitStateChannel(repo, single_repo=True)
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        engine, spec_store, _, _ = _make_engine(repo, store, cfg=cfg, handoff_channel=channel)
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promo-sync",
+            title="Promote with remote target advance",
+            target_branch="main",
+            promote_from="feat/promo-sync",
+            allowed_paths=["app/"],
+            spec_review=False,
+        )
+        spec_store.mark_ready(promo.id)
+        run = engine.execute_promotion(promo)
+        assert run.phase == RunPhase.MERGED, run.status_reason
+        # Both local main and origin/main must include M1 and the promoted commit
+        local_main = _git(repo, "rev-parse", "refs/heads/main")
+        origin_main = _git(bare, "rev-parse", "refs/heads/main")
+        assert local_main == origin_main
+        assert (
+            subprocess.run(
+                ["/usr/bin/git", "merge-base", "--is-ancestor", m1_sha, origin_main],
+                cwd=bare,
+                check=False,
+            ).returncode
+            == 0
+        )
+
+
+def test_build_host_wires_repo_locks_for_gitlab_and_bitbucket_delegates(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Finding 11: build_host passes repo_locks to GitLabAdapter and BitbucketAdapter delegate."""
+    from forgecruise.hosts.bitbucket import BitbucketAdapter
+    from forgecruise.hosts.gitlab import GitLabAdapter
+
+    locks = GitRepoLocks()
+
+    cfg_gl = load_config(temp_repo).model_copy(
+        update={"host": HostKind.GITLAB, "repo_url": "https://gitlab.example.com/org/repo.git"}
+    )
+    save_config(temp_repo, cfg_gl)
+    ctx_gl = resolve_workspace(temp_repo, explicit_path=True)
+    gl_host = build_host(ctx_gl, runtime_store, repo_locks=locks)
+    assert isinstance(gl_host, GitLabAdapter)
+    assert gl_host.repo_locks is locks
+
+    cfg_bb = load_config(temp_repo).model_copy(
+        update={"host": HostKind.BITBUCKET, "repo_url": "https://bitbucket.org/org/repo.git"}
+    )
+    save_config(temp_repo, cfg_bb)
+    ctx_bb = resolve_workspace(temp_repo, explicit_path=True)
+    bb_host = build_host(ctx_bb, runtime_store, repo_locks=locks)
+    assert isinstance(bb_host, BitbucketAdapter)
+    assert bb_host.repo_locks is locks
+    assert bb_host.delegate.repo_locks is locks

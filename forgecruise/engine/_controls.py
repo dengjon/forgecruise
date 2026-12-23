@@ -15,6 +15,7 @@ from forgecruise.engine._helpers import (
     _normalize_worker_role,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
+from forgecruise.engine._planner_rules import plan_matches_latest_run
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -205,13 +206,22 @@ def run_poll_approved_prs(
 
 
 def _allow_resumable_needs_human(
-    runtime: EngineRuntime, spec: SpecContract, *, stage: RunStage, plan: WorkPlan | None
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    stage: RunStage,
+    plan: WorkPlan | None,
+    latest: RunRecord | None,
 ) -> bool:
-    if plan is not None and plan.spec.id == spec.id:
+    if (
+        plan is not None
+        and plan.spec.id == spec.id
+        and plan.stage == stage
+        and plan_matches_latest_run(plan, latest)
+    ):
         return plan.allow_resumable_needs_human
     if stage != RunStage.CONVERGE or spec.is_promotion:
         return False
-    latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is None or latest.phase != RunPhase.NEEDS_HUMAN:
         return False
     if latest.pr_number is not None and latest.head_sha:
@@ -243,7 +253,7 @@ def run_claim_spec(
     plan: WorkPlan | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
     host_id = runtime.config.resolved_host_id()
-    resolved_plan = plan or planner.get_cached_plan(spec.id)
+    candidate_plan = plan if plan is not None else planner.get_cached_plan(spec.id)
     if spec.is_promotion:
         if not spec.promote_from:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
@@ -262,7 +272,21 @@ def run_claim_spec(
             else runtime.config.max_autofix_rounds
         )
 
-    allow_resume = _allow_resumable_needs_human(runtime, spec, stage=eff_stage, plan=resolved_plan)
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    valid_plan = (
+        candidate_plan
+        if (
+            candidate_plan is not None
+            and candidate_plan.spec.id == spec.id
+            and candidate_plan.stage == eff_stage
+            and plan_matches_latest_run(candidate_plan, latest)
+        )
+        else None
+    )
+    allow_resume = _allow_resumable_needs_human(
+        runtime, spec, stage=eff_stage, plan=valid_plan, latest=latest
+    )
+    planner.invalidate_plan(spec.id)
     with claim_lock:
         run = runtime.store.claim_and_create_run(
             spec_id=spec.id,
@@ -277,6 +301,8 @@ def run_claim_spec(
         )
         if run is None:
             return None
+    if valid_plan is not None:
+        planner.bind_claimed_plan(run.id, valid_plan)
 
     runtime.sync_specs()
     runtime.store.append_event(

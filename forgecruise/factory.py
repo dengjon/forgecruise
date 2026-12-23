@@ -162,12 +162,14 @@ def build_host(
             ctx.target_repo,
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
+            repo_locks=repo_locks,
         )
     if cfg.host == HostKind.BITBUCKET:
         return BitbucketAdapter(
             ctx.target_repo,
             host_auth=cfg.host_auth,
             repo_url=cfg.repo_url,
+            repo_locks=repo_locks,
         )
     if cfg.host == HostKind.LOCAL:
         return LocalGitAdapter(ctx.target_repo, store, repo_locks=repo_locks)
