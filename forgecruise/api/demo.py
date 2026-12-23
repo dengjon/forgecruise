@@ -7,9 +7,18 @@ from pathlib import Path
 
 from forgecruise.config import ProjectConfig, runtime_db_path, save_config, specs_root_path
 from forgecruise.engine import WorkflowEngine
+from forgecruise.harness.evidence import build_evidence_brief
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.local import LocalGitAdapter
-from forgecruise.models import FindingSeverity, Lesson, LessonStatus, SpecKind, utc_now_iso
+from forgecruise.models import (
+    FindingDisposition,
+    FindingSeverity,
+    Lesson,
+    LessonStatus,
+    ReviewFinding,
+    SpecKind,
+    utc_now_iso,
+)
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -31,9 +40,32 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
         '[tool.pytest.ini_options]\npythonpath = ["."]\n', encoding="utf-8"
     )
     (repo / "app").mkdir(exist_ok=True)
-    (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "app" / "__init__.py").write_text(
+        '"""Demo telemetry service package."""\n', encoding="utf-8"
+    )
     (repo / "app" / "core.py").write_text(
-        "def status_label() -> str:\n    return 'operational'\n",
+        '"""Core status helpers."""\n\n\ndef status_label() -> str:\n    return "operational"\n',
+        encoding="utf-8",
+    )
+    (repo / "app" / "queries.py").write_text(
+        '"""SQLite WAL query builders for run timelines."""\n\n'
+        "from app.core import status_label\n\n\n"
+        "def fetch_timeline(run_id: str) -> list[str]:\n"
+        "    return [f'{run_id}:{status_label()}']\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "service.py").write_text(
+        '"""Service layer assembling run summaries."""\n\n'
+        "from app.queries import fetch_timeline\n\n\n"
+        "def load_run_summary(run_id: str) -> dict[str, object]:\n"
+        "    return {'run_id': run_id, 'steps': fetch_timeline(run_id)}\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "api_handler.py").write_text(
+        '"""Read-only HTTP handler exposing run summaries."""\n\n'
+        "from app.service import load_run_summary\n\n\n"
+        "def handle_get_run(run_id: str) -> dict[str, object]:\n"
+        "    return load_run_summary(run_id)\n",
         encoding="utf-8",
     )
     (repo / "tests").mkdir(exist_ok=True)
@@ -87,7 +119,8 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
     )
     spec_store.mark_ready(s_merged.id)
 
-    # 2. Protected-branch spec pausing at awaiting_pr_approval
+    # 2. Protected-branch spec pausing at awaiting_pr_approval (showcases EvidenceBrief +
+    #    downgraded high-risk security finding audit + 2-hop StructuralDiff blast radius)
     s_pr_gate = spec_store.create_spec(
         kind=SpecKind.REFACTOR,
         slug="streamline-wal-queries",
@@ -165,6 +198,17 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
                     1: [],
                 },
             ),
+            s_pr_gate.id: MockScenario(
+                initial_files={
+                    "app/queries.py": (
+                        '"""SQLite WAL query builders for run timelines."""\n\n'
+                        "from app.core import status_label\n\n\n"
+                        "def fetch_timeline(run_id: str, *, limit: int = 200) -> list[str]:\n"
+                        "    bounded = max(1, min(limit, 500))\n"
+                        "    return [f'{run_id}:{status_label()}:{bounded}']\n"
+                    )
+                },
+            ),
             s_boundary.id: MockScenario(
                 initial_files={
                     "app/helper.py": "OK = True\n",
@@ -189,6 +233,46 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
         engine.tick(spec_id=s_merged.id)
         engine.tick(spec_id=s_pr_gate.id)
         engine.tick(spec_id=s_boundary.id)
+
+        # Enrich run-002 (awaiting_pr_approval) with a transparent Skeptic-downgraded security
+        # blocker so demo users immediately experience Risk & Downgrade Audit alongside
+        # StructuralDiff 2-hop blast radius.
+        pr_gate_run = store.get_latest_run_for_spec(s_pr_gate.id)
+        if pr_gate_run is not None:
+            store.add_findings(
+                [
+                    ReviewFinding(
+                        id="find-demo-sec-01",
+                        run_id=pr_gate_run.id,
+                        round_num=0,
+                        severity=FindingSeverity.MINOR,
+                        original_severity=FindingSeverity.BLOCKER,
+                        category="security",
+                        file_path="app/queries.py",
+                        line=6,
+                        title="Potential unbounded SQLite LIMIT injection in fetch_timeline",
+                        detail="Verifier confirmed integer bounds clamp limit to [1, 500].",
+                        disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+                        disposition_reason=(
+                            "Skeptic verified limit is clamped via max(1, min(limit, 500)) "
+                            "before binding; surfaced here for transparent human audit."
+                        ),
+                        poc_status="refuted",
+                    )
+                ]
+            )
+            detail = store.get_run_detail(pr_gate_run.id)
+            if detail is not None:
+                refreshed_brief = build_evidence_brief(
+                    spec=spec_store.get_spec(s_pr_gate.id),
+                    run=detail,
+                    steps=detail.steps,
+                    findings=detail.findings,
+                    diff_stats=detail.diff_stats,
+                    protected_paths=cfg.protected_paths,
+                    structural_diff=detail.structural_diff,
+                )
+                store.save_run_evidence(pr_gate_run.id, evidence_brief=refreshed_brief)
 
         run1 = store.get_run_detail("run-001")
         if run1 is not None:

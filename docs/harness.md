@@ -21,7 +21,15 @@ ForgeCruise's Harness subsystem (`forgecruise/harness/`) provides continuous obs
 - `gate:verify_exhausted` & `gate:circuit_breaker_tripped`: Runs exhausting `max_autofix_rounds`.
 - `review:<category>`: Recurring `Blocker`/`Major` review categories (such as `security` or `correctness`).
 
-From these clusters and latency distributions, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, and an exact copyable CLI command.
+From these clusters, latency distributions, and persisted `StructuralDiff` records (flagging architecture layer drift or recurring high blast-radius changes), `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, and an exact copyable CLI command.
+
+## Evidence Brief, StructuralDiff & Live Architecture Map
+
+To keep high-velocity AI iterations reviewable without masking real risks, `forgecruise/harness/` computes three deterministic, zero-LLM comprehension artifacts:
+
+- **Human Decision Brief (`forgecruise/harness/evidence.py`)**: Derives `EvidenceBrief` and per-file layered `FileDiffStat` (`+N / -M`, `is_protected`, `outside_allowed`) directly from control-plane records. Every downgraded blocking finding (`refuted_by_verifier`, `refuted_by_poc`, `downgraded_out_of_scope`), inconclusive PoC, verification failure highlight, or architecture drift edge is surfaced explicitly inside **Risk & Downgrade Audit** in both Pull Request descriptions and the `Runs` view.
+- **AST Structural Diff & 2-Hop Blast Radius (`forgecruise/harness/structural_diff.py`)**: Compares `base_sha` vs `head_sha` AST symbol tables and import edges (Python `ast` + deterministic TypeScript/JS export/import parsing) to highlight public signature changes, detect architecture layer drift, and calculate 1-hop / 2-hop upstream callers rendered in the `Runs` view's `Changed Files` panel.
+- **Live Architecture Snapshot (`forgecruise/harness/architecture.py`)**: Scans the repository read-only to produce `ArchitectureSnapshot` (layers, LOC health, fan-in/fan-out, public symbols, and dependency violations). Exposed via `forgecruise harness arch [--project <id>] [--json]` and cached read-only at `GET /api/architecture` (rendered natively inside the `Harness` view's **Architecture Map** tab).
 
 ## Git-Persisted Engineering Lessons (`specs/lessons/<LES-ID>.yaml`)
 
@@ -41,7 +49,7 @@ path_globs:
   - web/src/api/**
 cue: Changing Pydantic response models or FastAPI route signatures
 guidance: Expose GET and SSE endpoints only, and regenerate web/src/api/schema.d.ts in the same change.
-counterexample: Updating models.py without regenerating schema.d.ts breaks frontend typechecking.
+counterexample: Updating models/ without regenerating schema.d.ts breaks frontend typechecking.
 source_run_id: run-001
 created_at: "2026-12-21T00:00:00Z"
 ```
@@ -56,7 +64,7 @@ created_at: "2026-12-21T00:00:00Z"
 
 If both the Coding Agent and the Independent Reviewer received the same dynamically accumulated lesson prompts, shared prompt framing could cause both agents to overlook the same subtle defect.
 
-ForgeCruise prevents this by construction:
+ForgeCruise prevents this by construction (and enforces it statically in `tests/hygiene/test_architecture_guard.py`):
 
 - `AgentRunner.run_coding(request: CodingRequest, lessons: list[Lesson]) -> CodingResult` accepts scoped `active` lessons.
 - `AgentRunner.run_review(request: ReviewRequest) -> ReviewResult` **does not accept a `lessons` parameter**, `ReviewRequest` contains no lesson fields, and every `review` timeline step records `lessons_injected: []`.

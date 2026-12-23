@@ -195,8 +195,8 @@ depends_on:
   - FIX-001
 spec_review: true
 allowed_paths:
-  - forgecruise/models.py
-  - forgecruise/store.py
+  - forgecruise/models/
+  - forgecruise/store/
 authorized_protected_paths: []
 verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 ---
@@ -249,11 +249,12 @@ verify_cmd: pytest -q tests/unit/test_specs_and_config.py
 
 ### 节点 3：`circuit_breaker_tripped`（有界自动修复熔断或 Git 冲突）
 - **触发时机**：经过 `max_autofix_rounds`（默认 `2` 轮）自动修复后，独立审查仍报出 `Blocker`/`Major` 问题、`verify_cmd` 仍返回非零退出码，或分支与 `target_branch` 发生真实 Git 合并冲突。
-- **处置方式**：在 Web 控制台 `Runs` 视图查看每一轮审查发现与验证日志（或运行 `forgecruise run status`），定位根因后拆分过大的 Spec 或细化指引，执行 `forgecruise run retry <ID>`（若决定废弃该任务则执行 `forgecruise run abort <ID>`）。
+- **处置方式**：在 Web 控制台 `Runs` 视图查看顶部 **Evidence Brief**、**Risk & Downgrade Audit**、每一轮审查发现与头尾智能摘录验证日志（或运行 `forgecruise run status`），定位根因后拆分过大的 Spec 或细化指引，执行 `forgecruise run retry <ID>`（若决定废弃该任务则执行 `forgecruise run abort <ID>`）。
 
 ### 节点 4：`awaiting_pr_approval`（受保护分支合入把关）
 - **触发时机**：路径守卫、独立代码审查（0 Blocker / 0 Major）以及确定性 `verify_cmd` 与托管检查全部通过，且目标分支命中 `protected_branches`（如 `main` 或 `release/*`）。
 - **处置方式**：
+  - 审批前优先检视 PR 正文或 `Runs` 视图中的 **Evidence Brief**（特别是 **Risk & Downgrade Audit** 中所有被 Skeptic/PoC 降级的原阻塞发现）以及 `Changed Files` 里的 **2 跳爆炸半径 SVG 与符号签名变更表**，必要时切换至 `Harness -> Architecture Map`（或执行 `forgecruise harness arch`）核对全局模块依赖健康度；
   - 在 GitHub 模式下可直接前往对应 PR 页面点击 Approve，下次 `run once` 或 `daemon` 轮询将自动完成 Squash Merge 并把契约归档至 `specs/archive/`；
   - 或直接在终端执行：
     ```bash

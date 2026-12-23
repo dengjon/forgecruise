@@ -399,5 +399,5 @@
 | [x] | `WP-5` | P1 | 拆解 `cli/main.py`、统一 `api/` 路由与拆解 `store/` | `d070f57` |
 | [x] | `WP-6` | P1 | 新增 `tests/hygiene/test_architecture_guard.py` 架构防腐蚀守卫 | `f69d845` |
 | [x] | `WP-7` | P2 | AST 架构快照、`StructuralDiff` 与 2 跳爆炸半径引擎 | `9bd2ac9` |
-| [x] | `WP-8` | P2 | `/api/architecture`、`harness arch` CLI 与 `Runs`/`Harness` 可视化升级 | completed |
-| [ ] | `WP-9` | P2 | Demo 工作区升级、双语文档同步与全量回归验收 | — |
+| [x] | `WP-8` | P2 | `/api/architecture`、`harness arch` CLI 与 `Runs`/`Harness` 可视化升级 | `65ca4fb` |
+| [x] | `WP-9` | P2 | Demo 工作区升级、双语文档同步与全量回归验收 | completed |

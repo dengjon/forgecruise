@@ -83,6 +83,16 @@ flowchart LR
 ```
 
 - `AgentRunner.run_coding(request, lessons)` 显式接收匹配的激活经验列表；
-- `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，让“独立审查零污染”在测试断言与 Web 控制台中随时可验证。
+- `AgentRunner.run_review(request)` 与 `ReviewRequest` 数据模型**不包含任何经验字段**，并在运行时间线的每一个 `review` 步骤上显式记录 `lessons_injected: []`，同时由 [`tests/hygiene/test_architecture_guard.py`](../../tests/hygiene/test_architecture_guard.py) 在 CI 中执行 AST 静态签名校验，让“独立审查零污染”随时可验证。
 
-您也可以直接双击打开上级目录中的 [`docs/showcase.html`](../showcase.html)，在交互式展板中动态体验完整的架构拓扑、遥测诊断与经验隔离流转。
+---
+
+## 五、确定性人审证据简报、StructuralDiff 与同源活架构地图
+
+为了在高速 AI 迭代下既大幅降低人审阅读负担、又绝不掩盖任何真实风险，`forgecruise/harness/` 额外提供三类零 LLM 幻觉的确定性理解工件：
+
+1. **人审决策简报（`evidence.py`）**：直接基于控制面真值生成 `EvidenceBrief` 与按架构层分类的 `FileDiffStat`（`+N / -M`、`is_protected`、`outside_allowed`），并自动将所有被 Skeptic/PoC 降级的原阻塞级安全/正确性发现、不确定 PoC、验证失败高亮与架构漂移边置顶展示在 **Risk & Downgrade Audit** 中（同步输出至 PR 正文与 `Runs` 视图首屏）。
+2. **AST 结构化 Diff 与 2 跳爆炸半径（`structural_diff.py`）**：只读对比变更文件在 `base_sha` 与 `head_sha` 之间的 AST 符号表（类/函数/方法/TS 导出及其参数签名哈希）与内部 import 边，实时识别公开接口签名变更、越层漂移依赖边以及 1–2 跳上游调用方，直接渲染在 `Runs` 视图 `Changed Files` 面板顶部；当近期运行频繁出现架构漂移或高爆炸半径时，`diagnostics.py` 还会自动生成只读架构顾问建议。
+3. **同源活架构地图（`architecture.py`）**：通过 `forgecruise harness arch [--project <id>] [--json]` 或只读接口 `GET /api/architecture`（按 `(repo_root, HEAD SHA)` 进程内 LRU 缓存）实时扫描源码依赖图，并在 `Harness` 视图内置的 **Architecture Map** 分区提供“宏观分层泳道 → 微观模块上下游钻取与核心符号查看”，彻底消除人工架构图过期漂移问题。
+
+您也可以直接双击打开上级目录中的 [`docs/showcase.html`](../showcase.html)，或执行 `forgecruise serve --demo-workspace` 启动内置演示工作区，一站式体验新版人审决策简报、2 跳爆炸半径与活架构地图。

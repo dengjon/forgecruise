@@ -385,11 +385,12 @@ forgecruise run abort <ID> [--path .] [--json]
 forgecruise pr approve <ID> [--approver alice] [--path .] [--json]
 ```
 
-### Harness Telemetry & Lessons
+### Harness Telemetry, Architecture Map & Lessons
 
 ```bash
-forgecruise harness report [--path .] [--json]
-forgecruise harness diagnose [--path .] [--json]
+forgecruise harness report [--path .] [--project <id>] [--json]
+forgecruise harness diagnose [--path .] [--project <id>] [--json]
+forgecruise harness arch [--path .] [--project <id>] [--repo <dir>] [--json]
 
 forgecruise lesson list [--status active|candidate|archived] [--path .] [--json]
 forgecruise lesson distill [--run run-001] [--path .] [--json]
@@ -405,9 +406,9 @@ forgecruise serve --host 127.0.0.1 --port 8787
 forgecruise serve --path /path/to/engineering-specs -p my-service --port 8787
 
 # Serve multi-project Team Console across all projects in workspace.yaml (read-only GET + SSE)
-# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Board, Runs, Harness
+# Supports GET /api/projects, GET /api/architecture, and ?project=<id>&owner=<handle> filtering across Board, Runs, Harness
 forgecruise serve --path /path/to/engineering-specs --host 0.0.0.0 --port 8787
 
-# Spin up an isolated temporary repository pre-populated across all states
+# Spin up an isolated temporary repository pre-populated across all states, EvidenceBrief, StructuralDiff & Architecture Map
 forgecruise serve --demo-workspace --port 8787
 ```

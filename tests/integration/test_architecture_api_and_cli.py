@@ -102,3 +102,43 @@ def test_get_architecture_endpoint_and_cli_harness_arch(tmp_path: Path) -> None:
     assert rich_res.exit_code == 0, rich_res.stdout
     assert "Architecture Map (arch-sample)" in rich_res.stdout
     assert "Violations: 0" in rich_res.stdout
+
+
+def test_demo_workspace_populates_evidence_brief_structural_diff_and_architecture(
+    tmp_path: Path,
+) -> None:
+    """Verify `--demo-workspace` surfaces EvidenceBrief, downgraded risk audit, and Arch Map."""
+    from forgecruise.api.app import create_demo_workspace
+
+    demo_repo = create_demo_workspace(tmp_path)
+    with RuntimeStore(runtime_db_path(demo_repo)) as store:
+        fastapi_app = create_app(demo_repo, store=store, web_dist_dir=demo_repo / "no-dist")
+
+        async def _verify_demo() -> None:
+            transport = httpx.ASGITransport(app=fastapi_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                arch = (await client.get("/api/architecture")).json()
+                assert arch["total_modules"] >= 5
+                assert arch["violation_count"] == 0
+                queries_node = next(m for m in arch["modules"] if m["module_id"] == "app.queries")
+                assert "app.service" in queries_node["imported_by"]
+
+                runs = (await client.get("/api/runs")).json()
+                pr_gate_run = next(
+                    r for r in runs if r["needs_human_gate"] == "awaiting_pr_approval"
+                )
+                detail = (await client.get(f"/api/runs/{pr_gate_run['id']}")).json()
+                assert detail["evidence_brief"] is not None
+                assert detail["evidence_brief"]["downgraded_blocking_count"] >= 1
+                assert any(
+                    item["kind"] == "downgraded_blocker"
+                    for item in detail["evidence_brief"]["risk_audit_items"]
+                )
+                assert detail["structural_diff"] is not None
+                blast = detail["structural_diff"]["blast_radius"]
+                assert "app.queries" in blast["direct_modules"]
+                assert "app.service" in blast["impacted_depth_1"]
+                assert "app.api_handler" in blast["impacted_depth_2"]
+                assert blast["public_signature_changes"] >= 1
+
+        asyncio.run(_verify_demo())
