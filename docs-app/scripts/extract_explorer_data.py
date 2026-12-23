@@ -681,30 +681,70 @@ def _resolve_ts_relative_import(
     return None
 
 
+def _strip_ts_line_comment(line: str) -> str:
+    """Strip a trailing `//` comment while preserving `//` inside quoted string literals."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+            continue
+        if ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+            return line[:idx]
+    return line
+
+
 def _estimate_ts_decl_end_line(lines: list[str], start_idx: int, kind: str) -> int:
-    """Estimate end line (1-indexed) of an exported TS/TSX declaration via brace depth."""
+    """Estimate end line (1-indexed) of an exported TS/TSX declaration via delimiter depth."""
     total = len(lines)
     first_line = lines[start_idx]
     if kind == "type" and "{" not in first_line:
         for idx in range(start_idx, min(total, start_idx + 20)):
-            if ";" in lines[idx]:
+            if ";" in _strip_ts_line_comment(lines[idx]):
                 return idx + 1
         return start_idx + 1
 
     brace_depth = 0
     saw_open_brace = False
+    is_function = kind == "function"
+    paren_depth = 0
+    saw_open_paren = False
+    params_closed = not is_function
+
     for idx in range(start_idx, total):
-        line = lines[idx]
-        # Strip single-line comments naively outside strings for brace tracking
-        code_part = line.split("//", 1)[0]
-        opens = code_part.count("{")
-        closes = code_part.count("}")
-        if opens > 0:
-            saw_open_brace = True
-        brace_depth += opens - closes
-        if saw_open_brace and brace_depth <= 0:
+        code_part = _strip_ts_line_comment(lines[idx])
+        for ch in code_part:
+            if is_function and not params_closed:
+                if ch == "(":
+                    saw_open_paren = True
+                    paren_depth += 1
+                elif ch == ")" and saw_open_paren:
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        params_closed = True
+                continue
+            if ch == "{":
+                saw_open_brace = True
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+        if params_closed and saw_open_brace and brace_depth <= 0:
             return idx + 1
-        if not saw_open_brace and idx > start_idx and line.rstrip().endswith(";"):
+        if (
+            params_closed
+            and not saw_open_brace
+            and idx >= start_idx
+            and code_part.rstrip().endswith(";")
+        ):
             return idx + 1
     return min(total, start_idx + 1)
 

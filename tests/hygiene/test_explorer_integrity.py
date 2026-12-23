@@ -280,6 +280,57 @@ def test_ast_introspection_and_codebase_map_rendering(tmp_path: Path) -> None:
         assert resolved.exists(), f"Broken relative link {target!r} in rendered codebase-map.md"
 
 
+def test_ts_declaration_end_line_handles_inline_param_objects_and_single_line_decls() -> None:
+    extractor = _load_extractor_module()
+    taxonomy = extractor.load_module_taxonomy(REPO_ROOT)
+    _, _, _, symbol_index_by_file = extractor.extract_codebase_ast(taxonomy, REPO_ROOT)
+
+    # Live repo regression: `buildWaterfallSegments` has an inline parameter object type
+    # (`fallbackStages: { ... }`) whose closing `},` must not terminate the function range early.
+    conv_symbols = symbol_index_by_file["web/src/utils/convergence.ts"]
+    waterfall = conv_symbols["buildWaterfallSegments"]
+    conv_lines = (
+        (REPO_ROOT / "web/src/utils/convergence.ts").read_text(encoding="utf-8").splitlines()
+    )
+    assert waterfall["end_line"] == len(conv_lines)
+    assert waterfall["end_line"] - waterfall["start_line"] >= 50
+
+    anchor = extractor.CodeAnchor(
+        file="web/src/utils/convergence.ts",
+        symbol="buildWaterfallSegments",
+        context_lines=0,
+    )
+    resolved = extractor.resolve_code_anchor(
+        anchor,
+        symbol_index_by_file=symbol_index_by_file,
+        repo_root=REPO_ROOT,
+        context_label="test",
+    )
+    assert "const primary = steps.filter" in resolved.snippet
+    assert 'status: "passed"' in resolved.snippet
+    assert resolved.truncated is False
+
+    # Synthetic regression: inline object params, nested callback parens, and single-line const/let
+    sample_lines = [
+        'export const API_URL = "https://example.com/api";',
+        "export let counter = 0; // trailing comment",
+        "export function withInlineAndCallback(",
+        "  cb: (item: { id: string }) => void,",
+        "  opts: {",
+        "    retry: number;",
+        "  },",
+        "): boolean {",
+        "  cb({ id: String(opts.retry) });",
+        "  return true;",
+        "}",
+        "export function overloadDecl(x: number): string;",
+    ]
+    assert extractor._estimate_ts_decl_end_line(sample_lines, 0, "const") == 1
+    assert extractor._estimate_ts_decl_end_line(sample_lines, 1, "let") == 2
+    assert extractor._estimate_ts_decl_end_line(sample_lines, 2, "function") == 11
+    assert extractor._estimate_ts_decl_end_line(sample_lines, 11, "function") == 12
+
+
 def test_dual_granularity_tour_anchor_resolution_and_failure_guards(tmp_path: Path) -> None:
     extractor = _load_extractor_module()
     taxonomy = extractor.load_module_taxonomy(REPO_ROOT)
