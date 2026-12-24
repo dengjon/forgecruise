@@ -6,9 +6,10 @@ import inspect
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from forgecruise.config import ReviewPolicyConfig
 from forgecruise.models import (
@@ -28,6 +29,15 @@ from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners._protocol import TransientRunnerError
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
+
+if TYPE_CHECKING:
+    from forgecruise.council import (
+        CouncilExecutionPlan,
+        CouncilExecutionResult,
+        ResolvedCouncilMember,
+    )
+
+_SEMAPHORE_POLL_SEC = 0.05
 
 _REVIEW_RETRY_DELAYS = (5.0, 10.0)
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -1117,6 +1127,23 @@ def evaluate_convergence_progress(
     return True, ""
 
 
+def _acquire_semaphore_cancellable(
+    semaphore: threading.Semaphore,
+    stop_event: threading.Event | None,
+    *,
+    poll_interval: float = _SEMAPHORE_POLL_SEC,
+) -> None:
+    """Acquire `semaphore` with bounded polling so `stop_event` cancels without deadlocking."""
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Independent review cancelled")
+        if semaphore.acquire(timeout=poll_interval):
+            if stop_event is not None and stop_event.is_set():
+                semaphore.release()
+                raise RuntimeError("Independent review cancelled")
+            return
+
+
 class ReviewOrchestrator:
     """Composable control-plane orchestrator for epistemically isolated, convergent reviews."""
 
@@ -1171,8 +1198,11 @@ class ReviewOrchestrator:
             try:
                 if self.agent_call_semaphore is None:
                     return _call()
-                with self.agent_call_semaphore:
+                _acquire_semaphore_cancellable(self.agent_call_semaphore, sub_stop)
+                try:
                     return _call()
+                finally:
+                    self.agent_call_semaphore.release()
             except TransientRunnerError:
                 delay = next(delays, None)
                 if delay is None:
@@ -1214,8 +1244,20 @@ class ReviewOrchestrator:
         prior_findings: list[ReviewFinding] | None = None,
         policy: ReviewPolicyConfig | None = None,
         stop_event: threading.Event | None = None,
+        stage: str = "dispatch",
+        council_plan: CouncilExecutionPlan | None = None,
+        council_runner_resolver: Callable[[int, ResolvedCouncilMember], AgentRunner] | None = None,
+        on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
+        from forgecruise.council import (
+            CouncilExecutionResult,
+            CouncilIncompleteError,
+            build_engine_seat_spec,
+            compute_engine_council_verdict,
+            execute_council_seats,
+        )
+
         active_policy = policy or self.policy
         ledger = build_issue_ledger(prior_findings or [])
         use_delta = (
@@ -1234,9 +1276,18 @@ class ReviewOrchestrator:
                 worktree_path, prev_head_sha, head_sha
             )
 
+        use_blocking_council = (
+            stage == "converge"
+            and council_plan is not None
+            and council_plan.is_active
+            and council_plan.effective_mode == "blocking"
+            and review_mode == ReviewMode.FULL
+        )
+
         shards: list[DiffShard] = []
         if (
-            review_mode == ReviewMode.FULL
+            not use_blocking_council
+            and review_mode == ReviewMode.FULL
             and round_num == 0
             and active_policy.shard_large_diffs
             and len(diff_text.encode("utf-8")) > active_policy.shard_diff_threshold_bytes
@@ -1255,8 +1306,35 @@ class ReviewOrchestrator:
         effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None
+        council_result: CouncilExecutionResult | None = None
         try:
-            if shards:
+            if use_blocking_council:
+                assert council_plan is not None and council_plan.trigger is not None
+                trigger_reason = council_plan.trigger
+                seat_runner_fn = council_runner_resolver or (lambda _idx, _member: self.runner)
+                council_result = execute_council_seats(
+                    plan=council_plan,
+                    run_id=run_id,
+                    round_num=round_num,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    diff_text=diff_text,
+                    changed_files=changed_files,
+                    timeout_sec=effective_review_timeout,
+                    build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
+                        spec,
+                        charter,
+                        trigger=trigger_reason,
+                        member_model=member.model,
+                        member_effort=member.effort,
+                    ),
+                    runner_for_member_fn=seat_runner_fn,
+                    invoke_fn=self._invoke_review,
+                    stop_event=stop_event,
+                )
+                raw_result = council_result.merged_result
+            elif shards:
                 shard_requests = [
                     ReviewRequest(
                         run_id=run_id,
@@ -1331,6 +1409,13 @@ class ReviewOrchestrator:
             ) from review_exc
         if review_exc is not None:
             raise review_exc
+        if use_blocking_council and council_result is not None and not council_result.complete:
+            if on_council_completed is not None:
+                on_council_completed(council_result)
+            raise CouncilIncompleteError(
+                council_result.error_summary,
+                execution_result=council_result,
+            )
         assert raw_result is not None
 
         if use_delta:
@@ -1482,5 +1567,23 @@ class ReviewOrchestrator:
             else:
                 summary = f"{raw_result.summary} [{note_text}]"
             final_result = final_result.model_copy(update={"summary": summary})
+
+        if use_blocking_council and council_result is not None and on_council_completed is not None:
+            final_verdict = compute_engine_council_verdict(
+                complete=True,
+                findings=final_result.findings,
+            )
+            on_council_completed(
+                CouncilExecutionResult(
+                    plan=council_result.plan,
+                    seat_results=council_result.seat_results,
+                    findings=list(final_result.findings),
+                    merged_result=final_result,
+                    verdict=final_verdict,
+                    complete=True,
+                    duration_ms=final_result.duration_ms,
+                    error_summary="",
+                )
+            )
 
         return final_result

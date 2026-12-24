@@ -17,6 +17,7 @@ from forgecruise.engine._helpers import (
     call_with_optional_stop_event,
     render_pr_body,
 )
+from forgecruise.engine._review_ops import maybe_execute_advisory_council
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -177,11 +178,22 @@ def build_post_convergence_pr_context(
         review_rounds = 1
         review_summary = "Previously verified head_sha unchanged."
 
+    stage_key = "converge" if stage == "promotion" else stage
+    other_stage_key = "dispatch" if stage_key == "converge" else "converge"
+    other_stage_run_prefix = f"{run.id}-{other_stage_key}-r"
     if not skip_review and review_steps:
         final_round = review_steps[-1].round_num
-        latest_findings = [
+        round_findings = [
             f for f in findings if f.round_num == final_round and f.delta != FindingDelta.FIXED
         ]
+        stage_prefix = f"{run.id}-{stage_key}-r{final_round}-"
+        other_prefix = f"{run.id}-{other_stage_key}-r{final_round}-"
+        if any(f.id.startswith(stage_prefix) for f in round_findings):
+            latest_findings = [f for f in round_findings if f.id.startswith(stage_prefix)]
+        elif any(f.id.startswith(other_prefix) for f in round_findings):
+            latest_findings = [f for f in round_findings if not f.id.startswith(other_prefix)]
+        else:
+            latest_findings = round_findings
     else:
         latest_findings = []
     blocking_count = sum(
@@ -189,8 +201,13 @@ def build_post_convergence_pr_context(
         for f in latest_findings
         if f.severity.blocks_merge and f.disposition == FindingDisposition.ACTIVE
     )
+    scoped_all_findings = (
+        [f for f in findings if not f.id.startswith(other_stage_run_prefix)]
+        if any(f.id.startswith(f"{run.id}-{stage_key}-r") for f in findings)
+        else findings
+    )
     refuted_count = sum(
-        1 for f in findings if f.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+        1 for f in scoped_all_findings if f.disposition == FindingDisposition.REFUTED_BY_VERIFIER
     )
     non_blocking_count = sum(
         1
@@ -342,6 +359,47 @@ def refresh_pr_body_after_convergence(
                 run_id=outcome.run.id,
                 payload={"pr_number": pr.number, "error": str(exc)},
             )
+
+
+def finalize_passed_convergence(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    worktree_path: Path,
+    outcome: Any,
+    changed_files: list[str],
+    cfg: Any,
+    council_plan: Any,
+    skip_local: bool,
+    coding_notes: CodingPrNotes | None,
+    stop_event: threading.Event | None,
+) -> tuple[bool, RunRecord]:
+    """Run optional Advisory Council, record verification fingerprint, and refresh PR body."""
+    adv_status, run = maybe_execute_advisory_council(
+        runtime,
+        spec,
+        eval_spec,
+        outcome.run,
+        worktree_path,
+        outcome.base_sha,
+        outcome.head_sha,
+        outcome.diff_text,
+        changed_files,
+        outcome.round_num,
+        cfg,
+        skip_local,
+        council_plan,
+        outcome.pr,
+        stop_event,
+    )
+    if adv_status == "paused":
+        return False, run
+    fp = runtime.verification_fingerprint(
+        spec, outcome.head_sha, cfg.stage, council_plan=council_plan
+    )
+    runtime.store.record_verification(run.id, fp)
+    refresh_pr_body_after_convergence(runtime, spec, outcome, changed_files, cfg, coding_notes)
+    return True, run
 
 
 def sync_pr_for_round(

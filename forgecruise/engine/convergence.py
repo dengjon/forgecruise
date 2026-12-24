@@ -13,7 +13,7 @@ from forgecruise.engine._convergence_ops import (
     check_review_autofix_gate,
     check_verify_autofix_gate,
     execute_verify_and_ci,
-    refresh_pr_body_after_convergence,
+    finalize_passed_convergence,
     sync_pr_for_round,
 )
 from forgecruise.engine._review_ops import execute_review_step, run_convergent_review
@@ -115,6 +115,9 @@ class ConvergenceLoop:
     ) -> ConvergenceOutcome:
         """Execute bounded convergence loop cleanly without post-verify commits."""
         eval_spec = boundary_spec or spec
+        council_plan = self.runtime.resolve_council_plan(
+            spec, stage=cfg.stage, review_runner=cfg.review_runner, skip_review=cfg.skip_review
+        )
         round_num = initial_round
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
         prev_head_sha = initial_prev_head_sha
@@ -178,10 +181,7 @@ class ConvergenceLoop:
                 msg = (
                     f"{spec.kind.value}: {spec.title} ({spec.id})"
                     if round_num == 0
-                    else (
-                        f"fix: address {cfg.commit_scope} review and verification feedback "
-                        f"(round {round_num})"
-                    )
+                    else f"fix: address {cfg.commit_scope} feedback (round {round_num})"
                 )
                 head_sha = self.runtime.sandbox.commit_all(worktree_path, msg)
             else:
@@ -246,6 +246,7 @@ class ConvergenceLoop:
                     post_review_comments=cfg.post_review_comments,
                     handoff_stage=cfg.handoff_stage,
                     stop_event=stop_event,
+                    council_plan=council_plan,
                 )
                 if rev_status == "paused":
                     return _fail(run)
@@ -321,9 +322,6 @@ class ConvergenceLoop:
                     external_merge_pr=refreshed_pr,
                 )
             if v_status == "passed":
-                self.runtime.store.record_verification(
-                    run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
-                )
                 outcome = ConvergenceOutcome(
                     run,
                     True,
@@ -334,10 +332,20 @@ class ConvergenceLoop:
                     diff_text=last_diff,
                     reviewed_head_sha=head_sha,
                 )
-                refresh_pr_body_after_convergence(
-                    self.runtime, spec, outcome, boundary.changed_files, cfg, notes
+                ok, run = finalize_passed_convergence(
+                    self.runtime,
+                    spec,
+                    eval_spec,
+                    worktree_path,
+                    outcome,
+                    boundary.changed_files,
+                    cfg,
+                    council_plan,
+                    skip_local,
+                    notes,
+                    stop_event,
                 )
-                return outcome
+                return outcome if ok else _fail(run)
 
             # Verify / Remote CI failed -> stagnation, budget & Auto-Fix
             paused_verify, last_verify_fp = check_verify_autofix_gate(
@@ -405,15 +413,12 @@ class ConvergenceLoop:
         stop_event: threading.Event | None,
     ) -> tuple[RunRecord, bool]:
         lesson_ids = list(dict.fromkeys([*run.lessons_used, *(item.id for item in active_lessons)]))
-        run = self.runtime.store.update_run(
-            run.model_copy(
-                update={
-                    "phase": RunPhase.AUTO_FIXING,
-                    "autofix_round": round_num,
-                    "lessons_used": lesson_ids,
-                }
-            )
-        )
+        upd = {
+            "phase": RunPhase.AUTO_FIXING,
+            "autofix_round": round_num,
+            "lessons_used": lesson_ids,
+        }
+        run = self.runtime.store.update_run(run.model_copy(update=upd))
         self.runtime.store.append_event(
             "run.phase_changed",
             f"Run {run.id} ({spec.id}) starting Auto-Fix round {round_num}.",
