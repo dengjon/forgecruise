@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { RunRecord, SpecView } from "../api/client";
+import { BoundaryPausePanel } from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { SpecTable } from "../components/SpecTable";
 import { StacksDagView } from "../components/StacksDagView";
@@ -245,6 +246,12 @@ export function SpecsView({
       if (!q) return true;
       const prText = spec.pr_number != null ? `#${spec.pr_number}` : "";
       const allowedPathsText = (spec.allowed_paths ?? []).join(" ").toLowerCase();
+      const boundaryPathsText = (spec.boundary_pause?.offending_paths ?? [])
+        .join(" ")
+        .toLowerCase();
+      const boundaryReasonsText = (spec.boundary_pause?.nonwaivable_reasons ?? [])
+        .join(" ")
+        .toLowerCase();
       return (
         spec.id.toLowerCase().includes(q) ||
         spec.title.toLowerCase().includes(q) ||
@@ -253,8 +260,11 @@ export function SpecsView({
         (spec.project_id?.toLowerCase().includes(q) ?? false) ||
         (spec.owner?.toLowerCase().includes(q) ?? false) ||
         (spec.executor_host?.toLowerCase().includes(q) ?? false) ||
+        (spec.boundary_pause?.executor_host?.toLowerCase().includes(q) ?? false) ||
         (spec.gate_reason?.toLowerCase().includes(q) ?? false) ||
         allowedPathsText.includes(q) ||
+        boundaryPathsText.includes(q) ||
+        boundaryReasonsText.includes(q) ||
         prText.includes(q) ||
         (spec.pr_number != null && String(spec.pr_number).includes(q))
       );
@@ -489,6 +499,13 @@ export function SpecsView({
                       <div className="text-xs text-[var(--fc-text-secondary)]">
                         {item.gate_reason}
                       </div>
+                    ) : null}
+                    {item.boundary_pause ? (
+                      <BoundaryPausePanel
+                        pause={item.boundary_pause}
+                        handoff={item.handoff}
+                        compact
+                      />
                     ) : null}
                     {errorExcerpt ? (
                       <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">

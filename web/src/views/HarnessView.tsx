@@ -11,13 +11,25 @@ import {
   User,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { FailureCluster, HarnessSnapshot, Lesson } from "../api/client";
+import type {
+  FailureCluster,
+  HarnessSnapshot,
+  Lesson,
+  OverviewResponse,
+} from "../api/client";
+import {
+  BoundaryPolicyBadges,
+  FindingCategoryBadge,
+} from "../components/BoundarySignals";
 import { CopyCommand } from "../components/CopyCommand";
 import { StatusBadge } from "../components/StatusBadge";
 import { formatDurationMs, quoteShellArg } from "../utils/format";
 
 interface HarnessViewProps {
   harness: HarnessSnapshot | null;
+  overview?: OverviewResponse | null;
+  allowedPathsMode?: OverviewResponse["allowed_paths_mode"] | null;
+  testIntegrityMode?: OverviewResponse["test_integrity_mode"] | null;
   activeProject?: string | null;
   activeOwner?: string | null;
   defaultMaxAutofixRounds?: number | null;
@@ -65,6 +77,9 @@ function matchesLessonQuery(lesson: Lesson, rawQuery: string): boolean {
 
 export function HarnessView({
   harness,
+  overview = null,
+  allowedPathsMode = null,
+  testIntegrityMode = null,
   activeProject = null,
   activeOwner = null,
   defaultMaxAutofixRounds = null,
@@ -178,22 +193,40 @@ export function HarnessView({
     setExpandedClusters((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const effectiveAllowedPathsMode =
+    allowedPathsMode ?? overview?.allowed_paths_mode ?? null;
+  const effectiveTestIntegrityMode =
+    testIntegrityMode ?? overview?.test_integrity_mode ?? null;
+
   return (
     <div className="space-y-4">
-      {(activeProject || activeOwner) && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--fc-text-secondary)]">
-          <span>Active Harness scope:</span>
-          {activeProject ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <FolderGit2 className="h-3 w-3 opacity-70" />
-              {activeProject}
-            </span>
-          ) : null}
-          {activeOwner ? (
-            <span className="fc-pill fc-pill-neutral fc-mono">
-              <User className="h-3 w-3 opacity-70" />@{activeOwner}
-            </span>
-          ) : null}
+      {(activeProject ||
+        activeOwner ||
+        effectiveAllowedPathsMode ||
+        effectiveTestIntegrityMode) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fc-text-secondary)]">
+          <div className="flex flex-wrap items-center gap-2">
+            {(activeProject || activeOwner) && (
+              <>
+                <span>Active Harness scope:</span>
+                {activeProject ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <FolderGit2 className="h-3 w-3 opacity-70" />
+                    {activeProject}
+                  </span>
+                ) : null}
+                {activeOwner ? (
+                  <span className="fc-pill fc-pill-neutral fc-mono">
+                    <User className="h-3 w-3 opacity-70" />@{activeOwner}
+                  </span>
+                ) : null}
+              </>
+            )}
+          </div>
+          <BoundaryPolicyBadges
+            allowedPathsMode={effectiveAllowedPathsMode}
+            testIntegrityMode={effectiveTestIntegrityMode}
+          />
         </div>
       )}
 
@@ -473,9 +506,7 @@ export function HarnessView({
                         {sug.id}
                       </span>
                       <StatusBadge value={sug.severity} variant="severity" />
-                      <span className="fc-pill fc-pill-neutral">
-                        {sug.category}
-                      </span>
+                      <FindingCategoryBadge category={sug.category} />
                       {sug.resolved ? (
                         <span className="fc-pill fc-pill-emerald">
                           Resolved
@@ -529,6 +560,26 @@ export function HarnessView({
                 );
                 const summaryTitle = summarizeClusterTitle(cluster);
                 const hasReasonDetail = Boolean(cluster.sample_reason?.trim());
+                const normalizedCat = cluster.category.trim().toLowerCase();
+                const isGovernanceCluster =
+                  normalizedCat === "test_integrity" ||
+                  normalizedCat === "scope_drift" ||
+                  cluster.cluster_key === "review:test_integrity" ||
+                  cluster.cluster_key === "review:scope_drift";
+                const clusterProjectId =
+                  cluster.project_id ?? activeProject ?? null;
+                const firstAffectedSpec = cluster.affected_specs?.[0] ?? null;
+                const governanceCli = firstAffectedSpec
+                  ? `forgecruise spec show ${quoteShellArg(firstAffectedSpec)}${
+                      clusterProjectId
+                        ? ` -p ${quoteShellArg(clusterProjectId)}`
+                        : ""
+                    }`
+                  : `forgecruise harness diagnose${
+                      clusterProjectId
+                        ? ` -p ${quoteShellArg(clusterProjectId)}`
+                        : ""
+                    }`;
 
                 return (
                   <div
@@ -551,6 +602,9 @@ export function HarnessView({
                         <code className="fc-mono shrink-0 text-xs font-semibold text-[var(--fc-text)]">
                           {cluster.cluster_key}
                         </code>
+                        {isGovernanceCluster ? (
+                          <FindingCategoryBadge category={cluster.category} />
+                        ) : null}
                         <span className="truncate text-xs text-[var(--fc-text-secondary)]">
                           {summaryTitle}
                         </span>
@@ -587,6 +641,10 @@ export function HarnessView({
                           ))}
                         </div>
                       )}
+
+                    {isGovernanceCluster ? (
+                      <CopyCommand command={governanceCli} compact />
+                    ) : null}
                   </div>
                 );
               })

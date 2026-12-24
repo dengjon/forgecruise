@@ -78,6 +78,7 @@ const TERMINAL_RUN_EVENTS = new Set<string>([
   "run.merged",
   "run.aborted",
   "run.needs_human",
+  "run.boundary_approved",
   "run.recovered",
   "run.handed_off",
 ]);
@@ -957,6 +958,7 @@ export function App() {
         {tab === "harness" && (
           <HarnessView
             harness={harness}
+            overview={overview}
             activeProject={selectedProject || null}
             activeOwner={effectiveOwner || null}
             defaultMaxAutofixRounds={defaultMaxAutofixRounds}
