@@ -45,6 +45,8 @@ const MOCK_OVERVIEW = {
   active_runs_count: 1,
   active_lessons_count: 1,
   latest_event_id: 6,
+  allowed_paths_mode: "advisory",
+  test_integrity_mode: "audit",
 };
 
 const MOCK_SPEC_DETAILS: Record<string, string> = {
@@ -3010,5 +3012,18 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         screen.getByText("Applied initial worktree changes"),
       ).toBeInTheDocument();
     });
+  });
+
+  it("threads OverviewResponse boundary policy modes from App into HarnessView", async () => {
+    window.history.replaceState(null, "", "/?tab=harness");
+    render(<App />);
+
+    const policyStrip = await screen.findByTestId("harness-policy-badges");
+    expect(
+      within(policyStrip).getByText("allowed_paths_mode: advisory"),
+    ).toBeInTheDocument();
+    expect(
+      within(policyStrip).getByText("test_integrity_mode: audit"),
+    ).toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "./App";
+import { App, scopeForEventType } from "./App";
 import { SSE_EVENT_NAMES } from "./api/client";
 
 interface Deferred<T> {
@@ -295,6 +295,7 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
       "reset",
       "handoff.updated",
       "run.handed_off",
+      "run.boundary_approved",
       "run.coding_continuation",
       "review.skeptic_verified",
       "branch.provisioned",
@@ -733,6 +734,72 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
     expect(detailFetches).toEqual([
       "/api/runs/run-single-1",
       "/api/runs/run-single-1",
+    ]);
+  });
+
+  it("subscribes to run.boundary_approved SSE and refreshes overview, specs, runs, and harness", async () => {
+    vi.useFakeTimers();
+
+    expect(SSE_EVENT_NAMES).toContain("run.boundary_approved");
+    expect(scopeForEventType("run.boundary_approved")).toEqual({
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: true,
+    });
+    expect(scopeForEventType("run.phase_changed").harness).toBe(false);
+
+    const fetchedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        fetchedPaths.push(url.pathname);
+        if (url.pathname === "/api/overview") {
+          return jsonResponse({
+            ...BASE_OVERVIEW,
+            allowed_paths_mode: "advisory",
+            test_integrity_mode: "audit",
+          });
+        }
+        if (url.pathname === "/api/harness") return jsonResponse(BASE_HARNESS);
+        return jsonResponse([]);
+      }),
+    );
+
+    render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fetchedPaths.length = 0;
+    const stream = ControllableEventSource.instances[0];
+    expect(stream.listeners.get("run.boundary_approved")?.size).toBe(1);
+
+    act(() => {
+      stream.emit("run.boundary_approved", {
+        id: 43,
+        event_type: "run.boundary_approved",
+        run_id: "run-99",
+        spec_id: "FEAT-027",
+      });
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchedPaths.sort()).toEqual([
+      "/api/harness",
+      "/api/overview",
+      "/api/projects",
+      "/api/runs",
+      "/api/specs",
     ]);
   });
 });

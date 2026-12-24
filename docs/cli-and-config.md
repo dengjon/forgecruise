@@ -189,14 +189,14 @@ host: local           # local | github
 | `repo_path` | `null` | Optional local repository checkout path overriding managed clone. |
 | `default_branch` | `"main"` | Default `target_branch` assigned by `forgecruise spec new`. |
 | `protected_branches` | `["main", "master", "release/*"]` | Glob patterns requiring human PR approval (`awaiting_pr_approval`) before squash-merge. |
-| `protected_paths` | `["tests/", ".github/", ".forgecruise/"]` | Repository prefixes blocked unless explicitly listed in a Spec's `authorized_protected_paths`. |
+| `protected_paths` | `["tests/", ".github/", ".forgecruise/"]` (legacy/existing default); `[".github/", ".forgecruise/"]` (fresh scaffold) | Repository prefixes blocked unless explicitly listed in a Spec's `authorized_protected_paths`. Existing projects keep hard `tests/` protection until opting into decoupled `boundary_policy`. |
 | `setup_cmd` | `null` | Optional language-agnostic shell command run by `project sync` or initial managed clone. |
 | `default_verify_cmd` | `"pytest -q"` | Shell command run by the control plane during `verifying` when `spec.verify_cmd` is `null`. |
 | `prepend_worktree_pythonpath` | `false` | Prepend active worktree path to `PYTHONPATH` during `verify_cmd` (essential for Python self-hosting). |
 | `max_concurrent_runs` | `2` | Maximum simultaneous active Specs executed concurrently in the persistent event-driven worker pool (`1`–`32`; also caps global concurrency in `WorkspaceDaemon`). |
 | `max_concurrent_verify` | `null` | Optional semaphore capping simultaneous `verify_cmd` executions across parallel workers (`1`–`32`; unlimited when `null`). |
 | `max_concurrent_agent_calls` | `null` | Optional semaphore capping simultaneous coding/review agent invocations across parallel workers (`1`–`64`; unlimited when `null`). |
-| `path_overlap_policy` | `"defer"` | Conflict-avoidance policy for concurrent Specs targeting the same branch: `defer` (hold overlapping `allowed_paths` and backfill free slots with disjoint Specs) or `allow`. |
+| `path_overlap_policy` | `"defer"` | Conflict-avoidance policy for concurrent Specs targeting the same branch: `defer` (best-effort coarse-scope overlap avoidance over `allowed_paths` and `authorized_protected_paths`, backed by `MergeQueue.land()` `trial_merge_verify` under `advisory` mode) or `allow`. |
 | `merge_freshness_policy` | `"trial_merge_verify"` | Per-branch Merge Queue freshness policy when `target_branch` advances before merge: `trial_merge_verify` (re-verify against updated target tip) or `merge_if_clean`. |
 | `shutdown_grace_sec` | `60` | Graceful shutdown wait budget in seconds on first `SIGINT`/`SIGTERM` for in-flight runs to finish (`0`–`3600`; a second signal forces immediate exit). |
 | `max_autofix_rounds` | `2` | Maximum Auto-Fix repair iterations before tripping `circuit_breaker_tripped`. |
@@ -227,6 +227,50 @@ host: local           # local | github
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 | `pr_report` | `PrReportConfig()` | Structured autonomous PR report rendering, diff summary limits, post-convergence body refresh, and optional coding-notes enrichment (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `boundary_policy` | `BoundaryPolicyConfig()` | Decoupled 4-layer semantic boundary governance (`allowed_paths_mode`, `test_integrity_mode`, `test_paths`, `verification_control_paths`, `max_files_warning`, `max_lines_warning`; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+
+### Semantic Boundary Governance (`boundary_policy`) & Opt-In Migration
+
+Configure `boundary_policy` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+# Modern scaffold default (opt-in migration target for existing repositories)
+protected_paths:
+  - .github/
+  - .forgecruise/
+boundary_policy:
+  allowed_paths_mode: advisory            # hard | advisory (legacy default: hard; fresh scaffold: advisory)
+  test_integrity_mode: audit              # audit | hard | off (default: audit)
+  test_paths:
+    - tests/
+    - "web/src/**/*.test.*"
+    - "**/*.spec.*"
+  verification_control_paths:
+    - "**/conftest.py"
+    - conftest.py
+    - pytest.ini
+    - pyproject.toml
+    - setup.cfg
+    - tox.ini
+    - "vite.config.*"
+    - "vitest.config.*"
+    - "web/vite.config.*"
+    - "web/vitest.config.*"
+    - "**/testSetup.*"
+    - "**/setupTests.*"
+  max_files_warning: 25                   # 1..500 advisory diff file budget
+  max_lines_warning: 1200                 # 50..50000 advisory diff line budget
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `allowed_paths_mode` | `"hard"` (existing) / `"advisory"` (fresh scaffold) | `hard` pauses out-of-scope edits at Gate #2; `advisory` treats `allowed_paths` as a scope hint and routes `advisory_outside_allowed` paths to 0-Lesson Review (`scope_drift` audit). |
+| `test_integrity_mode` | `"audit"` | Operation-aware test governance over `test_paths`: newly added tests are permitted; modified or deleted tests are audited by 0-Lesson Review (`audit`, emitting `test_integrity` findings if weakened), hard-blocked at Gate #2 unless authorized (`hard`), or skipped (`off`). |
+| `test_paths` | `["tests/", "web/src/**/*.test.*", "**/*.spec.*"]` | Path prefixes/globs classified as test files for operation-aware `added` vs `modified`/`deleted` checks. |
+| `verification_control_paths` | `conftest.py`, `pytest.ini`, `pyproject.toml`, `vitest.config.*`, `setupTests.*`, etc. | Verification/harness control files always flagged (`verification_control_files`) for deterministic inspection and 0-Lesson Review auditing. |
+| `max_files_warning` / `max_lines_warning` | `25` / `1200` | Advisory diff-size thresholds powering `diff_stats.exceeds_budget` warnings in CLI, PR reports, and the `Runs` console strip. |
+
+> **Fail-Closed Rollout & Migration**: Existing projects that do not configure `boundary_policy` keep hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`) so upgrades never weaken enforcement silently. To adopt semantic boundaries on an existing repo, update `protected_paths` to `[".github/", ".forgecruise/"]` and set `boundary_policy.allowed_paths_mode: advisory` + `boundary_policy.test_integrity_mode: audit`. Under `advisory` mode, `path_overlap_policy: defer` remains best-effort coarse-scope concurrency backed by branch-serialized `MergeQueue.land()` `trial_merge_verify`.
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -386,9 +430,12 @@ forgecruise run once --all-projects [--role all|dispatch|converge] [--owner <han
 forgecruise run daemon --all-projects [--interval 5] [--max-cycles 10] [--role all|dispatch|converge] [--owner <handle|me>] [--path .] [--json]
 
 forgecruise run status [--path .] [--json]
+forgecruise run approve-boundary <ID> --sha <FULL_SHA> [--run-id <RUN_ID>] [--path .] [--project <id>] [--json]
 forgecruise run retry <ID> [--path .] [--json]
 forgecruise run abort <ID> [--path .] [--json]
 ```
+
+> **`run approve-boundary` guarantees**: Must run on the owner host retaining the paused worktree and SQLite evidence, requires the full 40-character commit SHA (`--sha`), records a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest, approved_entries)` with zero `spec.md` mutation, fails closed if any waived path is later modified, refuses all non-waivable integrity failures (`spec_tampered`, `symlink_escape`, `untrusted_ignored_input`, etc.), emits `run.boundary_approved` over `/api/events` SSE, and never transfers across Promotion Specs.
 
 ### Pull Request Approval Gate
 

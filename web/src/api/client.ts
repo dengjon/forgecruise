@@ -5,6 +5,11 @@ export type OverviewResponse = components["schemas"]["OverviewResponse"];
 export type ProjectSummary = components["schemas"]["ProjectSummary"];
 export type HandoffEnvelope = components["schemas"]["HandoffEnvelope"];
 export type SpecView = components["schemas"]["SpecView"];
+export type BoundaryPauseSummary = components["schemas"]["BoundaryPauseSummary"];
+export type BoundaryApprovalGrant = components["schemas"]["BoundaryApprovalGrant"];
+export type BoundaryNonWaivableReason = components["schemas"]["BoundaryNonWaivableReason"];
+export type PathBoundaryCheck = components["schemas"]["PathBoundaryCheck"];
+export type DiffBudgetStats = components["schemas"]["DiffBudgetStats"];
 export type RunRecord = components["schemas"]["RunRecord"];
 export type RunDetail = components["schemas"]["RunDetail"];
 export type TimelineStep = components["schemas"]["TimelineStep"];
@@ -146,6 +151,7 @@ export const SSE_EVENT_NAMES = [
   "run.merge_reverified",
   "run.merge_blocked",
   "run.needs_human",
+  "run.boundary_approved",
   "run.merged",
   "run.aborted",
   "run.recovered",

@@ -56,19 +56,31 @@ Describe the problem and intended engineering outcome concisely.
 - **Team Routing (`owner`, `reviewers`, `dispatch_mode`)**: Assign `owner` (auto-populated from `FORGECRUISE_OWNER` or `git config user.name`), requested `reviewers`, and `dispatch_mode` (`local`, `shared`, or `any`) so engineer laptops (`--role dispatch --owner me`) and shared servers (`--role converge`) claim the exact Specs they own.
 - **Unified Stage `(model, effort)` Overrides**: Specs can optionally declare `coding_model`, `coding_effort`, `review_model`, and `review_effort` (`none | low | medium | high | xhigh | max`) in frontmatter to override project/workspace stage defaults. ForgeCruise maps these uniformly across `agy`, `codex`, and `orca`.
 - **Timeouts & Progress-Aware Coding Continuation**: Coding defaults to `coding_timeout_sec: 1800` (30 min), Independent Review to `review_timeout_sec: 900` (15 min), and `max_coding_continuations: 2`. When a coding step hits its timeout after making real worktree diff progress, the control plane automatically invokes a bounded continuation prompt referencing the modified files (up to `max_coding_continuations`); zero-progress timeouts fail fast into bounded Auto-Fix or `circuit_breaker_tripped`.
-- **`allowed_paths` & `authorized_protected_paths`**:
-  - Project-wide `protected_paths` (default: `tests/`, `.github/`, `.forgecruise/`) are blocked from autonomous modification unless a specific file or prefix is listed in `authorized_protected_paths`.
-  - When `allowed_paths` is non-empty, every touched file must match `allowed_paths` or `authorized_protected_paths`.
-  - ForgeCruise **never** mutates `spec.md` mid-run to widen `allowed_paths`.
+- **`allowed_paths`, `authorized_protected_paths`, & Decoupled 4-Layer Governance (`boundary_policy`)**:
+  - **Layer 1 — Hard Security Boundaries (`protected_paths` & `verification_control_paths`)**: `protected_paths` are always blocked from autonomous modification unless explicitly authorized in `authorized_protected_paths`. Changes to `verification_control_paths` (such as `conftest.py`, `pytest.ini`, `pyproject.toml`, `vitest.config.*`, `setupTests.*`) are always surfaced deterministically to the 0-Lesson Independent Reviewer.
+  - **Layer 2 — Operation-Aware Test Integrity (`test_integrity_mode`: `audit` | `hard` | `off`)**: Distinguishes newly **added** test files from **modified or deleted** existing test files matching `test_paths`. New tests are allowed cleanly, while modified/deleted tests are audited by the 0-Lesson Independent Reviewer in `audit` mode (emitting `test_integrity` findings when assertions are weakened or deleted) or blocked at Gate #2 in `hard` mode unless listed in `authorized_protected_paths`.
+  - **Layer 3 — Semantic Scope (`allowed_paths_mode`: `hard` | `advisory`)**: In `hard` mode, every touched file outside `allowed_paths` (when non-empty) pauses at Gate #2. In `advisory` mode, `allowed_paths` serves as a scope hint: edits outside `allowed_paths` (`advisory_outside_allowed`) proceed into 0-Lesson Review for `scope_drift` auditing instead of hard-blocking routine cross-file fixes. Under `advisory` mode, `path_overlap_policy: defer` operates as best-effort coarse-scope concurrency backed by branch-locked `MergeQueue.land()` `trial_merge_verify`.
+  - **Layer 4 — Hygiene & Diff Budgets (`dot_typo_roots` & `diff_stats`)**: Flags mistyped top-level dot-directories/dotfiles (`dot_typo_roots`) and records aggregate diff telemetry (`files_changed`, `insertions`, `deletions`, `binary_files`, `exceeds_budget` against advisory `max_files_warning` / `max_lines_warning`).
+  - **Fail-Closed Rollout vs Modern Scaffold Defaults**: Existing configurations without `boundary_policy` preserve strict hard defaults (`protected_paths: ["tests/", ".github/", ".forgecruise/"]`, `allowed_paths_mode: hard`, `test_integrity_mode: audit`) until engineers explicitly opt in. Freshly scaffolded projects default to `protected_paths: [".github/", ".forgecruise/"]` with `allowed_paths_mode: advisory` and `test_integrity_mode: audit`.
+  - ForgeCruise **never** mutates `spec.md` mid-run to widen `allowed_paths` or `authorized_protected_paths`.
 
 ## Four High-Leverage `Needs You` Gates
 
 | Gate | Trigger | Resolution Command |
 | --- | --- | --- |
 | `spec_review_required` | `forgecruise spec ready <ID>` called when `spec_review: true` and not yet approved. | `forgecruise spec approve <ID>` |
-| `path_boundary_violation` | Worktree diff touched unauthorized `protected_paths` or escaped `allowed_paths` (caught before opening/updating PR). | Inspect diff or update `allowed_paths` / `authorized_protected_paths`, then `forgecruise run retry <ID>` |
+| `path_boundary_violation` | Worktree diff touched unauthorized `protected_paths`, violated hard `allowed_paths`/`test_integrity_mode`, or hit a non-waivable integrity failure (caught before opening/updating PR). | Waivable on owner host: `forgecruise run approve-boundary <ID> --run-id <RUN_ID> --sha <FULL_SHA>` (lossless resume, zero `spec.md` mutation). Non-waivable or remote-host pause: remediate/update contract, then `forgecruise run retry <ID>`. |
 | `circuit_breaker_tripped` | Blocking (`Blocker` / `Major`) review findings or `verify_cmd` failures persist after `max_autofix_rounds` (default `2`), or PR has a Git merge conflict. | Refine Spec or resolve conflict, then `forgecruise run retry <ID>` |
 | `awaiting_pr_approval` | All checks and Independent Review passed, and `target_branch` matches `protected_branches` (`main`, `master`, `release/*`). | Approve via GitHub PR review or `forgecruise pr approve <ID>` |
+
+### Lossless Gate #2 Resume (`forgecruise run approve-boundary`)
+
+When a Gate #2 pause is **waivable** (purely unauthorized `protected_paths` or hard `outside_allowed` paths with zero non-waivable integrity reasons), engineers can approve the exact paused commit in place without discarding worktree progress or editing `spec.md`:
+
+- **Content-Addressed Literal Blob Pinning**: `forgecruise run approve-boundary <ID> [--run-id <RUN_ID>] --sha <FULL_SHA>` records a `BoundaryApprovalGrant` pinned to the exact `run_id`, `base_sha`, 40-character `head_sha`, `spec_sha`, `policy_digest`, and literal per-file Git blob OIDs + modes (`approved_entries`).
+- **Owner-Host-Only & Fail-Closed on Same-Path Edits**: Approval must execute on the owner host that retains the paused worktree and SQLite evidence; remote-host pauses from `fc/state` are never waivable remotely. Later descendant commits (such as Auto-Fix rounds) reuse the grant only while waived paths retain their exact approved blob OIDs and modes—any subsequent edit to a waived file fails closed back to Gate #2.
+- **Non-Waivable Failures**: Security and integrity failures (`spec_tampered`, `spec_restore_failed`, `symlink_escape`, `unsafe_path`, `unsupported_git_entry`, `uncommitted_or_incomplete_tree`, `untrusted_ignored_input`, `missing_boundary_evidence`, `worktree_not_retained`) can never be waived and always require remediation plus `forgecruise run retry <ID>`.
+- **Promotion Re-Authorization**: A per-Spec `BoundaryApprovalGrant` is scoped to that Spec's run and never silently carries over to a Promotion Spec; Promotion independently evaluates boundaries and requires explicit re-authorization or Promotion approval.
 
 ## Step-by-Step Execution Loop
 
