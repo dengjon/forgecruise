@@ -2239,11 +2239,18 @@ def test_verify_env_and_retry_config_validation_and_source_layering(
             ProjectConfig(verify_env_allowlist=[forbidden])
 
     # 4. Key-only error messages on invalid proxy URL or cache dir (never leak values/credentials)
-    with pytest.raises(ConfigError) as proxy_exc:
-        ProjectConfig(verify_proxy_url="http://user:topsecret99@127.0.0.1:10808")
-    assert "verify_proxy_url" in str(proxy_exc.value)
-    assert "topsecret99" not in str(proxy_exc.value)
-    assert "127.0.0.1" not in str(proxy_exc.value)
+    for bad_proxy_val in (
+        "http://user:topsecret99@127.0.0.1:10808",
+        "http://[topsecret99]:8080",
+        "http://topsecret99[bad:8080",
+        "http://host\u2100topsecret99:8080",
+    ):
+        with pytest.raises(ConfigError) as proxy_exc:
+            ProjectConfig(verify_proxy_url=bad_proxy_val)
+        assert "verify_proxy_url" in str(proxy_exc.value)
+        assert "topsecret99" not in str(proxy_exc.value)
+        assert "127.0.0.1" not in str(proxy_exc.value)
+        assert bad_proxy_val not in str(proxy_exc.value)
 
     with pytest.raises(ConfigError) as cache_exc:
         ProjectConfig(verify_cache_dir="../relative_secret_cache")
@@ -2366,12 +2373,18 @@ def test_verify_env_and_retry_config_validation_and_source_layering(
     assert ctx_layered.config.verify_proxy_url == "http://127.0.0.1:10808"
     assert ctx_layered.config.verify_cache_dir == "/var/cache/web-npm"
 
-    # Invalid proxy URL in local.yaml reports key name only
-    local_overrides_path(ws_root).write_text(
-        yaml.safe_dump({"verify_proxy_url": "http://user:pw_leak_test@127.0.0.1:8080"}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ConfigError) as local_bad_exc:
-        load_workspace_project_context(ws_root, "web", env={})
-    assert "verify_proxy_url" in str(local_bad_exc.value)
-    assert "pw_leak_test" not in str(local_bad_exc.value)
+    # Invalid proxy URL in local.yaml reports key name only (including urlsplit ValueError cases)
+    for bad_local_proxy in (
+        "http://user:pw_leak_test@127.0.0.1:8080",
+        "http://[pw_leak_test]:8080",
+        "http://pw_leak_test[bad:8080",
+    ):
+        local_overrides_path(ws_root).write_text(
+            yaml.safe_dump({"verify_proxy_url": bad_local_proxy}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError) as local_bad_exc:
+            load_workspace_project_context(ws_root, "web", env={})
+        assert "verify_proxy_url" in str(local_bad_exc.value)
+        assert "pw_leak_test" not in str(local_bad_exc.value)
+        assert bad_local_proxy not in str(local_bad_exc.value)

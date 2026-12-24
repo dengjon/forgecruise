@@ -331,11 +331,12 @@ def validate_verify_proxy_url(
     err_cls: type[Exception] = ConfigError,
 ) -> str:
     """Validate a verify proxy URL as http(s)://host:port without credentials or query strings."""
+    invalid_msg = (
+        f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
+        "credentials or query strings."
+    )
     if not isinstance(value, str) or not value:
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
+        raise err_cls(invalid_msg)
     if (
         _has_control_chars(value)
         or any(ch.isspace() for ch in value)
@@ -343,22 +344,16 @@ def validate_verify_proxy_url(
         or "?" in value
         or "#" in value
     ):
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
+        raise err_cls(invalid_msg)
     if not value.lower().startswith(("http://", "https://")):
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
-    parsed = urllib.parse.urlsplit(value)
+        raise err_cls(invalid_msg)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise err_cls(invalid_msg) from None
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
+        raise err_cls(invalid_msg)
     if (
         parsed.username is not None
         or parsed.password is not None
@@ -366,10 +361,7 @@ def validate_verify_proxy_url(
         or parsed.fragment
         or parsed.path not in {"", "/"}
     ):
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
+        raise err_cls(invalid_msg)
     hostname = parsed.hostname
     try:
         port = parsed.port
@@ -381,10 +373,7 @@ def validate_verify_proxy_url(
         or not (1 <= port <= 65535)
         or any(ch in hostname for ch in ("\\", "/", ",", ";", "'", '"'))
     ):
-        raise err_cls(
-            f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
-            "credentials or query strings."
-        )
+        raise err_cls(invalid_msg)
     return value
 
 

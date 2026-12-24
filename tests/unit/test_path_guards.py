@@ -1276,7 +1276,8 @@ def test_build_sanitized_env_verify_allowlist_strict_validation_and_isolation(
         with pytest.raises(WorkspaceError, match=bad_key):
             build_sanitized_env(base_env, verify_env_allowlist=[bad_key])
 
-    # Reject credential-bearing, query-bearing, non-http(s), or portless proxy URLs (key-only error)
+    # Reject credential-bearing, query-bearing, non-http(s), malformed bracketed, or portless
+    # proxy URLs (key-only error, never leaking raw value or uncaught ValueError)
     bad_proxies = [
         "http://alice:supersecret_pw@127.0.0.1:10808",
         "https://tok_secret@proxy.corp.local:3128",
@@ -1284,6 +1285,9 @@ def test_build_sanitized_env_verify_allowlist_strict_validation_and_isolation(
         "socks5://127.0.0.1:1080",
         "http://127.0.0.1",
         "http://127.0.0.1:10808/secret_path",
+        "http://[super_secret_token]:8080",
+        "http://super_secret_token[bad:8080",
+        "http://host\u2100super_secret_token:8080",
     ]
     for bad_proxy in bad_proxies:
         with pytest.raises(WorkspaceError) as exc_info:
@@ -1297,7 +1301,24 @@ def test_build_sanitized_env_verify_allowlist_strict_validation_and_isolation(
         assert "tok_secret" not in err_msg
         assert "secret_q" not in err_msg
         assert "secret_path" not in err_msg
+        assert "super_secret_token" not in err_msg
         assert bad_proxy not in err_msg
+
+    # Local-only verify_proxy_url override also raises WorkspaceError (never uncaught ValueError)
+    for bad_override in ("http://[super_secret_token]:8080", "http://super_secret_token[bad:8080"):
+        with pytest.raises(WorkspaceError) as ov_exc:
+            build_sanitized_env(base_env, verify_proxy_url=bad_override)
+        ov_msg = str(ov_exc.value)
+        assert "verify_proxy_url" in ov_msg
+        assert "super_secret_token" not in ov_msg
+        assert bad_override not in ov_msg
+
+        with pytest.raises(WorkspaceError) as sb_exc:
+            GitWorktreeSandbox(tmp_path, protected_paths=[], verify_proxy_url=bad_override)
+        sb_msg = str(sb_exc.value)
+        assert "verify_proxy_url" in sb_msg
+        assert "super_secret_token" not in sb_msg
+        assert bad_override not in sb_msg
 
     # Reject non-absolute, traversal, UNC, root, or control-char cache dirs (key-only error)
     bad_caches = [
