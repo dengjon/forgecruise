@@ -8,7 +8,12 @@ import fcntl
 import inspect
 import json
 import os
+import secrets
 import selectors
+import shutil
+import stat
+import subprocess
+import tempfile
 import threading
 import time
 import weakref
@@ -19,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from forgecruise import __version__
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.handoff import ClaimConflictError
@@ -87,6 +93,345 @@ def _is_flock_contention(exc: OSError) -> bool:
     return isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
 
 
+DAEMON_CONTROL_SPEC_ID = "__DAEMON__"
+DAEMON_LOCK_MODES: frozenset[str] = frozenset({"daemon", "workspace_daemon"})
+
+
+def resolve_engine_commit() -> str | None:
+    """Resolve installed `forgecruise` package Git HEAD commit once (`None` for wheel installs)."""
+    pkg_root = Path(__file__).resolve().parent.parent
+    if not (pkg_root / ".git").exists():
+        return None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(pkg_root),
+                "rev-parse",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _validate_state_file_target(target_path: Path, *, state_dir: Path | None = None) -> Path:
+    """Reject symlinks and parent-traversal escapes outside `state_dir`."""
+    raw = Path(target_path).expanduser()
+    if not raw.name or raw.name in {".", ".."}:
+        raise ValueError(f"Invalid state file target name: {target_path}")
+    if raw.is_symlink():
+        raise ValueError(f"Refusing to write symlink state file: {raw}")
+
+    if state_dir is not None:
+        base_dir = Path(state_dir).expanduser().resolve()
+        if ".." in raw.parts:
+            resolved_parent = raw.parent.resolve()
+            if not resolved_parent.is_relative_to(base_dir):
+                raise ValueError(
+                    f"Refusing to write outside state directory {base_dir}: {target_path}"
+                )
+        resolved_parent = raw.parent.resolve()
+        if not resolved_parent.is_relative_to(base_dir):
+            raise ValueError(f"Refusing to write outside state directory {base_dir}: {target_path}")
+        # Check every intermediate component inside base_dir for symlinks
+        rel_parts = resolved_parent.relative_to(base_dir).parts
+        cursor = base_dir
+        for part in rel_parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError(f"Refusing to traverse symlink directory {cursor}")
+        # Also verify the lexical parent path didn't jump through a symlink inside base_dir
+        try:
+            lexical_rel = raw.parent.relative_to(Path(state_dir).expanduser())
+        except ValueError:
+            lexical_rel = None
+        if lexical_rel is not None:
+            lex_cursor = Path(state_dir).expanduser()
+            for part in lexical_rel.parts:
+                if part in {"", "."}:
+                    continue
+                if part == "..":
+                    raise ValueError(
+                        f"Refusing parent traversal outside state directory {base_dir}: "
+                        f"{target_path}"
+                    )
+                lex_cursor = lex_cursor / part
+                if lex_cursor.is_symlink():
+                    raise ValueError(f"Refusing to traverse symlink directory {lex_cursor}")
+        safe_target = resolved_parent / raw.name
+    else:
+        resolved_parent = raw.parent.resolve()
+        safe_target = resolved_parent / raw.name
+
+    if safe_target.is_symlink():
+        raise ValueError(f"Refusing to write symlink state file: {safe_target}")
+    if safe_target.exists() and not safe_target.is_file():
+        raise ValueError(f"Refusing to overwrite non-regular state file: {safe_target}")
+    return safe_target
+
+
+def atomic_write_json_checked(
+    target_path: Path,
+    payload: dict[str, Any],
+    *,
+    state_dir: Path | None = None,
+) -> None:
+    """Atomically write JSON via sibling temp file + `os.fsync` + `os.replace` with guards."""
+    safe_target = _validate_state_file_target(target_path, state_dir=state_dir)
+    safe_target.parent.mkdir(parents=True, exist_ok=True)
+    # Re-verify target after parent creation
+    safe_target = _validate_state_file_target(target_path, state_dir=state_dir)
+
+    encoded = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{safe_target.name}.",
+        suffix=".tmp",
+        dir=str(safe_target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if safe_target.is_symlink():
+            raise ValueError(f"Refusing to write symlink state file: {safe_target}")
+        os.replace(tmp_path, safe_target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+MAX_NOFOLLOW_JSON_BYTES = 1024 * 1024  # 1 MiB safety cap for local state JSON files
+
+
+def _read_json_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = MAX_NOFOLLOW_JSON_BYTES,
+) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """Read a JSON dict without following symlinks or creating files.
+
+    Returns `(parsed_dict_or_none, path_exists, error_or_none)`.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, False, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, True, f"Refusing to follow symlink: {path}"
+        return None, os.path.lexists(path), str(exc)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, True, f"Path is not a regular file: {path}"
+        limit = max(1, max_bytes)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return (
+                    None,
+                    True,
+                    f"JSON file exceeds maximum allowed size ({limit} bytes): {path}",
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return None, True, str(exc)
+    finally:
+        os.close(fd)
+
+    if not raw:
+        return None, True, "Empty JSON file"
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, True, f"Invalid JSON: {exc}"
+    if not isinstance(parsed, dict):
+        return None, True, "JSON root is not an object"
+    return parsed, True, None
+
+
+def inspect_daemon_status(
+    lock_path: Path,
+    state_path: Path,
+    receipt_path: Path | None = None,
+) -> dict[str, Any]:
+    """Non-destructive read-only liveness probe using an independent no-create/no-follow FD."""
+    resolved_receipt_path = (
+        receipt_path if receipt_path is not None else state_path.parent / "daemon_receipt.json"
+    )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    lock_held = False
+    lock_error: str | None = None
+    raw_lock_text: str | None = None
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        lock_held = False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            lock_error = f"Refusing to follow symlink lock file: {lock_path}"
+        else:
+            lock_error = f"Failed to inspect lock file {lock_path}: {exc}"
+    else:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                lock_error = f"Lock path is not a regular file: {lock_path}"
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if _is_flock_contention(exc):
+                        lock_held = True
+                        # Retry briefly if the holder just acquired flock before writing metadata.
+                        for attempt in range(3):
+                            try:
+                                os.lseek(fd, 0, os.SEEK_SET)
+                                raw_lock_text = (
+                                    os.read(fd, 8192).decode("utf-8", errors="replace").strip()
+                                )
+                            except OSError:
+                                raw_lock_text = ""
+                            if raw_lock_text or attempt == 2:
+                                break
+                            time.sleep(0.01)
+                    else:
+                        lock_error = f"Failed probing lock {lock_path}: {exc}"
+                else:
+                    lock_held = False
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    alive = False
+    holder_mode: str | None = None
+    lock_holder: dict[str, Any] | None = None
+
+    if lock_error is not None:
+        holder_mode = "ambiguous"
+    elif lock_held:
+        parsed_lock: dict[str, Any] | None = None
+        if raw_lock_text:
+            try:
+                loaded = json.loads(raw_lock_text)
+                if isinstance(loaded, dict):
+                    parsed_lock = loaded
+            except json.JSONDecodeError:
+                parsed_lock = None
+        if parsed_lock is None:
+            holder_mode = "ambiguous"
+        else:
+            lock_holder = dict(parsed_lock)
+            raw_mode = parsed_lock.get("mode")
+            if isinstance(raw_mode, str) and raw_mode.strip():
+                holder_mode = raw_mode.strip().lower()
+            else:
+                holder_mode = "ambiguous"
+            raw_pid = parsed_lock.get("pid")
+            pid_ok = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            raw_nonce = parsed_lock.get("daemon_nonce")
+            nonce_ok = isinstance(raw_nonce, str) and bool(raw_nonce.strip())
+            if holder_mode in DAEMON_LOCK_MODES:
+                if pid_ok and nonce_ok:
+                    alive = True
+                else:
+                    holder_mode = "ambiguous"
+                    alive = False
+
+    state_data, state_exists, _state_err = _read_json_nofollow(state_path)
+    valid_heartbeat: dict[str, Any] | None = None
+    stale_state_file = False
+    daemon_state: Literal["running", "draining", "stopped"] = "stopped"
+
+    if alive and lock_holder is not None:
+        if state_exists:
+            if (
+                state_data is not None
+                and state_data.get("pid") == lock_holder.get("pid")
+                and state_data.get("daemon_nonce") == lock_holder.get("daemon_nonce")
+                and str(state_data.get("mode") or "").strip().lower() == holder_mode
+            ):
+                valid_heartbeat = state_data
+                hb_state = str(state_data.get("state") or "").strip().lower()
+                daemon_state = "draining" if hb_state == "draining" else "running"
+            else:
+                stale_state_file = True
+                daemon_state = "running"
+        else:
+            daemon_state = "running"
+    else:
+        stale_state_file = state_exists
+        daemon_state = "stopped"
+
+    last_receipt, _receipt_exists, _receipt_err = _read_json_nofollow(resolved_receipt_path)
+
+    return {
+        "alive": alive,
+        "lock_held": lock_held,
+        "state": daemon_state,
+        "holder_mode": holder_mode,
+        "stale_state_file": stale_state_file,
+        "lock_path": str(lock_path),
+        "state_path": str(state_path),
+        "receipt_path": str(resolved_receipt_path),
+        "lock_holder": lock_holder,
+        "pid": lock_holder.get("pid") if alive and lock_holder else None,
+        "daemon_nonce": lock_holder.get("daemon_nonce") if alive and lock_holder else None,
+        "mode": holder_mode if alive else None,
+        "engine_version": valid_heartbeat.get("engine_version") if valid_heartbeat else None,
+        "engine_commit": valid_heartbeat.get("engine_commit") if valid_heartbeat else None,
+        "started_at": (
+            valid_heartbeat.get("started_at")
+            if valid_heartbeat
+            else (lock_holder.get("started_at") if alive and lock_holder else None)
+        ),
+        "updated_at": valid_heartbeat.get("updated_at") if valid_heartbeat else None,
+        "in_flight_count": (
+            int(valid_heartbeat.get("in_flight_count", 0)) if valid_heartbeat else 0
+        ),
+        "in_flight_specs": (
+            list(valid_heartbeat.get("in_flight_specs", [])) if valid_heartbeat else []
+        ),
+        "projects": list(valid_heartbeat.get("projects", [])) if valid_heartbeat else [],
+        "heartbeat": valid_heartbeat,
+        "last_receipt": last_receipt,
+        "error": lock_error,
+    }
+
+
 class ProcessFileLock:
     """Thread-safe, fork-safe single-writer OS file lock backed by `fcntl.flock(LOCK_EX|LOCK_NB)`.
 
@@ -102,11 +447,18 @@ class ProcessFileLock:
         *,
         skip_if_locked: bool = False,
         scope: str | None = None,
+        daemon_nonce: str | None = None,
     ) -> None:
         self.lock_path = lock_path
         self.mode = mode
         self.skip_if_locked = skip_if_locked
         self.scope = scope or str(lock_path)
+        if daemon_nonce is not None:
+            self.daemon_nonce: str | None = daemon_nonce
+        elif mode in DAEMON_LOCK_MODES:
+            self.daemon_nonce = secrets.token_hex(16)
+        else:
+            self.daemon_nonce = None
         self._fd: int | None = None
         self._thread_lock = threading.Lock()
         self.skipped = False
@@ -174,12 +526,14 @@ class ProcessFileLock:
                 os.close(fd)
                 raise
 
-            metadata = {
+            metadata: dict[str, Any] = {
                 "pid": os.getpid(),
                 "mode": self.mode,
                 "scope": self.scope,
                 "started_at": utc_now_iso(),
             }
+            if self.daemon_nonce:
+                metadata["daemon_nonce"] = self.daemon_nonce
             payload = (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8")
             try:
                 os.ftruncate(fd, 0)
@@ -230,9 +584,16 @@ class ProcessFileLockSet:
         project_lock_paths: Sequence[tuple[str, Path]] = (),
         mode: str = "workspace_daemon",
         skip_if_locked: bool = False,
+        daemon_nonce: str | None = None,
     ) -> None:
         self.mode = mode
         self.skip_if_locked = skip_if_locked
+        if daemon_nonce is not None:
+            self.daemon_nonce: str | None = daemon_nonce
+        elif mode in DAEMON_LOCK_MODES:
+            self.daemon_nonce = secrets.token_hex(16)
+        else:
+            self.daemon_nonce = None
         ordered: list[ProcessFileLock] = []
         if workspace_lock_path is not None:
             ordered.append(
@@ -241,6 +602,7 @@ class ProcessFileLockSet:
                     mode=mode,
                     skip_if_locked=skip_if_locked,
                     scope="workspace",
+                    daemon_nonce=self.daemon_nonce,
                 )
             )
         for proj_id, path in sorted(project_lock_paths, key=lambda item: item[0]):
@@ -250,6 +612,7 @@ class ProcessFileLockSet:
                     mode=mode,
                     skip_if_locked=skip_if_locked,
                     scope=f"project:{proj_id}",
+                    daemon_nonce=self.daemon_nonce,
                 )
             )
         self._locks = ordered
@@ -331,6 +694,8 @@ class SchedulerSummary:
     intents_applied: int = 0
     intents_failed: int = 0
     project_errors: dict[str, str] = field(default_factory=dict)
+    drained: bool = False
+    daemon_nonce: str = ""
 
 
 class _CooperativeStopEvent(threading.Event):
@@ -470,6 +835,11 @@ class ConcurrentScheduler:
         force_stop_event: threading.Event | None = None,
         managed_stores: Sequence[RuntimeStore] = (),
         managed_lock: ProcessFileLock | ProcessFileLockSet | None = None,
+        daemon_nonce: str | None = None,
+        daemon_mode: str | None = None,
+        state_path: Path | None = None,
+        receipt_path: Path | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         if projects is not None:
             self._projects = list(projects)
@@ -516,6 +886,50 @@ class ConcurrentScheduler:
         self._managed_stores = list(managed_stores)
         self._managed_lock = managed_lock
 
+        lock_nonce = getattr(managed_lock, "daemon_nonce", None)
+        self.daemon_nonce: str = (
+            daemon_nonce
+            if isinstance(daemon_nonce, str) and daemon_nonce.strip()
+            else (
+                lock_nonce
+                if isinstance(lock_nonce, str) and lock_nonce.strip()
+                else secrets.token_hex(16)
+            )
+        )
+        lock_mode = getattr(managed_lock, "mode", None)
+        self.daemon_mode: str = (
+            daemon_mode.strip().lower()
+            if isinstance(daemon_mode, str) and daemon_mode.strip()
+            else (
+                lock_mode.strip().lower()
+                if isinstance(lock_mode, str) and lock_mode.strip()
+                else ("workspace_daemon" if self._multi_project else "daemon")
+            )
+        )
+        self._state_path: Path | None = state_path
+        self._receipt_path: Path | None = (
+            receipt_path
+            if receipt_path is not None
+            else (state_path.parent / "daemon_receipt.json" if state_path is not None else None)
+        )
+        self._state_dir: Path | None = (
+            state_dir
+            if state_dir is not None
+            else (
+                state_path.parent
+                if state_path is not None
+                else (self._receipt_path.parent if self._receipt_path is not None else None)
+            )
+        )
+        self._started_at: str = utc_now_iso()
+        self._engine_commit: str | None = (
+            resolve_engine_commit() if self._state_path is not None else None
+        )
+        self._heartbeat_written = False
+        self._last_heartbeat_state: str | None = None
+        self._clean_drained = False
+
+        self._drain_requested = False
         self._stop_requested = False
         self._force_stop_requested = False
         self._external_stop_provided = stop_event is not None or force_stop_event is not None
@@ -544,6 +958,14 @@ class ConcurrentScheduler:
         """Return copies of all `RunRecord` results produced during the latest run."""
         return list(self._completed_runs)
 
+    @property
+    def draining(self) -> bool:
+        """Return True once non-cancelling graceful drain has been requested."""
+        return self._drain_requested
+
+    def _is_drain_requested(self) -> bool:
+        return self._drain_requested
+
     def _is_stop_requested(self) -> bool:
         return self._stop_requested or self._stop_event.is_set()
 
@@ -557,6 +979,13 @@ class ConcurrentScheduler:
         if self._force_stop_requested and not self._force_stop_event.is_set():
             self._force_stop_event.set()
 
+    def request_drain(self) -> None:
+        """Signal non-cancelling graceful drain using async-signal-safe primitives only."""
+        self._drain_requested = True
+        pipe = self._wakeup_pipe
+        if pipe is not None:
+            pipe.notify_from_signal()
+
     def request_stop(self, force: bool = False) -> None:
         """Signal graceful (or forced) shutdown using async-signal-safe primitives only."""
         self._stop_requested = True
@@ -565,6 +994,82 @@ class ConcurrentScheduler:
         pipe = self._wakeup_pipe
         if pipe is not None:
             pipe.notify_from_signal()
+
+    def _format_in_flight_specs(self) -> list[str]:
+        specs: set[str] = set()
+        for entry in self._in_flight.values():
+            if self._multi_project:
+                specs.add(f"{entry.project.project_id}:{entry.spec.id}")
+            else:
+                specs.add(entry.spec.id)
+        return sorted(specs)
+
+    def _build_heartbeat_payload(
+        self, state: Literal["starting", "running", "draining"]
+    ) -> dict[str, Any]:
+        in_flight_specs = self._format_in_flight_specs()
+        projects = sorted({proj.project_id for proj in self._projects})
+        return {
+            "pid": os.getpid(),
+            "daemon_nonce": self.daemon_nonce,
+            "mode": self.daemon_mode,
+            "state": state,
+            "engine_version": __version__,
+            "engine_commit": self._engine_commit,
+            "started_at": self._started_at,
+            "updated_at": utc_now_iso(),
+            "in_flight_count": len(self._in_flight),
+            "in_flight_specs": in_flight_specs,
+            "projects": projects,
+        }
+
+    def _write_heartbeat(
+        self,
+        state: Literal["starting", "running", "draining"] | None = None,
+        *,
+        strict: bool = False,
+    ) -> None:
+        if self._state_path is None:
+            return
+        resolved_state: Literal["starting", "running", "draining"] = (
+            state
+            if state is not None
+            else ("draining" if self._is_drain_requested() else "running")
+        )
+        payload = self._build_heartbeat_payload(resolved_state)
+        try:
+            atomic_write_json_checked(self._state_path, payload, state_dir=self._state_dir)
+            self._heartbeat_written = True
+            self._last_heartbeat_state = resolved_state
+        except Exception as exc:
+            if strict:
+                raise
+            self._report_error(f"Failed updating daemon heartbeat {self._state_path}: {exc}")
+
+    def _remove_heartbeat(self) -> None:
+        if self._state_path is None or not self._heartbeat_written:
+            return
+        try:
+            safe_target = _validate_state_file_target(self._state_path, state_dir=self._state_dir)
+            safe_target.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._heartbeat_written = False
+            self._last_heartbeat_state = None
+
+    def _write_drain_receipt(self) -> None:
+        if self._receipt_path is None:
+            return
+        receipt = {
+            "daemon_nonce": self.daemon_nonce,
+            "pid": os.getpid(),
+            "mode": self.daemon_mode,
+            "exit_reason": "drained",
+            "interrupted_in_flight": 0,
+            "finished_at": utc_now_iso(),
+        }
+        atomic_write_json_checked(self._receipt_path, receipt, state_dir=self._state_dir)
 
     def _shutdown_grace_sec(self) -> float:
         if not self._projects:
@@ -622,6 +1127,7 @@ class ConcurrentScheduler:
             raise ValueError(f"Duplicate project {project.project_id}")
         self._projects.append(project)
         self._managed_stores.append(project.engine.store)
+        self._write_heartbeat()
 
     def _maybe_fetch(self) -> None:
         if self._fetch_fn is None:
@@ -693,6 +1199,7 @@ class ConcurrentScheduler:
     def _renew_in_flight_leases(self) -> None:
         now = time.monotonic()
         owner_pid = os.getpid()
+        renewed_any = False
         for entry in list(self._in_flight.values()):
             if entry.future.done():
                 continue
@@ -707,6 +1214,9 @@ class ConcurrentScheduler:
                 if renewed is not None:
                     entry.run = renewed
             entry.last_lease_renew_monotonic = now
+            renewed_any = True
+        if renewed_any:
+            self._write_heartbeat()
 
     def _run_worker(
         self,
@@ -921,6 +1431,8 @@ class ConcurrentScheduler:
                 )
             if finished is not None:
                 self._record_completed_run(entry.project, finished)
+        if completed_keys:
+            self._write_heartbeat()
         return len(completed_keys)
 
     def _dedupe_tuple(
@@ -947,6 +1459,75 @@ class ConcurrentScheduler:
             self._intents_applied += 1
             self._remember_dedupe(project.project_id, intent)
 
+    def _handle_drain_intent(self, proj: ScheduledProject, intent: ControlIntent) -> None:
+        """Validate strict daemon identity and apply or fail a `ControlIntentKind.DRAIN`."""
+        payload = intent.payload
+        if intent.spec_id != DAEMON_CONTROL_SPEC_ID:
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale/invalid drain intent: spec_id {intent.spec_id!r} "
+                f"(expected {DAEMON_CONTROL_SPEC_ID!r}).",
+            )
+            return
+
+        target_pid = payload.get("target_pid")
+        current_pid = os.getpid()
+        if (
+            not isinstance(target_pid, int)
+            or isinstance(target_pid, bool)
+            or target_pid != current_pid
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale drain intent: target_pid {target_pid!r} does not match "
+                f"active daemon pid {current_pid}.",
+            )
+            return
+
+        target_nonce = payload.get("daemon_nonce")
+        if (
+            not isinstance(target_nonce, str)
+            or not target_nonce.strip()
+            or not secrets.compare_digest(target_nonce.strip(), self.daemon_nonce)
+        ):
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale drain intent: daemon_nonce {target_nonce!r} does not match "
+                "active daemon instance.",
+            )
+            return
+
+        target_mode = payload.get("target_mode")
+        normalized_target_mode = target_mode.strip().lower() if isinstance(target_mode, str) else ""
+        if not normalized_target_mode or normalized_target_mode != self.daemon_mode.lower():
+            self._fail_intent(
+                proj,
+                intent,
+                f"Stale/mismatched drain intent: target_mode {target_mode!r} does not match "
+                f"active daemon mode {self.daemon_mode!r}.",
+            )
+            return
+
+        self._apply_intent_done(proj, intent)
+        was_draining = self._drain_requested
+        self.request_drain()
+        self._write_heartbeat(state="draining")
+        if not was_draining:
+            with contextlib.suppress(Exception):
+                proj.engine.store.append_event(
+                    "daemon.draining",
+                    f"Graceful drain requested for {self.daemon_mode} (pid={current_pid}).",
+                    payload={
+                        "pid": current_pid,
+                        "daemon_nonce": self.daemon_nonce,
+                        "mode": self.daemon_mode,
+                        "intent_id": intent.id,
+                    },
+                )
+
     def _drain_control_intents(
         self,
         executor: ThreadPoolExecutor,
@@ -955,6 +1536,10 @@ class ConcurrentScheduler:
         """Drain FIFO `control_intents` per project with expiry/CAS/dedupe/gate validation."""
         dispatched = 0
         now_dt = datetime.now(UTC)
+
+        # Fetch pending intents per project once, processing DRAIN intents before admission intents
+        # so a pending DRAIN immediately halts new RETRY/APPROVE_PR work in the same cycle.
+        pending_by_project: list[tuple[ScheduledProject, list[ControlIntent]]] = []
         for proj in self._projects:
             try:
                 pending = proj.engine.store.list_pending_intents()
@@ -964,9 +1549,64 @@ class ConcurrentScheduler:
                     project=proj,
                 )
                 continue
+            pending_by_project.append((proj, pending))
 
+        # Pass 1: Process DRAIN intents (after project_id and expires_at checks, before get_spec).
+        for proj, pending in pending_by_project:
             for intent in pending:
+                if intent.kind != ControlIntentKind.DRAIN:
+                    continue
                 try:
+                    payload = intent.payload
+                    payload_proj = payload.get("project_id")
+                    if (
+                        isinstance(payload_proj, str)
+                        and payload_proj.strip()
+                        and payload_proj.strip() != proj.project_id
+                    ):
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Intent project_id {payload_proj!r} "
+                            f"does not match {proj.project_id!r}.",
+                        )
+                        continue
+
+                    raw_expires = payload.get("expires_at")
+                    if raw_expires is not None:
+                        exp_dt = parse_iso_utc(str(raw_expires))
+                        if exp_dt is None or exp_dt <= now_dt:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Intent {intent.id} expired at {raw_expires!r}.",
+                            )
+                            continue
+
+                    self._handle_drain_intent(proj, intent)
+                except Exception as exc:
+                    self._report_error(
+                        f"Failed processing intent {intent.id}: {exc}",
+                        project=proj,
+                        spec_id=intent.spec_id,
+                    )
+                    with contextlib.suppress(Exception):
+                        self._fail_intent(proj, intent, str(exc))
+
+        # Pass 2: Process non-DRAIN intents in FIFO order per project.
+        for proj, pending in pending_by_project:
+            for intent in pending:
+                if intent.kind == ControlIntentKind.DRAIN:
+                    continue
+                try:
+                    # While draining, defer new RETRY and APPROVE_PR submissions so only
+                    # already-in-flight workers execute to completion.
+                    if self._is_drain_requested() and intent.kind in {
+                        ControlIntentKind.RETRY,
+                        ControlIntentKind.APPROVE_PR,
+                    }:
+                        continue
+
                     # Skip intents already being processed asynchronously
                     intent_key = (proj.project_id, intent.id)
                     if any(
@@ -1020,6 +1660,14 @@ class ConcurrentScheduler:
 
                     latest = proj.engine.store.get_latest_run_for_spec(spec.id)
                     in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
+
+                    # During drain, only process ABORT intents targeting in-flight specs.
+                    if (
+                        self._is_drain_requested()
+                        and intent.kind == ControlIntentKind.ABORT
+                        and in_flight_entry is None
+                    ):
+                        continue
 
                     # Factual convergence for already-applied duplicate dedupe keys
                     if is_seen_dup:
@@ -1237,6 +1885,7 @@ class ConcurrentScheduler:
                         )
                         fut.add_done_callback(notify_done)
                         dispatched += 1
+                        self._write_heartbeat()
                 except Exception as exc:
                     self._report_error(
                         f"Failed processing intent {intent.id}: {exc}",
@@ -1257,7 +1906,7 @@ class ConcurrentScheduler:
         """Sleep up to `max_timeout`, waking promptly for external stop_event or lease renewal."""
         deadline = time.monotonic() + max(0.0, max_timeout)
         slice_cap = 0.05 if (self._external_stop_provided or self._in_flight) else 0.25
-        while not self._is_stop_requested():
+        while not self._is_stop_requested() and not self._is_drain_requested():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -1273,19 +1922,28 @@ class ConcurrentScheduler:
         wakeup_pipe: _WakeupPipe,
         *,
         natural_max_cycles: bool,
-    ) -> int:
-        """Strict teardown: stop/wait -> killpg on force/grace expiry -> join -> reap."""
+    ) -> tuple[int, bool]:
+        """Strict teardown: drain/wait -> killpg on force/grace expiry -> join -> reap."""
         interrupted = 0
+        clean_drained = False
         pending_exc: BaseException | None = None
         try:
             self._reap_completed()
+            if self._is_drain_requested():
+                self._write_heartbeat(state="draining")
 
-            if natural_max_cycles and self._in_flight and not self._is_stop_requested():
-                # Clean 1-cycle / max_cycles exit: let workers finish naturally while renewing
-                # leases and draining any abort intents, unless a stop signal arrives.
+            if (
+                (natural_max_cycles or self._is_drain_requested())
+                and self._in_flight
+                and not self._is_stop_requested()
+            ):
+                # Clean drain or max_cycles exit: let already-in-flight workers finish naturally
+                # while renewing leases and draining ABORT intents, unless SIGTERM/SIGINT arrives.
                 while self._in_flight and not self._is_stop_requested():
                     wakeup_pipe.drain()
                     self._reap_completed()
+                    if self._is_drain_requested() and self._last_heartbeat_state != "draining":
+                        self._write_heartbeat(state="draining")
                     if not self._in_flight or self._is_stop_requested():
                         break
                     self._renew_in_flight_leases()
@@ -1294,6 +1952,14 @@ class ConcurrentScheduler:
                         lambda _fut: wakeup_pipe.notify_from_thread(),
                     )
                     wakeup_pipe.wait(timeout=0.05)
+
+            self._reap_completed()
+            clean_drained = (
+                self._is_drain_requested()
+                and not self._is_stop_requested()
+                and not self._is_force_stop_requested()
+                and len(self._in_flight) == 0
+            )
 
             # Signal graceful stop so no new rounds/continuations start
             self._stop_requested = True
@@ -1326,6 +1992,7 @@ class ConcurrentScheduler:
             if interrupted > 0 or pending_exc is not None:
                 # Force-terminate active child process groups via worker_stop.immediate -> killpg
                 self._force_stop_requested = True
+                clean_drained = False
             self._sync_stop_events()
 
             # ALWAYS join ALL worker threads before closing pipe, SQLite stores, or releasing locks!
@@ -1338,6 +2005,7 @@ class ConcurrentScheduler:
                         pending_exc = kb_exc
                     self._stop_requested = True
                     self._force_stop_requested = True
+                    clean_drained = False
                     self._sync_stop_events()
 
             while self._in_flight:
@@ -1347,10 +2015,11 @@ class ConcurrentScheduler:
                 except BaseException as reap_exc:
                     if pending_exc is None:
                         pending_exc = reap_exc
+                    clean_drained = False
 
         if pending_exc is not None:
             raise pending_exc
-        return interrupted
+        return interrupted, (clean_drained and interrupted == 0)
 
     def _dispatch_round_robin(
         self,
@@ -1361,6 +2030,8 @@ class ConcurrentScheduler:
         remaining_budget: int | None = None,
     ) -> int:
         """Dispatch ready Specs in fair round-robin honoring global and project caps."""
+        if self._is_stop_requested() or self._is_drain_requested():
+            return 0
         dispatched = 0
         live_by_project, total_live = self._count_live_slots_by_project()
         free_global = max(0, self.global_max_concurrent_runs - total_live)
@@ -1371,9 +2042,11 @@ class ConcurrentScheduler:
 
         exhausted_projects: set[str] = set()
         while free_global > 0 and len(exhausted_projects) < len(ordered_projects):
+            if self._is_stop_requested() or self._is_drain_requested():
+                break
             dispatched_this_pass = 0
             for proj in ordered_projects:
-                if free_global <= 0 or self._is_stop_requested():
+                if free_global <= 0 or self._is_stop_requested() or self._is_drain_requested():
                     break
                 if proj.project_id in exhausted_projects:
                     continue
@@ -1425,7 +2098,11 @@ class ConcurrentScheduler:
                     envelopes = proj.engine._read_handoff_envelopes(pull_first=False)
                     claimed_any = False
                     for candidate in selected:
-                        if free_global <= 0 or self._is_stop_requested():
+                        if (
+                            free_global <= 0
+                            or self._is_stop_requested()
+                            or self._is_drain_requested()
+                        ):
                             break
                         if candidate.id in in_flight_spec_ids:
                             continue
@@ -1457,6 +2134,7 @@ class ConcurrentScheduler:
                             kind="spec",
                         )
                         fut.add_done_callback(notify_done)
+                        self._write_heartbeat()
                         in_flight_spec_ids.add(candidate.id)
                         live_by_project[proj.project_id] = (
                             live_by_project.get(proj.project_id, 0) + 1
@@ -1498,6 +2176,23 @@ class ConcurrentScheduler:
         self._last_deferred = {}
         self._last_fetch_monotonic = None
         self._pending_aborts = {}
+        self._clean_drained = False
+
+        # Validate state/receipt targets upfront (reject symlinks / parent traversal) and emit
+        # initial heartbeat before entering the scheduling loop. Release managed resources on error.
+        try:
+            if self._receipt_path is not None:
+                _validate_state_file_target(self._receipt_path, state_dir=self._state_dir)
+            self._write_heartbeat(state="starting", strict=True)
+        except BaseException:
+            self._remove_heartbeat()
+            for store in self._managed_stores:
+                with contextlib.suppress(Exception):
+                    store.close()
+            if self._managed_lock is not None:
+                with contextlib.suppress(Exception):
+                    self._managed_lock.release()
+            raise
 
         # Reserve +1 worker thread for async approve_pr control intents so MergeQueue.land()
         # never starves behind full spec slots or stalls sibling lease renewals.
@@ -1511,19 +2206,26 @@ class ConcurrentScheduler:
         cycles = 0
         total_spec_dispatches = 0
         interrupted = 0
+        clean_drained = False
         natural_max_cycles = False
+        had_exception = False
 
         def _notify_worker_done(_fut: Future[RunRecord | None]) -> None:
             wakeup_pipe.notify_from_thread()
 
         try:
-            while not self._is_stop_requested():
+            self._write_heartbeat(
+                state="draining" if self._is_drain_requested() else "running",
+                strict=True,
+            )
+            while not self._is_stop_requested() and not self._is_drain_requested():
                 wakeup_pipe.drain()
-                if self._is_stop_requested():
+                if self._is_stop_requested() or self._is_drain_requested():
                     break
 
                 self._reap_completed()
                 self._renew_in_flight_leases()
+                self._write_heartbeat()
                 if (
                     drain
                     and not self._in_flight
@@ -1538,46 +2240,50 @@ class ConcurrentScheduler:
                 ordered_projects = self._ordered_projects_for_cycle(cycles)
 
                 try:
-                    self._maybe_fetch()
+                    if not self._is_drain_requested():
+                        self._maybe_fetch()
                     dispatched_count += self._drain_control_intents(executor, _notify_worker_done)
 
-                    for proj in ordered_projects:
-                        if self._is_stop_requested():
-                            break
-                        effective_role = _normalize_worker_role(
-                            proj.worker_role if proj.worker_role is not None else self._worker_role,
-                            proj.engine.config.worker_role,
-                        )
-                        effective_owner = (
-                            proj.owner_filter
-                            if proj.owner_filter is not None
-                            else self._owner_filter
-                        )
-                        exclude_ids = {
-                            entry.spec.id
-                            for entry in self._in_flight.values()
-                            if entry.project.project_id == proj.project_id
-                        }
-                        try:
-                            proj_approved = proj.engine.poll_approved_prs(
-                                spec_id=proj.spec_id,
-                                exclude_spec_ids=exclude_ids,
-                                worker_role=effective_role,
-                                owner_filter=effective_owner,
+                    if not self._is_stop_requested() and not self._is_drain_requested():
+                        for proj in ordered_projects:
+                            if self._is_stop_requested() or self._is_drain_requested():
+                                break
+                            effective_role = _normalize_worker_role(
+                                proj.worker_role
+                                if proj.worker_role is not None
+                                else self._worker_role,
+                                proj.engine.config.worker_role,
                             )
-                        except Exception as exc:
-                            if drain and not self._multi_project:
-                                raise
-                            self._report_error(
-                                f"Daemon poll_approved_prs error ({proj.project_id}): {exc}",
-                                project=proj,
+                            effective_owner = (
+                                proj.owner_filter
+                                if proj.owner_filter is not None
+                                else self._owner_filter
                             )
-                            continue
-                        for run in proj_approved:
-                            approved_runs.append(run)
-                            self._record_completed_run(proj, run)
+                            exclude_ids = {
+                                entry.spec.id
+                                for entry in self._in_flight.values()
+                                if entry.project.project_id == proj.project_id
+                            }
+                            try:
+                                proj_approved = proj.engine.poll_approved_prs(
+                                    spec_id=proj.spec_id,
+                                    exclude_spec_ids=exclude_ids,
+                                    worker_role=effective_role,
+                                    owner_filter=effective_owner,
+                                )
+                            except Exception as exc:
+                                if drain and not self._multi_project:
+                                    raise
+                                self._report_error(
+                                    f"Daemon poll_approved_prs error ({proj.project_id}): {exc}",
+                                    project=proj,
+                                )
+                                continue
+                            for run in proj_approved:
+                                approved_runs.append(run)
+                                self._record_completed_run(proj, run)
 
-                    if not self._is_stop_requested():
+                    if not self._is_stop_requested() and not self._is_drain_requested():
                         remaining_budget = (
                             max(0, max_dispatches - total_spec_dispatches)
                             if max_dispatches is not None
@@ -1600,30 +2306,41 @@ class ConcurrentScheduler:
                 if max_cycles is not None and cycles >= max_cycles:
                     natural_max_cycles = wait_in_flight_on_max_cycles
                     break
-                if self._is_stop_requested():
+                if self._is_stop_requested() or self._is_drain_requested():
                     break
                 if drain and not self._in_flight and dispatched_count == 0:
                     break
 
+                self._write_heartbeat()
                 self._wait_step(wakeup_pipe, self.interval)
+        except BaseException:
+            had_exception = True
+            raise
         finally:
             try:
-                interrupted = self._drain_teardown(
+                interrupted, clean_drained = self._drain_teardown(
                     executor,
                     wakeup_pipe,
                     natural_max_cycles=natural_max_cycles,
                 )
             finally:
-                self._wakeup_pipe = None
-                wakeup_pipe.close()
-                self._sync_stop_events()
-                # Strict teardown: workers joined -> pipe closed -> stores closed -> lock released
-                for store in self._managed_stores:
-                    with contextlib.suppress(Exception):
-                        store.close()
-                if self._managed_lock is not None:
-                    with contextlib.suppress(Exception):
-                        self._managed_lock.release()
+                try:
+                    self._wakeup_pipe = None
+                    wakeup_pipe.close()
+                    self._sync_stop_events()
+                    # Strict teardown: workers joined -> pipe closed -> stores closed ->
+                    # state removed & drain receipt written -> lock released
+                    for store in self._managed_stores:
+                        with contextlib.suppress(Exception):
+                            store.close()
+                    self._remove_heartbeat()
+                    if clean_drained and not had_exception and interrupted == 0:
+                        self._clean_drained = True
+                        self._write_drain_receipt()
+                finally:
+                    if self._managed_lock is not None:
+                        with contextlib.suppress(Exception):
+                            self._managed_lock.release()
 
         return SchedulerSummary(
             cycles=cycles,
@@ -1632,4 +2349,6 @@ class ConcurrentScheduler:
             intents_applied=self._intents_applied,
             intents_failed=self._intents_failed,
             project_errors=dict(self._project_errors),
+            drained=self._clean_drained,
+            daemon_nonce=self.daemon_nonce,
         )
