@@ -1032,3 +1032,60 @@ def test_backup_runtime_db_wal_safe_and_all_guards(
                 backup_runtime_db(db_path, hardlink_dest, overwrite=True)
         finally:
             hardlink_dest.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="SIGUSR1 unavailable on host OS")
+def test_single_project_daemon_keeps_sigusr1_installed_across_entire_lock_lifetime(
+    monkeypatch: pytest.MonkeyPatch,
+    temp_repo: Path,
+) -> None:
+    """SIGUSR1 handler must wrap ProcessFileLock acquire & release so no SIG_DFL race exists."""
+    sigusr1 = signal.SIGUSR1
+    prev_handler = signal.getsignal(sigusr1)
+    handler_at_acquire: list[Any] = []
+    handler_at_release: list[Any] = []
+
+    orig_acquire = ProcessFileLock.acquire
+    orig_release = ProcessFileLock.release
+
+    def _spied_acquire(self: ProcessFileLock) -> ProcessFileLock:
+        lock = orig_acquire(self)
+        if self.mode == "daemon":
+            handler_at_acquire.append(signal.getsignal(sigusr1))
+            # Simulate a concurrent `run drain` signaling SIGUSR1 immediately after lock acquisition
+            os.kill(os.getpid(), sigusr1)
+        return lock
+
+    def _spied_release(self: ProcessFileLock) -> None:
+        if self.mode == "daemon":
+            handler_at_release.append(signal.getsignal(sigusr1))
+        orig_release(self)
+
+    monkeypatch.setattr(ProcessFileLock, "acquire", _spied_acquire)
+    monkeypatch.setattr(ProcessFileLock, "release", _spied_release)
+
+    result = cli_runner.invoke(
+        app,
+        ["run", "daemon", "--path", str(temp_repo), "--interval", "0.2", "--json"],
+    )
+    assert result.exit_code == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["drained"] is True
+    assert payload["interrupted_in_flight"] == 0
+
+    # Both acquire and release observed the installed custom handler (not SIG_DFL / prev_handler)
+    assert len(handler_at_acquire) == 1
+    assert len(handler_at_release) == 1
+    assert callable(handler_at_acquire[0])
+    assert handler_at_acquire[0] is handler_at_release[0]
+    assert handler_at_acquire[0] is not signal.SIG_DFL
+    # And the previous handler was restored cleanly after lock release
+    assert signal.getsignal(sigusr1) == prev_handler
+
+    # Clean drain receipt was written before lock release
+    state_dir = state_dir_path(temp_repo)
+    receipt = json.loads((state_dir / "daemon_receipt.json").read_text(encoding="utf-8"))
+    assert receipt["daemon_nonce"] == payload["daemon_nonce"]
+    assert receipt["exit_reason"] == "drained"
+    assert receipt["interrupted_in_flight"] == 0

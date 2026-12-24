@@ -2627,6 +2627,14 @@ def cmd_run_daemon(
     token_provider = build_github_token_provider(cfg)
     summary = SchedulerSummary()
 
+    is_main = threading.current_thread() is threading.main_thread()
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
+    prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
+    prev_sigusr1 = (
+        signal.signal(sigusr1, _handle_drain) if (is_main and sigusr1 is not None) else None
+    )
+
     try:
         with ProcessFileLock(
             lock_path,
@@ -2658,124 +2666,114 @@ def cmd_run_daemon(
                 else:
                     console.print(f"[dim]{rich_escape(skip_msg)}[/dim]")
                 return
-            is_main = threading.current_thread() is threading.main_thread()
-            sigusr1 = getattr(signal, "SIGUSR1", None)
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
-            prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
-            prev_sigusr1 = (
-                signal.signal(sigusr1, _handle_drain) if (is_main and sigusr1 is not None) else None
-            )
-            try:
-                with RuntimeStore(ctx.runtime_db) as store:
-                    engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                    repo_manager = RepoManager(
-                        token_provider=token_provider,
-                        host_auth=cfg.host_auth,
-                        repo_locks=engine.repo_locks,
-                    )
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                repo_manager = RepoManager(
+                    token_provider=token_provider,
+                    host_auth=cfg.host_auth,
+                    repo_locks=engine.repo_locks,
+                )
 
-                    def _on_run_complete(run: RunRecord) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"Run [bold]{rich_escape(run.id)}[/bold] "
-                                    f"({rich_escape(run.spec_id)}) -> "
-                                    f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
-                                )
-                                sys.stdout.flush()
-
-                    def _on_error(err_msg: str) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                err_console.print(
-                                    f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]"
-                                )
-                                sys.stderr.flush()
-
-                    def _on_draining(in_flight_count: int, grace_sec: float) -> None:
-                        if not json_mode and stop_requested:
-                            with console_lock:
-                                console.print(
-                                    f"[yellow]Graceful shutdown:[/yellow] waiting up to "
-                                    f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
-                                    "(send SIGINT/SIGTERM again to force stop)."
-                                )
-                                sys.stdout.flush()
-
+                def _on_run_complete(run: RunRecord) -> None:
                     if not json_mode:
-                        owner_note = (
-                            f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
-                        )
                         with console_lock:
                             console.print(
-                                f"[green]Daemon started[/green] "
-                                f"(project={rich_escape(cfg.project_name)}, "
-                                f"role={resolved_role.value}{owner_note}, "
-                                f"concurrency={cfg.max_concurrent_runs}, "
-                                f"runner={cfg.runner.value}, host={cfg.host.value}, "
-                                f"interval={interval}s)"
+                                f"Run [bold]{rich_escape(run.id)}[/bold] "
+                                f"({rich_escape(run.spec_id)}) -> "
+                                f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
                             )
                             sys.stdout.flush()
 
-                    try:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                        recovered = engine.reconcile_interrupted_runs()
-                        if recovered and not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
-                                )
-                                sys.stdout.flush()
-                    except Exception as exc:
-                        err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
-                        _on_error(err_msg)
-                        store.append_event("daemon.error", err_msg)
+                def _on_error(err_msg: str) -> None:
+                    if not json_mode:
+                        with console_lock:
+                            err_console.print(
+                                f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]"
+                            )
+                            sys.stderr.flush()
 
-                    def _fetch_remotes() -> None:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                            engine._fetch_target_origin()
+                def _on_draining(in_flight_count: int, grace_sec: float) -> None:
+                    if not json_mode and stop_requested:
+                        with console_lock:
+                            console.print(
+                                f"[yellow]Graceful shutdown:[/yellow] waiting up to "
+                                f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
+                                "(send SIGINT/SIGTERM again to force stop)."
+                            )
+                            sys.stdout.flush()
 
-                    fetch_cb = (
-                        _fetch_remotes
-                        if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
-                        else None
-                    )
-                    scheduler = ConcurrentScheduler(
-                        engine,
-                        interval=interval,
-                        fetch_fn=fetch_cb,
-                        worker_role=resolved_role,
-                        owner_filter=resolved_owner,
-                        on_run_complete=_on_run_complete,
-                        on_error=_on_error,
-                        on_draining=_on_draining,
-                        daemon_nonce=daemon_nonce,
-                        daemon_mode="daemon",
-                        state_path=ctx.state_dir / "daemon_state.json",
-                        receipt_path=ctx.state_dir / "daemon_receipt.json",
-                        state_dir=ctx.state_dir,
-                    )
-                    scheduler_ref.append(scheduler)
-                    if drain_requested:
-                        scheduler.request_drain()
-                    if stop_requested:
-                        scheduler.request_stop(force=force_stop_requested)
-                    summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
-            finally:
-                if is_main:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-                    signal.signal(signal.SIGINT, prev_sigint)
-                    if sigusr1 is not None:
-                        signal.signal(sigusr1, prev_sigusr1)
+                if not json_mode:
+                    owner_note = f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
+                    with console_lock:
+                        console.print(
+                            f"[green]Daemon started[/green] "
+                            f"(project={rich_escape(cfg.project_name)}, "
+                            f"role={resolved_role.value}{owner_note}, "
+                            f"concurrency={cfg.max_concurrent_runs}, "
+                            f"runner={cfg.runner.value}, host={cfg.host.value}, "
+                            f"interval={interval}s)"
+                        )
+                        sys.stdout.flush()
+
+                try:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                    recovered = engine.reconcile_interrupted_runs()
+                    if recovered and not json_mode:
+                        with console_lock:
+                            console.print(
+                                f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
+                            )
+                            sys.stdout.flush()
+                except Exception as exc:
+                    err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
+                    _on_error(err_msg)
+                    store.append_event("daemon.error", err_msg)
+
+                def _fetch_remotes() -> None:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                        engine._fetch_target_origin()
+
+                fetch_cb = (
+                    _fetch_remotes
+                    if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
+                    else None
+                )
+                scheduler = ConcurrentScheduler(
+                    engine,
+                    interval=interval,
+                    fetch_fn=fetch_cb,
+                    worker_role=resolved_role,
+                    owner_filter=resolved_owner,
+                    on_run_complete=_on_run_complete,
+                    on_error=_on_error,
+                    on_draining=_on_draining,
+                    daemon_nonce=daemon_nonce,
+                    daemon_mode="daemon",
+                    state_path=ctx.state_dir / "daemon_state.json",
+                    receipt_path=ctx.state_dir / "daemon_receipt.json",
+                    state_dir=ctx.state_dir,
+                )
+                scheduler_ref.append(scheduler)
+                if drain_requested:
+                    scheduler.request_drain()
+                if stop_requested:
+                    scheduler.request_stop(force=force_stop_requested)
+                summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
     except OrchestratorLockError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            if sigusr1 is not None:
+                signal.signal(sigusr1, prev_sigusr1)
 
     if json_mode:
         _emit_json(
