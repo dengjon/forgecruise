@@ -2986,3 +2986,38 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     daemon_payload = json.loads(daemon_res.stdout)
     assert daemon_payload["ok"] is False
     assert "[REDACTED]" in daemon_payload["errors"]["alpha"]
+
+
+def test_cli_init_pr_template_is_opt_in_and_non_destructive(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    from forgecruise.scaffold import render_pr_template
+
+    repo_default = git_repo_factory(tmp_path / "repo-default")
+    res_default = cli_runner.invoke(app, ["init", "--path", str(repo_default), "--json"])
+    assert res_default.exit_code == 0
+    default_payload = json.loads(res_default.stdout)
+    assert "pr_template_created" not in default_payload
+    assert not (repo_default / ".github" / "pull_request_template.md").exists()
+
+    repo_opt_in = git_repo_factory(tmp_path / "repo-opt-in")
+    res_create = cli_runner.invoke(
+        app, ["init", "--path", str(repo_opt_in), "--pr-template", "--json"]
+    )
+    assert res_create.exit_code == 0
+    create_payload = json.loads(res_create.stdout)
+    assert create_payload["pr_template_created"] is True
+    tpl_path = repo_opt_in / ".github" / "pull_request_template.md"
+    assert tpl_path.is_file()
+    assert tpl_path.read_text(encoding="utf-8") == render_pr_template()
+
+    # Custom existing template must NEVER be overwritten on subsequent `init --pr-template`
+    custom_text = "## Custom PR Template\nKeep me intact.\n"
+    tpl_path.write_text(custom_text, encoding="utf-8")
+    res_preserve = cli_runner.invoke(
+        app, ["init", "--path", str(repo_opt_in), "--pr-template", "--json"]
+    )
+    assert res_preserve.exit_code == 0
+    preserve_payload = json.loads(res_preserve.stdout)
+    assert preserve_payload["pr_template_created"] is False
+    assert tpl_path.read_text(encoding="utf-8") == custom_text

@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
@@ -27,6 +28,7 @@ from forgecruise.models import (
     compute_spec_sha,
     utc_now_iso,
 )
+from forgecruise.pr_report import PrReportContext, render_promotion_pr_body_structured
 from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
@@ -163,29 +165,19 @@ class PromotionCoordinator:
         )
 
     def render_promotion_pr_body(
-        self, spec: SpecContract, merged_members: list[SpecContract]
+        self,
+        spec: SpecContract,
+        merged_members: list[SpecContract],
+        *,
+        ctx: PrReportContext | None = None,
     ) -> str:
-        header = (
-            f"Consolidated Promotion Pull Request for **{spec.id}**: "
-            f"`{spec.promote_from}` -> `{spec.target_branch}`."
+        return render_promotion_pr_body_structured(
+            spec,
+            merged_members,
+            member_rows=build_promotion_member_rows(self.runtime, merged_members),
+            ctx=ctx,
+            config=self.runtime.config.pr_report,
         )
-        if not merged_members:
-            return (
-                f"{header}\n\n_No merged member Specs recorded; "
-                f"promoting commits directly from `{spec.promote_from}`._"
-            )
-        hdr = f"{header}\n\n### Included Specs ({len(merged_members)})\n\n"
-        lines = [
-            hdr + "| Spec | Title | Owner | Sub-PR | Merge SHA |\n| --- | --- | --- | --- | --- |"
-        ]
-        for member in merged_members:
-            runs = self.runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
-            m_run = runs[0] if runs else self.runtime.store.get_latest_run_for_spec(member.id)
-            sub_pr = f"#{m_run.pr_number}" if m_run and m_run.pr_number is not None else "-"
-            sha = f"`{m_run.merge_sha[:8]}`" if m_run and m_run.merge_sha else "-"
-            title = member.title.replace("|", "\\|")
-            lines.append(f"| `{member.id}` | {title} | {member.owner or '-'} | {sub_pr} | {sha} |")
-        return "\n".join(lines)
 
     def execute_promotion(
         self,
@@ -313,7 +305,6 @@ class PromotionCoordinator:
         unpromoted = self.select_unpromoted_members(spec, all_specs)
         envelope_spec = self.build_promotion_envelope(spec, unpromoted)
         lessons = self.runtime.lesson_provider(envelope_spec)
-        pr_body = self.render_promotion_pr_body(spec, unpromoted)
         audit_base_sha = merge_base_sha
         for p_head in self._prior_promoted_source_heads(source_branch, target_branch, all_specs):
             if (
@@ -381,7 +372,9 @@ class PromotionCoordinator:
             verify_with_trial_merge=(spec.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE),
             allow_autofix=self.runtime.config.promotion_autofix,
             post_review_comments=True,
-            pr_body=pr_body,
+            pr_body_renderer=lambda pr_ctx: self.render_promotion_pr_body(
+                spec, unpromoted, ctx=pr_ctx
+            ),
             review_label="Holistic Promotion Review",
             commit_scope="promotion",
         )

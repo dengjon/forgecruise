@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from forgecruise.config import WorkerRole
+from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
     _matches_owner,
@@ -120,11 +121,33 @@ def run_handoff_worktree(
         raise PathBoundaryViolationError(boundary)
     msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
     head = runtime.sandbox.commit_all(worktree_path, msg)
+    resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
+    diff_text = runtime.sandbox.get_diff(worktree_path, base)
+    local_review_passed = bool(reviewed_head_sha and reviewed_head_sha.strip() == head)
+    handoff_pr_ctx = build_pr_report_context(
+        runtime,
+        spec=spec,
+        branch_name=resolved_branch,
+        base_sha=base,
+        head_sha=head,
+        diff_text=diff_text,
+        changed_files=boundary.changed_files,
+        path_boundary_passed=True,
+        stage="handoff",
+        verify_cmd=runtime.resolve_verify_cmd(spec, stage="dispatch"),
+        verify_mode="worktree",
+        verify_status="pending",
+        remote_ci_status="pending",
+        review_status="dispatch_passed" if local_review_passed else "pending",
+        review_rounds=(dispatch_rounds + 1) if local_review_passed else 0,
+        autofix_rounds=dispatch_rounds,
+        lessons_used_in_coding=lessons_used or [],
+    )
     env, _pr = open_pr_and_build_handoff(
         runtime,
         spec=spec,
         worktree_path=worktree_path,
-        branch_name=branch_name or f"fc/{spec.id}-{spec.slug}",
+        branch_name=resolved_branch,
         head_sha=head,
         coding_ms=coding_ms,
         local_review_ms=local_review_ms,
@@ -137,6 +160,7 @@ def run_handoff_worktree(
         review_profile=review_profile,
         verify_profile=verify_profile,
         publish_state=True,
+        pr_report_ctx=handoff_pr_ctx,
     )
     return env
 

@@ -6,6 +6,7 @@ import threading
 
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._converge_stage import run_converge_stage
+from forgecruise.engine._convergence_ops import build_post_convergence_pr_context
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _excerpt
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
@@ -80,6 +81,25 @@ def run_dispatch_stage(
 
     run = out.run
     head_sha = out.head_sha
+    dispatch_pr_ctx = build_post_convergence_pr_context(
+        runtime,
+        spec=spec,
+        run=run,
+        pr=None,
+        base_sha=out.base_sha,
+        head_sha=head_sha,
+        diff_text=out.diff_text,
+        changed_files=run.changed_files,
+        round_num=out.round_num,
+        stage="dispatch",
+        verify_cmd=d_cmd,
+        verify_mode="worktree",
+        skip_review=False,
+        review_label="Independent Review",
+        check_remote_ci=False,
+        coding_notes=coding_executor.get_coding_notes(run.id),
+        dispatch_only=True,
+    )
     try:
         envelope, pr_info = open_pr_and_build_handoff(
             runtime,
@@ -98,6 +118,7 @@ def run_dispatch_stage(
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
             verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
             publish_state=False,
+            pr_report_ctx=dispatch_pr_ctx,
         )
     except Exception as exc:
         runtime.record_step(

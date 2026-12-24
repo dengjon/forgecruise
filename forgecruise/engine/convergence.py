@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from forgecruise.engine._convergence_ops import (
     check_review_autofix_gate,
     check_verify_autofix_gate,
     execute_verify_and_ci,
+    refresh_pr_body_after_convergence,
     sync_pr_for_round,
 )
 from forgecruise.engine._review_ops import execute_review_step, run_convergent_review
@@ -29,6 +31,7 @@ from forgecruise.models import (
     StepStatus,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.pr_report import PrReportContext
 from forgecruise.review import normalize_finding_fingerprint
 
 __all__ = [
@@ -60,6 +63,7 @@ class ConvergenceConfig:
     skip_initial_local_checks: bool = False
     post_review_comments: bool = True
     pr_body: str | None = None
+    pr_body_renderer: Callable[[PrReportContext], str] | None = None
     review_label: str = "Independent Review"
     commit_scope: str = "converge"
     ci_poll_attempts: int = 3
@@ -185,6 +189,7 @@ class ConvergenceLoop:
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
+            notes = self.coding_executor.get_coding_notes(run.id)
 
             # 3. PR sync when enabled pre-review
             if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
@@ -193,12 +198,13 @@ class ConvergenceLoop:
                     spec=spec,
                     run=run,
                     worktree_path=worktree_path,
+                    base_sha=base_sha,
                     head_sha=head_sha,
                     diff_text=last_diff,
+                    changed_files=boundary.changed_files,
                     round_num=round_num,
-                    pr_body=cfg.pr_body,
-                    force_push=cfg.force_push,
-                    handoff_stage=cfg.handoff_stage,
+                    cfg=cfg,
+                    coding_notes=notes,
                 )
                 if not pr_ok:
                     return _fail(run)
@@ -292,18 +298,12 @@ class ConvergenceLoop:
                 base_sha=base_sha,
                 head_sha=head_sha,
                 last_diff=last_diff,
+                changed_files=boundary.changed_files,
                 round_num=round_num,
                 current_pr=current_pr,
                 skip_local=skip_local,
-                sync_pr=cfg.sync_pr,
-                check_remote_ci=cfg.check_remote_ci,
-                verify_cmd=cfg.verify_cmd,
-                verify_with_trial_merge=cfg.verify_with_trial_merge,
-                pr_body=cfg.pr_body,
-                force_push=cfg.force_push,
-                handoff_stage=cfg.handoff_stage,
-                ci_poll_attempts=cfg.ci_poll_attempts,
-                ci_poll_sleep_sec=cfg.ci_poll_sleep_sec,
+                cfg=cfg,
+                coding_notes=notes,
                 stop_event=stop_event,
             )
             current_pr = refreshed_pr
@@ -324,7 +324,7 @@ class ConvergenceLoop:
                 self.runtime.store.record_verification(
                     run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
                 )
-                return ConvergenceOutcome(
+                outcome = ConvergenceOutcome(
                     run,
                     True,
                     head_sha,
@@ -334,6 +334,10 @@ class ConvergenceLoop:
                     diff_text=last_diff,
                     reviewed_head_sha=head_sha,
                 )
+                refresh_pr_body_after_convergence(
+                    self.runtime, spec, outcome, boundary.changed_files, cfg, notes
+                )
+                return outcome
 
             # Verify / Remote CI failed -> stagnation, budget & Auto-Fix
             paused_verify, last_verify_fp = check_verify_autofix_gate(

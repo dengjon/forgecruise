@@ -217,11 +217,97 @@ def write_workspace_starter_docs(ws_root: Path, ws_cfg: WorkspaceConfig) -> list
     return created
 
 
+def render_pr_template() -> str:
+    """Render the canonical 8-section `.github/pull_request_template.md` template."""
+    lines = [
+        "## Summary (ELI5)",
+        "",
+        "<!-- 1-2 plain-language sentences explaining what changes for users or operators. "
+        "No jargon. -->",
+        "",
+        "## Problem & Why",
+        "",
+        "<!-- What goes wrong or what capability is missing, and why this design is better "
+        "than alternatives considered? -->",
+        "",
+        "## What Changed",
+        "",
+        "<!-- Concise bullets covering user/operator behavior before vs after and the core "
+        "mechanism changed. -->",
+        "-",
+        "",
+        "## Visual Proof",
+        "",
+        "<!-- Required for UI / web console changes: attach Before / After screenshots or "
+        "recordings using demo/fixture data ONLY (never real user data, paths, accounts, "
+        "or tokens). -->",
+        "<!-- If there is no visual or interaction change, write `N/A` and briefly say why. -->",
+        "",
+        "N/A —",
+        "",
+        "## Verification & Testing",
+        "",
+        "<!-- Exact commands/checks run and results. Explicitly state what was NOT tested "
+        "(e.g., live GitHub App, remote host, real LLM, other OS). -->",
+        "",
+        "- [ ] Verification commands pass (`ruff check .`, `ruff format --check .`, "
+        "`mypy forgecruise`, `pytest -q`, and web build/tests when `web/` or API schemas changed)",
+        "- [ ] Added/updated tests fail without this change "
+        "(or explained below why no test was added)",
+        "- [ ] Unverified scope explicitly listed below",
+        "",
+        "## Performance",
+        "",
+        "<!-- Required. Does this change make anything run more often, do more work, "
+        "or use more memory/subprocesses?",
+        "Consider hot paths: scheduler tick, SQLite queries, git subprocesses, SSE fan-out, "
+        "diff/review prompt budgets.",
+        "If negligible, complete the sentence below with a concrete reason "
+        "(bare `None` or `N/A` fails CI). -->",
+        "",
+        "None, because",
+        "",
+        "## Risk & Rollback",
+        "",
+        "<!-- What could break, for whom, and what crosses a boundary "
+        "(SQLite schema, `fc/state`, OpenAPI schema, config compatibility, cross-host)?",
+        "State how to roll back (plain `git revert`, or what a revert will NOT undo). -->",
+        "",
+        "**Level:** <!-- Low | Medium | High -->",
+        "",
+        "- **Blast radius:**",
+        "- **Rollback:**",
+        "",
+        "## Review & Checklist",
+        "",
+        "<!-- Optional concise self-review or agent review summary covering architectural "
+        "invariants, security/sandbox hygiene, and compatibility. -->",
+        "",
+        "- [ ] Small, focused diff respecting path boundaries and Core Architectural Invariants",
+        "- [ ] Epistemic Reviewer Isolation preserved "
+        "(zero Lessons or coding self-notes passed to Independent Review)",
+        "- [ ] No secrets, workstation paths, or instance-specific "
+        "`.forgecruise/config.yaml` / `specs/` committed",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write_pr_template(root: Path) -> bool:
+    """Create `.github/pull_request_template.md` when absent; never overwrite an existing file."""
+    target = root.expanduser().resolve() / ".github" / "pull_request_template.md"
+    if target.exists() or target.is_symlink():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_pr_template(), encoding="utf-8")
+    return True
+
+
 def init_single_repo(
     root: Path,
     *,
     project_name: str | None = None,
     default_branch: str = "main",
+    pr_template: bool = False,
 ) -> dict[str, Any]:
     """Initialize standalone single-repo `.forgecruise/config.yaml`, `specs/`, and runtime DB."""
     resolved = root.expanduser().resolve()
@@ -250,7 +336,7 @@ def init_single_repo(
     with RuntimeStore(runtime_db_path(resolved)) as store:
         store.sync_specs(spec_store.list_specs())
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "repo_root": str(resolved),
         "config_path": str(cfg_file),
@@ -258,6 +344,11 @@ def init_single_repo(
         "project_name": cfg.project_name,
         "default_branch": cfg.default_branch,
     }
+    if pr_template:
+        created = write_pr_template(resolved)
+        result["pr_template_path"] = str(resolved / ".github" / "pull_request_template.md")
+        result["pr_template_created"] = created
+    return result
 
 
 def init_workspace(

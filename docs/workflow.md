@@ -84,6 +84,14 @@ Describe the problem and intended engineering outcome concisely.
    - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles (unsandboxed host PoC execution is intentionally excluded so review never runs untrusted agent-authored code on the host).
 6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
 
+## Structured PR Reports & Description CI Validator
+
+ForgeCruise uses the same evidence-first 8-section Pull Request format across human contributions and autonomous PRs:
+
+- **Repository Template & Fast CI Validator**: `.github/pull_request_template.md` defines the canonical 8-section structure (`Summary (ELI5)`, `Problem & Why`, `What Changed`, `Visual Proof`, `Verification & Testing`, `Performance`, `Risk & Rollback`, `Review & Checklist`). `.github/workflows/pr-description.yml` runs `python3 forgecruise/pr_report.py --check` via sparse checkout with zero package installation, rejecting missing, empty, or placeholder answers (`N/A`, `None`, `TODO`, unfinished `None, because`) in required sections while ignoring fenced code blocks and HTML comments. Target repositories can opt in via `forgecruise init --pr-template` (non-destructive; never overwrites an existing template).
+- **Control-Plane Authority & Honest Two-Phase PR Lifecycle**: Under default `pr_report.format: structured`, pre-review PR sync renders honest `Pending` verification/review status grounded in Spec contracts, Git diff stats, and path-boundary audits. Right after Review + Verify pass, ForgeCruise refreshes the open PR body with final passed evidence (`force_push=False`, without re-pushing or re-triggering CI) and emits zero legacy `<!-- forgecruise:... -->` HTML metadata comments (`fc/state` remains single source of truth).
+- **Optional Non-Authoritative Coding Notes**: Coding runs may emit a fenced `forgecruise-pr-notes` JSON block in stdout (never written to the worktree) to enrich narrative prose only. Changed file counts, path-boundary audits, `verify_cmd` exit status/duration, CI status, Independent Review outcomes (`0 Lessons injected`), and Promotion `Included Specs` rollup tables always come strictly from the Python control plane, and `CodingPrNotes` are never passed to Independent Review prompts.
+
 ## Integrating with Orca & Interactive ADEs
 
 ForgeCruise supports two complementary ADE workflows while keeping the Python control plane as the sole source of truth:

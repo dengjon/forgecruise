@@ -123,6 +123,7 @@ def build_coding_prompt(
     *,
     max_verify_bytes: int = MAX_VERIFY_OUTPUT_BYTES,
     max_continuation_bytes: int = MAX_CONTINUATION_CONTEXT_BYTES,
+    include_pr_notes_hint: bool = True,
 ) -> str:
     """Build Coding / Auto-Fix prompt delivered over stdin (including scoped active Lessons)."""
     allowed_str = ", ".join(request.spec.allowed_paths) or "(unrestricted outside protected_paths)"
@@ -198,6 +199,31 @@ def build_coding_prompt(
                     f"[Continuation context truncated: omitted {omitted} of {total} UTF-8 bytes. "
                     "Inspect `git status` and `git diff` in the worktree.]"
                 )
+
+    if include_pr_notes_hint:
+        lines.extend(
+            [
+                "",
+                "## Optional PR Report Notes (Stdout Only)",
+                (
+                    "Optionally conclude your final stdout message with a fenced "
+                    "```forgecruise-pr-notes JSON block summarizing your change for the PR "
+                    "description (keys: `eli5`, `problem_and_why`, `what_changed`, "
+                    "`performance`, `risk_notes`, `unverified`). "
+                    "NEVER create any report or sidecar file inside the worktree."
+                ),
+                "```forgecruise-pr-notes",
+                (
+                    '{"eli5": "1-2 plain-language sentences", '
+                    '"problem_and_why": "concise rationale", '
+                    '"what_changed": ["key change"], '
+                    '"performance": "None, because <concrete reason>", '
+                    '"risk_notes": "optional boundary/rollback note", '
+                    '"unverified": ["optional unverified scope"]}'
+                ),
+                "```",
+            ]
+        )
 
     lines.extend(
         [
