@@ -904,6 +904,7 @@ class ConcurrentScheduler:
             resolve_engine_commit() if self._state_path is not None else None
         )
         self._heartbeat_written = False
+        self._last_heartbeat_state: str | None = None
         self._clean_drained = False
 
         self._drain_requested = False
@@ -1017,6 +1018,7 @@ class ConcurrentScheduler:
         try:
             atomic_write_json_checked(self._state_path, payload, state_dir=self._state_dir)
             self._heartbeat_written = True
+            self._last_heartbeat_state = resolved_state
         except Exception as exc:
             if strict:
                 raise
@@ -1032,6 +1034,7 @@ class ConcurrentScheduler:
             pass
         finally:
             self._heartbeat_written = False
+            self._last_heartbeat_state = None
 
     def _write_drain_receipt(self) -> None:
         if self._receipt_path is None:
@@ -1916,8 +1919,8 @@ class ConcurrentScheduler:
                 # while renewing leases and draining ABORT intents, unless SIGTERM/SIGINT arrives.
                 while self._in_flight and not self._is_stop_requested():
                     wakeup_pipe.drain()
-                    reaped = self._reap_completed()
-                    if self._is_drain_requested() and reaped == 0:
+                    self._reap_completed()
+                    if self._is_drain_requested() and self._last_heartbeat_state != "draining":
                         self._write_heartbeat(state="draining")
                     if not self._in_flight or self._is_stop_requested():
                         break
