@@ -162,17 +162,13 @@ _TRANSIENT_MERGE_ERROR_MARKERS: tuple[str, ...] = (
     "mergeability",
     "try again",
 )
-_TRANSIENT_GH_READ_ERROR_MARKERS: tuple[str, ...] = (
+_TRANSIENT_GH_ERROR_MARKERS: tuple[str, ...] = (
     "something went wrong while executing your query",
-    "502",
-    "503",
-    "504",
     "bad gateway",
     "service unavailable",
     "gateway timeout",
     "tls handshake timeout",
     "connection reset",
-    "eof",
     "i/o timeout",
     "connection refused",
     "temporary failure in name resolution",
@@ -204,9 +200,17 @@ def _is_transient_merge_error(detail: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_MERGE_ERROR_MARKERS)
 
 
-def _is_transient_gh_read_error(detail: str) -> bool:
+def _is_transient_gh_error(detail: str) -> bool:
     lowered = detail.lower()
-    return any(marker in lowered for marker in _TRANSIENT_GH_READ_ERROR_MARKERS)
+    if re.search(
+        r"\b(?:401|403|422|unauthorized|forbidden|bad credentials|permission denied|"
+        r"authentication failed|validation|conflict|already exists|schema|invalid json)\b",
+        lowered,
+    ):
+        return False
+    if re.search(r"\b(?:http|status(?: code)?)[ :]+50[234]\b|\beof\s*$", lowered):
+        return True
+    return any(marker in lowered for marker in _TRANSIENT_GH_ERROR_MARKERS)
 
 
 def _is_already_exists_pr_error(detail: str) -> bool:
@@ -784,7 +788,7 @@ class GitHubCLIAdapter:
                 return proc
 
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            if retry_transient and attempt + 1 < attempts and _is_transient_gh_read_error(detail):
+            if retry_transient and attempt + 1 < attempts and _is_transient_gh_error(detail):
                 delay = self.read_retry_base_delay_sec * (2**attempt)
                 if delay > 0:
                     self._sleep_fn(delay)
@@ -1013,7 +1017,7 @@ class GitHubCLIAdapter:
             cmd.extend(["-f", f"description={description[:140]}"])
         if target_url:
             cmd.extend(["-f", f"target_url={target_url}"])
-        self._exec_gh(cmd, check=True, use_bot_token=True)
+        self._exec_gh(cmd, check=True, use_bot_token=True, retry_transient=True)
 
     def get_failed_checks_log(
         self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
@@ -1140,6 +1144,7 @@ class GitHubCLIAdapter:
                 body,
             ],
             use_bot_token=True,
+            retry_transient=True,
         )
         refreshed = self.get_pull_request(branch_name=branch_name, pr_number=pr_number)
         if refreshed is None:
@@ -1193,6 +1198,7 @@ class GitHubCLIAdapter:
             ],
             check=False,
             use_bot_token=True,
+            retry_transient=True,
         )
         if create_proc.returncode != 0:
             raw_detail = (

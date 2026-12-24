@@ -122,6 +122,16 @@ class _CombinedStopEvent(threading.Event):
     def is_set(self) -> bool:
         return super().is_set() or any(ev.is_set() for ev in self._events)
 
+    def wait(self, timeout: float | None = None) -> bool:
+        # Child events cannot notify this view's condition directly.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = 0.05 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                return self.is_set()
+            super().wait(min(0.05, remaining))
+        return True
+
 
 def combine_stop_events(*events: threading.Event | None) -> threading.Event | None:
     """Combine zero or more optional stop events without mutating any shared event."""
