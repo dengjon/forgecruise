@@ -102,7 +102,7 @@ ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（
 ForgeCruise 在人工提交与自动 PR 中采用统一的 8 段式证据驱动报告结构（`Summary (ELI5)`、`Problem & Why`、`What Changed`、`Visual Proof`、`Verification & Testing`、`Performance`、`Risk & Rollback`、`Review & Checklist`）：
 
 - **仓库模板与极速校验**：`.github/pull_request_template.md` 提供标准模板，`.github/workflows/pr-description.yml` 仅稀疏检出纯标准库模块 `forgecruise/pr_report.py` 并运行 `python3 forgecruise/pr_report.py --check`（零 `pip install`），拒绝缺失、空白或占位回答（`N/A`、`None`、`TODO`、未写完的 `None, because` 等），同时自动忽略代码块与 HTML 注释。目标仓库可通过 `forgecruise init --pr-template` 按需生成该模板（绝不覆盖已有文件）。
-- **控制面权威与两阶段诚实刷新**：默认 `pr_report.format: structured`（可在配置中设为 `minimal` 回退极简模式）。审查前首次同步 PR 时诚实展示 `Pending` 状态；收敛阶段审查与验证全部通过后，控制面在不重新推送（`force_push=False`，不重复触发 CI）的前提下将 PR 正文刷新为最终通过证据（含 Promotion PR 的 `Included Specs` 汇总表与零 `<!-- forgecruise:... -->` 遗留注释）；即使刷新遇到瞬时远端错误也仅记录 `pr.body_refresh_failed` 事件，不会阻断已通过的运行。
+- **控制面权威与两阶段诚实刷新**：默认 `pr_report.format: structured`（可在配置中设为 `minimal` 回退极简模式）。审查前首次同步 PR 时诚实展示 `Pending` 状态；收敛阶段审查与验证全部通过后，控制面在不重新推送（`force_push=False`，正文编辑仍可能触发描述校验）的前提下将 PR 正文刷新为最终通过证据（含 Promotion PR 的 `Included Specs` 汇总表与零 `<!-- forgecruise:... -->` 遗留注释）；即使刷新遇到瞬时远端错误也仅记录 `pr.body_refresh_failed` 事件，不会阻断已通过的运行。
 - **可选非权威编码摘要**：编码 Agent 可在 stdout 末尾输出可选 `forgecruise-pr-notes` JSON 块补充自然语言说明（严禁在 worktree 落盘报告文件），且经过密钥脱敏与 HTML 清理；改动文件统计、路径审计、`verify_cmd` 结果、CI 状态与独立审查结论（`0 Lessons injected`）始终由控制面确定性渲染，编码摘要绝不注入独立审查提示词。
 
 ### GitLab 与 Bitbucket 托管配置（`host_auth`）

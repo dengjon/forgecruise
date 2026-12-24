@@ -602,6 +602,7 @@ def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotect
             head_sha: str,
             body: str,
             force_push: bool = True,
+            refresh_number: int | None = None,
         ) -> PullRequestInfo:
             pr = super().ensure_pull_request(
                 spec=spec,
@@ -610,6 +611,7 @@ def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotect
                 head_sha=head_sha,
                 body=body,
                 force_push=force_push,
+                refresh_number=refresh_number,
             )
             return pr.model_copy(update={"checks_status": self.checks_status})
 

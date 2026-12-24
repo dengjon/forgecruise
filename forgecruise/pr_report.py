@@ -32,7 +32,7 @@ DEFAULT_MAX_BODY_BYTES = 48 * 1024
 DEFAULT_MAX_CHANGED_FILES = 30
 
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$")
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4}|\t)")
 
 _PLACEHOLDER_WORDS: frozenset[str] = frozenset(
@@ -52,6 +52,8 @@ _PLACEHOLDER_WORDS: frozenset[str] = frozenset(
         "...",
         "placeholder",
         "fill in",
+        "<concrete reason>",
+        "<reason>",
     }
 )
 
@@ -59,7 +61,7 @@ _UNFINISHED_NONE_BECAUSE_RE = re.compile(
     r"^(?:none|no|n/a|na)(?:\s*,\s*|\s+)because\b(.*)$",
     re.IGNORECASE,
 )
-_NA_PREFIX_RE = re.compile(r"^(?:n/a|na|none)\s*(?:[—–:\-,]+)\s*(.*)$", re.IGNORECASE)
+_NA_PREFIX_RE = re.compile(r"(?:n/a|na|none)\s*[—–:\-,]+\s*", re.IGNORECASE)
 _RISK_LEVEL_LINE_RE = re.compile(
     r"^(?:[-*+]\s+)?(?:\*\*|__)?level(?:\*\*|__)?\s*:?\s*(?:\*\*|__)?\s*(.*)$",
     re.IGNORECASE,
@@ -94,6 +96,12 @@ _SECRET_TOKEN_RE = re.compile(
     r"|\bAIza[0-9A-Za-z_-]{35}"
     r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r")",
+    re.IGNORECASE,
+)
+_CREDENTIAL_ARG_RE = re.compile(
+    r"(?<![\w-])((?:\w+_)?(?:token|password|secret|api_key)=|"
+    r"--(?:token|password|secret|api-key)(?:=|[ \t]+))"
+    r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s`]+)""",
     re.IGNORECASE,
 )
 _URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s]+)@", re.IGNORECASE)
@@ -266,6 +274,12 @@ def _normalize_heading_key(title: str) -> str:
     return re.sub(r"\s+", " ", title.strip()).lower()
 
 
+def _heading_title(match: re.Match[str]) -> str:
+    title = (match.group(2) or "").rstrip()
+    prefix = title.rstrip("#")
+    return prefix.rstrip() if not prefix or prefix[-1] in " \t" else title
+
+
 def _strip_comments_preserving_inline_code(line: str, in_comment: bool) -> tuple[str, bool]:
     """Remove HTML comments from `line` while keeping inline backtick code spans verbatim."""
     out: list[str] = []
@@ -314,6 +328,7 @@ def _strip_comments_preserving_inline_code(line: str, in_comment: bool) -> tuple
             if end_idx == -1:
                 in_comment = True
                 break
+            out.append(" ")
             pos = end_idx + 3
             continue
 
@@ -364,11 +379,14 @@ def _extract_markdown_sections(text: str, *, include_code_in_body: bool = False)
                     sections[current_key].append(line)
                 continue
 
+        was_comment = in_comment
         cleaned, in_comment = _strip_comments_preserving_inline_code(line, in_comment)
-        heading_match = _HEADING_RE.match(cleaned)
+        heading_match = (
+            None if was_comment or not _HEADING_RE.match(line) else _HEADING_RE.match(cleaned)
+        )
         if heading_match is not None:
             level = len(heading_match.group(1))
-            title = (heading_match.group(2) or "").strip()
+            title = _heading_title(heading_match)
             if level <= 2:
                 current_key = _normalize_heading_key(title)
                 sections.setdefault(current_key, [])
@@ -407,12 +425,14 @@ def _is_placeholder_text(text: str) -> bool:
     if lower in _PLACEHOLDER_WORDS:
         return True
 
-    # Reject unfinished `N/A —`, `None - TODO`, etc.
-    na_match = _NA_PREFIX_RE.match(stripped.strip("`"))
-    if na_match is not None:
-        remainder = na_match.group(1).strip()
-        if not remainder or _is_placeholder_text(remainder):
-            return True
+    # Consume repeated prefixes without recursion on PR-controlled text.
+    value = stripped.strip("`")
+    pos = 0
+    while match := _NA_PREFIX_RE.match(value, pos):
+        pos = match.end()
+    if pos:
+        remainder = _strip_markdown_decorations(value[pos:]).strip(" .,:;!—–-_()[]{}\"'`")
+        return not remainder or remainder.lower() in _PLACEHOLDER_WORDS
 
     return False
 
@@ -574,6 +594,7 @@ def _scrub_pr_text(text: str, *, secrets: Sequence[str] = ()) -> str:
         quoted = urllib.parse.quote(secret, safe="")
         if quoted and quoted != secret:
             cleaned = cleaned.replace(quoted, "[REDACTED]")
+    cleaned = _CREDENTIAL_ARG_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", cleaned)
     cleaned = _URL_USERINFO_RE.sub(
         lambda m: m.group() if m.group().lower() == "ssh://git@" else f"{m.group(1)}://[REDACTED]@",
@@ -683,7 +704,7 @@ def parse_coding_pr_notes(
     """Fail-safely parse the last fenced ```` ```forgecruise-pr-notes ```` JSON block."""
     if not raw_output:
         return None
-    normalized = raw_output.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = raw_output[-DEFAULT_MAX_BODY_LENGTH:].replace("\r\n", "\n").replace("\r", "\n")
     matches = list(_PR_NOTES_FENCE_RE.finditer(normalized))
     if not matches:
         return None
@@ -694,7 +715,9 @@ def parse_coding_pr_notes(
 
     try:
         parsed = json.loads(payload_text)
-    except json.JSONDecodeError:
+        # JSON accepts lone surrogate escapes that cannot be published as UTF-8.
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -708,9 +731,7 @@ def parse_coding_pr_notes(
     what_changed = _coerce_list_field(
         parsed.get("what_changed"), secrets=secrets, max_items=12, max_item_chars=300
     )
-    performance = _coerce_string_field(
-        parsed.get("performance"), secrets=secrets, max_chars=600, single_line=True
-    )
+    performance = _coerce_string_field(parsed.get("performance"), secrets=secrets, max_chars=600)
     risk_notes = _coerce_string_field(
         parsed.get("risk_notes"), secrets=secrets, max_chars=800, single_line=True
     )
@@ -773,7 +794,7 @@ def parse_spec_sections(body_markdown: str) -> dict[str, str]:
 
         heading_match = _HEADING_RE.match(line)
         if heading_match is not None and len(heading_match.group(1)) <= 2:
-            raw_title = (heading_match.group(2) or "").strip()
+            raw_title = _heading_title(heading_match)
             norm_key = _normalize_heading_key(raw_title)
             current_label = _SPEC_SECTION_ALIASES.get(norm_key, raw_title)
             raw_sections.setdefault(current_label, [])
@@ -854,23 +875,27 @@ def compute_diff_summary(
     stats_map: dict[str, list[int]] = {}  # path -> [added, removed, is_binary_int]
     current_path: str | None = None
 
+    in_hunk = False
     if diff_text:
-        for line in diff_text.replace("\r\n", "\n").splitlines():
+        for line in diff_text.replace("\r\n", "\n").split("\n"):
             git_match = _DIFF_GIT_HEADER_RE.match(line)
             if git_match is not None:
+                in_hunk = False
                 b_path = _normalize_repo_path(git_match.group(2))
                 current_path = b_path
                 stats_map.setdefault(current_path, [0, 0, 0])
                 continue
 
-            if line.startswith("+++ "):
+            if line.startswith("@@ "):
+                in_hunk = True
+            if not in_hunk and line.startswith("+++ "):
                 plus_match = _DIFF_PLUS_HEADER_RE.match(line)
                 if plus_match is not None and plus_match.group(1):
                     current_path = _normalize_repo_path(plus_match.group(1))
                     stats_map.setdefault(current_path, [0, 0, 0])
                 continue
 
-            if line.startswith("--- "):
+            if not in_hunk and line.startswith("--- "):
                 continue
 
             if current_path is None:
@@ -1037,22 +1062,16 @@ def derive_risk_assessment(
             else None
         )
     )
-    if is_promotion or merge_strategy == "merge":
-        source_note = (
-            f" Source integration branch `{promote_from}` is retained "
-            "(`delete_source_branch=False`) for follow-up fixes."
-            if promote_from
-            else " Source branch is retained (`delete_source_branch=False`)."
-        )
+    if merge_strategy == "merge" or (is_promotion and not merge_strategy):
         rollback = (
-            f"Run `git revert -m 1 <merge_sha>` on `{target_branch}` to undo the 2-parent "
-            f"promotion merge commit.{source_note}"
+            f"Run `git revert -m 1 <merge_sha>` on `{target_branch}` to undo the merge commit."
         )
+    elif merge_strategy == "rebase":
+        rollback = f"Revert the rebased commits on `{target_branch}` in reverse order."
     else:
-        rollback = (
-            f"Run `git revert <merge_sha>` on `{target_branch}` (plain single-commit revert; "
-            "no destructive database migration to undo)."
-        )
+        rollback = f"Run `git revert <merge_sha>` on `{target_branch}`."
+    if promote_from:
+        rollback += f" Branch `{promote_from}` is retained (`delete_source_branch=False`)."
 
     return level, blast_points, rollback
 
@@ -1157,7 +1176,7 @@ def _build_verification_section(
     verify_cmd = (ctx.verify_cmd if ctx and ctx.verify_cmd else None) or getattr(
         spec, "verify_cmd", None
     )
-    safe_verify_cmd = _scrub_pr_text(verify_cmd) if verify_cmd else None
+    safe_verify_cmd = " ".join(_scrub_pr_text(verify_cmd).splitlines()) if verify_cmd else None
     verify_cmd_label = f"`{safe_verify_cmd}`" if safe_verify_cmd else "configured `verify_cmd`"
     verify_status = ctx.verify_status if ctx is not None else "pending"
     verify_mode = ctx.verify_mode if ctx is not None else None
@@ -1192,7 +1211,7 @@ def _build_verification_section(
 
     remote_ci = ctx.remote_ci_status if ctx is not None else "pending"
     remote_summary = (
-        _scrub_pr_text((ctx.remote_ci_summary or "").strip()) if ctx is not None else ""
+        _sanitize_markdown_prose(ctx.remote_ci_summary, single_line=True) if ctx is not None else ""
     )
     if remote_ci == "passed":
         ci_detail = f" ({remote_summary})" if remote_summary else ""
@@ -1238,10 +1257,7 @@ def _build_verification_section(
     if not ci_checked:
         unverified_items.append("Remote host CI status checks have not yet settled as Passed.")
     if not diff_summary.touches_tests:
-        unverified_items.append(
-            "No test files were modified in this diff "
-            "(existing suite verifies regression coverage)."
-        )
+        unverified_items.append("No test files were modified in this diff.")
     if notes is not None and notes.unverified:
         for caveat in notes.unverified[:5]:
             unverified_items.append(f"{caveat} _(coding agent note)_")
@@ -1289,7 +1305,7 @@ def _build_review_section(
         review_checked = False
     elif review_status == "skipped":
         status_text = "Skipped (`integration_review: false`)"
-        review_checked = True
+        review_checked = False
     elif review_status == "failed":
         status_text = f"Failed ({max(1, rounds)} round(s), {blocking} blocking finding(s))"
         review_checked = False
@@ -1347,6 +1363,9 @@ def _truncate_utf8_safe(text: str, max_bytes: int) -> str:
     if max_bytes <= suffix_bytes:
         return encoded[:max_bytes].decode("utf-8", errors="ignore")
     body = encoded[: max_bytes - suffix_bytes].decode("utf-8", errors="ignore").rstrip()
+    # Drop a partial inline code span instead of exposing a dangling delimiter.
+    if body.count("`") % 2:
+        body = body.rsplit("`", 1)[0].rstrip()
     return f"{body}{suffix}"
 
 
@@ -1365,6 +1384,15 @@ def _render_report_sections(
     enable_notes = bool(getattr(config, "enable_coding_notes", True))
 
     notes = ctx.coding_notes if (ctx is not None and enable_notes) else None
+    if notes is not None:
+        notes = CodingPrNotes(
+            eli5=notes.eli5,
+            problem_and_why=notes.problem_and_why,
+            what_changed=_coerce_list_field(notes.what_changed, secrets=()),
+            performance=notes.performance,
+            risk_notes=notes.risk_notes,
+            unverified=_coerce_list_field(notes.unverified, secrets=()),
+        )
     spec_sections = parse_spec_sections(getattr(spec, "body_markdown", "") or "")
     protected_paths = list(ctx.protected_paths) if ctx is not None else []
     diff_summary = compute_diff_summary(
@@ -1526,30 +1554,12 @@ def _render_report_sections(
     verify_body = _build_verification_section(spec, ctx, diff_summary, notes)
 
     # 6. Performance
-    perf_body = ""
-    if (
-        notes is not None
-        and notes.performance
-        and _validate_performance_content(notes.performance) is None
-    ):
-        perf_body = notes.performance
-    else:
-        spec_perf = _sanitize_markdown_prose(
-            spec_sections.get("Performance", ""), max_chars=500, single_line=True
-        )
-        if spec_perf and _validate_performance_content(spec_perf) is None:
-            perf_body = spec_perf
-        elif diff_summary.total_files > 0:
-            perf_body = (
-                f"None, because changes are bounded to {diff_summary.total_files} file(s) "
-                f"(+{diff_summary.total_added}/-{diff_summary.total_removed} lines) with no "
-                "new polling loops, extra hot-path subprocesses, or unbounded memory growth."
-            )
-        else:
-            perf_body = (
-                f"None, because `{spec.id}` introduces no new hot-path polling, extra "
-                "subprocesses, or unbounded memory growth."
-            )
+    perf_body = "Performance impact has not been measured. Review hot paths before merging."
+    for source in (notes.performance if notes else "", spec_sections.get("Performance", "")):
+        performance = _sanitize_markdown_prose(source, max_chars=600)
+        if performance and _validate_performance_content(performance) is None:
+            perf_body = performance
+            break
 
     # 7. Risk & Rollback
     risk_level, blast_points, rollback_text = derive_risk_assessment(spec, ctx, diff_summary)
@@ -1595,7 +1605,7 @@ def _render_report_sections(
             f"## {title}\n\n{_strip_html_comment_markers(content).strip()}"
             for title, content in blocks
         )
-        return rendered.strip() + "\n"
+        return _scrub_pr_text(rendered.strip()) + "\n"
 
     # First try full detail; if over `max_body_bytes`, trim progressively while preserving
     # all 8 section headers and valid answers in every required section.
@@ -1609,7 +1619,7 @@ def _render_report_sections(
         risk_body,
         review_body,
     )
-    if _utf8_len(candidate) <= max_body_bytes:
+    if _utf8_len(candidate) <= max_body_bytes and validate_pr_body(candidate).ok:
         return candidate
 
     # Pass 1: progressively shrink changed-file list and promotion member table rows.
@@ -1624,7 +1634,7 @@ def _render_report_sections(
             risk_body,
             review_body,
         )
-        if _utf8_len(candidate) <= max_body_bytes:
+        if _utf8_len(candidate) <= max_body_bytes and validate_pr_body(candidate).ok:
             return candidate
 
     # Pass 2: trim all 8 sections (including Visual Proof) using budgets that sum strictly
@@ -1685,7 +1695,7 @@ def _render_report_sections(
         minimal_changed,
         "N/A — no visual changes listed in compacted body.",
         f"- Local verification: {ctx.verify_status if ctx else 'pending'}.",
-        f"None, because `{spec.id}` adds no hot-path overhead.",
+        "Performance impact has not been measured.",
         (
             f"**Level:** {risk_level}\n\n"
             f"- **Blast radius:** Targets `{spec.target_branch}`.\n"
@@ -1693,7 +1703,9 @@ def _render_report_sections(
         ),
         f"- Review status: {ctx.review_status if ctx else 'pending'} (`0 Lessons injected`).",
     )
-    return _truncate_utf8_safe(minimal_valid, max_body_bytes)
+    if _utf8_len(minimal_valid) > max_body_bytes or not validate_pr_body(minimal_valid).ok:
+        raise ValueError("Cannot render a valid PR report within the configured byte limit")
+    return minimal_valid
 
 
 def render_structured_pr_body(
@@ -1705,7 +1717,7 @@ def render_structured_pr_body(
     """Render an autonomous single-Spec PR body (structured by default, minimal opt-out)."""
     fmt = getattr(config, "format", "structured")
     if fmt == "minimal":
-        return _render_minimal_single_pr_body(spec)
+        return _scrub_pr_text(_render_minimal_single_pr_body(spec))
     return _render_report_sections(spec, ctx=ctx, config=config, is_promotion=False)
 
 
@@ -1720,7 +1732,7 @@ def render_promotion_pr_body_structured(
     """Render a consolidated Promotion PR body with `Included Specs` table embedded."""
     fmt = getattr(config, "format", "structured")
     if fmt == "minimal":
-        return _render_minimal_promotion_pr_body(spec, merged_members, member_rows)
+        return _scrub_pr_text(_render_minimal_promotion_pr_body(spec, merged_members, member_rows))
     return _render_report_sections(
         spec,
         ctx=ctx,
@@ -1786,12 +1798,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 2
 
-    if args.file is not None:
-        body = args.file.read_text(encoding="utf-8")
-    elif "PR_BODY" in os.environ:
-        body = os.environ["PR_BODY"]
-    else:
-        body = sys.stdin.read()
+    try:
+        if args.file is not None:
+            with args.file.open(encoding="utf-8") as stream:
+                body = stream.read(DEFAULT_MAX_BODY_LENGTH + 1)
+        elif "PR_BODY" in os.environ:
+            body = os.environ["PR_BODY"]
+        else:
+            body = sys.stdin.read(DEFAULT_MAX_BODY_LENGTH + 1)
+    except (OSError, UnicodeError) as exc:
+        print(f"Cannot read PR description: {exc}", file=sys.stderr)
+        return 2
 
     required = (
         tuple(args.required_sections) if args.required_sections else DEFAULT_REQUIRED_SECTIONS

@@ -154,6 +154,7 @@ class BitbucketAdapter:
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Push `branch_name` (honoring `force_push`) and create or update the Bitbucket PR."""
         return self._delegate.ensure_pull_request(
@@ -163,6 +164,7 @@ class BitbucketAdapter:
             head_sha=head_sha,
             body=body,
             force_push=force_push,
+            refresh_number=refresh_number,
         )
 
     def get_pull_request(

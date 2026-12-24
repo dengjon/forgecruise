@@ -732,3 +732,133 @@ def test_promotion_pr_tight_4kib_budget_retains_included_specs_table() -> None:
     assert "| `FEAT-001` |" in rendered
     assert "**Integration Review:** Passed" in rendered
     assert "**Local verification:** Passed" in rendered
+
+
+@pytest.mark.parametrize(
+    "heading", ["## Performance#", "<!--hidden-->## Performance", "## Per<!--x-->formance"]
+)
+def test_reject_non_matching_heading(heading: str) -> None:
+    assert not validate_pr_body(f"{heading}\r\nReal answer", required_sections=("Performance",)).ok
+
+
+def test_max_length_placeholder_and_heading_whitespace_are_safe() -> None:
+    assert not validate_pr_body(
+        "## Performance\n" + "NA - " * 10000 + "TODO", required_sections=("Performance",)
+    ).ok
+    assert validate_pr_body(
+        "## Performance" + " " * 60000 + "###\nMeasured improvement",
+        required_sections=("Performance",),
+    ).ok
+
+
+@pytest.mark.parametrize("value", ["[" * 2000 + "]" * 2000, "9" * 5000, r'"\ud800"'])
+def test_invalid_optional_notes_are_ignored(value: str) -> None:
+    assert parse_coding_pr_notes('```forgecruise-pr-notes\n{"eli5":' + value + "}\n```") is None
+
+
+def test_render_sanitizes_before_validating_and_scrubs_public_fields() -> None:
+    token = "ghp_" + "A" * 30
+    ctx = PrReportContext(
+        coding_notes=CodingPrNotes(
+            performance="<!-- hidden -->", what_changed=[token + "\n## Fake"]
+        ),
+        verify_cmd="echo ok\n```\npytest",
+        remote_ci_summary="Pending\n## Fake",
+        changed_files=[token + ".py"],
+    )
+    body = render_structured_pr_body(_make_spec(), ctx=ctx)
+    assert validate_pr_body(body).ok
+    assert token not in body and "## Fake" not in body
+    assert "no new hot-path" not in body and "no new polling" not in body
+
+
+def test_performance_preserves_multiline_placeholder_checks() -> None:
+    payload = json.dumps({"performance": "None, because\nTODO"})
+    notes = parse_coding_pr_notes(f"```forgecruise-pr-notes\n{payload}\n```")
+    body = render_structured_pr_body(
+        _make_spec(body_markdown="## Performance\nTODO\nN/A"),
+        ctx=PrReportContext(coding_notes=notes),
+    )
+    assert "because TODO" not in body and "TODO N/A" not in body
+    assert validate_pr_body(body).ok
+
+
+def test_diff_hunk_content_cannot_create_fake_files() -> None:
+    result = compute_diff_summary(
+        "diff --git a/doc b/doc\n--- a/doc\n+++ b/doc\n@@ -1 +1 @@\n--- old\n+++ b/fake\n", ["doc"]
+    )
+    assert (result.total_files, result.total_added, result.total_removed) == (1, 1, 1)
+
+
+def test_rollback_and_review_do_not_claim_unverified_facts() -> None:
+    promo = _make_spec(promote_from="integration")
+    body = render_promotion_pr_body_structured(
+        promo, [], ctx=PrReportContext(merge_strategy="squash", review_status="skipped")
+    )
+    assert "git revert <merge_sha>" in body and "no destructive database migration" not in body
+    assert "[x] Independent Review completed" not in body
+    assert "existing suite verifies regression coverage" not in body
+    normal = render_structured_pr_body(_make_spec(), ctx=PrReportContext(merge_strategy="merge"))
+    assert "delete_source_branch=False" not in normal
+
+
+def test_template_rejects_symlink_parent(tmp_path: Path) -> None:
+    from forgecruise.scaffold import ScaffoldError, write_pr_template
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".github").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ScaffoldError):
+        write_pr_template(repo)
+    assert not (tmp_path / "pull_request_template.md").exists()
+
+
+def test_check_limits_stream_and_handles_bad_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from io import StringIO
+
+    from forgecruise.pr_report import DEFAULT_MAX_BODY_LENGTH, main
+
+    monkeypatch.delenv("PR_BODY", raising=False)
+    stream = StringIO("a" * (DEFAULT_MAX_BODY_LENGTH * 2))
+    monkeypatch.setattr(sys, "stdin", stream)
+    assert main(["--check"]) == 1
+    assert stream.tell() == DEFAULT_MAX_BODY_LENGTH + 1
+    path = tmp_path / "body"
+    path.write_bytes(b"\xff")
+    assert main(["--check", "--file", str(path)]) == 2
+    path.write_text("## Custom\nReal answer", encoding="utf-8")
+    assert main(["--check", "--file", str(path), "--required-section", "Custom"]) == 0
+
+
+@pytest.mark.parametrize("fence", ["````", "~~~"])
+def test_fence_comments_and_crlf(fence: str) -> None:
+    hidden = f"   {fence}md\r\n```\r\n## Performance\r\nHidden\r\n<!--\r\n"
+    assert not validate_pr_body(hidden, required_sections=("Performance",)).ok
+    visible = hidden + f"{fence}\r\n## Performance ###\r\nReal `<!--` answer"
+    assert validate_pr_body(visible, required_sections=("Performance",)).ok
+
+
+def test_scrub_verify_command_credentials_and_prompt_placeholder() -> None:
+    cmd = "SERVICE_TOKEN='example with spaces' pytest --password=examplePass"
+    ctx = PrReportContext(
+        verify_cmd=cmd, coding_notes=CodingPrNotes(performance="None, because <concrete reason>")
+    )
+    body = render_structured_pr_body(_make_spec(), ctx=ctx)
+    assert "example" not in body and "pytest" in body
+    assert "concrete reason" not in body
+    assert not validate_pr_body(
+        "## Performance\nNone, because <concrete reason>", required_sections=("Performance",)
+    ).ok
+
+
+def test_tight_budget_does_not_cut_verification_code_span() -> None:
+    body = render_structured_pr_body(
+        _make_spec(),
+        ctx=PrReportContext(verify_cmd="pytest " + "a" * 6000),
+        config=PrReportConfig(max_body_bytes=4096),
+    )
+    verification = body.split("## Verification & Testing")[1].split("## Performance")[0]
+    assert verification.count("`") % 2 == 0
+    assert validate_pr_body(body).ok and len(body.encode()) <= 4096

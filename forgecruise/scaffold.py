@@ -295,10 +295,14 @@ def render_pr_template() -> str:
 def write_pr_template(root: Path) -> bool:
     """Create `.github/pull_request_template.md` when absent; never overwrite an existing file."""
     target = root.expanduser().resolve() / ".github" / "pull_request_template.md"
-    if target.exists() or target.is_symlink():
-        return False
+    if target.parent.is_symlink():
+        raise ScaffoldError("Refusing to write a PR template through a .github symlink")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_pr_template(), encoding="utf-8")
+    try:
+        with target.open("x", encoding="utf-8") as stream:
+            stream.write(render_pr_template())
+    except FileExistsError:
+        return False
     return True
 
 

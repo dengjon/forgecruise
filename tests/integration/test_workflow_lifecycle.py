@@ -1569,7 +1569,10 @@ def test_full_run_renders_honest_two_phase_structured_pr_body_and_handles_refres
             head_sha: str,
             body: str,
             force_push: bool = True,
+            refresh_number: int | None = None,
         ) -> PullRequestInfo:
+            if not force_push:
+                assert refresh_number is not None
             self.pr_sync_calls.append((body, force_push))
             if self.fail_refresh and not force_push:
                 raise RuntimeError("transient host 503 during PR body refresh")
@@ -1580,6 +1583,7 @@ def test_full_run_renders_honest_two_phase_structured_pr_body_and_handles_refres
                 head_sha=head_sha,
                 body=body,
                 force_push=force_push,
+                refresh_number=refresh_number,
             )
 
     cfg = load_config(temp_repo)
@@ -1688,7 +1692,10 @@ def test_post_convergence_pr_body_reports_zero_blocking_after_autofix_resolves_r
             head_sha: str,
             body: str,
             force_push: bool = True,
+            refresh_number: int | None = None,
         ) -> PullRequestInfo:
+            if not force_push:
+                assert refresh_number is not None
             self.pr_sync_calls.append((body, force_push))
             return super().ensure_pull_request(
                 spec=spec,
@@ -1697,6 +1704,7 @@ def test_post_convergence_pr_body_reports_zero_blocking_after_autofix_resolves_r
                 head_sha=head_sha,
                 body=body,
                 force_push=force_push,
+                refresh_number=refresh_number,
             )
 
     cfg = load_config(temp_repo)

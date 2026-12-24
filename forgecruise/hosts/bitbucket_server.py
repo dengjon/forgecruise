@@ -26,6 +26,7 @@ from forgecruise.hosts._common import (
     HttpResponse,
     SubprocessFn,
     bound_ci_log,
+    check_refresh_target,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -823,13 +824,14 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Push `branch_name` and create or update the Bitbucket Server PR (handling 409)."""
         push_remote_branch(
             branch_name=branch_name,
             head_sha=head_sha,
             force_push=force_push,
-            push_branch=self.push_branch,
+            push_branch=self.push_branch and refresh_number is None,
             repo_locks=self.repo_locks,
             run_git=self._exec_git,
         )
@@ -837,6 +839,14 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         title = f"{spec.id}: {spec.title}"
         _base, project_key, repo_slug, repo_api = self._repo_prefix()
         existing = self._find_raw_pr(branch_name=branch_name)
+        if refresh_number is not None:
+            check_refresh_target(
+                self._hydrate_pr(existing) if existing is not None else None,
+                refresh_number,
+                branch_name,
+                target_branch,
+                head_sha,
+            )
         if existing is not None and map_bitbucket_pr_state(existing.get("state")) == (
             PullRequestState.OPEN
         ):

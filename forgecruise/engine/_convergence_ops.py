@@ -287,7 +287,7 @@ def refresh_pr_body_after_convergence(
     cfg: Any,
     coding_notes: CodingPrNotes | None = None,
 ) -> None:
-    """Refresh an open PR body with final passed evidence without pushing or re-triggering CI."""
+    """Refresh an open PR body with final passed evidence without pushing."""
     pr = outcome.pr
     if pr is None or not (cfg.sync_pr and runtime.config.pr_report.refresh_after_convergence):
         return
@@ -331,6 +331,7 @@ def refresh_pr_body_after_convergence(
             head_sha=outcome.head_sha,
             body=body,
             force_push=False,
+            refresh_number=pr.number,
         )
     except Exception as exc:
         with contextlib.suppress(Exception):

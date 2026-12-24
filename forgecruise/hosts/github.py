@@ -35,6 +35,7 @@ from forgecruise.hosts._common import (
     bound_ci_log,
     build_host_subprocess_env,
     check_branch_arg,
+    check_refresh_target,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -1155,19 +1156,22 @@ class GitHubCLIAdapter:
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Push `branch_name` (when enabled) and create or update the GitHub Pull Request."""
         push_remote_branch(
             branch_name=branch_name,
             head_sha=head_sha,
             force_push=force_push,
-            push_branch=self.push_branch,
+            push_branch=self.push_branch and refresh_number is None,
             repo_locks=self.repo_locks,
             run_git=self._run_git,
         )
 
         title = f"{spec.id}: {spec.title}"
         existing = self.get_pull_request(branch_name=branch_name)
+        if refresh_number is not None:
+            check_refresh_target(existing, refresh_number, branch_name, target_branch, head_sha)
         if existing is not None and existing.state == PullRequestState.OPEN:
             return self._edit_open_pr(
                 pr_number=existing.number,
