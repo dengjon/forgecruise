@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forgecruise.models import (
+    CodeAnchor,
     CodingRequest,
     FindingSeverity,
     FindingVerificationVerdict,
+    LedgerResolutionVerdict,
     Lesson,
     ReviewFinding,
     ReviewMode,
@@ -24,6 +29,8 @@ DEFAULT_REVIEW_TIMEOUT_SEC = 900
 MAX_REVIEW_DIFF_BYTES = 48 * 1024
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
+
+_JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*(?:"|\})')
 
 
 RUNNER_PROXY_ENV_KEYS: frozenset[str] = frozenset(
@@ -67,6 +74,188 @@ class RunnerTimeoutError(RunnerExecutionError):
         self.timeout_sec = timeout_sec
         self.elapsed_ms = elapsed_ms
         self.partial_output = partial_output
+
+
+# ---------------------------------------------------------------------------
+# Shared Pydantic Runner Output Contracts & JSON Schemas
+# ---------------------------------------------------------------------------
+
+
+class _ReviewFindingSchemaItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    severity: FindingSeverity
+    category: str
+    file_path: str | None = None
+    line: int | None = None
+    title: str
+    detail: str
+    evidence_trace: str = ""
+    spec_clause: str | None = None
+    origin_finding_id: str | None = None
+    changed_anchor: CodeAnchor | None = None
+    impact_anchor: CodeAnchor | None = None
+
+
+class _ReviewVerdictSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    findings: list[_ReviewFindingSchemaItem]
+
+
+class _SkepticVerdictSchemaItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str
+    confirmed: bool
+    adjusted_severity: FindingSeverity | None = None
+    rationale: str
+
+
+class _SkepticVerdictSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    verdicts: list[_SkepticVerdictSchemaItem]
+
+
+class _LedgerAuditResolutionSchemaItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str
+    status: Literal["resolved", "unresolved"]
+    rationale: str
+    anchors: list[CodeAnchor] = Field(default_factory=list)
+    still_blocking_detail: str | None = None
+
+
+class _LedgerAuditSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    resolutions: list[_LedgerAuditResolutionSchemaItem]
+
+
+_OPENAI_UNSUPPORTED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+    }
+)
+
+
+def _normalize_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    *,
+    openai_strict: bool = False,
+) -> Any:
+    """Resolve `$ref` inline and normalize Pydantic v2 JSON schema nodes.
+
+    When `openai_strict=False` (default, used by `AntigravityRunner`), converts nullable
+    `anyOf: [T, null]` to `type: [T, 'null']`. When `openai_strict=True` (used by
+    `CodexRunner --output-schema`), enforces OpenAI Structured Outputs strict-mode rules:
+    every object sets `additionalProperties: false` and lists every key of `properties` in
+    `required`, nullable unions keep standard `anyOf`, and unsupported constraint keywords
+    are stripped. Property names inside `"properties"` maps are never stripped.
+    """
+    if isinstance(node, list):
+        return [_normalize_schema_node(item, defs, openai_strict=openai_strict) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    if "$ref" in node:
+        ref_target = str(node["$ref"])
+        if ref_target.startswith("#/$defs/"):
+            def_name = ref_target[len("#/$defs/") :]
+            if def_name in defs:
+                return _normalize_schema_node(defs[def_name], defs, openai_strict=openai_strict)
+
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        variants = [
+            _normalize_schema_node(v, defs, openai_strict=openai_strict) for v in node["anyOf"]
+        ]
+        if openai_strict:
+            return {"anyOf": variants}
+        has_null = any(isinstance(v, dict) and v.get("type") == "null" for v in variants)
+        non_null = [v for v in variants if not (isinstance(v, dict) and v.get("type") == "null")]
+        if has_null and len(non_null) == 1 and isinstance(non_null[0], dict):
+            merged = dict(non_null[0])
+            inner_type = merged.get("type")
+            if isinstance(inner_type, str):
+                merged["type"] = [inner_type, "null"]
+            elif isinstance(inner_type, list) and "null" not in inner_type:
+                merged["type"] = [*inner_type, "null"]
+            if "enum" in merged and isinstance(merged["enum"], list) and None not in merged["enum"]:
+                merged["enum"] = [*merged["enum"], None]
+            return merged
+        return {"anyOf": variants}
+
+    strip_keys = {"$defs", "title", "default", "description"}
+    if openai_strict:
+        strip_keys = strip_keys | _OPENAI_UNSUPPORTED_KEYWORDS
+
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in strip_keys:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {
+                prop_name: _normalize_schema_node(prop_schema, defs, openai_strict=openai_strict)
+                for prop_name, prop_schema in value.items()
+            }
+            continue
+        out[key] = _normalize_schema_node(value, defs, openai_strict=openai_strict)
+
+    if openai_strict and (out.get("type") == "object" or "properties" in out):
+        out["additionalProperties"] = False
+        props = out.get("properties")
+        if isinstance(props, dict):
+            out["required"] = list(props.keys())
+
+    return out
+
+
+def _export_runner_json_schema(model_cls: type[BaseModel], *, openai_strict: bool = False) -> str:
+    raw = model_cls.model_json_schema()
+    defs = raw.get("$defs", {}) if isinstance(raw.get("$defs"), dict) else {}
+    normalized = _normalize_schema_node(raw, defs, openai_strict=openai_strict)
+    return json.dumps(normalized, separators=(",", ":"))
+
+
+REVIEW_JSON_SCHEMA: str = _export_runner_json_schema(_ReviewVerdictSchema)
+SKEPTIC_VERIFY_JSON_SCHEMA: str = _export_runner_json_schema(_SkepticVerdictSchema)
+LEDGER_AUDIT_JSON_SCHEMA: str = _export_runner_json_schema(_LedgerAuditSchema)
+
+CODEX_REVIEW_JSON_SCHEMA: str = _export_runner_json_schema(_ReviewVerdictSchema, openai_strict=True)
+CODEX_SKEPTIC_VERIFY_JSON_SCHEMA: str = _export_runner_json_schema(
+    _SkepticVerdictSchema, openai_strict=True
+)
+CODEX_LEDGER_AUDIT_JSON_SCHEMA: str = _export_runner_json_schema(
+    _LedgerAuditSchema, openai_strict=True
+)
+
+
+def review_json_schema_for_mode(mode: ReviewMode, *, openai_strict: bool = False) -> str:
+    """Return the canonical JSON schema string matching `mode`."""
+    if openai_strict:
+        if mode == ReviewMode.SKEPTIC_VERIFY:
+            return CODEX_SKEPTIC_VERIFY_JSON_SCHEMA
+        if mode == ReviewMode.LEDGER_AUDIT:
+            return CODEX_LEDGER_AUDIT_JSON_SCHEMA
+        return CODEX_REVIEW_JSON_SCHEMA
+    if mode == ReviewMode.SKEPTIC_VERIFY:
+        return SKEPTIC_VERIFY_JSON_SCHEMA
+    if mode == ReviewMode.LEDGER_AUDIT:
+        return LEDGER_AUDIT_JSON_SCHEMA
+    return REVIEW_JSON_SCHEMA
 
 
 def _decode_stream_excerpt(raw: str | bytes | None) -> str:
@@ -211,17 +400,28 @@ def build_coding_prompt(
     return "\n".join(lines)
 
 
-def _format_prior_findings_ledger(prior_findings: list[ReviewFinding]) -> str:
+def _format_prior_findings_ledger(
+    prior_findings: list[ReviewFinding],
+    *,
+    for_ledger_audit: bool = False,
+) -> str:
     lines = ["## Frozen Issue Ledger (Prior Blocking Findings)"]
     if not prior_findings:
         lines.append(
             "(none — verify that the Auto-Fix delta below introduces no new blocking regressions)"
         )
         return "\n".join(lines)
-    lines.append(
-        "Audit strictly whether each finding below is resolved. If still unresolved, emit it "
-        "with `origin_finding_id` set to the matching ledger ID:"
-    )
+    if for_ledger_audit:
+        lines.append(
+            'Emit one resolution entry for EVERY `finding_id` below. Mark `status: "resolved"` '
+            "ONLY with a concrete `rationale` AND at least one pinned `CodeAnchor` verified "
+            "against pinned `head` or `prev` code:"
+        )
+    else:
+        lines.append(
+            "Audit strictly whether each finding below is resolved. If still unresolved, emit it "
+            "with `origin_finding_id` set to the matching ledger ID:"
+        )
     for finding in prior_findings:
         loc = ""
         if finding.file_path:
@@ -271,9 +471,12 @@ def build_review_prompt(
     request: ReviewRequest,
     *,
     max_diff_bytes: int = MAX_REVIEW_DIFF_BYTES,
+    allow_shell_inspection: bool = True,
 ) -> str:
     """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
-    is_delta = request.review_mode == ReviewMode.DELTA_VERIFY
+    is_delta_verify = request.review_mode == ReviewMode.DELTA_VERIFY
+    is_ledger_audit = request.review_mode == ReviewMode.LEDGER_AUDIT
+    is_delta_attack = request.review_mode == ReviewMode.DELTA_ATTACK
     is_shard = request.review_mode == ReviewMode.SHARD
     is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
     shard_idx = request.shard_index or 1
@@ -291,6 +494,28 @@ def build_review_prompt(
             f"- Head SHA: `{request.head_sha}`",
             f"- Changed files: `{changed_str}`",
         ]
+    elif is_ledger_audit:
+        header_lines = [
+            f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}",
+            "You are an independent read-only code auditor verifying closure of prior "
+            "blocking findings against pinned repository content.",
+            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
+            f"- Base SHA: `{request.base_sha}`",
+            f"- Prev Head SHA: `{prev_sha}`",
+            f"- Head SHA: `{request.head_sha}`",
+            f"- Delta changed files: `{delta_changed_str}`",
+        ]
+    elif is_delta_attack:
+        header_lines = [
+            f"# Independent Adversarial Delta Attack — {request.spec.id}: {request.spec.title}",
+            "You are an independent read-only adversarial code reviewer inspecting an "
+            "incremental commit delta in a fresh isolated context.",
+            f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
+            f"- Base SHA: `{request.base_sha}`",
+            f"- Prev Head SHA: `{prev_sha}`",
+            f"- Head SHA: `{request.head_sha}`",
+            f"- Delta changed files: `{delta_changed_str}`",
+        ]
     elif is_shard:
         header_lines = [
             f"# Independent Sharded Code Review (Shard {shard_idx}/{shard_tot}) — "
@@ -305,7 +530,7 @@ def build_review_prompt(
             f"- Head SHA: `{request.head_sha}`",
             f"- Shard assigned files: `{changed_str}`",
         ]
-    elif is_delta:
+    elif is_delta_verify:
         header_lines = [
             f"# Independent Delta Verification Review — {request.spec.id}: {request.spec.title}",
             "You are an independent read-only code reviewer performing a "
@@ -341,20 +566,38 @@ def build_review_prompt(
             "- Never escalate severity upward, never fabricate new findings, and emit one "
             "verdict per candidate `finding_id`.",
         ]
+    elif is_ledger_audit:
+        rubric_lines = [
+            "## Anchored Ledger Closure Mandate",
+            "- Inspect EVERY `finding_id` in the Frozen Issue Ledger independently against "
+            "the pinned `head` and `prev` code.",
+            "- Emit exactly one resolution object per ledger `finding_id` (no omissions, no "
+            "duplicate IDs, no unknown IDs).",
+            '- Mark `status: "resolved"` ONLY when the root defect is verifiably fixed in '
+            "pinned code AND provide a non-empty `rationale` plus at least one pinned "
+            '`CodeAnchor` (`side: "head"|"prev"`, `file_path`, 1-based `start_line`..'
+            "`end_line`, exact verbatim `quote` copied from those pinned lines). For removed "
+            'buggy lines, cite `side: "prev"` with the deleted quote.',
+            '- Mark `status: "unresolved"` with `still_blocking_detail` whenever the defect '
+            "still exists, is only partially addressed, or cannot be proven closed from pinned "
+            "code.",
+        ]
     else:
         rubric_lines = [
             "## Review Rubric & Calibration",
-            "- Zero-Findings Permission: Returning `findings: []` is the expected high-signal "
-            "verdict when the diff satisfies the Spec without real defects; never invent "
-            "speculative issues or unrequested requirements outside the Spec.",
+            "- Balanced Calibration: Report every reproducible defect backed by a pinned "
+            "`file:line` premise, execution path, and concrete failure trigger. Suppress "
+            "stylistic nits, naming preferences, and speculative refactors without a concrete "
+            "failure path; return an empty `findings` list only after verifying no reproducible "
+            "defects remain.",
             "- Objective Blocking Severity Contract:",
             "  - `blocker` / `major`: restrict strictly to reproducible runtime crashes, data "
-            "corruption, security or path-boundary violations, concurrency/deadlock bugs, or "
-            "explicit Spec contract violations.",
+            "corruption or loss, security or path-boundary violations, concurrency/race/deadlock "
+            "bugs, broken state-machine/caller invariants, or explicit Spec contract violations.",
             "  - `minor` / `nit`: style preferences, naming suggestions, optional refactors, or "
             "speculative defensive checks (non-blocking).",
             "- Semi-Formal Evidence: For every `blocker` or `major` finding, populate "
-            "`evidence_trace` with `file:line` premise + execution path + failure trigger "
+            "`evidence_trace` with `file:line` premise -> execution path -> failure trigger "
             "(and `spec_clause` when citing a specific Spec requirement).",
         ]
         if is_shard:
@@ -364,7 +607,23 @@ def build_review_prompt(
                 "worktree only as needed for caller, import, or type context; report findings "
                 "anchored to this shard's assigned files."
             )
-        if is_delta:
+        if is_delta_attack:
+            rubric_lines.extend(
+                [
+                    "- Adversarial Delta Attack Mandate: Inspect EVERY modified and deleted "
+                    "hunk in `prev_head_sha..head_sha` with fresh eyes to catch regressions, "
+                    "races, unverified state transitions, destructive side effects, or broken "
+                    "invariants introduced by this commit.",
+                    "- Dual-Anchor Cross-File Causal Regressions: Report defects on files in "
+                    "`Delta changed files`, OR on an untouched caller/consumer file ONLY when you "
+                    "supply BOTH `changed_anchor` (a pinned `head`/`prev` anchor inside a delta "
+                    "hunk/deletion) AND `impact_anchor` (a pinned `head` anchor on the affected "
+                    "caller lines) plus an `evidence_trace` linking the delta change to the "
+                    "caller failure trigger.",
+                    "- Leave `origin_finding_id` as `null` in `delta_attack` mode.",
+                ]
+            )
+        elif is_delta_verify:
             rubric_lines.append(
                 "- Frozen-Scope Delta Policy: Verify ONLY (1) whether items in the Frozen Issue "
                 "Ledger are resolved (set `origin_finding_id` for unresolved items) and (2) "
@@ -375,15 +634,26 @@ def build_review_prompt(
 
     if is_skeptic:
         ledger_section = _format_candidate_findings_for_skeptic(request.prior_findings)
-    elif is_delta:
+    elif is_ledger_audit:
+        ledger_section = _format_prior_findings_ledger(
+            request.prior_findings, for_ledger_audit=True
+        )
+    elif is_delta_verify:
         ledger_section = _format_prior_findings_ledger(request.prior_findings)
     else:
+        # FULL, SHARD, and DELTA_ATTACK strictly carry ZERO prior ledger text!
         ledger_section = ""
 
     # Skeptic Verifier ALWAYS receives `request.diff_text` (exact per-finding full-PR diff slice)
     # rather than Round-1-only delta diff.
-    use_delta_diff = is_delta
-    if use_delta_diff:
+    use_delta_diff = is_delta_verify or is_ledger_audit or is_delta_attack
+    if is_ledger_audit:
+        diff_heading = (
+            f"## Auto-Fix Delta Diff for Closure Audit (`{prev_sha}..{request.head_sha}`)"
+        )
+    elif is_delta_attack:
+        diff_heading = f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
+    elif is_delta_verify:
         diff_heading = f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
     elif is_shard:
         diff_heading = f"## Shard {shard_idx}/{shard_tot} Unified Diff"
@@ -403,6 +673,30 @@ def build_review_prompt(
             '{"finding_id": "<candidate finding id>", "confirmed": true, '
             '"adjusted_severity": "blocker|major|minor|nit"|null, '
             '"rationale": "<concrete code/spec evidence for confirming or refuting>"}]}',
+        ]
+    elif is_ledger_audit:
+        footer_lines = [
+            "Respond with a JSON object matching:",
+            '{"summary": "<concise ledger audit summary>", "resolutions": ['
+            '{"finding_id": "<ledger finding id>", "status": "resolved|unresolved", '
+            '"rationale": "<concrete code evidence>", '
+            '"anchors": [{"side": "head|prev", "file_path": "path.py", '
+            '"start_line": 1, "end_line": 2, "quote": "<exact verbatim lines>"}], '
+            '"still_blocking_detail": null}]}',
+        ]
+    elif is_delta_attack:
+        footer_lines = [
+            "Respond with a JSON object matching:",
+            '{"summary": "<concise delta attack verdict>", "findings": ['
+            '{"severity": "blocker|major|minor|nit", '
+            '"category": "correctness|security|boundary", '
+            '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
+            '"evidence_trace": "path.py:1 premise -> execution path -> failure trigger", '
+            '"spec_clause": null, "origin_finding_id": null, '
+            '"changed_anchor": {"side": "head|prev", "file_path": "changed.py", '
+            '"start_line": 1, "end_line": 2, "quote": "..."}|null, '
+            '"impact_anchor": {"side": "head", "file_path": "caller.py", '
+            '"start_line": 10, "end_line": 12, "quote": "..."}|null}]}',
         ]
     else:
         footer_lines = [
@@ -437,11 +731,18 @@ def build_review_prompt(
     )
     if diff_was_cut:
         total_diff = len(raw_diff.encode("utf-8"))
-        lines.append(
-            f"[Diff truncated: omitted {diff_omitted} of {total_diff} UTF-8 bytes. "
-            "Inspect omitted changes inside the read-only worktree with: "
-            f"`git diff {diff_from_sha} {request.head_sha} -- <file>`]"
-        )
+        if allow_shell_inspection:
+            lines.append(
+                f"[Diff truncated: omitted {diff_omitted} of {total_diff} UTF-8 bytes. "
+                "Inspect omitted changes inside the read-only worktree with: "
+                f"`git diff {diff_from_sha} {request.head_sha} -- <file>`]"
+            )
+        else:
+            lines.append(
+                f"[Diff truncated: omitted {diff_omitted} of {total_diff} UTF-8 bytes. "
+                "Shell commands are disabled in this review environment; inspect omitted "
+                "files using read-only file-view tools in the worktree.]"
+            )
     lines.extend(["", *footer_lines])
     return "\n".join(lines)
 
@@ -470,33 +771,125 @@ def parse_finding_severity(raw: Any) -> FindingSeverity:
     return FindingSeverity.MAJOR
 
 
+def _has_unclosed_code_fence(text: str) -> bool:
+    """Return True if `text` contains an unclosed line-anchored triple-backtick fence."""
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+    return in_fence
+
+
 def extract_final_json_object(
     text: str,
     *,
     expected_key: str | None = None,
     error_label: str = "valid JSON verdict",
 ) -> dict[str, Any]:
-    """Use only the terminal verdict, never a preceding example."""
-    # A terminal fenced block must itself be a verdict, including when it is malformed.
+    """Use only the terminal verdict, never a preceding example or inner truncated object."""
     text = text.rstrip()
+    if not text:
+        raise RunnerExecutionError(f"Runner did not emit {error_label}")
+
+    # A terminal fenced block must itself be a verdict, including when it is malformed.
+    from_terminal_fence = False
     if text.endswith("```"):
         _, fence, block = ("\n" + text[:-3]).rpartition("\n```")
         if fence:
-            text = block.strip().removeprefix("json").strip()
+            from_terminal_fence = True
+            first_nl = block.find("\n")
+            if first_nl != -1:
+                lang_tag = block[:first_nl].strip()
+                if not lang_tag or lang_tag.lower() == "json":
+                    block = block[first_nl + 1 :]
+            text = block.strip()
+
+    if not from_terminal_fence and _has_unclosed_code_fence(text):
+        raise RunnerExecutionError(f"Runner emitted unclosed fenced block instead of {error_label}")
+
+    # Fast path: entire candidate is a single strict JSON object.
+    try:
+        direct = json.loads(text)
+    except json.JSONDecodeError:
+        direct = None
+    else:
+        if not isinstance(direct, dict):
+            raise RunnerExecutionError(f"Runner did not emit {error_label}")
+        if expected_key is not None and expected_key not in direct:
+            raise RunnerExecutionError(
+                f"Final JSON payload is missing required '{expected_key}' key"
+            )
+        return direct
+
+    if from_terminal_fence:
+        # Terminal fenced block failed strict JSON parsing -> never dig inside for inner dicts.
+        raise RunnerExecutionError(f"Runner did not emit {error_label}")
+
     decoder = json.JSONDecoder()
     final: dict[str, Any] | None = None
+    final_end = 0
     pos = 0
     while (start := text.find("{", pos)) != -1:
         try:
-            final, pos = decoder.raw_decode(text, start)
+            decoded, end_pos = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
+            # Never step inside a truncated/malformed outer JSON object to match an inner dict!
+            if _JSON_OBJECT_PREFIX_RE.match(text[start:]):
+                raise RunnerExecutionError(
+                    f"Runner emitted malformed or truncated JSON instead of {error_label}"
+                ) from None
             final = None
             pos = start + 1
-    if not isinstance(final, dict) or text[pos:].strip():
+        else:
+            final = decoded if isinstance(decoded, dict) else None
+            final_end = end_pos
+            pos = end_pos
+
+    if not isinstance(final, dict) or text[final_end:].strip():
         raise RunnerExecutionError(f"Runner did not emit {error_label}")
     if expected_key is not None and expected_key not in final:
         raise RunnerExecutionError(f"Final JSON payload is missing required '{expected_key}' key")
     return final
+
+
+def _parse_code_anchor(raw: Any, *, field_name: str = "anchor") -> CodeAnchor:
+    """Strictly parse a `CodeAnchor` JSON object, rejecting malformed types and booleans."""
+    if not isinstance(raw, dict):
+        raise RunnerExecutionError(f"Expected JSON object for '{field_name}'")
+    side = raw.get("side")
+    if side not in {"head", "prev"}:
+        raise RunnerExecutionError(
+            f"Invalid {field_name}.side: {side!r} (expected 'head' or 'prev')"
+        )
+    file_path = raw.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise RunnerExecutionError(f"Invalid {field_name}.file_path: expected non-empty string")
+    start_line = raw.get("start_line")
+    end_line = raw.get("end_line")
+    if (
+        isinstance(start_line, bool)
+        or not isinstance(start_line, int)
+        or start_line < 1
+        or isinstance(end_line, bool)
+        or not isinstance(end_line, int)
+        or end_line < start_line
+    ):
+        raise RunnerExecutionError(
+            f"Invalid {field_name} line range: start_line={start_line!r}, end_line={end_line!r}"
+        )
+    quote = raw.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        raise RunnerExecutionError(f"Invalid {field_name}.quote: expected non-empty string")
+    try:
+        return CodeAnchor(
+            side=side,
+            file_path=file_path,
+            start_line=start_line,
+            end_line=end_line,
+            quote=quote,
+        )
+    except ValidationError as exc:
+        raise RunnerExecutionError(f"Invalid {field_name}: {exc}") from exc
 
 
 def findings_from_structured(
@@ -532,6 +925,18 @@ def findings_from_structured(
             if raw_file_path is not None and str(raw_file_path).strip()
             else None
         )
+        raw_changed_anchor = item.get("changed_anchor")
+        changed_anchor = (
+            _parse_code_anchor(raw_changed_anchor, field_name="changed_anchor")
+            if raw_changed_anchor is not None
+            else None
+        )
+        raw_impact_anchor = item.get("impact_anchor")
+        impact_anchor = (
+            _parse_code_anchor(raw_impact_anchor, field_name="impact_anchor")
+            if raw_impact_anchor is not None
+            else None
+        )
         findings.append(
             ReviewFinding(
                 id=f"{run_id}-r{round_num}-f{idx + 1}",
@@ -546,6 +951,8 @@ def findings_from_structured(
                 evidence_trace=str(item.get("evidence_trace") or "").strip(),
                 spec_clause=spec_clause,
                 origin_finding_id=origin_finding_id,
+                changed_anchor=changed_anchor,
+                impact_anchor=impact_anchor,
             )
         )
     return summary, findings
@@ -596,6 +1003,85 @@ def verdicts_from_structured(
     return summary, verdicts
 
 
+def ledger_resolutions_from_structured(
+    data: dict[str, Any],
+) -> tuple[str, list[LedgerResolutionVerdict]]:
+    """Strictly parse `LEDGER_AUDIT` resolutions JSON payload (fail-closed on protocol errors)."""
+    raw_summary = data.get("summary")
+    if raw_summary is not None and not isinstance(raw_summary, str):
+        raise RunnerExecutionError("Expected string 'summary' in ledger audit JSON")
+    summary = (raw_summary or "").strip() or "Ledger audit completed"
+
+    raw_resolutions = data.get("resolutions")
+    if not isinstance(raw_resolutions, list):
+        raise RunnerExecutionError("Expected 'resolutions' array in ledger audit JSON")
+
+    resolutions: list[LedgerResolutionVerdict] = []
+    seen_ids: set[str] = set()
+    for item in raw_resolutions:
+        if not isinstance(item, dict):
+            raise RunnerExecutionError("Expected objects in 'resolutions' array")
+
+        raw_fid = item.get("finding_id")
+        if not isinstance(raw_fid, str) or not raw_fid.strip():
+            raise RunnerExecutionError(
+                "Expected non-empty string 'finding_id' in ledger audit resolution"
+            )
+        finding_id = raw_fid.strip()
+        if finding_id in seen_ids:
+            raise RunnerExecutionError(
+                f"Duplicate/conflicting finding_id in ledger audit resolutions: {finding_id!r}"
+            )
+        seen_ids.add(finding_id)
+
+        raw_status = item.get("status")
+        if raw_status not in {"resolved", "unresolved"}:
+            raise RunnerExecutionError(
+                f"Invalid status for ledger resolution {finding_id!r}: {raw_status!r} "
+                "(expected 'resolved' or 'unresolved')"
+            )
+
+        raw_rationale = item.get("rationale")
+        if raw_rationale is not None and not isinstance(raw_rationale, str):
+            raise RunnerExecutionError(
+                f"Expected string 'rationale' for ledger resolution {finding_id!r}"
+            )
+        rationale = (raw_rationale or "").strip()
+
+        if "anchors" in item:
+            raw_anchors = item["anchors"]
+            if not isinstance(raw_anchors, list):
+                raise RunnerExecutionError(
+                    f"Expected 'anchors' array for ledger resolution {finding_id!r}"
+                )
+        else:
+            raw_anchors = []
+
+        anchors = [
+            _parse_code_anchor(anchor_raw, field_name=f"resolutions[{finding_id}].anchor")
+            for anchor_raw in raw_anchors
+        ]
+
+        raw_detail = item.get("still_blocking_detail")
+        if raw_detail is not None and not isinstance(raw_detail, str):
+            raise RunnerExecutionError(
+                f"Expected string or null 'still_blocking_detail' for {finding_id!r}"
+            )
+        still_blocking_detail = raw_detail.strip() if raw_detail and raw_detail.strip() else None
+
+        resolutions.append(
+            LedgerResolutionVerdict(
+                finding_id=finding_id,
+                status=raw_status,
+                rationale=rationale,
+                anchors=anchors,
+                still_blocking_detail=still_blocking_detail,
+            )
+        )
+
+    return summary, resolutions
+
+
 def parse_review_json(text: str, *, run_id: str, round_num: int) -> tuple[str, list[ReviewFinding]]:
     """Parse the final structured review verdict JSON payload from assistant response text."""
     parsed = extract_final_json_object(
@@ -616,3 +1102,15 @@ def parse_skeptic_verdicts_json(
         error_label="valid JSON verdicts",
     )
     return verdicts_from_structured(parsed)
+
+
+def parse_ledger_audit_json(
+    text: str,
+) -> tuple[str, list[LedgerResolutionVerdict]]:
+    """Parse the final structured `LEDGER_AUDIT` JSON resolutions payload strictly."""
+    parsed = extract_final_json_object(
+        text,
+        expected_key="resolutions",
+        error_label="valid ledger audit JSON resolutions",
+    )
+    return ledger_resolutions_from_structured(parsed)

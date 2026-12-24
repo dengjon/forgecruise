@@ -24,16 +24,23 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners._protocol import (
+    CODEX_LEDGER_AUDIT_JSON_SCHEMA,
+    CODEX_REVIEW_JSON_SCHEMA,
+    CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
+    LEDGER_AUDIT_JSON_SCHEMA,
     MAX_REVIEW_DIFF_BYTES,
+    REVIEW_JSON_SCHEMA,
+    SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
     build_coding_prompt,
     build_review_prompt,
+    parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
     truncate_utf8_bytes,
 )
-from forgecruise.runners.codex import CodexRunner
+from forgecruise.runners.codex import CodexRunner, _extract_codex_text
 from forgecruise.runners.mock import _default_target_file
 
 
@@ -446,7 +453,8 @@ def test_codex_runner_calibrated_delta_verify_and_skeptic_parsing(tmp_path: Path
         prior_findings=[prior_finding],
     )
     prompt = build_review_prompt(delta_req)
-    assert "findings: []" in prompt
+    assert "Returning `findings: []` is the expected high-signal verdict" not in prompt
+    assert "Balanced Calibration" in prompt
     assert "Frozen Issue Ledger" in prompt
     assert "run-001-r0-f1" in prompt
     assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
@@ -555,3 +563,450 @@ def test_mock_runner_default_target_file_handles_dot_prefixed_dirs() -> None:
     assert _default_target_file(base.model_copy(update={"allowed_paths": ["app/service.py"]})) == (
         "app/service.py"
     )
+
+
+def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompts(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+
+    # 1. _extract_codex_text ignores reasoning/tool JSONL items and returns final assistant message
+    jsonl_stream = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t-1"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "reasoning",
+                        "text": 'Checking example {"summary":"clean","findings":[]}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "text": '{"summary":"tool noise","findings":[]}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": '{"summary":"Draft","findings":[]}',
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json.dumps(
+                            {
+                                "summary": "Caught blocking regression.",
+                                "findings": [
+                                    {
+                                        "severity": "blocker",
+                                        "category": "correctness",
+                                        "file_path": "forgecruise/specs.py",
+                                        "line": 10,
+                                        "title": "Regression in parser",
+                                        "detail": "Fails on empty input.",
+                                    }
+                                ],
+                            }
+                        ),
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed"}),
+        ]
+    )
+    extracted = _extract_codex_text(jsonl_stream, final_only=True)
+    summary, findings = parse_review_json(extracted, run_id="run-x", round_num=1)
+    assert summary == "Caught blocking regression."
+    assert len(findings) == 1
+
+    # Reasoning-only JSONL stream produces empty string and fails closed (never parses reasoning!)
+    reasoning_only = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {"type": "reasoning", "text": '{"summary":"fake","findings":[]}'},
+        }
+    )
+    assert _extract_codex_text(reasoning_only, final_only=True) == ""
+    with pytest.raises(RunnerExecutionError):
+        parse_review_json(
+            _extract_codex_text(reasoning_only, final_only=True), run_id="r", round_num=0
+        )
+
+    # 2. Truncated outer JSON containing an inner valid dict MUST fail closed!
+    with pytest.raises(RunnerExecutionError):
+        parse_review_json(
+            '{"summary": "truncated", "nested": {"findings": []}',
+            run_id="run-t",
+            round_num=1,
+        )
+    with pytest.raises(RunnerExecutionError):
+        parse_ledger_audit_json('{"summary": "truncated", "nested": {"resolutions": []}')
+    with pytest.raises(RunnerExecutionError):
+        parse_ledger_audit_json('{"summary": "null arr", "resolutions": null}')
+    with pytest.raises(RunnerExecutionError, match="Duplicate"):
+        parse_ledger_audit_json(
+            json.dumps(
+                {
+                    "summary": "dup",
+                    "resolutions": [
+                        {"finding_id": "f1", "status": "resolved", "rationale": "x", "anchors": []},
+                        {
+                            "finding_id": "f1",
+                            "status": "unresolved",
+                            "rationale": "y",
+                            "anchors": [],
+                        },
+                    ],
+                }
+            )
+        )
+
+    # 3. Capability-gated --output-schema passes schema file for LEDGER_AUDIT and DELTA_ATTACK
+    seen_schemas: list[str] = []
+    seen_prompts: list[str] = []
+
+    def schema_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_prompts.append(input)
+        assert "--output-schema" in argv
+        schema_path = Path(argv[argv.index("--output-schema") + 1])
+        seen_schemas.append(schema_path.read_text(encoding="utf-8"))
+        if "ledger_audit" in input:
+            payload = {
+                "summary": "Audited",
+                "resolutions": [
+                    {
+                        "finding_id": "run-1-r0-f1",
+                        "status": "resolved",
+                        "rationale": "Fixed line 1.",
+                        "anchors": [
+                            {
+                                "side": "head",
+                                "file_path": "forgecruise/specs.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                                "quote": "fixed()",
+                            }
+                        ],
+                    }
+                ],
+            }
+        else:
+            payload = {"summary": "Clean delta attack", "findings": []}
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": json.dumps(payload)},
+                }
+            )
+            + "\n",
+            stderr="",
+        )
+
+    runner = CodexRunner(
+        codex_bin="codex",
+        runner_fn=schema_runner,
+        supports_output_schema=True,
+        allow_shell_inspection=False,
+    )
+    huge_delta = ("+line_delta_" + ("x" * 100) + "\n") * 2000
+    prior = ReviewFinding(
+        id="run-1-r0-f1",
+        run_id="run-1",
+        round_num=0,
+        severity=FindingSeverity.BLOCKER,
+        file_path="forgecruise/specs.py",
+        line=1,
+        title="Secret prior ledger title",
+        detail="Prior blocker detail.",
+    )
+    audit_res = runner.run_review(
+        ReviewRequest(
+            run_id="run-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            diff_text=huge_delta,
+            delta_diff_text=huge_delta,
+            delta_changed_files=["forgecruise/specs.py"],
+            review_mode=ReviewMode.LEDGER_AUDIT,
+            prior_findings=[prior],
+        )
+    )
+    assert len(audit_res.ledger_resolutions) == 1
+    assert seen_schemas[0] == CODEX_LEDGER_AUDIT_JSON_SCHEMA
+
+    attack_res = runner.run_review(
+        ReviewRequest(
+            run_id="run-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            diff_text=huge_delta,
+            delta_diff_text=huge_delta,
+            delta_changed_files=["forgecruise/specs.py"],
+            review_mode=ReviewMode.DELTA_ATTACK,
+            prior_findings=[prior],
+        )
+    )
+    assert attack_res.passed is True
+    assert seen_schemas[1] == CODEX_REVIEW_JSON_SCHEMA
+
+    # Zero-bias, zero-lesson, zero-ledger in DELTA_ATTACK, and conditional no-shell wording
+    for prompt_text in seen_prompts:
+        assert "Active Engineering Lessons" not in prompt_text
+        assert "Returning `findings: []` is the expected high-signal verdict" not in prompt_text
+        assert "git diff " not in prompt_text
+        assert "Shell commands are disabled" in prompt_text
+    assert "Secret prior ledger title" not in seen_prompts[1]
+    assert "Frozen Issue Ledger" not in seen_prompts[1]
+
+
+def test_codex_output_schemas_satisfy_openai_strict_mode() -> None:
+    forbidden_schema_keywords = {
+        "$defs",
+        "title",
+        "default",
+        "description",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+    }
+
+    def _assert_openai_strict(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_openai_strict(item)
+            return
+        if not isinstance(node, dict):
+            return
+        for key in node:
+            assert key not in forbidden_schema_keywords, f"Unexpected strict keyword: {key}"
+        if node.get("type") == "object" or "properties" in node:
+            assert node.get("type") == "object"
+            assert node.get("additionalProperties") is False
+            props = node.get("properties")
+            assert isinstance(props, dict)
+            required = node.get("required")
+            assert isinstance(required, list)
+            assert required == list(props.keys())
+            for prop_schema in props.values():
+                _assert_openai_strict(prop_schema)
+        for key, value in node.items():
+            if key != "properties":
+                _assert_openai_strict(value)
+
+    for raw_schema in (
+        CODEX_REVIEW_JSON_SCHEMA,
+        CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
+        CODEX_LEDGER_AUDIT_JSON_SCHEMA,
+    ):
+        _assert_openai_strict(json.loads(raw_schema))
+
+    # Every review schema (standard & Codex strict) MUST preserve the `title` field in properties
+    for raw_review in (REVIEW_JSON_SCHEMA, CODEX_REVIEW_JSON_SCHEMA):
+        finding_item = json.loads(raw_review)["properties"]["findings"]["items"]
+        assert finding_item["properties"]["title"] == {"type": "string"}
+        assert "title" in finding_item["required"]
+
+    # Standard schemas also never require keys absent from properties
+    for raw_std in (REVIEW_JSON_SCHEMA, SKEPTIC_VERIFY_JSON_SCHEMA, LEDGER_AUDIT_JSON_SCHEMA):
+        parsed = json.loads(raw_std)
+        assert set(parsed["required"]).issubset(set(parsed["properties"].keys()))
+
+
+def test_codex_final_only_fails_closed_on_truncated_jsonl_and_failure_events(
+    tmp_path: Path,
+) -> None:
+    """`final_only=True` must NEVER fall back to an earlier draft assistant message on failure."""
+    spec = _sample_spec()
+    draft_event = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json.dumps({"summary": "Draft", "findings": []}),
+            },
+        }
+    )
+
+    truncated_line = (
+        '{"type": "item.completed", "item": {"type": "agent_message", '
+        '"text": "{\\"summary\\":\\"Bug'
+    )
+    fail_closed_streams = [
+        (
+            "turn.failed",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps(
+                        {"type": "turn.failed", "error": {"message": "context window exceeded"}}
+                    ),
+                ]
+            )
+            + "\n",
+            "turn.failed",
+        ),
+        (
+            "terminal error event",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps({"type": "error", "message": "upstream stream interrupted"}),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "error event followed by non-assistant noise",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps({"type": "error", "message": "stream aborted"}),
+                    json.dumps({"type": "item.updated", "item": {"type": "reasoning", "text": ""}}),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "terminal error item without recovery",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {"type": "error", "message": "fatal item error"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "truncated final JSONL tail",
+            "\n".join([draft_event, truncated_line]) + "\n",
+            "truncated or malformed JSONL",
+        ),
+        (
+            "truncated middle JSONL line before turn.completed",
+            "\n".join([draft_event, truncated_line, json.dumps({"type": "turn.completed"})]) + "\n",
+            "truncated or malformed JSONL",
+        ),
+        (
+            "non-object JSONL tail",
+            "\n".join([draft_event, "[1, 2, 3]"]) + "\n",
+            "non-object JSONL",
+        ),
+    ]
+
+    for label, raw_stdout, expected_match in fail_closed_streams:
+
+        def fake_runner(
+            argv: list[str], stream: str = raw_stdout, **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout=stream, stderr="")
+
+        runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
+        with pytest.raises(RunnerExecutionError, match=expected_match) as exc_info:
+            runner.run_review(
+                ReviewRequest(
+                    run_id="run-fail-closed",
+                    spec=spec,
+                    worktree_path=tmp_path,
+                    base_sha="a" * 40,
+                    head_sha="b" * 40,
+                    round_num=1,
+                    diff_text="+x = 1\n",
+                    changed_files=["forgecruise/specs.py"],
+                )
+            )
+        assert exc_info.value is not None, f"Expected failure for case: {label}"
+
+    # Transient mid-stream error followed by a subsequent assistant message + turn.completed passes
+    recovered_stream = (
+        "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t-1"}),
+                json.dumps({"type": "error", "message": "Reconnecting... 1/5"}),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "text": json.dumps(
+                                {
+                                    "summary": "Recovered final verdict.",
+                                    "findings": [
+                                        {
+                                            "severity": "major",
+                                            "category": "correctness",
+                                            "file_path": "forgecruise/specs.py",
+                                            "line": 7,
+                                            "title": "Real bug after reconnect",
+                                            "detail": "Reproduced cleanly.",
+                                        }
+                                    ],
+                                }
+                            ),
+                        },
+                    }
+                ),
+                json.dumps({"type": "turn.completed"}),
+            ]
+        )
+        + "\n"
+    )
+
+    def recovered_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout=recovered_stream, stderr="")
+
+    runner_ok = CodexRunner(codex_bin="codex", runner_fn=recovered_runner)
+    res = runner_ok.run_review(
+        ReviewRequest(
+            run_id="run-recovered",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            round_num=1,
+            diff_text="+x = 1\n",
+            changed_files=["forgecruise/specs.py"],
+        )
+    )
+    assert res.passed is False
+    assert res.summary == "Recovered final verdict."
+    assert len(res.findings) == 1
+    assert res.findings[0].title == "Real bug after reconnect"

@@ -10,7 +10,9 @@ from typing import Any
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import (
     check_review_autofix_gate,
+    check_tree_oid_stagnation,
     check_verify_autofix_gate,
+    execute_autofix_round,
     execute_verify_and_ci,
     sync_pr_for_round,
 )
@@ -22,7 +24,6 @@ from forgecruise.models import (
     PullRequestInfo,
     ReviewFinding,
     ReviewResult,
-    RunPhase,
     RunRecord,
     SpecContract,
     StepKind,
@@ -118,6 +119,9 @@ class ConvergenceLoop:
         frozen_ledger: list[ReviewFinding] = []
         round_counts: list[int] = []
         round_fps: list[set[str]] = []
+        round_prior_closed: list[bool] = []
+        seen_tree_oids: dict[str, int] = {}
+        last_committed_tree_oid: str | None = None
         last_verify_fp = initial_last_verify_fp
         skip_local = cfg.skip_initial_local_checks
         last_diff = ""
@@ -183,6 +187,22 @@ class ConvergenceLoop:
             else:
                 head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
 
+            # Tree-OID anti-stagnation guard BEFORE PR sync:
+            # catches empty/tree-equivalent commits and A -> B -> A tree reverts.
+            paused_tree, last_committed_tree_oid = check_tree_oid_stagnation(
+                self.runtime,
+                spec=spec,
+                run=run,
+                worktree_path=worktree_path,
+                round_num=round_num,
+                initial_round=initial_round,
+                seen_tree_oids=seen_tree_oids,
+                last_committed_tree_oid=last_committed_tree_oid,
+                handoff_stage=cfg.handoff_stage,
+            )
+            if paused_tree is not None:
+                return _fail(paused_tree)
+
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
 
@@ -220,7 +240,7 @@ class ConvergenceLoop:
 
             # 4. Epistemically Isolated 0-Lessons Independent Review
             if not skip_local and not cfg.skip_review:
-                rev_status, run, blocking = execute_review_step(
+                rev_status, run, blocking, prior_closed = execute_review_step(
                     self.runtime,
                     spec=spec,
                     eval_spec=eval_spec,
@@ -247,6 +267,7 @@ class ConvergenceLoop:
                 frozen_ledger = blocking
                 round_counts.append(len(blocking))
                 round_fps.append({normalize_finding_fingerprint(f) for f in blocking})
+                round_prior_closed.append(prior_closed)
                 if rev_status == "failed":
                     paused = check_review_autofix_gate(
                         self.runtime,
@@ -256,6 +277,7 @@ class ConvergenceLoop:
                         blocking=blocking,
                         counts=round_counts,
                         fingerprints=round_fps,
+                        prior_ledger_closed=round_prior_closed,
                         allow_autofix=cfg.allow_autofix,
                         max_autofix_rounds=cfg.max_autofix_rounds,
                         handoff_stage=cfg.handoff_stage,
@@ -264,6 +286,7 @@ class ConvergenceLoop:
                     if paused is not None:
                         return _fail(paused)
                     round_num += 1
+                    brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
                     run, cont = self.run_autofix_round(
                         spec,
                         eval_spec,
@@ -277,6 +300,11 @@ class ConvergenceLoop:
                         immutability_guard,
                         cfg,
                         stop_event,
+                        zero_change_msg=(
+                            f"Convergence guard tripped: Auto-Fix round {round_num} made "
+                            "zero worktree changes after review failure."
+                        ),
+                        zero_change_excerpt=brief,
                     )
                     if not cont:
                         return _fail(run)
@@ -353,7 +381,6 @@ class ConvergenceLoop:
                 return _fail(paused_verify)
 
             round_num += 1
-            before_snap = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
             run, ok = self.run_autofix_round(
                 spec,
                 eval_spec,
@@ -367,19 +394,14 @@ class ConvergenceLoop:
                 immutability_guard,
                 cfg,
                 stop_event,
+                zero_change_msg=(
+                    f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
+                    f"zero worktree changes after verification failure ({cfg.verify_cmd})."
+                ),
+                zero_change_excerpt=failure_log,
             )
             if not ok:
                 return _fail(run)
-            if self.runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snap:
-                msg = (
-                    f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
-                    f"zero worktree changes after verification failure ({cfg.verify_cmd})."
-                )
-                return _fail(
-                    self.runtime.pause_cb(
-                        spec, run, msg, handoff_stage=cfg.handoff_stage, error_excerpt=failure_log
-                    )
-                )
             if current_pr is not None:
                 cfg = ConvergenceConfig(
                     **{**cfg.__dict__, "sync_pr": True, "skip_initial_local_checks": False}
@@ -399,39 +421,25 @@ class ConvergenceLoop:
         guard: SpecImmutabilityGuard,
         cfg: ConvergenceConfig,
         stop_event: threading.Event | None,
+        *,
+        zero_change_msg: str | None = None,
+        zero_change_excerpt: str = "",
     ) -> tuple[RunRecord, bool]:
-        lesson_ids = list(dict.fromkeys([*run.lessons_used, *(item.id for item in active_lessons)]))
-        run = self.runtime.store.update_run(
-            run.model_copy(
-                update={
-                    "phase": RunPhase.AUTO_FIXING,
-                    "autofix_round": round_num,
-                    "lessons_used": lesson_ids,
-                }
-            )
-        )
-        self.runtime.store.append_event(
-            "run.phase_changed",
-            f"Run {run.id} ({spec.id}) starting Auto-Fix round {round_num}.",
-            spec_id=spec.id,
-            run_id=run.id,
-            payload={"phase": RunPhase.AUTO_FIXING.value, "round": round_num},
-        )
-        return self.coding_executor.run_coding(
-            spec=eval_spec,
+        return execute_autofix_round(
+            self.runtime,
+            self.coding_executor,
+            spec=spec,
+            eval_spec=eval_spec,
             run=run,
             worktree_path=worktree_path,
             base_sha=base_sha,
             round_num=round_num,
-            is_autofix=True,
             active_lessons=active_lessons,
             prior_findings=prior_findings,
             verify_failure_output=verify_failure_output,
-            immutability_guard=guard,
-            immutability_spec=spec,
-            runner=cfg.coding_runner,
-            stage=cfg.stage,
-            session_ref=run.coding_session_ref,
-            handoff_stage=cfg.handoff_stage,
+            guard=guard,
+            cfg=cfg,
             stop_event=stop_event,
+            zero_change_msg=zero_change_msg,
+            zero_change_excerpt=zero_change_excerpt,
         )

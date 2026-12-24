@@ -86,6 +86,14 @@ class WorkspaceSandbox(Protocol):
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return current HEAD commit SHA inside `worktree_path`."""
 
+    def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+        """Return the Git tree object ID (`<ref>^{tree}`) inside `worktree_path`."""
+
+    def read_pinned_file_lines(
+        self, worktree_path: Path, ref: str, file_path: str
+    ) -> list[str] | None:
+        """Read pinned file lines at Git `ref:file_path`, returning `None` if absent."""
+
     def run_verify(
         self,
         worktree_path: Path,

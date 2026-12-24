@@ -22,7 +22,10 @@ from forgecruise.models import (
 from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
+    LEDGER_AUDIT_JSON_SCHEMA,
+    REVIEW_JSON_SCHEMA,
     RUNNER_PROXY_ENV_KEYS,
+    SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
     SubprocessFn,
@@ -30,8 +33,11 @@ from forgecruise.runners._protocol import (
     build_review_prompt,
     findings_from_structured,
     format_timeout_partial_output,
+    ledger_resolutions_from_structured,
+    parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
+    review_json_schema_for_mode,
     verdicts_from_structured,
 )
 from forgecruise.workspace import (
@@ -42,65 +48,6 @@ from forgecruise.workspace import (
 
 AGY_EXTRA_ENV_KEYS: frozenset[str] = RUNNER_PROXY_ENV_KEYS | frozenset(
     {"AGY_CLI_DISABLE_AUTO_UPDATE"}
-)
-
-REVIEW_JSON_SCHEMA: str = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "summary": {"type": "string"},
-            "findings": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "severity": {
-                            "type": "string",
-                            "enum": ["blocker", "major", "minor", "nit"],
-                        },
-                        "category": {"type": "string"},
-                        "file_path": {"type": ["string", "null"]},
-                        "line": {"type": ["integer", "null"]},
-                        "title": {"type": "string"},
-                        "detail": {"type": "string"},
-                        "evidence_trace": {"type": "string"},
-                        "spec_clause": {"type": ["string", "null"]},
-                        "origin_finding_id": {"type": ["string", "null"]},
-                    },
-                    "required": ["severity", "category", "title", "detail"],
-                },
-            },
-        },
-        "required": ["summary", "findings"],
-    },
-    separators=(",", ":"),
-)
-
-SKEPTIC_VERIFY_JSON_SCHEMA: str = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "summary": {"type": "string"},
-            "verdicts": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "finding_id": {"type": "string"},
-                        "confirmed": {"type": "boolean"},
-                        "adjusted_severity": {
-                            "type": ["string", "null"],
-                            "enum": ["blocker", "major", "minor", "nit", None],
-                        },
-                        "rationale": {"type": "string"},
-                    },
-                    "required": ["finding_id", "confirmed", "rationale"],
-                },
-            },
-        },
-        "required": ["summary", "verdicts"],
-    },
-    separators=(",", ":"),
 )
 
 # Narrowly match only `agy`'s own `--print-timeout` diagnostic so fast-fail upstream/network
@@ -120,38 +67,47 @@ def _encode_stream_json_prompt(prompt: str) -> str:
 
 
 def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
-    """Parse terminal result envelope from `agy --output-format stream-json` (or flat `json`)."""
+    """Parse terminal result envelope from `agy --output-format stream-json` (or flat `json`).
+
+    For NDJSON `stream-json` output, strictly requires the final non-empty line to be a valid
+    `{"event": "result", "result": {...}}` terminal event (rejecting wrong terminal events or
+    truncated tails).
+    """
     stripped = raw_stdout.strip()
     if not stripped:
         return None
 
-    # Prefer the terminal `{"event": "result", "result": {...}}` NDJSON event.
-    for line in reversed(stripped.splitlines()):
-        candidate = line.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed: Any = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        if "event" in parsed:
-            result_obj = parsed.get("result")
-            if parsed.get("event") == "result" and isinstance(result_obj, dict):
-                return result_obj
-            continue
-
+    # Flat single JSON document (either `{"event": "result", "result": {...}}` or flat envelope).
     try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            result_obj = parsed.get("result")
-            if parsed.get("event") == "result" and isinstance(result_obj, dict):
-                return result_obj
-            if "event" not in parsed:
-                return parsed
+        parsed_whole: Any = json.loads(stripped)
     except json.JSONDecodeError:
-        pass
+        parsed_whole = None
+    else:
+        if isinstance(parsed_whole, dict):
+            if "event" in parsed_whole:
+                result_obj = parsed_whole.get("result")
+                if parsed_whole.get("event") == "result" and isinstance(result_obj, dict):
+                    return result_obj
+                return None
+            return parsed_whole
+        return None
+
+    # Multi-line NDJSON stream: the terminal non-empty event MUST be `event == "result"`.
+    non_empty_lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return None
+    terminal_line = non_empty_lines[-1]
+    if not terminal_line.startswith("{"):
+        return None
+    try:
+        parsed_terminal: Any = json.loads(terminal_line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed_terminal, dict):
+        return None
+    result_obj = parsed_terminal.get("result")
+    if parsed_terminal.get("event") == "result" and isinstance(result_obj, dict):
+        return result_obj
     return None
 
 
@@ -175,6 +131,7 @@ class AntigravityRunner:
         review_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
+        allow_shell_inspection: bool = True,
     ) -> None:
         self.agy_bin = shutil.which(agy_bin) or agy_bin
         self.model = model.strip() if isinstance(model, str) and model.strip() else None
@@ -192,6 +149,7 @@ class AntigravityRunner:
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
         self._runner_fn: SubprocessFn | None = runner_fn
         self._stop_event = stop_event
+        self.allow_shell_inspection = allow_shell_inspection
 
     def _base_flags(
         self,
@@ -367,12 +325,11 @@ class AntigravityRunner:
     ) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
-        prompt = build_review_prompt(request)
-        schema = (
-            SKEPTIC_VERIFY_JSON_SCHEMA
-            if request.review_mode == ReviewMode.SKEPTIC_VERIFY
-            else REVIEW_JSON_SCHEMA
+        prompt = build_review_prompt(
+            request,
+            allow_shell_inspection=self.allow_shell_inspection,
         )
+        schema = review_json_schema_for_mode(request.review_mode)
         argv = [
             *self._base_flags(
                 timeout_sec=effective_timeout,
@@ -393,9 +350,16 @@ class AntigravityRunner:
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
         structured = envelope.get("structured_output")
-        key = "verdicts" if request.review_mode == ReviewMode.SKEPTIC_VERIFY else "findings"
+        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+            key = "verdicts"
+        elif request.review_mode == ReviewMode.LEDGER_AUDIT:
+            key = "resolutions"
+        else:
+            key = "findings"
+
         if structured is not None and (not isinstance(structured, dict) or key not in structured):
             raise RunnerExecutionError(f"Structured output is missing required '{key}' key")
+
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)
@@ -405,6 +369,19 @@ class AntigravityRunner:
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                output_log=text,
+                duration_ms=elapsed_ms,
+            )
+
+        if request.review_mode == ReviewMode.LEDGER_AUDIT:
+            if isinstance(structured, dict):
+                summary, resolutions = ledger_resolutions_from_structured(structured)
+            else:
+                summary, resolutions = parse_ledger_audit_json(text)
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                ledger_resolutions=resolutions,
                 output_log=text,
                 duration_ms=elapsed_ms,
             )
@@ -428,3 +405,12 @@ class AntigravityRunner:
             output_log=text,
             duration_ms=elapsed_ms,
         )
+
+
+__all__ = [
+    "AGY_EXTRA_ENV_KEYS",
+    "LEDGER_AUDIT_JSON_SCHEMA",
+    "REVIEW_JSON_SCHEMA",
+    "SKEPTIC_VERIFY_JSON_SCHEMA",
+    "AntigravityRunner",
+]

@@ -21,12 +21,15 @@ from forgecruise.config import ConfigError, OrcaConfig, ProjectConfig
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    CodeAnchor,
     CodingRequest,
     FindingSeverity,
+    LedgerResolutionVerdict,
     Lesson,
     LessonStatus,
     NeedsHumanGate,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -1034,7 +1037,7 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
             self.review_calls.append(request)
             if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
                 return ReviewResult(summary="Confirmed.", findings=[], verdicts=[])
-            if request.round_num == 0:
+            if request.review_mode == ReviewMode.FULL:
                 return ReviewResult(
                     summary="Update constant V to 2.",
                     findings=[
@@ -1050,7 +1053,32 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
                         )
                     ],
                 )
-            return ReviewResult(summary="All clean.", findings=[])
+            if request.review_mode == ReviewMode.LEDGER_AUDIT:
+                (finding,) = request.prior_findings
+                return ReviewResult(
+                    summary="Version corrected.",
+                    completion_status=ReviewCompletionStatus.COMPLETE,
+                    ledger_resolutions=[
+                        LedgerResolutionVerdict(
+                            finding_id=finding.id,
+                            status="resolved",
+                            rationale="The auto-fix sets V to the expected value of 2.",
+                            anchors=[
+                                CodeAnchor(
+                                    side="head",
+                                    file_path="app/hybrid.py",
+                                    start_line=1,
+                                    end_line=1,
+                                    quote="V = 2",
+                                )
+                            ],
+                        )
+                    ],
+                )
+            assert request.review_mode == ReviewMode.DELTA_ATTACK
+            return ReviewResult(
+                summary="All clean.", completion_status=ReviewCompletionStatus.COMPLETE
+            )
 
     client = OrcaCLIClient(
         cli_bin="orca-ide",
@@ -1093,7 +1121,11 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
             for req in headless_reviewer.review_calls
             if req.review_mode != ReviewMode.SKEPTIC_VERIFY
         ]
-        assert len(primary_reviews) == 2
+        assert [(req.round_num, req.review_mode) for req in primary_reviews] == [
+            (0, ReviewMode.FULL),
+            (1, ReviewMode.LEDGER_AUDIT),
+            (1, ReviewMode.DELTA_ATTACK),
+        ]
 
     # Round 0 launched once; Round 1 Auto-Fix continued via `agent send` on same session
     assert sum(1 for c in orca_calls if c[1:3] == ["agent", "launch"]) == 1

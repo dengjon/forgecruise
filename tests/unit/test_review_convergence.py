@@ -334,12 +334,37 @@ def test_evaluate_convergence_progress_stagnation_and_oscillation() -> None:
     assert ok_stag2 is False
     assert "2 consecutive" in reason_stag2
 
-    # Increasing count trips
+    # Increasing unresolved count trips (prior blocker "a" still open)
     ok_inc, reason_inc = evaluate_convergence_progress(
-        [1, 2], [{"a"}, {"b", "c"}], max_stagnant_rounds=1
+        [1, 2], [{"a"}, {"a", "b"}], max_stagnant_rounds=1
     )
     assert ok_inc is False
     assert "1 -> 2" in reason_inc
+
+    # Genuine closure + newly grounded delta defect ([A] -> [B]) advances within budget
+    assert evaluate_convergence_progress(
+        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, True]
+    ) == (True, "")
+    assert evaluate_convergence_progress(
+        [1, 2],
+        [{"a"}, {"b", "c"}],
+        max_stagnant_rounds=1,
+        round_prior_ledger_closed=[False, True],
+    ) == (True, "")
+    # Without verified prior closure, [A] -> [B] trips stagnation guard
+    ok_unclosed, _ = evaluate_convergence_progress(
+        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, False]
+    )
+    assert ok_unclosed is False
+    # [A] -> [B] -> [A] finding oscillation trips immediately
+    ok_aba, reason_aba = evaluate_convergence_progress(
+        [1, 1, 1],
+        [{"a"}, {"b"}, {"a"}],
+        max_stagnant_rounds=1,
+        round_prior_ledger_closed=[False, True, True],
+    )
+    assert ok_aba is False
+    assert "identical blocking finding set" in reason_aba
 
     # Ping-pong oscillation: finding absent in round r-1 reappears in round r even when count drops
     ok_osc, reason_osc = evaluate_convergence_progress(
@@ -466,7 +491,7 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
         sha_r1 = sandbox.commit_all(wt_path, "fix: update VAL")
         full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
 
-        # Round 1 -> DELTA_VERIFY mode downgrades untouched-file major finding -> passes!
+        # Round 1 -> split LEDGER_AUDIT + DELTA_ATTACK downgrades untouched-file major -> passes!
         res_r1 = orchestrator.execute_review(
             run_id="run-001",
             spec=spec,
@@ -480,11 +505,14 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             prior_findings=build_issue_ledger(res_r0.findings),
         )
         assert res_r1.passed is True
-        assert runner.review_calls[1].review_mode == ReviewMode.DELTA_VERIFY
+        assert runner.review_calls[1].review_mode == ReviewMode.LEDGER_AUDIT
         assert runner.review_calls[1].prev_head_sha == sha_r0
         assert runner.review_calls[1].delta_changed_files == ["app/fix_target.py"]
         assert "-VAL = 1" in runner.review_calls[1].delta_diff_text
         assert len(runner.review_calls[1].prior_findings) == 1
+        assert runner.review_calls[2].review_mode == ReviewMode.DELTA_ATTACK
+        assert runner.review_calls[2].prior_findings == []
+        assert runner.review_calls[2].delta_changed_files == ["app/fix_target.py"]
         assert res_r1.findings[0].severity == FindingSeverity.MINOR
         assert res_r1.findings[0].original_severity == FindingSeverity.MAJOR
         assert res_r1.findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
@@ -504,7 +532,24 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FULL),
         )
         assert res_r1_full.passed is False
-        assert runner.review_calls[2].review_mode == ReviewMode.FULL
+        assert runner.review_calls[3].review_mode == ReviewMode.FULL
+
+        # Explicit legacy review_mode=DELTA_VERIFY preserves single-step legacy mode
+        res_r1_legacy = orchestrator.execute_review(
+            run_id="run-001",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", "app/untouched.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=build_issue_ledger(res_r0.findings),
+            review_mode=ReviewMode.DELTA_VERIFY,
+        )
+        assert res_r1_legacy.passed is True
+        assert runner.review_calls[4].review_mode == ReviewMode.DELTA_VERIFY
 
         # Read-only snapshot guard trips if a rogue reviewer writes into the worktree
         class MutatingReviewRunner(MockRunner):
