@@ -33,6 +33,7 @@ from forgecruise.runners._protocol import (
     build_review_prompt_with_telemetry,
     findings_from_structured,
     format_timeout_partial_output,
+    invocation_error,
     ledger_resolutions_from_structured,
     parse_ledger_audit_json,
     parse_review_json,
@@ -260,7 +261,7 @@ class AntigravityRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise RunnerExecutionError(f"agy failed: {detail}")
+            raise invocation_error(f"agy failed: {detail}")
         if envelope is None:
             detail = stderr.strip() or stdout.strip() or "no terminal result event emitted"
             if _is_agy_print_timeout(detail):
@@ -281,7 +282,7 @@ class AntigravityRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise RunnerExecutionError(f"agy returned {status_val} status: {err_detail}")
+            raise invocation_error(f"agy returned {status_val} status: {err_detail}")
         return envelope, stdout, elapsed_ms
 
     def run_coding(

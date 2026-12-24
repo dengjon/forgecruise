@@ -33,13 +33,17 @@ from forgecruise.models import (
     SpecContract,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
-from forgecruise.runners._protocol import RunnerExecutionError, truncate_utf8_bytes
+from forgecruise.runners._protocol import (
+    RunnerExecutionError,
+    TransientRunnerError,
+    truncate_utf8_bytes,
+)
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _HSPACE_RE = re.compile(r"[ \t]+")
-
+_REVIEW_RETRY_DELAYS = (5.0, 10.0)
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
 _TITLE_STOPWORDS: frozenset[str] = frozenset(
@@ -3273,10 +3277,21 @@ class ReviewOrchestrator:
                 return runner.run_review(request, stop_event=sub_stop)
             return runner.run_review(request)
 
-        if self.agent_call_semaphore is None:
-            return _call()
-        with self.agent_call_semaphore:
-            return _call()
+        # Release the shared agent slot while this individual call backs off.
+        wait_event = sub_stop if sub_stop is not None else threading.Event()
+        delays = iter(_REVIEW_RETRY_DELAYS)
+        while True:
+            try:
+                if self.agent_call_semaphore is None:
+                    return _call()
+                with self.agent_call_semaphore:
+                    return _call()
+            except TransientRunnerError:
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                if wait_event.is_set() or wait_event.wait(delay):
+                    raise RuntimeError("Independent review cancelled") from None
 
     def _select_skeptic_candidates(
         self,

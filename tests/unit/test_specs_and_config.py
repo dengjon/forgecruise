@@ -36,6 +36,7 @@ from forgecruise.config import (
     HostKind,
     PrCreationMode,
     ProjectConfig,
+    PrReportConfig,
     ReviewPolicyConfig,
     RunnerKind,
     SpecIdStrategy,
@@ -2095,3 +2096,96 @@ def test_concurrency_config_defaults_bounds_and_layered_override_precedence(
     assert ctx_with_local.config.path_overlap_policy == PathOverlapPolicy.DEFER
     assert ctx_with_local.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
     assert ctx_with_local.config.shutdown_grace_sec == 15
+
+
+def test_pr_report_config_defaults_layered_overrides_and_validation(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    # 1. Defaults
+    cfg = ProjectConfig()
+    assert isinstance(cfg.pr_report, PrReportConfig)
+    assert cfg.pr_report.format == "structured"
+    assert cfg.pr_report.include_diff_summary is True
+    assert cfg.pr_report.max_changed_files_listed == 30
+    assert cfg.pr_report.max_body_bytes == 48 * 1024
+    assert cfg.pr_report.refresh_after_convergence is True
+    assert cfg.pr_report.enable_coding_notes is True
+
+    # 2. `pr_report: null` normalizes cleanly to defaults
+    null_cfg = ProjectConfig.model_validate({"project_name": "demo", "pr_report": None})
+    assert null_cfg.pr_report == PrReportConfig()
+
+    # 3. Unknown key and non-mapping rejected
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ProjectConfig.model_validate({"pr_report": {"unknown_key": True}})
+    with pytest.raises(ConfigError, match="pr_report"):
+        ProjectConfig.model_validate({"pr_report": True})
+
+    # 4. Layered precedence: workspace -> project -> local global -> local project
+    ws_root = tmp_path / "ws-pr-report"
+    ws_cfg = WorkspaceConfig(
+        pr_report=PrReportConfig(
+            format="structured",
+            max_changed_files_listed=40,
+            refresh_after_convergence=False,
+        )
+    )
+    assert ws_cfg.pr_report.max_changed_files_listed == 40
+    save_workspace_config(ws_root, ws_cfg)
+
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "pr_report": {
+                    "max_changed_files_listed": 25,
+                    "enable_coding_notes": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_no_local = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_no_local.config.pr_report.format == "structured"
+    assert ctx_no_local.config.pr_report.max_changed_files_listed == 25
+    assert ctx_no_local.config.pr_report.refresh_after_convergence is False
+    assert ctx_no_local.config.pr_report.enable_coding_notes is False
+
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "pr_report": {
+                    "refresh_after_convergence": True,
+                    "max_body_bytes": 16384,
+                },
+                "projects": {
+                    "svc": {
+                        "pr_report": {
+                            "format": "minimal",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_with_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_with_local.config.pr_report.format == "minimal"
+    assert ctx_with_local.config.pr_report.max_changed_files_listed == 25
+    assert ctx_with_local.config.pr_report.refresh_after_convergence is True
+    assert ctx_with_local.config.pr_report.max_body_bytes == 16384
+    assert ctx_with_local.config.pr_report.enable_coding_notes is False
+
+    # 5. Local overlay rejects unknown nested pr_report key cleanly
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"pr_report": {"bogus_flag": 1}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="bogus_flag"):
+        load_workspace_project_context(ws_root, "svc", env={})

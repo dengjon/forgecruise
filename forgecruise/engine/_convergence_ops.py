@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,8 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    FindingDelta,
+    FindingDisposition,
     HandoffStage,
     PullRequestInfo,
     PullRequestState,
@@ -31,7 +35,313 @@ from forgecruise.models import (
     StepStatus,
     TimelineStep,
 )
+from forgecruise.pr_report import (
+    CodingPrNotes,
+    PromotionMemberRow,
+    PrReportContext,
+)
 from forgecruise.review import evaluate_convergence_progress
+
+
+def build_promotion_member_rows(
+    runtime: EngineRuntime, merged_members: Sequence[SpecContract]
+) -> list[PromotionMemberRow]:
+    """Collect control-plane PR/merge metadata rows for Promotion member Specs."""
+    rows: list[PromotionMemberRow] = []
+    for member in merged_members:
+        runs = runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
+        m_run = runs[0] if runs else runtime.store.get_latest_run_for_spec(member.id)
+        rows.append(
+            PromotionMemberRow(
+                spec_id=member.id,
+                title=member.title,
+                owner=member.owner,
+                pr_number=m_run.pr_number if m_run is not None else None,
+                merge_sha=m_run.merge_sha if m_run is not None else None,
+            )
+        )
+    return rows
+
+
+def build_pr_report_context(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord | None = None,
+    branch_name: str | None = None,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    diff_text: str = "",
+    changed_files: Sequence[str] = (),
+    path_boundary_passed: bool | None = None,
+    path_boundary_reason: str = "",
+    stage: str = "converge",
+    verify_cmd: str | None = None,
+    verify_mode: str | None = None,
+    verify_status: str = "pending",
+    verify_exit_code: int | None = None,
+    verify_duration_ms: int | None = None,
+    remote_ci_status: str = "pending",
+    remote_ci_summary: str = "",
+    review_status: str = "pending",
+    review_label: str = "Independent Review",
+    review_rounds: int = 0,
+    review_summary: str = "",
+    review_blocking_count: int = 0,
+    review_non_blocking_count: int = 0,
+    review_refuted_count: int = 0,
+    autofix_rounds: int = 0,
+    lessons_used_in_coding: Sequence[str] | None = None,
+    coding_notes: CodingPrNotes | None = None,
+    is_final: bool = False,
+) -> PrReportContext:
+    """Build deterministic control-plane `PrReportContext` from runtime state."""
+    eff_notes = coding_notes if runtime.config.pr_report.enable_coding_notes else None
+    eff_lessons = (
+        list(lessons_used_in_coding)
+        if lessons_used_in_coding is not None
+        else (list(run.lessons_used) if run is not None else [])
+    )
+    eff_branch = branch_name or (run.branch_name if run is not None else None)
+    return PrReportContext(
+        run_id=run.id if run is not None else None,
+        stage=stage,
+        branch_name=eff_branch,
+        base_sha=base_sha if base_sha is not None else (run.base_sha if run is not None else None),
+        head_sha=head_sha if head_sha is not None else (run.head_sha if run is not None else None),
+        diff_text=diff_text,
+        changed_files=list(changed_files),
+        protected_paths=list(runtime.config.protected_paths),
+        protected_target_branch=runtime.config.is_protected_branch(spec.target_branch),
+        path_boundary_passed=path_boundary_passed,
+        path_boundary_reason=path_boundary_reason,
+        verify_cmd=verify_cmd,
+        verify_status=verify_status,
+        verify_exit_code=verify_exit_code,
+        verify_duration_ms=verify_duration_ms,
+        verify_mode=verify_mode,
+        remote_ci_status=remote_ci_status,
+        remote_ci_summary=remote_ci_summary,
+        review_status=review_status,
+        review_label=review_label,
+        review_rounds=review_rounds,
+        review_summary=review_summary,
+        review_blocking_count=review_blocking_count,
+        review_non_blocking_count=review_non_blocking_count,
+        review_refuted_count=review_refuted_count,
+        autofix_rounds=autofix_rounds,
+        lessons_used_in_coding=eff_lessons,
+        merge_strategy=runtime.resolve_merge_strategy(spec).value,
+        coding_notes=eff_notes,
+        is_final=is_final,
+    )
+
+
+def build_post_convergence_pr_context(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    pr: PullRequestInfo | None,
+    base_sha: str,
+    head_sha: str,
+    diff_text: str,
+    changed_files: Sequence[str],
+    round_num: int,
+    stage: str,
+    verify_cmd: str,
+    verify_mode: str | None,
+    skip_review: bool,
+    review_label: str,
+    check_remote_ci: bool,
+    coding_notes: CodingPrNotes | None = None,
+    dispatch_only: bool = False,
+) -> PrReportContext:
+    """Assemble post-convergence `PrReportContext` from recorded timeline steps and findings."""
+    steps = runtime.store.list_steps(run.id)
+    findings = runtime.store.list_findings(run.id)
+
+    review_steps = [step for step in steps if step.kind == StepKind.REVIEW]
+    verify_steps = [step for step in steps if step.kind == StepKind.VERIFY]
+
+    if skip_review:
+        review_status = "skipped"
+        review_rounds = 0
+        review_summary = "Skipped (integration_review: false)."
+    elif review_steps:
+        review_status = "dispatch_passed" if dispatch_only else "passed"
+        review_rounds = len(review_steps)
+        review_summary = review_steps[-1].summary
+    else:
+        review_status = "dispatch_passed" if dispatch_only else "passed"
+        review_rounds = 1
+        review_summary = "Previously verified head_sha unchanged."
+
+    if not skip_review and review_steps:
+        final_round = review_steps[-1].round_num
+        latest_findings = [
+            f for f in findings if f.round_num == final_round and f.delta != FindingDelta.FIXED
+        ]
+    else:
+        latest_findings = []
+    blocking_count = sum(
+        1
+        for f in latest_findings
+        if f.severity.blocks_merge and f.disposition == FindingDisposition.ACTIVE
+    )
+    refuted_count = sum(
+        1 for f in findings if f.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+    )
+    non_blocking_count = sum(
+        1
+        for f in latest_findings
+        if not (f.severity.blocks_merge and f.disposition == FindingDisposition.ACTIVE)
+        and f.disposition != FindingDisposition.REFUTED_BY_VERIFIER
+    )
+
+    verify_duration_ms = verify_steps[-1].duration_ms if verify_steps else run.verify_ms
+    verify_status = "dispatch_passed" if dispatch_only else "passed"
+    if dispatch_only or not check_remote_ci or pr is None:
+        remote_ci_status = "pending" if dispatch_only else "not_applicable"
+        remote_ci_summary = ""
+    else:
+        remote_ci_status = pr.checks_status.value
+        remote_ci_summary = pr.checks_summary
+
+    return build_pr_report_context(
+        runtime,
+        spec=spec,
+        run=run,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        diff_text=diff_text,
+        changed_files=changed_files,
+        path_boundary_passed=True,
+        stage=stage,
+        verify_cmd=verify_cmd,
+        verify_mode=verify_mode,
+        verify_status=verify_status,
+        verify_exit_code=0,
+        verify_duration_ms=verify_duration_ms,
+        remote_ci_status=remote_ci_status,
+        remote_ci_summary=remote_ci_summary,
+        review_status=review_status,
+        review_label=review_label,
+        review_rounds=review_rounds,
+        review_summary=review_summary,
+        review_blocking_count=blocking_count,
+        review_non_blocking_count=non_blocking_count,
+        review_refuted_count=refuted_count,
+        autofix_rounds=round_num,
+        lessons_used_in_coding=run.lessons_used,
+        coding_notes=coding_notes,
+        is_final=not dispatch_only,
+    )
+
+
+def build_pre_review_pr_context(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    base_sha: str,
+    head_sha: str,
+    diff_text: str,
+    changed_files: Sequence[str],
+    round_num: int,
+    cfg: Any,
+    coding_notes: CodingPrNotes | None = None,
+) -> PrReportContext:
+    """Build honest pre-review `PrReportContext` from a `ConvergenceConfig`."""
+    verify_mode = (
+        spec.base_sync_strategy.value
+        if spec.is_promotion
+        else ("trial_merge" if cfg.verify_with_trial_merge else "worktree")
+    )
+    return build_pr_report_context(
+        runtime,
+        spec=spec,
+        run=run,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        diff_text=diff_text,
+        changed_files=changed_files,
+        path_boundary_passed=True,
+        stage="promotion" if spec.is_promotion else cfg.stage,
+        verify_cmd=cfg.verify_cmd,
+        verify_mode=verify_mode,
+        verify_status="pending",
+        remote_ci_status="pending" if cfg.check_remote_ci else "not_applicable",
+        review_status="skipped" if cfg.skip_review else "pending",
+        review_label=cfg.review_label,
+        autofix_rounds=round_num,
+        lessons_used_in_coding=run.lessons_used,
+        coding_notes=coding_notes,
+    )
+
+
+def refresh_pr_body_after_convergence(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    outcome: Any,
+    changed_files: Sequence[str],
+    cfg: Any,
+    coding_notes: CodingPrNotes | None = None,
+) -> None:
+    """Refresh an open PR body with final passed evidence without pushing."""
+    pr = outcome.pr
+    if pr is None or not (cfg.sync_pr and runtime.config.pr_report.refresh_after_convergence):
+        return
+    if cfg.pr_body_renderer is None and cfg.pr_body is not None:
+        return
+
+    verify_mode = (
+        spec.base_sync_strategy.value
+        if spec.is_promotion
+        else ("trial_merge" if cfg.verify_with_trial_merge else "worktree")
+    )
+    final_ctx = build_post_convergence_pr_context(
+        runtime,
+        spec=spec,
+        run=outcome.run,
+        pr=pr,
+        base_sha=outcome.base_sha,
+        head_sha=outcome.head_sha,
+        diff_text=outcome.diff_text,
+        changed_files=changed_files,
+        round_num=outcome.round_num,
+        stage="promotion" if spec.is_promotion else cfg.stage,
+        verify_cmd=cfg.verify_cmd,
+        verify_mode=verify_mode,
+        skip_review=cfg.skip_review,
+        review_label=cfg.review_label,
+        check_remote_ci=cfg.check_remote_ci,
+        coding_notes=coding_notes,
+        dispatch_only=False,
+    )
+    body = (
+        cfg.pr_body_renderer(final_ctx)
+        if cfg.pr_body_renderer is not None
+        else render_pr_body(spec, ctx=final_ctx, config=runtime.config.pr_report)
+    )
+    try:
+        runtime.host.ensure_pull_request(
+            spec=spec,
+            branch_name=outcome.run.branch_name,
+            target_branch=spec.target_branch,
+            head_sha=outcome.head_sha,
+            body=body,
+            force_push=False,
+            refresh_number=pr.number,
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            runtime.store.append_event(
+                "pr.body_refresh_failed",
+                f"Non-fatal error refreshing PR #{pr.number} body after convergence: {exc}",
+                spec_id=spec.id,
+                run_id=outcome.run.id,
+                payload={"pr_number": pr.number, "error": str(exc)},
+            )
 
 
 def sync_pr_for_round(
@@ -40,14 +350,32 @@ def sync_pr_for_round(
     spec: SpecContract,
     run: RunRecord,
     worktree_path: Path,
+    base_sha: str,
     head_sha: str,
     diff_text: str,
+    changed_files: Sequence[str],
     round_num: int,
-    pr_body: str | None,
-    force_push: bool,
-    handoff_stage: HandoffStage,
+    cfg: Any,
+    coding_notes: CodingPrNotes | None = None,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
-    body = pr_body if pr_body is not None else render_pr_body(spec)
+    pre_ctx = build_pre_review_pr_context(
+        runtime,
+        spec,
+        run,
+        base_sha,
+        head_sha,
+        diff_text,
+        changed_files,
+        round_num,
+        cfg,
+        coding_notes,
+    )
+    if cfg.pr_body_renderer is not None:
+        body = cfg.pr_body_renderer(pre_ctx)
+    elif cfg.pr_body is not None:
+        body = cfg.pr_body
+    else:
+        body = render_pr_body(spec, ctx=pre_ctx, config=runtime.config.pr_report)
     try:
         pr = runtime.host.ensure_pull_request(
             spec=spec,
@@ -55,10 +383,12 @@ def sync_pr_for_round(
             target_branch=spec.target_branch,
             head_sha=head_sha,
             body=body,
-            force_push=force_push,
+            force_push=cfg.force_push,
         )
         if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(worktree_path, run.branch_name, force=force_push)
+            runtime.push_target_branch_to_origin(
+                worktree_path, run.branch_name, force=cfg.force_push
+            )
     except Exception as exc:
         runtime.record_step(
             run.id,
@@ -74,7 +404,7 @@ def sync_pr_for_round(
                 spec,
                 run,
                 f"Failed to synchronize PR: {exc}",
-                handoff_stage=handoff_stage,
+                handoff_stage=cfg.handoff_stage,
                 error_excerpt=str(exc),
             ),
         )
@@ -100,7 +430,7 @@ def sync_pr_for_round(
     )
     if not pr.mergeable:
         msg = f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}."
-        return False, pr, runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage)
+        return False, pr, runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
     return True, pr, run
 
 
@@ -192,23 +522,18 @@ def execute_verify_and_ci(
     base_sha: str,
     head_sha: str,
     last_diff: str,
+    changed_files: Sequence[str],
     round_num: int,
     current_pr: PullRequestInfo | None,
     skip_local: bool,
-    sync_pr: bool,
-    check_remote_ci: bool,
-    verify_cmd: str,
-    verify_with_trial_merge: bool,
-    pr_body: str | None,
-    force_push: bool,
-    handoff_stage: HandoffStage,
-    ci_poll_attempts: int,
-    ci_poll_sleep_sec: float,
+    cfg: Any,
+    coding_notes: CodingPrNotes | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
     verify_step: TimelineStep | None = None
+    verify_cmd = cfg.verify_cmd
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
@@ -216,7 +541,7 @@ def execute_verify_and_ci(
         if not recheck.passed:
             return (
                 "paused",
-                runtime.pause_path(spec, run, recheck.reason, handoff_stage=handoff_stage),
+                runtime.pause_path(spec, run, recheck.reason, handoff_stage=cfg.handoff_stage),
                 current_pr,
                 "",
             )
@@ -236,7 +561,7 @@ def execute_verify_and_ci(
                 verify_cmd,
                 stop_event=stop_event,
             )
-            if verify_with_trial_merge
+            if cfg.verify_with_trial_merge
             else call_with_optional_stop_event(
                 runtime.sandbox.run_verify,
                 worktree_path,
@@ -245,18 +570,19 @@ def execute_verify_and_ci(
             )
         )
 
-    if not sync_pr and check_remote_ci and cmd_res.succeeded and current_pr is None:
+    if not cfg.sync_pr and cfg.check_remote_ci and cmd_res.succeeded and current_pr is None:
         pr_ok, current_pr, run = sync_pr_for_round(
             runtime,
             spec=spec,
             run=run,
             worktree_path=worktree_path,
+            base_sha=base_sha,
             head_sha=head_sha,
             diff_text=last_diff,
+            changed_files=changed_files,
             round_num=round_num,
-            pr_body=pr_body,
-            force_push=force_push,
-            handoff_stage=handoff_stage,
+            cfg=cfg,
+            coding_notes=coding_notes,
         )
         if not pr_ok:
             if verify_step is not None:
@@ -270,15 +596,15 @@ def execute_verify_and_ci(
             return "paused", run, current_pr, ""
 
     refreshed_pr = current_pr
-    if check_remote_ci and current_pr is not None:
+    if cfg.check_remote_ci and current_pr is not None:
         polled_pr, poll_failed = poll_pr_for_head_sha(
             runtime,
             spec=spec,
             run=run,
             current_pr=current_pr,
             expected_head_sha=head_sha,
-            attempts=ci_poll_attempts,
-            sleep_sec=ci_poll_sleep_sec,
+            attempts=cfg.ci_poll_attempts,
+            sleep_sec=cfg.ci_poll_sleep_sec,
         )
         if poll_failed:
             if verify_step is not None:
@@ -298,7 +624,7 @@ def execute_verify_and_ci(
                 spec,
                 run,
                 f"Transient host error polling PR #{current_pr.number} status.",
-                handoff_stage=handoff_stage,
+                handoff_stage=cfg.handoff_stage,
             )
             return "paused", paused, current_pr, ""
         assert polled_pr is not None
@@ -319,7 +645,7 @@ def execute_verify_and_ci(
         refreshed_pr=refreshed_pr,
         head_sha=head_sha,
         verify_cmd=verify_cmd,
-        check_remote_ci=check_remote_ci,
+        check_remote_ci=cfg.check_remote_ci,
     )
     if verify_step is not None:
         runtime.finish_step(
@@ -352,7 +678,7 @@ def execute_verify_and_ci(
         msg = f"PR #{refreshed_pr.number} has merge conflicts with {spec.target_branch}."
         return (
             "paused",
-            runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage),
+            runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage),
             refreshed_pr,
             "",
         )

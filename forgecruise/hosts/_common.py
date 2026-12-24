@@ -23,6 +23,7 @@ from forgecruise.config import (
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
 )
+from forgecruise.models import PullRequestInfo, PullRequestState
 from forgecruise.workspace import GitRepoLocks, build_sanitized_env
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -704,6 +705,21 @@ def ensure_remote_branch(
         if fetch_proc.returncode == 0 and ref_proc.returncode == 0 and ref_proc.stdout.strip():
             return ref_proc.stdout.strip()
         return base_sha
+
+
+def check_refresh_target(
+    pr: PullRequestInfo | None, number: int, branch_name: str, target_branch: str, head_sha: str
+) -> None:
+    """Publish final evidence only on the original open PR and verified revision."""
+    if (
+        pr is None
+        or pr.state != PullRequestState.OPEN
+        or pr.number != number
+        or pr.branch_name != branch_name
+        or pr.target_branch != target_branch
+        or pr.head_sha != head_sha
+    ):
+        raise GitHostError(f"PR #{number} disappeared or changed before report refresh")
 
 
 def push_remote_branch(

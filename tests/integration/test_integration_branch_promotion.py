@@ -208,12 +208,24 @@ def test_full_integration_branch_and_promotion_lifecycle_with_autofix_and_merge_
     assert len(autofix_steps) == 1
     assert autofix_steps[0].lessons_injected == ["LES-001"]
 
-    # Verify Promotion PR body includes Markdown rollup table of merged member Specs
+    # Verify Promotion PR body includes structured 8-section report + Included Specs table
+    from forgecruise.pr_report import validate_pr_body
+
     assert isinstance(engine.host, LocalGitAdapter)
     pr_body = engine.host.pr_store.get_local_pr_body(pr_number=promo_run.pr_number)
     assert pr_body is not None
+    assert validate_pr_body(pr_body).ok is True, validate_pr_body(pr_body).errors
+    assert "## Summary (ELI5)" in pr_body
+    assert "## What Changed" in pr_body
+    assert "### Included Specs (2)" in pr_body
     assert "FIX-001" in pr_body and "alice" in pr_body
     assert "FIX-002" in pr_body and "bob" in pr_body
+    assert "**Holistic Promotion Review:** Passed" in pr_body
+    assert "**Local verification:** Passed" in pr_body
+    assert "`trial_merge`" in pr_body
+    assert "0 Lessons injected" in pr_body
+    assert "git revert -m 1 <merge_sha>" in pr_body
+    assert "<!--" not in pr_body
 
     # Approve Promotion PR -> default `merge` strategy produces a 2-parent merge commit on `main`
     merged_promo = engine.approve_pr(promo.id, approver="lead")
@@ -590,6 +602,7 @@ def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotect
             head_sha: str,
             body: str,
             force_push: bool = True,
+            refresh_number: int | None = None,
         ) -> PullRequestInfo:
             pr = super().ensure_pull_request(
                 spec=spec,
@@ -598,6 +611,7 @@ def test_remote_authoritative_resolve_target_sha_and_require_checks_on_unprotect
                 head_sha=head_sha,
                 body=body,
                 force_push=force_push,
+                refresh_number=refresh_number,
             )
             return pr.model_copy(update={"checks_status": self.checks_status})
 

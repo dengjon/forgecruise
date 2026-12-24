@@ -24,6 +24,7 @@ from forgecruise.models import (
     ReviewResult,
     RunPhase,
     RunRecord,
+    SpecContract,
     SpecKind,
     SpecStatus,
     StepKind,
@@ -1771,3 +1772,241 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
     assert runtime_store.verification_matches(
         run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
     )
+
+
+def test_full_run_renders_honest_two_phase_structured_pr_body_and_handles_refresh_error(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import PrReportConfig
+    from forgecruise.pr_report import validate_pr_body
+    from forgecruise.runners._protocol import build_review_prompt
+
+    class _NotesMockRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            res = super().run_coding(request, lessons)
+            notes_block = (
+                "Implemented requested change.\n\n"
+                "```forgecruise-pr-notes\n"
+                '{"eli5": "Adds a clean helper for structured PR verification.", '
+                '"problem_and_why": "Ensures reviewers see concrete verification evidence.", '
+                '"what_changed": ["Added helper module"], '
+                '"performance": "None, because helper only runs once per PR.", '
+                '"risk_notes": "Scoped to app/ only.", '
+                '"unverified": ["Live GitHub App webhook"]}\n'
+                "```\n"
+            )
+            return res.model_copy(update={"output_log": notes_block})
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(
+            self, repo_root: Path, store: RuntimeStore, *, fail_refresh: bool = False
+        ) -> None:
+            super().__init__(repo_root, store)
+            self.fail_refresh = fail_refresh
+            self.pr_sync_calls: list[tuple[str, bool]] = []
+
+        def ensure_pull_request(
+            self,
+            *,
+            spec: SpecContract,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+            refresh_number: int | None = None,
+        ) -> PullRequestInfo:
+            if not force_push:
+                assert refresh_number is not None
+            self.pr_sync_calls.append((body, force_push))
+            if self.fail_refresh and not force_push:
+                raise RuntimeError("transient host 503 during PR body refresh")
+            return super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+                refresh_number=refresh_number,
+            )
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RecordingHost(temp_repo, runtime_store)
+    runner = _NotesMockRunner()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="structured-pr-full",
+        title="Verify two-phase structured PR rendering",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert run.pr_number is not None
+
+    # Pre-review sync (force_push=True) had honest Pending state; post-convergence refresh
+    # (force_push=False) updated PR body to Passed without re-pushing!
+    assert len(host.pr_sync_calls) == 2
+    pre_body, pre_force = host.pr_sync_calls[0]
+    final_body, final_force = host.pr_sync_calls[1]
+    assert pre_force is True
+    assert final_force is False
+
+    assert validate_pr_body(pre_body).ok is True, validate_pr_body(pre_body).errors
+    assert validate_pr_body(final_body).ok is True, validate_pr_body(final_body).errors
+    assert "Pending" in pre_body
+    assert "**Local verification:** Passed" in final_body
+    assert "**Independent Review:** Passed" in final_body
+    assert "0 Lessons injected" in final_body
+    assert "Adds a clean helper for structured PR verification." in final_body
+    assert "<!--" not in final_body
+
+    # Epistemic Reviewer Isolation: zero lessons and zero coding PR notes in review prompt
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    assert review_steps and all(s.lessons_injected == [] for s in review_steps)
+    assert len(runner.review_calls) == 1
+    review_prompt = build_review_prompt(runner.review_calls[0])
+    assert "Adds a clean helper for structured PR verification." not in review_prompt
+    assert "forgecruise-pr-notes" not in review_prompt
+
+    # Transient PR body refresh failure must NOT pause a passed run; appends event instead
+    _create_branch(temp_repo, "feat/refresh-err")
+    failing_host = _RecordingHost(temp_repo, runtime_store, fail_refresh=True)
+    engine_err = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg.model_copy(update={"pr_report": PrReportConfig()}),
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=_NotesMockRunner(),
+        host=failing_host,
+    )
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="refresh-nonfatal",
+        title="Verify transient PR refresh failure is non-fatal",
+        target_branch="feat/refresh-err",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    runs2 = engine_err.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+    events = runtime_store.list_events(since_id=0)
+    assert any(
+        ev.event_type == "pr.body_refresh_failed" and ev.spec_id == spec2.id for ev in events
+    )
+
+
+def test_post_convergence_pr_body_reports_zero_blocking_after_autofix_resolves_round0_findings(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.pr_report import validate_pr_body
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.pr_sync_calls: list[tuple[str, bool]] = []
+
+        def ensure_pull_request(
+            self,
+            *,
+            spec: SpecContract,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+            refresh_number: int | None = None,
+        ) -> PullRequestInfo:
+            if not force_push:
+                assert refresh_number is not None
+            self.pr_sync_calls.append((body, force_push))
+            return super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+                refresh_number=refresh_number,
+            )
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RecordingHost(temp_repo, runtime_store)
+    # Round 0 emits 1 blocking finding, Auto-Fix resolves it, round 1 passes cleanly.
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="autofix-clears-blocking",
+        title="Verify post-autofix PR body reports zero blocking findings",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    runner = MockRunner(
+        {
+            spec.id: MockScenario(
+                initial_files={
+                    "app/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"
+                },
+                autofix_files_by_round={
+                    1: {"app/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"}
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            title="Incorrect operator in add()",
+                            detail="Subtraction used instead of addition.",
+                            file_path="app/calc.py",
+                            line=2,
+                        )
+                    ],
+                    1: [],
+                },
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    # Last ensure_pull_request call is the post-convergence refresh (`force_push=False`).
+    final_body, final_force = host.pr_sync_calls[-1]
+    assert final_force is False
+    assert validate_pr_body(final_body).ok is True, validate_pr_body(final_body).errors
+    assert "**Independent Review:** Passed (2 round(s), 1 auto-fix round(s))" in final_body
+    assert "**Findings summary:** 0 blocking, 0 non-blocking" in final_body

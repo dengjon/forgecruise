@@ -8,6 +8,7 @@ import stat
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from forgecruise.config import (
@@ -142,6 +143,30 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
     )
     assert updated.checks_status == CheckStatus.FAILED
     assert any(cmd[:3] == [adapter.gh_bin, "pr", "edit"] for cmd in recorded_cmds)
+
+    # A refresh must never push, create, or publish evidence for a different head.
+    recorded_cmds.clear()
+
+    def refresh(sha: str) -> None:
+        adapter.ensure_pull_request(
+            spec=spec,
+            branch_name=pr.branch_name,
+            target_branch="main",
+            head_sha=sha,
+            body="Final evidence",
+            force_push=False,
+            refresh_number=pr.number,
+        )
+
+    refresh(pr.head_sha)
+    with pytest.raises(GitHostError):
+        refresh("different")
+    pr_exists = False
+    with pytest.raises(GitHostError):
+        refresh(pr.head_sha)
+    pr_exists = True
+    assert all(cmd[0] != adapter.git_bin and "create" not in cmd for cmd in recorded_cmds)
+    assert sum(cmd[1:3] == ["pr", "edit"] for cmd in recorded_cmds) == 1
 
     # Comment, approve, and squash-merge
     adapter.post_comment(pr_number=42, body="Independent review clean")
@@ -1074,3 +1099,69 @@ def test_github_cli_adapter_merge_retries_transient_errors_and_fails_fast_on_con
             commit_title="feat: genuine conflict",
         )
     assert conflict_attempts == 1
+
+
+def test_pr_sync_recovers_after_lost_create_response_and_edit_timeout(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        action = argv[2]
+        calls.append(action)
+        if action == "view":
+            if "create" not in calls:
+                return subprocess.CompletedProcess(argv, 1, "", "no pull requests found")
+            payload = dict(
+                number=42,
+                url="https://example.org/pull/42",
+                headRefName="feature",
+                baseRefName="main",
+                headRefOid="abc123",
+                state="OPEN",
+            )
+            return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+        if calls.count(action) == 1:
+            return subprocess.CompletedProcess(argv, 1, "", "net/http: TLS handshake timeout")
+        if action == "create":
+            return subprocess.CompletedProcess(argv, 1, "", "a pull request already exists")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    adapter = GitHubCLIAdapter(
+        tmp_path, push_branch=False, runner_fn=run, read_retry_base_delay_sec=0
+    )
+    pr = adapter.ensure_pull_request(
+        spec=_sample_spec(),
+        branch_name="feature",
+        target_branch="main",
+        head_sha="abc123",
+        body="update",
+    )
+    assert pr.number == 42
+    assert calls == ["view", "create", "create", "view", "edit", "edit", "view"]
+
+
+def test_status_retries_but_comment_does_not(tmp_path: Path) -> None:
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 1, "", "HTTP 503"),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 1, "", "TLS handshake timeout"),
+        ]
+    )
+    adapter = GitHubCLIAdapter(tmp_path, runner_fn=run, read_retry_base_delay_sec=0)
+    adapter.set_commit_status(sha="deadbeef", state="success", context="verify")
+    assert run.call_count == 2
+    with pytest.raises(GitHostError, match="TLS handshake timeout"):
+        adapter.post_comment(pr_number=42, body="review")
+    assert run.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["HTTP 403: bad gateway", "401 Unauthorized: EOF", "validation failed: line 502", "PR #503"],
+)
+def test_status_deterministic_error_does_not_retry(tmp_path: Path, detail: str) -> None:
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, "", detail))
+    adapter = GitHubCLIAdapter(tmp_path, runner_fn=run, read_retry_base_delay_sec=0)
+    with pytest.raises(GitHostError):
+        adapter.set_commit_status(sha="deadbeef", state="success", context="verify")
+    run.assert_called_once()

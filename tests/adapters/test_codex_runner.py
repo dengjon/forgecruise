@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from forgecruise.models import (
@@ -33,13 +34,16 @@ from forgecruise.runners._protocol import (
     SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
+    TransientRunnerError,
     build_coding_prompt,
     build_review_prompt,
+    is_transient_runner_error,
     parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
     truncate_utf8_bytes,
 )
+from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, _extract_codex_text
 from forgecruise.runners.mock import _default_target_file
 
@@ -1137,3 +1141,75 @@ def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetr
     assert res_delta.truncated_bytes == res_cut.truncated_bytes
     assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
     assert res_delta.truncated_files == ["forgecruise/b.py"]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "There was a network issue connecting to the server, please try again.",
+        "TLS handshake timeout",
+        "connection reset by peer",
+        "connection refused",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "no such host",
+        "i/o timeout",
+        "Client.Timeout",
+        "network unreachable",
+        "remote end closed connection",
+        "HTTP 502",
+        "status 503",
+        "status code: 504",
+        "server error, please try again",
+    ],
+)
+def test_transient_runner_errors(detail: str) -> None:
+    assert is_transient_runner_error(detail)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "401: connection reset",
+        "HTTP 403: service unavailable",
+        "bad credentials: HTTP 503",
+        "unauthorized: bad gateway",
+        "forbidden: gateway timeout",
+        "line 502",
+        "schema validation error: network issue connecting",
+        "invalid JSON: HTTP 502",
+        "please try again",
+        "server permission denied, please try again",
+    ],
+)
+def test_deterministic_runner_errors(detail: str) -> None:
+    assert not is_transient_runner_error(detail)
+
+
+@pytest.mark.parametrize("runner_type", [AntigravityRunner, CodexRunner])
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        (
+            "There was a network issue connecting to the server, please try again.",
+            TransientRunnerError,
+        ),
+        ("401 bad credentials", RunnerExecutionError),
+        ("invalid JSON", RunnerExecutionError),
+    ],
+)
+def test_runner_invocation_error_type(tmp_path: Path, runner_type, detail, expected) -> None:
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, "", detail))
+    with pytest.raises(RunnerExecutionError) as error:
+        runner_type(runner_fn=run)._invoke(["runner"], prompt="test", cwd=tmp_path, timeout_sec=30)
+    assert type(error.value) is expected
+    run.assert_called_once()
+
+
+def test_agy_transient_failure_status(tmp_path: Path) -> None:
+    payload = json.dumps({"status": "ERROR", "error": "TLS handshake timeout"})
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, payload, ""))
+    with pytest.raises(TransientRunnerError):
+        AntigravityRunner(runner_fn=run)._invoke(
+            ["agy"], prompt="test", cwd=tmp_path, timeout_sec=30
+        )

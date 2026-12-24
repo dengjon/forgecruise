@@ -7,6 +7,7 @@ import inspect
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 from forgecruise.config import ReviewPolicyConfig, load_config
@@ -33,9 +34,13 @@ from forgecruise.review import (
     partition_diff_shards,
     split_unified_diff_by_file,
 )
-from forgecruise.runners.codex import RunnerExecutionError
+from forgecruise.runners._protocol import (
+    RunnerExecutionError,
+    RunnerTimeoutError,
+    TransientRunnerError,
+)
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.workspace import GitWorktreeSandbox, combine_stop_events
 
 
 def _sample_spec() -> SpecContract:
@@ -668,3 +673,94 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
             )
     finally:
         sandbox.cleanup_worktree(wt_path)
+
+
+@pytest.mark.parametrize("mode", [ReviewMode.FULL, ReviewMode.SKEPTIC_VERIFY])
+def test_retry_individual_review_call(tmp_path: Path, mode: ReviewMode) -> None:
+    runner = Mock()
+    result = ReviewResult(summary="ok")
+    runner.run_review.side_effect = [TransientRunnerError("reset"), result]
+    stop = Mock(spec=threading.Event)
+    stop.is_set.return_value = stop.wait.return_value = False
+    orch = ReviewOrchestrator(sandbox=Mock(), runner=runner)
+    request = ReviewRequest(
+        run_id="run-001",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="a",
+        head_sha="b",
+        diff_text="",
+        review_mode=mode,
+    )
+    assert orch._invoke_review(runner, request, stop_event=stop) is result
+    assert runner.run_review.call_args_list == [call(request, stop_event=stop)] * 2
+    stop.wait.assert_called_once_with(5.0)
+
+
+@pytest.mark.parametrize(
+    ("error", "delays"),
+    [
+        (TransientRunnerError("reset"), [5.0, 10.0]),
+        (RunnerExecutionError("invalid JSON"), []),
+        (RunnerTimeoutError("timeout", timeout_sec=30, elapsed_ms=30000), []),
+    ],
+)
+def test_review_retry_limit(error: RunnerExecutionError, delays: list[float]) -> None:
+    runner = Mock()
+    runner.run_review.side_effect = error
+    stop = Mock(spec=threading.Event)
+    stop.is_set.return_value = stop.wait.return_value = False
+    orch = ReviewOrchestrator(sandbox=Mock(), runner=runner)
+    with pytest.raises(type(error)) as raised:
+        orch._invoke_review(runner, Mock(), stop_event=stop)
+    assert raised.value is error
+    assert runner.run_review.call_count == len(delays) + 1
+    assert stop.wait.call_args_list == [call(delay) for delay in delays]
+
+
+def test_shard_retry_only_repeats_failed_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("forgecruise.review._REVIEW_RETRY_DELAYS", (0, 0))
+    calls: list[int | None] = []
+
+    def review(request: ReviewRequest) -> ReviewResult:
+        calls.append(request.shard_index)
+        if request.shard_index == 2 and calls.count(2) == 1:
+            raise TransientRunnerError("reset")
+        return ReviewResult(summary="ok")
+
+    runner = Mock(run_review=review)
+    orch = ReviewOrchestrator(
+        sandbox=Mock(spec=["snapshot_worktree_state"]),
+        runner=runner,
+        policy=ReviewPolicyConfig(shard_large_diffs=True, shard_diff_threshold_bytes=8192),
+    )
+    files = ["a.py", "b.py"]
+    diff = "".join(f"diff --git a/{name} b/{name}\n+{'x' * 6000}\n" for name in files)
+    result = orch.execute_review(
+        run_id="run-001",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="a",
+        head_sha="b",
+        round_num=0,
+        diff_text=diff,
+        changed_files=files,
+    )
+    assert result.passed
+    assert calls.count(1) == 1 and calls.count(2) == 2
+
+
+def test_review_cancellation_interrupts_backoff() -> None:
+    runner = Mock()
+    runner.run_review.side_effect = TransientRunnerError("reset")
+    stop = threading.Event()
+    stop.wait = Mock(side_effect=lambda delay: stop.set() or True)
+    orch = ReviewOrchestrator(sandbox=Mock(), runner=runner)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        orch._invoke_review(runner, Mock(), stop_event=stop)
+    runner.run_review.assert_called_once()
+    assert stop.is_set()
+    combined = combine_stop_events(threading.Event(), stop)
+    assert combined is not None and combined.wait(0)

@@ -35,6 +35,7 @@ from forgecruise.hosts._common import (
     bound_ci_log,
     build_host_subprocess_env,
     check_branch_arg,
+    check_refresh_target,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -162,17 +163,13 @@ _TRANSIENT_MERGE_ERROR_MARKERS: tuple[str, ...] = (
     "mergeability",
     "try again",
 )
-_TRANSIENT_GH_READ_ERROR_MARKERS: tuple[str, ...] = (
+_TRANSIENT_GH_ERROR_MARKERS: tuple[str, ...] = (
     "something went wrong while executing your query",
-    "502",
-    "503",
-    "504",
     "bad gateway",
     "service unavailable",
     "gateway timeout",
     "tls handshake timeout",
     "connection reset",
-    "eof",
     "i/o timeout",
     "connection refused",
     "temporary failure in name resolution",
@@ -204,9 +201,17 @@ def _is_transient_merge_error(detail: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_MERGE_ERROR_MARKERS)
 
 
-def _is_transient_gh_read_error(detail: str) -> bool:
+def _is_transient_gh_error(detail: str) -> bool:
     lowered = detail.lower()
-    return any(marker in lowered for marker in _TRANSIENT_GH_READ_ERROR_MARKERS)
+    if re.search(
+        r"\b(?:401|403|422|unauthorized|forbidden|bad credentials|permission denied|"
+        r"authentication failed|validation|conflict|already exists|schema|invalid json)\b",
+        lowered,
+    ):
+        return False
+    if re.search(r"\b(?:http|status(?: code)?)[ :]+50[234]\b|\beof\s*$", lowered):
+        return True
+    return any(marker in lowered for marker in _TRANSIENT_GH_ERROR_MARKERS)
 
 
 def _is_already_exists_pr_error(detail: str) -> bool:
@@ -784,7 +789,7 @@ class GitHubCLIAdapter:
                 return proc
 
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            if retry_transient and attempt + 1 < attempts and _is_transient_gh_read_error(detail):
+            if retry_transient and attempt + 1 < attempts and _is_transient_gh_error(detail):
                 delay = self.read_retry_base_delay_sec * (2**attempt)
                 if delay > 0:
                     self._sleep_fn(delay)
@@ -1013,7 +1018,7 @@ class GitHubCLIAdapter:
             cmd.extend(["-f", f"description={description[:140]}"])
         if target_url:
             cmd.extend(["-f", f"target_url={target_url}"])
-        self._exec_gh(cmd, check=True, use_bot_token=True)
+        self._exec_gh(cmd, check=True, use_bot_token=True, retry_transient=True)
 
     def get_failed_checks_log(
         self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
@@ -1140,6 +1145,7 @@ class GitHubCLIAdapter:
                 body,
             ],
             use_bot_token=True,
+            retry_transient=True,
         )
         refreshed = self.get_pull_request(branch_name=branch_name, pr_number=pr_number)
         if refreshed is None:
@@ -1155,19 +1161,22 @@ class GitHubCLIAdapter:
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Push `branch_name` (when enabled) and create or update the GitHub Pull Request."""
         push_remote_branch(
             branch_name=branch_name,
             head_sha=head_sha,
             force_push=force_push,
-            push_branch=self.push_branch,
+            push_branch=self.push_branch and refresh_number is None,
             repo_locks=self.repo_locks,
             run_git=self._run_git,
         )
 
         title = f"{spec.id}: {spec.title}"
         existing = self.get_pull_request(branch_name=branch_name)
+        if refresh_number is not None:
+            check_refresh_target(existing, refresh_number, branch_name, target_branch, head_sha)
         if existing is not None and existing.state == PullRequestState.OPEN:
             return self._edit_open_pr(
                 pr_number=existing.number,
@@ -1193,6 +1202,7 @@ class GitHubCLIAdapter:
             ],
             check=False,
             use_bot_token=True,
+            retry_transient=True,
         )
         if create_proc.returncode != 0:
             raw_detail = (

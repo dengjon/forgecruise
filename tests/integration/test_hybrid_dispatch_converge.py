@@ -1461,3 +1461,110 @@ def test_hybrid_dispatch_round1_delta_attack_catches_regression_and_converges_ro
         review_steps = [step for step in detail.steps if step.kind == StepKind.REVIEW]
         assert len(review_steps) == 3
         assert all(step.lessons_injected == [] for step in review_steps)
+
+
+def test_dispatch_then_converge_updates_structured_pr_body_across_stages(
+    tmp_path: Path,
+) -> None:
+    """Dispatch opens PR with Dispatch local passed + Converge Pending; Converge refreshes."""
+    from forgecruise.pr_report import validate_pr_body
+    from forgecruise.runners._protocol import build_review_prompt
+
+    env = _init_hybrid_two_host_env(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        dispatch_verify_cmd="python3 -c \"print('dispatch fast check ok')\"",
+        converge_verify_cmd="pytest -q",
+    )
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={"worker_role": WorkerRole.DISPATCH, "host_id": "laptop-pr"}
+    )
+    cfg_b = load_config(env["host_b_specs"]).model_copy(
+        update={"worker_role": WorkerRole.CONVERGE, "host_id": "server-pr"}
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec_store_b = FilesystemSpecStore(
+        specs_root_path(env["host_b_specs"], cfg_b), repo_root=env["host_b_specs"]
+    )
+    spec = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="hybrid-pr-report",
+        title="Verify structured PR report across Dispatch and Converge",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", f"feat(specs): add {spec.id}")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+        RuntimeStore(runtime_db_path(env["host_b_specs"])) as store_b,
+    ):
+        host_a = LocalGitAdapter(env["host_a_target"], shared_pr_store)
+        host_b = LocalGitAdapter(env["host_b_target"], shared_pr_store)
+        runner_b = MockRunner()
+
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=MockRunner(),
+            host=host_a,
+            handoff_channel=GitStateChannel(env["host_a_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_a_specs"], specs_root=specs_root_path(env["host_a_specs"], cfg_a)
+            ),
+        )
+        engine_b = WorkflowEngine(
+            repo_root=env["host_b_target"],
+            config=cfg_b,
+            spec_store=spec_store_b,
+            store=store_b,
+            sandbox=GitWorktreeSandbox(env["host_b_target"], protected_paths=cfg_b.protected_paths),
+            runner=runner_b,
+            host=host_b,
+            handoff_channel=GitStateChannel(env["host_b_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_b_specs"], specs_root=specs_root_path(env["host_b_specs"], cfg_b)
+            ),
+        )
+
+        # Stage 1: Dispatch opens PR with honest Dispatch-local passed + Converge Pending
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 1
+        assert runs_a[0].phase == RunPhase.HANDED_OFF
+        pr_number = runs_a[0].pr_number
+        assert pr_number is not None
+
+        dispatch_body = host_a.pr_store.get_local_pr_body(pr_number=pr_number)
+        assert dispatch_body is not None
+        assert validate_pr_body(dispatch_body).ok is True, validate_pr_body(dispatch_body).errors
+        assert "Dispatch local passed" in dispatch_body
+        assert "Converge verification **Pending**" in dispatch_body
+        assert "<!--" not in dispatch_body
+
+        # Stage 2: Converge runs Independent Review + pytest -q and refreshes PR body
+        runs_b = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b) == 1
+        assert runs_b[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+        converge_body = host_b.pr_store.get_local_pr_body(pr_number=pr_number)
+        assert converge_body is not None
+        assert validate_pr_body(converge_body).ok is True, validate_pr_body(converge_body).errors
+        assert "**Local verification:** Passed" in converge_body
+        assert "pytest -q" in converge_body
+        assert "**Independent Review:** Passed" in converge_body
+        assert "0 Lessons injected" in converge_body
+        assert "<!--" not in converge_body
+
+        # Review prompt never received coding notes or lessons
+        assert len(runner_b.review_calls) == 1
+        rev_prompt = build_review_prompt(runner_b.review_calls[0])
+        assert "forgecruise-pr-notes" not in rev_prompt
