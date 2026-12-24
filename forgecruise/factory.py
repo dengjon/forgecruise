@@ -16,6 +16,7 @@ from forgecruise.config import (
     WorkspaceContext,
     WorkspaceMode,
 )
+from forgecruise.detect import RunnerCapabilities
 from forgecruise.engine import WorkflowEngine
 from forgecruise.engine._helpers import (
     default_headless_review_kind,
@@ -122,8 +123,28 @@ def build_runner(
     review_timeout_sec: int | None = None,
     orca_config: OrcaConfig | None = None,
     sandbox: WorkspaceSandbox | None = None,
+    capabilities: RunnerCapabilities | None = None,
+    explicit_consent: bool = True,
+    allow_shell_inspection: bool = True,
 ) -> AgentRunner:
-    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`."""
+    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`.
+
+    Never falls back implicitly to `MockRunner` or switches providers silently, and
+    gates auto-approving providers (`antigravity`) behind `explicit_consent`.
+    """
+    requested_kind = (
+        runner_kind.value if isinstance(runner_kind, RunnerKind) else str(runner_kind).strip()
+    )
+    if capabilities is not None:
+        cap_runner = capabilities.runner.strip().lower()
+        if cap_runner == "agy":
+            cap_runner = RunnerKind.ANTIGRAVITY.value
+        if cap_runner != requested_kind.lower():
+            raise ConfigError(
+                f"Runner capability mismatch: requested {requested_kind!r} "
+                f"but capabilities belong to {capabilities.runner!r}"
+            )
+
     if runner_kind == RunnerKind.ORCA:
         return OrcaAgentRunner(
             orca_config=orca_config or OrcaConfig(),
@@ -134,20 +155,40 @@ def build_runner(
             sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
         )
     if runner_kind == RunnerKind.ANTIGRAVITY:
+        if not explicit_consent:
+            raise ConfigError(
+                "Runner 'antigravity' requires explicit user consent because it uses "
+                "non-interactive auto-approval (`--dangerously-skip-permissions`)."
+            )
         return AntigravityRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
     if runner_kind == RunnerKind.CODEX:
+        if (
+            capabilities is not None
+            and capabilities.requires_explicit_consent
+            and not explicit_consent
+        ):
+            raise ConfigError(f"Runner {requested_kind!r} requires explicit user consent.")
         return CodexRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
-    return MockRunner()
+    if runner_kind == RunnerKind.MOCK:
+        return MockRunner()
+    raise ConfigError(
+        f"Unsupported runner kind {runner_kind!r}; refusing implicit fallback to mock "
+        "or another provider."
+    )
 
 
 def build_host(

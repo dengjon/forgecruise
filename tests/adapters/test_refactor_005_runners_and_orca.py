@@ -78,11 +78,20 @@ def _git(repo: Path, *args: str) -> str:
 
 
 def _make_fake_cli_script(tmp_path: Path, name: str, *, mode: str) -> Path:
-    """Create an executable script that sleeps on 'SLOW' prompt and succeeds on 'FAST' prompt."""
+    """Create an executable script supporting `--version`/`--help` and SLOW/FAST prompts."""
     script_path = tmp_path / name
     if mode == "codex":
         body = f"""#!{sys.executable}
 import json, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.178.0")
+    sys.exit(0)
+if args == ["exec", "--help"]:
+    print("--sandbox workspace-write read-only --approve-for-me --ephemeral --ignore-rules")
+    sys.exit(0)
+assert "--sandbox" in args and "workspace-write" in args and "--approve-for-me" in args, args
+assert "--full-auto" not in args, args
 prompt = sys.stdin.read()
 if "FIX-901" in prompt:
     time.sleep(20)
@@ -92,6 +101,13 @@ print(json.dumps(msg))
     else:
         body = f"""#!{sys.executable}
 import json, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.6.4")
+    sys.exit(0)
+if args == ["--help"]:
+    print("--dangerously-skip-permissions --sandbox")
+    sys.exit(0)
 prompt = sys.stdin.read()
 if "FIX-901" in prompt:
     time.sleep(20)
