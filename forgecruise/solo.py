@@ -15,12 +15,16 @@ import contextlib
 import hashlib
 import os
 import re
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from forgecruise.scheduler import ProcessFileLock
 
 from forgecruise.config import ConfigError, ReviewPolicyConfig, RunnerKind
 from forgecruise.detect import (
@@ -485,7 +489,12 @@ def _classify_coding_error(exc: Exception, *, timed_out: bool, cancelled: bool) 
 def _is_worktree_clean(sandbox: WorkspaceSandbox, worktree_path: Path) -> bool:
     if isinstance(sandbox, GitWorktreeSandbox):
         status = sandbox._run_git(
-            ["status", "--porcelain", "--untracked-files=all"],
+            [
+                "status",
+                "--porcelain",
+                "--ignored=matching",
+                "--untracked-files=all",
+            ],
             cwd=worktree_path,
             check=True,
         ).stdout
@@ -499,6 +508,17 @@ def _local_branch_exists(sandbox: WorkspaceSandbox, branch_name: str) -> bool:
         return True
     except WorkspaceError:
         return False
+
+
+def _ensure_owner_rwx_dir(path: Path) -> None:
+    """Restore owner `rwx` permissions on a non-symlink directory (e.g. Go `GOMODCACHE`)."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    mode = stat.S_IMODE(st.st_mode)
+    desired = mode | stat.S_IRWXU
+    if desired != mode:
+        os.chmod(path, desired)
 
 
 def _safe_remove_task_cache(store: SoloStore, task_id: str) -> None:
@@ -522,6 +542,14 @@ def _safe_remove_task_cache(store: SoloStore, task_id: str) -> None:
     resolved_repo = store.repo_root.resolve()
     if resolved_cache.is_relative_to(resolved_repo):
         raise SoloLandingError(f"Refusing to remove task cache inside repository: {resolved_cache}")
+
+    # Restore owner rwx on non-symlink directories top-down before unlinking
+    # so read-only caches (e.g. Go GOMODCACHE 0555 dirs / 0444 files) clean cleanly.
+    _ensure_owner_rwx_dir(resolved_cache)
+    for dirpath, dirnames, _filenames in os.walk(resolved_cache, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        for dname in dirnames:
+            _ensure_owner_rwx_dir(current / dname)
 
     for dirpath, dirnames, filenames in os.walk(resolved_cache, topdown=False, followlinks=False):
         current = Path(dirpath)
@@ -692,6 +720,8 @@ class SoloTaskRunner:
             review_name = _normalize_runner_name(options.review_runner)
         elif self._injected_review_runner is not None:
             review_name = _normalize_runner_name(infer_runner_kind(self._injected_review_runner))
+        elif coding_name == RunnerKind.MOCK.value:
+            review_name = RunnerKind.MOCK.value
         elif self._injected_coding_runner is not None:
             review_name = coding_name
         elif env.recommended_review_runner is not None:
@@ -985,26 +1015,38 @@ class SoloTaskRunner:
         }
 
         # Atomically allocate task ID, create isolated worktree, acquire per-task liveness lock,
-        # and persist initial RUNNING receipt under repo_lock.
-        with self.store.repo_lock(mode="solo_init"):
-            base_sha = sandbox.resolve_local_branch_sha(base_branch)
-            task_id = (
-                normalize_solo_task_id(options.task_id)
-                if options.task_id is not None
-                else self.store.next_task_id()
-            )
-            title, slug = _derive_title_and_slug(cleaned_goal, options.title, task_id)
-            branch_name = validate_git_branch_name(
-                options.branch_name or f"solo/{task_id.lower()}",
-                field_name="branch_name",
-            )
-            task_lock = self.store.task_lock(task_id, mode="solo_run", skip_if_locked=True)
-            task_lock.acquire()
-            if task_lock.skipped:
-                raise SoloPreconditionError(
-                    f"Solo task {task_id} lock is already held by another worker."
+        # and persist initial RUNNING receipt under repo_lock. Everything after task_lock is
+        # acquired stays guarded by the single try/except/finally block so neither task_lock
+        # nor RUNNING status can leak on setup errors or interrupts.
+        task_lock: ProcessFileLock | None = None
+        active_task_id: str | None = None
+        try:
+            with self.store.repo_lock(mode="solo_init"):
+                base_sha = sandbox.resolve_local_branch_sha(base_branch)
+                task_id = (
+                    normalize_solo_task_id(options.task_id)
+                    if options.task_id is not None
+                    else self.store.next_task_id()
                 )
-            try:
+                existing = self.store.get_task(task_id)
+                if existing is not None:
+                    raise SoloPreconditionError(
+                        f"Solo task {task_id} already exists "
+                        f"(status={existing.status.value!r}); refusing to overwrite existing "
+                        "task receipt."
+                    )
+                title, slug = _derive_title_and_slug(cleaned_goal, options.title, task_id)
+                branch_name = validate_git_branch_name(
+                    options.branch_name or f"solo/{task_id.lower()}",
+                    field_name="branch_name",
+                )
+                candidate_lock = self.store.task_lock(task_id, mode="solo_run", skip_if_locked=True)
+                candidate_lock.acquire()
+                if candidate_lock.skipped:
+                    raise SoloPreconditionError(
+                        f"Solo task {task_id} lock is already held by another worker."
+                    )
+                task_lock = candidate_lock
                 worktree_path = sandbox.create_new_worktree(task_id, branch_name, base_sha)
                 record = self.store.save_task(
                     SoloTaskRecord(
@@ -1030,99 +1072,97 @@ class SoloTaskRunner:
                         is_simulated=is_simulated,
                     )
                 )
-            except BaseException:
-                task_lock.release()
-                raise
+                active_task_id = task_id
 
-        emitter = _ProgressEmitter(
-            self._progress_callback,
-            task_id=task_id,
-            start_monotonic=start_monotonic,
-            heartbeat_interval_sec=options.heartbeat_interval_sec,
-        )
-        emitter.emit(
-            "init",
-            f"Prepared isolated worktree for {task_id} off {base_branch} ({base_sha[:12]}).",
-            round_num=0,
-            status=SoloTaskStatus.RUNNING,
-            head_sha=base_sha,
-        )
-
-        # In-memory SpecContract (zero FilesystemSpecStore mutations, never passed into L1).
-        spec = SpecContract(
-            id=task_id,
-            title=title,
-            kind=options.kind,
-            status=SpecStatus.ACTIVE,
-            target_branch=base_branch,
-            spec_review=False,
-            spec_approved=True,
-            allowed_paths=list(allowed_paths),
-            authorized_protected_paths=list(authorized_protected_paths),
-            verify_cmd=verify_cmd,
-            coding_timeout_sec=_clamp_request_timeout(options.coding_timeout_sec),
-            review_timeout_sec=_clamp_request_timeout(options.review_timeout_sec),
-            coding_model=options.coding_model,
-            coding_effort=options.coding_effort,
-            review_model=options.review_model,
-            review_effort=options.review_effort,
-            slug=slug,
-            body_markdown=cleaned_goal,
-            file_path="",
-        )
-
-        review_policy = options.review_policy or ReviewPolicyConfig()
-        review_orchestrator = (
-            ReviewOrchestrator(
-                sandbox=sandbox,
-                runner=review_inst,
-                policy=review_policy,
-                review_timeout_sec=_clamp_request_timeout(options.review_timeout_sec),
-            )
-            if review_inst is not None
-            else None
-        )
-        task_cache_dir = self.store.task_cache_dir(task_id, create=True)
-        total_deadline = (
-            start_monotonic + options.total_timeout_sec
-            if options.total_timeout_sec > 0
-            else start_monotonic
-        )
-
-        def _remaining_total_sec() -> float:
-            return total_deadline - time.monotonic()
-
-        def _finish(updated: SoloTaskRecord, *, phase: str = "done") -> SoloTaskRecord:
-            final = self.store.save_task(
-                updated.model_copy(update={"duration_ms": emitter.elapsed_ms()})
+            emitter = _ProgressEmitter(
+                self._progress_callback,
+                task_id=task_id,
+                start_monotonic=start_monotonic,
+                heartbeat_interval_sec=options.heartbeat_interval_sec,
             )
             emitter.emit(
-                phase,
-                final.failure_reason or f"Solo task {task_id} finished with {final.status.value}.",
-                round_num=final.autofix_rounds,
-                status=final.status,
-                head_sha=final.head_sha,
+                "init",
+                f"Prepared isolated worktree for {task_id} off {base_branch} ({base_sha[:12]}).",
+                round_num=0,
+                status=SoloTaskStatus.RUNNING,
+                head_sha=base_sha,
             )
-            return final
 
-        round_num = 0
-        head_sha = base_sha
-        base_tree_oid = sandbox.get_tree_oid(worktree_path, base_sha)
-        prev_head_sha: str | None = None
-        frozen_ledger: list[ReviewFinding] = []
-        round_blocking_counts: list[int] = []
-        round_fingerprints: list[set[str]] = []
-        round_prior_ledger_closed: list[bool] = []
-        seen_tree_oids: dict[str, int] = {}
-        last_committed_tree_oid: str | None = None
-        last_verify_fp: str | None = None
-        coding_session_ref: str | None = None
-        prior_findings_for_autofix: list[ReviewFinding] = []
-        verify_failure_for_autofix = ""
-        review_rounds = 0
-        completed_autofix_rounds = 0
+            # In-memory SpecContract (zero FilesystemSpecStore mutations, never passed into L1).
+            spec = SpecContract(
+                id=task_id,
+                title=title,
+                kind=options.kind,
+                status=SpecStatus.ACTIVE,
+                target_branch=base_branch,
+                spec_review=False,
+                spec_approved=True,
+                allowed_paths=list(allowed_paths),
+                authorized_protected_paths=list(authorized_protected_paths),
+                verify_cmd=verify_cmd,
+                coding_timeout_sec=_clamp_request_timeout(options.coding_timeout_sec),
+                review_timeout_sec=_clamp_request_timeout(options.review_timeout_sec),
+                coding_model=options.coding_model,
+                coding_effort=options.coding_effort,
+                review_model=options.review_model,
+                review_effort=options.review_effort,
+                slug=slug,
+                body_markdown=cleaned_goal,
+                file_path="",
+            )
 
-        try:
+            review_policy = options.review_policy or ReviewPolicyConfig()
+            review_orchestrator = (
+                ReviewOrchestrator(
+                    sandbox=sandbox,
+                    runner=review_inst,
+                    policy=review_policy,
+                    review_timeout_sec=_clamp_request_timeout(options.review_timeout_sec),
+                )
+                if review_inst is not None
+                else None
+            )
+            task_cache_dir = self.store.task_cache_dir(task_id, create=True)
+            total_deadline = (
+                start_monotonic + options.total_timeout_sec
+                if options.total_timeout_sec > 0
+                else start_monotonic
+            )
+
+            def _remaining_total_sec() -> float:
+                return total_deadline - time.monotonic()
+
+            def _finish(updated: SoloTaskRecord, *, phase: str = "done") -> SoloTaskRecord:
+                final = self.store.save_task(
+                    updated.model_copy(update={"duration_ms": emitter.elapsed_ms()})
+                )
+                emitter.emit(
+                    phase,
+                    final.failure_reason
+                    or f"Solo task {task_id} finished with {final.status.value}.",
+                    round_num=final.autofix_rounds,
+                    status=final.status,
+                    head_sha=final.head_sha,
+                )
+                return final
+
+            round_num = 0
+            head_sha = base_sha
+            base_tree_oid = sandbox.get_tree_oid(worktree_path, base_sha)
+            prev_head_sha: str | None = None
+            frozen_ledger: list[ReviewFinding] = []
+            round_blocking_counts: list[int] = []
+            round_fingerprints: list[set[str]] = []
+            round_prior_ledger_closed: list[bool] = []
+            seen_tree_oids: dict[str, int] = {}
+            last_committed_tree_oid: str | None = None
+            last_verify_fp: str | None = None
+            coding_session_ref: str | None = None
+            prior_findings_for_autofix: list[ReviewFinding] = []
+            verify_failure_for_autofix = ""
+            review_rounds = 0
+            completed_autofix_rounds = 0
+
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return _finish(
@@ -1469,6 +1509,10 @@ class SoloTaskRunner:
                         }
                     )
                 )
+
+                # Scrub untracked and gitignored files AFTER Step 3/4 guards so Step 5 Review
+                # and Step 6 Verify execute strictly against the frozen committed `head_sha` tree.
+                sandbox.clean_untracked_worktree_artifacts(worktree_path)
 
                 # -----------------------------------------------------------
                 # Step 5: Independent Review (frozen head_sha, 0 Lessons)
@@ -1930,21 +1974,25 @@ class SoloTaskRunner:
                     )
                 )
         except BaseException:
-            with contextlib.suppress(Exception):
-                fresh = self.store.get_task(task_id)
-                if fresh is not None and fresh.status == SoloTaskStatus.RUNNING:
-                    self.store.save_task(
-                        fresh.model_copy(
-                            update={
-                                "status": SoloTaskStatus.NEEDS_ATTENTION,
-                                "failure_reason": "Interrupted before completion",
-                                "duration_ms": emitter.elapsed_ms(),
-                            }
+            if active_task_id is not None:
+                with contextlib.suppress(Exception):
+                    fresh = self.store.get_task(active_task_id)
+                    if fresh is not None and fresh.status == SoloTaskStatus.RUNNING:
+                        self.store.save_task(
+                            fresh.model_copy(
+                                update={
+                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                    "failure_reason": "Interrupted before completion",
+                                    "duration_ms": max(
+                                        0, int((time.monotonic() - start_monotonic) * 1000)
+                                    ),
+                                }
+                            )
                         )
-                    )
             raise
         finally:
-            task_lock.release()
+            if task_lock is not None:
+                task_lock.release()
 
 
 class SoloLander:

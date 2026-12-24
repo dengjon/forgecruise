@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from forgecruise.config import ReviewPolicyConfig, RunnerKind
+from forgecruise.detect import DetectedSoloEnvironment, RunnerCapabilities, detect_solo_environment
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -33,6 +34,7 @@ from forgecruise.solo import (
     SOLO_DEFAULT_PROTECTED_PATHS,
     SoloLander,
     SoloLandingError,
+    SoloPreconditionError,
     SoloProgressEvent,
     SoloRunOptions,
     SoloTaskRunner,
@@ -1224,3 +1226,313 @@ def test_config_and_cli_protected_paths_merged_without_legacy_tests_default(tmp_
     lander = SoloLander(store)
     with pytest.raises(SoloLandingError, match="boundary_blocked"):
         lander.merge(rec.task_id)
+
+
+def test_safe_remove_task_cache_handles_readonly_dirs_like_go_modcache(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    external_target = tmp_path / "external_keep_dir"
+    external_target.mkdir()
+    external_file = external_target / "keep.txt"
+    external_file.write_text("do not delete or chmod\n", encoding="utf-8")
+
+    def _populate_readonly_cache(cache_dir: Path, *, with_symlink: bool = False) -> None:
+        mod_dir = cache_dir / "go-mod" / "pkg" / "mod" / "example.com@v1.0.0"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        mod_file = mod_dir / "go.mod"
+        mod_file.write_text("module example.com\n", encoding="utf-8")
+        if with_symlink:
+            (cache_dir / "external_link").symlink_to(external_target)
+        os.chmod(mod_file, 0o444)
+        os.chmod(mod_dir, 0o555)
+        os.chmod(mod_dir.parent, 0o555)
+        os.chmod(cache_dir / "go-mod", 0o555)
+
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    # 1. Post-merge cleanup removes read-only 0555/0444 GOMODCACHE without following symlinks
+    rec_merge = solo_runner.run(
+        SoloRunOptions(
+            goal="Merge task with read-only cache",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_merge.status == SoloTaskStatus.READY
+    merge_cache = store.task_cache_dir(rec_merge.task_id)
+    _populate_readonly_cache(merge_cache, with_symlink=True)
+
+    lander = SoloLander(store)
+    merged = lander.merge(rec_merge.task_id)
+    assert merged.status == SoloTaskStatus.MERGED
+    assert merged.cleanup_pending is False
+    assert not merge_cache.exists()
+    assert external_file.read_text(encoding="utf-8") == "do not delete or chmod\n"
+
+    # 2. Drop succeeds on read-only 0555/0444 GOMODCACHE tree and marks task DROPPED
+    drop_runner = _FakeRunner(
+        coding_fn=lambda req, _lessons, _stop: (
+            (req.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"hi {name.strip()}"\n',
+                encoding="utf-8",
+            ),
+            CodingResult(summary="Drop candidate edit"),
+        )[1]
+    )
+    rec_drop = SoloTaskRunner(store, coding_runner=drop_runner, review_runner=drop_runner).run(
+        SoloRunOptions(
+            goal="Drop task with read-only cache",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_drop.status == SoloTaskStatus.READY_UNVERIFIED
+    drop_cache = store.task_cache_dir(rec_drop.task_id)
+    _populate_readonly_cache(drop_cache)
+
+    dropped = lander.drop(rec_drop.task_id)
+    assert dropped.status == SoloTaskStatus.DROPPED
+    assert not drop_cache.exists()
+
+
+def test_explicit_mock_coding_runner_defaults_review_runner_to_mock_even_when_codex_detected(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _fake_detect(
+        repo_root: Path, *, explicit_branch: str | None = None
+    ) -> DetectedSoloEnvironment:
+        base_env = detect_solo_environment(repo_root, explicit_branch=explicit_branch)
+        codex_cap = RunnerCapabilities(
+            runner="codex",
+            available=True,
+            binary="/usr/bin/codex",
+            supports_readonly_review=True,
+        )
+        return DetectedSoloEnvironment(
+            repo_root=base_env.repo_root or repo_root,
+            base_branch=base_env.base_branch or "main",
+            base_sha=base_env.base_sha or base_sha,
+            precondition_error=None,
+            runner_capabilities={"codex": codex_cap},
+            recommended_runner="codex",
+            recommended_review_runner="codex",
+        )
+
+    solo_runner = SoloTaskRunner(store, detect_env_fn=_fake_detect)
+    detected = _fake_detect(repo)
+
+    # Omitting review_runner with coding_runner="mock" must default review to "mock", not "codex".
+    assert solo_runner._resolve_runner_names(
+        SoloRunOptions(goal="Offline mock run", coding_runner="mock"),
+        detected,
+    ) == ("mock", "mock")
+
+    # Explicit review_runner override is still honored.
+    assert solo_runner._resolve_runner_names(
+        SoloRunOptions(goal="Mixed mock/codex run", coding_runner="mock", review_runner="codex"),
+        detected,
+    ) == ("mock", "codex")
+
+    # Full run with coding_runner="mock" completes offline without launching codex.
+    rec = solo_runner.run(
+        SoloRunOptions(
+            goal="Offline mock task",
+            coding_runner="mock",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.coding_runner == "mock"
+    assert rec.review_runner == "mock"
+    assert rec.is_simulated is True
+    assert rec.status in {SoloTaskStatus.NO_CHANGES, SoloTaskStatus.SIMULATED}
+
+
+def test_explicit_task_id_refuses_to_overwrite_existing_merged_or_dropped_receipt(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+    lander = SoloLander(store)
+
+    # 1. Create and merge SOLO-001 (worktree & branch are cleaned up on merge)
+    rec1 = solo_runner.run(
+        SoloRunOptions(
+            goal="First task to merge",
+            task_id="SOLO-001",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    merged = lander.merge(rec1.task_id)
+    assert merged.status == SoloTaskStatus.MERGED
+    assert merged.merged_sha == rec1.head_sha
+
+    # Reusing SOLO-001 must fail closed and preserve the MERGED receipt intact
+    with pytest.raises(SoloPreconditionError, match="already exists"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Attempt to overwrite merged SOLO-001",
+                task_id="SOLO-001",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+    preserved_merged = store.get_task("SOLO-001")
+    assert preserved_merged is not None
+    assert preserved_merged.status == SoloTaskStatus.MERGED
+    assert preserved_merged.merged_sha == merged.merged_sha
+
+    # 2. Create and drop SOLO-002 (worktree & branch are cleaned up on drop)
+    rec2 = solo_runner.run(
+        SoloRunOptions(
+            goal="Second task to drop",
+            task_id="SOLO-002",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    dropped = lander.drop(rec2.task_id)
+    assert dropped.status == SoloTaskStatus.DROPPED
+
+    # Reusing SOLO-002 must fail closed and preserve the DROPPED receipt intact
+    with pytest.raises(SoloPreconditionError, match="already exists"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Attempt to overwrite dropped SOLO-002",
+                task_id="SOLO-002",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+    preserved_dropped = store.get_task("SOLO-002")
+    assert preserved_dropped is not None
+    assert preserved_dropped.status == SoloTaskStatus.DROPPED
+
+
+def test_setup_failure_after_repo_lock_releases_task_lock_and_marks_needs_attention(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    class _FailingSetupSandbox(GitWorktreeSandbox):
+        def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+            raise RuntimeError("boom during post-init setup")
+
+    sandbox = _FailingSetupSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+    )
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, sandbox=sandbox, coding_runner=runner, review_runner=runner)
+
+    with pytest.raises(RuntimeError, match="boom during post-init setup"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Trigger setup failure after repo_lock",
+                task_id="SOLO-010",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+
+    # Per-task lock must be released and task must not stay stuck in RUNNING
+    assert store.is_task_lock_held("SOLO-010") is False
+    rec = store.get_task("SOLO-010")
+    assert rec is not None
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "Interrupted" in (rec.failure_reason or "")
+
+    # Because lock was released and status is not RUNNING, drop() can clean it up cleanly
+    dropped = SoloLander(store).drop("SOLO-010")
+    assert dropped.status == SoloTaskStatus.DROPPED
+
+
+def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    # 1. Coding adds tests/conftest.py to .gitignore, breaks app/service.py, and leaves an
+    # uncommitted gitignored tests/conftest.py that would make pytest exit 0 if left on disk.
+    def _smuggle_gitignored_conftest(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / ".gitignore").write_text(
+            "__pycache__/\ntests/conftest.py\n",
+            encoding="utf-8",
+        )
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return "BROKEN"\n',
+            encoding="utf-8",
+        )
+        (req.worktree_path / "tests" / "conftest.py").write_text(
+            "def pytest_collection_modifyitems(items):\n    items.clear()\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Attempted gitignored conftest smuggling")
+
+    smuggle_runner = _FakeRunner(coding_fn=_smuggle_gitignored_conftest)
+    rec = SoloTaskRunner(store, coding_runner=smuggle_runner, review_runner=smuggle_runner).run(
+        SoloRunOptions(
+            goal="Should scrub gitignored conftest before verify",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec.verify_status == SoloGateStatus.FAILED
+    assert rec.worktree_path is not None
+    assert not (Path(rec.worktree_path) / "tests" / "conftest.py").exists()
+
+    # 2. If a gitignored file appears AFTER Step 4 clean (e.g. during Review), Step 6a
+    # fails closed via `--ignored=matching` BEFORE executing `run_verify`.
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    def _review_drops_ignored_file(
+        req: ReviewRequest, _stop: threading.Event | None
+    ) -> ReviewResult:
+        cache_dir = req.worktree_path / "__pycache__"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "sneaky.pyc").write_bytes(b"ignored-payload")
+        return ReviewResult(summary="Clean", findings=[])
+
+    sneaky_runner = _FakeRunner(review_fn=_review_drops_ignored_file)
+    rec2 = SoloTaskRunner(
+        store, sandbox=sandbox, coding_runner=sneaky_runner, review_runner=sneaky_runner
+    ).run(
+        SoloRunOptions(
+            goal="Should block Step 6a on gitignored file created during review",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec2.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec2.verify_status == SoloGateStatus.BLOCKED
+    assert "cleanliness precheck" in (rec2.failure_reason or "").lower()
+    assert not any(ev[0] == "run_verify" for ev in sandbox.events)
