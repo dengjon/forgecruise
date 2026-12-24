@@ -720,24 +720,42 @@ class GitWorktreeSandbox:
         """Resolve `origin/<branch>` or local `<branch>` tip SHA."""
         return self._resolve_target_sha(branch)
 
+    def resolve_local_branch_sha(self, branch: str) -> str:
+        """Resolve strictly local `refs/heads/<branch>` tip SHA (never `origin/<branch>`)."""
+        cleaned = branch.strip()
+        if (
+            not cleaned
+            or cleaned.startswith("-")
+            or "\x00" in cleaned
+            or any(ch.isspace() for ch in cleaned)
+        ):
+            raise WorkspaceError(f"Invalid local branch name: {branch!r}")
+        local_ref = f"refs/heads/{cleaned}"
+        proc = self._run_git(["rev-parse", "--verify", f"{local_ref}^{{commit}}"], check=False)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            raise WorkspaceError(
+                f"Local branch {cleaned!r} does not exist in {self.repo_root}: {detail}"
+            )
+        return proc.stdout.strip()
+
     def worktree_path_for(self, spec_id: str) -> Path:
         """Return the canonical isolated worktree directory path for `spec_id`."""
         return self.worktrees_root / spec_id.strip().upper()
 
-    def _resolve_branch_worktree_conflict(self, branch_name: str, target_worktree: Path) -> None:
-        """Clean stale internal worktrees holding `branch_name` or fail fast on external ones."""
-        proc = self._run_git(["worktree", "list", "--porcelain"], check=False)
+    def _list_git_worktrees(self, *, check: bool = False) -> list[tuple[Path, str | None]]:
+        """Parse `git worktree list --porcelain` into `(worktree_path, branch_ref)` pairs."""
+        proc = self._run_git(["worktree", "list", "--porcelain"], check=check)
         if proc.returncode != 0:
-            return
+            return []
 
-        target_ref = f"refs/heads/{branch_name}"
         entries: list[tuple[Path, str | None]] = []
         current_path: Path | None = None
         current_branch: str | None = None
 
         for raw_line in proc.stdout.splitlines():
-            line = raw_line.strip()
-            if not line:
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
                 if current_path is not None:
                     entries.append((current_path, current_branch))
                     current_path = None
@@ -746,14 +764,22 @@ class GitWorktreeSandbox:
             if line.startswith("worktree "):
                 if current_path is not None:
                     entries.append((current_path, current_branch))
-                current_path = Path(line[len("worktree ") :].strip())
+                current_path = Path(line[len("worktree ") :])
                 current_branch = None
             elif line.startswith("branch "):
                 current_branch = line[len("branch ") :].strip()
 
         if current_path is not None:
             entries.append((current_path, current_branch))
+        return entries
 
+    def _resolve_branch_worktree_conflict(self, branch_name: str, target_worktree: Path) -> None:
+        """Clean stale internal worktrees holding `branch_name` or fail fast on external ones."""
+        entries = self._list_git_worktrees(check=False)
+        if not entries:
+            return
+
+        target_ref = f"refs/heads/{branch_name}"
         resolved_root = self.worktrees_root.resolve()
         for wt_path, branch_ref in entries:
             if branch_ref != target_ref:
@@ -767,6 +793,65 @@ class GitWorktreeSandbox:
                     f"branch is already checked out in worktree {wt_path}. "
                     "Switch or detach that worktree before retrying."
                 )
+
+    def create_new_worktree(self, task_id: str, branch_name: str, base_sha: str) -> Path:
+        """Create a brand-new worktree via `-b` (never `-B`), failing closed on conflicts."""
+        cleaned_task_id = task_id.strip()
+        if (
+            not cleaned_task_id
+            or cleaned_task_id in {".", ".."}
+            or "/" in cleaned_task_id
+            or "\\" in cleaned_task_id
+            or "\x00" in cleaned_task_id
+        ):
+            raise WorkspaceError(f"Invalid task_id for worktree creation: {task_id!r}")
+
+        cleaned_branch = branch_name.strip()
+        if (
+            not cleaned_branch
+            or cleaned_branch.startswith("-")
+            or "\x00" in cleaned_branch
+            or any(ch.isspace() for ch in cleaned_branch)
+        ):
+            raise WorkspaceError(f"Invalid branch_name for worktree creation: {branch_name!r}")
+
+        cleaned_base = self._validate_pinned_rev(base_sha, label="base_sha")
+
+        with self.repo_locks.git_admin():
+            if self.worktrees_root.is_symlink():
+                raise WorkspaceError(
+                    f"Refusing to create worktree under symlinked root: {self.worktrees_root}"
+                )
+            self.worktrees_root.mkdir(parents=True, exist_ok=True)
+            resolved_root = self.worktrees_root.resolve(strict=True)
+            worktree_path = self.worktree_path_for(cleaned_task_id)
+            if worktree_path.parent.resolve() != resolved_root:
+                raise WorkspaceError(
+                    f"Worktree path {worktree_path} escapes configured root {resolved_root}"
+                )
+            if worktree_path.is_symlink() or worktree_path.exists():
+                raise WorkspaceError(
+                    f"Refusing to overwrite existing worktree path: {worktree_path}"
+                )
+
+            existing_branch = self._run_git(
+                ["rev-parse", "--verify", f"refs/heads/{cleaned_branch}"],
+                check=False,
+            )
+            if existing_branch.returncode == 0:
+                raise WorkspaceError(
+                    f"Refusing to overwrite existing local branch {cleaned_branch!r}"
+                )
+
+            self._run_git(
+                ["rev-parse", "--verify", f"{cleaned_base}^{{commit}}"],
+                check=True,
+            )
+            self._run_git(
+                ["worktree", "add", "-b", cleaned_branch, "--", str(worktree_path), cleaned_base],
+                check=True,
+            )
+            return worktree_path
 
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
@@ -917,6 +1002,27 @@ class GitWorktreeSandbox:
         target_sha = self._resolve_target_sha(target_branch)
         proc = self._run_git(
             ["merge-base", "--is-ancestor", ancestor_sha.strip(), target_sha],
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def is_local_ancestor(self, ancestor_sha: str, base_branch: str) -> bool:
+        """Return True if `ancestor_sha` is an ancestor of local `refs/heads/<base_branch>`."""
+        cleaned_sha = ancestor_sha.strip()
+        cleaned_branch = base_branch.strip()
+        if (
+            not cleaned_sha
+            or cleaned_sha.startswith("-")
+            or "\x00" in cleaned_sha
+            or any(ch.isspace() for ch in cleaned_sha)
+            or not cleaned_branch
+            or cleaned_branch.startswith("-")
+            or "\x00" in cleaned_branch
+            or any(ch.isspace() for ch in cleaned_branch)
+        ):
+            return False
+        proc = self._run_git(
+            ["merge-base", "--is-ancestor", cleaned_sha, f"refs/heads/{cleaned_branch}"],
             check=False,
         )
         return proc.returncode == 0
@@ -1642,6 +1748,412 @@ class GitWorktreeSandbox:
             totals[norm] = totals.get(norm, 0) + len("".join(chunk_lines).encode("utf-8"))
         return totals
 
+    @staticmethod
+    def _validate_pinned_rev(rev: str, *, label: str) -> str:
+        cleaned = rev.strip()
+        if (
+            not cleaned
+            or cleaned.startswith("-")
+            or ".." in cleaned
+            or "\x00" in cleaned
+            or any(ch.isspace() for ch in cleaned)
+        ):
+            raise WorkspaceError(f"Invalid {label}: {rev!r}")
+        return cleaned
+
+    def _get_raw_diff_name_status(
+        self, worktree_path: Path, base_sha: str, head_sha: str
+    ) -> list[tuple[str, str]]:
+        cleaned_base = self._validate_pinned_rev(base_sha, label="base_sha")
+        cleaned_head = self._validate_pinned_rev(head_sha, label="head_sha")
+        raw_proc = self._run_git(
+            [
+                "diff",
+                "--no-color",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                f"{cleaned_base}..{cleaned_head}",
+                "--",
+            ],
+            cwd=worktree_path,
+        )
+        tokens = raw_proc.stdout.split("\x00")
+        if tokens and tokens[-1] == "":
+            tokens.pop()
+        if len(tokens) % 2 != 0:
+            raise WorkspaceError(
+                "Malformed git diff --name-status --no-renames -z output (odd NUL token count)"
+            )
+        entries: list[tuple[str, str]] = []
+        for raw_status, raw_path in zip(tokens[::2], tokens[1::2], strict=True):
+            status = raw_status.strip().upper()[:1]
+            if not status:
+                raise WorkspaceError(
+                    f"Malformed git diff --name-status status token: {raw_status!r}"
+                )
+            if not raw_path or raw_path == ".":
+                raise WorkspaceError(f"Invalid path in git diff --name-status output: {raw_path!r}")
+            entries.append((status, raw_path))
+        return entries
+
+    def get_diff_name_status(
+        self, worktree_path: Path, base_sha: str, head_sha: str
+    ) -> list[tuple[str, str]]:
+        """Return pinned `(status, path)` pairs from `diff --name-status --no-renames -z`."""
+        raw_entries = self._get_raw_diff_name_status(worktree_path, base_sha, head_sha)
+        normalized: list[tuple[str, str]] = []
+        for status, raw_path in raw_entries:
+            norm_path = _display_path(_normalize_repo_rel_path(raw_path))
+            if not norm_path or norm_path == ".":
+                raise WorkspaceError(f"Invalid path in git diff --name-status output: {raw_path!r}")
+            normalized.append((status, norm_path))
+        normalized.sort(key=lambda item: (item[1], item[0]))
+        return normalized
+
+    def get_patch_between(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        *,
+        stat: bool = False,
+    ) -> str:
+        """Return deterministic binary/full-index patch (or `--stat`) for `base_sha..head_sha`."""
+        cleaned_base = self._validate_pinned_rev(base_sha, label="base_sha")
+        cleaned_head = self._validate_pinned_rev(head_sha, label="head_sha")
+        rev_range = f"{cleaned_base}..{cleaned_head}"
+        if stat:
+            args = [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+                rev_range,
+                "--",
+            ]
+        else:
+            args = [
+                "diff",
+                "--no-color",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                rev_range,
+                "--",
+            ]
+        return self._run_git(args, cwd=worktree_path, preserve_newlines=True).stdout
+
+    def clean_untracked_worktree_artifacts(self, worktree_path: Path) -> None:
+        """Safely remove untracked verify artifacts without touching tracked files or hooks."""
+        if worktree_path.is_symlink():
+            raise WorkspaceError(f"Refusing to clean symlinked worktree path: {worktree_path}")
+        try:
+            resolved_wt = worktree_path.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Cannot clean nonexistent worktree path {worktree_path}: {exc}"
+            ) from exc
+        if not resolved_wt.is_dir():
+            raise WorkspaceError(f"Worktree path is not a directory: {resolved_wt}")
+        if resolved_wt == self.repo_root.resolve():
+            raise WorkspaceError("Refusing to clean primary checkout")
+
+        registered = False
+        for wt_entry, _branch_ref in self._list_git_worktrees(check=True):
+            try:
+                if wt_entry.resolve(strict=True) == resolved_wt:
+                    registered = True
+                    break
+            except OSError:
+                continue
+        if not registered:
+            raise WorkspaceError(f"Refusing to clean unregistered worktree path: {resolved_wt}")
+
+        self._run_git(["clean", "-fdx"], cwd=resolved_wt, check=True)
+
+    def _find_local_ff_collisions(self, base_sha: str, head_sha: str) -> list[str]:
+        """Detect untracked or ignored filesystem collisions against `base_sha..head_sha`."""
+        raw_diff = self._get_raw_diff_name_status(self.repo_root, base_sha, head_sha)
+        if not raw_diff:
+            return []
+
+        incoming_paths = [raw_path for _status, raw_path in raw_diff]
+        collisions: set[str] = set()
+
+        chunk_size = 500
+        for idx in range(0, len(incoming_paths), chunk_size):
+            chunk = incoming_paths[idx : idx + chunk_size]
+            proc = self._run_git(
+                ["--literal-pathspecs", "ls-files", "--others", "-z", "--", *chunk],
+                cwd=self.repo_root,
+                check=True,
+            )
+            collisions.update(self._split_nul_paths(proc.stdout))
+
+        non_dir_ancestors: set[str] = set()
+        for raw_path in incoming_paths:
+            parts = raw_path.split("/")
+            for depth in range(1, len(parts)):
+                anc = "/".join(parts[:depth])
+                full_anc = self.repo_root / anc
+                if os.path.lexists(full_anc) and (
+                    os.path.islink(full_anc) or not os.path.isdir(full_anc)
+                ):
+                    non_dir_ancestors.add(anc)
+
+        if non_dir_ancestors:
+            anc_list = sorted(non_dir_ancestors)
+            for idx in range(0, len(anc_list), chunk_size):
+                chunk = anc_list[idx : idx + chunk_size]
+                proc = self._run_git(
+                    ["--literal-pathspecs", "ls-files", "--others", "-z", "--", *chunk],
+                    cwd=self.repo_root,
+                    check=True,
+                )
+                collisions.update(self._split_nul_paths(proc.stdout))
+
+        for status, raw_path in raw_diff:
+            if status != "A":
+                continue
+            full_path = self.repo_root / raw_path
+            if os.path.isdir(full_path) and not os.path.islink(full_path):
+                tracked = self._run_git(
+                    ["--literal-pathspecs", "ls-files", "-z", "--", raw_path],
+                    cwd=self.repo_root,
+                    check=True,
+                ).stdout
+                if not tracked:
+                    collisions.add(raw_path)
+
+        return sorted(_display_path(item) for item in collisions)
+
+    def _check_local_ff_landing_preconditions(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        branch_name: str | None,
+        expected_head_sha: str,
+    ) -> tuple[bool, str]:
+        cleaned_base_branch = base_branch.strip()
+        if (
+            not cleaned_base_branch
+            or cleaned_base_branch.startswith("-")
+            or "\x00" in cleaned_base_branch
+            or any(ch.isspace() for ch in cleaned_base_branch)
+        ):
+            return False, f"Invalid base_branch: {base_branch!r}"
+        try:
+            cleaned_base_sha = self._validate_pinned_rev(
+                expected_base_sha, label="expected_base_sha"
+            )
+            cleaned_head_sha = self._validate_pinned_rev(
+                expected_head_sha, label="expected_head_sha"
+            )
+        except WorkspaceError as exc:
+            return False, str(exc)
+
+        cleaned_branch_name: str | None = None
+        if branch_name is not None:
+            cleaned_branch_name = branch_name.strip()
+            if (
+                not cleaned_branch_name
+                or cleaned_branch_name.startswith("-")
+                or "\x00" in cleaned_branch_name
+                or any(ch.isspace() for ch in cleaned_branch_name)
+            ):
+                return False, f"Invalid branch_name: {branch_name!r}"
+
+        # 1. Absence of in-progress Git operations (checked first so rebase/bisect report clearly).
+        git_dir_proc = self._run_git(["rev-parse", "--git-dir"], cwd=self.repo_root, check=False)
+        if git_dir_proc.returncode != 0 or not git_dir_proc.stdout.strip():
+            detail = git_dir_proc.stderr.strip() or git_dir_proc.stdout.strip() or "unknown error"
+            return False, f"Failed to resolve Git directory for {self.repo_root}: {detail}"
+        raw_git_dir = Path(git_dir_proc.stdout.strip())
+        git_dir = raw_git_dir if raw_git_dir.is_absolute() else (self.repo_root / raw_git_dir)
+        in_progress_markers = (
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+            "rebase-merge",
+            "rebase-apply",
+        )
+        active_ops = [marker for marker in in_progress_markers if os.path.lexists(git_dir / marker)]
+        if active_ops:
+            return (
+                False,
+                f"In-progress Git operation detected ({', '.join(active_ops)}); "
+                "finish or abort it before landing.",
+            )
+
+        # 2. Symbolic branch check on primary checkout.
+        sym_proc = self._run_git(
+            ["symbolic-ref", "--quiet", "HEAD"], cwd=self.repo_root, check=False
+        )
+        expected_base_ref = f"refs/heads/{cleaned_base_branch}"
+        if sym_proc.returncode != 0:
+            return (
+                False,
+                f"Primary checkout HEAD is detached; expected symbolic branch "
+                f"{expected_base_ref!r}.",
+            )
+        actual_sym = sym_proc.stdout.strip()
+        if actual_sym != expected_base_ref:
+            return (
+                False,
+                f"Primary checkout is on {actual_sym!r}; expected {expected_base_ref!r}.",
+            )
+
+        # 3. Zero base drift against strictly local refs/heads/<base_branch>.
+        try:
+            actual_base_sha = self.resolve_local_branch_sha(cleaned_base_branch)
+        except WorkspaceError as exc:
+            return False, str(exc)
+        if actual_base_sha != cleaned_base_sha:
+            return (
+                False,
+                f"Base branch {cleaned_base_branch!r} drifted: expected {cleaned_base_sha}, "
+                f"found {actual_base_sha}.",
+            )
+        head_proc = self._run_git(
+            ["rev-parse", "--verify", "HEAD^{commit}"], cwd=self.repo_root, check=False
+        )
+        if head_proc.returncode != 0 or head_proc.stdout.strip() != cleaned_base_sha:
+            return (
+                False,
+                f"Primary checkout HEAD does not match expected base SHA {cleaned_base_sha}.",
+            )
+
+        # 4. Candidate SHA intact (and candidate branch SHA match when provided).
+        if cleaned_branch_name is not None:
+            try:
+                actual_candidate_sha = self.resolve_local_branch_sha(cleaned_branch_name)
+            except WorkspaceError as exc:
+                return False, str(exc)
+            if actual_candidate_sha != cleaned_head_sha:
+                return (
+                    False,
+                    f"Candidate branch {cleaned_branch_name!r} SHA mismatch: expected "
+                    f"{cleaned_head_sha}, found {actual_candidate_sha}.",
+                )
+        candidate_proc = self._run_git(
+            ["rev-parse", "--verify", f"{cleaned_head_sha}^{{commit}}"],
+            cwd=self.repo_root,
+            check=False,
+        )
+        if candidate_proc.returncode != 0 or candidate_proc.stdout.strip() != cleaned_head_sha:
+            detail = candidate_proc.stderr.strip() or candidate_proc.stdout.strip()
+            return (
+                False,
+                f"Candidate commit {cleaned_head_sha!r} is missing or not a full commit SHA"
+                + (f": {detail}" if detail else "."),
+            )
+        anc_proc = self._run_git(
+            ["merge-base", "--is-ancestor", cleaned_base_sha, cleaned_head_sha],
+            cwd=self.repo_root,
+            check=False,
+        )
+        if anc_proc.returncode != 0:
+            return (
+                False,
+                f"Cannot fast-forward: {cleaned_base_sha} is not an ancestor of "
+                f"{cleaned_head_sha}.",
+            )
+
+        # 5. Clean index and tracked working tree.
+        tracked_status = self._run_git(
+            ["status", "--porcelain", "--untracked-files=no"],
+            cwd=self.repo_root,
+            check=True,
+        ).stdout
+        if tracked_status:
+            return (
+                False,
+                "Primary checkout has uncommitted staged or unstaged changes; "
+                "commit or stash them before landing.",
+            )
+
+        # 6. Zero untracked or ignored file collisions with incoming diff.
+        try:
+            collisions = self._find_local_ff_collisions(cleaned_base_sha, cleaned_head_sha)
+        except WorkspaceError as exc:
+            return False, str(exc)
+        if collisions:
+            joined = ", ".join(collisions)
+            return (
+                False,
+                f"Untracked or ignored file collision(s) would be overwritten by merge: {joined}",
+            )
+
+        return True, ""
+
+    def check_local_ff_landing_preconditions(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        branch_name: str,
+        expected_head_sha: str,
+    ) -> tuple[bool, str]:
+        """Verify zero-drift, clean-tree, zero-collision preconditions for local ff-only landing."""
+        return self._check_local_ff_landing_preconditions(
+            base_branch=base_branch,
+            expected_base_sha=expected_base_sha,
+            branch_name=branch_name,
+            expected_head_sha=expected_head_sha,
+        )
+
+    def execute_local_ff_merge(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        expected_head_sha: str,
+    ) -> str:
+        """Execute fail-closed `merge --ff-only --no-overwrite-ignore` under per-branch lock."""
+        cleaned_base_branch = base_branch.strip()
+        if (
+            not cleaned_base_branch
+            or cleaned_base_branch.startswith("-")
+            or "\x00" in cleaned_base_branch
+            or any(ch.isspace() for ch in cleaned_base_branch)
+        ):
+            raise WorkspaceError(f"Invalid base_branch: {base_branch!r}")
+        cleaned_base_sha = self._validate_pinned_rev(expected_base_sha, label="expected_base_sha")
+        cleaned_head_sha = self._validate_pinned_rev(expected_head_sha, label="expected_head_sha")
+
+        with self.repo_locks.merge_branch(cleaned_base_branch):
+            ok, reason = self._check_local_ff_landing_preconditions(
+                base_branch=cleaned_base_branch,
+                expected_base_sha=cleaned_base_sha,
+                branch_name=None,
+                expected_head_sha=cleaned_head_sha,
+            )
+            if not ok:
+                raise WorkspaceError(f"Refusing local ff-only merge: {reason}")
+
+            self._run_git(
+                ["merge", "--ff-only", "--no-overwrite-ignore", cleaned_head_sha],
+                cwd=self.repo_root,
+                check=True,
+            )
+            landed_sha = self.resolve_local_branch_sha(cleaned_base_branch)
+            if landed_sha != cleaned_head_sha:
+                raise WorkspaceError(
+                    f"Unexpected post-merge SHA on {cleaned_base_branch!r}: "
+                    f"expected {cleaned_head_sha}, found {landed_sha}"
+                )
+            return landed_sha
+
     def get_diff_manifest(
         self,
         worktree_path: Path,
@@ -1653,14 +2165,10 @@ class GitWorktreeSandbox:
         Supports both pinned SHA-to-SHA (`to_sha` set) and working-tree (`to_sha=None`) diffs,
         reconciling `--raw`, `--numstat`, and unified diff inventories fail-closed.
         """
-        cleaned_from = from_sha.strip()
-        if not cleaned_from or cleaned_from.startswith("-"):
-            raise WorkspaceError(f"Invalid from_sha for diff manifest: {from_sha!r}")
+        cleaned_from = self._validate_pinned_rev(from_sha, label="from_sha for diff manifest")
         rev_args = [cleaned_from]
         if to_sha is not None:
-            cleaned_to = to_sha.strip()
-            if not cleaned_to or cleaned_to.startswith("-"):
-                raise WorkspaceError(f"Invalid to_sha for diff manifest: {to_sha!r}")
+            cleaned_to = self._validate_pinned_rev(to_sha, label="to_sha for diff manifest")
             rev_args.append(cleaned_to)
 
         raw_proc = self._run_git(
@@ -1873,8 +2381,11 @@ class GitWorktreeSandbox:
         verify_cmd: str,
         *,
         stop_event: threading.Event | None = None,
+        cache_dir: Path | None = None,
     ) -> CommandExecutionResult:
         """Execute `verify_cmd` inside `worktree_path` with sanitized env & isolated HOME."""
+        from forgecruise.detect import strip_host_toolchain_env
+
         extra_env: dict[str, str] = {
             "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
             "FORGECRUISE_REPO_DIR": str(self.repo_root),
@@ -1886,13 +2397,46 @@ class GitWorktreeSandbox:
         if self.project_id:
             extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
 
+        cache_overrides: dict[str, str] = {}
+        if cache_dir is not None:
+            if cache_dir.is_symlink():
+                raise WorkspaceError(f"Refusing to use symlinked cache_dir: {cache_dir}")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            resolved_cache = cache_dir.resolve(strict=True)
+            if not resolved_cache.is_dir():
+                raise WorkspaceError(f"Verify cache_dir is not a directory: {resolved_cache}")
+            sub_specs = (
+                ("XDG_CACHE_HOME", resolved_cache / "xdg"),
+                ("PIP_CACHE_DIR", resolved_cache / "pip"),
+                ("GOCACHE", resolved_cache / "go-build"),
+                ("GOMODCACHE", resolved_cache / "go-mod"),
+                ("CARGO_HOME", resolved_cache / "cargo"),
+            )
+            for env_key, sub_path in sub_specs:
+                if sub_path.is_symlink():
+                    raise WorkspaceError(
+                        f"Refusing to use symlinked verify cache subdirectory: {sub_path}"
+                    )
+                sub_path.mkdir(parents=True, exist_ok=True)
+                resolved_sub = sub_path.resolve(strict=True)
+                if not resolved_sub.is_relative_to(resolved_cache):
+                    raise WorkspaceError(
+                        f"Verify cache subdirectory {sub_path} escaped {resolved_cache}"
+                    )
+                cache_overrides[env_key] = str(resolved_sub)
+
         sem_ctx = self.verify_semaphore if self.verify_semaphore is not None else nullcontext()
         with sem_ctx, tempfile.TemporaryDirectory(prefix="fc-verify-home-") as isolated_home:
-            env = build_sanitized_env(
-                include_engine_python=self.include_engine_python,
-                extra_env=extra_env,
-                isolated_home=isolated_home,
+            env = strip_host_toolchain_env(
+                build_sanitized_env(
+                    base_env=strip_host_toolchain_env(os.environ),
+                    include_engine_python=self.include_engine_python,
+                    extra_env=extra_env,
+                    isolated_home=isolated_home,
+                )
             )
+            if cache_overrides:
+                env.update(cache_overrides)
             if self.prepend_worktree_pythonpath:
                 existing_pp = env.get("PYTHONPATH", "").strip()
                 env["PYTHONPATH"] = (
@@ -2029,3 +2573,124 @@ class GitWorktreeSandbox:
                 if proc.returncode != 0 and worktree_path.exists():
                     shutil.rmtree(worktree_path, ignore_errors=True)
             self._run_git(["worktree", "prune"], check=False)
+
+    def safe_cleanup_worktree(
+        self,
+        worktree_path: Path,
+        *,
+        expected_root: Path,
+        expected_branch: str,
+        expected_head_sha: str,
+        allow_dirty: bool = False,
+    ) -> None:
+        """Verify direct-child registration, branch, and cleanliness before `git worktree remove`.
+
+        Never falls back to `shutil.rmtree`.
+        """
+        cleaned_branch = expected_branch.strip()
+        if (
+            not cleaned_branch
+            or cleaned_branch.startswith("-")
+            or "\x00" in cleaned_branch
+            or any(ch.isspace() for ch in cleaned_branch)
+        ):
+            raise WorkspaceError(f"Invalid expected_branch: {expected_branch!r}")
+
+        cleaned_head = expected_head_sha.strip()
+        if not allow_dirty:
+            cleaned_head = self._validate_pinned_rev(expected_head_sha, label="expected_head_sha")
+
+        if worktree_path.is_symlink():
+            raise WorkspaceError(f"Refusing to remove symlinked worktree path: {worktree_path}")
+
+        try:
+            resolved_expected_root = expected_root.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(
+                f"Expected worktrees root does not exist ({expected_root}): {exc}"
+            ) from exc
+        if not resolved_expected_root.is_dir():
+            raise WorkspaceError(
+                f"Expected worktrees root is not a directory: {resolved_expected_root}"
+            )
+
+        try:
+            resolved_wt = worktree_path.resolve(strict=True)
+        except OSError as exc:
+            raise WorkspaceError(f"Worktree path does not exist ({worktree_path}): {exc}") from exc
+        if not resolved_wt.is_dir():
+            raise WorkspaceError(f"Worktree path is not a directory: {resolved_wt}")
+        if resolved_wt == self.repo_root.resolve():
+            raise WorkspaceError("Refusing to remove primary checkout")
+        if resolved_wt.parent != resolved_expected_root:
+            raise WorkspaceError(
+                f"Refusing to remove worktree {resolved_wt}: not a direct child of "
+                f"{resolved_expected_root}"
+            )
+
+        expected_ref = f"refs/heads/{cleaned_branch}"
+        with self.repo_locks.git_admin():
+            matched = False
+            matched_branch: str | None = None
+            for wt_entry, branch_ref in self._list_git_worktrees(check=True):
+                try:
+                    if wt_entry.resolve(strict=True) == resolved_wt:
+                        matched = True
+                        matched_branch = branch_ref
+                        break
+                except OSError:
+                    continue
+            if not matched:
+                raise WorkspaceError(f"Refusing to remove unregistered worktree: {resolved_wt}")
+            if matched_branch != expected_ref:
+                raise WorkspaceError(
+                    f"Refusing to remove worktree {resolved_wt}: expected branch "
+                    f"{expected_ref!r}, found {matched_branch!r}"
+                )
+
+            if not allow_dirty:
+                status_out = self._run_git(
+                    ["status", "--porcelain", "--untracked-files=all"],
+                    cwd=resolved_wt,
+                    check=True,
+                ).stdout
+                if status_out != "":
+                    raise WorkspaceError(
+                        f"Refusing to remove dirty worktree {resolved_wt}: "
+                        "uncommitted or untracked changes present"
+                    )
+                actual_head = self.get_head_sha(resolved_wt)
+                if actual_head != cleaned_head:
+                    raise WorkspaceError(
+                        f"Refusing to remove worktree {resolved_wt}: HEAD {actual_head} "
+                        f"does not match expected {cleaned_head}"
+                    )
+
+            rm_args = (
+                ["worktree", "remove", "--force", "--", str(resolved_wt)]
+                if allow_dirty
+                else [
+                    "-c",
+                    "status.showUntrackedFiles=all",
+                    "worktree",
+                    "remove",
+                    "--",
+                    str(resolved_wt),
+                ]
+            )
+            self._run_git(rm_args, check=True)
+            self._run_git(["worktree", "prune"], check=True)
+
+    def delete_local_branch(self, branch_name: str, *, force: bool = False) -> None:
+        """Delete local `branch_name` under `repo_locks.git_admin()` (`-d` unless `force=True`)."""
+        cleaned = branch_name.strip()
+        if (
+            not cleaned
+            or cleaned.startswith("-")
+            or "\x00" in cleaned
+            or any(ch.isspace() for ch in cleaned)
+        ):
+            raise WorkspaceError(f"Invalid local branch name: {branch_name!r}")
+        flag = "-D" if force else "-d"
+        with self.repo_locks.git_admin():
+            self._run_git(["branch", flag, "--", cleaned], check=True)
