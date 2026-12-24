@@ -15,7 +15,7 @@ from forgecruise.engine._convergence_ops import (
     check_verify_autofix_gate,
     execute_autofix_round,
     execute_verify_and_ci,
-    refresh_pr_body_after_convergence,
+    finalize_passed_convergence,
     sync_pr_for_round,
 )
 from forgecruise.engine._review_ops import (
@@ -121,6 +121,9 @@ class ConvergenceLoop:
     ) -> ConvergenceOutcome:
         """Execute bounded convergence loop cleanly without post-verify commits."""
         eval_spec, round_num = boundary_spec or spec, initial_round
+        council_plan = self.runtime.resolve_council_plan(
+            spec, stage=cfg.stage, review_runner=cfg.review_runner, skip_review=cfg.skip_review
+        )
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = []
@@ -133,6 +136,36 @@ class ConvergenceLoop:
 
         def _fail(paused_run: RunRecord) -> ConvergenceOutcome:
             return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
+
+        def _done(
+            pr_info: PullRequestInfo | None,
+            *,
+            reviewed: str | None = None,
+            ext_merge: PullRequestInfo | None = None,
+        ) -> ConvergenceOutcome:
+            return ConvergenceOutcome(
+                run, True, head_sha, base_sha, round_num, pr_info, last_diff, reviewed, ext_merge
+            )
+
+        def _autofix(
+            findings: list[ReviewFinding], failure: str, zero_msg: str, zero_excerpt: str
+        ) -> tuple[RunRecord, bool]:
+            return self.run_autofix_round(
+                spec,
+                eval_spec,
+                run,
+                worktree_path,
+                base_sha,
+                round_num,
+                active_lessons,
+                findings,
+                failure,
+                immutability_guard,
+                cfg,
+                stop_event,
+                zero_change_msg=zero_msg,
+                zero_change_excerpt=zero_excerpt,
+            )
 
         while True:
             violation = immutability_guard.check_and_restore()
@@ -149,13 +182,13 @@ class ConvergenceLoop:
             boundary = self.runtime.sandbox.check_path_boundaries(
                 worktree_path, base_sha, eval_spec
             )
-            b_summary = (
+            b_msg = (
                 f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
                 if boundary.passed
                 else boundary.reason
             )
-            b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
-            self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
+            b_st = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
+            self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_st, b_msg)
             run = self.runtime.store.update_run(
                 run.model_copy(update={"changed_files": boundary.changed_files})
             )
@@ -227,12 +260,15 @@ class ConvergenceLoop:
                 (run.pr_number, run.pr_url, run.pr_approved)
                 != (current_pr.number, current_pr.url, current_pr.approved)
             ):
-                pr_upd = {
-                    "pr_number": current_pr.number,
-                    "pr_url": current_pr.url,
-                    "pr_approved": current_pr.approved,
-                }
-                run = self.runtime.store.update_run(run.model_copy(update=pr_upd))
+                run = self.runtime.store.update_run(
+                    run.model_copy(
+                        update={
+                            "pr_number": current_pr.number,
+                            "pr_url": current_pr.url,
+                            "pr_approved": current_pr.approved,
+                        }
+                    )
+                )
             first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)
@@ -264,6 +300,7 @@ class ConvergenceLoop:
                     frozen_ledger=frozen_ledger,
                     current_pr=current_pr,
                     stop_event=stop_event,
+                    council_plan=council_plan,
                     coverage_warnings=cov_warns,
                 )
                 if rev_status == "paused":
@@ -296,22 +333,7 @@ class ConvergenceLoop:
                         f"Convergence guard tripped: Auto-Fix round {round_num} made "
                         "zero worktree changes after review failure."
                     )
-                    run, cont = self.run_autofix_round(
-                        spec,
-                        eval_spec,
-                        run,
-                        worktree_path,
-                        base_sha,
-                        round_num,
-                        active_lessons,
-                        blocking,
-                        "",
-                        immutability_guard,
-                        cfg,
-                        stop_event,
-                        zero_change_msg=zero_msg,
-                        zero_change_excerpt=brief,
-                    )
+                    run, cont = _autofix(blocking, "", zero_msg, brief)
                     if not cont:
                         return _fail(run)
                     continue
@@ -339,34 +361,23 @@ class ConvergenceLoop:
             if v_status == "paused":
                 return _fail(run)
             if v_status == "external_merge":
-                return ConvergenceOutcome(
-                    run,
-                    True,
-                    head_sha,
-                    base_sha,
-                    round_num,
-                    pr=refreshed_pr,
-                    diff_text=last_diff,
-                    external_merge_pr=refreshed_pr,
-                )
+                return _done(refreshed_pr, ext_merge=refreshed_pr)
             if v_status == "passed":
-                self.runtime.store.record_verification(
-                    run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
+                outcome = _done(refreshed_pr, reviewed=head_sha)
+                ok, run = finalize_passed_convergence(
+                    self.runtime,
+                    spec,
+                    eval_spec,
+                    worktree_path,
+                    outcome,
+                    boundary.changed_files,
+                    cfg,
+                    council_plan,
+                    skip_local,
+                    notes,
+                    stop_event,
                 )
-                outcome = ConvergenceOutcome(
-                    run,
-                    True,
-                    head_sha,
-                    base_sha,
-                    round_num,
-                    pr=refreshed_pr,
-                    diff_text=last_diff,
-                    reviewed_head_sha=head_sha,
-                )
-                refresh_pr_body_after_convergence(
-                    self.runtime, spec, outcome, boundary.changed_files, cfg, notes
-                )
-                return outcome
+                return outcome if ok else _fail(run)
 
             # Verify / Remote CI failed -> stagnation, budget & Auto-Fix
             paused_verify, last_verify_fp = check_verify_autofix_gate(
@@ -386,25 +397,11 @@ class ConvergenceLoop:
                 return _fail(paused_verify)
 
             round_num += 1
-            run, ok = self.run_autofix_round(
-                spec,
-                eval_spec,
-                run,
-                worktree_path,
-                base_sha,
-                round_num,
-                active_lessons,
-                [],
-                failure_log,
-                immutability_guard,
-                cfg,
-                stop_event,
-                zero_change_msg=(
-                    f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
-                    f"zero worktree changes after verification failure ({cfg.verify_cmd})."
-                ),
-                zero_change_excerpt=failure_log,
+            verify_zero_msg = (
+                f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
+                f"zero worktree changes after verification failure ({cfg.verify_cmd})."
             )
+            run, ok = _autofix([], failure_log, verify_zero_msg, failure_log)
             if not ok:
                 return _fail(run)
             if current_pr is not None:

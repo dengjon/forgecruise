@@ -268,6 +268,13 @@ def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None
     if isinstance(rp, Mapping):
         _reject_legacy_poc_keys(rp, source=f"{source} (review_policy)")
         _reject_legacy_model_keys(rp, source=f"{source} (review_policy)")
+        if "council" in rp:
+            council_val = rp["council"]
+            if council_val is not None and not isinstance(council_val, (Mapping, BaseModel)):
+                raise ConfigError(
+                    f"Invalid configuration in {source} (review_policy): `council` must be "
+                    f"a YAML mapping or null, got {type(council_val).__name__}."
+                )
     orca = data.get("orca")
     if isinstance(orca, Mapping):
         _reject_legacy_orca_review_keys(orca, source=f"{source} (orca)")
@@ -284,6 +291,77 @@ class PrReportConfig(BaseModel):
     max_body_bytes: int = Field(default=48 * 1024, ge=4 * 1024, le=60 * 1024)
     refresh_after_convergence: bool = True
     enable_coding_notes: bool = True
+
+
+class CouncilMemberConfig(BaseModel):
+    """Single heterogeneous Council seat runner/model/effort specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runner: Literal[RunnerKind.ANTIGRAVITY, RunnerKind.CODEX]
+    model: str | None = Field(default=None)
+    effort: ReasoningEffort | None = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_member_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        copied = dict(data)
+        if "runner" in copied and isinstance(copied["runner"], str):
+            raw_runner = copied["runner"].strip().lower()
+            try:
+                copied["runner"] = RunnerKind(raw_runner)
+            except ValueError:
+                copied["runner"] = raw_runner
+        if "effort" in copied:
+            copied["effort"] = _normalize_optional_effort(copied["effort"])
+        return copied
+
+    @field_validator("model")
+    @classmethod
+    def _validate_member_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("Council member model cannot contain ASCII control characters")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Council member model cannot be empty or whitespace-only")
+        return cleaned
+
+
+class CouncilPolicyConfig(BaseModel):
+    """Multi-seat blind Council review policy for protected branches and Promotion PRs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "blocking", "advisory", "off"] = Field(default="auto")
+    seats: int = Field(default=3, ge=1, le=5)
+    max_parallel_seats: int = Field(default=3, ge=1, le=5)
+    on_protected_branches: bool = Field(default=True)
+    on_promotion: bool = Field(default=True)
+    auto_detect_peer_runner: bool = Field(default=True)
+    members: list[CouncilMemberConfig] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_council_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        copied = dict(data)
+        if "mode" in copied and isinstance(copied["mode"], str):
+            copied["mode"] = copied["mode"].strip().lower()
+        return copied
+
+    @model_validator(mode="after")
+    def _validate_member_count(self) -> CouncilPolicyConfig:
+        if len(self.members) > self.seats:
+            raise ValueError(
+                f"review_policy.council.members has {len(self.members)} entries, "
+                f"exceeding seats={self.seats}"
+            )
+        return self
 
 
 class ReviewPolicyConfig(BaseModel):
@@ -309,6 +387,7 @@ class ReviewPolicyConfig(BaseModel):
     promotion_final_audit: bool = Field(default=True)
     final_audit_on_truncation: bool = Field(default=True)
     final_audit_max_subcalls: int = Field(default=4, ge=1, le=12)
+    council: CouncilPolicyConfig = Field(default_factory=CouncilPolicyConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -321,6 +400,15 @@ class ReviewPolicyConfig(BaseModel):
                 copied["skeptic_verifier_effort"] = _normalize_optional_effort(
                     copied["skeptic_verifier_effort"]
                 )
+            if "council" in copied:
+                raw_council = copied["council"]
+                if raw_council is None:
+                    copied.pop("council")
+                elif not isinstance(raw_council, (Mapping, BaseModel)):
+                    raise ConfigError(
+                        "Invalid configuration in review_policy: `council` must be a YAML "
+                        f"mapping or null, got {type(raw_council).__name__}."
+                    )
             return copied
         return data
 
@@ -1109,6 +1197,26 @@ def _validate_overlay_mapping(
                     f"Unknown key(s) in {source} (review_policy): {', '.join(sub_unknown)}"
                 )
             non_null = {k: v for k, v in val.items() if v is not None}
+            raw_council = non_null.get("council")
+            if isinstance(raw_council, BaseModel):
+                raw_council = raw_council.model_dump(mode="python", exclude_unset=True)
+            if isinstance(raw_council, Mapping):
+                council_unknown = sorted(
+                    set(raw_council.keys()) - set(CouncilPolicyConfig.model_fields)
+                )
+                if council_unknown:
+                    raise ConfigError(
+                        f"Unknown key(s) in {source} (review_policy.council): "
+                        f"{', '.join(council_unknown)}"
+                    )
+                council_probe = {k: v for k, v in raw_council.items() if v is not None}
+                if (
+                    "seats" not in council_probe
+                    and isinstance(council_probe.get("members"), list)
+                    and len(council_probe["members"]) > 3
+                ):
+                    council_probe["seats"] = min(5, len(council_probe["members"]))
+                non_null["council"] = council_probe
             try:
                 ReviewPolicyConfig.model_validate(non_null)
             except ValidationError as exc:

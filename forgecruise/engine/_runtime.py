@@ -7,9 +7,15 @@ import hashlib
 import json
 import subprocess
 import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from forgecruise.config import HandoffMode, ProjectConfig
+from forgecruise.config import HandoffMode, ProjectConfig, RunnerKind
+from forgecruise.council import (
+    CouncilExecutionPlan,
+    ResolvedCouncilMember,
+    resolve_council_execution_plan,
+)
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
     LessonProvider,
@@ -89,6 +95,7 @@ class EngineRuntime:
         repo_locks: GitRepoLocks,
         agent_call_semaphore: threading.Semaphore | None,
         worktree_observer: WorktreeObserver | None = None,
+        council_member_runners: Sequence[AgentRunner] | None = None,
     ) -> None:
         self.repo_root, self.config = repo_root, config
         self.spec_store, self.store, self.sandbox = spec_store, store, sandbox
@@ -96,6 +103,7 @@ class EngineRuntime:
         self.runner, self.review_runner = runner, review_runner
         self.converge_runner, self.converge_review_runner = converge_runner, converge_review_runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
+        self.council_member_runners: tuple[AgentRunner, ...] = tuple(council_member_runners or ())
         self.review_orchestrator, self.host = review_orchestrator, host
         self.lesson_provider = lesson_provider
         self.handoff_channel, self.control_plane_syncer = handoff_channel, control_plane_syncer
@@ -221,9 +229,101 @@ class EngineRuntime:
             + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
         )
 
+    def resolve_council_plan(
+        self,
+        spec: SpecContract,
+        *,
+        stage: str,
+        review_runner: AgentRunner | None = None,
+        skip_review: bool = False,
+    ) -> CouncilExecutionPlan:
+        """Resolve the Council execution plan for `spec` and `stage`."""
+        eff_runner = (
+            review_runner
+            if review_runner is not None
+            else (self.converge_review_runner if stage == "converge" else self.review_runner)
+        )
+        eff_model, eff_effort = self.resolve_review_model_effort(spec, stage=stage)
+        return resolve_council_execution_plan(
+            config=self.config,
+            spec=spec,
+            stage=stage,
+            primary_runner=eff_runner,
+            primary_model=eff_model,
+            primary_effort=eff_effort,
+            skip_review=skip_review,
+        )
+
+    def build_council_runner_resolver(
+        self,
+        plan: CouncilExecutionPlan,
+        *,
+        primary_runner: AgentRunner,
+    ) -> Callable[[int, ResolvedCouncilMember], AgentRunner]:
+        """Return a thread-safe per-seat runner resolver honoring zero cross-CLI leakage."""
+        from forgecruise.ade.orca import OrcaAgentRunner
+        from forgecruise.runners.antigravity import AntigravityRunner
+        from forgecruise.runners.codex import CodexRunner
+
+        if isinstance(primary_runner, OrcaAgentRunner):
+            raise ValueError("Orca cannot participate in Council review")
+
+        configured_runners: list[AgentRunner] | None = None
+        if self.config.review_policy.council.members:
+            if len(self.council_member_runners) == len(plan.members):
+                configured_runners = list(self.council_member_runners)
+            else:
+                from forgecruise.factory import build_council_member_runners
+
+                configured_runners = build_council_member_runners(self.config) or []
+
+        peer_lock = threading.Lock()
+        peer_cache: dict[str, AgentRunner] = {}
+
+        def _resolve(idx: int, member: ResolvedCouncilMember) -> AgentRunner:
+            if configured_runners is not None:
+                runner = configured_runners[idx % len(configured_runners)]
+                if isinstance(runner, OrcaAgentRunner):
+                    raise ValueError("Orca cannot participate in Council review")
+                return runner
+            if member.source == "primary":
+                return primary_runner
+            with peer_lock:
+                cached = peer_cache.get(member.runner_kind)
+                if cached is not None:
+                    return cached
+                if member.runner_kind == RunnerKind.CODEX.value:
+                    peer: AgentRunner = CodexRunner(
+                        model=None,
+                        effort=None,
+                        review_timeout_sec=self.config.review_timeout_sec,
+                    )
+                elif member.runner_kind == RunnerKind.ANTIGRAVITY.value:
+                    peer = AntigravityRunner(
+                        model=None,
+                        effort=None,
+                        review_timeout_sec=self.config.review_timeout_sec,
+                    )
+                else:
+                    raise ValueError(f"Unsupported auto-peer Council runner: {member.runner_kind}")
+                peer_cache[member.runner_kind] = peer
+                return peer
+
+        return _resolve
+
     def verification_fingerprint(
-        self, spec: SpecContract, head: str | None, stage: str = "converge"
+        self,
+        spec: SpecContract,
+        head: str | None,
+        stage: str = "converge",
+        *,
+        council_plan: CouncilExecutionPlan | None = None,
     ) -> str:
+        active_plan = (
+            council_plan
+            if council_plan is not None
+            else self.resolve_council_plan(spec, stage=stage)
+        )
         fields = [
             # Callers may retain the original draft object after mark_ready().
             # Lifecycle eligibility is checked against the live Spec separately.
@@ -233,6 +333,7 @@ class EngineRuntime:
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,
+            active_plan.plan_digest(),
         ]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 

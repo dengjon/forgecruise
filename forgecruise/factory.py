@@ -229,6 +229,29 @@ def _build_stage_runner(
     return None
 
 
+def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None:
+    """Build independent runner instances per configured `review_policy.council.members` entry."""
+    members = cfg.review_policy.council.members
+    if not members:
+        return None
+    runners: list[AgentRunner] = []
+    for member in members:
+        if member.runner not in (RunnerKind.ANTIGRAVITY, RunnerKind.CODEX):
+            raise ConfigError(
+                f"Invalid Council member runner {member.runner.value!r}: "
+                "Council requires headless `antigravity` or `codex`."
+            )
+        runners.append(
+            build_runner(
+                member.runner,
+                model=member.model,
+                effort=member.effort,
+                review_timeout_sec=cfg.review_timeout_sec,
+            )
+        )
+    return runners
+
+
 def build_engine(
     ctx: WorkspaceContext,
     spec_store: FilesystemSpecStore | None = None,
@@ -358,6 +381,8 @@ def build_engine(
             sandbox=sandbox,
         )
 
+    council_member_runners = build_council_member_runners(cfg)
+
     handoff_channel: GitStateChannel | None = None
     control_plane_syncer: ControlPlaneSyncer | None = None
     if cfg.handoff_mode == HandoffMode.GIT_STATE:
@@ -383,6 +408,7 @@ def build_engine(
         skeptic_verifier_runner=skeptic_verifier_runner,
         review_runner=review_runner,
         converge_runner=converge_runner,
+        council_member_runners=council_member_runners,
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
         project_id=ctx.project_id or cfg.project_name,
@@ -399,5 +425,6 @@ class EngineFactory:
     build_sandbox = staticmethod(build_sandbox)
     build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)
+    build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)
