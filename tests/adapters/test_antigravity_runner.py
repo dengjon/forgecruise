@@ -15,6 +15,7 @@ from forgecruise.models import (
     Lesson,
     LessonStatus,
     ReasoningEffort,
+    ReviewMode,
     ReviewRequest,
     SpecContract,
     SpecKind,
@@ -26,6 +27,7 @@ from forgecruise.runners._protocol import (
     RunnerTimeoutError,
 )
 from forgecruise.runners.antigravity import (
+    LEDGER_AUDIT_JSON_SCHEMA,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
     AntigravityRunner,
@@ -380,3 +382,121 @@ def test_antigravity_runner_timeout_classification_avoids_fast_fail_misattributi
         runner_sub_to.run_coding(coding_req, [])
     assert exc_sub.value.timeout_sec == 300
     assert "stdout partial line" in exc_sub.value.partial_output
+
+
+def test_antigravity_fix_004_ledger_audit_schema_terminal_event_and_no_shell(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    captured: list[tuple[list[str], str]] = []
+
+    def fake_ledger_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(argv), input))
+        envelope = {
+            "conversation_id": "conv-la",
+            "status": "SUCCESS",
+            "response": "{}",
+            "structured_output": {
+                "summary": "Ledger audited.",
+                "resolutions": [
+                    {
+                        "finding_id": "run-1-r0-f1",
+                        "status": "resolved",
+                        "rationale": "Added retry guard.",
+                        "anchors": [
+                            {
+                                "side": "head",
+                                "file_path": "forgecruise/hosts/github.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                                "quote": "retry_guard()",
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=fake_ledger_runner,
+        allow_shell_inspection=False,
+    )
+    huge_delta = ("+retry_line_" + ("y" * 100) + "\n") * 2000
+    res = runner.run_review(
+        ReviewRequest(
+            run_id="run-la",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            diff_text=huge_delta,
+            delta_diff_text=huge_delta,
+            delta_changed_files=["forgecruise/hosts/github.py"],
+            review_mode=ReviewMode.LEDGER_AUDIT,
+        )
+    )
+    assert len(res.ledger_resolutions) == 1
+    assert res.ledger_resolutions[0].finding_id == "run-1-r0-f1"
+    argv, wire_stdin = captured[0]
+    assert argv[argv.index("--json-schema") + 1] == LEDGER_AUDIT_JSON_SCHEMA
+    prompt = json.loads(wire_stdin)["message"]["content"]
+    assert "git diff " not in prompt
+    assert "Shell commands are disabled" in prompt
+    assert "Active Engineering Lessons" not in prompt
+
+    # Wrong terminal NDJSON event after an earlier result event MUST fail closed!
+    def wrong_terminal_event(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        lines = [
+            json.dumps({"event": "init", "init": {}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": '{"summary":"stale","findings":[]}',
+                    },
+                }
+            ),
+            json.dumps({"event": "error", "error": "stream aborted"}),
+        ]
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(lines) + "\n", stderr="")
+
+    runner_bad_tail = AntigravityRunner(agy_bin="agy", runner_fn=wrong_terminal_event)
+    with pytest.raises(RunnerExecutionError, match="without a terminal result event"):
+        runner_bad_tail.run_review(
+            ReviewRequest(
+                run_id="run-bad-tail",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                diff_text="+x = 1\n",
+            )
+        )
+
+    # Truncated outer JSON in response text MUST fail closed!
+    def truncated_response(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "response": '{"summary": "cut", "inner": {"findings": []}',
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner_trunc = AntigravityRunner(agy_bin="agy", runner_fn=truncated_response)
+    with pytest.raises(RunnerExecutionError):
+        runner_trunc.run_review(
+            ReviewRequest(
+                run_id="run-trunc",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                diff_text="+x = 1\n",
+            )
+        )

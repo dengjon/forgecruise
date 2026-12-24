@@ -359,6 +359,123 @@ def execute_verify_and_ci(
     return ("passed" if verify_ok else "failed"), run, refreshed_pr, failure_log
 
 
+def execute_autofix_round(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    round_num: int,
+    active_lessons: list[Any],
+    prior_findings: list[ReviewFinding],
+    verify_failure_output: str,
+    guard: Any,
+    cfg: Any,
+    stop_event: threading.Event | None,
+    zero_change_msg: str | None = None,
+    zero_change_excerpt: str = "",
+) -> tuple[RunRecord, bool]:
+    """Run one Auto-Fix round with optional before/after worktree snapshot stagnation guard."""
+    lesson_ids = list(dict.fromkeys([*run.lessons_used, *(item.id for item in active_lessons)]))
+    run = runtime.store.update_run(
+        run.model_copy(
+            update={
+                "phase": RunPhase.AUTO_FIXING,
+                "autofix_round": round_num,
+                "lessons_used": lesson_ids,
+            }
+        )
+    )
+    runtime.store.append_event(
+        "run.phase_changed",
+        f"Run {run.id} ({spec.id}) starting Auto-Fix round {round_num}.",
+        spec_id=spec.id,
+        run_id=run.id,
+        payload={"phase": RunPhase.AUTO_FIXING.value, "round": round_num},
+    )
+    before_snap = (
+        runtime.sandbox.snapshot_worktree_state(worktree_path)
+        if zero_change_msg is not None
+        else None
+    )
+    run, ok = coding_executor.run_coding(
+        spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        round_num=round_num,
+        is_autofix=True,
+        active_lessons=active_lessons,
+        prior_findings=prior_findings,
+        verify_failure_output=verify_failure_output,
+        immutability_guard=guard,
+        immutability_spec=spec,
+        runner=cfg.coding_runner,
+        stage=cfg.stage,
+        session_ref=run.coding_session_ref,
+        handoff_stage=cfg.handoff_stage,
+        stop_event=stop_event,
+    )
+    if not ok:
+        return run, False
+    if (
+        before_snap is not None
+        and zero_change_msg is not None
+        and runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snap
+    ):
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            zero_change_msg,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=zero_change_excerpt or zero_change_msg,
+        )
+        return paused, False
+    return run, True
+
+
+def check_tree_oid_stagnation(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    round_num: int,
+    initial_round: int,
+    seen_tree_oids: dict[str, int],
+    last_committed_tree_oid: str | None,
+    handoff_stage: HandoffStage,
+) -> tuple[RunRecord | None, str]:
+    """Check `HEAD^{tree}` against prior rounds to block empty/tree-equivalent or A->B->A loops."""
+    current_tree_oid = runtime.sandbox.get_tree_oid(worktree_path, "HEAD")
+    if round_num > initial_round:
+        if last_committed_tree_oid is not None and current_tree_oid == last_committed_tree_oid:
+            msg = (
+                f"Convergence guard tripped: Auto-Fix round {round_num} produced an empty or "
+                f"tree-equivalent commit (tree OID {current_tree_oid[:12]} unchanged)."
+            )
+            return (
+                runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage, error_excerpt=msg),
+                current_tree_oid,
+            )
+        if current_tree_oid in seen_tree_oids:
+            prior_round = seen_tree_oids[current_tree_oid]
+            msg = (
+                f"Convergence guard tripped: Auto-Fix round {round_num} reverted worktree to "
+                f"prior tree OID {current_tree_oid[:12]} from round {prior_round} "
+                "(A -> B -> A tree oscillation)."
+            )
+            return (
+                runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage, error_excerpt=msg),
+                current_tree_oid,
+            )
+    seen_tree_oids[current_tree_oid] = round_num
+    return None, current_tree_oid
+
+
 def check_review_autofix_gate(
     runtime: EngineRuntime,
     *,
@@ -372,6 +489,7 @@ def check_review_autofix_gate(
     max_autofix_rounds: int,
     handoff_stage: HandoffStage,
     stop_event: Any | None,
+    prior_ledger_closed: list[bool] | None = None,
 ) -> RunRecord | None:
     """Return a paused `RunRecord` if review stagnation/budget/shutdown trips, else `None`."""
     brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
@@ -380,6 +498,7 @@ def check_review_autofix_gate(
             counts,
             fingerprints,
             max_stagnant_rounds=runtime.config.review_policy.max_stagnant_rounds,
+            round_prior_ledger_closed=prior_ledger_closed,
         )
         if not ok:
             return runtime.pause_cb(

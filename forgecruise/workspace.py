@@ -1494,6 +1494,43 @@ class GitWorktreeSandbox:
         """Return full HEAD commit SHA inside `worktree_path`."""
         return self._run_git(["rev-parse", "HEAD"], cwd=worktree_path).stdout.strip()
 
+    def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+        """Return full Git tree OID for `ref` inside `worktree_path` (hook-disabled)."""
+        cleaned_ref = ref.strip()
+        if not cleaned_ref or cleaned_ref.startswith("-"):
+            raise WorkspaceError(f"Invalid Git ref for tree OID lookup: {ref!r}")
+        return self._run_git(
+            ["rev-parse", "--verify", f"{cleaned_ref}^{{tree}}"],
+            cwd=worktree_path,
+        ).stdout.strip()
+
+    def read_pinned_file_lines(
+        self, worktree_path: Path, ref: str, file_path: str
+    ) -> list[str] | None:
+        """Read UTF-8 lines of `file_path` pinned at Git `ref` (hook-disabled), or None."""
+        cleaned_ref = ref.strip()
+        if not cleaned_ref or cleaned_ref.startswith("-"):
+            return None
+        if "\x00" in file_path:
+            return None
+        norm = _normalize_repo_rel_path(file_path)
+        if (
+            not norm
+            or norm == "."
+            or norm.startswith("/")
+            or norm.endswith("/")
+            or ".." in norm.split("/")
+        ):
+            return None
+        proc = self._run_git(
+            ["show", f"{cleaned_ref}:{norm}"],
+            cwd=worktree_path,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.splitlines()
+
     def run_verify(
         self,
         worktree_path: Path,

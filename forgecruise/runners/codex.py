@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from forgecruise.models import (
@@ -21,16 +25,21 @@ from forgecruise.models import (
 from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
+    LEDGER_AUDIT_JSON_SCHEMA,
     MAX_REVIEW_DIFF_BYTES,
+    REVIEW_JSON_SCHEMA,
     RUNNER_PROXY_ENV_KEYS,
+    SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
     SubprocessFn,
     build_coding_prompt,
     build_review_prompt,
     format_timeout_partial_output,
+    parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
+    review_json_schema_for_mode,
     truncate_utf8_bytes,
     verdicts_from_structured,
 )
@@ -43,6 +52,7 @@ from forgecruise.workspace import (
 # Backward-compatible re-exports for existing callers/imports
 _parse_review_json = parse_review_json
 _parse_skeptic_verdicts_json = parse_skeptic_verdicts_json
+_parse_ledger_audit_json = parse_ledger_audit_json
 _verdicts_from_structured = verdicts_from_structured
 _truncate_utf8_bytes = truncate_utf8_bytes
 _format_timeout_partial_output = format_timeout_partial_output
@@ -51,10 +61,61 @@ CODEX_EXTRA_ENV_KEYS: frozenset[str] = RUNNER_PROXY_ENV_KEYS | frozenset(
     {"OPENAI_API_KEY", "CODEX_HOME"}
 )
 
+_NON_ASSISTANT_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "error",
+        "item.started",
+        "item.updated",
+        "reasoning",
+        "command_execution",
+        "tool_call",
+        "tool_result",
+        "function_call",
+        "function_call_output",
+        "mcp_tool_call",
+        "file_change",
+        "web_search",
+        "todo_list",
+    }
+)
+_ASSISTANT_ITEM_TYPES: frozenset[str] = frozenset(
+    {"", "agent_message", "assistant_message", "message"}
+)
+_NON_ASSISTANT_ROLES: frozenset[str] = frozenset({"user", "system", "developer", "tool"})
+_NON_TEXT_BLOCK_TYPES: frozenset[str] = frozenset(
+    {"reasoning", "thinking", "tool_use", "tool_call", "tool_result"}
+)
 
-def _extract_codex_text(raw_stdout: str) -> str:
-    """Extract assistant message text from `codex exec --json` JSONL stream."""
-    messages: list[str] = []
+
+def _extract_content_blocks(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype in _NON_TEXT_BLOCK_TYPES:
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
+    """Extract assistant message text from `codex exec --json` JSONL stream.
+
+    Ignores reasoning, tool execution, and non-assistant JSONL items. When `final_only=True`,
+    returns ONLY the final assistant message payload so earlier prose/examples cannot leak.
+    """
+    assistant_messages: list[str] = []
+    saw_jsonl_events = False
+
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -66,21 +127,48 @@ def _extract_codex_text(raw_stdout: str) -> str:
         if not isinstance(event, dict):
             continue
 
-        if isinstance(event.get("text"), str):
-            messages.append(event["text"])
-        elif isinstance(event.get("message"), str):
-            messages.append(event["message"])
-        elif isinstance(event.get("item"), dict):
-            item = event["item"]
-            if isinstance(item.get("text"), str):
-                messages.append(item["text"])
-            content = item.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and isinstance(block.get("text"), str):
-                        messages.append(block["text"])
+        saw_jsonl_events = True
+        ev_type = str(event.get("type") or "").strip().lower()
+        ev_role = str(event.get("role") or "").strip().lower()
 
-    return "\n".join(messages).strip() or raw_stdout.strip()
+        if ev_type in _NON_ASSISTANT_EVENT_TYPES or ev_role in _NON_ASSISTANT_ROLES:
+            continue
+
+        item = event.get("item")
+        if isinstance(item, dict):
+            item_type = str(item.get("type") or "").strip().lower()
+            item_role = str(item.get("role") or "").strip().lower()
+            if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
+                continue
+            item_text = item.get("text")
+            if isinstance(item_text, str) and item_text.strip():
+                assistant_messages.append(item_text)
+                continue
+            block_text = _extract_content_blocks(item.get("content"))
+            if block_text:
+                assistant_messages.append(block_text)
+            continue
+
+        if ev_type not in {"", "message", "agent_message", "assistant_message", "result"}:
+            continue
+
+        if isinstance(event.get("text"), str) and event["text"].strip():
+            assistant_messages.append(event["text"])
+        elif isinstance(event.get("message"), str) and event["message"].strip():
+            assistant_messages.append(event["message"])
+        else:
+            block_text = _extract_content_blocks(event.get("content"))
+            if block_text:
+                assistant_messages.append(block_text)
+
+    if assistant_messages:
+        if final_only:
+            return assistant_messages[-1].strip()
+        return "\n".join(assistant_messages).strip()
+
+    if saw_jsonl_events:
+        return ""
+    return raw_stdout.strip()
 
 
 class CodexRunner:
@@ -97,6 +185,8 @@ class CodexRunner:
         review_timeout_sec: int | None = None,
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
+        supports_output_schema: bool | None = None,
+        allow_shell_inspection: bool = True,
     ) -> None:
         self.codex_bin = shutil.which(codex_bin) or codex_bin
         self.model = model.strip() if isinstance(model, str) and model.strip() else None
@@ -114,6 +204,29 @@ class CodexRunner:
         self.timeout_sec = timeout_sec if timeout_sec is not None else self.coding_timeout_sec
         self._runner_fn: SubprocessFn | None = runner_fn
         self._stop_event = stop_event
+        self._supports_output_schema_cached: bool | None = supports_output_schema
+        self.allow_shell_inspection = allow_shell_inspection
+
+    def _supports_output_schema(self) -> bool:
+        """Capability-gate `--output-schema` support without polluting injected test runners."""
+        if self._supports_output_schema_cached is not None:
+            return self._supports_output_schema_cached
+        if self._runner_fn is not None:
+            self._supports_output_schema_cached = False
+            return False
+        env = build_sanitized_env(extra_allow=set(CODEX_EXTRA_ENV_KEYS))
+        try:
+            probe = run_subprocess_bounded(
+                [self.codex_bin, "exec", "--help"],
+                env=env,
+                timeout_sec=5.0,
+                supervise=False,
+            )
+            supported = "--output-schema" in (probe.stdout + "\n" + probe.stderr)
+        except OSError:
+            supported = False
+        self._supports_output_schema_cached = supported
+        return supported
 
     def _model_effort_flags(
         self, *, model: str | None, effort: ReasoningEffort | None
@@ -219,7 +332,7 @@ class CodexRunner:
             timeout_sec=effective_timeout,
             stop_event=stop_event,
         )
-        text = _extract_codex_text(stdout)
+        text = _extract_codex_text(stdout, final_only=False)
         summary_line = text.splitlines()[0][:160] if text else "Codex coding completed"
         return CodingResult(
             summary=summary_line,
@@ -235,31 +348,59 @@ class CodexRunner:
     ) -> ReviewResult:
         """Invoke `codex exec --json --sandbox read-only -- -` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
-        prompt = build_review_prompt(request)
-        argv = [
-            self.codex_bin,
-            "exec",
-            "--json",
-            "--sandbox",
-            "read-only",
-            *self._model_effort_flags(model=request.model, effort=request.effort),
-            "--",
-            "-",
-        ]
-        stdout, elapsed_ms = self._invoke(
-            argv,
-            prompt=prompt,
-            cwd=request.worktree_path,
-            timeout_sec=effective_timeout,
-            stop_event=stop_event,
+        prompt = build_review_prompt(
+            request,
+            allow_shell_inspection=self.allow_shell_inspection,
         )
-        text = _extract_codex_text(stdout)
+        schema_file: Path | None = None
+        schema_flags: list[str] = []
+        try:
+            if self._supports_output_schema():
+                fd, tmp_name = tempfile.mkstemp(prefix="fc-codex-schema-", suffix=".json")
+                schema_file = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(review_json_schema_for_mode(request.review_mode))
+                schema_flags = ["--output-schema", str(schema_file)]
+
+            argv = [
+                self.codex_bin,
+                "exec",
+                "--json",
+                "--sandbox",
+                "read-only",
+                *schema_flags,
+                *self._model_effort_flags(model=request.model, effort=request.effort),
+                "--",
+                "-",
+            ]
+            stdout, elapsed_ms = self._invoke(
+                argv,
+                prompt=prompt,
+                cwd=request.worktree_path,
+                timeout_sec=effective_timeout,
+                stop_event=stop_event,
+            )
+        finally:
+            if schema_file is not None:
+                with suppress(OSError):
+                    schema_file.unlink()
+
+        text = _extract_codex_text(stdout, final_only=True)
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             summary, verdicts = parse_skeptic_verdicts_json(text)
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                output_log=text,
+                duration_ms=elapsed_ms,
+            )
+        if request.review_mode == ReviewMode.LEDGER_AUDIT:
+            summary, resolutions = parse_ledger_audit_json(text)
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                ledger_resolutions=resolutions,
                 output_log=text,
                 duration_ms=elapsed_ms,
             )
@@ -278,7 +419,10 @@ __all__ = [
     "CODEX_EXTRA_ENV_KEYS",
     "DEFAULT_CODING_TIMEOUT_SEC",
     "DEFAULT_REVIEW_TIMEOUT_SEC",
+    "LEDGER_AUDIT_JSON_SCHEMA",
     "MAX_REVIEW_DIFF_BYTES",
+    "REVIEW_JSON_SCHEMA",
+    "SKEPTIC_VERIFY_JSON_SCHEMA",
     "CodexRunner",
     "RunnerExecutionError",
     "RunnerTimeoutError",
