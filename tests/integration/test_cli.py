@@ -3346,3 +3346,61 @@ def test_cli_doctor_surfaces_probed_runner_capabilities_and_readiness(
     assert bad_data["runner_capabilities"]["codex"]["available"] is False
     assert bad_data["runner_capabilities"]["codex"]["error"] is not None
     assert "[REDACTED]" in bad_data["runner_capabilities"]["codex"]["error"]
+
+
+def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Progressive `--help` groups L0/L1-L2/L3-L4 cleanly while keeping `review` intact."""
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    help_res = cli_runner.invoke(app, ["--help"], env={"COLUMNS": "140"})
+    assert help_res.exit_code == 0, help_res.stdout
+    for panel in (
+        "Core Solo (Zero-Config)",
+        "Spec & Quality Workflow (L1–L2)",
+        "Multi-Project & Team (L3–L4)",
+    ):
+        assert panel in help_res.stdout
+
+    repo = git_repo_factory(tmp_path / "review-regression-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    spec_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "keep-review-contract",
+            "--allowed-path",
+            "app/",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert spec_res.exit_code == 0, spec_res.stdout
+    spec_id = json.loads(spec_res.stdout)["id"]
+
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[])
+    wt_dir, _base_sha = sandbox.prepare_worktree(spec_id, f"fc/{spec_id}-regression", "main")
+    (wt_dir / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hi {name}"\n',
+        encoding="utf-8",
+    )
+    sandbox.commit_all(wt_dir, "fix: update greeting")
+
+    rev_res = cli_runner.invoke(
+        app,
+        ["review", spec_id, "--worktree", str(wt_dir), *p_args, "--json"],
+    )
+    assert rev_res.exit_code == 0, rev_res.stdout
+    rev_data = json.loads(rev_res.stdout)
+    assert rev_data["ok"] is True
+    assert rev_data["passed"] is True
+    assert rev_data["spec_id"] == spec_id
+    assert rev_data["round"] == 0
+    assert rev_data["completion_status"] == "complete"
+    assert rev_data["worktree"] == str(wt_dir.resolve())
