@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,7 @@ from forgecruise.models import (
     MergeStrategy,
     NeedsHumanGate,
     ReasoningEffort,
+    RunPhase,
     RunRecord,
     SpecKind,
     SpecStatus,
@@ -101,6 +103,7 @@ from forgecruise.projections import (
     query_project_harness_snapshot,
     query_project_spec_views,
     redact_handoff_envelope,
+    redact_lesson,
     redact_repo_url,
     redact_run_record,
     redact_text,
@@ -1558,7 +1561,7 @@ def cmd_spec_claim(
         "branch_name": branch_name,
         "target_branch": spec.target_branch,
         "spec": spec.model_dump(mode="json"),
-        "lessons": [lesson.model_dump(mode="json") for lesson in lessons],
+        "lessons": [redact_lesson(lesson).model_dump(mode="json") for lesson in lessons],
         "claimed_in_handoff": claimed_envelope is not None,
         "envelope": (
             redact_handoff_envelope(claimed_envelope).model_dump(mode="json")
@@ -2985,6 +2988,22 @@ def cmd_run_abort(
 # ----------------------------------------------------------------------
 
 
+def _approval_target(store: RuntimeStore, spec_id: str) -> tuple[str, str]:
+    latest = store.get_latest_run_for_spec(spec_id.strip().upper())
+    if (
+        latest is None
+        or latest.phase != RunPhase.NEEDS_HUMAN
+        or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
+        or latest.pr_number is None
+        or not latest.head_sha
+        or not latest.head_sha.strip()
+    ):
+        raise ValueError(
+            f"{spec_id} has no run awaiting PR approval with a PR number and head SHA."
+        )
+    return latest.id, latest.head_sha
+
+
 @pr_app.command("approve")
 def cmd_pr_approve(
     spec_id: str,
@@ -3019,8 +3038,15 @@ def cmd_pr_approve(
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
                 try:
-                    updated_run = engine.approve_pr(spec_id, approver=approver)
+                    run_id, head_sha = _approval_target(store, spec_id)
+                    updated_run = engine.approve_pr(
+                        spec_id,
+                        approver=approver,
+                        expected_run_id=run_id,
+                        expected_head_sha=head_sha,
+                    )
                 except (
+                    sqlite3.Error,
                     SpecNotFoundError,
                     SpecValidationError,
                     ValueError,
@@ -3059,11 +3085,18 @@ def cmd_pr_approve(
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
+        try:
+            with RuntimeStore(ctx.runtime_db, read_only=True) as reader:
+                run_id, head_sha = _approval_target(reader, spec.id)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
         intent, _still_pending = _enqueue_and_maybe_wait_intent(
             ctx,
             kind=ControlIntentKind.APPROVE_PR,
             spec_id=spec.id,
-            payload={"approver": approver},
+            payload={"approver": approver, "expected_run_id": run_id, "head_sha": head_sha},
             wait_sec=wait,
         )
 
@@ -3398,6 +3431,7 @@ def cmd_lesson_list(
     """List Git-persisted engineering lessons under `specs/lessons/`."""
     ctx, _spec_store, lesson_store = _load_workspace(path, project=project, json_mode=json_mode)
     lessons, _errors = lesson_store.list_lessons_with_errors(status=status)
+    lessons = [redact_lesson(item) for item in lessons]
 
     if json_mode:
         _emit_json([item.model_dump(mode="json") for item in lessons])
@@ -3461,7 +3495,7 @@ def cmd_lesson_distill(
         except (SpecNotFoundError, SpecValidationError) as exc:
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
-        lesson = lesson_store.distill_from_run(target_detail, spec)
+        lesson = redact_lesson(lesson_store.distill_from_run(target_detail, spec))
         store.append_event(
             "lesson.updated",
             f"Distilled candidate lesson {lesson.id} from {target_detail.id}.",
@@ -3503,7 +3537,7 @@ def cmd_lesson_activate(
             store.append_event("lesson.updated", f"Activated lesson {updated.id}.")
 
     if json_mode:
-        _emit_json(updated.model_dump(mode="json"))
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
     else:
         console.print(f"[green]Activated lesson {rich_escape(updated.id)}.[/green]")
 
@@ -3533,7 +3567,7 @@ def cmd_lesson_archive(
             store.append_event("lesson.updated", f"Archived lesson {updated.id}.")
 
     if json_mode:
-        _emit_json(updated.model_dump(mode="json"))
+        _emit_json(redact_lesson(updated).model_dump(mode="json"))
     else:
         console.print(f"[yellow]Archived lesson {rich_escape(updated.id)}.[/yellow]")
 

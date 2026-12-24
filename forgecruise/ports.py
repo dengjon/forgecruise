@@ -213,5 +213,6 @@ class GitHostAdapter(Protocol):
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` into `target_branch` using `merge_strategy` and return merge SHA."""

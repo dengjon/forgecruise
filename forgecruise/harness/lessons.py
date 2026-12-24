@@ -22,6 +22,7 @@ from forgecruise.models import (
     StepStatus,
     utc_now_iso,
 )
+from forgecruise.projections import redact_text
 from forgecruise.workspace import match_repo_path_rule, paths_may_overlap
 
 logger = logging.getLogger(__name__)
@@ -237,7 +238,7 @@ class FilesystemLessonStore:
                     f"Ensure local changes satisfy verification ({vstep.summary}) on initial pass."
                 )
                 excerpt_line = (
-                    vstep.output_excerpt.splitlines()[0][:140]
+                    redact_text(vstep.output_excerpt).splitlines()[0][:140]
                     if vstep.output_excerpt
                     else vstep.summary
                 )
@@ -250,13 +251,13 @@ class FilesystemLessonStore:
 
             lesson = Lesson(
                 id=self._next_lesson_id_locked(),
-                title=title[:140],
+                title=redact_text(title)[:140],
                 status=LessonStatus.CANDIDATE,
                 applies_to_kinds=[spec.kind],
                 path_globs=path_globs,
-                cue=cue,
-                guidance=guidance,
-                counterexample=counterexample,
+                cue=redact_text(cue),
+                guidance=redact_text(guidance),
+                counterexample=redact_text(counterexample),
                 source_run_id=run_detail.id,
                 created_at=utc_now_iso(),
             )

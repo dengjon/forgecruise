@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from forgecruise.config import MergeFreshnessPolicy
 from forgecruise.engine._merge_trial import (
     check_freshness_mergeability,
     is_target_unchanged,
     run_trial_merge_verify,
+)
+from forgecruise.engine._pr_guard import (
+    external_merge_error,
+    pre_merge_error,
+    validate_pr_branch_identity,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
@@ -63,9 +70,14 @@ class MergeQueue:
         stop_event: threading.Event | None = None,
     ) -> MergeOutcome:
         """Land PR: fetch -> deps -> live SHA -> freshness -> cleanup -> merge -> MERGED."""
+
+        def pause(message: str) -> MergeOutcome:
+            paused_run = self.runtime.pause_cb(spec, run, message, handoff_stage=handoff_stage)
+            return MergeOutcome(run=paused_run)
+
         step_round = run.autofix_round if round_num is None else round_num
-        if pr.state == PullRequestState.MERGED:
-            return MergeOutcome(run=self.record_external_merge(spec, run, pr), merged=True)
+        if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+            return pause(reason)
 
         if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
             self.runtime.fetch_target_origin()
@@ -98,25 +110,35 @@ class MergeQueue:
             )
             return MergeOutcome(run=paused)
 
-        live_pr = (
-            self.runtime.safe_get_pull_request(
-                branch_name=run.branch_name,
-                pr_number=pr.number,
-                spec_id=spec.id,
-                run_id=run.id,
-            )
-            or pr
+        live_pr = self.runtime.safe_get_pull_request(
+            branch_name=run.branch_name,
+            pr_number=pr.number,
+            spec_id=spec.id,
+            run_id=run.id,
         )
+        if live_pr is None or live_pr.number != pr.number:
+            return MergeOutcome(
+                run=self.runtime.pause_cb(
+                    spec, run, f"Cannot confirm live PR #{pr.number}", handoff_stage=handoff_stage
+                )
+            )
+        if reason := validate_pr_branch_identity(spec, run.branch_name, live_pr):
+            return pause(reason)
         if live_pr.state == PullRequestState.MERGED:
-            return MergeOutcome(run=self.record_external_merge(spec, run, live_pr), merged=True)
+            updated = self.record_external_merge(spec, run, live_pr)
+            return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
         if live_pr.state != PullRequestState.OPEN:
             reason = f"Cannot merge PR #{live_pr.number}: PR state is {live_pr.state.value}."
-            return MergeOutcome(
-                run=self.runtime.pause_cb(spec, run, reason, handoff_stage=handoff_stage)
-            )
+            return pause(reason)
 
         live_sha = self.runtime.resolve_live_pr_head_sha(run.branch_name, live_pr)
-        if run.head_sha and live_sha and live_sha != run.head_sha:
+        if not run.head_sha or not live_sha:
+            return MergeOutcome(
+                run=self.runtime.pause_cb(
+                    spec, run, "Cannot confirm reviewed PR head_sha", handoff_stage=handoff_stage
+                )
+            )
+        if live_sha != run.head_sha:
             reason = (
                 f"Refusing to merge PR #{live_pr.number}: live head_sha ({live_sha[:8]}) "
                 f"differs from reviewed head_sha ({run.head_sha[:8]})."
@@ -243,26 +265,28 @@ class MergeQueue:
                     finished=False,
                 )
                 self._cleanup_active_worktrees(spec.id, active_wt)
-                delete_source_branch = not spec.is_promotion
+                reason = pre_merge_error(self.runtime, spec, run, live_pr.number)
+                if reason:
+                    self.runtime.finish_step(merge_step, StepStatus.FAILED, reason)
+                    return pause(reason)
                 merge_sha: str | None = None
                 try:
-                    # Pass delete_source_branch=False explicitly on promotions (fail-closed);
-                    # rely on protocol default True otherwise for subclass compatibility.
-                    if delete_source_branch:
-                        merge_sha = self.runtime.host.merge_pull_request(
-                            pr_number=live_pr.number,
-                            target_branch=spec.target_branch,
-                            commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
-                            merge_strategy=strategy,
-                        )
-                    else:
-                        merge_sha = self.runtime.host.merge_pull_request(
-                            pr_number=live_pr.number,
-                            target_branch=spec.target_branch,
-                            commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
-                            merge_strategy=strategy,
-                            delete_source_branch=False,
-                        )
+                    merge = self.runtime.host.merge_pull_request
+                    options: dict[str, Any] = {}
+                    params = inspect.signature(merge).parameters
+                    if "expected_head_sha" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        options["expected_head_sha"] = run.head_sha
+                    if spec.is_promotion:
+                        options["delete_source_branch"] = False
+                    merge_sha = merge(
+                        pr_number=live_pr.number,
+                        target_branch=spec.target_branch,
+                        commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
+                        merge_strategy=strategy,
+                        **options,
+                    )
                 except Exception as exc:
                     rechecked_pr = self.runtime.safe_get_pull_request(
                         branch_name=run.branch_name,
@@ -270,7 +294,16 @@ class MergeQueue:
                         spec_id=spec.id,
                         run_id=run.id,
                     )
-                    if rechecked_pr is not None and rechecked_pr.state == PullRequestState.MERGED:
+                    if (
+                        rechecked_pr is not None
+                        and rechecked_pr.state == PullRequestState.MERGED
+                        and not validate_pr_branch_identity(spec, run.branch_name, rechecked_pr)
+                        and (not rechecked_pr.head_sha or rechecked_pr.head_sha == run.head_sha)
+                        and (
+                            rechecked_pr.merge_sha
+                            or not isinstance(self.runtime.host, LocalGitAdapter)
+                        )
+                    ):
                         merge_sha = (rechecked_pr.merge_sha or "").strip() or "merged"
                         if (
                             not isinstance(self.runtime.host, LocalGitAdapter)
@@ -342,13 +375,9 @@ class MergeQueue:
             return MergeOutcome(run=merged_run, merged=True)
 
         if merge_err is not None:
-            return MergeOutcome(
-                run=self.runtime.pause_cb(spec, run, merge_err, handoff_stage=handoff_stage)
-            )
+            return pause(merge_err)
         if drift_conflict is not None:
-            return MergeOutcome(
-                run=self.runtime.pause_cb(spec, run, drift_conflict, handoff_stage=handoff_stage)
-            )
+            return pause(drift_conflict)
         assert drift_failure is not None
         if allow_drift_autofix:
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)
@@ -366,6 +395,8 @@ class MergeQueue:
         self, spec: SpecContract, run: RunRecord, pr: PullRequestInfo
     ) -> RunRecord:
         """Record an already-merged external PR immediately as `RunPhase.MERGED`."""
+        if reason := external_merge_error(self.runtime, spec, run, pr):
+            return self.runtime.pause_cb(spec, run, reason)
         now = utc_now_iso()
         merge_sha = (pr.merge_sha or "").strip() or "merged"
         self.runtime.record_step(

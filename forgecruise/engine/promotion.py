@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -404,11 +405,12 @@ class PromotionCoordinator:
             )
 
         assert outcome.pr is not None
-        head_lag = bool(
-            outcome.pr.head_sha
-            and outcome.run.head_sha
-            and outcome.pr.head_sha != outcome.run.head_sha
-        )
+        if identity_error := validate_pr_branch_identity(spec, outcome.run.branch_name, outcome.pr):
+            return self.runtime.pause_cb(
+                spec, outcome.run, identity_error, handoff_stage=HandoffStage.CONVERGE
+            )
+        head = outcome.run.head_sha
+        head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
         if head_lag or not self.runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
             is_prot = self.runtime.config.is_protected_branch(target_branch)
             reason = (

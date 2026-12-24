@@ -1492,7 +1492,7 @@ class ControlPlaneSyncer:
     ) -> None:
         self.control_root = control_root.resolve()
         self.specs_root = (
-            specs_root.resolve() if specs_root is not None else (self.control_root / "specs")
+            specs_root.absolute() if specs_root is not None else (self.control_root / "specs")
         )
         self.remote_name = remote_name.strip() or "origin"
         self.branch = branch.strip() if branch and branch.strip() else None
@@ -1511,17 +1511,19 @@ class ControlPlaneSyncer:
         check: bool = True,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", *args]
         effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
         try:
-            proc = subprocess.run(
+            raw = subprocess.run(
                 cmd,
                 cwd=cwd or self.control_root,
                 env=_git_subprocess_env(),
                 capture_output=True,
-                text=True,
                 timeout=effective_timeout,
                 check=False,
+            )
+            proc = subprocess.CompletedProcess(
+                cmd, raw.returncode, os.fsdecode(raw.stdout), os.fsdecode(raw.stderr)
             )
         except subprocess.TimeoutExpired as exc:
             raise HandoffError(
@@ -1727,6 +1729,16 @@ class ControlPlaneSyncer:
         with self._flock.acquire():
             return self._sync_specs_branch_locked(branch=branch)
 
+    def _tracked_active_dirs(self, root: Path, prefix: str, spec_id: str) -> set[str]:
+        tracked = self._run_git(["ls-files", "-z", "--", f":(literal){prefix}"], cwd=root)
+        dirs = set()
+        for path in tracked.stdout.split("\x00"):
+            if path.startswith(prefix):
+                name = path[len(prefix) :].split("/", 1)[0]
+                if _matches_spec_dir_name(name, spec_id):
+                    dirs.add(prefix + name)
+        return dirs
+
     def _collect_archive_pathspecs(
         self,
         spec_id: str,
@@ -1736,29 +1748,16 @@ class ControlPlaneSyncer:
     ) -> list[str]:
         base_root = (repo_root or self.control_root).resolve()
         try:
-            rel_specs = effective_specs_root.resolve().relative_to(base_root).as_posix()
+            rel_specs = effective_specs_root.absolute().relative_to(base_root).as_posix()
         except ValueError as exc:
             raise HandoffError(
                 f"specs_root {effective_specs_root} is outside control_root {base_root}"
             ) from exc
 
-        pathspecs: set[str] = set()
+        FilesystemSpecStore(effective_specs_root, repo_root=base_root).validate_layout()
         active_prefix = f"{rel_specs}/active/"
         archive_prefix = f"{rel_specs}/archive/"
-
-        tracked_proc = self._run_git(
-            ["ls-files", "--", f"{rel_specs}/active"],
-            cwd=base_root,
-            check=False,
-        )
-        for line in tracked_proc.stdout.splitlines():
-            rel_file = line.strip()
-            if not rel_file.startswith(active_prefix):
-                continue
-            remainder = rel_file[len(active_prefix) :]
-            top_dir = remainder.split("/", 1)[0]
-            if _matches_spec_dir_name(top_dir, spec_id):
-                pathspecs.add(f"{active_prefix}{top_dir}")
+        pathspecs = self._tracked_active_dirs(base_root, active_prefix, spec_id)
 
         for bucket, prefix in (("active", active_prefix), ("archive", archive_prefix)):
             bucket_dir = effective_specs_root / bucket
@@ -1768,7 +1767,7 @@ class ControlPlaneSyncer:
                 if _matches_spec_dir_name(entry.name, spec_id):
                     pathspecs.add(f"{prefix}{entry.name}")
 
-        return sorted(pathspecs)
+        return [f":(literal){path}" for path in sorted(pathspecs)]
 
     def _archive_in_ephemeral_worktree_locked(
         self,
@@ -1816,6 +1815,7 @@ class ControlPlaneSyncer:
                 wt_specs_root = ephemeral_wt / rel_specs
                 wt_spec_store = FilesystemSpecStore(wt_specs_root, repo_root=ephemeral_wt)
 
+                wt_spec_store.validate_layout()
                 try:
                     remote_spec = wt_spec_store.get_spec(clean_id)
                 except SpecNotFoundError:
@@ -1863,14 +1863,14 @@ class ControlPlaneSyncer:
                     )
 
                 self._run_git(["add", "-A", "--", *pathspecs], cwd=ephemeral_wt, check=True)
+                if self._tracked_active_dirs(ephemeral_wt, f"{rel_specs}/active/", clean_id):
+                    raise HandoffError(f"Active Spec {clean_id} remains staged after archival")
                 staged_proc = self._run_git(
-                    ["diff", "--cached", "--no-renames", "--name-only", "--", *pathspecs],
+                    ["diff", "--cached", "--no-renames", "--name-only", "-z", "--", *pathspecs],
                     cwd=ephemeral_wt,
                     check=True,
                 )
-                staged_paths = sorted(
-                    line.strip() for line in staged_proc.stdout.splitlines() if line.strip()
-                )
+                staged_paths = sorted(filter(None, staged_proc.stdout.split("\x00")))
                 if not staged_paths:
                     return ArchivePushResult(
                         spec_id=clean_id,
@@ -1948,7 +1948,7 @@ class ControlPlaneSyncer:
         """Archive `spec_id`: ephemeral detached worktree when remote exists, local otherwise."""
         with self._flock.acquire():
             clean_id = _validate_path_component(spec_id.upper(), field_name="spec_id")
-            effective_specs_root = (specs_root or self.specs_root).resolve()
+            effective_specs_root = (specs_root or self.specs_root).absolute()
             commit_message = (
                 message.strip()
                 if message and message.strip()
@@ -2021,12 +2021,10 @@ class ControlPlaneSyncer:
 
         self._run_git(["add", "-A", "--", *pathspecs], check=True)
         staged_proc = self._run_git(
-            ["diff", "--cached", "--no-renames", "--name-only", "--", *pathspecs],
+            ["diff", "--cached", "--no-renames", "--name-only", "-z", "--", *pathspecs],
             check=True,
         )
-        staged_paths = sorted(
-            line.strip() for line in staged_proc.stdout.splitlines() if line.strip()
-        )
+        staged_paths = sorted(filter(None, staged_proc.stdout.split("\x00")))
         if not staged_paths:
             return ArchivePushResult(
                 spec_id=clean_id,
@@ -2093,7 +2091,7 @@ class ControlPlaneSyncer:
                     )
                 target_branch = current_branch
 
-            effective_specs_root = (specs_root or self.specs_root).resolve()
+            effective_specs_root = (specs_root or self.specs_root).absolute()
             commit_message = (
                 message.strip()
                 if message and message.strip()

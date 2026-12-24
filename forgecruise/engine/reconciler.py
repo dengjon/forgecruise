@@ -6,6 +6,7 @@ import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
 
+from forgecruise.engine._pr_guard import external_merge_error, validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import HandoffError
 from forgecruise.models import (
@@ -72,7 +73,11 @@ class RunReconciler:
                     run_id=run.id,
                 )
 
-            if pr is not None and pr.state == PullRequestState.MERGED:
+            if pr is not None and (
+                reason := validate_pr_branch_identity(existing_spec or run, run.branch_name, pr)
+            ):
+                recovered.append(self._recover_mid_pr_crash(run, existing_spec, reason))
+            elif pr is not None and pr.state == PullRequestState.MERGED:
                 recovered.append(self._recover_external_merge(run, existing_spec, pr))
             elif run.pr_number is None and (
                 run.phase in _PRE_PR_PHASES
@@ -89,6 +94,8 @@ class RunReconciler:
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
     ) -> RunRecord:
+        if reason := external_merge_error(self.runtime, existing_spec, run, pr):
+            return self._recover_mid_pr_crash(run, existing_spec, reason)
         now = utc_now_iso()
         merge_sha = (pr.merge_sha or "").strip() or "merged"
         if run.worktree_path:
@@ -184,9 +191,9 @@ class RunReconciler:
         return updated
 
     def _recover_mid_pr_crash(
-        self, run: RunRecord, existing_spec: SpecContract | None
+        self, run: RunRecord, existing_spec: SpecContract | None, reason: str | None = None
     ) -> RunRecord:
-        reason = (
+        reason = reason or (
             f"Process interrupted during {run.phase.value}; "
             "reconciled to needs_human for explicit retry."
         )

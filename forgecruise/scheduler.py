@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import inspect
 import json
 import os
 import selectors
@@ -731,8 +732,16 @@ class ConcurrentScheduler:
         spec_id: str,
         approver: str,
         worker_stop: _WorkerCancellationEvent,
+        expected_run_id: str,
+        expected_head_sha: str,
     ) -> RunRecord | None:
-        return project.engine.approve_pr(spec_id, approver=approver, stop_event=worker_stop)
+        approve = project.engine.approve_pr
+        pins = {"expected_run_id": expected_run_id, "expected_head_sha": expected_head_sha}
+        # Older test doubles wrap approve_pr with only approver and stop_event.
+        params = inspect.signature(approve).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            pins = {key: value for key, value in pins.items() if key in params}
+        return approve(spec_id, approver=approver, stop_event=worker_stop, **pins)
 
     def _handle_worker_crash(self, entry: _InFlightEntry, exc: Exception) -> RunRecord | None:
         engine = entry.project.engine
@@ -958,11 +967,15 @@ class ConcurrentScheduler:
 
             for intent in pending:
                 # Skip intents already being processed asynchronously
-                if any(entry.intent_id == intent.id for entry in self._in_flight.values()):
+                intent_key = (proj.project_id, intent.id)
+                if any(
+                    (entry.project.project_id, entry.intent_id) == intent_key
+                    for entry in self._in_flight.values()
+                ):
                     continue
                 if any(
-                    pending_intent.id == intent.id
-                    for bucket in self._pending_aborts.values()
+                    (bucket_proj_id, pending_intent.id) == intent_key
+                    for (bucket_proj_id, _spec_id), bucket in self._pending_aborts.items()
                     for pending_intent in bucket
                 ):
                     continue
@@ -1145,25 +1158,46 @@ class ConcurrentScheduler:
                             f"Cannot approve PR for {spec.id}: run is already in flight.",
                         )
                         continue
-                    if isinstance(expected_head, str) and expected_head.strip():
-                        live_pr = proj.engine.runtime.safe_get_pull_request(
-                            branch_name=latest.branch_name,
-                            pr_number=latest.pr_number,
-                            spec_id=spec.id,
-                            run_id=latest.id,
+                    if any(
+                        value is not None and not isinstance(value, str)
+                        for value in (expected_run_id, expected_head)
+                    ):
+                        self._fail_intent(proj, intent, "Cannot approve PR: invalid approval pins")
+                        continue
+                    pinned_run = (expected_run_id or "").strip() or latest.id
+                    pinned_head = (expected_head or "").strip() or (latest.head_sha or "").strip()
+                    if not pinned_head:
+                        self._fail_intent(
+                            proj, intent, "Cannot approve PR: missing reviewed head_sha"
                         )
-                        if live_pr is not None:
-                            live_sha = proj.engine.runtime.resolve_live_pr_head_sha(
-                                latest.branch_name, live_pr
-                            )
-                            if live_sha and live_sha != expected_head.strip():
-                                self._fail_intent(
-                                    proj,
-                                    intent,
-                                    f"Stale head_sha {expected_head!r}; live PR head is "
-                                    f"{live_sha!r}.",
-                                )
-                                continue
+                        continue
+                    live_pr = proj.engine.runtime.safe_get_pull_request(
+                        branch_name=latest.branch_name,
+                        pr_number=latest.pr_number,
+                        spec_id=spec.id,
+                        run_id=latest.id,
+                    )
+                    if (
+                        live_pr is None
+                        or live_pr.target_branch != spec.target_branch
+                        or live_pr.branch_name != latest.branch_name
+                    ):
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            "Cannot approve PR: live PR unavailable or branches changed",
+                        )
+                        continue
+                    live_sha = proj.engine.runtime.resolve_live_pr_head_sha(
+                        latest.branch_name, live_pr
+                    )
+                    if live_sha != pinned_head:
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Stale head_sha {pinned_head!r}; live PR head is {live_sha!r}.",
+                        )
+                        continue
 
                     approver = str(
                         payload.get("approver") or payload.get("requester") or "engineer"
@@ -1176,6 +1210,8 @@ class ConcurrentScheduler:
                         spec.id,
                         approver,
                         worker_stop,
+                        pinned_run,
+                        pinned_head,
                     )
                     self._in_flight[(proj.project_id, f"approve-{intent.id}")] = _InFlightEntry(
                         project=proj,

@@ -45,8 +45,12 @@ class WorkPlan:
     latest_run: RunRecord | None = None
     handoff: HandoffEnvelope | None = None
     head_sha: str | None = None
-    resume_verified_converge: bool = False
+    resume_verified_head_sha: str | None = None
     allow_resumable_needs_human: bool = False
+
+    @property
+    def resume_verified_converge(self) -> bool:
+        return self.resume_verified_head_sha is not None
 
 
 class WorkPlanner:

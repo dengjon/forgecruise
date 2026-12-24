@@ -2634,6 +2634,20 @@ def test_cli_doctor_exit2_effective_runners_spec_model_flags_and_lock_intents(
 
     with RuntimeStore(runtime_db_path(repo)) as store:
         assert store.list_pending_intents() == []
+        from forgecruise.models import NeedsHumanGate, RunPhase, RunRecord
+
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec_data["id"],
+                branch_name="fc/test",
+                target_branch="main",
+                phase=RunPhase.NEEDS_HUMAN,
+                needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                pr_number=53,
+                head_sha="a" * 40,
+            )
+        )
 
     # 5b. Live daemon holder (`mode="daemon"`) -> enqueues ControlIntent, returns accepted/pending
     with ProcessFileLock(lock_path, mode="daemon"):

@@ -1227,11 +1227,24 @@ class GitHubCLIAdapter:
             raise GitHostError(f"PR #{pr_number} not found after gh pr review --approve")
         return refreshed
 
-    def _delete_remote_branch_best_effort(self, branch_name: str) -> None:
+    def _delete_remote_branch_best_effort(self, branch_name: str, head_sha: str) -> None:
         cleaned = branch_name.strip().removeprefix("refs/heads/")
         if not cleaned:
             return
         encoded = urllib.parse.quote(cleaned, safe="/")
+        ref = self._exec_gh(
+            [
+                self.gh_bin,
+                "api",
+                f"repos/{{owner}}/{{repo}}/git/ref/heads/{encoded}",
+                "--jq",
+                ".object.sha",
+            ],
+            check=False,
+            use_bot_token=True,
+        )
+        if ref.returncode or ref.stdout.strip() != head_sha:
+            return
         self._exec_gh(
             [
                 self.gh_bin,
@@ -1252,6 +1265,7 @@ class GitHubCLIAdapter:
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge `pr_number` remotely via `gh pr merge` without colliding with local worktrees."""
         # Deliberately omit `--delete-branch` so `gh` never runs local `git branch -D` while a
@@ -1285,23 +1299,9 @@ class GitHubCLIAdapter:
                 commit_title,
             ]
 
+        if expected_head_sha is not None:
+            merge_cmd.extend(["--match-head-commit", expected_head_sha])
         with self.repo_locks.merge_branch(target_branch):
-            head_branch = ""
-            if delete_source_branch:
-                head_proc = self._exec_gh(
-                    [self.gh_bin, "pr", "view", str(pr_number), "--json", "headRefName"],
-                    check=False,
-                    use_bot_token=True,
-                    retry_transient=True,
-                )
-                if head_proc.returncode == 0 and head_proc.stdout.strip():
-                    try:
-                        head_payload = json.loads(head_proc.stdout)
-                        if isinstance(head_payload, dict):
-                            head_branch = str(head_payload.get("headRefName") or "").strip()
-                    except json.JSONDecodeError:
-                        head_branch = ""
-
             max_attempts = len(self.merge_retry_delays) + 1
             for attempt in range(max_attempts):
                 try:
@@ -1317,11 +1317,15 @@ class GitHubCLIAdapter:
                         continue
                     raise
 
-            if delete_source_branch and head_branch and head_branch != target_branch:
-                self._delete_remote_branch_best_effort(head_branch)
-
             view_proc = self._exec_gh(
-                [self.gh_bin, "pr", "view", str(pr_number), "--json", "mergeCommit"],
+                [
+                    self.gh_bin,
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--json",
+                    "state,mergeCommit,headRefOid,headRefName,isCrossRepository,baseRefName",
+                ],
                 use_bot_token=True,
                 retry_transient=True,
             )
@@ -1330,6 +1334,24 @@ class GitHubCLIAdapter:
             except json.JSONDecodeError as exc:
                 raise GitHostError(f"Invalid JSON from gh pr view mergeCommit: {exc}") from exc
 
+            if not isinstance(payload, dict) or payload.get("state") != "MERGED":
+                raise GitHostError(
+                    f"PR #{pr_number} queued or not yet merged; refusing to finalize"
+                )
+            head_branch = str(payload.get("headRefName") or "").strip()
+            head_sha = str(payload.get("headRefOid") or "").strip()
+            if payload.get("baseRefName", target_branch) != target_branch or (
+                expected_head_sha is not None and head_sha != expected_head_sha
+            ):
+                raise GitHostError(f"PR #{pr_number} merged with unexpected target or head")
+            if (
+                delete_source_branch
+                and payload.get("isCrossRepository") is False
+                and head_branch
+                and head_sha
+                and head_branch != target_branch
+            ):
+                self._delete_remote_branch_best_effort(head_branch, head_sha)
             # Best-effort refresh of origin/<target_branch> so next Spec branches from merged tip
             if self.push_branch and target_branch:
                 with self.repo_locks.git_admin():

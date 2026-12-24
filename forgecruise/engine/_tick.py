@@ -65,7 +65,18 @@ def resolve_runner_wiring(
     converge_review_runner: Any | None,
 ) -> tuple[Any, Any, Any]:
     """Resolve `(review_runner, converge_runner, converge_review_runner)` without overriding."""
+    from forgecruise.ade.orca import OrcaAgentRunner
+
     eff_review = review_runner or runner
+    if isinstance(eff_review, OrcaAgentRunner):
+        from forgecruise.factory import _default_headless_review_kind, build_runner
+
+        eff_review = build_runner(
+            _default_headless_review_kind(config),
+            model=config.review_model,
+            effort=config.review_effort,
+            review_timeout_sec=config.review_timeout_sec,
+        )
     eff_converge = converge_runner or runner
     if converge_review_runner is not None:
         eff_conv_review = converge_review_runner
@@ -74,5 +85,7 @@ def resolve_runner_wiring(
     elif converge_runner is not None:
         eff_conv_review = eff_converge
     else:
+        eff_conv_review = eff_review
+    if isinstance(eff_conv_review, OrcaAgentRunner):
         eff_conv_review = eff_review
     return eff_review, eff_converge, eff_conv_review

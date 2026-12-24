@@ -6,6 +6,7 @@ import threading
 
 from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeObserver, OrcaWorktreeSandbox
 from forgecruise.config import (
+    ConfigError,
     HandoffMode,
     HostKind,
     OrcaConfig,
@@ -203,6 +204,8 @@ def _build_stage_runner(
     sandbox: WorkspaceSandbox,
     allow_orca_fallback: bool,
 ) -> AgentRunner | None:
+    if stage_kind == RunnerKind.ORCA and not allow_orca_fallback:
+        raise ConfigError("Orca cannot perform independent review")
     if stage_kind is not None:
         same_kind = stage_kind == base_kind
         return build_runner(
@@ -325,6 +328,8 @@ def build_engine(
         sandbox=sandbox,
         allow_orca_fallback=True,
     )
+    if isinstance(converge_runner, OrcaAgentRunner) and review_runner is None:
+        review_runner = runner
     review_policy = cfg.review_policy
     base_review_kind = cfg.review_runner or (
         _default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner

@@ -9,7 +9,7 @@ import {
   Sun,
   User,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   apiClient,
   useLiveEvents,
@@ -244,7 +244,8 @@ export function App() {
       ? { id: initialUrl.run, projectId: initialUrl.project || null }
       : null,
   );
-  const [error, setError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<Partial<Record<ResourceKey, string>>>({});
+  const error = Object.values(errors)[0];
 
   const effectiveOwner = useMemo(() => {
     if (ownerMode === OWNER_ALL) return "";
@@ -376,111 +377,30 @@ export function App() {
       filterEpoch: number,
       fetcher: () => Promise<T>,
       onApply: (data: T) => void,
-    ): Promise<{ applied: boolean; data?: T }> => {
+    ): Promise<void> => {
       const seq = ++resourceSeqRef.current[key];
-      const data = await fetcher();
-      if (
-        filterEpoch !== filterEpochRef.current ||
-        seq !== resourceSeqRef.current[key]
-      ) {
-        return { applied: false };
+      const isCurrent = () =>
+        filterEpoch === filterEpochRef.current &&
+        seq === resourceSeqRef.current[key];
+      try {
+        const data = await fetcher();
+        if (!isCurrent()) return;
+        onApply(data);
+        setErrors((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      } catch (reason) {
+        if (!isCurrent()) return;
+        setErrors((prev) => ({
+          ...prev,
+          [key]: reason instanceof Error ? reason.message : "Failed to load console data",
+        }));
       }
-      onApply(data);
-      return { applied: true, data };
     },
     [],
-  );
-
-  const refreshAll = useCallback(
-    async (options?: { reseedStream?: boolean }) => {
-      const fEpoch = filterEpochRef.current;
-      const currentScopeKey = scopeKey;
-      const reseedStream = Boolean(options?.reseedStream);
-
-      const results = await Promise.allSettled([
-        fetchResource(
-          "projects",
-          fEpoch,
-          () => apiClient.listProjects().catch(() => [] as ProjectSummary[]),
-          (projList) => {
-            setProjects(Array.isArray(projList) ? projList : []);
-          },
-        ),
-        fetchResource(
-          "overview",
-          fEpoch,
-          () => apiClient.getOverview(activeFilters),
-          (ov) => {
-            setOverview(ov);
-            setSseWatermark((prev) => {
-              if (!reseedStream && prev && prev.scopeKey === currentScopeKey) {
-                return prev;
-              }
-              return {
-                scopeKey: currentScopeKey,
-                sinceId: Math.max(0, ov.latest_event_id ?? 0),
-                eventEpoch: ov.event_epoch ?? null,
-                generation: (prev?.generation ?? 0) + 1,
-              };
-            });
-          },
-        ),
-        fetchResource(
-          "specs",
-          fEpoch,
-          () => apiClient.listSpecs({ ...activeFilters, includeBody: false }),
-          (sp) => {
-            setSpecs(sp);
-            updateDiscoveredOwners(
-              sp,
-              selectedProject,
-              Boolean(effectiveOwner),
-            );
-          },
-        ),
-        fetchResource(
-          "runs",
-          fEpoch,
-          () => apiClient.listRuns(activeFilters),
-          (rn) => {
-            setRuns(rn);
-          },
-        ),
-        fetchResource(
-          "harness",
-          fEpoch,
-          () => apiClient.getHarness(activeFilters),
-          (hs) => {
-            setHarness(hs);
-          },
-        ),
-      ]);
-
-      if (fEpoch !== filterEpochRef.current) {
-        return;
-      }
-
-      const firstError = results.find(
-        (res): res is PromiseRejectedResult => res.status === "rejected",
-      );
-      if (firstError) {
-        setError(
-          firstError.reason instanceof Error
-            ? firstError.reason.message
-            : "Failed to load console data",
-        );
-      } else {
-        setError(null);
-      }
-    },
-    [
-      activeFilters,
-      effectiveOwner,
-      fetchResource,
-      scopeKey,
-      selectedProject,
-      updateDiscoveredOwners,
-    ],
   );
 
   const refreshScoped = useCallback(
@@ -493,7 +413,7 @@ export function App() {
           fetchResource(
             "projects",
             fEpoch,
-            () => apiClient.listProjects().catch(() => [] as ProjectSummary[]),
+            () => apiClient.listProjects(),
             (projList) => {
               setProjects(Array.isArray(projList) ? projList : []);
             },
@@ -554,24 +474,7 @@ export function App() {
         );
       }
 
-      if (tasks.length === 0) return;
-
-      const results = await Promise.allSettled(tasks);
-      if (fEpoch !== filterEpochRef.current) {
-        return;
-      }
-      const firstError = results.find(
-        (res): res is PromiseRejectedResult => res.status === "rejected",
-      );
-      if (firstError) {
-        setError(
-          firstError.reason instanceof Error
-            ? firstError.reason.message
-            : "Failed to refresh console data",
-        );
-      } else {
-        setError(null);
-      }
+      await Promise.all(tasks);
     },
     [
       activeFilters,
@@ -582,12 +485,53 @@ export function App() {
     ],
   );
 
-  useEffect(() => {
+  const refreshAll = useCallback(
+    async (options?: { reseedStream?: boolean }) => {
+      const fEpoch = filterEpochRef.current;
+      const reseedStream = Boolean(options?.reseedStream);
+      // Capture the replay cursor before any list can read an older snapshot.
+      await fetchResource(
+        "overview",
+        fEpoch,
+        () => apiClient.getOverview(activeFilters),
+        (ov) => {
+          setOverview(ov);
+          setSseWatermark((prev) => {
+            if (!reseedStream && prev && prev.scopeKey === scopeKey) {
+              return prev;
+            }
+            return {
+              scopeKey: scopeKey,
+              sinceId: Math.max(0, ov.latest_event_id ?? 0),
+              eventEpoch: ov.event_epoch ?? null,
+              generation: (prev?.generation ?? 0) + 1,
+            };
+          });
+        },
+      );
+      if (fEpoch !== filterEpochRef.current) return;
+      await refreshScoped({
+        overview: false,
+        projects: true,
+        specs: true,
+        runs: true,
+        harness: true,
+      });
+    },
+    [activeFilters, fetchResource, refreshScoped, scopeKey],
+  );
+
+  useLayoutEffect(() => {
     filterEpochRef.current += 1;
+    setErrors({});
     clearPendingDebounce();
 
     if (prevProjectRef.current !== selectedProject) {
       prevProjectRef.current = selectedProject;
+      setSpecs([]);
+      setRuns([]);
+      setOverview(null);
+      setHarness(null);
       setDiscoveredOwners(
         ownersByProjectRef.current.get(selectedProject) ?? [],
       );

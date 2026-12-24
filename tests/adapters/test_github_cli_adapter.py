@@ -67,9 +67,16 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
         recorded_cmds.append(list(argv))
 
         if argv[1:3] == ["pr", "view"]:
-            if "--json" in argv and argv[-1] == "mergeCommit":
+            if (
+                "--json" in argv
+                and "mergeCommit" in argv[-1].split(",")
+                and "isCrossRepository" in argv[-1]
+            ):
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "abc123def456"}}), stderr=""
+                    argv,
+                    0,
+                    stdout=json.dumps({"state": "MERGED", "mergeCommit": {"oid": "abc123def456"}}),
+                    stderr="",
                 )
             if not pr_exists:
                 return subprocess.CompletedProcess(
@@ -440,10 +447,27 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
         recorded_cmds.append(list(argv))
         if "rev-parse" in argv and argv[-1] == "refs/remotes/origin/feat/billing":
             return subprocess.CompletedProcess(argv, 0, stdout=f"{remote_sha}\n", stderr="")
+        if argv[1:3] == ["api", "repos/{owner}/{repo}/git/ref/heads/feat/billing"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=remote_sha, stderr="")
         if argv[1:3] == ["pr", "view"]:
-            if "--json" in argv and argv[-1] == "mergeCommit":
+            if (
+                "--json" in argv
+                and "mergeCommit" in argv[-1].split(",")
+                and "isCrossRepository" in argv[-1]
+            ):
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "deadbeef0001"}}), stderr=""
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "state": "MERGED",
+                            "isCrossRepository": False,
+                            "headRefName": "feat/billing",
+                            "headRefOid": remote_sha,
+                            "mergeCommit": {"oid": "deadbeef0001"},
+                        }
+                    ),
+                    stderr="",
                 )
             payload = {
                 "number": 99,
@@ -996,7 +1020,10 @@ def test_github_cli_adapter_merge_retries_transient_errors_and_fails_fast_on_con
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[1:3] == ["pr", "view"]:
             return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "feedface9999"}}), stderr=""
+                argv,
+                0,
+                stdout=json.dumps({"state": "MERGED", "mergeCommit": {"oid": "feedface9999"}}),
+                stderr="",
             )
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 

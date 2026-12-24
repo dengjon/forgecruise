@@ -16,6 +16,7 @@ from forgecruise.engine._helpers import (
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -172,36 +173,35 @@ def run_poll_approved_prs(
         latest = runtime.store.get_latest_run_for_spec(spec.id)
         if latest is None or latest.phase != RunPhase.NEEDS_HUMAN:
             continue
-        if latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
-            pr = runtime.safe_get_pull_request(
-                branch_name=latest.branch_name,
-                pr_number=latest.pr_number,
-                spec_id=spec.id,
-                run_id=latest.id,
-            )
-            if pr is None:
-                continue
-            if pr.state == PullRequestState.MERGED:
-                processed.append(merge_queue.record_external_merge(spec, latest, pr))
-            elif runtime.are_dependencies_merged(spec, by_id) and runtime.is_pr_ready_to_merge(
-                spec.target_branch, pr
+        awaiting = latest.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        if latest.pr_number is None and (spec.is_promotion or not awaiting):
+            continue
+        pr = runtime.safe_get_pull_request(
+            branch_name=latest.branch_name,
+            pr_number=latest.pr_number,
+            spec_id=spec.id,
+            run_id=latest.id,
+        )
+        if pr is None:
+            continue
+        reason = validate_pr_branch_identity(spec, latest.branch_name, pr)
+        if reason:
+            if latest.status_reason != reason:
+                processed.append(runtime.pause_cb(spec, latest, reason))
+        elif pr.state == PullRequestState.MERGED:
+            processed.append(merge_queue.record_external_merge(spec, latest, pr))
+        elif (
+            awaiting
+            and runtime.are_dependencies_merged(spec, by_id)
+            and runtime.is_pr_ready_to_merge(spec.target_branch, pr)
+        ):
+            out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)
+            if (
+                out.merged
+                or out.run.phase != latest.phase
+                or out.run.needs_human_gate != latest.needs_human_gate
             ):
-                out = merge_queue.land(spec, latest, pr, allow_drift_autofix=False)
-                if (
-                    out.merged
-                    or out.run.phase != latest.phase
-                    or out.run.needs_human_gate != latest.needs_human_gate
-                ):
-                    processed.append(out.run)
-        elif not spec.is_promotion and latest.pr_number is not None:
-            pr = runtime.safe_get_pull_request(
-                branch_name=latest.branch_name,
-                pr_number=latest.pr_number,
-                spec_id=spec.id,
-                run_id=latest.id,
-            )
-            if pr is not None and pr.state == PullRequestState.MERGED:
-                processed.append(merge_queue.record_external_merge(spec, latest, pr))
+                processed.append(out.run)
     return processed
 
 
@@ -231,6 +231,8 @@ def _allow_resumable_needs_human(
             spec_id=spec.id,
             run_id=latest.id,
         )
+        if pr is not None and validate_pr_branch_identity(spec, latest.branch_name, pr):
+            return False
         if pr is not None and pr.state == PullRequestState.OPEN:
             live = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
             if live and live != latest.head_sha:
@@ -334,13 +336,40 @@ def run_approve_pr(
     spec_id: str,
     *,
     approver: str = "engineer",
+    expected_run_id: str | None = None,
+    expected_head_sha: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     spec = runtime.spec_store.get_spec(spec_id)
     run = runtime.store.get_latest_run_for_spec(spec.id)
     if run is None or run.pr_number is None:
         raise ValueError(f"Spec {spec.id} does not have an open Pull Request to approve")
+    if expected_run_id is not None and run.id != expected_run_id:
+        raise ValueError(f"Expected run {expected_run_id}, found {run.id}")
+    if (
+        run.phase != RunPhase.NEEDS_HUMAN
+        or run.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
+    ):
+        raise ValueError(f"Run {run.id} is not awaiting PR approval")
+    pinned_sha = (expected_head_sha or "").strip() or (run.head_sha or "").strip()
+    if run.head_sha and pinned_sha != run.head_sha.strip():
+        raise ValueError("Expected head_sha differs from reviewed head_sha")
+    live_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name, pr_number=run.pr_number, spec_id=spec.id, run_id=run.id
+    )
+    if live_pr is None or live_pr.number != run.pr_number or live_pr.state != PullRequestState.OPEN:
+        raise ValueError(f"Cannot confirm open PR #{run.pr_number}")
+    reason = validate_pr_branch_identity(spec, run.branch_name, live_pr)
+    if reason:
+        runtime.pause_cb(spec, run, reason)
+        raise ValueError(reason)
+    if pinned_sha and runtime.resolve_live_pr_head_sha(run.branch_name, live_pr) != pinned_sha:
+        reason = f"PR #{run.pr_number} live head_sha differs from reviewed head_sha {pinned_sha}"
+        runtime.pause_cb(spec, run, reason)
+        raise ValueError(reason)
     pr = runtime.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
+    if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+        return runtime.pause_cb(spec, run, reason)
     run = runtime.store.update_run(run.model_copy(update={"pr_approved": pr.approved}))
     runtime.store.append_event(
         "pr.approved",

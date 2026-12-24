@@ -133,7 +133,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
 
         for _ in range(max_pages):
             if not current_url or current_url in seen_urls:
-                break
+                return None, "pagination cycle"
             seen_urls.add(current_url)
             resp = self._api_request("GET", current_url)
             if not (200 <= resp.status < 300):
@@ -144,7 +144,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                     )
                 return None, f"HTTP {resp.status}"
             if not resp.body:
-                break
+                return None, "empty pagination response"
             try:
                 payload = resp.json()
             except json.JSONDecodeError as exc:
@@ -170,8 +170,12 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                         "Refusing cross-origin pagination URL returned by Bitbucket Cloud API"
                     )
                 current_url = candidate
+            elif raw_next is not None:
+                return None, "invalid next link"
             else:
                 break
+        else:
+            return None, "pagination limit"
 
         return collected, None
 
@@ -239,6 +243,8 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 if isinstance(commit_hash, str) and commit_hash.strip():
                     merge_sha = commit_hash.strip()
 
+            if not merge_sha:
+                raise GitHostError(f"Bitbucket Cloud PR #{pr_id} has no confirmed merge commit")
         web_url = self._canonical_pr_url(pr_data, pr_id, web_base, workspace, repo_slug)
         return PullRequestInfo(
             number=pr_id,
@@ -517,6 +523,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge Bitbucket Cloud PR `#pr_number` and refresh `origin/<target_branch>`."""
         with self.repo_locks.merge_branch(target_branch):
@@ -526,7 +533,17 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 MergeStrategy.MERGE: "merge_commit",
                 MergeStrategy.REBASE: "fast_forward",
             }
-            merged = self._api_json(
+            if expected_head_sha is not None:
+                current = self._find_raw_pr(branch_name="", pr_number=pr_number)
+                destination = current.get("destination") if current else None
+                branch = destination.get("branch") if isinstance(destination, Mapping) else None
+                if isinstance(branch, Mapping) and branch.get("name") != target_branch:
+                    raise GitHostError(f"Bitbucket Cloud PR #{pr_number} target changed")
+                source = current.get("source") if current else None
+                commit = source.get("commit") if isinstance(source, Mapping) else None
+                if not isinstance(commit, Mapping) or commit.get("hash") != expected_head_sha:
+                    raise GitHostError(f"Bitbucket Cloud PR #{pr_number} source head SHA changed")
+            resp = self._api_request(
                 "POST",
                 f"{repo_api}/pullrequests/{pr_number}/merge",
                 payload={
@@ -537,17 +554,26 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 },
             )
 
+            if resp.status == 202 or not 200 <= resp.status < 300:
+                raise GitHostError(
+                    f"Bitbucket Cloud PR #{pr_number} merge unconfirmed (HTTP {resp.status})"
+                )
+            try:
+                merged = resp.json()
+            except json.JSONDecodeError as exc:
+                raise GitHostError("Invalid Bitbucket Cloud merge response") from exc
+            mc = (
+                merged.get("merge_commit")
+                if isinstance(merged, Mapping) and merged.get("state") == "MERGED"
+                else None
+            )
+            sha = mc.get("hash") if isinstance(mc, Mapping) else None
+            if not isinstance(sha, str) or not sha.strip():
+                raise GitHostError(f"Bitbucket Cloud PR #{pr_number} merge not confirmed")
             if self.push_branch and target_branch:
                 with self.repo_locks.git_admin():
                     self._exec_git(["fetch", "origin", target_branch], check=False)
-
-            if isinstance(merged, Mapping):
-                mc = merged.get("merge_commit")
-                if isinstance(mc, Mapping):
-                    commit_hash = mc.get("hash")
-                    if isinstance(commit_hash, str) and commit_hash.strip():
-                        return commit_hash.strip()
-            return "merged"
+            return sha.strip()
 
     def set_commit_status(
         self,

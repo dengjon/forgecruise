@@ -116,6 +116,68 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
     vi.useRealTimers();
   });
 
+  it("waits for the overview cursor before requesting any list", async () => {
+    const overview = createDeferred<Response>();
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      paths.push(path);
+      if (path === "/api/overview") return overview.promise;
+      return jsonResponse(path === "/api/harness" ? BASE_HARNESS : []);
+    });
+    render(<App />);
+    expect(paths).toEqual(["/api/overview"]);
+    await act(async () => overview.resolve(jsonResponse(BASE_OVERVIEW)));
+    expect(paths.slice(1).sort()).toEqual([
+      "/api/harness", "/api/projects", "/api/runs", "/api/specs",
+    ]);
+    expect(ControllableEventSource.instances[0].url).toContain("since_id=42");
+  });
+
+  it("clears previous project rows and preserves specs errors across lesson refreshes", async () => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?project=alpha");
+    let failBeta = true;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/overview") return jsonResponse(BASE_OVERVIEW);
+      if (url.pathname === "/api/projects") {
+        return jsonResponse([{ project_id: "alpha" }, { project_id: "beta" }]);
+      }
+      if (url.pathname === "/api/specs") {
+        const project = url.searchParams.get("project");
+        if (project === "beta" && failBeta) throw new Error("Beta specs unavailable");
+        return jsonResponse([{
+          id: "FIX-001", project_id: project, title: project + " only",
+          kind: "fix", status: "active", target_branch: "main",
+        }]);
+      }
+      return jsonResponse(url.pathname === "/api/harness" ? BASE_HARNESS : []);
+    });
+    await act(async () => { render(<App />); });
+    expect(document.body.textContent).toContain("alpha only");
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Filter by project"), {
+        target: { value: "beta" },
+      });
+    });
+    expect(document.body.textContent).not.toContain("alpha only");
+    expect(screen.getByText("Beta specs unavailable")).toBeInTheDocument();
+    const stream = ControllableEventSource.instances.at(-1)!;
+    await act(async () => {
+      stream.emit("lesson.updated", { id: 43, event_type: "lesson.updated" });
+      vi.advanceTimersByTime(320);
+    });
+    expect(screen.getByText("Beta specs unavailable")).toBeInTheDocument();
+    failBeta = false;
+    await act(async () => {
+      stream.emit("run.merged", { id: 44, event_type: "run.merged" });
+      vi.advanceTimersByTime(320);
+    });
+    expect(document.body.textContent).toContain("beta only");
+    expect(screen.queryByText("Beta specs unavailable")).toBeNull();
+  });
+
   it("initializes SSE from overview watermark without reconnect loops, registers all backend events, and recovers cleanly on reset", async () => {
     vi.useFakeTimers();
 

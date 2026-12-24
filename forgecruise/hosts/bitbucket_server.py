@@ -521,7 +521,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             if not (200 <= resp.status < 300):
                 return None, f"build status check unavailable (HTTP {resp.status})"
             if not resp.body:
-                break
+                return None, "build status check unavailable (empty page)"
             try:
                 payload = resp.json()
             except json.JSONDecodeError:
@@ -536,11 +536,17 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             if payload.get("isLastPage", True) is not False:
                 break
             next_start = payload.get("nextPageStart")
-            if not isinstance(next_start, int) or next_start in seen_starts:
-                break
+            if (
+                type(next_start) is not int
+                or next_start <= (start or 0)
+                or next_start in seen_starts
+            ):
+                return None, "build status check unavailable (invalid nextPageStart)"
             seen_starts.add(next_start)
             start = next_start
 
+        else:
+            return None, "build status check unavailable (pagination limit)"
         return collected, None
 
     def _is_mergeable(
@@ -1000,6 +1006,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge Bitbucket Server PR `#pr_number`, optionally delete source branch, and refresh."""
         with self.repo_locks.merge_branch(target_branch):
@@ -1008,6 +1015,22 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             if raw_pr is None:
                 raise GitHostError(f"Bitbucket Server PR #{pr_number} not found")
 
+            def check_refs(data: Mapping[str, Any], head: str | None) -> str:
+                source = data.get("fromRef")
+                target = data.get("toRef")
+                sha = source.get("latestCommit") if isinstance(source, Mapping) else None
+                if not isinstance(sha, str) or not sha or (head is not None and sha != head):
+                    raise GitHostError(f"Bitbucket Server PR #{pr_number} source head SHA changed")
+                if (
+                    not isinstance(target, Mapping)
+                    or target.get("displayId", target_branch) != target_branch
+                    or (target.get("id") or f"refs/heads/{target.get('displayId')}")
+                    != f"refs/heads/{target_branch}"
+                ):
+                    raise GitHostError(f"Bitbucket Server PR #{pr_number} target branch changed")
+                return sha
+
+            original_head = check_refs(raw_pr, expected_head_sha)
             source_branch = ""
             from_ref = raw_pr.get("fromRef")
             if isinstance(from_ref, Mapping):
@@ -1036,6 +1059,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             if resp.status == 409:
                 latest = self._find_raw_pr(branch_name="", pr_number=pr_number)
                 if latest is not None:
+                    check_refs(latest, original_head)
                     latest_version = int(latest.get("version", 0))
                     if latest_version != version:
                         resp = self._api_request(

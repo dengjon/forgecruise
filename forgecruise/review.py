@@ -508,10 +508,10 @@ def _findings_are_duplicates(a: ReviewFinding, b: ReviewFinding) -> bool:
 
     # Cross-category deduplication when the same file & defect get different labels across shards
     if a.line is not None and b.line is not None:
-        if abs(a.line - b.line) <= 5 and (overlap_coeff >= 0.6 or jaccard >= 0.5):
+        if a.line == b.line and (overlap_coeff >= 0.6 or jaccard >= 0.5):
             return True
-        return abs(a.line - b.line) <= 20 and jaccard >= 0.75
-    return jaccard >= 0.75
+        return abs(a.line - b.line) <= 20 and jaccard >= 0.9
+    return jaccard >= 0.9
 
 
 def _finding_quality_key(finding: ReviewFinding) -> tuple[int, int, int, int, int]:
@@ -561,14 +561,16 @@ def merge_and_dedupe_shard_findings(
     """Merge and deduplicate findings across parallel shard reviews deterministically."""
     merged: list[ReviewFinding] = []
     for result in shard_results:
+        # Match each previous shard finding at most once in this shard.
+        available = dict(enumerate(merged))
         for finding in result.findings:
             matched_idx: int | None = None
-            for idx, existing in enumerate(merged):
+            for idx, existing in available.items():
                 if _findings_are_duplicates(existing, finding):
                     matched_idx = idx
                     break
             if matched_idx is not None:
-                merged[matched_idx] = _merge_two_findings(merged[matched_idx], finding)
+                merged[matched_idx] = _merge_two_findings(available.pop(matched_idx), finding)
             else:
                 merged.append(finding)
 

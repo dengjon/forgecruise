@@ -7,6 +7,7 @@ from pathlib import Path
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -40,6 +41,8 @@ def land_or_gate_with_drift_autofix(
     last_drift_fp: str | None = None
     current_pr = pr
     while True:
+        if identity_error := validate_pr_branch_identity(spec, run.branch_name, current_pr):
+            return runtime.pause_cb(spec, run, identity_error, handoff_stage=HandoffStage.CONVERGE)
         head_sha_lagging = bool(
             current_pr.head_sha and run.head_sha and current_pr.head_sha != run.head_sha
         )

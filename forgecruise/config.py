@@ -304,6 +304,13 @@ class ReviewPolicyConfig(BaseModel):
             return copied
         return data
 
+    @field_validator("skeptic_verifier_runner")
+    @classmethod
+    def _validate_skeptic_runner(cls, value: RunnerKind | None) -> RunnerKind | None:
+        if value == RunnerKind.ORCA:
+            raise ConfigError("Invalid skeptic_verifier_runner: orca. Choose a headless runner.")
+        return value
+
     @field_validator("skeptic_verifier_model")
     @classmethod
     def _strip_optional_model(cls, value: str | None) -> str | None:

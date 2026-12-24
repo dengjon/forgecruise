@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
+from starlette.types import Receive, Scope, Send
 
 from forgecruise import __version__
 from forgecruise.config import (
@@ -369,7 +370,7 @@ class _AppRuntime:
         # Poller-thread-only state (serialized by _poll_exec_lock during initial seed vs poll).
         self._poll_exec_lock = threading.Lock()
         self._last_raw_id: dict[str, int] = {}
-        self._handoff_fingerprints: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._handoff_fingerprints: dict[tuple[str, str], tuple[tuple[Any, ...], str | None]] = {}
         self._lifespan_active = False
         self._stop_event = threading.Event()
         self._poller_thread: threading.Thread | None = None
@@ -579,20 +580,31 @@ class _AppRuntime:
                 # 2. Read-only pinned-OID `fc/state` snapshot diff
                 snap = load_handoff_envelopes_readonly(ctx, ctx.config)
                 if snap.freshness != "unavailable":
+                    vanished = [
+                        key
+                        for key in self._handoff_fingerprints
+                        if key[0] == proj_key and key[1] not in snap.envelopes
+                    ]
+                    for key in vanished:
+                        _, ev_owner = self._handoff_fingerprints.pop(key)
+                        # Keep the event name subscribed to by existing EventSource clients.
+                        ev = RuntimeEvent(
+                            id=0,
+                            project_id=tag_project_id,
+                            spec_id=key[1],
+                            event_type="handoff.updated",
+                            message="Remote handoff cleared",
+                            payload={"cleared": True, "owner": ev_owner},
+                        )
+                        pending_handoff.append((proj_key, redact_runtime_event(ev), ev_owner))
                     for spec_id_upper, env in snap.envelopes.items():
                         key = (proj_key, spec_id_upper)
-                        fp = _envelope_fingerprint(env)
+                        ev_owner = env.owner or spec_owners.get(spec_id_upper)
+                        current = (_envelope_fingerprint(env), ev_owner)
                         prev = self._handoff_fingerprints.get(key)
-                        if prev is None:
-                            self._handoff_fingerprints[key] = fp
-                            if self._initialized:
-                                ev = self._build_handoff_event(tag_project_id, env)
-                                ev_owner = env.owner or spec_owners.get(spec_id_upper)
-                                pending_handoff.append((proj_key, ev, ev_owner))
-                        elif prev != fp:
-                            self._handoff_fingerprints[key] = fp
+                        self._handoff_fingerprints[key] = current
+                        if self._initialized and prev != current:
                             ev = self._build_handoff_event(tag_project_id, env)
-                            ev_owner = env.owner or spec_owners.get(spec_id_upper)
                             pending_handoff.append((proj_key, ev, ev_owner))
 
             pending_wal.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -837,6 +849,23 @@ class _AppRuntime:
             return len(self._clients)
 
 
+class _EventStreamResponse(StreamingResponse):
+    """Own the subscription even if sending headers fails before iteration."""
+
+    def __init__(
+        self, stream: AsyncIterator[str], runtime: _AppRuntime, token: int, **kwargs: Any
+    ) -> None:
+        super().__init__(stream, **kwargs)
+        self.runtime = runtime
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.runtime.unregister_client_async(self.token)
+
+
 def _matches_event_filters(
     item: _BufferedEvent,
     *,
@@ -908,12 +937,16 @@ def _build_unified_app(
         for ctx in runtime.resolve_contexts(None):
             proj_id = runtime.project_key(ctx)
             store_res = runtime.open_store_for_context(ctx)
+            runtime_errors: list[str] = []
             views = query_project_spec_views(
                 ctx,
                 store=store_res.store,
                 include_body=False,
+                runtime_errors=runtime_errors,
                 redact=True,
             )
+            if runtime_errors:
+                store_res = ReadOnlyStoreResult(store=None, status="error", error=runtime_errors[0])
             active_runs_count = 0
             if store_res.store is not None:
                 try:
@@ -965,22 +998,26 @@ def _build_unified_app(
             proj_id = runtime.project_key(ctx)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
             store_res = runtime.open_store_for_context(ctx)
-            runtime_statuses.add(store_res.status)
-            if store_res.error:
-                runtime_warnings.append(f"[{proj_id}] {redact_text(store_res.error)}")
 
             handoff_snap: HandoffSnapshotResult = load_handoff_envelopes_readonly(ctx, ctx.config)
             handoff_freshness_seen.add(handoff_snap.freshness)
             handoff_snapshot_at = pick_newer_iso(handoff_snapshot_at, handoff_snap.snapshot_at)
 
+            runtime_errors: list[str] = []
             views = query_project_spec_views(
                 ctx,
                 store=store_res.store,
                 handoff_envelopes=handoff_snap.envelopes,
                 include_body=False,
+                runtime_errors=runtime_errors,
                 owner=target_owner,
                 redact=True,
             )
+            if runtime_errors:
+                store_res = ReadOnlyStoreResult(store=None, status="error", error=runtime_errors[0])
+            runtime_statuses.add(store_res.status)
+            if store_res.error:
+                runtime_warnings.append(f"[{proj_id}] {redact_text(store_res.error)}")
             matching_spec_ids = {v.id for v in views}
             for view in views:
                 counts_by_status[view.status.value] = counts_by_status.get(view.status.value, 0) + 1
@@ -1436,82 +1473,77 @@ def _build_unified_app(
         async def _event_generator() -> AsyncIterator[str]:
             cursor = cursor_seq
             emitted_count = 0
-            try:
-                yield ": connected\n\n"
-
-                if need_reset:
-                    cursor = tip_id
-                    yield _format_sse_reset(
-                        runtime.epoch,
-                        tip_id,
-                        reset_reason or "cursor_reset",
-                    )
-                    emitted_count += 1
-                    if max_events is not None and emitted_count >= max_events:
-                        return
-                else:
-                    for item in backlog:
-                        if item.event.id <= cursor:
-                            continue
-                        cursor = item.event.id
-                        if not _matches_event_filters(
-                            item,
-                            project_norm=project_norm,
-                            owner_norm=owner_norm,
-                        ):
-                            continue
-                        yield _format_sse_event(runtime.epoch, item.event)
-                        emitted_count += 1
-                        if max_events is not None and emitted_count >= max_events:
-                            return
-
-                while True:
-                    if await request.is_disconnected():
-                        return
-                    try:
-                        live = await asyncio.wait_for(
-                            sub.queue.get(),
-                            timeout=runtime.heartbeat_sec,
-                        )
-                    except TimeoutError:
-                        yield ": heartbeat\n\n"
+            yield ": connected\n\n"
+            if need_reset:
+                cursor = tip_id
+                yield _format_sse_reset(
+                    runtime.epoch,
+                    tip_id,
+                    reset_reason or "cursor_reset",
+                )
+                emitted_count += 1
+                if max_events is not None and emitted_count >= max_events:
+                    return
+            else:
+                for item in backlog:
+                    if item.event.id <= cursor:
                         continue
-
-                    if live is _SHUTDOWN_SENTINEL:
-                        return
-                    if live is _RESET_SENTINEL:
-                        sub.overflowed = False
-                        current_tip, current_epoch = await asyncio.to_thread(runtime.watermark)
-                        cursor = max(cursor, current_tip)
-                        yield _format_sse_reset(
-                            current_epoch,
-                            cursor,
-                            "slow_client_overflow",
-                        )
-                        emitted_count += 1
-                        if max_events is not None and emitted_count >= max_events:
-                            return
-                        continue
-
-                    assert isinstance(live, _BufferedEvent)
-                    if live.event.id <= cursor:
-                        continue
-                    cursor = live.event.id
+                    cursor = item.event.id
                     if not _matches_event_filters(
-                        live,
+                        item,
                         project_norm=project_norm,
                         owner_norm=owner_norm,
                     ):
                         continue
-                    yield _format_sse_event(runtime.epoch, live.event)
+                    yield _format_sse_event(runtime.epoch, item.event)
                     emitted_count += 1
                     if max_events is not None and emitted_count >= max_events:
                         return
-            finally:
-                await runtime.unregister_client_async(token)
+            while True:
+                if await request.is_disconnected():
+                    return
+                try:
+                    live = await asyncio.wait_for(
+                        sub.queue.get(),
+                        timeout=runtime.heartbeat_sec,
+                    )
+                except TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if live is _SHUTDOWN_SENTINEL:
+                    return
+                if live is _RESET_SENTINEL:
+                    sub.overflowed = False
+                    current_tip, current_epoch = await asyncio.to_thread(runtime.watermark)
+                    cursor = max(cursor, current_tip)
+                    yield _format_sse_reset(
+                        current_epoch,
+                        cursor,
+                        "slow_client_overflow",
+                    )
+                    emitted_count += 1
+                    if max_events is not None and emitted_count >= max_events:
+                        return
+                    continue
+                assert isinstance(live, _BufferedEvent)
+                if live.event.id <= cursor:
+                    continue
+                cursor = live.event.id
+                if not _matches_event_filters(
+                    live,
+                    project_norm=project_norm,
+                    owner_norm=owner_norm,
+                ):
+                    continue
+                yield _format_sse_event(runtime.epoch, live.event)
+                emitted_count += 1
+                if max_events is not None and emitted_count >= max_events:
+                    return
 
-        return StreamingResponse(
+        return _EventStreamResponse(
             _event_generator(),
+            runtime,
+            token,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

@@ -16,6 +16,7 @@ from forgecruise.models import (
     HandoffStage,
     HandoffState,
     HarnessSnapshot,
+    Lesson,
     NeedsHumanGate,
     RunDetail,
     RunPhase,
@@ -602,6 +603,17 @@ def redact_runtime_event(event: RuntimeEvent) -> RuntimeEvent:
     )
 
 
+def redact_lesson(lesson: Lesson) -> Lesson:
+    return lesson.model_copy(
+        update={
+            "title": redact_text(lesson.title),
+            "cue": redact_text(lesson.cue),
+            "guidance": redact_text(lesson.guidance),
+            "counterexample": redact_text(lesson.counterexample),
+        }
+    )
+
+
 def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
     """Return a copy of `snapshot` with secrets redacted from diagnostic text fields."""
     clusters = [
@@ -621,7 +633,13 @@ def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
         )
         for sug in snapshot.suggestions
     ]
-    return snapshot.model_copy(update={"clusters": clusters, "suggestions": suggestions})
+    return snapshot.model_copy(
+        update={
+            "clusters": clusters,
+            "suggestions": suggestions,
+            "lessons": [redact_lesson(item) for item in snapshot.lessons],
+        }
+    )
 
 
 # ----------------------------------------------------------------------
@@ -671,7 +689,7 @@ def open_readonly_runtime_store(db_path: Path) -> ReadOnlyStoreResult:
         # Lightweight sanity check that core tables are readable on corrupt/empty files.
         store.latest_event_id()
         return ReadOnlyStoreResult(store=store, status="ok", error=None)
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, OSError, ValueError) as exc:
         if store is not None:
             with contextlib.suppress(Exception):
                 store.close()
@@ -731,6 +749,7 @@ def query_project_spec_views(
     owner: str | None = None,
     target_branch: str | None = None,
     redact: bool = True,
+    runtime_errors: list[str] | None = None,
 ) -> list[SpecView]:
     """Unified strictly read-only SpecView query shared by CLI and HTTP API."""
     from forgecruise.specs import FilesystemSpecStore
@@ -760,7 +779,10 @@ def query_project_spec_views(
                 handoff_envelopes=resolved_envelopes,
                 include_body=include_body,
             )
-        except sqlite3.Error:
+        except (sqlite3.Error, ValueError) as exc:
+            # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
+            if runtime_errors is not None:
+                runtime_errors.append(f"Cannot read runtime projection ({type(exc).__name__})")
             views = None
     if views is None:
         views = project_spec_views(
@@ -837,7 +859,7 @@ def query_project_harness_snapshot(
                 if f.run_id in run_ids
             ]
             steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
-        except sqlite3.Error:
+        except (sqlite3.Error, ValueError):
             runs = []
             findings = []
             steps = []

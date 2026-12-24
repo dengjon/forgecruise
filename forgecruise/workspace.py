@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -157,7 +158,7 @@ class BoundedSubprocessResult:
 
 
 def _terminate_process_group(
-    proc: subprocess.Popen[str],
+    proc: subprocess.Popen[bytes],
     pgid: int,
     *,
     grace_sec: float = 0.5,
@@ -196,13 +197,10 @@ def run_subprocess_bounded(
     stop_event: threading.Event | None = None,
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
+    filesystem_io: bool = False,
 ) -> BoundedSubprocessResult:
-    """Execute `cmd` in its own POSIX session/process-group with bounded timeout & cancellation.
-
-    Guarantees that on timeout, cooperative `stop_event` cancellation, or orphaned grandchildren
-    holding stdout/stderr open, the entire process group is terminated (`SIGTERM` -> grace ->
-    `SIGKILL`) with zero leaked child processes or pipe-EOF deadlocks.
-    """
+    """Run in a new process group, bounding pipe waits even for detached descendants."""
+    payload = os.fsencode(stdin_text or "") if filesystem_io else (stdin_text or "").encode()
     start = time.monotonic()
     deadline = (start + timeout_sec) if timeout_sec is not None else None
     proc = subprocess.Popen(
@@ -212,115 +210,80 @@ def run_subprocess_bounded(
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
+        bufsize=0,
         start_new_session=True,
     )
-    pgid = proc.pid
-
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
-
-    def _drain_stream(stream: object, bucket: list[str]) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(8192)  # type: ignore[attr-defined]
-                if not chunk:
-                    break
-                bucket.append(chunk)
-        except (OSError, ValueError):
-            pass
-
-    stdout_thread = threading.Thread(
-        target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True
-    )
-    stderr_thread = threading.Thread(
-        target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True
-    )
-    stdin_thread: threading.Thread | None = None
-
-    def _feed_stdin(stream: object, payload: str) -> None:
-        if stream is None:
-            return
-        try:
-            chunk_size = 16384
-            for offset in range(0, len(payload), chunk_size):
-                if stop_event is not None and stop_event.is_set():
-                    break
-                stream.write(payload[offset : offset + chunk_size])  # type: ignore[attr-defined]
-            stream.flush()  # type: ignore[attr-defined]
-        except (BrokenPipeError, OSError, ValueError, RuntimeError):
-            pass
-        finally:
-            with suppress(OSError, ValueError, RuntimeError):
-                stream.close()  # type: ignore[attr-defined]
-
-    timed_out = False
-    cancelled = False
+    stdout = bytearray()
+    stderr = bytearray()
+    offset = 0
+    timed_out = cancelled = False
+    drain_deadline: float | None = None
     try:
-        stdout_thread.start()
-        stderr_thread.start()
-        if stdin_text is not None and proc.stdin is not None:
-            stdin_thread = threading.Thread(
-                target=_feed_stdin, args=(proc.stdin, stdin_text), daemon=True
-            )
-            stdin_thread.start()
+        with selectors.DefaultSelector() as selector:
+            for stream, buffer in ((proc.stdout, stdout), (proc.stderr, stderr)):
+                assert stream is not None
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ, buffer)
+            if proc.stdin is not None:
+                if payload:
+                    os.set_blocking(proc.stdin.fileno(), False)
+                    selector.register(proc.stdin, selectors.EVENT_WRITE)
+                else:
+                    proc.stdin.close()
 
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                cancelled = True
-                break
-            now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                timed_out = True
-                break
-            wait_slice = 0.05 if stop_event is not None else 0.1
-            if deadline is not None:
-                wait_slice = min(wait_slice, max(0.005, deadline - now))
-            try:
-                proc.wait(timeout=wait_slice)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-
-        if timed_out or cancelled:
-            _terminate_process_group(proc, pgid, grace_sec=grace_sec)
-        else:
-            # Wait briefly for pipe EOF; if an orphaned grandchild still holds stdio open,
-            # terminate the process group so we never deadlock on pipe reads/writes.
-            drain_wait = 0.5
-            if deadline is not None:
-                drain_wait = min(drain_wait, max(0.05, deadline - time.monotonic()))
-            stdout_thread.join(timeout=drain_wait)
-            stderr_thread.join(timeout=drain_wait)
-            if stdin_thread is not None:
-                stdin_thread.join(timeout=drain_wait)
-            if (
-                stdout_thread.is_alive()
-                or stderr_thread.is_alive()
-                or (stdin_thread is not None and stdin_thread.is_alive())
-            ):
-                _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
+            while True:
+                now = time.monotonic()
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                if proc.poll() is not None:
+                    if not selector.get_map():
+                        break
+                    # A background descendant may still hold a pipe after the leader exits.
+                    if drain_deadline is None:
+                        drain_deadline = now + 0.5
+                    if now >= drain_deadline:
+                        _terminate_process_group(proc, proc.pid, grace_sec=min(0.2, grace_sec))
+                        break
+                if deadline is not None and now >= deadline:
+                    timed_out = True
+                    break
+                wait = 0.05
+                for limit in (deadline, drain_deadline):
+                    if limit is not None:
+                        wait = min(wait, limit - now)
+                if not selector.get_map():
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=wait)
+                    continue
+                for key, events in selector.select(wait):
+                    try:
+                        if events & selectors.EVENT_WRITE:
+                            offset += os.write(key.fd, payload[offset : offset + 16384])
+                            if offset < len(payload):
+                                continue
+                        else:
+                            chunk = os.read(key.fd, 65536)
+                            if chunk:
+                                key.data.extend(chunk)
+                                continue
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pass
+                    selector.unregister(key.fd)
+                    if events & selectors.EVENT_WRITE:
+                        assert proc.stdin is not None
+                        proc.stdin.close()
     finally:
-        if proc.poll() is None:
-            _terminate_process_group(proc, pgid, grace_sec=min(0.2, grace_sec))
-        if stdin_thread is not None and stdin_thread.is_alive():
-            stdin_thread.join(timeout=0.5)
-        if proc.stdin is not None:
-            with suppress(OSError, ValueError, RuntimeError):
-                proc.stdin.close()
-        if stdin_thread is not None and stdin_thread.is_alive():
-            stdin_thread.join(timeout=0.5)
-        if stdout_thread.is_alive():
-            stdout_thread.join(timeout=1.0)
-        if stderr_thread.is_alive():
-            stderr_thread.join(timeout=1.0)
-        for stream in (proc.stdout, proc.stderr):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
-                with suppress(OSError, ValueError, RuntimeError):
-                    stream.close()
+                stream.close()
+        if timed_out or cancelled or proc.poll() is None:
+            _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
+
+    def decode_text(data: bytearray) -> str:
+        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if timed_out:
@@ -332,8 +295,8 @@ def run_subprocess_bounded(
 
     return BoundedSubprocessResult(
         returncode=returncode,
-        stdout="".join(stdout_chunks),
-        stderr="".join(stderr_chunks),
+        stdout=os.fsdecode(bytes(stdout)) if filesystem_io else decode_text(stdout),
+        stderr=decode_text(stderr),
         duration_ms=elapsed_ms,
         timed_out=timed_out,
         cancelled=cancelled,
@@ -642,6 +605,8 @@ class GitWorktreeSandbox:
             env=env,
             timeout_sec=effective_timeout,
             stdin_text=stdin_text,
+            # NUL records must round-trip through Git and on-disk symlink checks.
+            filesystem_io="-z" in args,
         )
         stderr = (
             f"Git command timed out after {effective_timeout}s" if res.timed_out else res.stderr
@@ -1450,7 +1415,7 @@ class GitWorktreeSandbox:
         for rel in untracked:
             target = worktree_path / rel
             hasher.update(b"UNTRACKED\0")
-            hasher.update(rel.encode("utf-8"))
+            hasher.update(os.fsencode(rel))
             hasher.update(b"\0")
             if target.is_symlink():
                 hasher.update(os.readlink(target).encode("utf-8", errors="surrogateescape"))

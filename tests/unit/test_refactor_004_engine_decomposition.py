@@ -354,7 +354,10 @@ def test_merge_queue_blocks_live_sha_drift_on_approve_pr_and_poll_approved_prs(
     assert polled == []
 
     # approve_pr must also refuse to merge and pause at CIRCUIT_BREAKER_TRIPPED
-    res = engine.approve_pr(spec.id, approver="alice")
+    with pytest.raises(ValueError, match="head_sha"):
+        engine.approve_pr(spec.id, approver="alice")
+    res = runtime_store.get_latest_run_for_spec(spec.id)
+    assert res is not None
     assert res.phase == RunPhase.NEEDS_HUMAN
     assert res.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
     assert "head_sha" in res.status_reason.lower() or "advanced" in res.status_reason.lower()
@@ -925,6 +928,7 @@ def test_reconciler_respects_active_lease_handles_pre_pr_phases_and_protects_han
             target_branch="main",
             commit_title="fix: external merge",
         )
+        _git(repo, "push", "origin", "main")
         spec_store.resolve_spec_path(s_del).unlink()
         del_run = store.create_run(
             RunRecord(

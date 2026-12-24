@@ -509,7 +509,12 @@ class OrcaCLIClient:
                 else (None, "")
             )
 
-            if is_error and code == "runtime_unavailable" and attempt < self.max_retries:
+            if (
+                is_error
+                and code == "runtime_unavailable"
+                and attempt < self.max_retries
+                and args[:2] != ["agent", "send"]
+            ):
                 if self.retry_delay_sec > 0:
                     self._sleep_fn(self.retry_delay_sec)
                 continue
@@ -1538,18 +1543,41 @@ class OrcaAgentRunner:
 
         if request.session_ref and self.orca_config.surface == "chat":
             prior_entry_count = 0
+            baseline_known = False
             with contextlib.suppress(OrcaCLIError):
-                prior_entry_count = _count_transcript_entries(
-                    self.client.agent_read(request.session_ref)
+                prior = self.client.agent_read(request.session_ref)
+                prior_entry_count = _count_transcript_entries(prior)
+                baseline_known = any(
+                    isinstance(_unwrap_result(prior).get(key), list)
+                    for key in ("entries", "messages", "turns", "history")
                 )
 
+            ambiguous_send = False
             # Phase 1: attempt `agent send`. Fall back to `agent launch` ONLY when `agent send`
             # definitively failed before accepting/starting a turn.
             send_payload: dict[str, Any] | None = None
             try:
                 send_payload = self.client.agent_send(request.session_ref, prompt)
-            except OrcaCLIError:
-                send_payload = None
+            except OrcaCLIError as exc:
+                code = (exc.code or "").strip().lower()
+                status = str(_unwrap_result(exc.payload or {}).get("status") or "").lower()
+                rejected = (code or status) in _UNAVAILABLE_SESSION_STATUSES or code in {
+                    "session_not_found",
+                    "session_gone",
+                    "session_closed",
+                    "session_unavailable",
+                    "session_refused",
+                    "session_fenced",
+                }
+                if not rejected or _extract_request_id(exc.payload or {}):
+                    # Treat an indeterminate send like acceptance without a request ID.
+                    # Never launch again or rely on an unavailable transcript baseline.
+                    if not baseline_known:
+                        raise OrcaCancellationUnconfirmedError(
+                            f"Cannot verify ambiguous Orca agent send: {exc}"
+                        ) from exc
+                    ambiguous_send = True
+                    send_payload = {}
 
             if send_payload is not None:
                 send_result = _unwrap_result(send_payload)
@@ -1619,6 +1647,15 @@ class OrcaAgentRunner:
                             prior_entry_count=prior_entry_count,
                             request_id=request_id,
                         )
+                        if ambiguous_send and (
+                            not text
+                            or _count_transcript_entries(read_payload) <= prior_entry_count
+                            or str(_unwrap_result(read_payload).get("state") or "").lower()
+                            not in {"idle", "done", "completed"}
+                        ):
+                            raise OrcaCancellationUnconfirmedError(
+                                "Cannot confirm completion after ambiguous Orca agent send"
+                            )
                         elapsed_ms = int((self._monotonic() - start) * 1000)
                         summary_line = (
                             text.splitlines()[0][:160] if text else "Orca coding completed"

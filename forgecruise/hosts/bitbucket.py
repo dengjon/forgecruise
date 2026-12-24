@@ -218,6 +218,7 @@ class BitbucketAdapter:
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge Bitbucket PR `#pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
         return self._delegate.merge_pull_request(
@@ -226,6 +227,7 @@ class BitbucketAdapter:
             commit_title=commit_title,
             merge_strategy=merge_strategy,
             delete_source_branch=delete_source_branch,
+            expected_head_sha=expected_head_sha,
         )
 
 

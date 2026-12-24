@@ -528,7 +528,7 @@ class GitLabAdapter:
             if not (200 <= resp.status < 300):
                 return None, f"commit statuses unavailable (HTTP {resp.status})"
             if not resp.body:
-                break
+                return None, "commit statuses unavailable (empty page)"
             try:
                 parsed = resp.json()
             except json.JSONDecodeError:
@@ -540,13 +540,17 @@ class GitLabAdapter:
             next_page = _extract_next_page(resp.headers)
             if next_page is not None:
                 if next_page <= page:
-                    break
+                    return None, "commit statuses unavailable (pagination cycle)"
                 page = next_page
+            elif any(k.lower() == "x-next-page" and v.strip() for k, v in resp.headers.items()):
+                return None, "commit statuses unavailable (invalid next page)"
             elif len(parsed) >= per_page:
                 page += 1
             else:
                 break
 
+        else:
+            return None, "commit statuses unavailable (pagination limit)"
         return collected, None
 
     def _hydrate_mr(self, mr_data: Mapping[str, Any]) -> PullRequestInfo:
@@ -1026,9 +1030,18 @@ class GitLabAdapter:
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge GitLab MR `!pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
         with self.repo_locks.merge_branch(target_branch):
+            if expected_head_sha is not None:
+                current = self._api_json("GET", f"merge_requests/{pr_number}")
+                if (
+                    not isinstance(current, Mapping)
+                    or current.get("sha") != expected_head_sha
+                    or current.get("target_branch") != target_branch
+                ):
+                    raise GitHostError(f"GitLab MR !{pr_number} target or head SHA changed")
             if merge_strategy == MergeStrategy.REBASE:
                 rebase_resp = self._api_json(
                     "PUT", f"merge_requests/{pr_number}/rebase", payload={}
@@ -1051,6 +1064,8 @@ class GitLabAdapter:
                     "squash_commit_message": commit_title,
                 }
 
+            if expected_head_sha is not None:
+                merge_payload["sha"] = expected_head_sha
             merged = self._api_json(
                 "PUT",
                 f"merge_requests/{pr_number}/merge",

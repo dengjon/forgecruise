@@ -82,6 +82,10 @@ class WorkflowEngine:
             if callable(builder):
                 resolved_observer = builder()
         self.worktree_observer = resolved_observer
+        from forgecruise.ade.orca import OrcaAgentRunner
+
+        if isinstance(skeptic_verifier_runner, OrcaAgentRunner):
+            raise ValueError("Orca cannot perform skeptic verification")
         self.skeptic_verifier_runner = skeptic_verifier_runner
         self.review_runner, self.converge_runner, self.converge_review_runner = (
             resolve_runner_wiring(
@@ -326,7 +330,9 @@ class WorkflowEngine:
                 claimed_run=run,
                 active_lessons=active_lessons,
                 stop_event=stop_event,
-                resume_verified=bool(p and p.stage == run.stage and p.resume_verified_converge),
+                resume_verified_head_sha=p.resume_verified_head_sha
+                if p and p.stage == run.stage
+                else None,
             )
         return self.execute_spec(
             spec,
@@ -394,10 +400,18 @@ class WorkflowEngine:
         spec_id: str,
         *,
         approver: str = "engineer",
+        expected_run_id: str | None = None,
+        expected_head_sha: str | None = None,
         stop_event: threading.Event | None = None,
     ) -> RunRecord:
         return run_approve_pr(
-            self.runtime, self.merge_queue, spec_id, approver=approver, stop_event=stop_event
+            self.runtime,
+            self.merge_queue,
+            spec_id,
+            approver=approver,
+            expected_run_id=expected_run_id,
+            expected_head_sha=expected_head_sha,
+            stop_event=stop_event,
         )
 
     def retry_spec(self, spec_id: str) -> SpecContract:

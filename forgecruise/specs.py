@@ -254,9 +254,29 @@ class FilesystemSpecStore:
         with self._lock:
             yield
 
+    def _validate_path(self, path: Path) -> None:
+        """Check each component before following any link in a checkout."""
+        root = self.repo_root.absolute()
+        candidate = path.absolute()
+        if not candidate.is_relative_to(root) or ".." in candidate.relative_to(root).parts:
+            raise SpecValidationError(f"Spec path outside repository: {path}")
+        current = root
+        for part in ("", *candidate.relative_to(root).parts):
+            current = current / part
+            if current.is_symlink():
+                raise SpecValidationError(f"Symlink in Spec path: {current}")
+        if not candidate.resolve().is_relative_to(root.resolve()):
+            raise SpecValidationError(f"Spec path outside repository: {path}")
+
+    def validate_layout(self) -> None:
+        """Validate both buckets before scanning or mutating either one."""
+        for path in (self.active_dir, self.archive_dir, self.lessons_dir):
+            self._validate_path(path)
+
     def ensure_dirs(self) -> None:
         """Ensure `active/`, `archive/`, and `lessons/` subdirectories exist."""
         with self._lock:
+            self.validate_layout()
             self.active_dir.mkdir(parents=True, exist_ok=True)
             self.archive_dir.mkdir(parents=True, exist_ok=True)
             self.lessons_dir.mkdir(parents=True, exist_ok=True)
@@ -299,27 +319,35 @@ class FilesystemSpecStore:
     ) -> Path | None:
         """Locate the actual on-disk `spec.md` for `spec_id` in the requested bucket."""
         bucket = self.archive_dir if archived else self.active_dir
+        self._validate_path(bucket)
         if not bucket.is_dir():
             return None
         target_id = spec_id.strip().upper()
         prefix = f"{target_id}-"
         for entry in sorted(bucket.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                raise SpecValidationError(f"Symlink in Spec path: {entry}")
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             if entry.name == target_id or entry.name.startswith(prefix):
                 spec_file = entry / "spec.md"
+                self._validate_path(spec_file)
                 if spec_file.is_file() and self._read_frontmatter_id(spec_file) == target_id:
                     return spec_file
         return None
 
     def _scan_bucket(self, bucket_dir: Path, *, archived: bool) -> list[SpecContract]:
+        self._validate_path(bucket_dir)
         if not bucket_dir.is_dir():
             return []
         found: list[SpecContract] = []
         for entry in sorted(bucket_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                raise SpecValidationError(f"Symlink in Spec path: {entry}")
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             spec_file = entry / "spec.md"
+            self._validate_path(spec_file)
             if not spec_file.is_file():
                 continue
             raw = spec_file.read_text(encoding="utf-8")
@@ -389,7 +417,11 @@ class FilesystemSpecStore:
     def _canonical_spec_file_for(self, spec: SpecContract) -> Path:
         bucket = self.archive_dir if spec.archived else self.active_dir
         slug_part = spec.slug or self._derive_safe_slug(spec)
-        return bucket / f"{spec.id}-{slug_part}" / "spec.md"
+        path = bucket / f"{spec.id}-{slug_part}" / "spec.md"
+        if path.parent.parent != bucket:
+            raise SpecValidationError(f"Invalid Spec directory: {path.parent}")
+        self._validate_path(path)
+        return path
 
     def _spec_file_for(self, spec: SpecContract) -> Path:
         existing = self._find_existing_spec_file(spec.id, archived=spec.archived)
@@ -1041,15 +1073,8 @@ class FilesystemSpecStore:
             dest_dir = dest_file.parent
 
             if not spec.archived and old_dir.is_dir() and old_dir != dest_dir:
-                if dest_dir.exists():
-                    existing_dest_id = self._read_frontmatter_id(dest_dir / "spec.md")
-                    if existing_dest_id is not None and existing_dest_id != spec.id:
-                        raise SpecValidationError(
-                            f"Archive directory {dest_dir.name!r} already belongs to Spec "
-                            f"{existing_dest_id!r}, cannot archive {spec.id!r} there"
-                        )
-                    shutil.rmtree(dest_dir)
-                dest_dir.parent.mkdir(parents=True, exist_ok=True)
+                if dest_dir.is_symlink() or dest_dir.exists():
+                    raise SpecValidationError(f"Archive destination already occupied: {dest_dir}")
                 shutil.move(str(old_dir), str(dest_dir))
 
             return self.save_spec(archived_spec)

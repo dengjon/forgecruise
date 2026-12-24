@@ -10,6 +10,7 @@ from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine._lifecycle import init_converge_run
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -42,10 +43,10 @@ def run_converge_stage(
     claimed_run: RunRecord | None = None,
     active_lessons: list[Lesson] | None = None,
     stop_event: threading.Event | None = None,
-    resume_verified: bool = False,
+    resume_verified_head_sha: str | None = None,
 ) -> RunRecord:
     """Stage 2 Converge: checkout existing PR branch -> ConvergenceLoop -> `MergeQueue.land()`."""
-    role = _normalize_worker_role(worker_role, runtime.config.worker_role)
+    _normalize_worker_role(worker_role, runtime.config.worker_role)
     host_id = runtime.config.resolved_host_id()
     resolved_handoff = handoff
     if resolved_handoff is None and runtime.handoff_enabled():
@@ -58,7 +59,7 @@ def run_converge_stage(
     branch = (
         resolved_handoff.branch_name
         if resolved_handoff and resolved_handoff.branch_name
-        else (pr.branch_name if pr else f"fc/{spec.id}-{spec.slug}")
+        else (claimed_run.branch_name if claimed_run else f"fc/{spec.id}-{spec.slug}")
     )
     guard = SpecImmutabilityGuard(runtime.spec_store, spec)
     spec_sha = compute_spec_sha(spec)
@@ -74,6 +75,8 @@ def run_converge_stage(
         resolved_lessons=lessons,
     )
 
+    if pr is not None and (error := validate_pr_branch_identity(spec, run.branch_name, pr)):
+        return runtime.pause_cb(spec, run, error, handoff_stage=HandoffStage.CONVERGE)
     if resolved_handoff and resolved_handoff.spec_sha and resolved_handoff.spec_sha != spec_sha:
         reason = (
             f"Spec contract drift detected before converge for {spec.id}: "
@@ -145,28 +148,25 @@ def run_converge_stage(
             }
         )
     )
-    existing_pr = (
-        runtime.safe_get_pull_request(
-            branch_name=branch,
-            pr_number=pr.number if pr else run.pr_number,
-            spec_id=spec.id,
-            run_id=run.id,
-        )
-        or pr
+    existing_pr = runtime.safe_get_pull_request(
+        branch_name=branch,
+        pr_number=pr.number if pr else run.pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
     )
+    if existing_pr is not None and (
+        identity_error := validate_pr_branch_identity(spec, run.branch_name, existing_pr)
+    ):
+        return runtime.pause_cb(spec, run, identity_error, handoff_stage=HandoffStage.CONVERGE)
     if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
         return merge_queue.record_external_merge(spec, run, existing_pr)
 
-    same_host = (
-        role == WorkerRole.ALL
-        and resolved_handoff is not None
-        and resolved_handoff.executor_host == host_id
-        and resolved_handoff.reviewed_head_sha == head_sha
-        and resolved_handoff.review_profile
-        == runtime.resolve_review_profile(stage="converge", spec=spec)
-        and resolved_handoff.verify_profile
-        == runtime.resolve_verify_profile(spec, stage="converge")
-        and runtime.converge_review_runner is runtime.review_runner
+    verified = (
+        resume_verified_head_sha is not None
+        and head_sha == resume_verified_head_sha
+        and existing_pr is not None
+        and existing_pr.state == PullRequestState.OPEN
+        and runtime.resolve_live_pr_head_sha(branch, existing_pr) == resume_verified_head_sha
     )
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     conv_cfg = ConvergenceConfig(
@@ -179,7 +179,7 @@ def run_converge_stage(
         sync_pr=True,
         check_remote_ci=True,
         commit_round0=False,
-        skip_initial_local_checks=(resume_verified or same_host),
+        skip_initial_local_checks=verified,
         post_review_comments=True,
     )
     out = convergence.run(

@@ -399,6 +399,9 @@ class AntigravityRunner:
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
         structured = envelope.get("structured_output")
+        key = "verdicts" if request.review_mode == ReviewMode.SKEPTIC_VERIFY else "findings"
+        if structured is not None and (not isinstance(structured, dict) or key not in structured):
+            raise RunnerExecutionError(f"Structured output is missing required '{key}' key")
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)

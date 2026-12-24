@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC
+from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC, GitHostError
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -28,7 +28,7 @@ LOCAL_HOST_DB_FILENAME = "local_host.db"
 LOCAL_PR_SCHEMA_VERSION = 1
 
 
-class LocalGitError(RuntimeError):
+class LocalGitError(GitHostError):
     """Raised when local Git PR operations, state guards, or merges fail."""
 
 
@@ -729,6 +729,7 @@ class LocalGitAdapter:
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge open `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
         with self.repo_locks.merge_branch(target_branch):
@@ -747,6 +748,14 @@ class LocalGitAdapter:
                     ["rev-parse", "--verify", f"refs/heads/{pr.branch_name}"]
                 ).stdout.strip()
 
+                if (
+                    pr.target_branch != target_branch
+                    or (expected_head_sha is not None and source_sha != expected_head_sha)
+                    or (pr.head_sha and source_sha != pr.head_sha)
+                ):
+                    raise LocalGitError(
+                        f"PR #{pr_number} target or source head_sha changed before merge"
+                    )
                 if merge_strategy == MergeStrategy.REBASE:
                     commits = [
                         line.strip()
@@ -886,7 +895,11 @@ class LocalGitAdapter:
                 ).stdout.strip()
 
                 if head_symref == target_ref:
-                    self._run_git(["read-tree", "-u", "-m", target_sha, merge_sha])
+                    try:
+                        self._run_git(["read-tree", "-u", "-m", target_sha, merge_sha])
+                    except GitHostError:
+                        self._run_git(["update-ref", target_ref, target_sha, merge_sha])
+                        raise
 
                 if (
                     delete_source_branch
@@ -894,7 +907,10 @@ class LocalGitAdapter:
                     and pr.branch_name != target_branch
                     and head_symref != f"refs/heads/{pr.branch_name}"
                 ):
-                    self._run_git(["branch", "-D", pr.branch_name], check=False)
+                    self._run_git(
+                        ["update-ref", "-d", f"refs/heads/{pr.branch_name}", source_sha],
+                        check=False,
+                    )
 
             self.pr_store.set_local_pr_merged(pr_number=pr_number, merge_sha=merge_sha)
             return merge_sha

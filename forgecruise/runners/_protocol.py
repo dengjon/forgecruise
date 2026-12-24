@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from collections.abc import Callable
 from typing import Any
@@ -26,7 +25,6 @@ MAX_REVIEW_DIFF_BYTES = 48 * 1024
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
 
-JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 RUNNER_PROXY_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -477,51 +475,27 @@ def extract_final_json_object(
     expected_key: str | None = None,
     error_label: str = "valid JSON verdict",
 ) -> dict[str, Any]:
-    """Extract the final valid JSON object from `text`, preferring objects with `expected_key`.
-
-    Scans both fenced JSON blocks and balanced raw JSON objects in document order so prose
-    examples earlier in the response never shadow the final structured verdict payload.
-    """
-    candidates: list[tuple[int, dict[str, Any]]] = []
+    """Use only the terminal verdict, never a preceding example."""
+    # A terminal fenced block must itself be a verdict, including when it is malformed.
+    text = text.rstrip()
+    if text.endswith("```"):
+        _, fence, block = text[:-3].rpartition("```")
+        if fence:
+            text = block.strip().removeprefix("json").strip()
     decoder = json.JSONDecoder()
-
-    # 1. Collect all valid fenced JSON dict blocks with their end offsets
-    for match in JSON_FENCE_RE.finditer(text):
-        snippet = match.group(1).strip()
+    final: dict[str, Any] | None = None
+    pos = 0
+    while (start := text.find("{", pos)) != -1:
         try:
-            parsed: Any = json.loads(snippet)
+            final, pos = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            candidates.append((match.end(), parsed))
-
-    # 2. Scan all balanced top-level JSON objects across `text`
-    idx = 0
-    text_len = len(text)
-    while idx < text_len:
-        brace = text.find("{", idx)
-        if brace == -1:
-            break
-        try:
-            obj, end_pos = decoder.raw_decode(text, brace)
-        except json.JSONDecodeError:
-            idx = brace + 1
-            continue
-        if isinstance(obj, dict):
-            candidates.append((end_pos, obj))
-            idx = end_pos
-        else:
-            idx = brace + 1
-
-    if not candidates:
+            final = None
+            pos = start + 1
+    if not isinstance(final, dict) or text[pos:].strip():
         raise RunnerExecutionError(f"Runner did not emit {error_label}")
-
-    candidates.sort(key=lambda item: item[0])
-    if expected_key is not None:
-        matching = [obj for _end, obj in candidates if expected_key in obj]
-        if matching:
-            return matching[-1]
-    return candidates[-1][1]
+    if expected_key is not None and expected_key not in final:
+        raise RunnerExecutionError(f"Final JSON payload is missing required '{expected_key}' key")
+    return final
 
 
 def findings_from_structured(
@@ -530,15 +504,13 @@ def findings_from_structured(
     """Convert a structured review verdict mapping into validated `ReviewFinding` models."""
     summary = str(data.get("summary") or "Review completed")
     raw_findings = data.get("findings")
-    if raw_findings is None:
-        raw_findings = []
     if not isinstance(raw_findings, list):
         raise RunnerExecutionError("Expected 'findings' array in review JSON")
 
     findings: list[ReviewFinding] = []
     for idx, item in enumerate(raw_findings):
         if not isinstance(item, dict):
-            continue
+            raise RunnerExecutionError("Expected objects in 'findings' array")
         severity = parse_finding_severity(item.get("severity"))
         line_num = coerce_positive_line(item.get("line"))
         raw_spec_clause = item.get("spec_clause")
@@ -584,15 +556,13 @@ def verdicts_from_structured(
     """Convert structured skeptic verification JSON mapping into validated verdict models."""
     summary = str(data.get("summary") or "Skeptic verification completed")
     raw_verdicts = data.get("verdicts")
-    if raw_verdicts is None:
-        raw_verdicts = []
     if not isinstance(raw_verdicts, list):
         raise RunnerExecutionError("Expected 'verdicts' array in skeptic verification JSON")
 
     verdicts: list[FindingVerificationVerdict] = []
     for item in raw_verdicts:
         if not isinstance(item, dict):
-            continue
+            raise RunnerExecutionError("Expected objects in 'verdicts' array")
         raw_fid = item.get("finding_id")
         finding_id = str(raw_fid).strip() if raw_fid is not None else ""
         if not finding_id:
@@ -632,10 +602,6 @@ def parse_review_json(text: str, *, run_id: str, round_num: int) -> tuple[str, l
         expected_key="findings",
         error_label="valid JSON verdict",
     )
-    if "findings" not in parsed:
-        raise RunnerExecutionError(
-            "Independent reviewer JSON payload is missing required 'findings' key"
-        )
     return findings_from_structured(parsed, run_id=run_id, round_num=round_num)
 
 
@@ -648,8 +614,4 @@ def parse_skeptic_verdicts_json(
         expected_key="verdicts",
         error_label="valid JSON verdicts",
     )
-    if "verdicts" not in parsed:
-        raise RunnerExecutionError(
-            "Skeptic verifier JSON payload is missing required 'verdicts' key"
-        )
     return verdicts_from_structured(parsed)

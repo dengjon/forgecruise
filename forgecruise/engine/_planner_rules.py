@@ -7,6 +7,7 @@ from typing import Any
 
 from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
 from forgecruise.models import (
@@ -167,7 +168,12 @@ def has_verified_open_pr_for_resume(
     ):
         return None
     pr = cached_get_pr(runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id)
-    if pr is None or pr.state != PullRequestState.OPEN or not pr.mergeable:
+    if (
+        pr is None
+        or pr.state != PullRequestState.OPEN
+        or not pr.mergeable
+        or validate_pr_branch_identity(spec, latest.branch_name, pr)
+    ):
         return None
     live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
     if not live_sha or live_sha != latest.head_sha:
@@ -283,7 +289,7 @@ def plan_ready_phase2(
                 latest_run=latest,
                 handoff=envelope,
                 head_sha=live_sha,
-                resume_verified_converge=can_skip_local,
+                resume_verified_head_sha=live_sha if can_skip_local else None,
             )
 
     if not matches_dispatch_mode(runtime, spec, effective_role):
@@ -332,6 +338,8 @@ def plan_awaiting_or_paused_phase1(
     make_plan: Callable[..., Any],
 ) -> tuple[bool, Any | None]:
     """Handle Phase 1a (awaiting approval) & 1b (paused with PR); returns `(handled, plan)`."""
+    if spec.is_promotion and (latest is None or latest.pr_number is None):
+        return True, None
     if (
         latest is not None
         and latest.phase == RunPhase.NEEDS_HUMAN
@@ -340,7 +348,7 @@ def plan_awaiting_or_paused_phase1(
         pr = cached_get_pr(
             runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
         )
-        if pr is None:
+        if pr is None or validate_pr_branch_identity(spec, latest.branch_name, pr):
             return True, None
         if pr.state == PullRequestState.MERGED:
             msg = f"PR #{pr.number} was merged externally."
@@ -385,14 +393,13 @@ def plan_awaiting_or_paused_phase1(
             )
         return True, None
 
-    if spec.is_promotion:
-        return True, None
-
     if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:
         pr = cached_get_pr(
             runtime, pr_cache, latest.branch_name, latest.pr_number, spec.id, latest.id
         )
         if pr is not None:
+            if validate_pr_branch_identity(spec, latest.branch_name, pr):
+                return True, None
             if pr.state == PullRequestState.MERGED:
                 msg = f"PR #{pr.number} was merged externally."
                 return True, make_plan(
@@ -405,7 +412,12 @@ def plan_awaiting_or_paused_phase1(
                     envelope,
                     pr.head_sha,
                 )
-            if deps_merged and pr.state == PullRequestState.OPEN and latest.head_sha:
+            if (
+                not spec.is_promotion
+                and deps_merged
+                and pr.state == PullRequestState.OPEN
+                and latest.head_sha
+            ):
                 live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
                 if live_sha and live_sha != latest.head_sha:
                     msg = (
@@ -423,7 +435,7 @@ def plan_awaiting_or_paused_phase1(
                         live_sha,
                         allow_resumable_needs_human=True,
                     )
-    return False, None
+    return spec.is_promotion, None
 
 
 def format_pending_work_item(plan: Any) -> dict[str, Any]:
