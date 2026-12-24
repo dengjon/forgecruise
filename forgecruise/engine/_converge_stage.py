@@ -8,6 +8,7 @@ import threading
 from forgecruise.config import WorkerRole
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
     is_conflict_auto_resolve_eligible,
     probe_pinned_conflict,
     resolve_merge_conflict,
@@ -213,7 +214,7 @@ def run_converge_stage(
         verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
-    force_push = True
+    force_push = not has_committed_conflict_resolution(runtime, spec_id=spec.id, branch_name=branch)
     sync_after_local = False
     conflict_reentry = False
     initial_prev_head: str | None = None
@@ -326,5 +327,6 @@ def run_converge_stage(
         verify_cmd=c_cmd,
         active_lessons=lessons,
         immutability_guard=guard,
+        no_force_push=not out.force_push,
         stop_event=stop_event,
     )

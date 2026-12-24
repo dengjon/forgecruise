@@ -14,9 +14,11 @@ from forgecruise.engine._helpers import (
     _format_local_verify_failure,
     call_with_optional_stop_event,
 )
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    CheckStatus,
     CommandExecutionResult,
     PullRequestInfo,
     PullRequestState,
@@ -42,6 +44,40 @@ class MergeConflictInfo:
     head_sha: str
     conflict_files: tuple[str, ...]
     reason: str
+
+
+def is_pr_checks_and_approval_ready(
+    runtime: EngineRuntime, target_branch: str, pr: PullRequestInfo
+) -> bool:
+    """Return True when non-mergeability PR gates (CI checks + protected approval) pass."""
+    if runtime.config.is_protected_branch(target_branch):
+        return pr.approved and pr.checks_status == CheckStatus.PASSED
+    if runtime.config.require_checks_on_unprotected:
+        return pr.checks_status == CheckStatus.PASSED
+    return pr.checks_status != CheckStatus.FAILED
+
+
+def validate_in_lock_pr_before_drift(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    pr: PullRequestInfo | None,
+) -> str | None:
+    """Validate in-lock PR identity, open state, head_sha, and non-mergeability gates."""
+    if pr is None or pr.number != pr_number or pr.state != PullRequestState.OPEN:
+        return f"Cannot confirm open PR #{pr_number} immediately before merge."
+    if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
+        return reason
+    if (
+        not run.head_sha
+        or runtime.resolve_live_pr_head_sha(run.branch_name, pr) != run.head_sha
+        or (pr.head_sha and pr.head_sha != run.head_sha)
+    ):
+        return f"PR #{pr_number} head_sha changed before merge."
+    if not is_pr_checks_and_approval_ready(runtime, spec.target_branch, pr):
+        return f"PR #{pr_number} no longer ready to merge."
+    return None
 
 
 def check_pr_already_merged_in_lock(
@@ -321,6 +357,9 @@ class BranchFreshnessResult:
     run: RunRecord
     cur_target_sha: str
     already_merged_pr: PullRequestInfo | None = None
+    in_lock_pr: PullRequestInfo | None = None
+    in_lock_pr_error: str | None = None
+    trial_verify_ran: bool = False
     conflict_info: MergeConflictInfo | None = None
     conflict_err: str | None = None
     verify_failure: str | None = None
@@ -340,7 +379,7 @@ def evaluate_branch_freshness_in_lock(
     step_round: int,
     stop_event: threading.Event | None = None,
 ) -> BranchFreshnessResult:
-    """Check already-merged PR, target drift, mergeability, and optional trial-merge verify."""
+    """Check in-lock PR state, target drift, mergeability, and optional trial-merge verify."""
     from forgecruise.config import MergeFreshnessPolicy
 
     if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
@@ -348,15 +387,43 @@ def evaluate_branch_freshness_in_lock(
     if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
         runtime.sync_local_target_branch_from_origin(spec.target_branch)
 
-    already_merged = check_pr_already_merged_in_lock(runtime, spec, run, pr_number)
-    if already_merged is not None:
-        return BranchFreshnessResult(run=run, cur_target_sha="", already_merged_pr=already_merged)
+    in_lock_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name,
+        pr_number=pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
+    )
+    if (
+        in_lock_pr is not None
+        and in_lock_pr.number == pr_number
+        and in_lock_pr.state == PullRequestState.MERGED
+    ):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            already_merged_pr=in_lock_pr,
+            in_lock_pr=in_lock_pr,
+        )
+
+    if pr_err := validate_in_lock_pr_before_drift(runtime, spec, run, pr_number, in_lock_pr):
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha="",
+            in_lock_pr=in_lock_pr,
+            in_lock_pr_error=pr_err,
+        )
+    assert in_lock_pr is not None
 
     cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
-    if is_target_unchanged(
+    target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
-    ):
-        return BranchFreshnessResult(run=run, cur_target_sha=cur_target_sha)
+    )
+    if target_unchanged and in_lock_pr.mergeable:
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+        )
 
     mergeable, conflicts, check_err = check_freshness_mergeability(
         runtime, run.branch_name, spec.target_branch, cur_target_sha, pinned_head_sha
@@ -365,6 +432,7 @@ def evaluate_branch_freshness_in_lock(
         return BranchFreshnessResult(
             run=run,
             cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
             conflict_err=(
                 f"Failed to check mergeability for {spec.id} against updated "
                 f"{spec.target_branch!r}: {check_err}"
@@ -375,6 +443,7 @@ def evaluate_branch_freshness_in_lock(
         return BranchFreshnessResult(
             run=run,
             cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
             conflict_info=MergeConflictInfo(
                 target_branch=spec.target_branch,
                 target_sha=cur_target_sha,
@@ -385,6 +454,14 @@ def evaluate_branch_freshness_in_lock(
                     f"conflicts for {spec.id} in: {files}"
                 ),
             ),
+        )
+    if target_unchanged or not in_lock_pr.mergeable:
+        # Local merge-tree is clean; skip trial-merge verify and let pre_merge_error
+        # enforce the host mergeability gate.
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
         )
     if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
         run, passed, trial_fail, trial_transient = run_trial_merge_verify(
@@ -402,10 +479,22 @@ def evaluate_branch_freshness_in_lock(
             return BranchFreshnessResult(
                 run=run,
                 cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                trial_verify_ran=True,
                 verify_failure=trial_fail,
                 verify_transient=trial_transient,
             )
-    return BranchFreshnessResult(run=run, cur_target_sha=cur_target_sha)
+        return BranchFreshnessResult(
+            run=run,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            trial_verify_ran=True,
+        )
+    return BranchFreshnessResult(
+        run=run,
+        cur_target_sha=cur_target_sha,
+        in_lock_pr=in_lock_pr,
+    )
 
 
 def format_trial_merge_pause_reason(

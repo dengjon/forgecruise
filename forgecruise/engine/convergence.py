@@ -91,6 +91,7 @@ class ConvergenceOutcome:
     diff_text: str = ""
     reviewed_head_sha: str | None = None
     external_merge_pr: PullRequestInfo | None = None
+    force_push: bool = True
 
 
 class ConvergenceLoop:
@@ -140,7 +141,9 @@ class ConvergenceLoop:
         cov_warns = CoverageWarningTracker(self.runtime, spec.id, run.id, cfg.post_review_comments)
 
         def _fail(paused_run: RunRecord) -> ConvergenceOutcome:
-            return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
+            return ConvergenceOutcome(
+                paused_run, False, head_sha, base_sha, round_num, force_push=cfg.force_push
+            )
 
         def _done(
             pr_info: PullRequestInfo | None,
@@ -149,7 +152,16 @@ class ConvergenceLoop:
             ext_merge: PullRequestInfo | None = None,
         ) -> ConvergenceOutcome:
             return ConvergenceOutcome(
-                run, True, head_sha, base_sha, round_num, pr_info, last_diff, reviewed, ext_merge
+                run,
+                True,
+                head_sha,
+                base_sha,
+                round_num,
+                pr_info,
+                last_diff,
+                reviewed,
+                ext_merge,
+                cfg.force_push,
             )
 
         def _autofix(

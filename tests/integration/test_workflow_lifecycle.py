@@ -2503,3 +2503,578 @@ def test_post_commit_failure_never_pushes_and_merge_queue_excludes_already_merge
     assert land_out.drift_conflict is None
     assert land_out.run.phase == RunPhase.MERGED
     assert land_out.run.merge_sha == merge_tip
+
+
+def test_merge_queue_in_lock_pr_validation_and_prelock_unmergeable_routing(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """In-lock PR validation blocks closed/retargeted conflicts; pre-lock unmergeable checks."""
+    from forgecruise.models import PullRequestState
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/mq-routing")
+    _git(temp_repo, "checkout", "feat/mq-routing")
+    (temp_repo / "app" / "mq.py").write_text("MQ = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/mq.py")
+    _git(temp_repo, "commit", "-m", "seed mq")
+    base_sha = _git(temp_repo, "rev-parse", "HEAD")
+
+    _git(temp_repo, "checkout", "-b", "fc/FIX-001-mq-routing")
+    (temp_repo / "app" / "mq.py").write_text("MQ = 1\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/mq.py")
+    _git(temp_repo, "commit", "-m", "spec mq")
+    head_sha = _git(temp_repo, "rev-parse", "HEAD")
+
+    # Advance target branch with a real conflict BEFORE merge_queue.land() runs!
+    _git(temp_repo, "checkout", "feat/mq-routing")
+    (temp_repo / "app" / "mq.py").write_text("MQ = 2\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/mq.py")
+    _git(temp_repo, "commit", "-m", "sibling conflict")
+    _git(temp_repo, "checkout", "main")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="mq-routing",
+        title="MergeQueue pre-lock unmergeable and in-lock PR validation",
+        target_branch="feat/mq-routing",
+        allowed_paths=["app/mq.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name="fc/FIX-001-mq-routing",
+        target_branch="feat/mq-routing",
+        head_sha=head_sha,
+        body="pr",
+    )
+    # LocalGitAdapter.get_pull_request dynamically sees mergeable=False right away!
+    live = host.get_pull_request(branch_name="fc/FIX-001-mq-routing", pr_number=pr.number)
+    assert live is not None and live.mergeable is False
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+
+    # Case 1 (Finding 7 - eligible): pre-lock mergeable=False enters branch lock -> drift_conflict!
+    run1 = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/FIX-001-mq-routing",
+            target_branch="feat/mq-routing",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            pr_number=pr.number,
+            pr_url=pr.url,
+        )
+    )
+    out1 = engine.merge_queue.land(
+        spec, run1, live, base_sha=base_sha, allow_drift_autofix=True, verify_cmd="pytest -q"
+    )
+    assert out1.merged is False
+    assert out1.drift_conflict is not None
+    assert "app/mq.py" in out1.drift_conflict.conflict_files
+
+    # Case 2 (Finding 7 - ineligible): allow_drift_autofix=False pauses at Gate #3 (not Gate #4!)
+    run2 = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/FIX-001-mq-routing",
+            target_branch="feat/mq-routing",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            pr_number=pr.number,
+            pr_url=pr.url,
+        )
+    )
+    out2 = engine.merge_queue.land(
+        spec, run2, live, base_sha=base_sha, allow_drift_autofix=False, verify_cmd="pytest -q"
+    )
+    assert out2.merged is False
+    assert out2.drift_conflict is None
+    assert out2.run.phase == RunPhase.NEEDS_HUMAN
+    assert out2.run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "app/mq.py" in out2.run.status_reason
+
+    # Case 3 (Finding 1): PR closed while waiting for branch lock + conflict -> pause, NO conflict!
+    class _ClosedInLockHost(LocalGitAdapter):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.calls = 0
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            self.calls += 1
+            cur = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if cur is None:
+                return None
+            if self.calls >= 2:
+                return cur.model_copy(update={"state": PullRequestState.CLOSED})
+            return cur
+
+    closed_host = _ClosedInLockHost(temp_repo, runtime_store)
+    engine_closed = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=closed_host,
+    )
+    run3 = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/FIX-001-mq-routing",
+            target_branch="feat/mq-routing",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            pr_number=pr.number,
+            pr_url=pr.url,
+        )
+    )
+    out3 = engine_closed.merge_queue.land(
+        spec, run3, live, base_sha=base_sha, allow_drift_autofix=True, verify_cmd="pytest -q"
+    )
+    assert out3.merged is False
+    assert out3.drift_conflict is None
+    assert out3.run.phase == RunPhase.NEEDS_HUMAN
+    assert out3.run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "cannot confirm open pr" in out3.run.status_reason.lower()
+    assert closed_host.calls == 2
+
+
+def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_autofix(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Two-pass conflict re-entry review must not consume `FINAL_BLOCKER_AUDIT` in Pass 1."""
+    from forgecruise.models import (
+        CodeAnchor,
+        FinalAuditStatus,
+        LedgerResolutionVerdict,
+        ReviewFinding,
+        ReviewMode,
+    )
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/reentry-audit")
+    _git(temp_repo, "checkout", "feat/reentry-audit")
+    (temp_repo / "app" / "ra.py").write_text("RA = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/ra.py")
+    _git(temp_repo, "commit", "-m", "seed ra")
+    _git(temp_repo, "checkout", "main")
+
+    drifted = False
+
+    class _DriftBeforeLandHost(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            nonlocal drifted
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is not None and not drifted:
+                drifted = True
+                _git(temp_repo, "checkout", "feat/reentry-audit")
+                (temp_repo / "app" / "ra.py").write_text("RA = 2\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/ra.py")
+                _git(temp_repo, "commit", "-m", "drift ra")
+                _git(temp_repo, "checkout", "main")
+                return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            return pr
+
+    final_audit_heads: list[str] = []
+    pass2_failed_once = False
+
+    pad = "".join(f"PAD_{i} = {i}\n" for i in range(1800))
+
+    class _AuditTrackingRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                if "conflict" in request.verify_failure_output.lower():
+                    (request.worktree_path / "app" / "ra.py").write_text(
+                        f"RA = 3  # merged\n{pad}", encoding="utf-8"
+                    )
+                    return CodingResult(summary="resolved conflict", duration_ms=10)
+                (request.worktree_path / "app" / "ra.py").write_text(
+                    f"RA = 4  # fixed pass2 finding\n{pad}", encoding="utf-8"
+                )
+                return CodingResult(summary="fixed pass2 blocker", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+            nonlocal pass2_failed_once
+            if request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
+                final_audit_heads.append(request.head_sha)
+                return ReviewResult(summary="final audit clean", findings=[], duration_ms=5)
+            # Pass 1 (FULL conflict re-entry) hits real Tier-1 truncation (>16 KB diff) and passes;
+            # Pass 2 (DELTA) reports a blocking finding so AutoFix produces H_fix.
+            if drifted and request.prev_head_sha is not None and not pass2_failed_once:
+                pass2_failed_once = True
+                return ReviewResult(
+                    summary="pass2 delta found blocker",
+                    findings=[
+                        ReviewFinding(
+                            id="p2-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/ra.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Conflict merge dropped validation",
+                            detail="Validation must be preserved after merge.",
+                            evidence_trace="app/ra.py:1 -> RA = 3",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            resolutions = [
+                LedgerResolutionVerdict(
+                    finding_id=f.id,
+                    status="resolved",
+                    rationale="fixed",
+                    anchors=[
+                        CodeAnchor(
+                            side="head",
+                            file_path=f.file_path or "app/ra.py",
+                            start_line=1,
+                            end_line=1,
+                            quote=(request.worktree_path / (f.file_path or "app/ra.py"))
+                            .read_text(encoding="utf-8")
+                            .splitlines()[0],
+                        )
+                    ],
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(
+                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+            )
+
+    cfg = load_config(temp_repo)
+    cfg = cfg.model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "max_autofix_rounds": 2,
+            "review_policy": cfg.review_policy.model_copy(
+                update={
+                    "shard_large_diffs": False,
+                    "max_inline_diff_bytes": 16 * 1024,
+                    "final_audit_on_truncation": True,
+                    "fail_closed_on_tier1_truncation": False,
+                    "require_evidence_trace": False,
+                    "skeptic_verifier_mode": "off",
+                }
+            ),
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reentry-audit",
+        title="Defer final audit across two-pass conflict reentry",
+        target_branch="feat/reentry-audit",
+        allowed_paths=["app/ra.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runner = _AuditTrackingRunner(
+        {"FIX-001": MockScenario(initial_files={"app/ra.py": "RA = 1\n"})}
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=runner,
+        host=_DriftBeforeLandHost(temp_repo, runtime_store),
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert pass2_failed_once is True
+    # FINAL_BLOCKER_AUDIT must have been claimed ONCE and ONLY on the final fixed commit H_fix!
+    assert final_audit_heads
+    assert set(final_audit_heads) == {run.head_sha}
+    started_audits = runtime_store.list_events_by_types(["review.final_audit_started"])
+    assert len(started_audits) == 1
+    assert started_audits[0].payload.get("head_sha") == run.head_sha
+    audit_state = runtime_store.get_review_audit_state(run.id)
+    assert audit_state.final_audit_status == FinalAuditStatus.COMPLETED
+    assert audit_state.final_audit_head_sha == run.head_sha
+
+
+def test_post_conflict_keep_ours_merge_commit_skips_autofix_tree_stagnation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Keep-ours merge commit after AutoFix round 1 must not trip AutoFix tree-OID stagnation."""
+    from forgecruise.models import CodeAnchor, LedgerResolutionVerdict, ReviewFinding
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/keep-ours")
+    _git(temp_repo, "checkout", "feat/keep-ours")
+    (temp_repo / "app" / "ko.py").write_text("KO = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/ko.py")
+    _git(temp_repo, "commit", "-m", "seed ko")
+    _git(temp_repo, "checkout", "main")
+
+    drifted = False
+    review_calls = 0
+
+    class _DriftAfterRound1Host(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal drifted
+            # Trigger conflict right when round-1 AutoFix commit H1 is pushed!
+            if review_calls >= 1 and not drifted and kwargs.get("refresh_number") is None:
+                drifted = True
+                _git(temp_repo, "checkout", "feat/keep-ours")
+                (temp_repo / "app" / "ko.py").write_text("KO = 99\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/ko.py")
+                _git(temp_repo, "commit", "-m", "conflicting target edit")
+                _git(temp_repo, "checkout", "main")
+            return super().ensure_pull_request(**kwargs)
+
+    class _KeepOursRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                # Both AutoFix round 1 AND conflict resolution write identical content ("keep ours")
+                (request.worktree_path / "app" / "ko.py").write_text("KO = 42\n", encoding="utf-8")
+                return CodingResult(summary="keep ours KO=42", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+            nonlocal review_calls
+            review_calls += 1
+            if review_calls == 1:
+                return ReviewResult(
+                    summary="fix value",
+                    findings=[
+                        ReviewFinding(
+                            id="ko-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/ko.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Use KO = 42",
+                            detail="KO must be 42.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            resolutions = [
+                LedgerResolutionVerdict(
+                    finding_id=f.id,
+                    status="resolved",
+                    rationale="fixed",
+                    anchors=[
+                        CodeAnchor(
+                            side="head",
+                            file_path=f.file_path or "app/ra.py",
+                            start_line=1,
+                            end_line=1,
+                            quote=(request.worktree_path / (f.file_path or "app/ra.py"))
+                            .read_text(encoding="utf-8")
+                            .splitlines()[0],
+                        )
+                    ],
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(
+                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "max_autofix_rounds": 2,
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="keep-ours",
+        title="Keep-ours conflict merge after AutoFix round 1",
+        target_branch="feat/keep-ours",
+        allowed_paths=["app/ko.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_KeepOursRunner({"FIX-001": MockScenario(initial_files={"app/ko.py": "KO = 1\n"})}),
+        host=_DriftAfterRound1Host(temp_repo, runtime_store),
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert drifted is True
+    assert runs[0].phase == RunPhase.MERGED
+    assert "KO = 42" in _git(temp_repo, "show", "feat/keep-ours:app/ko.py")
+
+
+def test_post_conflict_drift_autofix_propagates_no_force_push(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """After conflict resolution, subsequent clean-drift AutoFix keeps force_push=False."""
+    from forgecruise.config import MergeFreshnessPolicy
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/no-fp-drift")
+    _git(temp_repo, "checkout", "feat/no-fp-drift")
+    (temp_repo / "app" / "nf.py").write_text("NF = 0\n", encoding="utf-8")
+    (temp_repo / "app" / "gate.py").write_text("REQUIRED = 1\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/nf.py", "app/gate.py")
+    _git(temp_repo, "commit", "-m", "seed nf")
+    _git(temp_repo, "checkout", "main")
+
+    conflict_drifted = False
+    clean_drifted = False
+    push_force_flags: list[tuple[str, bool]] = []
+
+    class _TwoStageDriftHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal conflict_drifted, clean_drifted
+            is_push = kwargs.get("refresh_number") is None
+            if is_push:
+                push_force_flags.append((str(kwargs["head_sha"]), bool(kwargs.get("force_push"))))
+            pr = super().ensure_pull_request(**kwargs)
+            if is_push and not conflict_drifted:
+                # Stage 1: Inject conflicting drift on app/nf.py right after round-0 PR sync
+                conflict_drifted = True
+                _git(temp_repo, "checkout", "feat/no-fp-drift")
+                (temp_repo / "app" / "nf.py").write_text("NF = 2\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/nf.py")
+                _git(temp_repo, "commit", "-m", "stage1 conflict drift")
+                _git(temp_repo, "checkout", "main")
+            elif is_push and conflict_drifted and not clean_drifted:
+                # Stage 2: After conflict-resolved commit pushes, inject CLEAN drift on app/gate.py
+                # that causes trial-merge verify to fail so _drift.py runs drift AutoFix!
+                clean_drifted = True
+                _git(temp_repo, "checkout", "feat/no-fp-drift")
+                (temp_repo / "app" / "gate.py").write_text("REQUIRED = 2\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/gate.py")
+                _git(temp_repo, "commit", "-m", "stage2 clean drift breaking verify")
+                _git(temp_repo, "checkout", "main")
+            return pr
+
+    class _TwoStageRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                if "conflict" in request.verify_failure_output.lower():
+                    (request.worktree_path / "app" / "nf.py").write_text(
+                        "NF = 1\n", encoding="utf-8"
+                    )
+                    return CodingResult(summary="resolved nf conflict", duration_ms=10)
+                (request.worktree_path / "app" / "nf.py").write_text("NF = 2\n", encoding="utf-8")
+                return CodingResult(summary="aligned NF with REQUIRED=2", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+    verify_cmd = (
+        'python3 -c "from app.nf import NF; from app.gate import REQUIRED; assert NF == REQUIRED"'
+    )
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "max_autofix_rounds": 2,
+            "default_verify_cmd": verify_cmd,
+            "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="no-fp-drift",
+        title="Propagate force_push=False into post-conflict drift AutoFix",
+        target_branch="feat/no-fp-drift",
+        allowed_paths=["app/nf.py"],
+        verify_cmd=verify_cmd,
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_TwoStageRunner({"FIX-001": MockScenario(initial_files={"app/nf.py": "NF = 1\n"})}),
+        host=_TwoStageDriftHost(temp_repo, runtime_store),
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert conflict_drifted is True and clean_drifted is True
+    # Push 0 = round-0 before conflict; Push 1 = post-conflict; Push 2 = post-conflict drift AutoFix
+    assert len(push_force_flags) >= 3
+    assert all(fp is False for _sha, fp in push_force_flags[1:])

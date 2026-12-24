@@ -1743,25 +1743,28 @@ def test_dispatch_conflict_stays_paused_without_auto_resolve_even_when_enabled(
 def test_stale_head_pr_waits_boundedly_without_misusing_old_mergeable(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
-    """Lagging host `pr.head_sha != run.head_sha` waits boundedly without false conflict pause."""
+    """Lagging host `pr.head_sha != run.head_sha` waits boundedly and merges once caught up."""
     _create_branch(temp_repo, "feat/stale-head")
     cfg = load_config(temp_repo).model_copy(
         update={"auto_resolve_conflicts": True, "default_verify_cmd": "pytest -q"}
     )
     poll_count = 0
+    lagging = True
 
     class _StaleHeadHost(LocalGitAdapter):
         def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
             pr = super().ensure_pull_request(**kwargs)
-            # Simulate host API lagging behind newly pushed head_sha with stale mergeable=False
-            return pr.model_copy(
-                update={
-                    "head_sha": "1" * 40,
-                    "mergeable": False,
-                    "approved": True,
-                    "checks_status": CheckStatus.FAILED,
-                }
-            )
+            if lagging:
+                # Simulate host API lagging behind newly pushed head_sha with stale mergeable=False
+                return pr.model_copy(
+                    update={
+                        "head_sha": "1" * 40,
+                        "mergeable": False,
+                        "approved": True,
+                        "checks_status": CheckStatus.FAILED,
+                    }
+                )
+            return pr
 
         def get_pull_request(
             self, *, branch_name: str, pr_number: int | None = None
@@ -1771,14 +1774,16 @@ def test_stale_head_pr_waits_boundedly_without_misusing_old_mergeable(
             pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
             if pr is None:
                 return None
-            return pr.model_copy(
-                update={
-                    "head_sha": "1" * 40,
-                    "mergeable": False,
-                    "approved": True,
-                    "checks_status": CheckStatus.FAILED,
-                }
-            )
+            if lagging:
+                return pr.model_copy(
+                    update={
+                        "head_sha": "1" * 40,
+                        "mergeable": False,
+                        "approved": True,
+                        "checks_status": CheckStatus.FAILED,
+                    }
+                )
+            return pr
 
     runner = MockRunner({"FIX-001": MockScenario(initial_files={"app/stale.py": "STALE = True\n"})})
     host = _StaleHeadHost(temp_repo, runtime_store)
@@ -1804,11 +1809,110 @@ def test_stale_head_pr_waits_boundedly_without_misusing_old_mergeable(
     assert run.pr_approved is False
     assert len(runner.coding_calls) == 1
     assert poll_count >= 1
-    # Verify step stayed PASSED and never recorded verified_runs for an unsynced PR
+    # Verify step stayed PASSED and verified_runs recorded the new head_sha (not the stale SHA)
     detail = runtime_store.get_run_detail(run.id)
     assert detail is not None
     verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
     assert len(verify_steps) == 1 and verify_steps[0].status == StepStatus.PASSED
-    assert not runtime_store.verification_matches(
+    assert runtime_store.verification_matches(
         run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
     )
+    assert not runtime_store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(spec, "1" * 40, "converge")
+    )
+
+    # Once the host PR catches up to run.head_sha with green checks, next tick merges cleanly!
+    lagging = False
+    follow_up = engine.tick(spec_id=spec.id)
+    assert len(follow_up) == 1
+    assert follow_up[0].phase == RunPhase.MERGED
+
+
+def test_planner_awaiting_pr_conflict_probe_fetches_only_when_writable(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`plan_awaiting_or_paused_phase1` fetches origin on writable store, not read-only queries."""
+    from unittest.mock import patch
+
+    from forgecruise.models import PullRequestState
+    from forgecruise.workspace import MergeTreeProbeResult
+
+    _create_branch(temp_repo, "feat/remote-stale")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-stale-probe",
+        title="Fetch origin when planning conflict on awaiting PR",
+        target_branch="feat/remote-stale",
+        allowed_paths=["app/service.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    head_sha = subprocess.check_output(
+        ["/usr/bin/git", "rev-parse", "HEAD"], cwd=temp_repo, text=True
+    ).strip()
+    branch = f"fc/{spec.id}-{spec.slug}"
+    pr = PullRequestInfo(
+        number=42,
+        url="https://example.invalid/pr/42",
+        branch_name=branch,
+        target_branch="feat/remote-stale",
+        head_sha=head_sha,
+        state=PullRequestState.OPEN,
+        approved=False,
+        checks_status=CheckStatus.PASSED,
+        mergeable=False,
+    )
+    run = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/remote-stale",
+            pr_number=pr.number,
+            head_sha=head_sha,
+            base_sha=head_sha,
+        )
+    )
+
+    fetch_flags: list[bool] = []
+
+    def _fake_probe(
+        _rt: Any, *, target_branch: str, head_sha: str, fetch: bool = False
+    ) -> MergeTreeProbeResult:
+        fetch_flags.append(fetch)
+        return MergeTreeProbeResult(
+            status="conflict",
+            target_sha="a" * 40,
+            head_sha=head_sha,
+            conflict_files=("app/service.py",),
+        )
+
+    with (
+        patch.object(engine.runtime.host, "get_pull_request", return_value=pr),
+        patch.object(engine.runtime, "resolve_live_pr_head_sha", return_value=head_sha),
+        patch("forgecruise.engine._planner_rules.probe_pinned_conflict", side_effect=_fake_probe),
+    ):
+        # Writable runtime store -> fetch=True
+        plans, _deferred = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert len(plans) == 1
+        assert plans[0].action == "converge"
+        assert fetch_flags == [True]
+
+        # Read-only runtime store -> fetch=False (side-effect-free inspection)
+        fetch_flags.clear()
+        orig_ro = runtime_store.read_only
+        runtime_store.read_only = True
+        try:
+            ro_items = engine.inspect_pending_work(spec_id=spec.id)
+        finally:
+            runtime_store.read_only = orig_ro
+        assert len(ro_items) == 1
+        assert ro_items[0]["action"] == "converge"
+        assert fetch_flags == [False]
+    assert run.id is not None

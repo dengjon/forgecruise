@@ -424,7 +424,10 @@ def plan_awaiting_or_paused_phase1(
             )
             if len(prior_attempts) < runtime.config.max_conflict_resolve_rounds:
                 probe = probe_pinned_conflict(
-                    runtime, target_branch=spec.target_branch, head_sha=latest.head_sha
+                    runtime,
+                    target_branch=spec.target_branch,
+                    head_sha=latest.head_sha,
+                    fetch=not runtime.store.read_only,
                 )
                 if probe.status == "conflict":
                     msg = (

@@ -402,15 +402,15 @@ def finalize_passed_convergence(
     )
     if adv_status == "paused":
         return False, run
+    fp = runtime.verification_fingerprint(
+        spec, outcome.head_sha, cfg.stage, council_plan=council_plan
+    )
+    runtime.store.record_verification(run.id, fp)
     pr_info = outcome.pr
     pr_head_synced = not cfg.check_remote_ci or (
         pr_info is not None and (not pr_info.head_sha or pr_info.head_sha == outcome.head_sha)
     )
     if pr_head_synced:
-        fp = runtime.verification_fingerprint(
-            spec, outcome.head_sha, cfg.stage, council_plan=council_plan
-        )
-        runtime.store.record_verification(run.id, fp)
         refresh_pr_body_after_convergence(runtime, spec, outcome, changed_files, cfg, coding_notes)
     return True, run
 
@@ -1073,6 +1073,11 @@ def commit_and_check_stagnation(
         skip_next_commit=skip_next_commit,
         cfg=cfg,
     )
+    if skip_next_commit:
+        tree_oid = runtime.sandbox.get_tree_oid(worktree_path, "HEAD")
+        seen_tree_oids[tree_oid] = round_num
+        runtime.store.record_reviewed_tree_oid(run.id, tree_oid, round_num)
+        return head_sha, None, tree_oid
     paused_tree, tree_oid = check_tree_oid_stagnation(
         runtime,
         spec=spec,

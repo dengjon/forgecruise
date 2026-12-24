@@ -14,6 +14,7 @@ from forgecruise.engine._merge_trial import (
     MergeConflictInfo,
     evaluate_branch_freshness_in_lock,
     format_trial_merge_pause_reason,
+    is_pr_checks_and_approval_ready,
 )
 from forgecruise.engine._pr_guard import (
     pre_merge_error,
@@ -167,7 +168,9 @@ class MergeQueue:
         head_sha_lagging = bool(
             live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
         )
-        if head_sha_lagging or not self.runtime.is_pr_ready_to_merge(spec.target_branch, live_pr):
+        if head_sha_lagging or not is_pr_checks_and_approval_ready(
+            self.runtime, spec.target_branch, live_pr
+        ):
             if run.phase.is_transient:
                 reason = (
                     f"Waiting for host PR #{live_pr.number} head_sha to catch up "
@@ -229,6 +232,8 @@ class MergeQueue:
             if fresh.already_merged_pr is not None:
                 updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            if fresh.in_lock_pr_error is not None:
+                return pause(fresh.in_lock_pr_error)
             cur_target_sha = fresh.cur_target_sha
             drift_conflict_err = fresh.conflict_err
             drift_conflict_info = fresh.conflict_info
@@ -236,11 +241,15 @@ class MergeQueue:
             drift_transient = fresh.verify_transient
 
             if drift_conflict_err is None and drift_conflict_info is None and drift_failure is None:
-                final_pr = self.runtime.safe_get_pull_request(
-                    branch_name=run.branch_name,
-                    pr_number=live_pr.number,
-                    spec_id=spec.id,
-                    run_id=run.id,
+                final_pr = (
+                    self.runtime.safe_get_pull_request(
+                        branch_name=run.branch_name,
+                        pr_number=live_pr.number,
+                        spec_id=spec.id,
+                        run_id=run.id,
+                    )
+                    if fresh.trial_verify_ran
+                    else fresh.in_lock_pr
                 )
                 if (
                     final_pr is not None

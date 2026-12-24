@@ -11,17 +11,31 @@ from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import ProjectConfig
+from forgecruise.council import (
+    CouncilExecutionResult,
+    CouncilIncompleteError,
+    compute_engine_council_verdict,
+    format_engine_council_comment,
+)
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
-from forgecruise.engine._review_ops import CoverageWarningTracker, execute_review_step_for_cfg
+from forgecruise.engine._review_ops import (
+    CoverageWarningTracker,
+    _format_tier1_warning_note,
+    execute_review_step_for_cfg,
+    persist_annotated_findings,
+    run_convergent_review,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
+    FinalAuditStatus,
     HandoffStage,
     Lesson,
     PullRequestInfo,
+    ReviewCompletionStatus,
     ReviewFinding,
     RunPhase,
     RunRecord,
@@ -31,6 +45,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import parse_iso_utc, redact_text
+from forgecruise.review import build_issue_ledger, normalize_finding_fingerprint
 from forgecruise.workspace import (
     ActiveConflictMerge,
     MergeTreeProbeResult,
@@ -160,6 +175,19 @@ def replay_conflict_attempts(
     ]
 
 
+def has_committed_conflict_resolution(
+    runtime: EngineRuntime,
+    *,
+    spec_id: str,
+    branch_name: str,
+) -> bool:
+    """Return True if a conflict-resolution merge commit exists in the active retry lineage."""
+    return any(
+        item.status == "committed"
+        for item in replay_conflict_attempts(runtime, spec_id=spec_id, branch_name=branch_name)
+    )
+
+
 def check_conflict_attempt_budget(
     runtime: EngineRuntime,
     *,
@@ -237,11 +265,11 @@ def probe_pinned_conflict(
     fetch: bool = False,
 ) -> MergeTreeProbeResult:
     """Pin authoritative `(T, H)` and run hook-disabled NUL `git merge-tree` probe."""
-    if fetch and (not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin()):
-        runtime.fetch_target_origin()
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.sync_local_target_branch_from_origin(target_branch)
     try:
+        if fetch and (not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin()):
+            runtime.fetch_target_origin()
+            if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+                runtime.sync_local_target_branch_from_origin(target_branch)
         target_sha = runtime.resolve_target_branch_sha(target_branch)
     except WorkspaceError as exc:
         return MergeTreeProbeResult(
@@ -815,6 +843,188 @@ def dispatch_convergence_review(
     )
 
 
+def _execute_review_pass_without_final_audit(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    last_diff: str,
+    changed_files: list[str],
+    round_num: int,
+    cfg: Any,
+    prev_head_sha: str | None,
+    frozen_ledger: list[ReviewFinding],
+    current_pr: PullRequestInfo | None,
+    stop_event: threading.Event | None,
+    council_plan: Any,
+    coverage_warnings: CoverageWarningTracker,
+) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
+    """Run Pass 1 of a two-pass conflict re-entry review without claiming `FINAL_BLOCKER_AUDIT`.
+
+    Records Tier-1 truncation into durable audit state so Pass 2 (`execute_review_step_for_cfg`)
+    claims and executes the one-time `FINAL_BLOCKER_AUDIT` only after BOTH passes are clean.
+    """
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+        msg = (
+            "Ambiguous final blocker audit state: claim is already RUNNING for this run "
+            "(likely interrupted mid-dispatch); refusing to re-dispatch or auto-pass."
+            if audit_state.final_audit_status == FinalAuditStatus.RUNNING
+            else "Final blocker audit previously ended INCOMPLETE for this run; "
+            "refusing to auto-pass."
+        )
+        return (
+            "paused",
+            runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage),
+            [],
+            False,
+        )
+
+    run = runtime.set_run_phase(run, RunPhase.IN_REVIEW)
+    runtime.safe_report_worktree_status(
+        worktree_path, status="in_review", comment=f"{cfg.review_label} round {round_num}."
+    )
+    rev_step = runtime.record_step(
+        run.id,
+        round_num,
+        StepKind.REVIEW,
+        StepStatus.RUNNING,
+        f"Dispatching Independent Reviewer (round {round_num})",
+        finished=False,
+    )
+    council_results: list[CouncilExecutionResult] = []
+    try:
+        rev_res = run_convergent_review(
+            runtime,
+            run_id=run.id,
+            spec=eval_spec,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=round_num,
+            diff_text=last_diff,
+            changed_files=changed_files,
+            stage=cfg.stage,
+            prev_head_sha=prev_head_sha,
+            prior_findings=frozen_ledger,
+            runner=cfg.review_runner,
+            stop_event=stop_event,
+            council_plan=council_plan,
+            on_council_completed=council_results.append,
+        )
+    except Exception as exc:
+        safe_err = redact_text(str(exc)) or type(exc).__name__
+        if (
+            isinstance(exc, CouncilIncompleteError)
+            and exc.execution_result is not None
+            and cfg.post_review_comments
+            and current_pr is not None
+        ):
+            runtime.safe_post_comment(
+                pr_number=current_pr.number,
+                body=format_engine_council_comment(
+                    exc.execution_result,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                ),
+                spec_id=spec.id,
+                run_id=run.id,
+            )
+        runtime.finish_step(rev_step, StepStatus.FAILED, f"Independent review failed: {safe_err}")
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            f"Independent review failed: {safe_err}",
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=safe_err,
+        )
+        return "paused", paused, [], False
+
+    if rev_res.tier1_truncated_bytes > 0:
+        runtime.store.record_tier1_truncation(
+            run.id,
+            truncated_files=rev_res.truncated_files,
+            omitted_intervals=rev_res.omitted_tier1_intervals,
+        )
+        warning_note = _format_tier1_warning_note(
+            rev_res, round_num=round_num, review_label=cfg.review_label
+        )
+        coverage_warnings.record(
+            warning_note, posted_now=bool(cfg.post_review_comments and current_pr is not None)
+        )
+
+    persisted = persist_annotated_findings(
+        runtime, run.id, round_num, list(rev_res.findings), stage=cfg.stage
+    )
+    blocking = build_issue_ledger(persisted)
+    is_complete = rev_res.completion_status == ReviewCompletionStatus.COMPLETE
+    review_passed = is_complete and len(blocking) == 0
+
+    if cfg.post_review_comments and current_pr is not None:
+        if council_results:
+            comment_body = format_engine_council_comment(
+                council_results[-1],
+                head_sha=head_sha,
+                round_num=round_num,
+                findings=persisted,
+                verdict=compute_engine_council_verdict(complete=is_complete, findings=persisted),
+            )
+        else:
+            comment_body = f"[Round {round_num} {cfg.review_label}] {rev_res.summary}"
+        runtime.safe_post_comment(
+            pr_number=current_pr.number,
+            body=comment_body,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
+    runtime.finish_step(
+        rev_step,
+        StepStatus.PASSED if review_passed else StepStatus.FAILED,
+        rev_res.summary,
+        duration_ms=rev_res.duration_ms,
+        output_excerpt=_excerpt(rev_res.output_log),
+        lessons_injected=[],
+    )
+    run = runtime.store.update_run(
+        run.model_copy(update={"review_ms": run.review_ms + rev_res.duration_ms})
+    )
+    if not is_complete:
+        diagnostic = (
+            rev_res.incomplete_reason
+            or rev_res.summary
+            or f"Independent review returned {rev_res.completion_status.value}."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            diagnostic,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=_excerpt(rev_res.output_log or diagnostic),
+        )
+        return "paused", paused, blocking, False
+
+    prior_ledger_ids = {f.id for f in frozen_ledger} | {
+        f.origin_finding_id for f in frozen_ledger if f.origin_finding_id
+    }
+    prior_ledger_fps = {normalize_finding_fingerprint(f) for f in frozen_ledger}
+    still_open_from_ledger = any(
+        (f.origin_finding_id in prior_ledger_ids)
+        or (normalize_finding_fingerprint(f) in prior_ledger_fps)
+        for f in blocking
+    )
+    prior_ledger_closed = bool(
+        round_num >= 1
+        and frozen_ledger
+        and rev_res.ledger_resolutions
+        and not still_open_from_ledger
+    )
+    return ("passed" if review_passed else "failed"), run, blocking, prior_ledger_closed
+
+
 def execute_conflict_reentry_review(
     runtime: EngineRuntime,
     *,
@@ -839,8 +1049,8 @@ def execute_conflict_reentry_review(
 
     - Never treats an unreviewed `old H` as a reviewed baseline (`prev_reviewed_head_sha=None`).
     - When `prev_reviewed_head_sha` is set: covers BOTH full `T -> candidate` AND delta
-      `old H -> candidate` while preserving open `frozen_ledger` items and one-time
-      `FINAL_BLOCKER_AUDIT`.
+      `old H -> candidate` while preserving open `frozen_ledger` items and deferring one-time
+      `FINAL_BLOCKER_AUDIT` to Pass 2 so Pass 1 never prematurely consumes it before Pass 2 runs.
     """
     if prev_reviewed_head_sha is None:
         return execute_review_step_for_cfg(
@@ -865,7 +1075,7 @@ def execute_conflict_reentry_review(
 
     delta_round = max(1, round_num)
     if frozen_ledger:
-        d_status, run, d_blocking, d_prior_closed = execute_review_step_for_cfg(
+        d_status, run, d_blocking, d_prior_closed = _execute_review_pass_without_final_audit(
             runtime,
             spec=spec,
             eval_spec=eval_spec,
@@ -907,7 +1117,7 @@ def execute_conflict_reentry_review(
         )
         return f_status, run, f_blocking, d_prior_closed
 
-    f_status, run, f_blocking, _ = execute_review_step_for_cfg(
+    f_status, run, f_blocking, _ = _execute_review_pass_without_final_audit(
         runtime,
         spec=spec,
         eval_spec=eval_spec,

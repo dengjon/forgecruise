@@ -6,7 +6,10 @@ import threading
 from pathlib import Path
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
-from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
+    resolve_merge_conflict,
+)
 from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
@@ -38,11 +41,14 @@ def land_or_gate_with_drift_autofix(
     active_lessons: list[Lesson],
     immutability_guard: SpecImmutabilityGuard,
     stop_event: threading.Event | None,
+    no_force_push: bool = False,
 ) -> RunRecord:
     """Enforce Gate #4 or land via `MergeQueue.land()`, running bounded drift Auto-Fix if needed."""
     last_drift_fp: str | None = None
     current_pr = pr
-    no_force_push = False
+    no_force_push = no_force_push or has_committed_conflict_resolution(
+        runtime, spec_id=spec.id, branch_name=run.branch_name
+    )
     while True:
         if identity_error := validate_pr_branch_identity(spec, run.branch_name, current_pr):
             return runtime.pause_cb(spec, run, identity_error, handoff_stage=HandoffStage.CONVERGE)
@@ -279,6 +285,8 @@ def land_or_gate_with_drift_autofix(
             return re_out.run
         if re_out.external_merge_pr is not None:
             return merge_queue.record_external_merge(spec, re_out.run, re_out.external_merge_pr)
+        if not re_out.force_push:
+            no_force_push = True
         assert re_out.pr is not None
         run, current_pr, base_sha, round_num = (
             re_out.run,
