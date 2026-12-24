@@ -7,7 +7,11 @@ import threading
 from forgecruise.engine._coding import CodingExecutor
 from forgecruise.engine._converge_stage import run_converge_stage
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
-from forgecruise.engine._helpers import _excerpt
+from forgecruise.engine._helpers import (
+    _excerpt,
+    build_pr_report_context,
+    collect_run_pr_evidence,
+)
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
@@ -80,6 +84,43 @@ def run_dispatch_stage(
 
     run = out.run
     head_sha = out.head_sha
+    (
+        review_rounds,
+        review_summary,
+        _blocking_count,
+        non_blocking_count,
+        verify_duration_ms,
+        verify_summary,
+    ) = collect_run_pr_evidence(runtime.store, run.id)
+    dispatch_pr_ctx = build_pr_report_context(
+        runtime.config,
+        spec,
+        run=run,
+        stage="dispatch",
+        branch_name=run.branch_name,
+        base_sha=out.base_sha,
+        head_sha=head_sha,
+        changed_files=run.changed_files,
+        diff_text=out.diff_text,
+        path_boundary_passed=True,
+        path_boundary_summary=f"Path boundary check clean ({len(run.changed_files)} file(s))",
+        review_status="passed",
+        review_summary=review_summary,
+        review_rounds=review_rounds,
+        review_blocking_count=0,
+        review_non_blocking_count=non_blocking_count,
+        review_label="Dispatch Independent Review",
+        verify_cmd=d_cmd,
+        verify_status="local_passed",
+        verify_exit_code=0,
+        verify_duration_ms=(
+            verify_duration_ms if verify_duration_ms is not None else run.verify_ms
+        ),
+        verify_summary=verify_summary or f"Local verification passed ({d_cmd})",
+        remote_ci_status="pending",
+        coding_notes=coding_executor.get_coding_notes(run.id),
+        dispatch_rounds=out.round_num,
+    )
     try:
         envelope, pr_info = open_pr_and_build_handoff(
             runtime,
@@ -98,6 +139,7 @@ def run_dispatch_stage(
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
             verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
             publish_state=False,
+            pr_context=dispatch_pr_ctx,
         )
     except Exception as exc:
         runtime.record_step(

@@ -204,3 +204,27 @@ def test_github_ci_workflow_yaml_is_valid() -> None:
     assert isinstance(on_triggers, dict)
     assert {"push", "pull_request", "workflow_dispatch"} <= set(on_triggers.keys())
     assert "verify" in parsed.get("jobs", {})
+
+
+def test_pr_template_and_description_workflow_are_valid() -> None:
+    from forgecruise.scaffold import render_pr_template
+
+    template_file = REPO_ROOT / ".github" / "pull_request_template.md"
+    assert template_file.is_file(), "Missing .github/pull_request_template.md"
+    assert template_file.read_text(encoding="utf-8") == render_pr_template()
+
+    wf_file = REPO_ROOT / ".github" / "workflows" / "pr-description.yml"
+    assert wf_file.is_file(), "Missing .github/workflows/pr-description.yml"
+    parsed = yaml.safe_load(wf_file.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    on_triggers = parsed.get("on") or parsed.get(True)
+    assert isinstance(on_triggers, dict)
+    pr_trigger = on_triggers.get("pull_request")
+    assert isinstance(pr_trigger, dict)
+    assert set(pr_trigger.get("types", [])) == {"opened", "edited", "reopened"}
+    assert parsed.get("permissions") == {"contents": "read"}
+    jobs = parsed.get("jobs", {})
+    assert isinstance(jobs, dict) and jobs
+    raw_yaml = wf_file.read_text(encoding="utf-8")
+    assert "forgecruise/pr_report.py --check" in raw_yaml
+    assert "pip install" not in raw_yaml

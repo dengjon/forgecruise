@@ -36,6 +36,7 @@ from forgecruise.config import (
     HostKind,
     PrCreationMode,
     ProjectConfig,
+    PrReportConfig,
     ReviewPolicyConfig,
     RunnerKind,
     SpecIdStrategy,
@@ -2084,3 +2085,97 @@ def test_concurrency_config_defaults_bounds_and_layered_override_precedence(
     assert ctx_with_local.config.path_overlap_policy == PathOverlapPolicy.DEFER
     assert ctx_with_local.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
     assert ctx_with_local.config.shutdown_grace_sec == 15
+
+
+def test_pr_report_config_defaults_layered_overrides_null_reset_and_validation(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    defaults = ProjectConfig()
+    assert defaults.pr_report == PrReportConfig()
+    assert defaults.pr_report.format == "structured"
+    assert defaults.pr_report.include_diff_summary is True
+    assert defaults.pr_report.max_changed_files_listed == 30
+    assert defaults.pr_report.max_body_bytes == 48 * 1024
+    assert defaults.pr_report.refresh_after_convergence is True
+    assert defaults.pr_report.enable_coding_notes is True
+
+    # Unknown keys and out-of-range values fail closed
+    with pytest.raises(ValueError):
+        PrReportConfig.model_validate({"unknown_flag": True})
+    with pytest.raises(ValueError):
+        PrReportConfig.model_validate({"max_changed_files_listed": 2})
+    with pytest.raises(ValueError):
+        PrReportConfig.model_validate({"max_body_bytes": 1024})
+
+    # `pr_report: null` normalizes back to defaults
+    null_reset = ProjectConfig.model_validate({"pr_report": None})
+    assert null_reset.pr_report == PrReportConfig()
+
+    # Multi-project layered overrides: workspace -> project -> local global -> local project
+    ws_root = tmp_path / "ws-pr-report"
+    ws_cfg = WorkspaceConfig(
+        pr_report=PrReportConfig(
+            format="structured",
+            include_diff_summary=False,
+            max_changed_files_listed=40,
+            max_body_bytes=32 * 1024,
+            refresh_after_convergence=True,
+            enable_coding_notes=True,
+        )
+    )
+    assert ws_cfg.pr_report.max_changed_files_listed == 40
+    save_workspace_config(ws_root, ws_cfg)
+
+    proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "pr_report": {"include_diff_summary": True, "enable_coding_notes": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ctx_no_local = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+    assert ctx_no_local.config.pr_report.include_diff_summary is True
+    assert ctx_no_local.config.pr_report.max_changed_files_listed == 40
+    assert ctx_no_local.config.pr_report.max_body_bytes == 32 * 1024
+    assert ctx_no_local.config.pr_report.enable_coding_notes is False
+
+    # Local global + per-project overlay merges nested keys
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "pr_report": {"refresh_after_convergence": False},
+                "projects": {
+                    "svc": {"pr_report": {"format": "minimal", "max_changed_files_listed": 15}}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_local = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_local.config.pr_report.format == "minimal"
+    assert ctx_local.config.pr_report.include_diff_summary is True
+    assert ctx_local.config.pr_report.max_changed_files_listed == 15
+    assert ctx_local.config.pr_report.refresh_after_convergence is False
+    assert ctx_local.config.pr_report.enable_coding_notes is False
+
+    # Explicit `pr_report: null` in local project overlay resets cleanly to defaults
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"projects": {"svc": {"pr_report": None}}}),
+        encoding="utf-8",
+    )
+    ctx_reset = load_workspace_project_context(ws_root, "svc", env={})
+    assert ctx_reset.config.pr_report == PrReportConfig()
+
+    # Unknown nested key in local.yaml raises ConfigError
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump({"pr_report": {"bogus_key": 1}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="pr_report"):
+        load_workspace_project_context(ws_root, "svc", env={})

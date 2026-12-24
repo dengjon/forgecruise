@@ -101,6 +101,15 @@ ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（
 
 除 GitHub（`gh` + `github_app`）外，可在 `workspace.yaml` 或 `projects/<id>/config.yaml` 中设置 `host: gitlab` 或 `host: bitbucket` 并配置 `host_auth`（含 `provider`、`flavor: cloud | server`、`api_base_url`、`token_env`/`token_file` 与严格隔离的 `human_token_env`），在同一工作区内混合托管多平台仓库。
 
+### 结构化 PR 报告、CI 模板校验与两阶段刷新（`pr_report`）
+
+ForgeCruise 为人工贡献与自治 PR（含单 Spec PR 与 Promotion 汇总 PR）提供统一的 8 段式结构化报告，与 `.github/pull_request_template.md` 对齐：
+
+- **零依赖 CI 校验（`.github/workflows/pr-description.yml`）**：工作流仅通过 `sparse-checkout` 拉取纯标准库模块 `forgecruise/pr_report.py` 并运行 `python3 forgecruise/pr_report.py --check`（无需 `pip install`），拒绝缺失、空白或占位符（`N/A`、`None`、`TODO`、未写完的 `None, because` 等）的 `Problem & Why`、`Performance` 与 `Risk & Rollback` 章节，同时忽略代码块与 HTML 注释。
+- **控制面权威与诚实两阶段刷新**：审查前同步 PR 时如实展示真实 Diff 统计、路径守卫结果与 `Pending` 审查/验证状态；收敛通过（Review + Verify PASS）后，控制面在不重新推送、不重复触发 CI（`force_push=False`）的前提下刷新 PR 正文，写入最终通过的审查轮次、`verify_cmd` 退出码/耗时与远端 CI 状态（且绝不写入 `<!-- forgecruise:... -->` 元数据注释，单点真相仍为 `fc/state`）；若刷新发生瞬时宿主异常仅记录 `pr.body_refresh_failed` 事件，绝不阻断已通过的运行。
+- **可选编码叙事增强与审查者隔离**：编码阶段可在最终 stdout 末尾可选输出 fenced `forgecruise-pr-notes` JSON 块（严禁在 worktree 中创建报告文件），经密钥脱敏、HTML 剥离与长度裁剪后仅用于丰富叙事说明，绝不能伪造改动文件、验证退出码或审查结论，且永不传递给独立审查者。
+- **目标仓复用与分层配置**：运行 `forgecruise init --pr-template` 可在目标仓库无损生成 `.github/pull_request_template.md`（不覆盖已有模板）；支持在 `workspace.yaml`、`config.yaml` 或 `local.yaml` 中通过 `pr_report` 调整 `format`（`structured | minimal`）、`include_diff_summary`、`max_changed_files_listed`、`max_body_bytes`、`refresh_after_convergence` 与 `enable_coding_notes`。
+
 ### Orca ADE 集成与原子化 CLI 原语（可选扩展）
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：

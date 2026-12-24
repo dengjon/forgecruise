@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from forgecruise.engine._helpers import (
     _excerpt,
     _format_local_verify_failure,
     _format_verify_failure,
     _normalize_verify_failure_fingerprint,
+    build_pr_report_context,
     call_with_optional_stop_event,
+    collect_run_pr_evidence,
     render_pr_body,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -31,7 +34,63 @@ from forgecruise.models import (
     StepStatus,
     TimelineStep,
 )
+from forgecruise.pr_report import CodingPrNotes, PrReportContext
 from forgecruise.review import evaluate_convergence_progress
+
+if TYPE_CHECKING:
+    from forgecruise.engine.convergence import ConvergenceConfig
+
+PrBodyRenderer = Callable[[PrReportContext], str]
+
+
+def build_pre_review_pr_context(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    base_sha: str,
+    head_sha: str,
+    changed_files: list[str],
+    diff_text: str,
+    cfg: ConvergenceConfig,
+    coding_notes: CodingPrNotes | None = None,
+) -> PrReportContext:
+    """Build honest pre-review `PrReportContext` (`Pending` review/verify, real diff stats)."""
+    return build_pr_report_context(
+        runtime.config,
+        spec,
+        run=run,
+        stage=cfg.stage,
+        branch_name=run.branch_name,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        changed_files=changed_files,
+        diff_text=diff_text,
+        path_boundary_passed=True,
+        path_boundary_summary=f"Path boundary check clean ({len(changed_files)} file(s))",
+        review_status="skipped" if cfg.skip_review else "pending",
+        review_label=cfg.review_label,
+        verify_cmd=cfg.verify_cmd,
+        verify_status="pending",
+        verify_with_trial_merge=cfg.verify_with_trial_merge,
+        remote_ci_status="pending" if cfg.check_remote_ci else "not_applicable",
+        coding_notes=coding_notes,
+    )
+
+
+def _resolve_pr_body(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    pr_body: str | None,
+    pr_context: PrReportContext | None,
+    pr_body_renderer: PrBodyRenderer | None,
+) -> str:
+    if pr_body is not None:
+        return pr_body
+    if pr_body_renderer is not None and pr_context is not None:
+        return pr_body_renderer(pr_context)
+    return render_pr_body(spec, ctx=pr_context, config=runtime.config.pr_report)
 
 
 def sync_pr_for_round(
@@ -46,8 +105,16 @@ def sync_pr_for_round(
     pr_body: str | None,
     force_push: bool,
     handoff_stage: HandoffStage,
+    pr_context: PrReportContext | None = None,
+    pr_body_renderer: PrBodyRenderer | None = None,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
-    body = pr_body if pr_body is not None else render_pr_body(spec)
+    body = _resolve_pr_body(
+        runtime,
+        spec=spec,
+        pr_body=pr_body,
+        pr_context=pr_context,
+        pr_body_renderer=pr_body_renderer,
+    )
     try:
         pr = runtime.host.ensure_pull_request(
             spec=spec,
@@ -102,6 +169,153 @@ def sync_pr_for_round(
         msg = f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}."
         return False, pr, runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage)
     return True, pr, run
+
+
+def sync_or_update_pr_for_round(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    changed_files: list[str],
+    diff_text: str,
+    round_num: int,
+    current_pr: PullRequestInfo | None,
+    cfg: ConvergenceConfig,
+    coding_notes: CodingPrNotes | None = None,
+) -> tuple[bool, PullRequestInfo | None, RunRecord, PrReportContext]:
+    """Build pre-review PR context and synchronize PR or update run PR fields."""
+    pre_ctx = build_pre_review_pr_context(
+        runtime,
+        spec=spec,
+        run=run,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        changed_files=changed_files,
+        diff_text=diff_text,
+        cfg=cfg,
+        coding_notes=coding_notes,
+    )
+    if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
+        ok, synced_pr, run = sync_pr_for_round(
+            runtime,
+            spec=spec,
+            run=run,
+            worktree_path=worktree_path,
+            head_sha=head_sha,
+            diff_text=diff_text,
+            round_num=round_num,
+            pr_body=cfg.pr_body,
+            force_push=cfg.force_push,
+            handoff_stage=cfg.handoff_stage,
+            pr_context=pre_ctx,
+            pr_body_renderer=cfg.pr_body_renderer,
+        )
+        return ok, synced_pr, run, pre_ctx
+    if current_pr is not None and (
+        run.pr_number != current_pr.number
+        or run.pr_url != current_pr.url
+        or run.pr_approved != current_pr.approved
+    ):
+        run = runtime.store.update_run(
+            run.model_copy(
+                update={
+                    "pr_number": current_pr.number,
+                    "pr_url": current_pr.url,
+                    "pr_approved": current_pr.approved,
+                }
+            )
+        )
+    return True, current_pr, run, pre_ctx
+
+
+def refresh_pr_body_after_convergence(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    current_pr: PullRequestInfo | None,
+    base_sha: str,
+    head_sha: str,
+    changed_files: list[str],
+    diff_text: str,
+    cfg: ConvergenceConfig,
+    coding_notes: CodingPrNotes | None = None,
+) -> PullRequestInfo | None:
+    """Refresh the open PR body with final passed Review + Verify evidence without force-pushing."""
+    if (
+        not cfg.sync_pr
+        or not runtime.config.pr_report.refresh_after_convergence
+        or current_pr is None
+    ):
+        return current_pr
+    (
+        review_rounds,
+        review_summary,
+        _blocking_count,
+        non_blocking_count,
+        verify_duration_ms,
+        verify_summary,
+    ) = collect_run_pr_evidence(runtime.store, run.id)
+    final_ctx = build_pr_report_context(
+        runtime.config,
+        spec,
+        run=run,
+        stage=cfg.stage,
+        branch_name=run.branch_name,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        changed_files=changed_files,
+        diff_text=diff_text,
+        path_boundary_passed=True,
+        path_boundary_summary=f"Path boundary check clean ({len(changed_files)} file(s))",
+        review_status="skipped" if cfg.skip_review else "passed",
+        review_summary=review_summary,
+        review_rounds=review_rounds,
+        review_blocking_count=0,
+        review_non_blocking_count=non_blocking_count,
+        review_label=cfg.review_label,
+        verify_cmd=cfg.verify_cmd,
+        verify_status="passed",
+        verify_exit_code=0,
+        verify_duration_ms=(
+            verify_duration_ms if verify_duration_ms is not None else run.verify_ms
+        ),
+        verify_summary=verify_summary or f"Verification passed ({cfg.verify_cmd})",
+        verify_with_trial_merge=cfg.verify_with_trial_merge,
+        remote_ci_status=(
+            current_pr.checks_status.value if cfg.check_remote_ci else "not_applicable"
+        ),
+        remote_ci_summary=current_pr.checks_summary if cfg.check_remote_ci else "",
+        coding_notes=coding_notes,
+    )
+    body = _resolve_pr_body(
+        runtime,
+        spec=spec,
+        pr_body=cfg.pr_body,
+        pr_context=final_ctx,
+        pr_body_renderer=cfg.pr_body_renderer,
+    )
+    try:
+        return runtime.host.ensure_pull_request(
+            spec=spec,
+            branch_name=run.branch_name,
+            target_branch=spec.target_branch,
+            head_sha=head_sha,
+            body=body,
+            force_push=False,
+        )
+    except Exception as exc:
+        runtime.store.append_event(
+            "pr.body_refresh_failed",
+            f"Non-fatal error refreshing PR #{current_pr.number} body after convergence: {exc}",
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={"pr_number": current_pr.number, "error": str(exc)},
+        )
+        return current_pr
 
 
 def poll_pr_for_head_sha(
@@ -204,6 +418,8 @@ def execute_verify_and_ci(
     handoff_stage: HandoffStage,
     ci_poll_attempts: int,
     ci_poll_sleep_sec: float,
+    pr_context: PrReportContext | None = None,
+    pr_body_renderer: PrBodyRenderer | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check."""
@@ -257,6 +473,8 @@ def execute_verify_and_ci(
             pr_body=pr_body,
             force_push=force_push,
             handoff_stage=handoff_stage,
+            pr_context=pr_context,
+            pr_body_renderer=pr_body_renderer,
         )
         if not pr_ok:
             if verify_step is not None:

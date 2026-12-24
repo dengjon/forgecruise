@@ -9,10 +9,12 @@ from typing import Any
 
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import (
+    PrBodyRenderer,
     check_review_autofix_gate,
     check_verify_autofix_gate,
     execute_verify_and_ci,
-    sync_pr_for_round,
+    refresh_pr_body_after_convergence,
+    sync_or_update_pr_for_round,
 )
 from forgecruise.engine._review_ops import execute_review_step, run_convergent_review
 from forgecruise.engine._runtime import EngineRuntime
@@ -60,6 +62,7 @@ class ConvergenceConfig:
     skip_initial_local_checks: bool = False
     post_review_comments: bool = True
     pr_body: str | None = None
+    pr_body_renderer: PrBodyRenderer | None = None
     review_label: str = "Independent Review"
     commit_scope: str = "converge"
     ci_poll_attempts: int = 3
@@ -187,35 +190,22 @@ class ConvergenceLoop:
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
 
             # 3. PR sync when enabled pre-review
-            if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
-                pr_ok, current_pr, run = sync_pr_for_round(
-                    self.runtime,
-                    spec=spec,
-                    run=run,
-                    worktree_path=worktree_path,
-                    head_sha=head_sha,
-                    diff_text=last_diff,
-                    round_num=round_num,
-                    pr_body=cfg.pr_body,
-                    force_push=cfg.force_push,
-                    handoff_stage=cfg.handoff_stage,
-                )
-                if not pr_ok:
-                    return _fail(run)
-            elif current_pr is not None and (
-                run.pr_number != current_pr.number
-                or run.pr_url != current_pr.url
-                or run.pr_approved != current_pr.approved
-            ):
-                run = self.runtime.store.update_run(
-                    run.model_copy(
-                        update={
-                            "pr_number": current_pr.number,
-                            "pr_url": current_pr.url,
-                            "pr_approved": current_pr.approved,
-                        }
-                    )
-                )
+            pr_ok, current_pr, run, pre_review_ctx = sync_or_update_pr_for_round(
+                self.runtime,
+                spec=spec,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                changed_files=boundary.changed_files,
+                diff_text=last_diff,
+                round_num=round_num,
+                current_pr=current_pr,
+                cfg=cfg,
+                coding_notes=self.coding_executor.get_coding_notes(run.id),
+            )
+            if not pr_ok:
+                return _fail(run)
             first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review
@@ -304,6 +294,8 @@ class ConvergenceLoop:
                 handoff_stage=cfg.handoff_stage,
                 ci_poll_attempts=cfg.ci_poll_attempts,
                 ci_poll_sleep_sec=cfg.ci_poll_sleep_sec,
+                pr_context=pre_review_ctx,
+                pr_body_renderer=cfg.pr_body_renderer,
                 stop_event=stop_event,
             )
             current_pr = refreshed_pr
@@ -323,6 +315,18 @@ class ConvergenceLoop:
             if v_status == "passed":
                 self.runtime.store.record_verification(
                     run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
+                )
+                refreshed_pr = refresh_pr_body_after_convergence(
+                    self.runtime,
+                    spec=spec,
+                    run=run,
+                    current_pr=refreshed_pr,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    changed_files=boundary.changed_files,
+                    diff_text=last_diff,
+                    cfg=cfg,
+                    coding_notes=self.coding_executor.get_coding_notes(run.id),
                 )
                 return ConvergenceOutcome(
                     run,

@@ -55,7 +55,7 @@ DEFAULT_USER_WORKSPACE_FILE = "~/.config/forgecruise/workspace"
 PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
-    {"orca", "host_auth", "github_app", "review_policy"}
+    {"orca", "host_auth", "github_app", "review_policy", "pr_report"}
 )
 
 _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
@@ -271,6 +271,19 @@ def _validate_layer_constraints(data: Mapping[str, Any], *, source: str) -> None
     orca = data.get("orca")
     if isinstance(orca, Mapping):
         _reject_legacy_orca_review_keys(orca, source=f"{source} (orca)")
+
+
+class PrReportConfig(BaseModel):
+    """Control-plane policy governing autonomous Pull Request report rendering."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["structured", "minimal"] = Field(default="structured")
+    include_diff_summary: bool = Field(default=True)
+    max_changed_files_listed: int = Field(default=30, ge=5, le=200)
+    max_body_bytes: int = Field(default=48 * 1024, ge=4 * 1024, le=60 * 1024)
+    refresh_after_convergence: bool = Field(default=True)
+    enable_coding_notes: bool = Field(default=True)
 
 
 class ReviewPolicyConfig(BaseModel):
@@ -726,6 +739,7 @@ class ProjectConfig(BaseModel):
     promotion_autofix: bool = Field(default=True)
     require_checks_on_unprotected: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
+    pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -736,6 +750,8 @@ class ProjectConfig(BaseModel):
         copied = dict(data)
         if "review_policy" in copied and copied["review_policy"] is None:
             copied.pop("review_policy")
+        if "pr_report" in copied and copied["pr_report"] is None:
+            copied.pop("pr_report")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
@@ -1023,6 +1039,10 @@ class WorkspaceConfig(BaseModel):
     def owner_filter(self) -> str | None:
         return self.defaults.owner_filter
 
+    @property
+    def pr_report(self) -> PrReportConfig:
+        return self.defaults.pr_report
+
     def __getattr__(self, name: str) -> Any:
         if name in _WORKSPACE_DEFAULT_FIELDS:
             return getattr(self.defaults, name)
@@ -1087,6 +1107,19 @@ def _validate_overlay_mapping(
                 ReviewPolicyConfig.model_validate(non_null)
             except ValidationError as exc:
                 raise ConfigError(f"Invalid `review_policy` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        elif key == "pr_report":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(PrReportConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(
+                    f"Unknown key(s) in {source} (pr_report): {', '.join(sub_unknown)}"
+                )
+            non_null = {k: v for k, v in val.items() if v is not None}
+            try:
+                PrReportConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `pr_report` override in {source}: {exc}") from exc
             cleaned[key] = dict(val)
         elif key == "host_auth":
             assert isinstance(val, Mapping)

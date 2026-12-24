@@ -2986,3 +2986,39 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     daemon_payload = json.loads(daemon_res.stdout)
     assert daemon_payload["ok"] is False
     assert "[REDACTED]" in daemon_payload["errors"]["alpha"]
+
+
+def test_cli_init_pr_template_opt_in_and_non_destructive(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    from forgecruise.scaffold import render_pr_template
+
+    # 1. Default `forgecruise init` does NOT create .github/pull_request_template.md
+    default_repo = git_repo_factory(tmp_path / "default-init")
+    res_default = cli_runner.invoke(app, ["init", "--path", str(default_repo), "--json"])
+    assert res_default.exit_code == 0
+    default_payload = json.loads(res_default.stdout)
+    assert "pr_template_path" not in default_payload
+    assert not (default_repo / ".github" / "pull_request_template.md").exists()
+
+    # 2. `forgecruise init --pr-template` creates the canonical template
+    tpl_repo = git_repo_factory(tmp_path / "tpl-init")
+    res_create = cli_runner.invoke(
+        app, ["init", "--path", str(tpl_repo), "--pr-template", "--json"]
+    )
+    assert res_create.exit_code == 0
+    create_payload = json.loads(res_create.stdout)
+    tpl_path = tpl_repo / ".github" / "pull_request_template.md"
+    assert create_payload["pr_template_created"] is True
+    assert create_payload["pr_template_path"] == str(tpl_path)
+    assert tpl_path.is_file()
+    assert tpl_path.read_text(encoding="utf-8") == render_pr_template()
+
+    # 3. Re-running with `--pr-template` NEVER overwrites an existing customized template
+    custom_content = "## Custom PR Template\n\nKeep me intact.\n"
+    tpl_path.write_text(custom_content, encoding="utf-8")
+    res_keep = cli_runner.invoke(app, ["init", "--path", str(tpl_repo), "--pr-template", "--json"])
+    assert res_keep.exit_code == 0
+    keep_payload = json.loads(res_keep.stdout)
+    assert keep_payload["pr_template_created"] is False
+    assert tpl_path.read_text(encoding="utf-8") == custom_content

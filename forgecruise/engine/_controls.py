@@ -13,6 +13,7 @@ from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
     _matches_owner,
     _normalize_worker_role,
+    build_pr_report_context,
 )
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
@@ -120,11 +121,34 @@ def run_handoff_worktree(
         raise PathBoundaryViolationError(boundary)
     msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
     head = runtime.sandbox.commit_all(worktree_path, msg)
+    resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
+    diff_text = runtime.sandbox.get_diff(worktree_path, base)
+    handoff_pr_ctx = build_pr_report_context(
+        runtime.config,
+        spec,
+        stage="handoff",
+        branch_name=resolved_branch,
+        base_sha=base,
+        head_sha=head,
+        changed_files=boundary.changed_files,
+        diff_text=diff_text,
+        path_boundary_passed=True,
+        path_boundary_summary=(
+            f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
+        ),
+        review_status="passed" if reviewed_head_sha else "pending",
+        review_label="Dispatch Independent Review",
+        verify_cmd=runtime.resolve_verify_cmd(spec, stage="dispatch"),
+        verify_status="local_passed" if verify_profile else "pending",
+        verify_exit_code=0 if verify_profile else None,
+        remote_ci_status="pending",
+        dispatch_rounds=dispatch_rounds,
+    )
     env, _pr = open_pr_and_build_handoff(
         runtime,
         spec=spec,
         worktree_path=worktree_path,
-        branch_name=branch_name or f"fc/{spec.id}-{spec.slug}",
+        branch_name=resolved_branch,
         head_sha=head,
         coding_ms=coding_ms,
         local_review_ms=local_review_ms,
@@ -137,6 +161,7 @@ def run_handoff_worktree(
         review_profile=review_profile,
         verify_profile=verify_profile,
         publish_state=True,
+        pr_context=handoff_pr_ctx,
     )
     return env
 

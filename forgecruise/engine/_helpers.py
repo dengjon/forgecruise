@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from forgecruise.config import ProjectConfig, RunnerKind, WorkerRole
+from forgecruise.config import ProjectConfig, PrReportConfig, RunnerKind, WorkerRole
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
@@ -25,11 +25,20 @@ from forgecruise.models import (
     PathBoundaryCheck,
     PullRequestInfo,
     ReasoningEffort,
+    RunPhase,
     RunRecord,
     SpecContract,
+    StepKind,
+    StepStatus,
     compute_spec_sha,
 )
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox, WorktreeObserver
+from forgecruise.pr_report import (
+    CodingPrNotes,
+    PromotionMemberRow,
+    PrReportContext,
+    render_structured_pr_body,
+)
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
@@ -141,11 +150,138 @@ def _matches_owner(spec: SpecContract, owner_filter: str | None) -> bool:
     return spec.owner.strip().lower() == owner_filter.strip().lower()
 
 
-def render_pr_body(spec: SpecContract) -> str:
+def render_pr_body(
+    spec: SpecContract,
+    *,
+    ctx: PrReportContext | None = None,
+    config: PrReportConfig | None = None,
+) -> str:
     """Render clean Pull Request markdown body (`fc/state` carries cross-host state)."""
+    return render_structured_pr_body(spec, ctx=ctx, config=config)
+
+
+def build_promotion_member_rows(
+    store: RuntimeStore, merged_members: list[SpecContract]
+) -> list[PromotionMemberRow]:
+    """Build `PromotionMemberRow` rollup rows from SQLite runs for `merged_members`."""
+    rows: list[PromotionMemberRow] = []
+    for member in merged_members:
+        runs = store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
+        m_run = runs[0] if runs else store.get_latest_run_for_spec(member.id)
+        rows.append(
+            PromotionMemberRow(
+                spec_id=member.id,
+                title=member.title,
+                owner=member.owner,
+                pr_number=m_run.pr_number if m_run is not None else None,
+                merge_sha=m_run.merge_sha if m_run is not None else None,
+            )
+        )
+    return rows
+
+
+def collect_run_pr_evidence(
+    store: RuntimeStore,
+    run_id: str,
+) -> tuple[int, str, int, int, int | None, str]:
+    """Read deterministic review & verify outcomes for `run_id` from SQLite steps/findings."""
+    steps = store.list_steps(run_id)
+    review_steps = [
+        s
+        for s in steps
+        if s.kind == StepKind.REVIEW and s.status in {StepStatus.PASSED, StepStatus.FAILED}
+    ]
+    review_rounds = len(review_steps)
+    review_summary = review_steps[-1].summary if review_steps else ""
+
+    findings = store.list_findings(run_id)
+    blocking_count = 0
+    non_blocking_count = 0
+    if findings:
+        latest_round = max(f.round_num for f in findings)
+        latest_findings = [f for f in findings if f.round_num == latest_round]
+        blocking_count = sum(1 for f in latest_findings if f.severity.blocks_merge)
+        non_blocking_count = len(latest_findings) - blocking_count
+
+    verify_steps = [
+        s
+        for s in steps
+        if s.kind == StepKind.VERIFY and s.status in {StepStatus.PASSED, StepStatus.FAILED}
+    ]
+    verify_duration_ms = verify_steps[-1].duration_ms if verify_steps else None
+    verify_summary = verify_steps[-1].summary if verify_steps else ""
     return (
-        f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
-        f"Target branch: `{spec.target_branch}`\n"
+        review_rounds,
+        review_summary,
+        blocking_count,
+        non_blocking_count,
+        verify_duration_ms,
+        verify_summary,
+    )
+
+
+def build_pr_report_context(
+    config: ProjectConfig,
+    spec: SpecContract,
+    *,
+    run: RunRecord | None = None,
+    stage: str = "converge",
+    branch_name: str | None = None,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    changed_files: list[str] | tuple[str, ...] = (),
+    diff_text: str = "",
+    path_boundary_passed: bool | None = None,
+    path_boundary_summary: str = "",
+    review_status: str = "pending",
+    review_summary: str = "",
+    review_rounds: int = 0,
+    review_blocking_count: int = 0,
+    review_non_blocking_count: int = 0,
+    review_label: str = "Independent Review",
+    verify_cmd: str | None = None,
+    verify_status: str = "pending",
+    verify_exit_code: int | None = None,
+    verify_duration_ms: int | None = None,
+    verify_summary: str = "",
+    verify_with_trial_merge: bool = False,
+    remote_ci_status: str = "pending",
+    remote_ci_summary: str = "",
+    coding_notes: CodingPrNotes | None = None,
+    dispatch_rounds: int = 0,
+) -> PrReportContext:
+    """Build a control-plane `PrReportContext` grounded in config, Spec, Git, and store data."""
+    effective_notes = coding_notes if config.pr_report.enable_coding_notes else None
+    return PrReportContext(
+        run_id=run.id if run is not None else None,
+        stage=stage,
+        branch_name=branch_name or (run.branch_name if run is not None else None),
+        base_sha=base_sha or (run.base_sha if run is not None else None),
+        head_sha=head_sha or (run.head_sha if run is not None else None),
+        changed_files=tuple(changed_files),
+        diff_text=diff_text,
+        path_boundary_passed=path_boundary_passed,
+        path_boundary_summary=path_boundary_summary,
+        protected_paths=tuple(config.protected_paths),
+        review_status=review_status,
+        review_summary=review_summary,
+        review_rounds=review_rounds,
+        review_blocking_count=review_blocking_count,
+        review_non_blocking_count=review_non_blocking_count,
+        review_label=review_label,
+        verify_cmd=verify_cmd,
+        verify_status=verify_status,
+        verify_exit_code=verify_exit_code,
+        verify_duration_ms=verify_duration_ms,
+        verify_summary=verify_summary,
+        verify_with_trial_merge=verify_with_trial_merge,
+        remote_ci_status=remote_ci_status,
+        remote_ci_summary=remote_ci_summary,
+        target_is_protected=config.is_protected_branch(spec.target_branch),
+        merge_strategy=resolve_merge_strategy(config, spec).value,
+        coding_notes=effective_notes,
+        dispatch_rounds=dispatch_rounds,
+        base_sync_strategy=spec.base_sync_strategy.value if spec.is_promotion else None,
     )
 
 

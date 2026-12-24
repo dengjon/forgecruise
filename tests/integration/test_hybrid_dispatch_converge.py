@@ -1316,3 +1316,110 @@ def test_retry_spec_aborts_completed_dispatch_and_unblocks_redispatch(
         assert len(runs_a3) == 1
         assert runs_a3[0].id != runs_a2[0].id
         assert runs_a3[0].stage == RunStage.DISPATCH
+
+
+def test_dispatch_to_converge_structured_pr_report_honest_handoff_and_refresh(
+    tmp_path: Path,
+) -> None:
+    from forgecruise.pr_report import validate_pr_body
+
+    env = _init_hybrid_two_host_env(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        dispatch_verify_cmd="pytest -q",
+        converge_verify_cmd="pytest -q",
+    )
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={"worker_role": WorkerRole.DISPATCH, "host_id": "laptop-a"}
+    )
+    cfg_b = load_config(env["host_b_specs"]).model_copy(
+        update={"worker_role": WorkerRole.CONVERGE, "host_id": "server-b"}
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec_store_b = FilesystemSpecStore(
+        specs_root_path(env["host_b_specs"], cfg_b), repo_root=env["host_b_specs"]
+    )
+    spec = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="dispatch-converge-pr-report",
+        title="Verify honest Dispatch and Converge PR report refresh",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", f"feat(specs): add {spec.id}")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    recorded_bodies_a: list[str] = []
+    recorded_bodies_b: list[tuple[str, bool]] = []
+
+    class _HostA(LocalGitAdapter):
+        def ensure_pull_request(self, *, body: str, **kwargs):
+            recorded_bodies_a.append(body)
+            return super().ensure_pull_request(body=body, **kwargs)
+
+    class _HostB(LocalGitAdapter):
+        def ensure_pull_request(self, *, body: str, force_push: bool = True, **kwargs):
+            recorded_bodies_b.append((body, force_push))
+            return super().ensure_pull_request(body=body, force_push=force_push, **kwargs)
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+        RuntimeStore(runtime_db_path(env["host_b_specs"])) as store_b,
+    ):
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=MockRunner(
+                {spec.id: MockScenario(initial_files={"app/hybrid_pr.py": "X = 1\n"})}
+            ),
+            host=_HostA(env["host_a_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_a_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_a_specs"], specs_root=specs_root_path(env["host_a_specs"], cfg_a)
+            ),
+        )
+        engine_b = WorkflowEngine(
+            repo_root=env["host_b_target"],
+            config=cfg_b,
+            spec_store=spec_store_b,
+            store=store_b,
+            sandbox=GitWorktreeSandbox(env["host_b_target"], protected_paths=cfg_b.protected_paths),
+            runner=MockRunner(),
+            host=_HostB(env["host_b_target"], shared_pr_store),
+            handoff_channel=GitStateChannel(env["host_b_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_b_specs"], specs_root=specs_root_path(env["host_b_specs"], cfg_b)
+            ),
+        )
+
+        # Stage 1: Dispatch opens PR with honest local-passed / Converge-pending report
+        runs_a = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs_a) == 1
+        assert runs_a[0].phase == RunPhase.HANDED_OFF
+        assert len(recorded_bodies_a) == 1
+        dispatch_body = recorded_bodies_a[0]
+        assert validate_pr_body(dispatch_body).ok is True
+        assert "<!--" not in dispatch_body
+        assert "Dispatch local verification (`pytest -q`): **Passed**" in dispatch_body
+        assert "Converge full verification & remote CI: **Pending**" in dispatch_body
+
+        # Stage 2: Converge reviews, verifies, and refreshes PR body cleanly (force_push=False)
+        runs_b = engine_b.tick(worker_role=WorkerRole.CONVERGE)
+        assert len(runs_b) == 1
+        assert runs_b[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert len(recorded_bodies_b) == 1
+        converge_body, converge_force = recorded_bodies_b[0]
+        assert converge_force is False
+        assert validate_pr_body(converge_body).ok is True
+        assert "<!--" not in converge_body
+        assert "Independent Review: **Passed**" in converge_body
+        assert "Local verification (`pytest -q`): **Passed**" in converge_body
+        assert "Remote CI checks: **Passed**" in converge_body

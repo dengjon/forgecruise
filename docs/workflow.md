@@ -84,6 +84,14 @@ Describe the problem and intended engineering outcome concisely.
    - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles (unsandboxed host PoC execution is intentionally excluded so review never runs untrusted agent-authored code on the host).
 6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
 
+## Structured Pull Request Reports & CI Validation
+
+ForgeCruise renders structured, evidence-first Pull Request descriptions aligned with `.github/pull_request_template.md` across both single-Spec PRs and consolidated Promotion PRs (`### Included Specs (N)`):
+
+- **Control-Plane Authority & Honest Two-Phase Lifecycle**: Pre-review PR sync renders real Spec metadata, Git diff statistics, path-boundary results, and honest `Pending` status for Independent Review and verification (`verify_cmd` / remote CI). Right after convergence passes, the control plane refreshes the open PR body with final Review + Verify + CI evidence (`force_push=False`, without re-pushing or re-triggering CI). Transient refresh failures append a `pr.body_refresh_failed` event rather than pausing a passed run.
+- **Optional Coding Agent Narrative Enrichment (`forgecruise-pr-notes`)**: Coding runs may optionally conclude stdout with a fenced `forgecruise-pr-notes` JSON block (`eli5`, `problem_and_why`, `what_changed`, `performance`, `risk_notes`, `unverified`) without creating report files in the worktree. Notes are secret-scrubbed, HTML-stripped, and length-bounded, and enrich narrative prose only — diff stats, path boundaries, verification exit codes, review outcomes, and `0 Lessons injected` remain strictly control-plane authoritative. Independent Review never receives `CodingPrNotes` or rendered PR report text.
+- **Zero-Install CI Validator & Opt-In Scaffolding**: `.github/workflows/pr-description.yml` sparse-checkouts the stdlib-only `forgecruise/pr_report.py` module and runs `python3 forgecruise/pr_report.py --check` on `opened`, `edited`, and `reopened` PRs to reject missing, empty, or placeholder `Problem & Why`, `Performance` (including unfinished `None, because`), and `Risk & Rollback` sections. Target repositories can scaffold the canonical template non-destructively via `forgecruise init --pr-template` and tune rendering via `pr_report` config (or opt out with `pr_report.format: minimal`).
+
 ## Integrating with Orca & Interactive ADEs
 
 ForgeCruise supports two complementary ADE workflows while keeping the Python control plane as the sole source of truth:

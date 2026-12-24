@@ -1526,3 +1526,169 @@ def test_solo_mode_skips_duplicate_review_and_verify_when_profiles_match(
     detail2 = runtime_store.get_run_detail(runs2[0].id)
     assert detail2 is not None
     assert sum(1 for step in detail2.steps if step.kind == StepKind.VERIFY) == 2
+
+
+def test_structured_pr_report_two_phase_refresh_coding_notes_isolation_and_nonfatal_failure(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import PrReportConfig
+    from forgecruise.models import LessonStatus
+    from forgecruise.pr_report import validate_pr_body
+    from forgecruise.runners._protocol import build_review_prompt
+
+    _create_branch(temp_repo, "feat/pr-report-flow")
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    base_host = LocalGitAdapter(temp_repo, runtime_store)
+
+    recorded_bodies: list[tuple[str, bool]] = []
+    fail_second_call = {"enabled": False}
+
+    class _RecordingHost(LocalGitAdapter):
+        def ensure_pull_request(
+            self,
+            *,
+            spec,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+        ) -> PullRequestInfo:
+            recorded_bodies.append((body, force_push))
+            if fail_second_call["enabled"] and len(recorded_bodies) == 2:
+                raise RuntimeError("transient GitHub 502 during PR refresh")
+            return super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+            )
+
+    review_prompts_seen: list[str] = []
+
+    class _NotesRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            res = super().run_coding(request, lessons)
+            notes_block = (
+                "\n```forgecruise-pr-notes\n"
+                '{"eli5": "Adds greet helper refinement.", '
+                '"what_changed": ["Updated app/notes_feature.py"], '
+                '"performance": "None, because pure helper function with no extra calls.", '
+                '"unverified": ["Live external host"]}\n'
+                "```\n"
+            )
+            return res.model_copy(update={"output_log": res.output_log + notes_block})
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            review_prompts_seen.append(build_review_prompt(request))
+            return super().run_review(request)
+
+    active_lesson = Lesson(
+        id="LES-099",
+        title="Keep greet pure",
+        status=LessonStatus.ACTIVE,
+        cue="Editing app/",
+        guidance="Avoid global state.",
+    )
+    host = _RecordingHost(temp_repo, runtime_store)
+    runner = _NotesRunner(
+        {"FIX-001": MockScenario(initial_files={"app/notes_feature.py": "VALUE = 42\n"})}
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        lesson_provider=lambda _spec: [active_lesson],
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pr-report-full",
+        title="Render structured PR report end-to-end",
+        target_branch="feat/pr-report-flow",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+
+    # Two PR syncs: pre-review (Pending) -> post-convergence refresh (Passed, force_push=False)
+    assert len(recorded_bodies) == 2
+    pre_body, pre_force = recorded_bodies[0]
+    post_body, post_force = recorded_bodies[1]
+    assert pre_force is True
+    assert post_force is False
+    assert validate_pr_body(pre_body).ok is True
+    assert validate_pr_body(post_body).ok is True
+    assert "<!--" not in pre_body and "<!--" not in post_body
+    assert "Independent Review: **Pending**" in pre_body
+    assert "Local verification (`pytest -q`): **Pending**" in pre_body
+    assert "Independent Review: **Passed**" in post_body
+    assert "Local verification (`pytest -q`): **Passed**" in post_body
+    assert "Adds greet helper refinement." in post_body
+
+    # Epistemic Reviewer Isolation: zero lessons and zero coding notes passed to Independent Review
+    detail = runtime_store.get_run_detail(runs[0].id)
+    assert detail is not None
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    assert review_steps and all(s.lessons_injected == [] for s in review_steps)
+    assert review_prompts_seen
+    assert all("forgecruise-pr-notes" not in p for p in review_prompts_seen)
+    assert all("Adds greet helper refinement." not in p for p in review_prompts_seen)
+    assert all("LES-099" not in p for p in review_prompts_seen)
+
+    # Non-fatal refresh failure: run still lands cleanly and records `pr.body_refresh_failed`
+    recorded_bodies.clear()
+    fail_second_call["enabled"] = True
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pr-refresh-nonfatal",
+        title="Transient refresh error stays non-fatal",
+        target_branch="feat/pr-report-flow",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    runner.scenarios[spec2.id] = MockScenario(initial_files={"app/notes_feature2.py": "V = 2\n"})
+    runs2 = engine.tick(spec_id=spec2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+    events = runtime_store.list_events(limit=50)
+    assert any(e.event_type == "pr.body_refresh_failed" and e.run_id == runs2[0].id for e in events)
+
+    # Minimal format opt-out
+    recorded_bodies.clear()
+    fail_second_call["enabled"] = False
+    min_cfg = cfg.model_copy(update={"pr_report": PrReportConfig(format="minimal")})
+    min_engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=min_cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+    spec3 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="pr-report-minimal",
+        title="Minimal PR format opt-out",
+        target_branch="feat/pr-report-flow",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec3.id)
+    runner.scenarios[spec3.id] = MockScenario(initial_files={"app/notes_feature3.py": "V = 3\n"})
+    runs3 = min_engine.tick(spec_id=spec3.id)
+    assert runs3[0].phase == RunPhase.MERGED
+    assert "Autonomous Pull Request for **FIX-003**" in recorded_bodies[-1][0]
+    assert "## Risk & Rollback" not in recorded_bodies[-1][0]
+    base_host.close()

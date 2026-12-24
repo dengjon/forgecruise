@@ -25,6 +25,7 @@ from forgecruise.models import (
     compute_spec_sha,
     utc_now_iso,
 )
+from forgecruise.pr_report import PrReportContext
 from forgecruise.workspace import WorkspaceError
 
 
@@ -287,6 +288,7 @@ def open_pr_and_build_handoff(
     review_profile: str | None,
     verify_profile: str | None,
     publish_state: bool,
+    pr_context: PrReportContext | None = None,
 ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
     pr_info: PullRequestInfo | None = None
     pr_number: int | None = None
@@ -297,7 +299,7 @@ def open_pr_and_build_handoff(
             branch_name=branch_name,
             target_branch=spec.target_branch,
             head_sha=head_sha,
-            body=render_pr_body(spec),
+            body=render_pr_body(spec, ctx=pr_context, config=runtime.config.pr_report),
         )
         pr_number, pr_url = pr_info.number, pr_info.url
         runtime.safe_attach_worktree_reference(worktree_path, url=pr_info.url)

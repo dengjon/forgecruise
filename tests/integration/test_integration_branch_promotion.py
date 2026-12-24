@@ -709,3 +709,80 @@ def test_pre_pr_promotion_recovery_does_not_match_prior_merged_pr_on_reused_bran
     assert p2_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert engine.approve_pr(p2.id).phase == RunPhase.MERGED
     assert (temp_repo / "app" / "w2.py").is_file()
+
+
+def test_promotion_pr_body_structured_table_and_post_convergence_refresh(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.pr_report import validate_pr_body
+
+    recorded_promo_bodies: list[tuple[str, bool]] = []
+
+    class _PromoRecordingHost(LocalGitAdapter):
+        def ensure_pull_request(
+            self,
+            *,
+            spec: SpecContract,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+        ) -> PullRequestInfo:
+            if spec.is_promotion:
+                recorded_promo_bodies.append((body, force_push))
+            return super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+            )
+
+    host = _PromoRecordingHost(temp_repo, runtime_store)
+    cfg = load_config(temp_repo).model_copy(update={"max_concurrent_runs": 1})
+    engine, spec_store, runner, _sb = _build_engine(temp_repo, runtime_store, config=cfg, host=host)
+
+    sub = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="promo-member-a",
+        title="Add promo member A",
+        target_branch="feat/promo-report",
+        base_branch="main",
+        allowed_paths=["app/"],
+        owner="alice",
+    )
+    spec_store.mark_ready(sub.id)
+    runner.scenarios[sub.id] = MockScenario(initial_files={"app/promo_a.py": "A = 1\n"})
+    assert engine.tick(spec_id=sub.id)[0].phase == RunPhase.MERGED
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-report",
+        title="Promote promo-report stack to main",
+        promote_from="feat/promo-report",
+        target_branch="main",
+        depends_on=[sub.id],
+        integration_review=True,
+        base_sync_strategy=BaseSyncStrategy.TRIAL_MERGE,
+    )
+    spec_store.mark_ready(promo.id)
+
+    promo_run = engine.tick(spec_id=promo.id)[0]
+    assert promo_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(recorded_promo_bodies) == 2
+
+    pre_body, _ = recorded_promo_bodies[0]
+    post_body, post_force = recorded_promo_bodies[1]
+    assert post_force is False
+    assert validate_pr_body(pre_body).ok is True
+    assert validate_pr_body(post_body).ok is True
+    assert "<!--" not in pre_body and "<!--" not in post_body
+    assert "### Included Specs (1)" in pre_body
+    assert f"| `{sub.id}` | Add promo member A | alice |" in post_body
+    assert "Holistic Promotion Review: **Pending**" in pre_body
+    assert "Holistic Promotion Review: **Passed**" in post_body
+    assert "(trial merge against target branch): **Passed**" in post_body
+    assert "git revert -m 1 <merge_sha>" in post_body
+    host.close()

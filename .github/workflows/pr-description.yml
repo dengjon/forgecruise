@@ -1,0 +1,32 @@
+name: PR Description
+
+on:
+  pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+
+concurrency:
+  group: pr-description-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Structured PR Sections
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sparse-checkout stdlib PR report validator
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            forgecruise/pr_report.py
+          sparse-checkout-cone-mode: false
+
+      - name: Check required PR description sections
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 forgecruise/pr_report.py --check

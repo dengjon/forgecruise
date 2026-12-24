@@ -330,6 +330,13 @@ def cmd_init(
     path: RepoPathOpt = None,
     project_name: Annotated[str | None, typer.Option("--name")] = None,
     default_branch: Annotated[str, typer.Option("--default-branch")] = "main",
+    pr_template: Annotated[
+        bool,
+        typer.Option(
+            "--pr-template",
+            help="Create `.github/pull_request_template.md` if absent (never overwrites).",
+        ),
+    ] = False,
     json_mode: JsonOpt = False,
 ) -> None:
     """Initialize standalone single-repo `.forgecruise/config.yaml` and `specs/`."""
@@ -339,6 +346,7 @@ def cmd_init(
             root,
             project_name=project_name,
             default_branch=default_branch,
+            pr_template=pr_template,
         )
     except (ScaffoldError, ConfigError, OSError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -352,6 +360,11 @@ def cmd_init(
             f"[green]Initialized ForgeCruise[/green] in [bold]{rich_escape(str(root))}[/bold] "
             f"(config: {rich_escape(str(cfg_rel))})"
         )
+        if pr_template:
+            tpl_status = "created" if result.get("pr_template_created") else "kept existing"
+            console.print(
+                f"[dim]PR template ({tpl_status}): .github/pull_request_template.md[/dim]"
+            )
         console.print(
             "[dim]Tip: Multi-repo Spec workspace? Run `forgecruise workspace init` "
             "in a dedicated specs repo.[/dim]"

@@ -14,6 +14,8 @@ from forgecruise.engine._helpers import (
     _normalize_verify_failure_fingerprint,
     _normalize_worker_role,
     _step_id,
+    build_pr_report_context,
+    collect_run_pr_evidence,
     render_pr_body,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -48,5 +50,7 @@ __all__ = [
     "_normalize_verify_failure_fingerprint",
     "_normalize_worker_role",
     "_step_id",
+    "build_pr_report_context",
+    "collect_run_pr_evidence",
     "render_pr_body",
 ]
