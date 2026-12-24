@@ -2684,3 +2684,291 @@ def test_cli_doctor_exit2_effective_runners_spec_model_flags_and_lock_intents(
     assert serve_res.exit_code == 0
     assert called_uvicorn == [("0.0.0.0", 8787)]
     assert "visibility warning" in serve_res.output.lower()
+
+
+def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify clean JSON errors on invalid config/specs, full redaction, and daemon error exit."""
+    import yaml
+    from forgecruise.config import (
+        ENV_OWNER,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.engine import PathBoundaryViolationError
+    from forgecruise.models import (
+        FindingSeverity,
+        FindingVerificationVerdict,
+        HandoffEnvelope,
+        HandoffStage,
+        HandoffState,
+        PathBoundaryCheck,
+        ReviewFinding,
+        ReviewResult,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+    )
+    from forgecruise.scheduler import SchedulerSummary
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace_daemon import (
+        ProjectTickOutcome,
+        WorkspaceDaemon,
+        WorkspaceTickResult,
+    )
+
+    # 1. Invalid workspace.yaml -> clean JSON exit code 2 for bot verify/setup, project list,
+    #    and run precheck --all-projects --owner me
+    bad_ws = tmp_path / "bad-ws"
+    (bad_ws / ".forgecruise").mkdir(parents=True)
+    (bad_ws / ".forgecruise" / "workspace.yaml").write_text(
+        ":\n  - [invalid yaml", encoding="utf-8"
+    )
+
+    monkeypatch.delenv(ENV_OWNER, raising=False)
+    for argv in (
+        ["bot", "verify", "--path", str(bad_ws), "--json"],
+        ["bot", "setup", "--path", str(bad_ws), "--json"],
+        ["project", "list", "--path", str(bad_ws), "--json"],
+        ["run", "precheck", "--all-projects", "--owner", "me", "--path", str(bad_ws), "--json"],
+    ):
+        res = cli_runner.invoke(app, argv)
+        assert res.exit_code == 2, f"{argv}: {res.stdout}"
+        parsed = json.loads(res.stdout)
+        assert parsed["ok"] is False
+        assert parsed["error"]
+
+    # 2. Corrupt sibling spec.md -> clean JSON exit code 1 for harness report/diagnose & spec claim
+    repo = git_repo_factory(tmp_path / "corrupt-spec-repo")
+    save_config(repo, ProjectConfig(project_name="corrupt-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    good_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="good-spec",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(good_spec.id)
+    bad_spec_dir = repo / "specs" / "active" / "FIX-999-corrupt"
+    bad_spec_dir.mkdir(parents=True)
+    (bad_spec_dir / "spec.md").write_text("---\nid: [broken\n---\n", encoding="utf-8")
+
+    for argv in (
+        ["harness", "report", "--path", str(repo), "--json"],
+        ["harness", "diagnose", "--path", str(repo), "--json"],
+        ["spec", "claim", good_spec.id, "--path", str(repo), "--json"],
+    ):
+        res = cli_runner.invoke(app, argv)
+        assert res.exit_code == 1, f"{argv}: {res.stdout}"
+        parsed = json.loads(res.stdout)
+        assert parsed["ok"] is False
+        assert parsed["error"]
+
+    # Clean up corrupt sibling spec for subsequent tests
+    (bad_spec_dir / "spec.md").unlink()
+    bad_spec_dir.rmdir()
+
+    # 3. Secret redaction in `review --json` and Rich output (findings & verdicts)
+    secret_tok = "ghp_SecretToken1234567890abcdef"
+    wt_dir = tmp_path / "fake-wt"
+    wt_dir.mkdir()
+    cli_mod = sys.modules["forgecruise.cli.main"]
+
+    class _FakeSandbox:
+        def resolve_base_sha(self, _wt: Path, _ref: str) -> str:
+            return "a" * 40
+
+        def get_head_sha(self, _wt: Path) -> str:
+            return "b" * 40
+
+        def get_diff(self, _wt: Path, _base: str) -> str:
+            return "diff --git a/app/x.py b/app/x.py"
+
+        def check_path_boundaries(self, _wt: Path, _base: str, _spec: Any) -> PathBoundaryCheck:
+            return PathBoundaryCheck(passed=True, changed_files=["app/x.py"])
+
+    class _FakeReviewOrchestrator:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def execute_review(self, **_kwargs: Any) -> ReviewResult:
+            return ReviewResult(
+                summary=f"Blocked by {secret_tok}",
+                output_log=f"log {secret_tok}",
+                findings=[
+                    ReviewFinding(
+                        id="f-1",
+                        run_id="review-1",
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        title=f"Leak {secret_tok}",
+                        detail=f"Detail {secret_tok}",
+                        evidence_trace=f"Trace {secret_tok}",
+                        disposition_reason=f"Reason {secret_tok}",
+                    )
+                ],
+                verdicts=[
+                    FindingVerificationVerdict(
+                        finding_id="f-1",
+                        confirmed=True,
+                        rationale=f"Confirmed {secret_tok}",
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(cli_mod, "build_sandbox", lambda _ctx: _FakeSandbox())
+    monkeypatch.setattr(cli_mod, "ReviewOrchestrator", _FakeReviewOrchestrator)
+
+    rev_json = cli_runner.invoke(
+        app,
+        ["review", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert rev_json.exit_code == 1
+    assert secret_tok not in rev_json.stdout
+    rev_payload = json.loads(rev_json.stdout)
+    assert "[REDACTED]" in rev_payload["findings"][0]["title"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["detail"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["evidence_trace"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["disposition_reason"]
+    assert "[REDACTED]" in rev_payload["verdicts"][0]["rationale"]
+
+    rev_rich = cli_runner.invoke(
+        app,
+        ["review", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo)],
+    )
+    assert rev_rich.exit_code == 1
+    assert secret_tok not in rev_rich.output
+
+    # 4. Secret redaction in `pr handoff` (both success and PathBoundaryViolationError)
+    class _FakeHandoffEngine:
+        handoff_channel = None
+
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+
+        def handoff_worktree(self, *_args: Any, **_kwargs: Any) -> HandoffEnvelope:
+            if self._mode == "boundary":
+                raise PathBoundaryViolationError(
+                    PathBoundaryCheck(
+                        passed=False,
+                        changed_files=["secret.txt"],
+                        reason=f"Touched forbidden path with {secret_tok}",
+                    )
+                )
+            return HandoffEnvelope(
+                project_id="corrupt-demo",
+                spec_id=good_spec.id,
+                spec_sha="a" * 64,
+                executor_host="local",
+                stage=HandoffStage.HANDOFF,
+                state=HandoffState.READY_FOR_CONVERGE,
+                branch_name="fc/test",
+                head_sha="b" * 40,
+                pr_number=7,
+                pr_url=f"https://bot:{secret_tok}@github.com/org/repo/pull/7",
+                reason=f"Ready with {secret_tok}",
+                error_excerpt=f"Excerpt {secret_tok}",
+            )
+
+    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("ok"))
+    ho_ok = cli_runner.invoke(
+        app,
+        ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ho_ok.exit_code == 0, ho_ok.stdout
+    assert secret_tok not in ho_ok.stdout
+    assert "[REDACTED]" in ho_ok.stdout
+
+    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("boundary"))
+    ho_err = cli_runner.invoke(
+        app,
+        ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ho_err.exit_code == 1
+    assert secret_tok not in ho_err.stdout
+    assert "[REDACTED]" in json.loads(ho_err.stdout)["boundary"]["reason"]
+
+    # 5. `run once --all-projects --json` redacts `projects[*]` and `run daemon --all-projects`
+    #    returns ok=false and exit code 1 when project_errors is non-empty
+    ws = tmp_path / "err-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    p_dir = ws / "projects" / "alpha"
+    p_dir.mkdir(parents=True)
+    (p_dir / "config.yaml").write_text(
+        yaml.safe_dump({"project_name": "alpha", "repo_path": str(repo), "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    load_workspace_project_context(ws, "alpha")
+
+    leaked_run = RunRecord(
+        id="run-001",
+        project_id="alpha",
+        spec_id=good_spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/test",
+        target_branch="main",
+        status_reason=f"Push failed with {secret_tok}",
+        pr_url=f"https://bot:{secret_tok}@github.com/org/repo/pull/1",
+    )
+    monkeypatch.setattr(
+        WorkspaceDaemon,
+        "tick",
+        lambda self, **_kw: WorkspaceTickResult(
+            workspace_root=str(ws),
+            role="all",
+            projects=[
+                ProjectTickOutcome(
+                    project_id="alpha",
+                    recovered_runs=[leaked_run],
+                    executed_runs=[leaked_run],
+                    error=f"Project err {secret_tok}",
+                )
+            ],
+            recovered_runs=[leaked_run],
+            executed_runs=[leaked_run],
+            errors={"alpha": f"Project err {secret_tok}"},
+        ),
+    )
+    once_res = cli_runner.invoke(
+        app, ["run", "once", "--all-projects", "--path", str(ws), "--json"]
+    )
+    assert once_res.exit_code == 1
+    assert secret_tok not in once_res.stdout
+    once_payload = json.loads(once_res.stdout)
+    assert once_payload["ok"] is False
+    assert "[REDACTED]" in once_payload["projects"][0]["error"]
+    assert "[REDACTED]" in once_payload["projects"][0]["executed_runs"][0]["status_reason"]
+
+    monkeypatch.setattr(
+        WorkspaceDaemon,
+        "run_forever",
+        lambda self, **_kw: (
+            SchedulerSummary(cycles=1, project_errors={"alpha": f"Daemon err {secret_tok}"}),
+            False,
+            "",
+        ),
+    )
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 1
+    assert secret_tok not in daemon_res.stdout
+    daemon_payload = json.loads(daemon_res.stdout)
+    assert daemon_payload["ok"] is False
+    assert "[REDACTED]" in daemon_payload["errors"]["alpha"]

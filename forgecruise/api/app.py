@@ -249,6 +249,7 @@ def _mount_static_spa(app: FastAPI, web_dist_dir: Path | None) -> None:
 @dataclass(frozen=True)
 class _BufferedEvent:
     event: RuntimeEvent
+    project_key: str | None = None
     owner: str | None = None
 
 
@@ -361,6 +362,8 @@ class _AppRuntime:
         self._client_subs: dict[int, _ClientSubscription] = {}
         self._next_client_token = 1
         self._initialized = False
+        self._init_done = threading.Event()
+        self._init_lock = threading.Lock()
         self._closed = False
 
         # Poller-thread-only state (serialized by _poll_exec_lock during initial seed vs poll).
@@ -523,7 +526,7 @@ class _AppRuntime:
                 return []
             contexts = self.resolve_contexts(None, raise_on_missing=False)
             pending_wal: list[tuple[str, str, int, RuntimeEvent, str | None]] = []
-            pending_handoff: list[tuple[RuntimeEvent, str | None]] = []
+            pending_handoff: list[tuple[str, RuntimeEvent, str | None]] = []
 
             for ctx in contexts:
                 proj_key = self.project_key(ctx)
@@ -585,12 +588,12 @@ class _AppRuntime:
                             if self._initialized:
                                 ev = self._build_handoff_event(tag_project_id, env)
                                 ev_owner = env.owner or spec_owners.get(spec_id_upper)
-                                pending_handoff.append((ev, ev_owner))
+                                pending_handoff.append((proj_key, ev, ev_owner))
                         elif prev != fp:
                             self._handoff_fingerprints[key] = fp
                             ev = self._build_handoff_event(tag_project_id, env)
                             ev_owner = env.owner or spec_owners.get(spec_id_upper)
-                            pending_handoff.append((ev, ev_owner))
+                            pending_handoff.append((proj_key, ev, ev_owner))
 
             pending_wal.sort(key=lambda item: (item[0], item[1], item[2]))
             preserve_raw_ids = not self.is_workspace_mode
@@ -598,7 +601,7 @@ class _AppRuntime:
             emitted: list[RuntimeEvent] = []
             buffered_batch: list[_BufferedEvent] = []
             with self._state_lock:
-                for _ts, _pk, raw_id, ev, ev_owner in pending_wal:
+                for _ts, pk, raw_id, ev, ev_owner in pending_wal:
                     if preserve_raw_ids:
                         assigned_id = max(self._next_id, raw_id)
                         self._next_id = assigned_id + 1
@@ -606,17 +609,22 @@ class _AppRuntime:
                         assigned_id = self._next_id
                         self._next_id += 1
                     assigned = ev.model_copy(update={"id": assigned_id})
-                    buffered_batch.append(_BufferedEvent(event=assigned, owner=ev_owner))
+                    buffered_batch.append(
+                        _BufferedEvent(event=assigned, project_key=pk, owner=ev_owner)
+                    )
                     emitted.append(assigned)
 
-                for ev, ev_owner in pending_handoff:
+                for pk, ev, ev_owner in pending_handoff:
                     assigned_id = self._next_id
                     self._next_id += 1
                     assigned = ev.model_copy(update={"id": assigned_id})
-                    buffered_batch.append(_BufferedEvent(event=assigned, owner=ev_owner))
+                    buffered_batch.append(
+                        _BufferedEvent(event=assigned, project_key=pk, owner=ev_owner)
+                    )
                     emitted.append(assigned)
 
                 self._initialized = True
+                self._init_done.set()
                 self._broadcast_locked(buffered_batch)
 
             return emitted
@@ -692,13 +700,46 @@ class _AppRuntime:
         with self._state_lock:
             self._closed = True
             self._lifespan_active = False
+            self._init_done.set()
         self.stop_poller()
         self.store_pool.close_all()
 
     def ensure_initialized(self) -> None:
+        """Ensure initial state is seeded without re-entering an already-alive poller thread."""
         with self._state_lock:
-            initialized = self._initialized
-        if not initialized:
+            if self._initialized or self._closed:
+                return
+            poller_alive = self._poller_thread is not None and self._poller_thread.is_alive()
+
+        if poller_alive:
+            while not self._init_done.wait(timeout=0.05):
+                with self._state_lock:
+                    if self._initialized or self._closed:
+                        return
+                    if self._poller_thread is None or not self._poller_thread.is_alive():
+                        break
+            with self._state_lock:
+                if self._initialized or self._closed:
+                    return
+
+        with self._init_lock:
+            with self._state_lock:
+                if self._initialized or self._closed:
+                    return
+                if self._poller_thread is not None and self._poller_thread.is_alive():
+                    poller_alive = True
+                else:
+                    poller_alive = False
+            if poller_alive:
+                while not self._init_done.wait(timeout=0.05):
+                    with self._state_lock:
+                        if self._initialized or self._closed:
+                            return
+                        if self._poller_thread is None or not self._poller_thread.is_alive():
+                            break
+                with self._state_lock:
+                    if self._initialized or self._closed:
+                        return
             self.poll_once()
 
     def watermark(self) -> tuple[int, str]:
@@ -718,9 +759,11 @@ class _AppRuntime:
         client_epoch: str | None,
         cursor_seq: int,
         malformed_cursor: bool,
+        initialize: bool = True,
     ) -> tuple[int, _ClientSubscription, list[_BufferedEvent], bool, str | None, int]:
         """Atomically register an SSE client queue and capture backlog/reset state."""
-        self.ensure_initialized()
+        if initialize:
+            self.ensure_initialized()
         queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=self.queue_maxsize)
         sub = _ClientSubscription(loop=loop, queue=queue)
 
@@ -762,15 +805,32 @@ class _AppRuntime:
         self.start_poller(from_lifespan=False)
         return token, sub, backlog, need_reset, reset_reason, tip_id
 
+    def _detach_client_locked(self, token: int) -> threading.Thread | None:
+        self._clients.discard(token)
+        self._client_subs.pop(token, None)
+        if not self._lifespan_active and not self._clients:
+            self._stop_event.set()
+            thread = self._poller_thread
+            self._poller_thread = None
+            return thread
+        return None
+
+    @staticmethod
+    def _join_poller_thread(thread: threading.Thread | None) -> None:
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
     def unregister_client(self, token: int) -> None:
-        stop_lazy = False
         with self._state_lock:
-            self._clients.discard(token)
-            self._client_subs.pop(token, None)
-            if not self._lifespan_active and not self._clients:
-                stop_lazy = True
-        if stop_lazy:
-            self.stop_poller()
+            thread = self._detach_client_locked(token)
+        self._join_poller_thread(thread)
+
+    async def unregister_client_async(self, token: int) -> None:
+        """Unregister client without blocking the asyncio event loop on thread join."""
+        with self._state_lock:
+            thread = self._detach_client_locked(token)
+        if thread is not None:
+            await asyncio.to_thread(self._join_poller_thread, thread)
 
     def active_client_count(self) -> int:
         with self._state_lock:
@@ -784,8 +844,10 @@ def _matches_event_filters(
     owner_norm: str | None,
 ) -> bool:
     ev = item.event
-    if project_norm is not None and (ev.project_id or "").lower() != project_norm:
-        return False
+    if project_norm is not None:
+        candidate = (item.project_key or ev.project_id or "").strip().lower()
+        if candidate != project_norm:
+            return False
     if owner_norm is not None:
         if item.owner is not None and item.owner.strip().lower() == owner_norm:
             return True
@@ -1347,10 +1409,12 @@ def _build_unified_app(
         target_project = _normalize_filter(project)
         target_owner = _normalize_filter(owner)
         if target_project is not None:
-            # Validate project exists eagerly so invalid `?project=` returns 404.
-            runtime.resolve_contexts(target_project)
+            # Validate project exists eagerly off the event loop so invalid `?project=` returns 404.
+            await asyncio.to_thread(runtime.resolve_contexts, target_project)
 
-        project_norm = target_project.lower() if target_project else None
+        project_norm = (
+            target_project.lower() if (target_project and runtime.is_workspace_mode) else None
+        )
         owner_norm = target_owner.lower() if target_owner else None
 
         client_epoch, cursor_seq, malformed = _parse_cursor(
@@ -1358,12 +1422,15 @@ def _build_unified_app(
             since_id,
             epoch,
         )
+        # Never block the asyncio event loop on initial SQLite/Git polling or poller wait.
+        await asyncio.to_thread(runtime.ensure_initialized)
         loop = asyncio.get_running_loop()
         token, sub, backlog, need_reset, reset_reason, tip_id = runtime.register_client(
             loop=loop,
             client_epoch=client_epoch,
             cursor_seq=cursor_seq,
             malformed_cursor=malformed,
+            initialize=False,
         )
 
         async def _event_generator() -> AsyncIterator[str]:
@@ -1414,7 +1481,7 @@ def _build_unified_app(
                         return
                     if live is _RESET_SENTINEL:
                         sub.overflowed = False
-                        current_tip, current_epoch = runtime.watermark()
+                        current_tip, current_epoch = await asyncio.to_thread(runtime.watermark)
                         cursor = max(cursor, current_tip)
                         yield _format_sse_reset(
                             current_epoch,
@@ -1441,7 +1508,7 @@ def _build_unified_app(
                     if max_events is not None and emitted_count >= max_events:
                         return
             finally:
-                runtime.unregister_client(token)
+                await runtime.unregister_client_async(token)
 
         return StreamingResponse(
             _event_generator(),

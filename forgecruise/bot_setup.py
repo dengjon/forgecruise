@@ -150,9 +150,12 @@ def resolve_bot_setup_target(
                 if hint is not None and workspace_config_path(hint).is_file():
                     ws_root = hint
             if ws_root is not None:
-                ws_cfg = load_workspace_config(ws_root)
-                local_cfg = load_local_overrides(ws_root)
-                forbidden = _collect_canonical_workspace_forbidden_roots(ws_root)
+                try:
+                    ws_cfg = load_workspace_config(ws_root)
+                    local_cfg = load_local_overrides(ws_root)
+                    forbidden = _collect_canonical_workspace_forbidden_roots(ws_root)
+                except ConfigError as inner:
+                    raise BotSetupError(str(inner), exit_code=2) from inner
                 return BotSetupTarget(
                     mode=WorkspaceMode.MULTI_PROJECT,
                     config_root=ws_root,

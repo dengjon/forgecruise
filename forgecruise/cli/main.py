@@ -100,6 +100,7 @@ from forgecruise.projections import (
     open_readonly_runtime_store,
     query_project_harness_snapshot,
     query_project_spec_views,
+    redact_handoff_envelope,
     redact_repo_url,
     redact_run_record,
     redact_text,
@@ -568,7 +569,11 @@ def cmd_project_list(
 ) -> None:
     """List all repositories registered in the multi-project workspace."""
     ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
-    proj_ids = list_workspace_projects(ws_root)
+    try:
+        proj_ids = list_workspace_projects(ws_root)
+    except ConfigError as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=2)
+        return
     records: list[dict[str, Any]] = []
     for proj_id in proj_ids:
         try:
@@ -1474,7 +1479,11 @@ def cmd_spec_claim(
             )
             return
 
-        all_specs = spec_store.list_specs(include_archived=True)
+        try:
+            all_specs = spec_store.list_specs(include_archived=True)
+        except (SpecValidationError, OSError) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
         specs_by_id = {item.id: item for item in all_specs}
         unmet_deps = [
             dep
@@ -1551,7 +1560,11 @@ def cmd_spec_claim(
         "spec": spec.model_dump(mode="json"),
         "lessons": [lesson.model_dump(mode="json") for lesson in lessons],
         "claimed_in_handoff": claimed_envelope is not None,
-        "envelope": claimed_envelope.model_dump(mode="json") if claimed_envelope else None,
+        "envelope": (
+            redact_handoff_envelope(claimed_envelope).model_dump(mode="json")
+            if claimed_envelope
+            else None
+        ),
     }
     if json_mode:
         _emit_json(payload)
@@ -1818,10 +1831,27 @@ def cmd_review(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
+    redacted_findings = [
+        finding.model_copy(
+            update={
+                "title": redact_text(finding.title),
+                "detail": redact_text(finding.detail),
+                "evidence_trace": redact_text(finding.evidence_trace),
+                "disposition_reason": redact_text(finding.disposition_reason),
+            }
+        )
+        for finding in review_res.findings
+    ]
+    redacted_verdicts = [
+        verdict.model_copy(update={"rationale": redact_text(verdict.rationale)})
+        for verdict in review_res.verdicts
+    ]
     redacted_res = review_res.model_copy(
         update={
             "summary": redact_text(review_res.summary),
             "output_log": redact_text(review_res.output_log),
+            "findings": redacted_findings,
+            "verdicts": redacted_verdicts,
         }
     )
     payload = {
@@ -1919,8 +1949,12 @@ def _resolve_workspace_owner_option(
             env_owner = os.environ.get(ENV_OWNER, "").strip()
             if env_owner:
                 return env_owner
-            ws_cfg = load_workspace_config(ws_root)
-            local_cfg = load_local_overrides(ws_root)
+            try:
+                ws_cfg = load_workspace_config(ws_root)
+                local_cfg = load_local_overrides(ws_root)
+            except ConfigError as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=2)
+                raise AssertionError("unreachable") from exc
             configured = local_cfg.owner_filter or ws_cfg.owner_filter
             if configured:
                 return configured
@@ -2189,7 +2223,16 @@ def cmd_run_once(
                 if tick_result.control_plane_error
                 else None
             ),
-            "projects": [p.model_dump(mode="json") for p in tick_result.projects],
+            "projects": [
+                p.model_copy(
+                    update={
+                        "error": redact_text(p.error) if p.error else None,
+                        "recovered_runs": [redact_run_record(r) for r in p.recovered_runs],
+                        "executed_runs": [redact_run_record(r) for r in p.executed_runs],
+                    }
+                ).model_dump(mode="json")
+                for p in tick_result.projects
+            ],
             "recovered_runs": [
                 redact_run_record(r).model_dump(mode="json") for r in tick_result.recovered_runs
             ],
@@ -2382,8 +2425,12 @@ def cmd_run_daemon(
         ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
         resolved_owner = _resolve_workspace_owner_option(ws_root, owner, json_mode=json_mode)
         try:
-            ws_cfg = load_workspace_config(ws_root)
-            local_cfg = load_local_overrides(ws_root)
+            try:
+                ws_cfg = load_workspace_config(ws_root)
+                local_cfg = load_local_overrides(ws_root)
+            except ConfigError as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=2)
+                raise AssertionError("unreachable") from exc
             banner_role = _resolve_workspace_banner_role(ws_cfg, local_cfg, role)
             daemon = WorkspaceDaemon(ws_root, engine_factory=build_engine)
         except ConfigError as exc:
@@ -2473,10 +2520,11 @@ def cmd_run_daemon(
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 signal.signal(signal.SIGINT, prev_sigint)
 
+        has_errors = len(ws_summary.project_errors) > 0
         if json_mode:
             _emit_json(
                 {
-                    "ok": True,
+                    "ok": not has_errors,
                     "all_projects": True,
                     "skipped": ws_skipped,
                     "skipped_locked": ws_skipped,
@@ -2493,6 +2541,8 @@ def cmd_run_daemon(
             console.print(
                 f"[green]Workspace daemon stopped[/green] after {ws_summary.cycles} cycle(s)."
             )
+        if has_errors and not ws_skipped:
+            raise typer.Exit(code=1)
         return
 
     ctx, spec_store, lesson_store = _load_workspace(
@@ -3178,6 +3228,13 @@ def cmd_pr_handoff(
                             handoff_published = False
                             handoff_publish_error = redact_text(str(pub_exc))
 
+                    redacted_reason = redact_text(exc.boundary.reason)
+                    redacted_boundary = exc.boundary.model_copy(update={"reason": redacted_reason})
+                    redacted_published = (
+                        redact_handoff_envelope(published_envelope)
+                        if published_envelope is not None
+                        else None
+                    )
                     if json_mode:
                         _emit_json(
                             {
@@ -3185,12 +3242,12 @@ def cmd_pr_handoff(
                                 "spec_id": spec.id,
                                 "error": redact_text(str(exc)),
                                 "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
-                                "boundary": exc.boundary.model_dump(mode="json"),
+                                "boundary": redacted_boundary.model_dump(mode="json"),
                                 "handoff_published": handoff_published,
                                 "handoff_publish_error": handoff_publish_error,
                                 "envelope": (
-                                    published_envelope.model_dump(mode="json")
-                                    if published_envelope is not None
+                                    redacted_published.model_dump(mode="json")
+                                    if redacted_published is not None
                                     else None
                                 ),
                             }
@@ -3199,7 +3256,7 @@ def cmd_pr_handoff(
                         err_console.print(
                             f"[bold red]Handoff blocked by path boundary guard[/bold red] for "
                             f"[bold]{rich_escape(spec.id)}[/bold]: "
-                            f"{rich_escape(exc.boundary.reason)}"
+                            f"{rich_escape(redacted_reason)}"
                         )
                         if handoff_publish_error:
                             err_console.print(
@@ -3213,24 +3270,25 @@ def cmd_pr_handoff(
             _fail(str(exc), json_mode=json_mode, exit_code=1)
             return
 
+    redacted_envelope = redact_handoff_envelope(envelope)
     payload = {
         "ok": True,
         "spec_id": spec.id,
-        "envelope": envelope.model_dump(mode="json"),
+        "envelope": redacted_envelope.model_dump(mode="json"),
     }
     if json_mode:
         _emit_json(payload)
     else:
         pr_note = (
-            f", PR #{envelope.pr_number} ({rich_escape(str(envelope.pr_url))})"
-            if envelope.pr_number
+            f", PR #{redacted_envelope.pr_number} ({rich_escape(str(redacted_envelope.pr_url))})"
+            if redacted_envelope.pr_number
             else ""
         )
         console.print(
             f"[green]Handed off {rich_escape(spec.id)}[/green] -> "
-            f"`{rich_escape(envelope.state.value)}` "
-            f"(branch `{rich_escape(str(envelope.branch_name))}`, "
-            f"head `{str(envelope.head_sha)[:8]}`{pr_note})"
+            f"`{rich_escape(redacted_envelope.state.value)}` "
+            f"(branch `{rich_escape(str(redacted_envelope.branch_name))}`, "
+            f"head `{str(redacted_envelope.head_sha)[:8]}`{pr_note})"
         )
 
 
@@ -3260,6 +3318,9 @@ def cmd_harness_report(
             owner=resolved_owner,
             redact=True,
         )
+    except (SpecValidationError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
     finally:
         if store_res.store is not None:
             store_res.store.close()
@@ -3298,6 +3359,9 @@ def cmd_harness_diagnose(
             owner=resolved_owner,
             redact=True,
         )
+    except (SpecValidationError, OSError) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
     finally:
         if store_res.store is not None:
             store_res.store.close()

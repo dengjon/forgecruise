@@ -1524,3 +1524,87 @@ def test_workspace_single_project_corruption_isolation_run_ordering_and_deleted_
 
         # Harness endpoint isolates alpha DB corruption cleanly without crashing beta
         assert client.get("/api/harness").status_code == 200
+
+
+def test_sse_nonblocking_startup_barrier_and_single_repo_project_filter(tmp_path: Path) -> None:
+    """SSE never blocks the event loop on startup/teardown and honors ?project= in single-repo."""
+    import threading
+
+    from forgecruise.config import ProjectConfig, save_config
+
+    repo = tmp_path / "sse-single-project-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="single-svc", default_branch="main"))
+    FilesystemSpecStore(repo / "specs", repo_root=repo).ensure_dirs()
+    db_file = runtime_db_path(repo)
+    with RuntimeStore(db_file) as writer:
+        writer.append_event("run.step", "Single repo seed event", spec_id="FIX-001")
+
+    # 1. While lifespan poller is blocked in its initial poll_once(), opening GET /api/events
+    #    must NOT re-enter poll_once() or block the event loop for concurrent GET /api/health.
+    entered = threading.Event()
+    release = threading.Event()
+    hook_calls = 0
+    hook_lock = threading.Lock()
+
+    def _first_cycle_barrier() -> None:
+        nonlocal hook_calls
+        with hook_lock:
+            hook_calls += 1
+            first = hook_calls == 1
+        if first:
+            entered.set()
+            release.wait(timeout=5.0)
+
+    app_startup = create_app(
+        repo,
+        web_dist_dir=tmp_path / "no-dist",
+        poll_interval_sec=0.05,
+    )
+    app_startup.state.runtime.poll_hook = _first_cycle_barrier
+
+    async def _verify_nonblocking_sse_startup() -> None:
+        app_startup.state.runtime.start_poller(from_lifespan=True)
+        try:
+            assert entered.wait(timeout=2.0), "Background poller did not reach initial barrier"
+            transport = httpx.ASGITransport(app=app_startup)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+
+                async def _open_sse() -> str:
+                    async with client.stream(
+                        "GET",
+                        "/api/events",
+                        params={"project": "single-svc", "since_id": 0, "max_events": 1},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        return (await resp.aread()).decode("utf-8")
+
+                sse_task = asyncio.create_task(_open_sse())
+                # Give stream_events a moment to enter `await asyncio.to_thread(ensure_initialized)`
+                await asyncio.sleep(0.05)
+
+                # Event loop MUST stay responsive for /api/health while poller & SSE wait on barrier
+                health = await asyncio.wait_for(client.get("/api/health"), timeout=1.0)
+                assert health.status_code == 200
+                # Poller hook must NOT have been re-entered by stream_events
+                assert hook_calls == 1
+
+                # Invalid project query still returns 404 in single-repo mode
+                bad_proj = await asyncio.wait_for(
+                    client.get("/api/events", params={"project": "wrong-project"}),
+                    timeout=1.0,
+                )
+                assert bad_proj.status_code == 404
+
+                # Releasing the barrier lets the single-repo ?project=single-svc SSE receive events
+                release.set()
+                sse_body = await asyncio.wait_for(sse_task, timeout=3.0)
+                assert "event: run.step" in sse_body
+                assert "Single repo seed event" in sse_body
+        finally:
+            release.set()
+            app_startup.state.runtime.close()
+
+    asyncio.run(_verify_nonblocking_sse_startup())
