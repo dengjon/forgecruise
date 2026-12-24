@@ -100,6 +100,7 @@ _GIT_SIMPLE_ESCAPES: dict[str, int] = {
 }
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: ?(.*))?$")
+_INDEX_MODE_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+([0-7]{6})$")
 _TS_DECL_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
     r"(function\*?|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"
@@ -629,6 +630,7 @@ def _parse_file_section_metadata(
     header_b: str | None = None
     old_mode: str | None = None
     new_mode: str | None = None
+    index_mode: str | None = None
     is_new = False
     is_deleted = False
     is_binary = False
@@ -651,6 +653,10 @@ def _parse_file_section_metadata(
             old_mode = line[len("old mode ") :].strip()
         elif line.startswith("new mode "):
             new_mode = line[len("new mode ") :].strip()
+        elif line.startswith("index "):
+            idx_match = _INDEX_MODE_RE.match(line)
+            if idx_match is not None:
+                index_mode = idx_match.group(1)
         elif line.startswith("Binary files ") or line == "GIT binary patch":
             is_binary = True
         elif line.startswith("+++ "):
@@ -665,6 +671,12 @@ def _parse_file_section_metadata(
                 is_new = True
             else:
                 minus_path = _strip_ab_prefix(candidate, "a/")
+
+    if index_mode is not None:
+        if old_mode is None and not is_new:
+            old_mode = index_mode
+        if new_mode is None and not is_deleted:
+            new_mode = index_mode
 
     file_path = "(unknown)"
     for resolved in (rename_to, plus_path, header_b, minus_path, header_a):
@@ -2400,6 +2412,9 @@ _CONTRACT_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_SENSITIVE_FILE_MODES: frozenset[str] = frozenset({"100755", "120000"})
+
+
 def _is_trivial_doc_or_ui_style_path(path: str) -> bool:
     norm = (_normalize_rel_path(path) or "").lower()
     if not norm:
@@ -2434,9 +2449,25 @@ def classify_review_risk_lenses(
         ReviewLens.CONTRACT_SCHEMA_COMPAT: [],
     }
 
+    parsed_sections = _parse_unified_diff(diff_text) if diff_text.strip() else []
+    section_by_path: dict[str, _ParsedFileDiff] = {}
+    for section in parsed_sections:
+        section_by_path.setdefault(section.file_path, section)
+
     resolved_manifest = list(manifest)
-    if not resolved_manifest and diff_text.strip():
-        resolved_manifest = extract_manifest_from_diff(diff_text)
+    if not resolved_manifest and parsed_sections:
+        resolved_manifest = [
+            ContextManifestItem(
+                path=section.file_path,
+                change_kind=section.change_kind,
+                old_mode=section.old_mode,
+                new_mode=section.new_mode,
+                byte_size=section.byte_end - section.byte_start,
+                is_binary=section.is_binary,
+                old_path=section.old_path,
+            )
+            for section in parsed_sections
+        ]
     if not resolved_manifest and chunks:
         seen_paths: set[str] = set()
         for ch in chunks:
@@ -2449,28 +2480,70 @@ def classify_review_risk_lenses(
         if reason not in bucket:
             bucket.append(reason)
 
-    # 1. Inspect manifest paths & mode changes.
+    def _record_path_matches(candidate_path: str, *, prefix: str = "path") -> None:
+        if _SECURITY_PATH_RE.search(candidate_path):
+            _record(ReviewLens.SECURITY_BOUNDARY, f"{prefix}: {candidate_path}")
+        if _CONCURRENCY_PATH_RE.search(candidate_path):
+            _record(ReviewLens.CONCURRENCY_STATE_MACHINE, f"{prefix}: {candidate_path}")
+        if _CONTRACT_PATH_RE.search(candidate_path):
+            _record(ReviewLens.CONTRACT_SCHEMA_COMPAT, f"{prefix}: {candidate_path}")
+
+    # 1. Inspect manifest paths, old_path renames, and symlink/executable mode changes.
     non_trivial_paths: set[str] = set()
     for item in resolved_manifest:
-        if _is_trivial_doc_or_ui_style_path(item.path):
-            continue
-        non_trivial_paths.add(item.path)
+        matched_section = section_by_path.get(item.path)
+        effective_old_path = item.old_path or (
+            matched_section.old_path if matched_section is not None else None
+        )
+        if item.old_mode is not None or item.new_mode is not None:
+            effective_old_mode = item.old_mode.strip() if item.old_mode else None
+            effective_new_mode = item.new_mode.strip() if item.new_mode else None
+        elif matched_section is not None:
+            effective_old_mode = matched_section.old_mode
+            effective_new_mode = matched_section.new_mode
+        else:
+            effective_old_mode = None
+            effective_new_mode = None
 
-        if _SECURITY_PATH_RE.search(item.path):
-            _record(ReviewLens.SECURITY_BOUNDARY, f"path: {item.path}")
-        if item.old_mode != item.new_mode and (
-            item.old_mode in {"100755", "120000"} or item.new_mode in {"100755", "120000"}
+        path_is_trivial = _is_trivial_doc_or_ui_style_path(item.path)
+        old_path_is_trivial = (
+            True if not effective_old_path else _is_trivial_doc_or_ui_style_path(effective_old_path)
+        )
+
+        mode_is_risky = False
+        if effective_old_mode != effective_new_mode and (
+            effective_old_mode in _SENSITIVE_FILE_MODES
+            or effective_new_mode in _SENSITIVE_FILE_MODES
         ):
-            old_m = item.old_mode or "none"
-            new_m = item.new_mode or "none"
+            mode_is_risky = True
+            old_m = effective_old_mode or "none"
+            new_m = effective_new_mode or "none"
             _record(
                 ReviewLens.SECURITY_BOUNDARY,
                 f"mode_change: {item.path} ({old_m} -> {new_m})",
             )
-        if _CONCURRENCY_PATH_RE.search(item.path):
-            _record(ReviewLens.CONCURRENCY_STATE_MACHINE, f"path: {item.path}")
-        if _CONTRACT_PATH_RE.search(item.path):
-            _record(ReviewLens.CONTRACT_SCHEMA_COMPAT, f"path: {item.path}")
+        elif effective_old_mode == "120000" or effective_new_mode == "120000":
+            mode_is_risky = True
+            _record(
+                ReviewLens.SECURITY_BOUNDARY,
+                f"symlink_mode: {item.path} (120000)",
+            )
+        elif path_is_trivial and (effective_old_mode == "100755" or effective_new_mode == "100755"):
+            mode_is_risky = True
+            _record(
+                ReviewLens.SECURITY_BOUNDARY,
+                f"executable_mode: {item.path} (100755)",
+            )
+
+        if path_is_trivial and old_path_is_trivial and not mode_is_risky:
+            continue
+
+        non_trivial_paths.add(item.path)
+        if not path_is_trivial:
+            _record_path_matches(item.path, prefix="path")
+        if effective_old_path and not old_path_is_trivial:
+            non_trivial_paths.add(effective_old_path)
+            _record_path_matches(effective_old_path, prefix="old_path")
 
     # Short-circuit if manifest is present and every touched file is trivial doc/UI styling.
     if resolved_manifest and not non_trivial_paths:
@@ -2480,18 +2553,38 @@ def classify_review_risk_lenses(
             }
         return [], {}
 
+    def _should_skip_trivial(
+        file_path: str,
+        *,
+        old_path: str | None = None,
+        old_mode: str | None = None,
+        new_mode: str | None = None,
+    ) -> bool:
+        if file_path in non_trivial_paths or (old_path and old_path in non_trivial_paths):
+            return False
+        if not _is_trivial_doc_or_ui_style_path(file_path):
+            return False
+        if old_path and not _is_trivial_doc_or_ui_style_path(old_path):
+            return False
+        return not (old_mode in _SENSITIVE_FILE_MODES or new_mode in _SENSITIVE_FILE_MODES)
+
     # 2. Build text corpora per non-trivial file for token matching.
     file_texts: dict[str, list[str]] = {}
-    if diff_text.strip():
-        for section in _parse_unified_diff(diff_text):
-            if _is_trivial_doc_or_ui_style_path(section.file_path):
+    if parsed_sections:
+        for section in parsed_sections:
+            if _should_skip_trivial(
+                section.file_path,
+                old_path=section.old_path,
+                old_mode=section.old_mode,
+                new_mode=section.new_mode,
+            ):
                 continue
             hunk_body = "".join(bl.text for hunk in section.hunks for bl in hunk.lines)
             if hunk_body:
                 file_texts.setdefault(section.file_path, []).append(hunk_body)
     elif chunks:
         for ch in chunks:
-            if _is_trivial_doc_or_ui_style_path(ch.file_path):
+            if _should_skip_trivial(ch.file_path):
                 continue
             file_texts.setdefault(ch.file_path, []).append(ch.diff_text)
 
@@ -2499,7 +2592,7 @@ def classify_review_risk_lenses(
         file_texts.setdefault("(symbols)", []).append("\n".join(symbols))
 
     for ch in chunks:
-        if _is_trivial_doc_or_ui_style_path(ch.file_path):
+        if _should_skip_trivial(ch.file_path):
             continue
         sym_parts = [p for p in (ch.symbol_name, ch.enclosing_signature) if p]
         if sym_parts:
@@ -2519,7 +2612,7 @@ def classify_review_risk_lenses(
 
     # 3. Inspect signature deltas for explicit schema/interface contract breaks.
     for delta in signature_deltas:
-        if _is_trivial_doc_or_ui_style_path(delta.file_path):
+        if _should_skip_trivial(delta.file_path):
             continue
         if delta.symbol_kind in {"pydantic_model", "protocol", "interface"}:
             _record(

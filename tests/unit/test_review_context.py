@@ -835,3 +835,118 @@ def test_edge_cases_empty_diff_c_quoted_paths_before_reader_and_ts_callers() -> 
     assert cls_chunks[0].symbol_kind == "class"
     assert cls_chunks[0].start_line == 1
     assert cls_chunks[0].end_line == 5
+
+
+def test_risk_classifier_catches_modes_and_sensitive_renames_on_trivial_paths() -> None:
+    # 1. New Git symlink under a doc extension must trigger SECURITY_BOUNDARY.
+    symlink_diff = (
+        "diff --git a/docs/leak.md b/docs/leak.md\n"
+        "new file mode 120000\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/docs/leak.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+../../.env\n"
+    )
+    sym_manifest = extract_manifest_from_diff(symlink_diff)
+    sym_lenses, sym_reasons = classify_review_risk_lenses(sym_manifest, diff_text=symlink_diff)
+    assert sym_lenses == [ReviewLens.SECURITY_BOUNDARY]
+    assert any(
+        "mode_change: docs/leak.md (none -> 120000)" in r for r in sym_reasons["security_boundary"]
+    )
+
+    # 2. Retargeting an existing symlink under a doc extension (index ... 120000).
+    retarget_diff = (
+        "diff --git a/docs/link.md b/docs/link.md\n"
+        "index 1111111..2222222 120000\n"
+        "--- a/docs/link.md\n"
+        "+++ b/docs/link.md\n"
+        "@@ -1 +1 @@\n"
+        "-README.md\n"
+        "+/etc/passwd\n"
+    )
+    retarget_lenses, retarget_reasons = classify_review_risk_lenses([], diff_text=retarget_diff)
+    assert retarget_lenses == [ReviewLens.SECURITY_BOUNDARY]
+    assert any(
+        "symlink_mode: docs/link.md (120000)" in r for r in retarget_reasons["security_boundary"]
+    )
+
+    # 3. Executable mode transition on a UI style file must trigger SECURITY_BOUNDARY.
+    exec_manifest = [
+        ContextManifestItem(
+            path="web/src/styles/theme.css",
+            change_kind="M",
+            old_mode="100644",
+            new_mode="100755",
+        )
+    ]
+    exec_lenses, exec_reasons = classify_review_risk_lenses(exec_manifest)
+    assert exec_lenses == [ReviewLens.SECURITY_BOUNDARY]
+    assert any(
+        "mode_change: web/src/styles/theme.css (100644 -> 100755)" in r
+        for r in exec_reasons["security_boundary"]
+    )
+
+    # 4. Renaming a security-sensitive file (.github/workflows/ci.yml) to a doc path.
+    sec_rename_diff = (
+        "diff --git a/.github/workflows/ci.yml b/docs/old_ci.md\n"
+        "similarity index 100%\n"
+        "rename from .github/workflows/ci.yml\n"
+        "rename to docs/old_ci.md\n"
+    )
+    sec_rename_manifest = extract_manifest_from_diff(sec_rename_diff)
+    sec_rename_lenses, sec_rename_reasons = classify_review_risk_lenses(
+        sec_rename_manifest, diff_text=sec_rename_diff
+    )
+    assert sec_rename_lenses == [ReviewLens.SECURITY_BOUNDARY]
+    assert any(
+        "old_path: .github/workflows/ci.yml" in r for r in sec_rename_reasons["security_boundary"]
+    )
+
+    # 5. Renaming a contract-sensitive file (forgecruise/models.py) to a doc path.
+    contract_rename_manifest = [
+        ContextManifestItem(
+            path="docs/old_models.md",
+            old_path="forgecruise/models.py",
+            change_kind="R",
+        )
+    ]
+    contract_lenses, contract_reasons = classify_review_risk_lenses(contract_rename_manifest)
+    assert contract_lenses == [ReviewLens.CONTRACT_SCHEMA_COMPAT]
+    assert any(
+        "old_path: forgecruise/models.py" in r for r in contract_reasons["contract_schema_compat"]
+    )
+
+    # 6. Renaming a neutral code file with risky diff body to a doc path still scans hunks.
+    code_to_doc_diff = (
+        "diff --git a/billing/runner.py b/docs/old_runner.md\n"
+        "similarity index 80%\n"
+        "rename from billing/runner.py\n"
+        "rename to docs/old_runner.md\n"
+        "--- a/billing/runner.py\n"
+        "+++ b/docs/old_runner.md\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def run():\n"
+        "+    subprocess.run(['git', 'status'])\n"
+        "     return True\n"
+    )
+    code_to_doc_lenses, code_to_doc_reasons = classify_review_risk_lenses(
+        [], diff_text=code_to_doc_diff
+    )
+    assert code_to_doc_lenses == [ReviewLens.SECURITY_BOUNDARY]
+    assert any(
+        "subprocess/shell/git execution: docs/old_runner.md" in r
+        for r in code_to_doc_reasons["security_boundary"]
+    )
+
+    # 7. Renaming a plain doc file to another doc file with normal mode stays trivial.
+    benign_rename_diff = (
+        "diff --git a/docs/security.md b/docs/security_notes.md\n"
+        "similarity index 100%\n"
+        "rename from docs/security.md\n"
+        "rename to docs/security_notes.md\n"
+        "index 1111111..1111111 100644\n"
+    )
+    benign_lenses, benign_reasons = classify_review_risk_lenses([], diff_text=benign_rename_diff)
+    assert benign_lenses == []
+    assert benign_reasons == {}
