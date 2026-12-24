@@ -134,19 +134,34 @@ SOLO_VERIFICATION_CONTROL_PATHS: tuple[str, ...] = (
     "**/setupTests.*",
 )
 
-_VERIFY_FINGERPRINT_MANIFESTS: tuple[str, ...] = (
-    ".forgecruise/config.yaml",
+_SUBPROJECT_VERIFY_MANIFESTS: tuple[str, ...] = (
     "pyproject.toml",
     "pytest.ini",
     ".pytest.ini",
     "setup.cfg",
     "tox.ini",
     "conftest.py",
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "Pipfile.lock",
     "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "bun.lock",
     "Makefile",
     "GNUmakefile",
+    "makefile",
     "Cargo.toml",
+    "Cargo.lock",
     "go.mod",
+    "go.sum",
+    "vite.config.ts",
+    "vite.config.js",
+    "vite.config.mjs",
+    "vite.config.cjs",
     "vitest.config.ts",
     "vitest.config.js",
     "vitest.config.mjs",
@@ -157,7 +172,14 @@ _VERIFY_FINGERPRINT_MANIFESTS: tuple[str, ...] = (
     "jest.config.cjs",
 )
 
-_MAX_FINGERPRINT_FILE_BYTES = 512 * 1024
+_VERIFY_FINGERPRINT_MANIFESTS: tuple[str, ...] = (
+    ".forgecruise/config.yaml",
+    *_SUBPROJECT_VERIFY_MANIFESTS,
+)
+
+_MAX_FINGERPRINT_FILE_BYTES = 4 * 1024 * 1024
+_FINGERPRINT_CHUNK_BYTES = 64 * 1024
+_VERIFY_CD_SUBDIR_RE = re.compile(r"(?:^|[(&;|\s])cd\s+(?:'([^']+)'|\"([^\"]+)\"|([^\s&;|()'\"]+))")
 
 DEFAULT_SOLO_CODING_TIMEOUT_SEC = 1800
 DEFAULT_SOLO_REVIEW_TIMEOUT_SEC = 900
@@ -423,6 +445,68 @@ def _default_title_from_goal(goal: str) -> str:
     return f"{cleaned[:117]}..."
 
 
+def _has_symlink_component(root: Path, rel_path: str) -> bool:
+    """Return True if any path segment of `rel_path` beneath `root` is a symlink."""
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _collect_verify_fingerprint_paths(
+    verify_cmd: str,
+    verify_cmd_source: str,
+) -> list[str]:
+    """Collect deduplicated repo-relative manifest paths (root + subprojects) to fingerprint."""
+    candidates: set[str] = set(_VERIFY_FINGERPRINT_MANIFESTS)
+    subproject_dirs: set[str] = set()
+
+    cleaned_source = verify_cmd_source.strip()
+    if cleaned_source and cleaned_source not in {"none", "cli", "config"}:
+        body = (
+            cleaned_source[len("auto:") :].strip()
+            if cleaned_source.startswith("auto:")
+            else cleaned_source
+        )
+        for raw_part in body.split("+"):
+            token = raw_part.strip()
+            if not token or "\0" in token:
+                continue
+            try:
+                rel = validate_relative_repo_path(token).rstrip("/")
+            except ValueError:
+                continue
+            if not rel:
+                continue
+            candidates.add(rel)
+            rel_parent = Path(rel).parent.as_posix()
+            if rel_parent not in {"", "."}:
+                subproject_dirs.add(rel_parent)
+
+    for match in _VERIFY_CD_SUBDIR_RE.finditer(verify_cmd):
+        raw_dir = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not raw_dir or "\0" in raw_dir or raw_dir in {".", "-"}:
+            continue
+        try:
+            rel_dir = validate_relative_repo_path(raw_dir).rstrip("/")
+        except ValueError:
+            continue
+        if rel_dir and rel_dir != ".":
+            subproject_dirs.add(rel_dir)
+
+    for sub_dir in subproject_dirs:
+        for sibling in _SUBPROJECT_VERIFY_MANIFESTS:
+            candidates.add(f"{sub_dir}/{sibling}")
+
+    return sorted(candidates)
+
+
 def compute_verify_config_fingerprint(
     repo_root: Path,
     verify_cmd: str | None,
@@ -437,7 +521,9 @@ def compute_verify_config_fingerprint(
     hasher.update(f"source:{verify_cmd_source.strip()}\0".encode())
     hasher.update(f"cmd:{cleaned_cmd}\0".encode())
 
-    for rel in _VERIFY_FINGERPRINT_MANIFESTS:
+    for rel in _collect_verify_fingerprint_paths(cleaned_cmd, verify_cmd_source):
+        if _has_symlink_component(resolved_root, rel):
+            continue
         candidate = resolved_root / rel
         try:
             st = os.lstat(candidate)
@@ -445,18 +531,32 @@ def compute_verify_config_fingerprint(
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             continue
-        if st.st_size > _MAX_FINGERPRINT_FILE_BYTES:
-            continue
         try:
             resolved = candidate.resolve()
             if not resolved.is_relative_to(resolved_root):
                 continue
-            data = resolved.read_bytes()
+            if st.st_size <= _MAX_FINGERPRINT_FILE_BYTES:
+                with resolved.open("rb") as fh:
+                    hasher.update(f"file:{rel}\0".encode())
+                    while True:
+                        chunk = fh.read(_FINGERPRINT_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                    hasher.update(b"\0")
+            else:
+                sample_bytes = min(_FINGERPRINT_CHUNK_BYTES * 4, st.st_size)
+                with resolved.open("rb") as fh:
+                    head_chunk = fh.read(sample_bytes)
+                    fh.seek(max(0, st.st_size - sample_bytes))
+                    tail_chunk = fh.read(sample_bytes)
+                hasher.update(f"file-oversized:{rel}:{st.st_size}\0".encode())
+                hasher.update(head_chunk)
+                hasher.update(b"\0")
+                hasher.update(tail_chunk)
+                hasher.update(b"\0")
         except OSError:
             continue
-        hasher.update(f"file:{rel}\0".encode())
-        hasher.update(data)
-        hasher.update(b"\0")
 
     return hasher.hexdigest()
 
@@ -614,6 +714,17 @@ def _classify_coding_failure_reason(
     return f"Coding execution failed (autofix rounds preserved): {_excerpt(detail, limit=400)}"
 
 
+def _ensure_dir_owner_rwx(directory: Path) -> None:
+    """Restore owner `rwx` (`0o700`) on a non-symlink directory (never following symlinks)."""
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    current_mode = stat.S_IMODE(st.st_mode)
+    desired_mode = current_mode | 0o700
+    if desired_mode != current_mode:
+        os.chmod(directory, desired_mode)
+
+
 def _safe_remove_cache_tree(
     cache_dir: Path,
     *,
@@ -650,6 +761,19 @@ def _safe_remove_cache_tree(
             raise SoloLandingError(
                 f"Refusing to remove cache directory inside repository root: {resolved_cache}"
             )
+
+    # Restore owner rwx (0o700) top-down on non-symlink directories so read-only caches
+    # such as Go's GOMODCACHE (0o555) can be traversed and unlinked cleanly.
+    dir_stack: list[Path] = [resolved_cache]
+    while dir_stack:
+        cur_dir = dir_stack.pop()
+        _ensure_dir_owner_rwx(cur_dir)
+        with os.scandir(cur_dir) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    dir_stack.append(Path(entry.path))
 
     for dirpath, dirnames, filenames in os.walk(resolved_cache, topdown=False, followlinks=False):
         cur_dir = Path(dirpath)
@@ -2756,6 +2880,26 @@ class SoloLander:
                     )
                 )
 
+    @staticmethod
+    def _validate_droppable_status(task: SoloTaskRecord) -> bool:
+        """Raise fail-closed if `task` is MERGED or unreconciled MERGING; return True if DROPPED."""
+        if task.status == SoloTaskStatus.MERGED:
+            if task.cleanup_pending:
+                raise SoloLandingError(
+                    f"Refusing to drop already merged task {task.task_id} ({task.merged_sha}) "
+                    "with pending cleanup; re-run `merge()` to complete post-merge cleanup "
+                    "idempotently."
+                )
+            raise SoloLandingError(
+                f"Refusing to drop already merged task {task.task_id} ({task.merged_sha})."
+            )
+        if task.status == SoloTaskStatus.MERGING:
+            raise SoloLandingError(
+                f"Refusing to drop unreconciled merging task {task.task_id}; "
+                "run `reconcile_tasks()` first to determine Git ancestry truth."
+            )
+        return task.status == SoloTaskStatus.DROPPED
+
     def drop(self, task_id: str, *, force: bool = False) -> SoloTaskRecord:
         """Safely discard a non-active Solo task worktree, temp branch, and cache."""
         normalized = normalize_solo_task_id(task_id)
@@ -2767,11 +2911,7 @@ class SoloLander:
                 )
 
             task = self._require_task(normalized)
-            if task.status == SoloTaskStatus.MERGED and not task.cleanup_pending:
-                raise SoloLandingError(
-                    f"Refusing to drop already merged task {task.task_id} ({task.merged_sha})."
-                )
-            if task.status == SoloTaskStatus.DROPPED:
+            if self._validate_droppable_status(task):
                 return task
 
             with self.store.task_lock(task.task_id, mode="solo_drop", skip_if_locked=True) as tlock:
@@ -2780,6 +2920,9 @@ class SoloLander:
                         f"Refusing to drop active task {task.task_id}: "
                         "per-task worker lock is held."
                     )
+                task = self._require_task(normalized)
+                if self._validate_droppable_status(task):
+                    return task
                 try:
                     self._complete_cleanup(
                         task,

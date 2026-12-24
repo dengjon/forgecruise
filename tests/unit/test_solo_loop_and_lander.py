@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -41,7 +42,9 @@ from forgecruise.solo import (
     SoloTaskRunner,
     SoloTrustError,
     _build_default_solo_sandbox,
+    _safe_remove_cache_tree,
     build_solo_trust_record,
+    compute_verify_config_fingerprint,
     evaluate_existing_test_and_control_guard,
 )
 from forgecruise.solo_store import (
@@ -318,14 +321,13 @@ def test_frozen_commit_review_before_verify_order_and_isolated_cache(tmp_path: P
     raw_sandbox = _build_default_solo_sandbox(store, protected_paths=SOLO_DEFAULT_PROTECTED_PATHS)
     spy_sandbox = _SpySoloSandbox(raw_sandbox)
 
-    events: list[str] = []
     seen_spec_paths: list[str] = []
     seen_review_heads: list[str] = []
 
     def _coding(
         req: CodingRequest, lessons: list[Lesson], _stop: threading.Event | None
     ) -> CodingResult:
-        events.append("coding")
+        spy_sandbox.events.append("coding")
         assert lessons == []
         seen_spec_paths.append(req.spec.file_path)
         (req.worktree_path / "app.py").write_text(
@@ -335,7 +337,7 @@ def test_frozen_commit_review_before_verify_order_and_isolated_cache(tmp_path: P
         return CodingResult(summary="Added VALUE", duration_ms=10)
 
     def _review(req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
-        events.append("review")
+        spy_sandbox.events.append("review")
         seen_review_heads.append(req.head_sha)
         assert req.base_sha == base_sha
         assert req.head_sha != base_sha
@@ -373,21 +375,21 @@ def test_frozen_commit_review_before_verify_order_and_isolated_cache(tmp_path: P
     assert seen_spec_paths == [f"solo://{record.task_id}"]
     assert all(path != "" for path in seen_spec_paths)
 
-    # Confirm exact frozen-commit order and zero post-verify commits
-    assert events == ["coding", "review"]
+    # Confirm exact unified frozen-commit pipeline order and zero post-verify commits
+    coding_idx = spy_sandbox.events.index("coding")
     commit_idx = spy_sandbox.events.index("commit_all")
     path_idx = spy_sandbox.events.index("check_path_boundaries")
     test_guard_idx = spy_sandbox.events.index("get_diff_name_status")
+    review_idx = spy_sandbox.events.index("review")
     verify_idx = spy_sandbox.events.index("run_verify")
-    assert commit_idx < path_idx < test_guard_idx < verify_idx
+    assert coding_idx < commit_idx < path_idx < test_guard_idx < review_idx < verify_idx
     assert "commit_all" not in spy_sandbox.events[verify_idx:]
 
     # Isolated per-task cache_dir and per-task stop_event plumbed into run_verify
     assert spy_sandbox.verify_cache_dirs == [store.task_cache_dir(record.task_id)]
     assert spy_sandbox.verify_stop_events[0] is not None
-    assert "review" in [e.phase for e in progress_events]
-    assert "verify" in [e.phase for e in progress_events]
-    assert "completed" in [e.phase for e in progress_events]
+    phases = [e.phase for e in progress_events]
+    assert phases.index("review") < phases.index("verify") < phases.index("completed")
     assert not (repo / ".forgecruise").exists()
 
 
@@ -1125,3 +1127,287 @@ def test_drop_refuses_active_worker_and_dirty_worktree_unless_force(tmp_path: Pa
     assert not wt_path.exists()
     assert not store.task_cache_dir(rec.task_id).exists()
     assert _run_git(repo, "branch", "--list", rec.branch_name) == ""
+
+
+def test_subproject_verify_manifest_mutation_invalidates_trust(tmp_path: Path) -> None:
+    """Monorepo subproject manifests and sibling configs in verify_cmd_source invalidate trust."""
+    repo, _base_sha = _init_repo(
+        tmp_path,
+        extra_files={
+            "web/package.json": '{"name": "web", "scripts": {"test": "echo ok"}}\n',
+            "web/package-lock.json": '{"name": "web", "lockfileVersion": 3}\n',
+            "web/vitest.config.ts": "export default { test: {} };\n",
+        },
+    )
+    store = _make_store(tmp_path, repo)
+    runner_impl = _ScriptedRealRunner()
+    verify_cmd = f"(cd web && {sys.executable} -c \"print('web ok')\")"
+    verify_source = "auto:web/package.json + web/package-lock.json"
+
+    fp_initial = compute_verify_config_fingerprint(repo, verify_cmd, verify_source)
+    assert fp_initial
+
+    trust = build_solo_trust_record(
+        store,
+        coding_runner="codex",
+        review_runner="codex",
+        verify_cmd=verify_cmd,
+        verify_cmd_source=verify_source,
+    )
+    store.save_trust(trust)
+
+    rec = SoloTaskRunner(
+        repo, store=store, coding_runner=runner_impl, review_runner=runner_impl
+    ).run(
+        SoloRunRequest(
+            goal="Update app.py under trusted monorepo verify",
+            verify_cmd=verify_cmd,
+            verify_cmd_source=verify_source,
+            budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY
+
+    # Mutating subproject package.json MUST change fingerprint and fail closed!
+    (repo / "web" / "package.json").write_text(
+        '{"name": "web", "scripts": {"test": "echo tampered"}}\n',
+        encoding="utf-8",
+    )
+    fp_after_pkg = compute_verify_config_fingerprint(repo, verify_cmd, verify_source)
+    assert fp_after_pkg != fp_initial
+    with pytest.raises(SoloTrustError, match="unapproved"):
+        SoloTaskRunner(repo, store=store, coding_runner=runner_impl, review_runner=runner_impl).run(
+            SoloRunRequest(
+                goal="Run after web/package.json tamper",
+                verify_cmd=verify_cmd,
+                verify_cmd_source=verify_source,
+                budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+            )
+        )
+
+    # Restore package.json and verify sibling config (web/vitest.config.ts) also invalidates trust
+    (repo / "web" / "package.json").write_text(
+        '{"name": "web", "scripts": {"test": "echo ok"}}\n',
+        encoding="utf-8",
+    )
+    assert compute_verify_config_fingerprint(repo, verify_cmd, verify_source) == fp_initial
+    (repo / "web" / "vitest.config.ts").write_text(
+        "export default { test: { globals: true } };\n",
+        encoding="utf-8",
+    )
+    assert compute_verify_config_fingerprint(repo, verify_cmd, verify_source) != fp_initial
+    with pytest.raises(SoloTrustError, match="unapproved"):
+        SoloTaskRunner(repo, store=store, coding_runner=runner_impl, review_runner=runner_impl).run(
+            SoloRunRequest(
+                goal="Run after web/vitest.config.ts tamper",
+                verify_cmd=verify_cmd,
+                verify_cmd_source=verify_source,
+                budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+            )
+        )
+
+    # Path traversal tokens in verify_cmd_source are safely ignored (never read outside repo)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"secret": 1}\n', encoding="utf-8")
+    fp_traversal_1 = compute_verify_config_fingerprint(repo, verify_cmd, "auto:../outside.json")
+    outside.write_text('{"secret": 2}\n', encoding="utf-8")
+    fp_traversal_2 = compute_verify_config_fingerprint(repo, verify_cmd, "auto:../outside.json")
+    assert fp_traversal_1 == fp_traversal_2
+
+
+def test_safe_remove_cache_tree_handles_readonly_gomodcache_and_skips_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Read-only cache dirs (e.g. GOMODCACHE 0o555) clean up cleanly without chmodding symlinks."""
+    repo, _base_sha = _init_repo(tmp_path)
+    store = _make_store(tmp_path, repo)
+
+    # External target pointed to by a symlink inside the cache; must stay untouched
+    outside_dir = tmp_path / "outside-ro"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "keep.txt"
+    outside_file.write_text("precious\n", encoding="utf-8")
+    os.chmod(outside_dir, 0o555)
+
+    try:
+        cache_dir = store.task_cache_dir("SOLO-099", create=True)
+        gomod_pkg = cache_dir / "go-mod" / "pkg" / "mod" / "example.com" / "mod@v1.0.0"
+        gomod_pkg.mkdir(parents=True, exist_ok=True)
+        mod_file = gomod_pkg / "go.mod"
+        mod_file.write_text("module example.com/mod\n", encoding="utf-8")
+        symlink_in_cache = cache_dir / "escape-link"
+        symlink_in_cache.symlink_to(outside_dir)
+
+        # Simulate Go's read-only GOMODCACHE permissions
+        os.chmod(mod_file, 0o444)
+        os.chmod(gomod_pkg, 0o555)
+        os.chmod(gomod_pkg.parent, 0o555)
+
+        _safe_remove_cache_tree(
+            cache_dir,
+            expected_parent=store.caches_dir,
+            forbidden_roots=(repo, store.repo_common_dir),
+        )
+
+        assert not cache_dir.exists()
+        assert outside_dir.is_dir()
+        assert stat.S_IMODE(os.lstat(outside_dir).st_mode) == 0o555
+        assert outside_file.read_text(encoding="utf-8") == "precious\n"
+    finally:
+        os.chmod(outside_dir, 0o700)
+
+
+def test_merge_and_drop_cleanup_succeed_with_readonly_gomodcache(tmp_path: Path) -> None:
+    """Both `SoloLander.merge` and `SoloLander.drop` clean up read-only `go-mod` cache subtrees."""
+    repo, _base_sha = _init_repo(tmp_path)
+    store = _make_store(tmp_path, repo)
+    runner_impl = _ScriptedRealRunner()
+
+    rec_merge = SoloTaskRunner(
+        repo, store=store, coding_runner=runner_impl, review_runner=runner_impl
+    ).run(
+        SoloRunRequest(
+            goal="Add mul for merge cache test",
+            verify_cmd=f"{sys.executable} -c \"print('ok')\"",
+            budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+        )
+    )
+    assert rec_merge.status == SoloTaskStatus.READY
+
+    ro_dir = store.task_cache_dir(rec_merge.task_id) / "go-mod" / "mod@v1.2.3"
+    ro_dir.mkdir(parents=True, exist_ok=True)
+    ro_file = ro_dir / "file.go"
+    ro_file.write_text("package mod\n", encoding="utf-8")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_dir, 0o555)
+
+    lander = SoloLander(repo, store=store)
+    merged = lander.merge(rec_merge.task_id)
+    assert merged.status == SoloTaskStatus.MERGED
+    assert merged.cleanup_pending is False
+    assert not store.task_cache_dir(rec_merge.task_id, create=False).exists()
+
+    # Now verify drop() also succeeds on a task with read-only GOMODCACHE
+    def _second_edit(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\nEXTRA = 1\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Added EXTRA", duration_ms=5)
+
+    second_runner = _ScriptedRealRunner(on_coding=_second_edit)
+    rec_drop = SoloTaskRunner(
+        repo, store=store, coding_runner=second_runner, review_runner=second_runner
+    ).run(
+        SoloRunRequest(
+            goal="Update app.py for drop cache test",
+            verify_cmd=f"{sys.executable} -c \"print('ok')\"",
+            budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+        )
+    )
+    assert rec_drop.status == SoloTaskStatus.READY
+    ro_drop_dir = store.task_cache_dir(rec_drop.task_id) / "go-mod" / "mod@v2.0.0"
+    ro_drop_dir.mkdir(parents=True, exist_ok=True)
+    ro_drop_file = ro_drop_dir / "file.go"
+    ro_drop_file.write_text("package mod\n", encoding="utf-8")
+    os.chmod(ro_drop_file, 0o444)
+    os.chmod(ro_drop_dir, 0o555)
+
+    dropped = lander.drop(rec_drop.task_id)
+    assert dropped.status == SoloTaskStatus.DROPPED
+    assert not store.task_cache_dir(rec_drop.task_id, create=False).exists()
+
+
+def test_drop_refuses_merged_cleanup_pending_and_unreconciled_merging(tmp_path: Path) -> None:
+    """`drop` refuses MERGED (cleanup_pending=True) and unreconciled MERGING even with force."""
+    repo, _base_sha = _init_repo(tmp_path)
+    store = _make_store(tmp_path, repo)
+    raw_sandbox = _build_default_solo_sandbox(store, protected_paths=SOLO_DEFAULT_PROTECTED_PATHS)
+    spy_sandbox = _SpySoloSandbox(raw_sandbox)
+    runner_impl = _ScriptedRealRunner()
+
+    rec = SoloTaskRunner(
+        repo,
+        store=store,
+        sandbox=spy_sandbox,  # type: ignore[arg-type]
+        coding_runner=runner_impl,
+        review_runner=runner_impl,
+    ).run(
+        SoloRunRequest(
+            goal="Add mul function",
+            verify_cmd=f'{sys.executable} -c "import app; assert app.mul(3, 4) == 12"',
+            budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY
+    assert rec.head_sha is not None
+    assert rec.worktree_path is not None
+
+    lander = SoloLander(repo, store=store, sandbox=spy_sandbox)  # type: ignore[arg-type]
+
+    # 1. Fail post-merge cleanup -> status=MERGED, cleanup_pending=True
+    spy_sandbox.fail_cleanup_once = True
+    with pytest.raises(SoloLandingError, match="cleanup failed"):
+        lander.merge(rec.task_id)
+
+    pending = store.get_task(rec.task_id)
+    assert pending is not None
+    assert pending.status == SoloTaskStatus.MERGED
+    assert pending.cleanup_pending is True
+    assert pending.merged_sha == rec.head_sha
+
+    # drop() MUST refuse (even with force=True) and preserve MERGED receipt
+    for force_flag in (False, True):
+        with pytest.raises(SoloLandingError, match="merge\\(\\)"):
+            lander.drop(rec.task_id, force=force_flag)
+
+    still_merged = store.get_task(rec.task_id)
+    assert still_merged is not None
+    assert still_merged.status == SoloTaskStatus.MERGED
+    assert still_merged.cleanup_pending is True
+    assert still_merged.merged_sha == rec.head_sha
+    assert Path(rec.worktree_path).is_dir()
+
+    # Re-running merge() finishes cleanup cleanly
+    finished = lander.merge(rec.task_id)
+    assert finished.status == SoloTaskStatus.MERGED
+    assert finished.cleanup_pending is False
+
+    # 2. Unreconciled MERGING task -> drop() MUST refuse (even with force=True)
+    def _second_change(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\nSECOND = 2\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Added SECOND", duration_ms=5)
+
+    second_runner = _ScriptedRealRunner(on_coding=_second_change)
+    rec2 = SoloTaskRunner(
+        repo,
+        store=store,
+        coding_runner=second_runner,
+        review_runner=second_runner,
+    ).run(
+        SoloRunRequest(
+            goal="Second change for merging crash simulation",
+            skip_verify=True,
+            budgets=SoloBudgets(heartbeat_interval_sec=0.0),
+        )
+    )
+    assert rec2.status == SoloTaskStatus.READY_UNVERIFIED
+    assert rec2.head_sha is not None
+    store.save_task(
+        rec2.model_copy(update={"status": SoloTaskStatus.MERGING, "landing_intent": "ff-only"})
+    )
+    for force_flag in (False, True):
+        with pytest.raises(SoloLandingError, match="reconcile_tasks"):
+            lander.drop(rec2.task_id, force=force_flag)
+
+    still_merging = store.get_task(rec2.task_id)
+    assert still_merging is not None
+    assert still_merging.status == SoloTaskStatus.MERGING
+    assert rec2.worktree_path is not None and Path(rec2.worktree_path).is_dir()
