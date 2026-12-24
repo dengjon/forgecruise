@@ -14,7 +14,6 @@ import {
 import type {
   BoundaryNonWaivableReason,
   BoundaryPauseSummary,
-  HandoffEnvelope,
   OverviewResponse,
   RunRecord,
 } from "../api/client";
@@ -144,26 +143,19 @@ export function BoundaryPolicyBadges({
 
 interface BoundaryPausePanelProps {
   pause: BoundaryPauseSummary;
-  handoff?: HandoffEnvelope | null;
   compact?: boolean;
 }
 
-export function isRemoteBoundaryPause(
-  pause: BoundaryPauseSummary,
-  handoff?: HandoffEnvelope | null,
-): boolean {
+export function isRemoteBoundaryPause(pause: BoundaryPauseSummary): boolean {
   if (!pause.executor_host) return false;
-  if (!pause.run_id) return true;
-  if (handoff && !pause.waivable) return true;
-  return false;
+  return !pause.run_id?.trim();
 }
 
 export function BoundaryPausePanel({
   pause,
-  handoff = null,
   compact = false,
 }: BoundaryPausePanelProps) {
-  const remote = isRemoteBoundaryPause(pause, handoff);
+  const remote = isRemoteBoundaryPause(pause);
   const paths = pause.offending_paths ?? [];
   const totalOffending = Math.max(pause.offending_count ?? 0, paths.length);
   const visiblePaths = compact ? paths.slice(0, 3) : paths;

@@ -255,10 +255,7 @@ export function SpecDrawer({
               </div>
             ) : null}
             {activeSpec.boundary_pause ? (
-              <BoundaryPausePanel
-                pause={activeSpec.boundary_pause}
-                handoff={activeSpec.handoff}
-              />
+              <BoundaryPausePanel pause={activeSpec.boundary_pause} />
             ) : null}
             {errorExcerpt ? (
               <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">

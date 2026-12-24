@@ -10,6 +10,7 @@ import type {
 import { HarnessView } from "../views/HarnessView";
 import { RunsView } from "../views/RunsView";
 import { SpecsView } from "../views/SpecsView";
+import { isRemoteBoundaryPause } from "./BoundarySignals";
 import { SpecDrawer } from "./SpecDrawer";
 import { StacksDagView } from "./StacksDagView";
 
@@ -682,6 +683,25 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       needs_you: true,
       gate_reason: "Non-waivable integrity failure.",
       suggested_cli: "forgecruise run retry FIX-028",
+      handoff_stage: "dispatch",
+      handoff_state: "needs_human",
+      executor_host: "workstation-local",
+      handoff: {
+        schema_version: "v1",
+        project_id: "forgecruise",
+        spec_id: "FIX-028",
+        spec_sha: "def",
+        stage: "dispatch",
+        state: "needs_human",
+        executor_host: "workstation-local",
+        head_sha: fullSha,
+        gate: "path_boundary_violation",
+        reason: "Non-waivable integrity failure.",
+        error_excerpt: "",
+        coding_ms: 1000,
+        local_review_ms: 0,
+        dispatch_rounds: 0,
+      },
       boundary_pause: {
         run_id: "run-102",
         head_sha: fullSha,
@@ -782,7 +802,11 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       ),
     ).toBeInTheDocument();
 
-    // 2. Non-waivable pause in SpecDrawer
+    // 2. Local non-waivable pause (even with handoff envelope published) in SpecDrawer
+    expect(isRemoteBoundaryPause(waivableSpec.boundary_pause!)).toBe(false);
+    expect(isRemoteBoundaryPause(nonWaivableSpec.boundary_pause!)).toBe(false);
+    expect(isRemoteBoundaryPause(remoteHostSpec.boundary_pause!)).toBe(true);
+
     rerender(
       <SpecDrawer
         spec={nonWaivableSpec}
@@ -798,7 +822,11 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       expect(screen.getByText("Loaded FIX-028")).toBeInTheDocument();
     });
     const nonWaivablePanel = screen.getByTestId("boundary-pause-panel");
+    expect(within(nonWaivablePanel).getByText("Local host · workstation-local")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText(/Remote host/i)).not.toBeInTheDocument();
     expect(within(nonWaivablePanel).getByText("Non-waivable")).toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText("Remote-Only Approval")).not.toBeInTheDocument();
+    expect(within(nonWaivablePanel).queryByText(/owner-host-only/i)).not.toBeInTheDocument();
     expect(within(nonWaivablePanel).getByText("spec_tampered")).toBeInTheDocument();
     expect(within(nonWaivablePanel).getByText("symlink_escape")).toBeInTheDocument();
     expect(within(nonWaivablePanel).getByText("untrusted_ignored_input")).toBeInTheDocument();
@@ -830,7 +858,7 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     // 4. Compact summary in SpecsView Needs You cards (caps offending paths at 3 + overflow)
     render(
       <SpecsView
-        specs={[waivableSpec, remoteHostSpec]}
+        specs={[waivableSpec, nonWaivableSpec, remoteHostSpec]}
         runs={[]}
         partition="active"
         viewMode="table"
@@ -854,6 +882,9 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
 
     const needsYouSection = screen.getByLabelText("Needs You gates");
     expect(within(needsYouSection).getByText("Waivable · Local Actionable")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("Non-waivable")).toBeInTheDocument();
+    expect(within(needsYouSection).getByText("Remote-Only Approval")).toBeInTheDocument();
+    expect(within(needsYouSection).getAllByText("Local host · workstation-local")).toHaveLength(2);
     expect(within(needsYouSection).getByText("Remote host · laptop-alice")).toBeInTheDocument();
     expect(within(needsYouSection).getByText("+4 more")).toBeInTheDocument();
   });

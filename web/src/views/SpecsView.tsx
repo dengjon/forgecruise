@@ -503,7 +503,6 @@ export function SpecsView({
                     {item.boundary_pause ? (
                       <BoundaryPausePanel
                         pause={item.boundary_pause}
-                        handoff={item.handoff}
                         compact
                       />
                     ) : null}
