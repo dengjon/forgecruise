@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Standalone self-hosted Harness evaluation and LKG upgrade-restart orchestrator loop."""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import stat
+import sys
+import time
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Literal
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from forgecruise.config import (  # noqa: E402
+    ConfigError,
+    WorkspaceContext,
+    find_workspace_root,
+    list_workspace_projects,
+    load_workspace_project_context,
+    resolve_workspace,
+    state_dir_path,
+)
+from forgecruise.ops.evaluator import (  # noqa: E402
+    DEFAULT_EVAL_INTERVAL_SEC,
+    DEFAULT_MAX_PENDING_PROPOSALS,
+    DEFAULT_MIN_MERGES_FOR_EVAL,
+    EvaluationRunResult,
+    HarnessEvaluatorAdapter,
+    SubprocessHarnessEvaluator,
+    evaluate_and_materialize_proposals,
+)
+from forgecruise.ops.harness_brief import (  # noqa: E402
+    BriefInputError,
+    HarnessEvaluationBrief,
+    build_harness_evaluation_brief,
+)
+from forgecruise.ops.lifecycle import (  # noqa: E402
+    DEFAULT_DRAIN_TIMEOUT_SEC,
+    ProjectEvaluationState,
+    SelfHostUpgradeController,
+    UpgradeResult,
+    clear_quarantine,
+    load_self_evolve_state,
+    save_self_evolve_state,
+)
+from forgecruise.projections import redact_payload, redact_text  # noqa: E402
+from forgecruise.scheduler import OrchestratorLockError, ProcessFileLock  # noqa: E402
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_LOCK_CONTENDED = 3
+
+DEFAULT_WATCH_BRANCH = "test/basic_func_v0.0.1"
+DEFAULT_POLL_INTERVAL_SEC = 60.0
+DEFAULT_SERVE_URL = "http://127.0.0.1:8787"
+
+ControllerFactoryFn = Callable[
+    [Path, Sequence[WorkspaceContext], argparse.Namespace],
+    SelfHostUpgradeController,
+]
+
+
+def _probe_lock_held_readonly(lock_path: Path) -> tuple[bool, str | None]:
+    """Check whether `lock_path` is held WITHOUT creating files or writing lock metadata."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return True, f"Refusing to follow symlink lock file: {lock_path}"
+        return True, f"Cannot probe lock file {lock_path}: {exc}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True, f"Lock path is not a regular file: {lock_path}"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True, f"Another self-evolve orchestrator holds {lock_path}"
+            return True, f"Lock probe failed on {lock_path}: {exc}"
+        else:
+            with suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False, None
+    finally:
+        os.close(fd)
+
+
+def _resolve_contexts(
+    *,
+    workspace_path: Path,
+    project: str | None,
+    all_projects: bool,
+) -> tuple[Path, list[WorkspaceContext]]:
+    """Resolve target workspace root and one or more `WorkspaceContext` instances."""
+    resolved_start = workspace_path.expanduser().resolve()
+    if all_projects:
+        if project:
+            raise ConfigError("Cannot combine `--all-projects` with `--project`.")
+        ws_root = find_workspace_root(resolved_start)
+        if ws_root is None:
+            ctx = resolve_workspace(resolved_start, explicit_path=True)
+            return ctx.workspace_root, [ctx]
+        proj_ids = list_workspace_projects(ws_root)
+        if not proj_ids:
+            raise ConfigError(f"No projects registered in workspace {ws_root}")
+        contexts = [load_workspace_project_context(ws_root, pid) for pid in proj_ids]
+        return ws_root, contexts
+
+    ctx = resolve_workspace(
+        resolved_start,
+        project=project,
+        explicit_path=True,
+    )
+    return ctx.workspace_root, [ctx]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for `scripts/self_evolve_loop.py`."""
+    parser = argparse.ArgumentParser(
+        prog="self_evolve_loop.py",
+        description=(
+            "Read-only Harness brief evaluator, guarded candidate Lesson/Spec proposer, "
+            "and fenced LKG upgrade-restart orchestrator loop."
+        ),
+    )
+    parser.add_argument(
+        "--workspace-path",
+        type=Path,
+        default=Path("."),
+        help="Path to the ForgeCruise control-plane workspace or single-repo root.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="Target project ID in a multi-project workspace.",
+    )
+    parser.add_argument(
+        "--all-projects",
+        action="store_true",
+        help="Operate across all registered projects in the workspace.",
+    )
+    parser.add_argument(
+        "--engine-repo",
+        type=Path,
+        default=REPO_ROOT,
+        help="Path to the local ForgeCruise engine Git repository checkout.",
+    )
+    parser.add_argument(
+        "--watch-branch",
+        type=str,
+        default=DEFAULT_WATCH_BRANCH,
+        help=(
+            "Remote branch watched for fast-forward engine drift "
+            f"(default: {DEFAULT_WATCH_BRANCH})."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("once", "loop"),
+        default="once",
+        help="Run a single evaluation/upgrade cycle (`once`) or continuous loop (`loop`).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL_SEC,
+        help="Seconds to sleep between cycles in `--mode loop`.",
+    )
+    parser.add_argument(
+        "--eval-interval",
+        type=float,
+        default=DEFAULT_EVAL_INTERVAL_SEC,
+        help="Minimum seconds between Harness evaluations unless `--force-eval` is set.",
+    )
+    parser.add_argument(
+        "--min-merges-for-eval",
+        type=int,
+        default=DEFAULT_MIN_MERGES_FOR_EVAL,
+        help="Minimum newly merged runs required to trigger Harness evaluation.",
+    )
+    parser.add_argument(
+        "--max-pending-proposals",
+        type=int,
+        default=DEFAULT_MAX_PENDING_PROPOSALS,
+        help="Maximum total unapproved pending Specs (`draft` + `review_required`).",
+    )
+    parser.add_argument(
+        "--drain-timeout-sec",
+        type=float,
+        default=DEFAULT_DRAIN_TIMEOUT_SEC,
+        help="Maximum seconds to wait for graceful daemon drain before aborting upgrade.",
+    )
+    parser.add_argument(
+        "--serve-url",
+        type=str,
+        default=DEFAULT_SERVE_URL,
+        help=f"Base URL of controller-owned `forgecruise serve` (default: {DEFAULT_SERVE_URL}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Perform zero mutations (no lock metadata, state.json, specs, lessons, or reports).",
+    )
+    parser.add_argument(
+        "--no-auto-propose",
+        action="store_true",
+        help="Run Harness brief/evaluation without writing new candidate Lessons or Specs.",
+    )
+    parser.add_argument(
+        "--no-auto-restart",
+        action="store_true",
+        help="Report engine commit drift without executing upgrade/restart.",
+    )
+    parser.add_argument(
+        "--clear-quarantine",
+        type=str,
+        default=None,
+        metavar="SHA",
+        help="Remove a quarantined commit SHA from `self_evolve/state.json` and exit.",
+    )
+    parser.add_argument(
+        "--force-eval",
+        action="store_true",
+        help="Bypass evaluation interval and minimum-merges cooldown checks.",
+    )
+    parser.add_argument(
+        "--runner",
+        choices=("codex", "antigravity"),
+        default="codex",
+        help="Headless evaluator runner kind (`codex` or `antigravity`).",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Optional cycle cap when running `--mode loop`.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_mode",
+        help="Emit redacted structured JSON output to stdout.",
+    )
+    return parser
+
+
+def _default_controller_factory(
+    workspace_root: Path,
+    contexts: Sequence[WorkspaceContext],
+    args: argparse.Namespace,
+) -> SelfHostUpgradeController:
+    return SelfHostUpgradeController(
+        workspace_root=workspace_root,
+        project_contexts=contexts,
+        engine_repo=args.engine_repo,
+        watch_branch=args.watch_branch,
+        serve_url=args.serve_url,
+        all_projects=bool(args.all_projects),
+        drain_timeout_sec=float(args.drain_timeout_sec),
+    )
+
+
+def run_single_cycle(
+    *,
+    workspace_root: Path,
+    contexts: Sequence[WorkspaceContext],
+    args: argparse.Namespace,
+    evaluator: HarnessEvaluatorAdapter | None = None,
+    controller: SelfHostUpgradeController | None = None,
+) -> dict[str, Any]:
+    """Execute one complete observe -> evaluate/propose -> upgrade/restart cycle."""
+    se_state_dir = state_dir_path(workspace_root) / "self_evolve"
+    state_path = se_state_dir / "state.json"
+    state = load_self_evolve_state(state_path)
+
+    active_evaluator: HarnessEvaluatorAdapter = (
+        evaluator if evaluator is not None else SubprocessHarnessEvaluator(runner_kind=args.runner)
+    )
+    active_controller = (
+        controller
+        if controller is not None
+        else _default_controller_factory(workspace_root, contexts, args)
+    )
+
+    briefs: list[HarnessEvaluationBrief] = []
+    eval_results: list[EvaluationRunResult] = []
+    state_mutated = False
+    allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
+    legacy_last_evaluated_at = state.last_evaluated_at
+    legacy_last_merged_count = state.last_merged_count
+
+    for ctx in contexts:
+        proj_key = ctx.project_id or ctx.config.project_name
+        brief = build_harness_evaluation_brief(
+            ctx,
+            engine_repo=args.engine_repo,
+            watch_branch=args.watch_branch,
+            all_projects=bool(args.all_projects),
+            self_evolve_state_path=state_path,
+        )
+        briefs.append(brief)
+
+        proj_eval = state.project_evaluations.get(proj_key)
+        if proj_eval is not None:
+            prev_evaluated_at = proj_eval.last_evaluated_at
+            prev_merged_count = proj_eval.last_merged_count
+        elif allow_legacy_fallback:
+            prev_evaluated_at = legacy_last_evaluated_at
+            prev_merged_count = legacy_last_merged_count
+        else:
+            prev_evaluated_at = None
+            prev_merged_count = 0
+
+        eval_res = evaluate_and_materialize_proposals(
+            ctx,
+            brief,
+            active_evaluator,
+            watch_branch=args.watch_branch,
+            last_evaluated_at=prev_evaluated_at,
+            last_merged_count=prev_merged_count,
+            eval_interval_sec=float(args.eval_interval),
+            min_merges_for_eval=int(args.min_merges_for_eval),
+            max_pending_proposals=int(args.max_pending_proposals),
+            force_eval=bool(args.force_eval),
+            auto_propose=not bool(args.no_auto_propose),
+            dry_run=bool(args.dry_run),
+        )
+        eval_results.append(eval_res)
+        if eval_res.evaluated and not args.dry_run:
+            state.project_evaluations[proj_key] = ProjectEvaluationState(
+                last_evaluated_run_id=brief.latest_run_id,
+                last_evaluated_at=eval_res.evaluated_at,
+                last_merged_count=brief.merged_runs_count,
+            )
+            state.last_evaluated_at = eval_res.evaluated_at
+            if brief.latest_run_id is not None:
+                state.last_evaluated_run_id = brief.latest_run_id
+            state.last_merged_count = sum(
+                entry.last_merged_count for entry in state.project_evaluations.values()
+            )
+            state_mutated = True
+
+    if state_mutated and not args.dry_run:
+        save_self_evolve_state(state_path, state, state_dir=se_state_dir)
+
+    upgrade_result: UpgradeResult | None = None
+    if briefs and not args.no_auto_restart:
+        primary_drift = briefs[0].engine_drift
+        upgrade_result = active_controller.apply_upgrade(
+            primary_drift,
+            dry_run=bool(args.dry_run),
+        )
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "dry_run": bool(args.dry_run),
+        "workspace_root": str(workspace_root),
+        "projects": [c.project_id or c.config.project_name for c in contexts],
+        "briefs": [b.model_dump(mode="json") for b in briefs],
+        "evaluations": [r.model_dump(mode="json") for r in eval_results],
+        "upgrade": upgrade_result.model_dump(mode="json") if upgrade_result is not None else None,
+    }
+    sanitized: dict[str, Any] = redact_payload(payload)
+    return sanitized
+
+
+def _emit_output(payload: dict[str, Any], *, json_mode: bool) -> None:
+    redacted = redact_payload(payload)
+    if json_mode:
+        sys.stdout.write(json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return
+
+    if not redacted.get("ok"):
+        sys.stderr.write(f"ERROR: {redact_text(str(redacted.get('error') or 'unknown error'))}\n")
+        return
+
+    if "cleared_quarantine" in redacted:
+        cleared = redacted["cleared_quarantine"]
+        sha = redacted.get("sha", "")
+        msg = f"Cleared quarantine for {sha}" if cleared else f"SHA {sha} was not quarantined"
+        sys.stdout.write(redact_text(msg) + "\n")
+        return
+
+    cycles = redacted.get("cycles")
+    if isinstance(cycles, list):
+        for idx, cycle in enumerate(cycles, start=1):
+            upgrade = cycle.get("upgrade") or {}
+            evals = cycle.get("evaluations") or []
+            sys.stdout.write(
+                f"[cycle {idx}] projects={','.join(cycle.get('projects', []))} "
+                f"evaluations={len(evals)} upgrade={upgrade.get('outcome', 'skipped')}\n"
+            )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    evaluator: HarnessEvaluatorAdapter | None = None,
+    controller_factory: ControllerFactoryFn | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """CLI entrypoint for the standalone self-evolve orchestrator loop."""
+    parser = build_parser()
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_USAGE
+        return code
+
+    if args.poll_interval < 0 or args.eval_interval < 0 or args.drain_timeout_sec <= 0:
+        _emit_output(
+            {"ok": False, "error": "Interval/timeout flags must be non-negative (drain > 0)."},
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_USAGE
+
+    try:
+        workspace_root, contexts = _resolve_contexts(
+            workspace_path=args.workspace_path,
+            project=args.project,
+            all_projects=bool(args.all_projects),
+        )
+    except ConfigError as exc:
+        _emit_output(
+            {"ok": False, "error": redact_text(str(exc))},
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_USAGE
+
+    se_state_dir = state_dir_path(workspace_root) / "self_evolve"
+    lock_path = se_state_dir / "orchestrator.lock"
+    state_path = se_state_dir / "state.json"
+
+    if args.clear_quarantine:
+        if args.dry_run:
+            _emit_output(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "cleared_quarantine": False,
+                    "sha": args.clear_quarantine,
+                    "detail": "Skipped mutation in --dry-run",
+                },
+                json_mode=bool(args.json_mode),
+            )
+            return EXIT_OK
+        try:
+            with ProcessFileLock(
+                lock_path,
+                mode="self_evolve_orchestrator",
+                skip_if_locked=True,
+                scope="self_evolve",
+            ) as lock:
+                if lock.skipped:
+                    _emit_output(
+                        {
+                            "ok": False,
+                            "error": f"Orchestrator lock contended: {lock.holder_details}",
+                        },
+                        json_mode=bool(args.json_mode),
+                    )
+                    return EXIT_LOCK_CONTENDED
+                removed = clear_quarantine(
+                    state_path, args.clear_quarantine, state_dir=se_state_dir
+                )
+        except (ValueError, OSError, OrchestratorLockError) as exc:
+            _emit_output(
+                {"ok": False, "error": redact_text(str(exc))},
+                json_mode=bool(args.json_mode),
+            )
+            return EXIT_ERROR
+        _emit_output(
+            {
+                "ok": True,
+                "cleared_quarantine": removed,
+                "sha": args.clear_quarantine,
+            },
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_OK
+
+    def _execute_cycles() -> int:
+        factory = controller_factory or _default_controller_factory
+        controller = factory(workspace_root, contexts, args)
+        mode: Literal["once", "loop"] = args.mode
+        max_cycles = 1 if mode == "once" else args.max_cycles
+        cycles_output: list[dict[str, Any]] = []
+        cycle_num = 0
+        try:
+            while True:
+                cycle_num += 1
+                cycle_res = run_single_cycle(
+                    workspace_root=workspace_root,
+                    contexts=contexts,
+                    args=args,
+                    evaluator=evaluator,
+                    controller=controller,
+                )
+                cycles_output.append(cycle_res)
+                if max_cycles is not None and cycle_num >= max_cycles:
+                    break
+                if args.poll_interval > 0:
+                    sleep_fn(float(args.poll_interval))
+        except KeyboardInterrupt:
+            pass
+        except (BriefInputError, ConfigError, ValueError, OSError, RuntimeError) as exc:
+            _emit_output(
+                {"ok": False, "error": redact_text(str(exc)), "cycles": cycles_output},
+                json_mode=bool(args.json_mode),
+            )
+            return EXIT_ERROR
+
+        _emit_output(
+            {"ok": True, "dry_run": bool(args.dry_run), "cycles": cycles_output},
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_OK
+
+    if args.dry_run:
+        # Strictly zero lock metadata writes in --dry-run!
+        held, reason = _probe_lock_held_readonly(lock_path)
+        if held:
+            _emit_output(
+                {"ok": False, "error": redact_text(reason or "Orchestrator lock contended")},
+                json_mode=bool(args.json_mode),
+            )
+            return EXIT_LOCK_CONTENDED
+        return _execute_cycles()
+
+    try:
+        with ProcessFileLock(
+            lock_path,
+            mode="self_evolve_orchestrator",
+            skip_if_locked=True,
+            scope="self_evolve",
+        ) as lock:
+            if lock.skipped:
+                _emit_output(
+                    {
+                        "ok": False,
+                        "error": redact_text(
+                            f"Another self-evolve orchestrator holds {lock_path}: "
+                            f"{lock.holder_details}"
+                        ),
+                    },
+                    json_mode=bool(args.json_mode),
+                )
+                return EXIT_LOCK_CONTENDED
+            return _execute_cycles()
+    except (OrchestratorLockError, OSError) as exc:
+        _emit_output(
+            {"ok": False, "error": redact_text(str(exc))},
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
