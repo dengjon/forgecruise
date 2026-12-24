@@ -945,6 +945,19 @@ class CodingResult(BaseModel):
     session_ref: str | None = None
 
 
+class DiffManifestEntry(BaseModel):
+    """Pinned hook-disabled Git diff inventory entry for a single changed path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    change_kind: str = Field(min_length=1)
+    old_mode: str = Field(default="000000")
+    new_mode: str = Field(default="000000")
+    byte_size: int = Field(default=0, ge=0)
+    is_binary: bool = Field(default=False)
+
+
 class DiffShard(BaseModel):
     """Deterministic size-bounded subset of a unified diff grouped by module affinity."""
 
@@ -989,6 +1002,7 @@ class ReviewRequest(BaseModel):
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
+    max_inline_diff_bytes: int | None = Field(default=None, ge=1)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
@@ -1007,6 +1021,12 @@ class ReviewResult(BaseModel):
     incomplete_reason: str | None = None
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    wall_duration_ms: int | None = Field(default=None, ge=0)
+    diff_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    tier1_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    truncated_bytes: int = Field(default=0, ge=0)
+    tier1_truncated_bytes: int = Field(default=0, ge=0)
+    truncated_files: list[str] = Field(default_factory=list)
     session_ref: str | None = None
 
     @property

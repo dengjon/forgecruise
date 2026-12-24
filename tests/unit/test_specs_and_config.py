@@ -1217,10 +1217,17 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     assert default_policy.skeptic_verifier_model is None
     assert default_policy.skeptic_verifier_effort is None
     assert default_policy.shard_large_diffs is True
-    assert default_policy.shard_diff_threshold_bytes == 48 * 1024
-    assert default_policy.max_review_shards == 6
+    assert default_policy.max_inline_diff_bytes == 128 * 1024
+    assert default_policy.shard_diff_threshold_bytes == 96 * 1024
+    assert default_policy.max_review_shards == 8
     assert default_policy.max_parallel_shards == 3
+    assert default_policy.max_coverage_recovery_shards == 6
+    assert default_policy.fail_closed_on_tier1_truncation is True
 
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_inline_diff_bytes=8192)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_inline_diff_bytes=600 * 1024)
     with pytest.raises(ValueError):
         ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
     with pytest.raises(ValueError):
@@ -1228,11 +1235,15 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     with pytest.raises(ValueError):
         ReviewPolicyConfig(max_review_shards=0)
     with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=17)
+        ReviewPolicyConfig(max_review_shards=25)
     with pytest.raises(ValueError):
         ReviewPolicyConfig(max_parallel_shards=0)
     with pytest.raises(ValueError):
         ReviewPolicyConfig(max_parallel_shards=9)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_coverage_recovery_shards=-1)
+    with pytest.raises(ValueError):
+        ReviewPolicyConfig(max_coverage_recovery_shards=25)
 
     # Model shapes
     shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)

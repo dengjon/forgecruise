@@ -30,7 +30,7 @@ from forgecruise.runners._protocol import (
     RunnerTimeoutError,
     SubprocessFn,
     build_coding_prompt,
-    build_review_prompt,
+    build_review_prompt_with_telemetry,
     findings_from_structured,
     format_timeout_partial_output,
     ledger_resolutions_from_structured,
@@ -325,7 +325,7 @@ class AntigravityRunner:
     ) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
-        prompt = build_review_prompt(
+        prompt, telemetry = build_review_prompt_with_telemetry(
             request,
             allow_shell_inspection=self.allow_shell_inspection,
         )
@@ -371,6 +371,7 @@ class AntigravityRunner:
                 verdicts=verdicts,
                 output_log=text,
                 duration_ms=elapsed_ms,
+                wall_duration_ms=elapsed_ms,
             )
 
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
@@ -384,6 +385,7 @@ class AntigravityRunner:
                 ledger_resolutions=resolutions,
                 output_log=text,
                 duration_ms=elapsed_ms,
+                wall_duration_ms=elapsed_ms,
             )
 
         if isinstance(structured, dict):
@@ -404,6 +406,10 @@ class AntigravityRunner:
             findings=findings,
             output_log=text,
             duration_ms=elapsed_ms,
+            wall_duration_ms=elapsed_ms,
+            diff_coverage_ratio=telemetry.diff_coverage_ratio,
+            truncated_bytes=telemetry.truncated_bytes,
+            truncated_files=list(telemetry.truncated_files),
         )
 
 

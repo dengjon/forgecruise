@@ -526,3 +526,115 @@ def test_antigravity_fix_004_ledger_audit_schema_terminal_event_and_no_shell(
                 diff_text="+x = 1\n",
             )
         )
+
+
+def test_antigravity_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetry(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    captured_prompts: list[str] = []
+
+    def ok_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured_prompts.append(json.loads(input)["message"]["content"])
+        envelope = {
+            "conversation_id": "conv-cov",
+            "status": "SUCCESS",
+            "response": '{"summary":"Clean.","findings":[]}',
+            "structured_output": {"summary": "Clean.", "findings": []},
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=ok_runner)
+
+    file_a = (
+        "diff --git a/forgecruise/hosts/github.py b/forgecruise/hosts/github.py\n"
+        "--- a/forgecruise/hosts/github.py\n"
+        "+++ b/forgecruise/hosts/github.py\n"
+        "@@ -1 +1,12 @@\n" + ("+# 日本語 " + ("x" * 70) + "\n") * 12
+    )
+    file_b = (
+        "diff --git a/forgecruise/hosts/local.py b/forgecruise/hosts/local.py\n"
+        "--- a/forgecruise/hosts/local.py\n"
+        "+++ b/forgecruise/hosts/local.py\n"
+        "@@ -1 +1,12 @@\n" + ("+# 🚀 " + ("y" * 70) + "\n") * 12
+    )
+    combined = file_a + file_b
+    total_bytes = len(combined.encode("utf-8"))
+    tight_cap = len(file_a.encode("utf-8")) + 180
+
+    res_cut = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-cov-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_cut.truncated_bytes > 0
+    assert res_cut.diff_coverage_ratio is not None
+    delivered = total_bytes - res_cut.truncated_bytes
+    assert delivered <= tight_cap
+    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
+    assert res_cut.truncated_files == ["forgecruise/hosts/local.py"]
+    assert res_cut.wall_duration_ms is not None
+    assert "Diff truncated:" in captured_prompts[-1]
+
+    res_full = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-cov-2",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            max_inline_diff_bytes=total_bytes,
+        )
+    )
+    assert res_full.truncated_bytes == 0
+    assert res_full.diff_coverage_ratio == 1.0
+    assert res_full.truncated_files == []
+    assert "Diff truncated:" not in captured_prompts[-1]
+
+    # Empty eligible diff leaves diff_coverage_ratio as None
+    res_empty = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-empty",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text="",
+            changed_files=[],
+            max_inline_diff_bytes=16384,
+        )
+    )
+    assert res_empty.diff_coverage_ratio is None
+    assert res_empty.truncated_bytes == 0
+
+    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
+    res_delta = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-delta",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            prev_head_sha="2" * 40,
+            head_sha="3" * 40,
+            round_num=1,
+            diff_text="tiny",
+            delta_diff_text=combined,
+            delta_changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            review_mode=ReviewMode.DELTA_ATTACK,
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_delta.truncated_bytes == res_cut.truncated_bytes
+    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
+    assert res_delta.truncated_files == ["forgecruise/hosts/local.py"]

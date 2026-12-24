@@ -641,3 +641,97 @@ def test_review_orchestrator_delta_verify_keeps_dotfile_regression_blocking(
         assert res_r1.findings[0].disposition == FindingDisposition.ACTIVE
     finally:
         sandbox.cleanup_worktree(wt_path)
+
+
+def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
+    temp_repo: Path,
+) -> None:
+    from forgecruise.models import ReviewCompletionStatus
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-delta-cov", "main")
+    try:
+        (wt_path / "app" / "core.py").write_text("X = 1\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+
+        # Round 1 creates an oversized Tier-1 delta (> 40 KiB, exceeding 16 KiB max_inline cap)
+        big_delta_body = "\n".join(f"DELTA_LINE_{i} = {'z' * 80}" for i in range(450)) + "\n"
+        (wt_path / "app" / "core.py").write_text(big_delta_body, encoding="utf-8")
+        sha_r1 = sandbox.commit_all(wt_path, "fix: large delta refactor")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        # 1. With max_review_shards=1 and max_coverage_recovery_shards=4 -> recovery closes gap
+        runner_ok = MockRunner()
+        orch_recover = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner_ok,
+            policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                shard_large_diffs=True,
+                max_inline_diff_bytes=16 * 1024,
+                shard_diff_threshold_bytes=16 * 1024,
+                max_review_shards=1,
+                max_coverage_recovery_shards=6,
+                fail_closed_on_tier1_truncation=True,
+            ),
+        )
+        res_recover = orch_recover.execute_review(
+            run_id="run-delta-rec",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/core.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=[],
+        )
+        assert res_recover.completion_status == ReviewCompletionStatus.COMPLETE
+        assert res_recover.passed is True
+        assert res_recover.tier1_coverage_ratio == 1.0
+        assert res_recover.tier1_truncated_bytes == 0
+        assert res_recover.truncated_files == []
+        assert len(runner_ok.review_calls) >= 3
+        assert all(c.review_mode == ReviewMode.DELTA_ATTACK for c in runner_ok.review_calls)
+        assert all(c.max_inline_diff_bytes == 16 * 1024 for c in runner_ok.review_calls)
+        assert all(c.prior_findings == [] for c in runner_ok.review_calls)
+
+        # 2. With max_coverage_recovery_shards=0 -> residual Tier-1 gap fails closed INCOMPLETE
+        runner_fail = MockRunner()
+        orch_fail = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner_fail,
+            policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                shard_large_diffs=True,
+                max_inline_diff_bytes=16 * 1024,
+                shard_diff_threshold_bytes=16 * 1024,
+                max_review_shards=1,
+                max_coverage_recovery_shards=0,
+                fail_closed_on_tier1_truncation=True,
+            ),
+        )
+        res_fail = orch_fail.execute_review(
+            run_id="run-delta-fail",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/core.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=[],
+        )
+        assert res_fail.findings == []
+        assert res_fail.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert res_fail.passed is False
+        assert res_fail.tier1_truncated_bytes > 0
+        assert res_fail.tier1_coverage_ratio is not None and res_fail.tier1_coverage_ratio < 1.0
+        assert res_fail.truncated_files == ["app/core.py"]
+        assert "WARNING: Review diff coverage truncated" in res_fail.summary
+    finally:
+        sandbox.cleanup_worktree(wt_path)

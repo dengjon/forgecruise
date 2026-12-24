@@ -10,6 +10,7 @@ from forgecruise.models import (
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
+    DiffManifestEntry,
     Lesson,
     MergeStrategy,
     PathBoundaryCheck,
@@ -79,6 +80,14 @@ class WorkspaceSandbox(Protocol):
         self, worktree_path: Path, from_sha: str, to_sha: str
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
+
+    def get_diff_manifest(
+        self,
+        worktree_path: Path,
+        from_sha: str,
+        to_sha: str | None = None,
+    ) -> list[DiffManifestEntry]:
+        """Return pinned hook-disabled `--no-renames -z` diff manifest entries."""
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest of HEAD, status, and working-tree diff."""
