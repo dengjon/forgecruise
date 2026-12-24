@@ -29,6 +29,7 @@ from forgecruise.runners._protocol import (
     build_coding_prompt,
     build_review_prompt,
     format_timeout_partial_output,
+    invocation_error,
     parse_review_json,
     parse_skeptic_verdicts_json,
     truncate_utf8_bytes,
@@ -165,7 +166,7 @@ class CodexRunner:
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if proc.returncode != 0:
                 detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-                raise RunnerExecutionError(f"codex exec failed: {detail}")
+                raise invocation_error(f"codex exec failed: {detail}")
             return proc.stdout, elapsed_ms
 
         bounded = run_subprocess_bounded(
@@ -190,7 +191,7 @@ class CodexRunner:
             detail = (
                 bounded.stderr.strip() or bounded.stdout.strip() or f"exit {bounded.returncode}"
             )
-            raise RunnerExecutionError(f"codex exec failed: {detail}")
+            raise invocation_error(f"codex exec failed: {detail}")
         return bounded.stdout, bounded.duration_ms
 
     def run_coding(
