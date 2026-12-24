@@ -29,6 +29,7 @@ from forgecruise.config import (
     is_engine_version_compatible,
     resolve_workspace,
 )
+from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.engine._helpers import (
     RunnerStage,
     classify_runner_identity_relation,
@@ -62,12 +63,67 @@ def _runner_binary_ok(
     *,
     agy_bin: str | None,
     codex_bin: str | None,
+    codex_caps: RunnerCapabilities | None = None,
+    agy_caps: RunnerCapabilities | None = None,
+    for_review: bool = False,
 ) -> bool:
     if kind == RunnerKind.ANTIGRAVITY:
-        return agy_bin is not None
+        if agy_bin is None:
+            return False
+        if agy_caps is not None and agy_caps.binary is not None:
+            return agy_caps.supports_readonly_review if for_review else agy_caps.available
+        return True
     if kind == RunnerKind.CODEX:
-        return codex_bin is not None
+        if codex_bin is None:
+            return False
+        if codex_caps is not None and codex_caps.binary is not None:
+            return codex_caps.supports_readonly_review if for_review else codex_caps.available
+        return True
     return True
+
+
+def _serialize_runner_capabilities(caps: RunnerCapabilities) -> dict[str, Any]:
+    """Serialize `RunnerCapabilities` for JSON output with secret redaction."""
+    data = caps.model_dump(mode="json")
+    if isinstance(data.get("version"), str):
+        data["version"] = redact_text(data["version"])
+    if isinstance(data.get("error"), str):
+        data["error"] = redact_text(data["error"])
+    return data
+
+
+def _format_runner_capability_status(
+    caps: dict[str, Any] | None,
+    *,
+    binary_found: bool,
+) -> str:
+    """Format a Rich-escaped single-line capability summary for `render_doctor_table`."""
+    if not isinstance(caps, dict) or not caps.get("binary"):
+        return "Available" if binary_found else "Optional (not found)"
+
+    available = bool(caps.get("available"))
+    readonly = bool(caps.get("supports_readonly_review"))
+    requires_consent = bool(caps.get("requires_explicit_consent"))
+    version = str(caps.get("version") or "").strip()
+    error = str(caps.get("error") or "").strip()
+
+    details: list[str] = []
+    if version:
+        details.append(version)
+    details.append(f"coding={'ready' if available else 'unavailable'}")
+    details.append(f"review={'ready' if readonly else 'unavailable'}")
+    if requires_consent:
+        details.append("explicit-consent")
+    if error:
+        details.append(error)
+
+    if available and readonly:
+        prefix = "Available"
+    elif available or readonly:
+        prefix = "Partial"
+    else:
+        prefix = "Unavailable"
+    return rich_escape(f"{prefix} ({'; '.join(details)})")
 
 
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
@@ -110,6 +166,23 @@ def run_doctor(
     codex_bin = shutil.which("codex")
     agy_bin = shutil.which("agy")
     openssl_bin = shutil.which("openssl")
+
+    codex_caps = probe_runner_capabilities(
+        RunnerKind.CODEX,
+        binary=codex_bin,
+        bypass_cache=True,
+    )
+    agy_caps = probe_runner_capabilities(
+        RunnerKind.ANTIGRAVITY,
+        binary=agy_bin,
+        bypass_cache=True,
+    )
+    effective_codex_bin = codex_bin or codex_caps.binary
+    effective_agy_bin = agy_bin or agy_caps.binary
+    runner_capabilities = {
+        RunnerKind.CODEX.value: _serialize_runner_capabilities(codex_caps),
+        RunnerKind.ANTIGRAVITY.value: _serialize_runner_capabilities(agy_caps),
+    }
 
     provider_cls = token_provider_cls or GitHubAppTokenProvider
     orca_cls = orca_client_cls or OrcaCLIClient
@@ -232,7 +305,12 @@ def run_doctor(
         ]
 
     runner_bin_ok = _runner_binary_ok(
-        cfg.runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
+        cfg.runner if cfg else None,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=False,
     )
     resolved_review_kind = (
         (
@@ -244,16 +322,27 @@ def run_doctor(
     )
     review_runner_bin_ok = _runner_binary_ok(
         resolved_review_kind,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=True,
     )
     converge_runner_bin_ok = _runner_binary_ok(
-        cfg.converge_runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
+        cfg.converge_runner if cfg else None,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=False,
     )
     skeptic_verifier_runner_bin_ok = _runner_binary_ok(
         cfg.review_policy.skeptic_verifier_runner if cfg else None,
-        agy_bin=agy_bin,
-        codex_bin=codex_bin,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+        for_review=True,
     )
 
     orca_required = bool(
@@ -408,8 +497,9 @@ def run_doctor(
         "git_worktree_ok": git_repo_ok,
         "gh_available": gh_bin is not None,
         "openssl_available": openssl_bin is not None,
-        "codex_available": codex_bin is not None,
-        "antigravity_available": agy_bin is not None,
+        "codex_available": effective_codex_bin is not None,
+        "antigravity_available": effective_agy_bin is not None,
+        "runner_capabilities": runner_capabilities,
         "orca_required": orca_required,
         "orca_cli_bin": orca_cli_bin,
         "orca_available": orca_available,
@@ -518,13 +608,21 @@ def render_doctor_table(
         if rep["openssl_available"]
         else ("FAIL (required for GitHub App)" if rep["github_app_configured"] else "Optional"),
     )
+    runner_caps = rep.get("runner_capabilities")
+    caps_map = runner_caps if isinstance(runner_caps, dict) else {}
     table.add_row(
         "Antigravity CLI (agy)",
-        "Available" if rep["antigravity_available"] else "Optional (not found)",
+        _format_runner_capability_status(
+            caps_map.get(RunnerKind.ANTIGRAVITY.value),
+            binary_found=bool(rep["antigravity_available"]),
+        ),
     )
     table.add_row(
         "Codex CLI (codex)",
-        "Available" if rep["codex_available"] else "Optional (not found)",
+        _format_runner_capability_status(
+            caps_map.get(RunnerKind.CODEX.value),
+            binary_found=bool(rep["codex_available"]),
+        ),
     )
     effective_runners = rep.get("effective_runners")
     if isinstance(effective_runners, dict):

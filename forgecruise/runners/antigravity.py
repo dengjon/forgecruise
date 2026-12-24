@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any
 
+from forgecruise.config import RunnerKind
+from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -121,6 +123,9 @@ def _is_agy_print_timeout(detail: str, envelope: dict[str, Any] | None = None) -
 class AntigravityRunner:
     """Stdin-first subprocess adapter around `agy` CLI enforcing Reviewer epistemic isolation."""
 
+    runner_kind: RunnerKind = RunnerKind.ANTIGRAVITY
+    requires_explicit_consent: bool = True
+
     def __init__(
         self,
         *,
@@ -133,6 +138,7 @@ class AntigravityRunner:
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
         allow_shell_inspection: bool = True,
+        capabilities: RunnerCapabilities | None = None,
     ) -> None:
         self.agy_bin = shutil.which(agy_bin) or agy_bin
         self.model = model.strip() if isinstance(model, str) and model.strip() else None
@@ -151,6 +157,45 @@ class AntigravityRunner:
         self._runner_fn: SubprocessFn | None = runner_fn
         self._stop_event = stop_event
         self.allow_shell_inspection = allow_shell_inspection
+        if capabilities is not None:
+            normalized = capabilities.runner.strip().lower()
+            if normalized not in {RunnerKind.ANTIGRAVITY.value, "agy"}:
+                raise ValueError(
+                    f"Expected antigravity RunnerCapabilities, got {capabilities.runner!r}"
+                )
+            self._capabilities: RunnerCapabilities | None = capabilities.model_copy(
+                update={
+                    "runner": RunnerKind.ANTIGRAVITY.value,
+                    "requires_explicit_consent": True,
+                },
+                deep=True,
+            )
+        else:
+            self._capabilities = None
+
+    def probe_capabilities(self, *, bypass_cache: bool = False) -> RunnerCapabilities:
+        """Return probed `RunnerCapabilities` for Antigravity (always explicit-consent)."""
+        if self._capabilities is not None and not bypass_cache:
+            return self._capabilities.model_copy(
+                update={"requires_explicit_consent": True}, deep=True
+            )
+        if self._runner_fn is not None:
+            return RunnerCapabilities(
+                runner=RunnerKind.ANTIGRAVITY.value,
+                binary=self.agy_bin,
+                available=True,
+                coding_flags=["--dangerously-skip-permissions"],
+                review_flags=["--sandbox"],
+                supports_readonly_review=True,
+                requires_explicit_consent=True,
+                error=None,
+            )
+        caps = probe_runner_capabilities(
+            RunnerKind.ANTIGRAVITY,
+            binary=self.agy_bin,
+            bypass_cache=bypass_cache,
+        )
+        return caps.model_copy(update={"requires_explicit_consent": True}, deep=True)
 
     def _base_flags(
         self,
@@ -294,6 +339,18 @@ class AntigravityRunner:
     ) -> CodingResult:
         """Invoke `agy` in non-interactive edit mode streaming the prompt as NDJSON over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
+        if self._capabilities is not None:
+            if not self._capabilities.available or not self._capabilities.coding_flags:
+                detail = (
+                    self._capabilities.error
+                    or "Antigravity CLI does not advertise `--dangerously-skip-permissions`."
+                )
+                raise RunnerExecutionError(
+                    f"Antigravity coding mode unavailable for {self.agy_bin!r}: {detail}"
+                )
+            coding_flags = list(self._capabilities.coding_flags)
+        else:
+            coding_flags = ["--dangerously-skip-permissions"]
         prompt = build_coding_prompt(request, lessons)
         argv = [
             *self._base_flags(
@@ -301,7 +358,7 @@ class AntigravityRunner:
                 model=request.model,
                 effort=request.effort,
             ),
-            "--dangerously-skip-permissions",
+            *coding_flags,
         ]
         envelope, raw_stdout, elapsed_ms = self._invoke(
             argv,
@@ -326,6 +383,21 @@ class AntigravityRunner:
     ) -> ReviewResult:
         """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
+        if self._capabilities is not None:
+            if (
+                not self._capabilities.supports_readonly_review
+                or not self._capabilities.review_flags
+            ):
+                detail = (
+                    self._capabilities.error
+                    or "Antigravity CLI does not advertise `--sandbox` for review mode."
+                )
+                raise RunnerExecutionError(
+                    f"Antigravity review mode unavailable for {self.agy_bin!r}: {detail}"
+                )
+            review_flags = list(self._capabilities.review_flags)
+        else:
+            review_flags = ["--sandbox"]
         prompt, telemetry = build_review_prompt_with_telemetry(
             request,
             allow_shell_inspection=self.allow_shell_inspection,
@@ -337,7 +409,7 @@ class AntigravityRunner:
                 model=request.model,
                 effort=request.effort,
             ),
-            "--sandbox",
+            *review_flags,
             "--json-schema",
             schema,
         ]

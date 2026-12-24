@@ -638,3 +638,98 @@ def test_antigravity_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_te
     assert res_delta.truncated_bytes == res_cut.truncated_bytes
     assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
     assert res_delta.truncated_files == ["forgecruise/hosts/local.py"]
+
+
+def test_antigravity_runner_explicit_consent_metadata_and_factory_gating(tmp_path: Path) -> None:
+    import sys
+
+    from forgecruise.config import ConfigError, RunnerKind
+    from forgecruise.detect import clear_runner_capability_cache
+    from forgecruise.factory import build_runner
+
+    clear_runner_capability_cache()
+    fake_agy = tmp_path / "fake_agy.py"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.4')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    # 1. AntigravityRunner always declares requires_explicit_consent=True
+    runner = AntigravityRunner(agy_bin=str(fake_agy))
+    assert AntigravityRunner.requires_explicit_consent is True
+    assert runner.requires_explicit_consent is True
+    assert "lessons" not in inspect.signature(runner.run_review).parameters
+
+    caps = runner.probe_capabilities()
+    assert caps.runner == "antigravity"
+    assert caps.version == "1.6.4"
+    assert caps.available is True
+    assert caps.supports_readonly_review is True
+    assert caps.requires_explicit_consent is True
+    assert caps.coding_flags == ["--dangerously-skip-permissions"]
+    assert caps.review_flags == ["--sandbox"]
+
+    # Attempting to inject requires_explicit_consent=False still preserves True
+    overridden = AntigravityRunner(
+        agy_bin=str(fake_agy),
+        capabilities=caps.model_copy(update={"requires_explicit_consent": False}),
+    )
+    assert overridden.probe_capabilities().requires_explicit_consent is True
+
+    # 2. Factory enforces explicit consent for agy and forbids implicit mock / provider switching
+    with pytest.raises(ConfigError, match="explicit user consent"):
+        build_runner(RunnerKind.ANTIGRAVITY, explicit_consent=False)
+
+    consented = build_runner(RunnerKind.ANTIGRAVITY, explicit_consent=True, capabilities=caps)
+    assert isinstance(consented, AntigravityRunner)
+    assert consented.probe_capabilities().requires_explicit_consent is True
+
+    with pytest.raises(ConfigError, match="capability mismatch"):
+        build_runner(RunnerKind.CODEX, capabilities=caps)
+
+    with pytest.raises(ConfigError, match="refusing implicit fallback to mock"):
+        build_runner("unsupported_runner")  # type: ignore[arg-type]
+
+    # 3. Non-truncated read-only review with allow_shell_inspection=False omits git diff
+    captured_prompts: list[str] = []
+
+    def fake_review(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured_prompts.append(json.loads(input)["message"]["content"])
+        envelope = {
+            "status": "SUCCESS",
+            "response": '{"summary":"Clean.","findings":[]}',
+            "structured_output": {"summary": "Clean.", "findings": []},
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    ro_runner = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=fake_review,
+        allow_shell_inspection=False,
+    )
+    ro_res = ro_runner.run_review(
+        ReviewRequest(
+            run_id="run-ro",
+            spec=_sample_spec(),
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+safe = True\n",
+            changed_files=["forgecruise/hosts/github.py"],
+        )
+    )
+    assert ro_res.passed is True
+    assert "control plane supplies the complete/sharded diff" in captured_prompts[0]
+    assert "git diff" not in captured_prompts[0]
+    assert "Active Engineering Lessons" not in captured_prompts[0]

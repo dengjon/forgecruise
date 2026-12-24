@@ -13,6 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from forgecruise.config import RunnerKind
+from forgecruise.detect import RunnerCapabilities, build_probe_env, probe_runner_capabilities
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -228,6 +230,9 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
 class CodexRunner:
     """Stdin-first subprocess adapter around `codex exec --json` enforcing Reviewer isolation."""
 
+    runner_kind: RunnerKind = RunnerKind.CODEX
+    requires_explicit_consent: bool = False
+
     def __init__(
         self,
         *,
@@ -241,6 +246,7 @@ class CodexRunner:
         stop_event: threading.Event | None = None,
         supports_output_schema: bool | None = None,
         allow_shell_inspection: bool = True,
+        capabilities: RunnerCapabilities | None = None,
     ) -> None:
         self.codex_bin = shutil.which(codex_bin) or codex_bin
         self.model = model.strip() if isinstance(model, str) and model.strip() else None
@@ -260,6 +266,57 @@ class CodexRunner:
         self._stop_event = stop_event
         self._supports_output_schema_cached: bool | None = supports_output_schema
         self.allow_shell_inspection = allow_shell_inspection
+        if capabilities is not None:
+            if capabilities.runner.strip().lower() != RunnerKind.CODEX.value:
+                raise ValueError(f"Expected codex RunnerCapabilities, got {capabilities.runner!r}")
+            self._capabilities: RunnerCapabilities | None = capabilities.model_copy(deep=True)
+        else:
+            self._capabilities = None
+
+    def probe_capabilities(self, *, bypass_cache: bool = False) -> RunnerCapabilities:
+        """Return probed `RunnerCapabilities` for this Codex CLI binary."""
+        if self._capabilities is not None and not bypass_cache:
+            return self._capabilities.model_copy(deep=True)
+        if self._runner_fn is not None:
+            return RunnerCapabilities(
+                runner=RunnerKind.CODEX.value,
+                binary=self.codex_bin,
+                available=True,
+                coding_flags=["--sandbox", "workspace-write", "--approve-for-me", "--ephemeral"],
+                review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
+                supports_readonly_review=True,
+                requires_explicit_consent=False,
+                error=None,
+            )
+        return probe_runner_capabilities(
+            RunnerKind.CODEX,
+            binary=self.codex_bin,
+            bypass_cache=bypass_cache,
+        )
+
+    def _coding_flags(self) -> list[str]:
+        caps = self.probe_capabilities()
+        if not caps.available or not caps.coding_flags:
+            detail = caps.error or (
+                f"Codex binary {self.codex_bin!r} does not advertise supported non-interactive "
+                "coding flags (`--sandbox workspace-write --approve-for-me` or `--full-auto`)."
+            )
+            raise RunnerExecutionError(
+                f"Codex coding mode unavailable for {self.codex_bin!r}: {detail}"
+            )
+        return list(caps.coding_flags)
+
+    def _review_flags(self) -> list[str]:
+        caps = self.probe_capabilities()
+        if not caps.supports_readonly_review or not caps.review_flags:
+            detail = caps.error or (
+                f"Codex binary {self.codex_bin!r} does not advertise `--sandbox read-only` "
+                "for read-only review."
+            )
+            raise RunnerExecutionError(
+                f"Codex read-only review unavailable for {self.codex_bin!r}: {detail}"
+            )
+        return list(caps.review_flags)
 
     def _supports_output_schema(self) -> bool:
         """Capability-gate `--output-schema` support without polluting injected test runners."""
@@ -268,7 +325,7 @@ class CodexRunner:
         if self._runner_fn is not None:
             self._supports_output_schema_cached = False
             return False
-        env = build_sanitized_env(extra_allow=set(CODEX_EXTRA_ENV_KEYS))
+        env = build_probe_env()
         try:
             probe = run_subprocess_bounded(
                 [self.codex_bin, "exec", "--help"],
@@ -276,7 +333,11 @@ class CodexRunner:
                 timeout_sec=5.0,
                 supervise=False,
             )
-            supported = "--output-schema" in (probe.stdout + "\n" + probe.stderr)
+            supported = (
+                not probe.timed_out
+                and probe.returncode == 0
+                and "--output-schema" in (probe.stdout + "\n" + probe.stderr)
+            )
         except OSError:
             supported = False
         self._supports_output_schema_cached = supported
@@ -367,14 +428,15 @@ class CodexRunner:
         *,
         stop_event: threading.Event | None = None,
     ) -> CodingResult:
-        """Invoke `codex exec --json --full-auto -- -` piping prompt over stdin."""
+        """Invoke `codex exec --json <probed-coding-flags> -- -` piping prompt over stdin."""
         effective_timeout = request.timeout_sec or self.coding_timeout_sec
+        coding_flags = self._coding_flags()
         prompt = build_coding_prompt(request, lessons)
         argv = [
             self.codex_bin,
             "exec",
             "--json",
-            "--full-auto",
+            *coding_flags,
             *self._model_effort_flags(model=request.model, effort=request.effort),
             "--",
             "-",
@@ -400,8 +462,9 @@ class CodexRunner:
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
-        """Invoke `codex exec --json --sandbox read-only -- -` with zero lessons over stdin."""
+        """Invoke `codex exec --json <probed-review-flags> -- -` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
+        review_flags = self._review_flags()
         prompt, telemetry = build_review_prompt_with_telemetry(
             request,
             allow_shell_inspection=self.allow_shell_inspection,
@@ -422,8 +485,7 @@ class CodexRunner:
                 self.codex_bin,
                 "exec",
                 "--json",
-                "--sandbox",
-                "read-only",
+                *review_flags,
                 *schema_flags,
                 *self._model_effort_flags(model=request.model, effort=request.effort),
                 "--",
