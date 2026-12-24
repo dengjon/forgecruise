@@ -146,6 +146,14 @@ def _parse_single_json_stdout(stdout: str) -> dict[str, Any]:
     return obj
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI SGR/CSI escape sequences so regex word-boundary checks work in CI terminals."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
 def _isolate_solo_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     state_root = tmp_path / "solo-state"
     monkeypatch.setenv(ENV_SOLO_STATE_DIR, str(state_root))
@@ -156,7 +164,7 @@ def test_solo_progressive_help_panels_and_flags() -> None:
     """Top-level `--help` groups commands progressively without altering existing L1-L4 commands."""
     res = cli_runner.invoke(app, ["--help"], env={"COLUMNS": "140"})
     assert res.exit_code == 0, res.stdout
-    out = res.stdout
+    out = _strip_ansi(res.stdout)
 
     idx_solo = out.index("Core Solo (Zero-Config)")
     idx_l12 = out.index("Spec & Quality Workflow (L1–L2)")
@@ -178,9 +186,10 @@ def test_solo_progressive_help_panels_and_flags() -> None:
     # Verify merge exposes --accept-unverified and strictly omits --force and --into
     merge_help = cli_runner.invoke(app, ["merge", "--help"], env={"COLUMNS": "140"})
     assert merge_help.exit_code == 0
-    assert "--accept-unverified" in merge_help.stdout
-    assert "--force" not in merge_help.stdout
-    assert "--into" not in merge_help.stdout
+    merge_help_out = _strip_ansi(merge_help.stdout)
+    assert "--accept-unverified" in merge_help_out
+    assert "--force" not in merge_help_out
+    assert "--into" not in merge_help_out
 
 
 def test_solo_do_goal_vs_file_mutual_exclusion_and_no_auto_exec_from_file(
@@ -364,11 +373,12 @@ def test_solo_trust_gate_non_tty_fail_closed_and_tty_prompt_and_simulated_reject
         ["do", "add a greet helper", "--agent", "mock", "--path", str(repo)],
         input="n\n",
     )
+    declined_err = _strip_ansi(declined.stderr)
     assert declined.exit_code == 1
-    assert "Solo Trust Gate" in declined.stderr
-    assert "pyproject.toml" in declined.stderr
-    assert "pytest -q" in declined.stderr
-    assert "[y]es (this run) / [a]lways (save to trust.json) / [N]o:" in declined.stderr
+    assert "Solo Trust Gate" in declined_err
+    assert "pyproject.toml" in declined_err
+    assert "pytest -q" in declined_err
+    assert "[y]es (this run) / [a]lways (save to trust.json) / [N]o:" in declined_err
     assert not SoloStore(repo).trust_path.exists()
 
     # 4. Interactive TTY prompt: answering 'a' saves trust.json and runs to SIMULATED receipt
@@ -381,14 +391,15 @@ def test_solo_trust_gate_non_tty_fail_closed_and_tty_prompt_and_simulated_reject
     assert approved_tty.exit_code == 0, (
         f"stdout={approved_tty.stdout}\nstderr={approved_tty.stderr}"
     )
-    assert "Verification Receipt — SOLO-001" in approved_tty.stdout
-    assert "SIMULATED (NOT MERGEABLE)" in approved_tty.stdout
-    assert "PathGuard:" in approved_tty.stdout
-    assert "Existing-Test Guard:" in approved_tty.stdout
-    assert "Independent Review:" in approved_tty.stdout
-    assert "Verify:" in approved_tty.stdout
-    assert "forgecruise diff SOLO-001" in approved_tty.stdout
-    assert "forgecruise drop SOLO-001" in approved_tty.stdout
+    approved_out = _strip_ansi(approved_tty.stdout)
+    assert "Verification Receipt — SOLO-001" in approved_out
+    assert "SIMULATED (NOT MERGEABLE)" in approved_out
+    assert "PathGuard:" in approved_out
+    assert "Existing-Test Guard:" in approved_out
+    assert "Independent Review:" in approved_out
+    assert "Verify:" in approved_out
+    assert "forgecruise diff SOLO-001" in approved_out
+    assert "forgecruise drop SOLO-001" in approved_out
     assert SoloStore(repo).trust_path.is_file()
 
     # 5. Subsequent non-TTY run reuses persisted trust.json seamlessly
