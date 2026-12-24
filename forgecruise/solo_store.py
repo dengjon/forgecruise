@@ -886,8 +886,18 @@ class SoloStore:
             and stored.review_runner == expected_review
         )
 
+    @staticmethod
+    def _needs_reconciliation(record: SoloTaskRecord) -> bool:
+        return record.status in {SoloTaskStatus.RUNNING, SoloTaskStatus.MERGING} or (
+            record.status == SoloTaskStatus.MERGED and record.cleanup_pending
+        )
+
     def reconcile_tasks(self, sandbox: LocalAncestorChecker) -> list[SoloTaskRecord]:
         """Deterministically reconcile interrupted `RUNNING` and `MERGING`/`cleanup_pending` tasks.
+
+        For each candidate task, acquires the per-task OS flock non-blockingly
+        (`mode="solo_reconcile"`, `skip_if_locked=True`), re-reads the task record while
+        holding the lock, and persists any state transition before releasing the lock:
 
         - Any `RUNNING` task whose per-task OS flock is not held transitions to
           `NEEDS_ATTENTION` (`failure_reason="Interrupted before completion"`), preserving
@@ -906,47 +916,54 @@ class SoloStore:
         reconciled: list[SoloTaskRecord] = []
 
         for record in self.list_tasks(include_terminal=True):
-            if record.status == SoloTaskStatus.RUNNING:
-                if self.is_task_lock_held(record.task_id):
-                    continue
-                updated = self.save_task(
-                    record.model_copy(
-                        update={
-                            "status": SoloTaskStatus.NEEDS_ATTENTION,
-                            "failure_reason": "Interrupted before completion",
-                        }
-                    )
-                )
-                reconciled.append(updated)
+            if not self._needs_reconciliation(record):
                 continue
 
-            if record.status == SoloTaskStatus.MERGING or (
-                record.status == SoloTaskStatus.MERGED and record.cleanup_pending
-            ):
-                if self.is_task_lock_held(record.task_id):
+            with self.task_lock(
+                record.task_id,
+                mode="solo_reconcile",
+                skip_if_locked=True,
+            ) as lock:
+                if lock.skipped:
                     continue
 
-                head_sha = (record.head_sha or "").strip() or None
-                merged_sha = (record.merged_sha or "").strip() or None
+                fresh = self.get_task(record.task_id)
+                if fresh is None or not self._needs_reconciliation(fresh):
+                    continue
+
+                if fresh.status == SoloTaskStatus.RUNNING:
+                    updated = self.save_task(
+                        fresh.model_copy(
+                            update={
+                                "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                "failure_reason": "Interrupted before completion",
+                            }
+                        )
+                    )
+                    reconciled.append(updated)
+                    continue
+
+                head_sha = (fresh.head_sha or "").strip() or None
+                merged_sha = (fresh.merged_sha or "").strip() or None
                 head_is_ancestor = bool(
-                    head_sha is not None and sandbox.is_local_ancestor(head_sha, record.base_branch)
+                    head_sha is not None and sandbox.is_local_ancestor(head_sha, fresh.base_branch)
                 )
 
                 if head_is_ancestor and head_sha is not None:
                     target_merged_sha = (
                         merged_sha
-                        if record.status == SoloTaskStatus.MERGED and merged_sha is not None
+                        if fresh.status == SoloTaskStatus.MERGED and merged_sha is not None
                         else head_sha
                     )
                     needs_update = (
-                        record.status != SoloTaskStatus.MERGED
-                        or record.merged_sha != target_merged_sha
-                        or not record.cleanup_pending
-                        or record.failure_reason is not None
+                        fresh.status != SoloTaskStatus.MERGED
+                        or fresh.merged_sha != target_merged_sha
+                        or not fresh.cleanup_pending
+                        or fresh.failure_reason is not None
                     )
                     if needs_update:
                         updated = self.save_task(
-                            record.model_copy(
+                            fresh.model_copy(
                                 update={
                                     "status": SoloTaskStatus.MERGED,
                                     "merged_sha": target_merged_sha,
@@ -959,35 +976,35 @@ class SoloStore:
                     continue
 
                 if (
-                    record.status == SoloTaskStatus.MERGED
+                    fresh.status == SoloTaskStatus.MERGED
                     and merged_sha is not None
                     and merged_sha != head_sha
-                    and sandbox.is_local_ancestor(merged_sha, record.base_branch)
+                    and sandbox.is_local_ancestor(merged_sha, fresh.base_branch)
                 ):
-                    if record.failure_reason is not None:
-                        updated = self.save_task(record.model_copy(update={"failure_reason": None}))
+                    if fresh.failure_reason is not None:
+                        updated = self.save_task(fresh.model_copy(update={"failure_reason": None}))
                         reconciled.append(updated)
                     continue
 
-                if record.status == SoloTaskStatus.MERGING:
+                if fresh.status == SoloTaskStatus.MERGING:
                     if head_sha is not None:
                         diagnostic = (
-                            f"Interrupted during merge before {record.base_branch} advanced "
+                            f"Interrupted during merge before {fresh.base_branch} advanced "
                             f"to {head_sha}; worktree preserved for inspection or retry."
                         )
                     else:
                         diagnostic = (
                             f"Interrupted during merge without a pinned head_sha for "
-                            f"{record.base_branch}; worktree preserved for inspection."
+                            f"{fresh.base_branch}; worktree preserved for inspection."
                         )
                 else:
                     diagnostic = (
-                        f"Cleanup halted: commit is not an ancestor of {record.base_branch}; "
+                        f"Cleanup halted: commit is not an ancestor of {fresh.base_branch}; "
                         "worktree preserved for inspection."
                     )
 
                 updated = self.save_task(
-                    record.model_copy(
+                    fresh.model_copy(
                         update={
                             "status": SoloTaskStatus.NEEDS_ATTENTION,
                             "merged_sha": None,
