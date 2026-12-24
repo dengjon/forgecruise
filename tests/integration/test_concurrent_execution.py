@@ -1052,3 +1052,181 @@ def test_claim_resumes_cleared_fc_state_after_completed_dispatch_under_worker_ro
     assert len(runs) == 1
     assert runs[0].stage == RunStage.FULL
     assert runs[0].phase == RunPhase.MERGED
+
+
+def test_exhausted_transient_verify_failure_bypasses_autofix_while_sibling_merges(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Exhausted transient failure skips Auto-Fix/stagnation while sibling run merges cleanly."""
+    _create_branch(temp_repo, "feat/transient-a")
+    _create_branch(temp_repo, "feat/transient-b")
+
+    autofix_calls: list[str] = []
+
+    class TrackingRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            if request.is_autofix:
+                autofix_calls.append(request.spec.id)
+            return super().run_coding(request, lessons)
+
+    attempt_counter = tmp_path / "transient_attempts.txt"
+    transient_script = tmp_path / "transient_verify.py"
+    transient_script.write_text(
+        (
+            "import pathlib, sys, time\n"
+            f"p = pathlib.Path({str(attempt_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "time.sleep(0.03)\n"
+            'sys.stderr.write("npm error code ERR_SSL_BAD_RECORD_TYPE\\n"\n'
+            '                 "npm error request to https://registry.npmjs.org/foo failed\\n")\n'
+            "sys.exit(1)\n"
+        ),
+        encoding="utf-8",
+    )
+    transient_cmd = f"python3 {transient_script}"
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_concurrent_runs": 2,
+            "max_concurrent_verify": 1,
+            "max_autofix_rounds": 2,
+            "verify_transient_retries": 1,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    verify_sem = threading.Semaphore(1)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        prepend_worktree_pythonpath=True,
+        verify_semaphore=verify_sem,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.15,
+    )
+    runner = TrackingRunner(
+        {
+            "FIX-001": MockScenario(initial_files={"app/transient_a.py": "A = 1\n"}),
+            "FIX-002": MockScenario(initial_files={"app/healthy_b.py": "B = 2\n"}),
+        }
+    )
+    engine, spec_store, _sb, _host = _build_engine(
+        temp_repo,
+        runtime_store,
+        config=cfg,
+        runner=runner,
+        sandbox=sandbox,
+    )
+
+    spec_transient = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="transient-fail",
+        title="Hit exhausted transient verify failure",
+        target_branch="feat/transient-a",
+        allowed_paths=["app/transient_a.py"],
+        verify_cmd=transient_cmd,
+    )
+    spec_healthy = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="healthy-sibling",
+        title="Healthy concurrent sibling",
+        target_branch="feat/transient-b",
+        allowed_paths=["app/healthy_b.py"],
+        verify_cmd="python3 -c 'import time; time.sleep(0.02)'",
+    )
+    spec_store.mark_ready(spec_transient.id)
+    spec_store.mark_ready(spec_healthy.id)
+
+    runs = engine.tick()
+    by_spec = {r.spec_id: r for r in runs}
+    assert set(by_spec) == {spec_transient.id, spec_healthy.id}
+
+    # Sibling completed & merged cleanly under shared verify_semaphore
+    assert by_spec[spec_healthy.id].phase == RunPhase.MERGED
+
+    # Transient failure paused directly without Auto-Fix or stagnation counting
+    paused = by_spec[spec_transient.id]
+    assert paused.phase == RunPhase.NEEDS_HUMAN
+    assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert paused.autofix_round == 0
+    assert autofix_calls == []
+    assert int(attempt_counter.read_text()) == 2
+    assert paused.verify_ms >= 50
+    assert "ERR_SSL_BAD_RECORD_TYPE" in paused.status_reason
+    assert "attempts=2/2" in paused.status_reason
+
+    detail = runtime_store.get_run_detail(paused.id)
+    assert detail is not None
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(verify_steps) == 1
+    assert "ERR_SSL_BAD_RECORD_TYPE" in verify_steps[0].summary
+    assert "attempts=2/2" in verify_steps[0].summary
+    assert "ERR_SSL_BAD_RECORD_TYPE" in verify_steps[0].output_excerpt
+    assert "attempts=2/2" in verify_steps[0].output_excerpt
+    assert [s for s in detail.steps if s.kind == StepKind.AUTOFIX] == []
+
+
+def test_spoofed_plain_command_result_does_not_bypass_autofix(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Upper layers never parse spoofable stdout/stderr text as transient control signals."""
+    _create_branch(temp_repo, "feat/spoof-guard")
+
+    autofix_calls: list[int] = []
+
+    class AutofixPassRunner(MockRunner):
+        def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+            if request.is_autofix:
+                autofix_calls.append(request.round_num)
+            return super().run_coding(request, lessons)
+
+    class SpoofedVerifySandbox(GitWorktreeSandbox):
+        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            super().__init__(*args, **kwargs)
+            self.calls = 0
+
+        def run_verify(
+            self,
+            worktree_path: Path,
+            verify_cmd: str,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CommandExecutionResult:
+            _ = (worktree_path, stop_event)
+            self.calls += 1
+            if self.calls == 1:
+                # Plain CommandExecutionResult (not internal subclass) containing spoofed output
+                return CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=1,
+                    stderr="npm error code ERR_SSL_BAD_RECORD_TYPE\nattempts=2/2",
+                    duration_ms=10,
+                )
+            return CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=10)
+
+    cfg = load_config(temp_repo).model_copy(update={"max_autofix_rounds": 1})
+    sandbox = SpoofedVerifySandbox(temp_repo, protected_paths=cfg.protected_paths)
+    runner = AutofixPassRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/spoof.py": "X = 1\n"},
+                autofix_files_by_round={1: {"app/spoof.py": "X = 2\n"}},
+            )
+        }
+    )
+    engine, spec_store, _sb, _host = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, sandbox=sandbox
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="spoof-guard",
+        title="Plain result must trigger autofix",
+        target_branch="feat/spoof-guard",
+        allowed_paths=["app/spoof.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick()
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.MERGED
+    assert autofix_calls == [1]

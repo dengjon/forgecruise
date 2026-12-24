@@ -22,7 +22,12 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
-from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+from forgecruise.workspace import (
+    GitWorktreeSandbox,
+    TransientVerifyFailure,
+    WorkspaceError,
+    extract_transient_verify_failure,
+)
 
 
 def is_target_unchanged(
@@ -207,7 +212,7 @@ def run_trial_merge_verify(
     round_num: int,
     *,
     stop_event: threading.Event | None = None,
-) -> tuple[RunRecord, bool, str]:
+) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
     step = runtime.record_step(
         run.id,
         round_num,
@@ -229,15 +234,29 @@ def run_trial_merge_verify(
         verify_cmd,
         stop_event=stop_event,
     )
-    fail_log = _format_local_verify_failure(res) if not res.succeeded else ""
-    summary = (
-        f"Trial-merge verification passed against {spec.target_branch!r} ({cur_target_sha[:8]})"
-        if res.succeeded
-        else (
+    transient = extract_transient_verify_failure(res)
+    if res.succeeded:
+        fail_log = ""
+        summary = (
+            f"Trial-merge verification passed against {spec.target_branch!r} ({cur_target_sha[:8]})"
+        )
+    elif transient is not None:
+        transient_tag = (
+            f"transient verification infra failure "
+            f"({transient.reason_code}, attempts={transient.attempts}/{transient.max_attempts})"
+        )
+        local_fail = _format_local_verify_failure(res)
+        fail_log = f"[{transient_tag}]\n{local_fail}"
+        summary = (
+            f"Trial-merge verification failed against {spec.target_branch!r} "
+            f"({cur_target_sha[:8]}) due to {transient_tag} (exit={res.exit_code})"
+        )
+    else:
+        fail_log = _format_local_verify_failure(res)
+        summary = (
             f"Trial-merge verification failed against {spec.target_branch!r} "
             f"({cur_target_sha[:8]}, exit={res.exit_code})"
         )
-    )
     runtime.finish_step(
         step,
         StepStatus.PASSED if res.succeeded else StepStatus.FAILED,
@@ -249,6 +268,15 @@ def run_trial_merge_verify(
         run.model_copy(update={"verify_ms": run.verify_ms + res.duration_ms})
     )
     status_word = "passed" if res.succeeded else "failed"
+    event_payload: dict[str, object] = {
+        "target_branch": spec.target_branch,
+        "target_sha": cur_target_sha,
+        "passed": res.succeeded,
+    }
+    if transient is not None:
+        event_payload["transient_reason_code"] = transient.reason_code
+        event_payload["attempts"] = transient.attempts
+        event_payload["max_attempts"] = transient.max_attempts
     runtime.store.append_event(
         "run.merge_reverified",
         (
@@ -257,10 +285,22 @@ def run_trial_merge_verify(
         ),
         spec_id=spec.id,
         run_id=run.id,
-        payload={
-            "target_branch": spec.target_branch,
-            "target_sha": cur_target_sha,
-            "passed": res.succeeded,
-        },
+        payload=event_payload,
     )
-    return run, res.succeeded, fail_log
+    return run, res.succeeded, fail_log, transient
+
+
+def format_trial_merge_pause_reason(
+    target_branch: str,
+    verify_cmd: str,
+    transient: TransientVerifyFailure | None,
+) -> str:
+    """Build a safe human pause reason for a trial-merge verification failure."""
+    if transient is not None:
+        return (
+            f"Trial-merge verification paused against updated {target_branch!r} "
+            f"due to transient verification infra failure "
+            f"({transient.reason_code}, attempts={transient.attempts}/{transient.max_attempts}; "
+            f"{verify_cmd}); Auto-Fix skipped."
+        )
+    return f"Trial-merge verification failed against updated {target_branch!r} ({verify_cmd})."

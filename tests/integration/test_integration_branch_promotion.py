@@ -5,13 +5,16 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from forgecruise.config import ProjectConfig, load_config, specs_root_path
+from forgecruise.config import HandoffMode, ProjectConfig, load_config, specs_root_path
 from forgecruise.engine import WorkflowEngine
+from forgecruise.handoff import GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BaseSyncStrategy,
     CheckStatus,
     FindingSeverity,
+    HandoffStage,
+    HandoffState,
     Lesson,
     LessonStatus,
     MergeStrategy,
@@ -868,3 +871,156 @@ def test_promotion_final_blocker_audit_catches_cross_module_blocker_zero_provisi
     merged = engine.approve_pr(promo.id, approver="lead")
     assert merged.phase == RunPhase.MERGED
     assert "bool(tok)" in (temp_repo / "app" / "auth_core.py").read_text(encoding="utf-8")
+
+
+def test_trial_merge_exhausted_transient_failure_pauses_directly_in_both_drift_modes(
+    tmp_path: Path, temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Exhausted transient trial-merge verify pauses directly for allow_drift_autofix=True/False."""
+    bare_origin = tmp_path / "bare-origin-tm.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare_origin))
+    _git(temp_repo, "remote", "add", "origin", str(bare_origin))
+    _git(temp_repo, "push", "-u", "origin", "main")
+    _git(temp_repo, "branch", "feat/drift-target")
+    _git(temp_repo, "push", "-u", "origin", "feat/drift-target")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "handoff_mode": HandoffMode.GIT_STATE,
+            "verify_transient_retries": 1,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    channel = GitStateChannel(temp_repo, single_repo=True)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.02,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    runner = MockRunner()
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        handoff_channel=channel,
+    )
+
+    for idx, (allow_drift_autofix, reason_code, stage) in enumerate(
+        [
+            (True, "ERR_SSL_BAD_RECORD_TYPE", HandoffStage.CONVERGE),
+            (False, "ECONNRESET", HandoffStage.CONVERGE),
+        ],
+        start=1,
+    ):
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug=f"tm-transient-{idx}",
+            title=f"Trial merge transient {idx}",
+            target_branch="feat/drift-target",
+            allowed_paths=[f"app/tm_{idx}.py"],
+        )
+        spec_store.mark_ready(spec.id)
+
+        branch_name = f"fc/{spec.id}-{spec.slug}"
+        wt, base_sha = sandbox.prepare_worktree(spec.id, branch_name, "feat/drift-target")
+        (wt / "app" / f"tm_{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, f"fix: add tm_{idx}")
+        pr = host.ensure_pull_request(
+            spec=spec,
+            branch_name=branch_name,
+            target_branch="feat/drift-target",
+            head_sha=head_sha,
+            body="test PR",
+        )
+        run = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                branch_name=branch_name,
+                target_branch="feat/drift-target",
+                worktree_path=str(wt),
+                base_sha=base_sha,
+                head_sha=head_sha,
+                pr_number=pr.number,
+                pr_url=pr.url,
+                pr_approved=True,
+                max_autofix_rounds=2,
+            )
+        )
+        runtime_store.record_verification(
+            run.id, engine.runtime.verification_fingerprint(spec, head_sha, "converge")
+        )
+
+        # Advance feat/drift-target so MergeQueue triggers trial-merge verification
+        _commit_on_branch(
+            temp_repo,
+            "feat/drift-target",
+            {f"app/unrelated_{idx}.py": f"DRIFT = {idx}\n"},
+            f"chore: advance target branch {idx}",
+        )
+        _git(temp_repo, "push", "origin", "feat/drift-target")
+
+        counter_file = tmp_path / f"tm_mode_{idx}_count.txt"
+        verify_script = tmp_path / f"tm_mode_{idx}_verify.py"
+        verify_script.write_text(
+            (
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({str(counter_file)!r})\n"
+                "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+                "p.write_text(str(n))\n"
+                f'sys.stderr.write("npm error code {reason_code}\\n")\n'
+                'sys.stderr.write("npm error request to https://registry.npmjs.org/a failed\\n")\n'
+                "sys.exit(1)\n"
+            ),
+            encoding="utf-8",
+        )
+        verify_cmd = f"python3 {verify_script}"
+
+        outcome = engine.merge_queue.land(
+            spec,
+            run,
+            pr,
+            worktree_path=wt,
+            base_sha=base_sha,
+            verify_cmd=verify_cmd,
+            allow_drift_autofix=allow_drift_autofix,
+            round_num=0,
+            handoff_stage=stage,
+        )
+
+        assert outcome.merged is False
+        assert outcome.drift_verify_failure is None
+        assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+        assert outcome.run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert int(counter_file.read_text()) == 2
+        assert reason_code in outcome.run.status_reason
+        assert "attempts=2/2" in outcome.run.status_reason
+
+        detail = runtime_store.get_run_detail(outcome.run.id)
+        assert detail is not None
+        verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+        assert len(verify_steps) == 1
+        assert reason_code in verify_steps[0].summary
+        assert "attempts=2/2" in verify_steps[0].summary
+        assert reason_code in verify_steps[0].output_excerpt
+        assert "attempts=2/2" in verify_steps[0].output_excerpt
+
+        envelope = channel.get_envelope(cfg.project_name, spec.id)
+        assert envelope is not None
+        assert envelope.stage == stage
+        assert envelope.state == HandoffState.NEEDS_HUMAN
+        assert envelope.gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert reason_code in envelope.reason
+        assert "attempts=2/2" in envelope.reason
+        assert reason_code in envelope.error_excerpt
+        assert "attempts=2/2" in envelope.error_excerpt
+
+        sandbox.cleanup_worktree(wt)

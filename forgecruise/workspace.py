@@ -15,13 +15,25 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from forgecruise.config import worktrees_dir_path
+from pydantic import PrivateAttr
+
+from forgecruise.config import (
+    VERIFY_ENV_ALLOWED_KEYS,
+    VERIFY_ENV_CASE_PAIRS,
+    VERIFY_PROXY_ENV_KEYS,
+    validate_verify_cache_dir,
+    validate_verify_env_allowlist,
+    validate_verify_env_value,
+    validate_verify_proxy_url,
+    worktrees_dir_path,
+)
 from forgecruise.models import (
     CommandExecutionResult,
     DiffManifestEntry,
@@ -75,6 +87,223 @@ SENSITIVE_ENV_KEYS: frozenset[str] = frozenset(
 
 class WorkspaceError(RuntimeError):
     """Raised when Git worktree management or verification setup fails."""
+
+
+@dataclass(frozen=True)
+class TransientVerifyFailure:
+    """Safe control-plane metadata for an exhausted transient verification infra failure."""
+
+    reason_code: str
+    attempts: int
+    max_attempts: int
+
+
+class _VerifyExecutionResult(CommandExecutionResult):
+    """Internal verify result carrying control-plane-only transient retry metadata."""
+
+    _attempts: int = PrivateAttr(default=1)
+    _max_attempts: int = PrivateAttr(default=1)
+    _transient_reason_code: str | None = PrivateAttr(default=None)
+    _transient_exhausted: bool = PrivateAttr(default=False)
+    _timed_out: bool = PrivateAttr(default=False)
+    _cancelled: bool = PrivateAttr(default=False)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        command: str,
+        exit_code: int,
+        stdout: str = "",
+        stderr: str = "",
+        duration_ms: int = 0,
+        attempts: int = 1,
+        max_attempts: int = 1,
+        transient_reason_code: str | None = None,
+        transient_exhausted: bool = False,
+        timed_out: bool = False,
+        cancelled: bool = False,
+    ) -> _VerifyExecutionResult:
+        obj = cls(
+            command=command,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
+            duration_ms=duration_ms,
+        )
+        obj._attempts = attempts
+        obj._max_attempts = max_attempts
+        obj._transient_reason_code = transient_reason_code
+        obj._transient_exhausted = transient_exhausted
+        obj._timed_out = timed_out
+        obj._cancelled = cancelled
+        return obj
+
+    @property
+    def attempts(self) -> int:
+        return self._attempts
+
+    @property
+    def max_attempts(self) -> int:
+        return self._max_attempts
+
+    @property
+    def transient_reason_code(self) -> str | None:
+        return self._transient_reason_code
+
+    @property
+    def transient_exhausted(self) -> bool:
+        return self._transient_exhausted
+
+    @property
+    def timed_out(self) -> bool:
+        return self._timed_out
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
+def extract_transient_verify_failure(
+    result: CommandExecutionResult,
+) -> TransientVerifyFailure | None:
+    """Return transient infra metadata iff `result` is an exhausted internal verify result."""
+    if (
+        isinstance(result, _VerifyExecutionResult)
+        and result.transient_exhausted
+        and result.transient_reason_code
+    ):
+        return TransientVerifyFailure(
+            reason_code=result.transient_reason_code,
+            attempts=result.attempts,
+            max_attempts=result.max_attempts,
+        )
+    return None
+
+
+_CERT_VERIFY_ERROR_RE = re.compile(
+    r"(?:"
+    r"\bCERT_[A-Z0-9_]+\b"
+    r"|\bUNABLE_TO_VERIFY_LEAF_SIGNATURE\b"
+    r"|\bUNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?\b"
+    r"|\bSELF_SIGNED_CERT_IN_CHAIN\b"
+    r"|\bDEPTH_ZERO_SELF_SIGNED_CERT\b"
+    r"|\bERR_TLS_CERT_ALTNAME_INVALID\b"
+    r"|\bCERTIFICATE_VERIFY_FAILED\b"
+    r"|x509:\s*certificate"
+    r")",
+    re.IGNORECASE,
+)
+
+_CONFLICTING_VERIFY_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\bAssertionError\b"
+    r"|Traceback \(most recent call last\):"
+    r"|={3,}\s*(?:FAILURES|ERRORS)\s*={3,}"
+    r"|short test summary info"
+    r"|(?:^|\n)\s*FAILED\s+\S+::"
+    r"|(?:^|\n)\s*FAIL\s+\S+\.(?:test|spec)\.[jt]sx?\b"
+    r"|(?:^|\n)\s*---\s*FAIL:"
+    r"|test result:\s*FAILED"
+    r"|\b\d+\s+failed\b"
+    r"|(?:^|\n)\s*E\s+assert\b"
+    r"|\berror\s+TS\d+:"
+    r"|\berror\[E\d+\]:"
+    r"|Found\s+\d+\s+errors?\s+in\s+\d+\s+files?"
+    r"|would reformat\b"
+    r"|\b(?:SyntaxError|ReferenceError|NameError|ImportError|ModuleNotFoundError):"
+    r"|\bTypeError:(?!\s*fetch failed\b)"
+    r"|npm\s+(?:error|ERR!)\s+Lifecycle script\b"
+    r"|CONFLICT\s*\("
+    r"|Trial merge with\b.*\bfailed:"
+    r"|Automatic merge failed"
+    r"|merge conflict"
+    r")",
+    re.IGNORECASE,
+)
+
+_PKG_MANAGER_NETWORK_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"\bnpm\s+(?:error|ERR!|warn|http)\b"
+    r"|\bERR_PNPM_[A-Z0-9_]+\b"
+    r"|\bpnpm\s+(?:ERR_PNPM|error)\b"
+    r"|\byarn\b.*(?:error|network|ETIMEDOUT|ECONNRESET)"
+    r"|\bcorepack\b"
+    r"|\bFetchError:"
+    r"|request to https?://\S+ failed"
+    r"|registry\.npmjs\.org"
+    r"|pypi\.org|files\.pythonhosted\.org"
+    r"|pip\._vendor\.urllib3"
+    r"|Could not fetch URL"
+    r"|error:\s*Failed to download"
+    r")",
+    re.IGNORECASE,
+)
+
+_TRANSIENT_TRANSPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ERR_SSL_BAD_RECORD_TYPE", re.compile(r"\bERR_SSL_BAD_RECORD_TYPE\b")),
+    ("ECONNRESET", re.compile(r"\bECONNRESET\b")),
+    ("ETIMEDOUT", re.compile(r"\b(?:ETIMEDOUT|ESOCKETTIMEDOUT)\b")),
+    ("EAI_AGAIN", re.compile(r"\bEAI_AGAIN\b")),
+    ("ENOTFOUND", re.compile(r"\bENOTFOUND\b")),
+    ("SOCKET_HANG_UP", re.compile(r"\bsocket hang up\b", re.IGNORECASE)),
+    ("FETCH_FAILED", re.compile(r"\bfetch failed\b", re.IGNORECASE)),
+)
+
+
+def _classify_transient_verify_failure(
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    *,
+    timed_out: bool,
+    cancelled: bool,
+) -> str | None:
+    """Conservatively classify package-manager transient network/TLS transport failures."""
+    if timed_out or cancelled or exit_code in {0, 124, 137, 143}:
+        return None
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+    if not combined:
+        return None
+    if _CERT_VERIFY_ERROR_RE.search(combined):
+        return None
+    if _CONFLICTING_VERIFY_FAILURE_RE.search(combined):
+        return None
+    if not _PKG_MANAGER_NETWORK_CONTEXT_RE.search(combined):
+        return None
+    for reason_code, pattern in _TRANSIENT_TRANSPORT_PATTERNS:
+        if pattern.search(combined):
+            return reason_code
+    return None
+
+
+def _acquire_semaphore_cancellable(
+    sem: threading.Semaphore | None,
+    *,
+    stop_event: threading.Event | None,
+    deadline: float | None,
+) -> Literal["acquired", "cancelled", "timed_out"]:
+    """Acquire `sem` cancellably under `stop_event` and monotonic `deadline`."""
+    if sem is None:
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled"
+        if deadline is not None and time.monotonic() >= deadline:
+            return "timed_out"
+        return "acquired"
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return "cancelled"
+        wait = 0.05
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timed_out"
+            wait = min(wait, remaining)
+        if sem.acquire(blocking=True, timeout=wait):
+            if stop_event is not None and stop_event.is_set():
+                sem.release()
+                return "cancelled"
+            return "acquired"
 
 
 class GitRepoLocks:
@@ -357,6 +586,52 @@ def run_subprocess_bounded(
     )
 
 
+def _resolve_validated_verify_env(
+    source: Mapping[str, str],
+    *,
+    verify_env_allowlist: Sequence[str] | None,
+    verify_proxy_url: str | None,
+    verify_cache_dir: str | None,
+) -> dict[str, str]:
+    """Validate and resolve strictly allowlisted verify env vars and local-only overrides."""
+    allowed_keys = validate_verify_env_allowlist(verify_env_allowlist, err_cls=WorkspaceError)
+    resolved: dict[str, str] = {}
+    for key in allowed_keys:
+        if key not in VERIFY_ENV_ALLOWED_KEYS or key in SENSITIVE_ENV_KEYS:
+            raise WorkspaceError(f"Unsupported verify environment key: {key}")
+        if key not in source:
+            continue
+        raw_val = source[key]
+        if raw_val == "":
+            continue
+        resolved[key] = validate_verify_env_value(key, raw_val, err_cls=WorkspaceError)
+
+    for upper_key, lower_key in VERIFY_ENV_CASE_PAIRS:
+        if (
+            upper_key in resolved
+            and lower_key in resolved
+            and resolved[upper_key] != resolved[lower_key]
+        ):
+            raise WorkspaceError(
+                f"Conflicting verify environment values for {upper_key!r} and {lower_key!r}."
+            )
+
+    if verify_proxy_url is not None:
+        validated_proxy = validate_verify_proxy_url(
+            verify_proxy_url, key_name="verify_proxy_url", err_cls=WorkspaceError
+        )
+        for proxy_key in VERIFY_PROXY_ENV_KEYS:
+            resolved[proxy_key] = validated_proxy
+
+    if verify_cache_dir is not None:
+        validated_cache = validate_verify_cache_dir(
+            verify_cache_dir, key_name="verify_cache_dir", err_cls=WorkspaceError
+        )
+        resolved["npm_config_cache"] = validated_cache
+
+    return resolved
+
+
 def build_sanitized_env(
     base_env: dict[str, str] | None = None,
     *,
@@ -364,6 +639,9 @@ def build_sanitized_env(
     extra_env: dict[str, str] | None = None,
     include_engine_python: bool = True,
     isolated_home: Path | str | None = None,
+    verify_env_allowlist: Sequence[str] | None = None,
+    verify_proxy_url: str | None = None,
+    verify_cache_dir: str | None = None,
 ) -> dict[str, str]:
     """Construct a minimal environment stripping tokens, SSH sockets, and Git overrides."""
     source = dict(os.environ) if base_env is None else dict(base_env)
@@ -380,6 +658,19 @@ def build_sanitized_env(
             continue
         if key in allowed:
             clean[key] = value
+
+    if (
+        verify_env_allowlist is not None
+        or verify_proxy_url is not None
+        or verify_cache_dir is not None
+    ):
+        validated_verify = _resolve_validated_verify_env(
+            source,
+            verify_env_allowlist=verify_env_allowlist,
+            verify_proxy_url=verify_proxy_url,
+            verify_cache_dir=verify_cache_dir,
+        )
+        clean.update(validated_verify)
 
     if include_engine_python:
         py_bin_dir = str(Path(sys.executable).parent)
@@ -609,11 +900,40 @@ class GitWorktreeSandbox:
         git_bin: str = "git",
         git_timeout_sec: int = 120,
         verify_timeout_sec: int = 300,
+        verify_env_allowlist: Sequence[str] | None = None,
+        verify_proxy_url: str | None = None,
+        verify_cache_dir: str | None = None,
+        verify_transient_retries: int = 0,
+        verify_total_budget_sec: int | None = None,
+        verify_retry_backoff_sec: float = 2.0,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
         repo_locks: GitRepoLocks | None = None,
         verify_semaphore: threading.Semaphore | None = None,
     ) -> None:
+        if isinstance(verify_transient_retries, bool) or not (0 <= verify_transient_retries <= 3):
+            raise WorkspaceError("Invalid verify_transient_retries: expected integer in 0..3.")
+        if verify_total_budget_sec is not None and (
+            isinstance(verify_total_budget_sec, bool) or verify_total_budget_sec < 1
+        ):
+            raise WorkspaceError("Invalid verify_total_budget_sec: expected positive integer.")
+        validated_allowlist = validate_verify_env_allowlist(
+            verify_env_allowlist, err_cls=WorkspaceError
+        )
+        validated_proxy = (
+            validate_verify_proxy_url(
+                verify_proxy_url, key_name="verify_proxy_url", err_cls=WorkspaceError
+            )
+            if verify_proxy_url is not None
+            else None
+        )
+        validated_cache = (
+            validate_verify_cache_dir(
+                verify_cache_dir, key_name="verify_cache_dir", err_cls=WorkspaceError
+            )
+            if verify_cache_dir is not None
+            else None
+        )
         self.repo_root = repo_root
         self.protected_paths = list(protected_paths)
         self.worktrees_root = worktrees_root or worktrees_dir_path(repo_root)
@@ -624,6 +944,12 @@ class GitWorktreeSandbox:
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
         self.git_timeout_sec = git_timeout_sec
         self.verify_timeout_sec = verify_timeout_sec
+        self.verify_env_allowlist: tuple[str, ...] = tuple(validated_allowlist)
+        self.verify_proxy_url = validated_proxy
+        self.verify_cache_dir = validated_cache
+        self.verify_transient_retries = verify_transient_retries
+        self.verify_total_budget_sec = verify_total_budget_sec
+        self.verify_retry_backoff_sec = max(0.0, float(verify_retry_backoff_sec))
         self.author_name = author_name
         self.author_email = author_email
         self.repo_locks = repo_locks or GitRepoLocks()
@@ -1874,7 +2200,7 @@ class GitWorktreeSandbox:
         *,
         stop_event: threading.Event | None = None,
     ) -> CommandExecutionResult:
-        """Execute `verify_cmd` inside `worktree_path` with sanitized env & isolated HOME."""
+        """Execute `verify_cmd` inside `worktree_path` with sanitized env & bounded retry."""
         extra_env: dict[str, str] = {
             "FORGECRUISE_WORKTREE_DIR": str(worktree_path),
             "FORGECRUISE_REPO_DIR": str(self.repo_root),
@@ -1886,50 +2212,265 @@ class GitWorktreeSandbox:
         if self.project_id:
             extra_env["FORGECRUISE_PROJECT_ID"] = self.project_id
 
-        sem_ctx = self.verify_semaphore if self.verify_semaphore is not None else nullcontext()
-        with sem_ctx, tempfile.TemporaryDirectory(prefix="fc-verify-home-") as isolated_home:
-            env = build_sanitized_env(
-                include_engine_python=self.include_engine_python,
-                extra_env=extra_env,
-                isolated_home=isolated_home,
-            )
-            if self.prepend_worktree_pythonpath:
-                existing_pp = env.get("PYTHONPATH", "").strip()
-                env["PYTHONPATH"] = (
-                    f"{worktree_path}{os.pathsep}{existing_pp}"
-                    if existing_pp
-                    else str(worktree_path)
-                )
-            res = run_subprocess_bounded(
-                ["/bin/sh", "-c", verify_cmd],
-                cwd=worktree_path,
-                env=env,
-                timeout_sec=self.verify_timeout_sec,
+        max_attempts = 1 + max(0, self.verify_transient_retries)
+        start_mono = time.monotonic()
+        budget_deadline: float | None = (
+            start_mono + self.verify_total_budget_sec
+            if self.verify_total_budget_sec is not None
+            else None
+        )
+        total_duration_ms = 0
+        last_transient: tuple[BoundedSubprocessResult, str, int] | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            acquire_state = _acquire_semaphore_cancellable(
+                self.verify_semaphore,
                 stop_event=stop_event,
+                deadline=budget_deadline,
             )
-            if res.timed_out:
-                return CommandExecutionResult(
+            if acquire_state == "cancelled":
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=143,
+                    stdout=last_transient[0].stdout if last_transient is not None else "",
+                    stderr="Verification cancelled by stop signal",
+                    duration_ms=total_duration_ms,
+                    attempts=last_transient[2] if last_transient is not None else 0,
+                    max_attempts=max_attempts,
+                    cancelled=True,
+                )
+            if acquire_state == "timed_out":
+                if last_transient is not None:
+                    prev_res, prev_reason, prev_attempts = last_transient
+                    return _VerifyExecutionResult.create(
+                        command=verify_cmd,
+                        exit_code=prev_res.returncode,
+                        stdout=prev_res.stdout,
+                        stderr=prev_res.stderr,
+                        duration_ms=total_duration_ms,
+                        attempts=prev_attempts,
+                        max_attempts=max_attempts,
+                        transient_reason_code=prev_reason,
+                        transient_exhausted=True,
+                    )
+                return _VerifyExecutionResult.create(
                     command=verify_cmd,
                     exit_code=124,
-                    stdout=res.stdout,
-                    stderr=f"Verification timed out after {self.verify_timeout_sec}s",
-                    duration_ms=res.duration_ms,
+                    stdout="",
+                    stderr=(
+                        f"Verification timed out after total budget "
+                        f"({self.verify_total_budget_sec}s)"
+                    ),
+                    duration_ms=total_duration_ms,
+                    attempts=0,
+                    max_attempts=max_attempts,
+                    timed_out=True,
                 )
+
+            try:
+                attempt_timeout: float = float(self.verify_timeout_sec)
+                budget_capped = False
+                if budget_deadline is not None:
+                    remaining_budget = budget_deadline - time.monotonic()
+                    if remaining_budget <= 0:
+                        if last_transient is not None:
+                            prev_res, prev_reason, prev_attempts = last_transient
+                            return _VerifyExecutionResult.create(
+                                command=verify_cmd,
+                                exit_code=prev_res.returncode,
+                                stdout=prev_res.stdout,
+                                stderr=prev_res.stderr,
+                                duration_ms=total_duration_ms,
+                                attempts=prev_attempts,
+                                max_attempts=max_attempts,
+                                transient_reason_code=prev_reason,
+                                transient_exhausted=True,
+                            )
+                        return _VerifyExecutionResult.create(
+                            command=verify_cmd,
+                            exit_code=124,
+                            stdout="",
+                            stderr=(
+                                f"Verification timed out after total budget "
+                                f"({self.verify_total_budget_sec}s)"
+                            ),
+                            duration_ms=total_duration_ms,
+                            attempts=0,
+                            max_attempts=max_attempts,
+                            timed_out=True,
+                        )
+                    if remaining_budget < attempt_timeout:
+                        attempt_timeout = remaining_budget
+                        budget_capped = True
+
+                with tempfile.TemporaryDirectory(prefix="fc-verify-home-") as isolated_home:
+                    env = build_sanitized_env(
+                        include_engine_python=self.include_engine_python,
+                        extra_env=extra_env,
+                        isolated_home=isolated_home,
+                        verify_env_allowlist=self.verify_env_allowlist,
+                        verify_proxy_url=self.verify_proxy_url,
+                        verify_cache_dir=self.verify_cache_dir,
+                    )
+                    if self.prepend_worktree_pythonpath:
+                        existing_pp = env.get("PYTHONPATH", "").strip()
+                        env["PYTHONPATH"] = (
+                            f"{worktree_path}{os.pathsep}{existing_pp}"
+                            if existing_pp
+                            else str(worktree_path)
+                        )
+                    res = run_subprocess_bounded(
+                        ["/bin/sh", "-c", verify_cmd],
+                        cwd=worktree_path,
+                        env=env,
+                        timeout_sec=attempt_timeout,
+                        stop_event=stop_event,
+                    )
+            finally:
+                if self.verify_semaphore is not None:
+                    self.verify_semaphore.release()
+
+            total_duration_ms += res.duration_ms
             if res.cancelled:
-                return CommandExecutionResult(
+                return _VerifyExecutionResult.create(
                     command=verify_cmd,
                     exit_code=res.returncode,
                     stdout=res.stdout,
                     stderr="Verification cancelled by stop signal",
-                    duration_ms=res.duration_ms,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    cancelled=True,
                 )
-            return CommandExecutionResult(
-                command=verify_cmd,
-                exit_code=res.returncode,
-                stdout=res.stdout,
-                stderr=res.stderr,
-                duration_ms=res.duration_ms,
+            if res.timed_out:
+                timeout_msg = (
+                    f"Verification timed out after total budget ({self.verify_total_budget_sec}s)"
+                    if budget_capped
+                    else f"Verification timed out after {self.verify_timeout_sec}s"
+                )
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=124,
+                    stdout=res.stdout,
+                    stderr=timeout_msg,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    timed_out=True,
+                )
+            if res.returncode == 0:
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=0,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                )
+
+            reason_code = _classify_transient_verify_failure(
+                res.returncode,
+                res.stdout,
+                res.stderr,
+                timed_out=res.timed_out,
+                cancelled=res.cancelled,
             )
+            if reason_code is None:
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                )
+
+            last_transient = (res, reason_code, attempt)
+            if attempt >= max_attempts:
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    transient_reason_code=reason_code,
+                    transient_exhausted=True,
+                )
+
+            if stop_event is not None and stop_event.is_set():
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=143,
+                    stdout=res.stdout,
+                    stderr="Verification cancelled by stop signal",
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    cancelled=True,
+                )
+
+            backoff_sec = min(15.0, self.verify_retry_backoff_sec * (2 ** (attempt - 1)))
+            if budget_deadline is not None:
+                remaining_before_backoff = budget_deadline - time.monotonic()
+                if remaining_before_backoff <= 0 or remaining_before_backoff <= backoff_sec:
+                    return _VerifyExecutionResult.create(
+                        command=verify_cmd,
+                        exit_code=res.returncode,
+                        stdout=res.stdout,
+                        stderr=res.stderr,
+                        duration_ms=total_duration_ms,
+                        attempts=attempt,
+                        max_attempts=max_attempts,
+                        transient_reason_code=reason_code,
+                        transient_exhausted=True,
+                    )
+
+            if backoff_sec > 0:
+                if stop_event is not None:
+                    if stop_event.wait(backoff_sec):
+                        return _VerifyExecutionResult.create(
+                            command=verify_cmd,
+                            exit_code=143,
+                            stdout=res.stdout,
+                            stderr="Verification cancelled by stop signal",
+                            duration_ms=total_duration_ms,
+                            attempts=attempt,
+                            max_attempts=max_attempts,
+                            cancelled=True,
+                        )
+                else:
+                    time.sleep(backoff_sec)
+
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                return _VerifyExecutionResult.create(
+                    command=verify_cmd,
+                    exit_code=res.returncode,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    duration_ms=total_duration_ms,
+                    attempts=attempt,
+                    max_attempts=max_attempts,
+                    transient_reason_code=reason_code,
+                    transient_exhausted=True,
+                )
+
+        assert last_transient is not None  # pragma: no cover - loop always returns
+        prev_res, prev_reason, prev_attempts = last_transient
+        return _VerifyExecutionResult.create(
+            command=verify_cmd,
+            exit_code=prev_res.returncode,
+            stdout=prev_res.stdout,
+            stderr=prev_res.stderr,
+            duration_ms=total_duration_ms,
+            attempts=prev_attempts,
+            max_attempts=max_attempts,
+            transient_reason_code=prev_reason,
+            transient_exhausted=True,
+        )
 
     def _invoke_run_verify(
         self,

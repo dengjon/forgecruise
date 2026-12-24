@@ -42,6 +42,7 @@ from forgecruise.pr_report import (
     PrReportContext,
 )
 from forgecruise.review import evaluate_convergence_progress
+from forgecruise.workspace import extract_transient_verify_failure
 
 
 def build_promotion_member_rows(
@@ -627,6 +628,51 @@ def execute_verify_and_ci(
                 stop_event=stop_event,
             )
         )
+
+    transient_failure = extract_transient_verify_failure(cmd_res)
+    if transient_failure is not None:
+        transient_tag = (
+            f"transient verification infra failure "
+            f"({transient_failure.reason_code}, "
+            f"attempts={transient_failure.attempts}/{transient_failure.max_attempts})"
+        )
+        local_fail = _format_local_verify_failure(cmd_res)
+        failure_excerpt = f"[{transient_tag}]\n{local_fail}"
+        step_summary = (
+            f"Local verification failed due to {transient_tag} (exit={cmd_res.exit_code})"
+        )
+        if verify_step is not None:
+            runtime.finish_step(
+                verify_step,
+                StepStatus.FAILED,
+                step_summary,
+                duration_ms=cmd_res.duration_ms,
+                output_excerpt=_excerpt(failure_excerpt),
+            )
+        else:
+            runtime.record_step(
+                run.id,
+                round_num,
+                StepKind.VERIFY,
+                StepStatus.FAILED,
+                step_summary,
+                duration_ms=cmd_res.duration_ms,
+                output_excerpt=_excerpt(failure_excerpt),
+            )
+        run = runtime.store.update_run(
+            run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+        )
+        pause_reason = (
+            f"Verification paused due to {transient_tag} ({verify_cmd}); Auto-Fix skipped."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            pause_reason,
+            handoff_stage=cfg.handoff_stage,
+            error_excerpt=failure_excerpt,
+        )
+        return "paused", paused, current_pr, ""
 
     if not cfg.sync_pr and cfg.check_remote_ci and cmd_res.succeeded and current_pr is None:
         pr_ok, current_pr, run = sync_pr_for_round(
