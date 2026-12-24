@@ -290,7 +290,49 @@ pr_report:
 
 ## CLI Command Reference
 
-### Workspace Setup, Multi-Repo Onboarding & Health
+Top-level `forgecruise --help` organizes commands progressively across three panels: **Core Solo (Zero-Config)** (`L0`), **Spec & Quality Workflow (`L1–L2`)**, and **Multi-Project & Team (`L3–L4`)**.
+
+### Core Solo — Zero-Config Local Execution (L0)
+
+Run directly inside any existing Git repository with zero `.forgecruise/` config files. State is stored outside the repo under `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/` (override via `FORGECRUISE_SOLO_STATE_DIR`):
+
+```bash
+# Run an isolated, verified solo task (GOAL and --file are mutually exclusive; --file never auto-executes embedded commands)
+forgecruise do "<goal>" \
+  [--file <path>] \
+  [--allow <rel-path>]... \
+  [--authorize-protected <rel-path>]... \
+  [--protect <rel-path>]... \
+  [--verify "<cmd>" | --no-verify] \
+  [--agent codex|antigravity|agy|mock] \
+  [--reviewer codex|antigravity|agy|mock] \
+  [--model <id>] [--effort low|medium|high] \
+  [--rounds 2] [--timeout 3600] [--branch <local-branch>] \
+  [--trust-repo] [--path <repo-dir>] [--json]
+
+# Reconcile interrupted tasks via Git truth and list active (or --all) solo tasks
+forgecruise tasks [--all] [--path <repo-dir>] [--json]
+
+# Inspect deterministic pinned base_sha..head_sha patch (--binary --full-index) or --stat summary
+forgecruise diff <SOLO-ID> [--stat] [--path <repo-dir>]
+
+# Fail-closed zero-drift ff-only landing onto local base_branch (explicit task ID required; rejects SIMULATED)
+forgecruise merge <SOLO-ID> [--accept-unverified] [--path <repo-dir>] [--json]
+
+# Safely discard a non-active solo worktree, temp branch, and isolated cache (--force required for manual edits)
+forgecruise drop <SOLO-ID> [--force] [--path <repo-dir>] [--json]
+```
+
+Key L0 CLI & Trust Guarantees:
+- **Strict `--json` stdout discipline**: Startup summaries, Trust Gate prompts, and independent `stderr` progress heartbeats (`[solo] SOLO-001 | stage=... | elapsed=... | changed=...`) write exclusively to `stderr`; `--json` emits strictly one redacted JSON object on `stdout` across both success and error paths.
+- **Separate path & tamper guards**: `--allow` narrows editable scope but **never** bypasses `protected_paths` (`.github/`, `.forgecruise/`) or existing-test / verification-control tamper guards (`pyproject.toml`, `pytest.ini`, `conftest.py`, `package.json`, `Makefile`, `vitest.config.*`, `jest.config.*`). Use `--authorize-protected <path>` explicitly when intentional edits to those files are required.
+- **Trust Gate & `trust.json`**: Repo-sourced verify commands and auto-approving providers (`agy`) prompt on interactive TTY (`[y]es / [a]lways / [N]o`) and fail closed (`error_code: "trust_required"`) in non-TTY/CI unless `--trust-repo` is passed or a matching config fingerprint exists in out-of-repo `trust.json`.
+- **Real-Runner Smoke Benchmark Checklist (`codex` 0.178+ / `agy`)**: Never equate `--agent mock` or fake-CLI test timings with live model convergence. To qualify a real runner environment:
+  1. Confirm `forgecruise doctor --json` and capability probing (`codex exec --help` advertising `--sandbox workspace-write --approve-for-me` + `--sandbox read-only`, or `agy --help`).
+  2. Run a scoped real-runner `forgecruise do "..." --agent codex --trust-repo --json` (and separately with `--agent agy --trust-repo --json`) against a local repo with real unit tests; record observed `duration_ms`, `review_rounds`, `autofix_rounds`, `added_test_files`, and final `status`.
+  3. Inspect `forgecruise diff <ID> --stat`, land with `forgecruise merge <ID> --json`, and confirm zero working-tree or worktree residuals.
+
+### Workspace Setup, Multi-Repo Onboarding & Health (L1–L4)
 
 ```bash
 forgecruise init [--path .] [--name my-service] [--default-branch main] [--pr-template] [--json]

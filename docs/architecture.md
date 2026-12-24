@@ -1,6 +1,8 @@
 # Control-Plane Architecture & Sandbox
 
-ForgeCruise separates **persistent engineering intent** (tracked in Git under `.forgecruise/config.yaml` and `specs/`, or inside a dedicated multi-project control-plane workspace via `.forgecruise/workspace.yaml` and `projects/<id>/`) from **ephemeral execution state** (stored in `.forgecruise/state/`, ignored by Git). During active runs and human-gate pauses, transient phases (`active`, `needs_human`) remain exclusively in SQLite WAL and are projected onto `SpecView` via `forgecruise/projections.py` without dirtying tracked `spec.md` files.
+ForgeCruise separates **persistent engineering intent** from **ephemeral execution state** across every progressive layer:
+- **L0 Zero-Config Solo** stores all state (`tasks/<ID>.json`, `trust.json`, `repo.lock`, `locks/<ID>.lock`, `worktrees/<ID>/`, `caches/<ID>/`) strictly outside the target repository under `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/` (`FORGECRUISE_SOLO_STATE_DIR`) with `0o700`/`0o600` permissions, zero repo pollution, and zero mutations to L1–L4 SQLite or `spec.md` files.
+- **L1–L4 Spec & Multi-Project Control Plane** tracks `Spec` contracts in Git under `.forgecruise/config.yaml` and `specs/` (or inside a dedicated multi-project workspace via `.forgecruise/workspace.yaml` and `projects/<id>/`) while keeping ephemeral runtime state in gitignored `.forgecruise/state/` SQLite WAL (projected onto `SpecView` via `forgecruise/projections.py` without dirtying tracked `spec.md` files).
 
 ## Component Map
 
@@ -37,6 +39,19 @@ flowchart TD
     Host --> BitbucketH["hosts/bitbucket.py (BitbucketAdapter)"]
 ```
 
+## L0 Zero-Config Solo Core Modules
+
+The L0 Solo path reuses the same hardened sandbox (`GitWorktreeSandbox`), 0-Lessons independent review (`ReviewOrchestrator`), process-group supervision (`_supervise.py`), and `ProcessFileLock` primitives as L1–L4 while adding four focused modules:
+
+- **`forgecruise/detect.py`**: Strictly read-only, hook-disabled (`-c core.hooksPath=/dev/null --no-optional-locks`) repository precondition checker, raw `.forgecruise/config.yaml` inspector, static manifest verification candidate discovery, bounded cached CLI capability prober (`probe_runner_capabilities` for Codex 0.178+ `--sandbox workspace-write --approve-for-me` / `--sandbox read-only` and Antigravity `agy` consent detection), and Python editable-install import-shadowing detector (`check_python_import_shadowing`).
+- **`forgecruise/solo_store.py`**: Out-of-repo versioned persistence (`schema_version: 1` `SoloTaskRecord` and `SoloTrustRecord`), symlink-safe `0o700`/`0o600` atomic writes, `git_common_dir`-keyed `ProcessFileLockSet` coordination (acquiring `<state>/repo.lock` alongside any existing L1 `.forgecruise/state/orchestrator.lock` in sorted canonical path order), per-task liveness `flock` (`locks/<ID>.lock`), and Git-truth crash reconciliation (`reconcile_tasks`).
+- **`forgecruise/solo.py`**: Frozen-commit 6-step `SoloTaskRunner` (Coding -> Commit -> PathGuard -> Operation-Aware Existing-Test & Verification-Control Guard -> 0-Lessons Independent Review -> Frozen Verify with isolated per-task caches) and fail-closed zero-drift `SoloLander` (`diff`, two-phase `MERGING -> MERGED` `ff-only` `--no-overwrite-ignore` landing, and safe `drop`).
+- **`forgecruise/cli/solo.py`**: Progressive L0 CLI commands (`do`, `tasks`, `diff`, `merge`, `drop`), transparent `stderr` startup summary and independent daemon-timer heartbeat (never mixed into `--json` `stdout`), explicit TTY/non-TTY Trust Gate, and clean `SIGINT`/`SIGTERM` stop-event wiring.
+
+### Honest Same-UID Trust Boundary
+
+L0 Solo protects against accidental branch clobbering, Git hook execution, leaked API tokens, host toolchain cache pollution, test tampering, and editable-install false greens. However, `verify_cmd` and runner CLIs execute under the engineer's local OS user UID rather than inside a VM or rootless container. Always treat the Trust Gate (`trust.json` / `--trust-repo`) as an explicit code-execution consent boundary for repository-defined verification scripts and auto-approving providers (`agy`).
+
 ## Decomposed Engine Package (`forgecruise/engine/`) & Shared Wiring
 
 The orchestration core is decomposed into focused modules under `forgecruise/engine/`, wired consistently through `forgecruise/factory.py`:
@@ -47,7 +62,10 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 - **`merge_queue.py`**: Per-branch serialized Merge Queue with `trial_merge_verify` freshness checks before landing into advancing target branches.
 - **`promotion.py`**: Integration branch Promotion Spec draining, drift checks (`base_sync_strategy`), and holistic zero-lessons `integration_review`.
 - **`reconciler.py`**: Startup crash recovery reconciling interrupted transient runs (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`).
+- **`_pr_guard.py`**: Shared PR branch-identity, live `head_sha`, and confirmed-merge validation guards used across landing and external-merge recovery.
 - **Shared Cross-Cutting Modules**:
+  - `forgecruise/_safe_files.py`: Directory-fd `O_NOFOLLOW` regular-file readers and atomic replacers for checkout-relative mutable files (`spec.md` immutability and `fc/state`).
+  - `forgecruise/_supervise.py`: Linux `PR_SET_CHILD_SUBREAPER` subprocess wrapper used by `run_subprocess_bounded` so detached descendants (including grandchildren holding stdout open) terminate cleanly on timeout or `SIGINT`.
   - `forgecruise/factory.py`: Shared `EngineFactory` assembling runners, hosts, sandboxes, and `WorktreeObserver` instances identically across CLI, daemon, and tests.
   - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`), uniform secret redaction, and Harness summaries.
   - `forgecruise/hosts/_common.py`: Shared HTTP retry, pagination, PR comment metadata, and auth helpers reused by GitHub, GitLab, and Bitbucket Cloud/Server adapters.
