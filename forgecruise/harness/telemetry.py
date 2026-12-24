@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 from forgecruise.models import (
     FindingDisposition,
     ReviewFinding,
     RunPhase,
     RunRecord,
+    RuntimeEvent,
     StageLatencyStats,
     TelemetryReport,
 )
@@ -27,6 +29,19 @@ def compute_percentiles(values: list[int]) -> StageLatencyStats:
 
 def _run_key(project_id: str | None, run_id: str) -> tuple[str, str]:
     return ((project_id or "").strip(), run_id)
+
+
+def _safe_nonneg_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return 0
+    return 0
 
 
 def filter_findings_for_runs(
@@ -64,9 +79,42 @@ def filter_findings_for_runs(
     return matched
 
 
+def filter_events_for_runs(
+    runs: Sequence[RunRecord],
+    events: Sequence[RuntimeEvent],
+) -> list[tuple[tuple[str, str], RuntimeEvent]]:
+    """Filter `events` strictly to included `(project_id, run_id)` pairs."""
+    if not runs or not events:
+        return []
+    included_keys = {_run_key(run.project_id, run.id) for run in runs}
+    distinct_projects = {(run.project_id or "").strip() for run in runs}
+    single_project_id = next(iter(distinct_projects)) if len(distinct_projects) == 1 else None
+    run_ids_only = {run.id for run in runs}
+
+    matched: list[tuple[tuple[str, str], RuntimeEvent]] = []
+    for event in events:
+        if not event.run_id:
+            continue
+        e_proj = (event.project_id or "").strip()
+        if e_proj:
+            key = (e_proj, event.run_id)
+            if key in included_keys:
+                matched.append((key, event))
+        elif single_project_id is not None:
+            if event.run_id in run_ids_only:
+                matched.append(((single_project_id, event.run_id), event))
+        else:
+            key = ("", event.run_id)
+            if key in included_keys:
+                matched.append((key, event))
+    return matched
+
+
 def compute_telemetry(
     runs: list[RunRecord],
     findings: list[ReviewFinding],
+    *,
+    events: Sequence[RuntimeEvent] | None = None,
 ) -> TelemetryReport:
     """Aggregate honest execution KPIs and stage duration distributions across `runs`."""
     total_runs = len(runs)
@@ -127,7 +175,50 @@ def compute_telemetry(
         and (finding.original_severity or finding.severity).blocks_merge
     ]
     blocking_findings_evaluated_count = len(blocking_evaluated)
-    if blocking_findings_evaluated_count > 0:
+
+    skeptic_invoked_findings = 0
+    skeptic_confirmed = 0
+    skeptic_refuted = 0
+    skeptic_skipped_same_model = 0
+    skeptic_skipped_unknown_model = 0
+    has_skeptic_events = False
+
+    if events is not None:
+        for _rkey, ev in filter_events_for_runs(runs, events):
+            payload = ev.payload if isinstance(ev.payload, dict) else {}
+            if ev.event_type == "review.skeptic_verified":
+                has_skeptic_events = True
+                confirmed = _safe_nonneg_int(payload.get("confirmed", 0))
+                refuted = _safe_nonneg_int(payload.get("refuted", 0))
+                verdicts_total = _safe_nonneg_int(payload.get("verdicts_total", 0))
+                raw_candidates = payload.get("candidates")
+                if raw_candidates is not None:
+                    invoked_n = _safe_nonneg_int(raw_candidates)
+                else:
+                    invoked_n = max(verdicts_total, confirmed + refuted)
+                is_completed = payload.get("completed", True) is not False
+                skeptic_invoked_findings += invoked_n
+                if is_completed:
+                    skeptic_confirmed += confirmed
+                    skeptic_refuted += refuted
+            elif ev.event_type == "review.skeptic_skipped":
+                has_skeptic_events = True
+                skip_reason = str(payload.get("skip_reason") or "").strip().lower()
+                skipped_n = _safe_nonneg_int(payload.get("candidates", 0))
+                if skip_reason == "same_model":
+                    skeptic_skipped_same_model += skipped_n
+                elif skip_reason in {"unknown_default", "unknown_model"}:
+                    skeptic_skipped_unknown_model += skipped_n
+
+    if has_skeptic_events:
+        # Use completed Skeptic verdicts as the denominator so skipped or errored runs
+        # never distort the refutation rate.
+        skeptic_completed = skeptic_confirmed + skeptic_refuted
+        if skeptic_completed > 0:
+            false_positive_filter_rate = round(skeptic_refuted / skeptic_completed, 4)
+        else:
+            false_positive_filter_rate = 0.0
+    elif blocking_findings_evaluated_count > 0:
         refuted_blocking = sum(
             1
             for finding in blocking_evaluated
@@ -157,6 +248,11 @@ def compute_telemetry(
         human_intervention_rate=intervention_rate,
         findings_refuted_count=findings_refuted_count,
         false_positive_filter_rate=false_positive_filter_rate,
+        skeptic_invoked_findings=skeptic_invoked_findings,
+        skeptic_confirmed=skeptic_confirmed,
+        skeptic_refuted=skeptic_refuted,
+        skeptic_skipped_same_model=skeptic_skipped_same_model,
+        skeptic_skipped_unknown_model=skeptic_skipped_unknown_model,
         coding_latency=compute_percentiles(coding_samples),
         review_latency=compute_percentiles(review_samples),
         autofix_latency=compute_percentiles(autofix_samples),

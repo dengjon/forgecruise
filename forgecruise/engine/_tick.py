@@ -69,12 +69,16 @@ def resolve_runner_wiring(
 
     eff_review = review_runner or runner
     if isinstance(eff_review, OrcaAgentRunner):
-        from forgecruise.factory import _default_headless_review_kind, build_runner
+        from forgecruise.engine._helpers import resolve_stage_runner_config
+        from forgecruise.factory import build_runner
 
+        rev_kind, rev_model, rev_effort, _ = resolve_stage_runner_config(
+            config, "review", execution_stage="dispatch"
+        )
         eff_review = build_runner(
-            _default_headless_review_kind(config),
-            model=config.review_model,
-            effort=config.review_effort,
+            rev_kind,
+            model=rev_model,
+            effort=rev_effort,
             review_timeout_sec=config.review_timeout_sec,
         )
     eff_converge = converge_runner or runner

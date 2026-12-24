@@ -11,6 +11,7 @@ from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine._lifecycle import init_converge_run
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._review_ops import can_skip_initial_local_checks
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -168,6 +169,18 @@ def run_converge_stage(
         and existing_pr.state == PullRequestState.OPEN
         and runtime.resolve_live_pr_head_sha(branch, existing_pr) == resume_verified_head_sha
     )
+    skip_review = bool(spec.is_promotion and not spec.integration_review)
+    if verified and not can_skip_initial_local_checks(
+        runtime,
+        spec=spec,
+        run_id=run.id,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        stage="converge",
+        skip_review=skip_review,
+    ):
+        verified = False
+
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     conv_cfg = ConvergenceConfig(
         stage="converge",
@@ -179,6 +192,7 @@ def run_converge_stage(
         sync_pr=True,
         check_remote_ci=True,
         commit_round0=False,
+        skip_review=skip_review,
         skip_initial_local_checks=verified,
         post_review_comments=True,
     )

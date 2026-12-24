@@ -510,12 +510,23 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert len(mock_runner.review_calls) == 1
         assert mock_runner.review_calls[0].review_mode == ReviewMode.FULL
 
-        # 2. Non-mock LLM runner with mode="auto" automatically runs Skeptic Verifier
+        # 2. Non-mock LLM runner with mode="auto":
+        #    - Same-model / unknown-default skips zero-signal self-audit cleanly
+        #    - Heterogeneous verifier model runs Skeptic Verifier automatically
         class FakeLLMRunner:
-            def __init__(self, *, refute: bool = True, fail_verifier: bool = False) -> None:
+            def __init__(
+                self,
+                *,
+                refute: bool = True,
+                fail_verifier: bool = False,
+                model: str | None = None,
+                runner_kind: str = "fakellm",
+            ) -> None:
                 self.calls: list[ReviewRequest] = []
                 self.refute = refute
                 self.fail_verifier = fail_verifier
+                self.model = model
+                self.runner_kind = runner_kind
 
             def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
                 return CodingResult(summary="noop")
@@ -551,11 +562,39 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
                     duration_ms=40,
                 )
 
-        llm_refute = FakeLLMRunner(refute=True)
+        # 2a. Same runner + unknown default model skips Skeptic under mode="auto"
+        same_default_llm = FakeLLMRunner(refute=True, model=None)
+        same_default_orch = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=same_default_llm,
+            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+        )
+        res_skipped = same_default_orch.execute_review(
+            run_id="run-020b",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=["app/calc.py"],
+        )
+        assert res_skipped.passed is False
+        assert [c.review_mode for c in same_default_llm.calls] == [ReviewMode.FULL]
+        assert "identity_certainty=unknown" in res_skipped.output_log
+        assert res_skipped.skeptic_summary is not None
+        assert res_skipped.skeptic_summary.invoked is False
+        assert res_skipped.skeptic_summary.skip_reason == "unknown_default"
+
+        # 2b. Heterogeneous model runs Skeptic Verifier automatically under mode="auto"
+        llm_refute = FakeLLMRunner(refute=True, model="reviewer-model-a")
         llm_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=llm_refute,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="auto",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_refuted = llm_orch.execute_review(
             run_id="run-021",
@@ -579,11 +618,14 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert len(res_refuted.verdicts) == 1
 
         # 3. Transient verifier error fails safe by preserving original blocking finding
-        llm_flaky = FakeLLMRunner(fail_verifier=True)
+        llm_flaky = FakeLLMRunner(fail_verifier=True, model="reviewer-model-a")
         flaky_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=llm_flaky,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="auto",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_failsafe = flaky_orch.execute_review(
             run_id="run-022",
@@ -600,9 +642,9 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert res_failsafe.findings[0].disposition == FindingDisposition.ACTIVE
         assert "Fail-safe fallback" in res_failsafe.output_log
 
-        # 4. Separate skeptic_verifier_runner and mode="off"
-        primary_llm = FakeLLMRunner(refute=False)
-        dedicated_verifier = FakeLLMRunner(refute=True)
+        # 4. Separate heterogeneous skeptic_verifier_runner (distinct runner kind) and mode="off"
+        primary_llm = FakeLLMRunner(refute=False, runner_kind="codex")
+        dedicated_verifier = FakeLLMRunner(refute=True, runner_kind="antigravity")
         split_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=primary_llm,
@@ -624,11 +666,14 @@ def test_orchestrator_skeptic_verifier_auto_mode_failsafe_and_readonly_guard(
         assert len(dedicated_verifier.calls) == 1
         assert dedicated_verifier.calls[0].review_mode == ReviewMode.SKEPTIC_VERIFY
 
-        off_llm = FakeLLMRunner(refute=True)
+        off_llm = FakeLLMRunner(refute=True, model="reviewer-model-a")
         off_orch = ReviewOrchestrator(
             sandbox=sandbox,
             runner=off_llm,
-            policy=ReviewPolicyConfig(skeptic_verifier_mode="off"),
+            policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="off",
+                skeptic_verifier_model="verifier-model-b",
+            ),
         )
         res_off = off_orch.execute_review(
             run_id="run-024",
@@ -732,7 +777,7 @@ def test_shard_retry_only_repeats_failed_shard(
 
     runner = Mock(run_review=review)
     orch = ReviewOrchestrator(
-        sandbox=Mock(),
+        sandbox=Mock(spec=["snapshot_worktree_state"]),
         runner=runner,
         policy=ReviewPolicyConfig(shard_large_diffs=True, shard_diff_threshold_bytes=8192),
     )

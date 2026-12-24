@@ -334,12 +334,37 @@ def test_evaluate_convergence_progress_stagnation_and_oscillation() -> None:
     assert ok_stag2 is False
     assert "2 consecutive" in reason_stag2
 
-    # Increasing count trips
+    # Increasing unresolved count trips (prior blocker "a" still open)
     ok_inc, reason_inc = evaluate_convergence_progress(
-        [1, 2], [{"a"}, {"b", "c"}], max_stagnant_rounds=1
+        [1, 2], [{"a"}, {"a", "b"}], max_stagnant_rounds=1
     )
     assert ok_inc is False
     assert "1 -> 2" in reason_inc
+
+    # Genuine closure + newly grounded delta defect ([A] -> [B]) advances within budget
+    assert evaluate_convergence_progress(
+        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, True]
+    ) == (True, "")
+    assert evaluate_convergence_progress(
+        [1, 2],
+        [{"a"}, {"b", "c"}],
+        max_stagnant_rounds=1,
+        round_prior_ledger_closed=[False, True],
+    ) == (True, "")
+    # Without verified prior closure, [A] -> [B] trips stagnation guard
+    ok_unclosed, _ = evaluate_convergence_progress(
+        [1, 1], [{"a"}, {"b"}], max_stagnant_rounds=1, round_prior_ledger_closed=[False, False]
+    )
+    assert ok_unclosed is False
+    # [A] -> [B] -> [A] finding oscillation trips immediately
+    ok_aba, reason_aba = evaluate_convergence_progress(
+        [1, 1, 1],
+        [{"a"}, {"b"}, {"a"}],
+        max_stagnant_rounds=1,
+        round_prior_ledger_closed=[False, True, True],
+    )
+    assert ok_aba is False
+    assert "identical blocking finding set" in reason_aba
 
     # Ping-pong oscillation: finding absent in round r-1 reappears in round r even when count drops
     ok_osc, reason_osc = evaluate_convergence_progress(
@@ -466,7 +491,7 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
         sha_r1 = sandbox.commit_all(wt_path, "fix: update VAL")
         full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
 
-        # Round 1 -> DELTA_VERIFY mode downgrades untouched-file major finding -> passes!
+        # Round 1 -> split LEDGER_AUDIT + DELTA_ATTACK downgrades untouched-file major -> passes!
         res_r1 = orchestrator.execute_review(
             run_id="run-001",
             spec=spec,
@@ -480,11 +505,14 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             prior_findings=build_issue_ledger(res_r0.findings),
         )
         assert res_r1.passed is True
-        assert runner.review_calls[1].review_mode == ReviewMode.DELTA_VERIFY
+        assert runner.review_calls[1].review_mode == ReviewMode.LEDGER_AUDIT
         assert runner.review_calls[1].prev_head_sha == sha_r0
         assert runner.review_calls[1].delta_changed_files == ["app/fix_target.py"]
         assert "-VAL = 1" in runner.review_calls[1].delta_diff_text
         assert len(runner.review_calls[1].prior_findings) == 1
+        assert runner.review_calls[2].review_mode == ReviewMode.DELTA_ATTACK
+        assert runner.review_calls[2].prior_findings == []
+        assert runner.review_calls[2].delta_changed_files == ["app/fix_target.py"]
         assert res_r1.findings[0].severity == FindingSeverity.MINOR
         assert res_r1.findings[0].original_severity == FindingSeverity.MAJOR
         assert res_r1.findings[0].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
@@ -504,7 +532,24 @@ def test_review_orchestrator_delta_verify_full_policy_and_readonly_guard(
             policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FULL),
         )
         assert res_r1_full.passed is False
-        assert runner.review_calls[2].review_mode == ReviewMode.FULL
+        assert runner.review_calls[3].review_mode == ReviewMode.FULL
+
+        # Explicit legacy review_mode=DELTA_VERIFY preserves single-step legacy mode
+        res_r1_legacy = orchestrator.execute_review(
+            run_id="run-001",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/fix_target.py", "app/untouched.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=build_issue_ledger(res_r0.findings),
+            review_mode=ReviewMode.DELTA_VERIFY,
+        )
+        assert res_r1_legacy.passed is True
+        assert runner.review_calls[4].review_mode == ReviewMode.DELTA_VERIFY
 
         # Read-only snapshot guard trips if a rogue reviewer writes into the worktree
         class MutatingReviewRunner(MockRunner):
@@ -594,5 +639,99 @@ def test_review_orchestrator_delta_verify_keeps_dotfile_regression_blocking(
         assert runner.review_calls[0].delta_changed_files == [".github/workflows/ci.yml"]
         assert res_r1.findings[0].severity == FindingSeverity.MAJOR
         assert res_r1.findings[0].disposition == FindingDisposition.ACTIVE
+    finally:
+        sandbox.cleanup_worktree(wt_path)
+
+
+def test_delta_attack_coverage_accounting_recovery_and_fail_closed_gate(
+    temp_repo: Path,
+) -> None:
+    from forgecruise.models import ReviewCompletionStatus
+
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec = _sample_spec()
+    wt_path, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-013-delta-cov", "main")
+    try:
+        (wt_path / "app" / "core.py").write_text("X = 1\n", encoding="utf-8")
+        sha_r0 = sandbox.commit_all(wt_path, "feat: initial")
+
+        # Round 1 creates an oversized Tier-1 delta (> 40 KiB, exceeding 16 KiB max_inline cap)
+        big_delta_body = "\n".join(f"DELTA_LINE_{i} = {'z' * 80}" for i in range(450)) + "\n"
+        (wt_path / "app" / "core.py").write_text(big_delta_body, encoding="utf-8")
+        sha_r1 = sandbox.commit_all(wt_path, "fix: large delta refactor")
+        full_diff_r1 = sandbox.get_diff(wt_path, base_sha)
+
+        # 1. With max_review_shards=1 and max_coverage_recovery_shards=4 -> recovery closes gap
+        runner_ok = MockRunner()
+        orch_recover = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner_ok,
+            policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                shard_large_diffs=True,
+                max_inline_diff_bytes=16 * 1024,
+                shard_diff_threshold_bytes=16 * 1024,
+                max_review_shards=1,
+                max_coverage_recovery_shards=6,
+                fail_closed_on_tier1_truncation=True,
+            ),
+        )
+        res_recover = orch_recover.execute_review(
+            run_id="run-delta-rec",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/core.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=[],
+        )
+        assert res_recover.completion_status == ReviewCompletionStatus.COMPLETE
+        assert res_recover.passed is True
+        assert res_recover.tier1_coverage_ratio == 1.0
+        assert res_recover.tier1_truncated_bytes == 0
+        assert res_recover.truncated_files == []
+        assert len(runner_ok.review_calls) >= 3
+        assert all(c.review_mode == ReviewMode.DELTA_ATTACK for c in runner_ok.review_calls)
+        assert all(c.max_inline_diff_bytes == 16 * 1024 for c in runner_ok.review_calls)
+        assert all(c.prior_findings == [] for c in runner_ok.review_calls)
+
+        # 2. With max_coverage_recovery_shards=0 -> residual Tier-1 gap fails closed INCOMPLETE
+        runner_fail = MockRunner()
+        orch_fail = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner_fail,
+            policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                shard_large_diffs=True,
+                max_inline_diff_bytes=16 * 1024,
+                shard_diff_threshold_bytes=16 * 1024,
+                max_review_shards=1,
+                max_coverage_recovery_shards=0,
+                fail_closed_on_tier1_truncation=True,
+            ),
+        )
+        res_fail = orch_fail.execute_review(
+            run_id="run-delta-fail",
+            spec=spec,
+            worktree_path=wt_path,
+            base_sha=base_sha,
+            head_sha=sha_r1,
+            round_num=1,
+            diff_text=full_diff_r1,
+            changed_files=["app/core.py"],
+            prev_head_sha=sha_r0,
+            prior_findings=[],
+        )
+        assert res_fail.findings == []
+        assert res_fail.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert res_fail.passed is False
+        assert res_fail.tier1_truncated_bytes > 0
+        assert res_fail.tier1_coverage_ratio is not None and res_fail.tier1_coverage_ratio < 1.0
+        assert res_fail.truncated_files == ["app/core.py"]
+        assert "WARNING: Review diff coverage truncated" in res_fail.summary
     finally:
         sandbox.cleanup_worktree(wt_path)

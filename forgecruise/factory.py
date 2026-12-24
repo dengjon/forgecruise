@@ -17,6 +17,10 @@ from forgecruise.config import (
     WorkspaceMode,
 )
 from forgecruise.engine import WorkflowEngine
+from forgecruise.engine._helpers import (
+    default_headless_review_kind,
+    resolve_stage_runner_config,
+)
 from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.bitbucket import BitbucketAdapter
@@ -99,14 +103,7 @@ def build_sandbox(
 
 def _default_headless_review_kind(cfg: ProjectConfig) -> RunnerKind:
     """Resolve a headless `RunnerKind` paired with `coding_runner: orca` (never `orca`)."""
-    coding_agent = (
-        (cfg.orca.coding_agent if cfg.orca is not None else "antigravity").strip().lower()
-    )
-    if coding_agent == RunnerKind.CODEX.value:
-        return RunnerKind.CODEX
-    if coding_agent == RunnerKind.MOCK.value:
-        return RunnerKind.MOCK
-    return RunnerKind.ANTIGRAVITY
+    return default_headless_review_kind(cfg)
 
 
 def build_worktree_observer(sandbox: WorkspaceSandbox) -> WorktreeObserver | None:
@@ -281,73 +278,85 @@ def build_engine(
 
     sandbox = build_sandbox(ctx, repo_locks=resolved_locks, verify_semaphore=resolved_verify_sem)
     worktree_observer = build_worktree_observer(sandbox)
+    coding_kind, coding_model, coding_effort, _ = resolve_stage_runner_config(
+        cfg, "coding", execution_stage="dispatch"
+    )
     runner = build_runner(
-        cfg.runner,
-        model=cfg.coding_model,
-        effort=cfg.coding_effort,
+        coding_kind,
+        model=coding_model,
+        effort=coding_effort,
         coding_timeout_sec=cfg.coding_timeout_sec,
         review_timeout_sec=cfg.review_timeout_sec,
         orca_config=cfg.orca,
         sandbox=sandbox,
     )
-    # Guarantee `coding_runner: orca` always pairs with a headless `review_runner`
-    effective_review_kind = (
-        cfg.review_runner
-        if cfg.review_runner is not None
-        else (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else None)
+    rev_kind, rev_model, rev_effort, _ = resolve_stage_runner_config(
+        cfg, "review", execution_stage="dispatch"
     )
-    review_runner = _build_stage_runner(
-        stage_kind=effective_review_kind,
-        base_kind=cfg.runner,
-        stage_model=cfg.review_model
-        or (
-            cfg.coding_model
-            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-            else None
-        ),
-        stage_effort=cfg.review_effort
-        or (
-            cfg.coding_effort
-            if cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-            else None
-        ),
-        base_model=cfg.coding_model,
-        base_effort=cfg.coding_effort,
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=False,
+    review_runner: AgentRunner | None = None
+    if rev_kind == RunnerKind.ORCA:
+        raise ConfigError("Orca cannot perform independent review")
+    if (
+        cfg.review_runner is not None
+        or cfg.runner == RunnerKind.ORCA
+        or rev_kind != coding_kind
+        or rev_model != coding_model
+        or rev_effort != coding_effort
+    ):
+        review_runner = build_runner(
+            rev_kind,
+            model=rev_model,
+            effort=rev_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
+
+    conv_kind, conv_model, conv_effort, _ = resolve_stage_runner_config(
+        cfg, "converge", execution_stage="converge"
     )
-    converge_runner = _build_stage_runner(
-        stage_kind=cfg.converge_runner,
-        base_kind=cfg.runner,
-        stage_model=cfg.converge_model,
-        stage_effort=cfg.converge_effort,
-        base_model=cfg.coding_model,
-        base_effort=cfg.coding_effort,
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=True,
-    )
+    converge_runner: AgentRunner | None = None
+    if (
+        cfg.converge_runner is not None
+        or conv_kind != coding_kind
+        or conv_model != coding_model
+        or conv_effort != coding_effort
+    ):
+        converge_runner = build_runner(
+            conv_kind,
+            model=conv_model,
+            effort=conv_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
     if isinstance(converge_runner, OrcaAgentRunner) and review_runner is None:
         review_runner = runner
+
     review_policy = cfg.review_policy
-    base_review_kind = cfg.review_runner or (
-        _default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner
+    ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
+        cfg, "skeptic_verifier", execution_stage="dispatch"
     )
-    skeptic_verifier_runner = _build_stage_runner(
-        stage_kind=review_policy.skeptic_verifier_runner,
-        base_kind=base_review_kind,
-        stage_model=review_policy.skeptic_verifier_model,
-        stage_effort=review_policy.skeptic_verifier_effort,
-        base_model=cfg.review_model
-        or (cfg.coding_model if base_review_kind == cfg.runner else None),
-        base_effort=(
-            cfg.review_effort or (cfg.coding_effort if base_review_kind == cfg.runner else None)
-        ),
-        cfg=cfg,
-        sandbox=sandbox,
-        allow_orca_fallback=False,
-    )
+    if ver_kind == RunnerKind.ORCA:
+        raise ConfigError("Orca cannot perform skeptic verification")
+    skeptic_verifier_runner: AgentRunner | None = None
+    if (
+        review_policy.skeptic_verifier_runner is not None
+        or ver_kind != rev_kind
+        or ver_model != rev_model
+        or ver_effort != rev_effort
+    ):
+        skeptic_verifier_runner = build_runner(
+            ver_kind,
+            model=ver_model,
+            effort=ver_effort,
+            coding_timeout_sec=cfg.coding_timeout_sec,
+            review_timeout_sec=cfg.review_timeout_sec,
+            orca_config=cfg.orca,
+            sandbox=sandbox,
+        )
 
     handoff_channel: GitStateChannel | None = None
     control_plane_syncer: ControlPlaneSyncer | None = None

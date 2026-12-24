@@ -11,9 +11,11 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,7 @@ from forgecruise.models import (
     ControlIntentKind,
     ControlIntentStatus,
     DispatchMode,
+    FinalAuditStatus,
     FindingDelta,
     FindingDisposition,
     FindingSeverity,
@@ -33,6 +36,7 @@ from forgecruise.models import (
     RunDetail,
     RunPhase,
     RunRecord,
+    RunReviewAuditState,
     RunStage,
     RuntimeEvent,
     SpecContract,
@@ -45,9 +49,38 @@ from forgecruise.models import (
 )
 from forgecruise.projections import parse_iso_utc
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
+
+
+class FinalAuditClaimOutcome(StrEnum):
+    """Atomic result of attempting to claim a run's one-time `FINAL_BLOCKER_AUDIT`."""
+
+    CLAIMED = "claimed"
+    ALREADY_COMPLETED_CURRENT = "already_completed_current"
+    ALREADY_COMPLETED_STALE = "already_completed_stale"
+    AMBIGUOUS_RUNNING = "ambiguous_running"
+    PRIOR_INCOMPLETE = "prior_incomplete"
+
+
+@dataclass(frozen=True)
+class FinalAuditClaimResult:
+    """Outcome, fencing revision, and durable audit state from `claim_final_audit()`."""
+
+    outcome: FinalAuditClaimOutcome
+    revision: int
+    state: RunReviewAuditState
+
+    @property
+    def claimed(self) -> bool:
+        """Return True iff this caller atomically acquired the `RUNNING` audit claim."""
+        return self.outcome == FinalAuditClaimOutcome.CLAIMED
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape SQL LIKE wildcards (`\\`, `%`, `_`) using `\\` as the ESCAPE character."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _format_utc_iso(dt: datetime) -> str:
@@ -438,12 +471,361 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_control_intents_status "
                     "ON control_intents(status, id)"
                 )
+                self._conn.execute("PRAGMA user_version = 2;")
+                version = 2
+
             if version < 3:
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS verified_runs (run_id TEXT PRIMARY KEY "
                     "REFERENCES runs(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL)"
                 )
+                self._conn.execute("PRAGMA user_version = 3;")
+                version = 3
+
+            if version < 4:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_review_audit_state (
+                        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                        final_audit_status TEXT NOT NULL DEFAULT 'not_required',
+                        final_audit_head_sha TEXT,
+                        final_audit_base_sha TEXT,
+                        final_audit_policy_digest TEXT,
+                        had_tier1_truncation INTEGER NOT NULL DEFAULT 0,
+                        reviewed_tree_oids_json TEXT NOT NULL DEFAULT '{}',
+                        omitted_tier1_files_json TEXT NOT NULL DEFAULT '[]',
+                        omitted_tier1_intervals_json TEXT NOT NULL DEFAULT '{}',
+                        claim_revision INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
                 self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+                version = LATEST_SCHEMA_VERSION
+
+    @staticmethod
+    def _row_to_review_audit_state(row: sqlite3.Row) -> RunReviewAuditState:
+        keys = set(row.keys())
+        raw_status = str(row["final_audit_status"] or FinalAuditStatus.NOT_REQUIRED.value)
+        if raw_status in FinalAuditStatus._value2member_map_:
+            status = FinalAuditStatus(raw_status)
+        else:
+            status = FinalAuditStatus.INCOMPLETE
+
+        reviewed_tree_oids: dict[str, int] = {}
+        try:
+            parsed_oids = json.loads(row["reviewed_tree_oids_json"] or "{}")
+            if isinstance(parsed_oids, dict):
+                for oid, rnd in parsed_oids.items():
+                    if isinstance(oid, str) and isinstance(rnd, int) and not isinstance(rnd, bool):
+                        reviewed_tree_oids[oid] = rnd
+        except (ValueError, TypeError):
+            reviewed_tree_oids = {}
+
+        omitted_files: list[str] = []
+        if "omitted_tier1_files_json" in keys:
+            try:
+                parsed_files = json.loads(row["omitted_tier1_files_json"] or "[]")
+                if isinstance(parsed_files, list):
+                    omitted_files = [str(item) for item in parsed_files if str(item).strip()]
+            except (ValueError, TypeError):
+                omitted_files = []
+
+        omitted_intervals: dict[str, list[tuple[int, int]]] = {}
+        if "omitted_tier1_intervals_json" in keys:
+            try:
+                parsed_iv = json.loads(row["omitted_tier1_intervals_json"] or "{}")
+                if isinstance(parsed_iv, dict):
+                    for fpath, pairs in parsed_iv.items():
+                        if not isinstance(fpath, str) or not isinstance(pairs, list):
+                            continue
+                        clean_pairs: list[tuple[int, int]] = []
+                        for pair in pairs:
+                            if (
+                                isinstance(pair, (list, tuple))
+                                and len(pair) == 2
+                                and isinstance(pair[0], int)
+                                and isinstance(pair[1], int)
+                                and not isinstance(pair[0], bool)
+                                and not isinstance(pair[1], bool)
+                                and pair[1] > pair[0] >= 0
+                            ):
+                                clean_pairs.append((pair[0], pair[1]))
+                        if clean_pairs:
+                            omitted_intervals[fpath] = clean_pairs
+            except (ValueError, TypeError):
+                omitted_intervals = {}
+
+        claim_rev = int(row["claim_revision"]) if "claim_revision" in keys else 0
+        return RunReviewAuditState(
+            run_id=str(row["run_id"]),
+            final_audit_status=status,
+            final_audit_head_sha=row["final_audit_head_sha"],
+            final_audit_base_sha=row["final_audit_base_sha"],
+            final_audit_policy_digest=row["final_audit_policy_digest"],
+            had_tier1_truncation=bool(row["had_tier1_truncation"]),
+            reviewed_tree_oids=reviewed_tree_oids,
+            omitted_tier1_files=omitted_files,
+            omitted_tier1_intervals=omitted_intervals,
+            claim_revision=claim_rev,
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _get_review_audit_state_in_lock(self, run_id: str) -> RunReviewAuditState:
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM run_review_audit_state WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return RunReviewAuditState(run_id=run_id)
+            raise
+        if row is None:
+            return RunReviewAuditState(run_id=run_id)
+        return self._row_to_review_audit_state(row)
+
+    def get_review_audit_state(self, run_id: str) -> RunReviewAuditState:
+        """Read durable run-scoped audit state (graceful default on pre-v4 `mode=ro` DBs)."""
+        with self._lock:
+            return self._get_review_audit_state_in_lock(run_id)
+
+    def _upsert_review_audit_state_in_tx(self, state: RunReviewAuditState) -> RunReviewAuditState:
+        now = utc_now_iso()
+        updated = state.model_copy(update={"updated_at": now})
+        intervals_payload = {
+            path: [[start, end] for start, end in pairs]
+            for path, pairs in updated.omitted_tier1_intervals.items()
+        }
+        self._conn.execute(
+            """
+            INSERT INTO run_review_audit_state (
+                run_id,
+                final_audit_status,
+                final_audit_head_sha,
+                final_audit_base_sha,
+                final_audit_policy_digest,
+                had_tier1_truncation,
+                reviewed_tree_oids_json,
+                omitted_tier1_files_json,
+                omitted_tier1_intervals_json,
+                claim_revision,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                final_audit_status=excluded.final_audit_status,
+                final_audit_head_sha=excluded.final_audit_head_sha,
+                final_audit_base_sha=excluded.final_audit_base_sha,
+                final_audit_policy_digest=excluded.final_audit_policy_digest,
+                had_tier1_truncation=excluded.had_tier1_truncation,
+                reviewed_tree_oids_json=excluded.reviewed_tree_oids_json,
+                omitted_tier1_files_json=excluded.omitted_tier1_files_json,
+                omitted_tier1_intervals_json=excluded.omitted_tier1_intervals_json,
+                claim_revision=excluded.claim_revision,
+                updated_at=excluded.updated_at
+            """,
+            (
+                updated.run_id,
+                updated.final_audit_status.value,
+                updated.final_audit_head_sha,
+                updated.final_audit_base_sha,
+                updated.final_audit_policy_digest,
+                int(updated.had_tier1_truncation),
+                json.dumps(updated.reviewed_tree_oids, sort_keys=True),
+                json.dumps(updated.omitted_tier1_files),
+                json.dumps(intervals_payload, sort_keys=True),
+                updated.claim_revision,
+                updated.updated_at,
+            ),
+        )
+        return updated
+
+    def record_reviewed_tree_oid(
+        self, run_id: str, tree_oid: str, round_num: int
+    ) -> RunReviewAuditState:
+        """Persist a committed tree OID into the run's durable reviewed tree-OID history."""
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            merged_oids = dict(state.reviewed_tree_oids)
+            merged_oids.setdefault(tree_oid, int(round_num))
+            return self._upsert_review_audit_state_in_tx(
+                state.model_copy(update={"reviewed_tree_oids": merged_oids})
+            )
+
+    def record_tier1_truncation(
+        self,
+        run_id: str,
+        *,
+        truncated_files: Sequence[str] = (),
+        omitted_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    ) -> RunReviewAuditState:
+        """Durably record that a review round for `run_id` encountered Tier-1 diff truncation."""
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            merged_files = list(state.omitted_tier1_files)
+            seen_files = set(merged_files)
+            for item in truncated_files:
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen_files:
+                    seen_files.add(cleaned)
+                    merged_files.append(cleaned)
+
+            merged_intervals: dict[str, list[tuple[int, int]]] = {
+                path: list(pairs) for path, pairs in state.omitted_tier1_intervals.items()
+            }
+            if omitted_intervals:
+                for path, pairs in omitted_intervals.items():
+                    clean_path = path.strip()
+                    if not clean_path:
+                        continue
+                    existing = merged_intervals.setdefault(clean_path, [])
+                    for start, end in pairs:
+                        pair = (int(start), int(end))
+                        if pair[1] > pair[0] >= 0 and pair not in existing:
+                            existing.append(pair)
+                    existing.sort()
+                    if clean_path not in seen_files:
+                        seen_files.add(clean_path)
+                        merged_files.append(clean_path)
+
+            return self._upsert_review_audit_state_in_tx(
+                state.model_copy(
+                    update={
+                        "had_tier1_truncation": True,
+                        "omitted_tier1_files": merged_files,
+                        "omitted_tier1_intervals": merged_intervals,
+                    }
+                )
+            )
+
+    def mark_final_audit_pending(self, run_id: str) -> RunReviewAuditState:
+        """Mark a run's `FINAL_BLOCKER_AUDIT` as `PENDING` if still `NOT_REQUIRED`."""
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            if state.final_audit_status != FinalAuditStatus.NOT_REQUIRED:
+                return state
+            return self._upsert_review_audit_state_in_tx(
+                state.model_copy(update={"final_audit_status": FinalAuditStatus.PENDING})
+            )
+
+    def claim_final_audit(
+        self,
+        run_id: str,
+        *,
+        head_sha: str,
+        base_sha: str,
+        policy_digest: str,
+    ) -> FinalAuditClaimResult:
+        """Atomically claim `final_audit_status = RUNNING` under `BEGIN IMMEDIATE`.
+
+        - Already `COMPLETED` on the same `(head_sha, base_sha, policy_digest)` returns
+          `ALREADY_COMPLETED_CURRENT` without mutating or re-dispatching.
+        - Already `COMPLETED` on a different `(head_sha, base_sha, policy_digest)` preserves the
+          original audited SHA/base/policy and returns `ALREADY_COMPLETED_STALE` (never double-
+          spending or transferring the certificate blindly).
+        - A lingering `RUNNING` claim returns `AMBIGUOUS_RUNNING` (caller must fail closed).
+        - A prior `INCOMPLETE` audit returns `PRIOR_INCOMPLETE` (caller must fail closed).
+        """
+        with self._write_tx():
+            state = self._get_review_audit_state_in_lock(run_id)
+            if state.final_audit_status == FinalAuditStatus.COMPLETED:
+                if state.matches_certificate(
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    policy_digest=policy_digest,
+                ):
+                    return FinalAuditClaimResult(
+                        outcome=FinalAuditClaimOutcome.ALREADY_COMPLETED_CURRENT,
+                        revision=state.claim_revision,
+                        state=state,
+                    )
+                return FinalAuditClaimResult(
+                    outcome=FinalAuditClaimOutcome.ALREADY_COMPLETED_STALE,
+                    revision=state.claim_revision,
+                    state=state,
+                )
+            if state.final_audit_status == FinalAuditStatus.RUNNING:
+                return FinalAuditClaimResult(
+                    outcome=FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
+                    revision=state.claim_revision,
+                    state=state,
+                )
+            if state.final_audit_status == FinalAuditStatus.INCOMPLETE:
+                return FinalAuditClaimResult(
+                    outcome=FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
+                    revision=state.claim_revision,
+                    state=state,
+                )
+
+            next_rev = state.claim_revision + 1
+            claimed = self._upsert_review_audit_state_in_tx(
+                state.model_copy(
+                    update={
+                        "final_audit_status": FinalAuditStatus.RUNNING,
+                        "final_audit_head_sha": head_sha,
+                        "final_audit_base_sha": base_sha,
+                        "final_audit_policy_digest": policy_digest,
+                        "claim_revision": next_rev,
+                    }
+                )
+            )
+            return FinalAuditClaimResult(
+                outcome=FinalAuditClaimOutcome.CLAIMED,
+                revision=next_rev,
+                state=claimed,
+            )
+
+    def complete_final_audit(
+        self,
+        run_id: str,
+        *,
+        status: FinalAuditStatus,
+        expected_revision: int,
+        head_sha: str | None = None,
+        base_sha: str | None = None,
+        policy_digest: str | None = None,
+    ) -> RunReviewAuditState | None:
+        """Atomically transition a `RUNNING` final-audit claim to `COMPLETED` or `INCOMPLETE`.
+
+        Enforces `expected_revision` (and optional SHA/policy fencing) so stale workers cannot
+        clobber a newer claim or overwrite an already-finalized audit state.
+        """
+        if status not in {FinalAuditStatus.COMPLETED, FinalAuditStatus.INCOMPLETE}:
+            raise ValueError(
+                f"Terminal final audit status must be completed or incomplete, got {status!r}"
+            )
+        now = utc_now_iso()
+        clauses = [
+            "run_id = ?",
+            "final_audit_status = ?",
+            "claim_revision = ?",
+        ]
+        params: list[Any] = [
+            status.value,
+            now,
+            run_id,
+            FinalAuditStatus.RUNNING.value,
+            int(expected_revision),
+        ]
+        if head_sha is not None:
+            clauses.append("final_audit_head_sha = ?")
+            params.append(head_sha)
+        if base_sha is not None:
+            clauses.append("final_audit_base_sha = ?")
+            params.append(base_sha)
+        if policy_digest is not None:
+            clauses.append("final_audit_policy_digest = ?")
+            params.append(policy_digest)
+
+        with self._write_tx():
+            cursor = self._conn.execute(
+                f"UPDATE run_review_audit_state SET final_audit_status = ?, updated_at = ? "
+                f"WHERE {' AND '.join(clauses)}",
+                params,
+            )
+            if cursor.rowcount == 0:
+                return None
+            return self._get_review_audit_state_in_lock(run_id)
 
     def record_verification(self, run_id: str, fingerprint: str) -> None:
         with self._write_tx():
@@ -1294,44 +1676,77 @@ class RuntimeStore:
             ).fetchall()
         return [self._row_to_step(row) for row in rows]
 
+    def _upsert_findings_in_tx(self, findings: Sequence[ReviewFinding]) -> None:
+        if not findings:
+            return
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO review_findings (
+                id, run_id, round_num, severity, category,
+                file_path, line, title, detail,
+                evidence_trace, spec_clause, origin_finding_id,
+                original_severity, disposition, disposition_reason,
+                delta, previous_severity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.id,
+                    item.run_id,
+                    item.round_num,
+                    item.severity.value,
+                    item.category,
+                    item.file_path,
+                    item.line,
+                    item.title,
+                    item.detail,
+                    item.evidence_trace,
+                    item.spec_clause,
+                    item.origin_finding_id,
+                    item.original_severity.value if item.original_severity else None,
+                    item.disposition.value,
+                    item.disposition_reason,
+                    item.delta.value if item.delta else None,
+                    item.previous_severity.value if item.previous_severity else None,
+                )
+                for item in findings
+            ],
+        )
+
     def add_findings(self, findings: list[ReviewFinding]) -> None:
         """Persist a batch of `ReviewFinding` rows."""
         if not findings:
             return
         with self._write_tx():
-            self._conn.executemany(
-                """
-                INSERT OR REPLACE INTO review_findings (
-                    id, run_id, round_num, severity, category,
-                    file_path, line, title, detail,
-                    evidence_trace, spec_clause, origin_finding_id,
-                    original_severity, disposition, disposition_reason,
-                    delta, previous_severity
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        item.id,
-                        item.run_id,
-                        item.round_num,
-                        item.severity.value,
-                        item.category,
-                        item.file_path,
-                        item.line,
-                        item.title,
-                        item.detail,
-                        item.evidence_trace,
-                        item.spec_clause,
-                        item.origin_finding_id,
-                        item.original_severity.value if item.original_severity else None,
-                        item.disposition.value,
-                        item.disposition_reason,
-                        item.delta.value if item.delta else None,
-                        item.previous_severity.value if item.previous_severity else None,
-                    )
-                    for item in findings
-                ],
+            self._upsert_findings_in_tx(findings)
+
+    def replace_round_findings(
+        self,
+        run_id: str,
+        round_num: int,
+        id_prefix: str,
+        findings: list[ReviewFinding],
+        *,
+        updated_prior_findings: list[ReviewFinding] | None = None,
+    ) -> None:
+        """Atomically replace findings for `(run_id, round_num, id_prefix)` and upsert deltas.
+
+        Deletes stale surplus rows matching `id LIKE '<escaped_id_prefix>%' ESCAPE '\\'` within
+        the single `BEGIN IMMEDIATE` transaction before upserting delta-reannotated prior rows and
+        the current round's findings.
+        """
+        like_pattern = f"{_escape_like_prefix(id_prefix)}%"
+        with self._write_tx():
+            self._conn.execute(
+                "DELETE FROM review_findings "
+                "WHERE run_id = ? AND round_num = ? AND id LIKE ? ESCAPE '\\'",
+                (run_id, round_num, like_pattern),
             )
+            to_upsert: list[ReviewFinding] = []
+            if updated_prior_findings:
+                to_upsert.extend(updated_prior_findings)
+            to_upsert.extend(findings)
+            self._upsert_findings_in_tx(to_upsert)
 
     @staticmethod
     def _row_to_finding(row: sqlite3.Row) -> ReviewFinding:
@@ -1689,6 +2104,73 @@ class RuntimeStore:
                         created_at=str(row["created_at"]),
                     )
                 )
+        return events
+
+    def list_events_by_types(
+        self,
+        event_types: Sequence[str],
+        *,
+        run_ids: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[RuntimeEvent]:
+        """List events matching `event_types` (optionally scoped to `run_ids`), ascending."""
+        clean_types = [t.strip() for t in event_types if t and t.strip()]
+        if not clean_types:
+            return []
+        if limit is not None and limit <= 0:
+            return []
+        clean_runs: list[str] | None = None
+        if run_ids is not None:
+            clean_runs = [r.strip() for r in run_ids if r and r.strip()]
+            if not clean_runs:
+                return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        type_placeholders = ",".join("?" for _ in clean_types)
+        clauses.append(f"event_type IN ({type_placeholders})")
+        params.extend(clean_types)
+
+        filter_runs_in_python = clean_runs is not None and len(clean_runs) > 500
+        if clean_runs is not None and not filter_runs_in_python:
+            run_placeholders = ",".join("?" for _ in clean_runs)
+            clauses.append(f"run_id IN ({run_placeholders})")
+            params.extend(clean_runs)
+
+        where = f"WHERE {' AND '.join(clauses)}"
+        limit_clause = ""
+        if limit is not None and not filter_runs_in_python:
+            limit_clause = " LIMIT ?"
+            params.append(int(limit))
+
+        sql = f"SELECT * FROM events {where} ORDER BY id ASC{limit_clause}"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+
+        run_id_set = set(clean_runs) if filter_runs_in_python and clean_runs is not None else None
+        events: list[RuntimeEvent] = []
+        for row in rows:
+            if run_id_set is not None and row["run_id"] not in run_id_set:
+                continue
+            try:
+                parsed_payload = json.loads(row["payload_json"])
+                if not isinstance(parsed_payload, dict):
+                    parsed_payload = {}
+                events.append(
+                    RuntimeEvent(
+                        id=int(row["id"]),
+                        event_type=row["event_type"],
+                        spec_id=row["spec_id"],
+                        run_id=row["run_id"],
+                        message=row["message"],
+                        payload=parsed_payload,
+                        created_at=row["created_at"],
+                    )
+                )
+            except (ValueError, TypeError):
+                continue
+            if limit is not None and len(events) >= limit:
+                break
         return events
 
     def latest_event_id(self) -> int:
