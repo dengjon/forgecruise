@@ -1687,3 +1687,475 @@ def test_build_host_wires_repo_locks_for_gitlab_and_bitbucket_delegates(
     assert isinstance(bb_host, BitbucketAdapter)
     assert bb_host.repo_locks is locks
     assert bb_host.delegate.repo_locks is locks
+
+
+def test_dispatch_conflict_stays_paused_without_auto_resolve_even_when_enabled(
+    tmp_path: Path, git_repo_factory: Any
+) -> None:
+    """`dispatch`-only mode never invokes conflict resolution or publishes READY_FOR_CONVERGE."""
+    bare = tmp_path / "bare-disp-conf.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    repo = git_repo_factory(tmp_path / "repo-disp-conf")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    cfg = _init_fc_repo(
+        repo,
+        handoff_mode=HandoffMode.GIT_STATE,
+        worker_role=WorkerRole.DISPATCH,
+        auto_resolve_conflicts=True,
+        max_conflict_resolve_rounds=2,
+    )
+    channel = GitStateChannel(repo, single_repo=True)
+    runner = MockRunner(
+        {"FIX-001": MockScenario(initial_files={"app/shared.py": "VAL = 'ours'\n"})}
+    )
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+
+        class _ConflictHost(LocalGitAdapter):
+            def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+                pr = super().ensure_pull_request(**kwargs)
+                return pr.model_copy(update={"mergeable": False})
+
+        host = _ConflictHost(repo, store)
+        engine, spec_store, _, _ = _make_engine(
+            repo, store, cfg=cfg, runner=runner, host=host, handoff_channel=channel
+        )
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="dispatch-no-autoresolve",
+            title="Dispatch pauses on conflict without auto-resolve",
+            target_branch="main",
+            allowed_paths=["app/shared.py"],
+        )
+        spec_store.mark_ready(spec.id)
+
+        runs = engine.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        # Only round 0 initial coding ran; zero conflict-resolution runner calls
+        assert len(runner.coding_calls) == 1
+        env = channel.get_envelope(None, spec.id, pull_first=False)
+        assert env is not None and env.state == HandoffState.NEEDS_HUMAN
+
+
+def test_stale_head_pr_waits_boundedly_without_misusing_old_mergeable(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Lagging host `pr.head_sha != run.head_sha` waits boundedly and merges once caught up."""
+    _create_branch(temp_repo, "feat/stale-head")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "default_verify_cmd": "pytest -q"}
+    )
+    poll_count = 0
+    lagging = True
+
+    class _StaleHeadHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            if lagging:
+                # Simulate host API lagging behind newly pushed head_sha with stale mergeable=False
+                return pr.model_copy(
+                    update={
+                        "head_sha": "1" * 40,
+                        "mergeable": False,
+                        "approved": True,
+                        "checks_status": CheckStatus.FAILED,
+                    }
+                )
+            return pr
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            nonlocal poll_count
+            poll_count += 1
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            if lagging:
+                return pr.model_copy(
+                    update={
+                        "head_sha": "1" * 40,
+                        "mergeable": False,
+                        "approved": True,
+                        "checks_status": CheckStatus.FAILED,
+                    }
+                )
+            return pr
+
+    runner = MockRunner({"FIX-001": MockScenario(initial_files={"app/stale.py": "STALE = True\n"})})
+    host = _StaleHeadHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=runner, host=host
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="stale-head-wait",
+        title="Wait boundedly on lagging PR head_sha",
+        target_branch="feat/stale-head",
+        allowed_paths=["app/stale.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    # Must wait at Gate #4 for head_sha to catch up — NEVER trip Gate #3 conflict or invoke LLM!
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "head_sha" in run.status_reason.lower()
+    assert run.pr_approved is False
+    assert len(runner.coding_calls) == 1
+    assert poll_count >= 1
+    # Verify step stayed PASSED and verified_runs recorded the new head_sha (not the stale SHA)
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(verify_steps) == 1 and verify_steps[0].status == StepStatus.PASSED
+    assert runtime_store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
+    )
+    assert not runtime_store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(spec, "1" * 40, "converge")
+    )
+
+    # Once the host PR catches up to run.head_sha with green checks, next tick merges cleanly!
+    lagging = False
+    follow_up = engine.tick(spec_id=spec.id)
+    assert len(follow_up) == 1
+    assert follow_up[0].phase == RunPhase.MERGED
+
+
+def test_planner_awaiting_pr_conflict_probe_fetches_only_when_writable(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`plan_awaiting_or_paused_phase1` fetches origin on writable store, not read-only queries."""
+    from unittest.mock import patch
+
+    from forgecruise.models import PullRequestState
+    from forgecruise.workspace import MergeTreeProbeResult
+
+    _create_branch(temp_repo, "feat/remote-stale")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-stale-probe",
+        title="Fetch origin when planning conflict on awaiting PR",
+        target_branch="feat/remote-stale",
+        allowed_paths=["app/service.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    head_sha = subprocess.check_output(
+        ["/usr/bin/git", "rev-parse", "HEAD"], cwd=temp_repo, text=True
+    ).strip()
+    branch = f"fc/{spec.id}-{spec.slug}"
+    pr = PullRequestInfo(
+        number=42,
+        url="https://example.invalid/pr/42",
+        branch_name=branch,
+        target_branch="feat/remote-stale",
+        head_sha=head_sha,
+        state=PullRequestState.OPEN,
+        approved=False,
+        checks_status=CheckStatus.PASSED,
+        mergeable=False,
+    )
+    run = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/remote-stale",
+            pr_number=pr.number,
+            head_sha=head_sha,
+            base_sha=head_sha,
+        )
+    )
+
+    fetch_flags: list[bool] = []
+
+    def _fake_probe(
+        _rt: Any, *, target_branch: str, head_sha: str, fetch: bool = False
+    ) -> MergeTreeProbeResult:
+        fetch_flags.append(fetch)
+        return MergeTreeProbeResult(
+            status="conflict",
+            target_sha="a" * 40,
+            head_sha=head_sha,
+            conflict_files=("app/service.py",),
+        )
+
+    with (
+        patch.object(engine.runtime.host, "get_pull_request", return_value=pr),
+        patch.object(engine.runtime, "resolve_live_pr_head_sha", return_value=head_sha),
+        patch("forgecruise.engine._planner_rules.probe_pinned_conflict", side_effect=_fake_probe),
+    ):
+        # Writable runtime store -> fetch=True
+        plans, _deferred = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert len(plans) == 1
+        assert plans[0].action == "converge"
+        assert fetch_flags == [True]
+
+        # Read-only runtime store -> fetch=False (side-effect-free inspection)
+        fetch_flags.clear()
+        orig_ro = runtime_store.read_only
+        runtime_store.read_only = True
+        try:
+            ro_items = engine.inspect_pending_work(spec_id=spec.id)
+        finally:
+            runtime_store.read_only = orig_ro
+        assert len(ro_items) == 1
+        assert ro_items[0]["action"] == "converge"
+        assert fetch_flags == [False]
+    assert run.id is not None
+
+
+def test_planner_non_local_host_lagging_pr_head_and_unpushed_conflict_commit(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Non-LocalGit host ancestor `pr.head_sha` never triggers spurious advance or manual push."""
+    from forgecruise.models import PullRequestState
+    from forgecruise.ports import GitHostAdapter
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=temp_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/nonlocal-lag")
+    _git("checkout", "feat/nonlocal-lag")
+    (temp_repo / "app" / "nl.py").write_text("NL = 0\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "seed nl")
+    branch = "fc/FIX-001-nonlocal-lag"
+    _git("checkout", "-b", branch)
+    (temp_repo / "app" / "nl.py").write_text("NL = 1\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "h_old")
+    h_old = _git("rev-parse", "HEAD")
+
+    # Simulate external human commit branching from h_old (NOT an ancestor of h_new)
+    _git("checkout", "--detach", h_old)
+    (temp_repo / "app" / "nl.py").write_text("NL = 77\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "human push")
+    h_human = _git("rev-parse", "HEAD")
+
+    # Simulate target advance + local 2-parent merge commit h_new (parent1 = h_old)
+    _git("checkout", "feat/nonlocal-lag")
+    (temp_repo / "app" / "other_t.py").write_text("T = 1\n", encoding="utf-8")
+    _git("add", "app/other_t.py")
+    _git("commit", "-m", "target advance")
+    t_sha = _git("rev-parse", "HEAD")
+    _git("checkout", branch)
+    _git("merge", "--no-ff", "-m", "merge target", t_sha)
+    h_new = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    current_pr: list[PullRequestInfo] = []
+
+    class _RemoteHostStub(GitHostAdapter):
+        """Non-LocalGitAdapter host so `resolve_live_pr_head_sha` returns `pr.head_sha`."""
+
+        def ensure_pull_request(self, **_kw: Any) -> PullRequestInfo:
+            return current_pr[0]
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            return current_pr[0] if current_pr else None
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            return None
+
+        def merge_pull_request(self, *, pr_number: int, strategy: Any) -> str:
+            return h_new
+
+        def approve_pull_request(self, *, pr_number: int) -> PullRequestInfo:
+            return current_pr[0]
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            return ""
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=_RemoteHostStub()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="nonlocal-lag",
+        title="Non-LocalGit lagging PR head_sha and unpushed conflict commit",
+        target_branch="feat/nonlocal-lag",
+        allowed_paths=["app/nl.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    def _make_pr(head_sha: str) -> PullRequestInfo:
+        return PullRequestInfo(
+            number=77,
+            url="https://github.example/pr/77",
+            branch_name=branch,
+            target_branch="feat/nonlocal-lag",
+            head_sha=head_sha,
+            state=PullRequestState.OPEN,
+            approved=False,
+            checks_status=CheckStatus.PASSED,
+            mergeable=True,
+        )
+
+    # 1. Phase 1a (AWAITING_PR_APPROVAL): remote PR API lags at ancestor `h_old` while
+    #    `latest.head_sha == h_new` -> MUST wait cleanly (zero spurious converge plans).
+    run1 = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/nonlocal-lag",
+            pr_number=77,
+            head_sha=h_new,
+            base_sha=t_sha,
+        )
+    )
+    current_pr[:] = [_make_pr(h_old)]
+    plans_lag, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert plans_lag == []
+
+    # Real external human push (`h_human`, NOT an ancestor of `h_new`) DOES trigger converge.
+    current_pr[:] = [_make_pr(h_human)]
+    plans_ext, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert len(plans_ext) == 1
+    assert plans_ext[0].action == "converge"
+    assert plans_ext[0].head_sha == h_human
+
+    # 2. Phase 1b (NEEDS_HUMAN: PATH_BOUNDARY_VIOLATION and CIRCUIT_BREAKER_TRIPPED) with
+    #    unpushed local post-conflict `latest.head_sha == h_new` while remote PR stays at `h_old`:
+    #    MUST NOT classify ancestor `h_old` as a manual push or bypass NEEDS_HUMAN!
+    for gate in (NeedsHumanGate.PATH_BOUNDARY_VIOLATION, NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED):
+        runtime_store.update_run(
+            run1.model_copy(update={"phase": RunPhase.NEEDS_HUMAN, "needs_human_gate": gate})
+        )
+        current_pr[:] = [_make_pr(h_old)]
+        plans_paused, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert plans_paused == [], f"Ancestor PR head bypassed {gate.value}"
+
+        # Real external human push (`h_human`) DOES trigger manual-push converge.
+        current_pr[:] = [_make_pr(h_human)]
+        plans_manual, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert len(plans_manual) == 1
+        assert plans_manual[0].action == "converge"
+        assert "manual push" in plans_manual[0].reason.lower()
+
+
+def test_planner_local_git_lagging_pr_head_still_schedules_new_human_commit(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Lagging LocalGitAdapter `pr.head_sha` (ancestor of `latest.head_sha`) does not block `H3`."""
+    from forgecruise.models import PullRequestState
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=temp_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/local-lag")
+    _git("checkout", "feat/local-lag")
+    (temp_repo / "app" / "ll.py").write_text("LL = 0\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "seed ll")
+    base_sha = _git("rev-parse", "HEAD")
+
+    branch = "fc/FIX-001-local-lag"
+    _git("checkout", "-b", branch)
+    (temp_repo / "app" / "ll.py").write_text("LL = 1\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h1")
+    h1 = _git("rev-parse", "HEAD")
+
+    (temp_repo / "app" / "ll.py").write_text("LL = 2\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h2")
+    h2 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="local-lag",
+        title="LocalGitAdapter lagging pr.head_sha does not suppress new human push",
+        target_branch="feat/local-lag",
+        allowed_paths=["app/ll.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Create local PR pinned at ancestor `h1`, while `latest.head_sha` and branch tip are at `h2`.
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch,
+        target_branch="feat/local-lag",
+        body="initial PR at h1",
+        head_sha=h1,
+    )
+    assert pr.head_sha == h1
+    assert pr.state == PullRequestState.OPEN
+
+    runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/local-lag",
+            pr_number=pr.number,
+            head_sha=h2,
+            base_sha=base_sha,
+        )
+    )
+
+    # 1. While branch ref (`live_sha == h2`) matches `latest.head_sha` and `pr.head_sha == h1` lags,
+    #    planner MUST wait cleanly rather than merging stale PR metadata.
+    plans_waiting, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert plans_waiting == []
+
+    # 2. Human pushes `h3` onto the branch (`live_sha == h3`) while `local_prs.head_sha`
+    #    still remains `h1` -> planner MUST schedule `converge` for `h3`.
+    _git("checkout", branch)
+    (temp_repo / "app" / "ll.py").write_text("LL = 3\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h3 human push")
+    h3 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    refreshed = host.get_pull_request(branch_name=branch, pr_number=pr.number)
+    assert refreshed is not None and refreshed.head_sha == h1
+    assert engine.runtime.resolve_live_pr_head_sha(branch, refreshed) == h3
+
+    plans_human, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert len(plans_human) == 1
+    assert plans_human[0].action == "converge"
+    assert plans_human[0].head_sha == h3

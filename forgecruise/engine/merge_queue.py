@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from forgecruise.config import MergeFreshnessPolicy
+from forgecruise.engine._conflict_resolve import is_conflict_auto_resolve_eligible
 from forgecruise.engine._merge_trial import (
-    check_freshness_mergeability,
+    MergeConflictInfo,
+    evaluate_branch_freshness_in_lock,
     format_trial_merge_pause_reason,
-    is_target_unchanged,
-    run_trial_merge_verify,
+    is_pr_checks_and_approval_ready,
 )
 from forgecruise.engine._pr_guard import (
     pre_merge_error,
@@ -50,6 +50,7 @@ class MergeOutcome:
     run: RunRecord
     merged: bool = False
     drift_verify_failure: str | None = None
+    drift_conflict: MergeConflictInfo | None = None
     needs_converge_recheck: bool = False
 
 
@@ -167,7 +168,9 @@ class MergeQueue:
         head_sha_lagging = bool(
             live_pr.head_sha and run.head_sha and live_pr.head_sha != run.head_sha
         )
-        if head_sha_lagging or not self.runtime.is_pr_ready_to_merge(spec.target_branch, live_pr):
+        if head_sha_lagging or not is_pr_checks_and_approval_ready(
+            self.runtime, spec.target_branch, live_pr
+        ):
             if run.phase.is_transient:
                 reason = (
                     f"Waiting for host PR #{live_pr.number} head_sha to catch up "
@@ -204,7 +207,8 @@ class MergeQueue:
         )
         resolved_cmd = verify_cmd or self.runtime.resolve_verify_cmd(spec, stage="converge")
         active_wt = worktree_path or (Path(run.worktree_path) if run.worktree_path else None)
-        drift_conflict: str | None = None
+        drift_conflict_err: str | None = None
+        drift_conflict_info: MergeConflictInfo | None = None
         drift_failure: str | None = None
         drift_transient: TransientVerifyFailure | None = None
         merge_err: str | None = None
@@ -212,62 +216,40 @@ class MergeQueue:
         merged_summary = ""
 
         with self.runtime.repo_locks.merge_branch(spec.target_branch):
-            if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.handoff_enabled():
-                self.runtime.fetch_target_origin()
-            if isinstance(self.runtime.host, LocalGitAdapter) and self.runtime.handoff_enabled():
-                self.runtime.sync_local_target_branch_from_origin(spec.target_branch)
-            cur_target_sha = self.runtime.resolve_target_branch_sha(spec.target_branch)
-            unchanged = is_target_unchanged(
+            fresh = evaluate_branch_freshness_in_lock(
                 self.runtime,
-                base_sha or run.base_sha,
-                cur_target_sha,
-                run.branch_name,
-                live_sha or run.head_sha,
+                spec=spec,
+                run=run,
+                pr_number=live_pr.number,
+                base_sha=base_sha,
+                pinned_head_sha=live_sha or run.head_sha,
+                active_wt=active_wt,
+                verify_cmd=resolved_cmd,
+                step_round=step_round,
+                stop_event=stop_event,
             )
-            if not unchanged:
-                mergeable, conflicts, check_err = check_freshness_mergeability(
-                    self.runtime,
-                    run.branch_name,
-                    spec.target_branch,
-                    cur_target_sha,
-                    live_sha or run.head_sha,
-                )
-                if check_err is not None:
-                    drift_conflict = (
-                        f"Failed to check mergeability for {spec.id} against updated "
-                        f"{spec.target_branch!r}: {check_err}"
-                    )
-                elif not mergeable:
-                    files = ", ".join(conflicts) if conflicts else "(unresolved conflicts)"
-                    drift_conflict = (
-                        f"Target branch {spec.target_branch!r} advanced with Git merge "
-                        f"conflicts for {spec.id} in: {files}"
-                    )
-                elif (
-                    self.runtime.config.merge_freshness_policy
-                    == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
-                ):
-                    run, passed, trial_fail, trial_transient = run_trial_merge_verify(
-                        self.runtime,
-                        spec,
-                        run,
-                        active_wt,
-                        cur_target_sha,
-                        live_sha or run.head_sha,
-                        resolved_cmd,
-                        step_round,
-                        stop_event=stop_event,
-                    )
-                    if not passed:
-                        drift_failure = trial_fail
-                        drift_transient = trial_transient
+            run = fresh.run
+            if fresh.already_merged_pr is not None:
+                updated = self.record_external_merge(spec, run, fresh.already_merged_pr)
+                return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
+            if fresh.in_lock_pr_error is not None:
+                return pause(fresh.in_lock_pr_error)
+            cur_target_sha = fresh.cur_target_sha
+            drift_conflict_err = fresh.conflict_err
+            drift_conflict_info = fresh.conflict_info
+            drift_failure = fresh.verify_failure
+            drift_transient = fresh.verify_transient
 
-            if drift_conflict is None and drift_failure is None:
-                final_pr = self.runtime.safe_get_pull_request(
-                    branch_name=run.branch_name,
-                    pr_number=live_pr.number,
-                    spec_id=spec.id,
-                    run_id=run.id,
+            if drift_conflict_err is None and drift_conflict_info is None and drift_failure is None:
+                final_pr = (
+                    self.runtime.safe_get_pull_request(
+                        branch_name=run.branch_name,
+                        pr_number=live_pr.number,
+                        spec_id=spec.id,
+                        run_id=run.id,
+                    )
+                    if fresh.trial_verify_ran
+                    else fresh.in_lock_pr
                 )
                 if (
                     final_pr is not None
@@ -417,8 +399,12 @@ class MergeQueue:
 
         if merge_err is not None:
             return pause(merge_err)
-        if drift_conflict is not None:
-            return pause(drift_conflict)
+        if drift_conflict_err is not None:
+            return pause(drift_conflict_err)
+        if drift_conflict_info is not None:
+            if allow_drift_autofix and is_conflict_auto_resolve_eligible(self.runtime.config, spec):
+                return MergeOutcome(run=run, drift_conflict=drift_conflict_info)
+            return pause(drift_conflict_info.reason)
         assert drift_failure is not None
         if drift_transient is None and allow_drift_autofix:
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)

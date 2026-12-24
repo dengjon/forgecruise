@@ -6,6 +6,10 @@ import threading
 from pathlib import Path
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._conflict_resolve import (
+    has_committed_conflict_resolution,
+    resolve_merge_conflict,
+)
 from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
@@ -37,10 +41,14 @@ def land_or_gate_with_drift_autofix(
     active_lessons: list[Lesson],
     immutability_guard: SpecImmutabilityGuard,
     stop_event: threading.Event | None,
+    no_force_push: bool = False,
 ) -> RunRecord:
     """Enforce Gate #4 or land via `MergeQueue.land()`, running bounded drift Auto-Fix if needed."""
     last_drift_fp: str | None = None
     current_pr = pr
+    no_force_push = no_force_push or has_committed_conflict_resolution(
+        runtime, spec_id=spec.id, branch_name=run.branch_name
+    )
     while True:
         if identity_error := validate_pr_branch_identity(spec, run.branch_name, current_pr):
             return runtime.pause_cb(spec, run, identity_error, handoff_stage=HandoffStage.CONVERGE)
@@ -96,7 +104,78 @@ def land_or_gate_with_drift_autofix(
             handoff_stage=HandoffStage.CONVERGE,
             stop_event=stop_event,
         )
-        if land_out.merged or land_out.drift_verify_failure is None:
+        if land_out.merged:
+            return land_out.run
+
+        if land_out.drift_conflict is not None:
+            conflict = land_out.drift_conflict
+            run = land_out.run
+            no_force_push = True
+            res = resolve_merge_conflict(
+                runtime,
+                spec=spec,
+                eval_spec=spec,
+                run=run,
+                worktree_path=worktree_path,
+                target_sha=conflict.target_sha,
+                head_sha=conflict.head_sha,
+                round_num=round_num,
+                active_lessons=active_lessons,
+                immutability_guard=immutability_guard,
+                coding_runner=runtime.converge_runner,
+                stage="converge",
+                handoff_stage=HandoffStage.CONVERGE,
+                stop_event=stop_event,
+            )
+            if not res.resolved:
+                return res.run
+            run = res.run
+            base_sha = res.base_sha
+            conv_cfg = ConvergenceConfig(
+                stage="converge",
+                handoff_stage=HandoffStage.CONVERGE,
+                max_autofix_rounds=runtime.config.max_autofix_rounds,
+                verify_cmd=verify_cmd,
+                coding_runner=runtime.converge_runner,
+                review_runner=runtime.converge_review_runner,
+                sync_pr=True,
+                sync_pr_after_local_checks=True,
+                check_remote_ci=True,
+                force_push=False,
+                commit_round0=False,
+                skip_review=bool(spec.is_promotion and not spec.integration_review),
+                skip_initial_local_checks=False,
+                post_review_comments=True,
+            )
+            re_out = convergence.run(
+                spec=spec,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                cfg=conv_cfg,
+                active_lessons=active_lessons,
+                immutability_guard=immutability_guard,
+                initial_pr=None,
+                initial_round=round_num,
+                initial_prev_head_sha=res.previous_head_sha,
+                initial_last_verify_fp=last_drift_fp,
+                conflict_reentry_full_and_delta=True,
+                stop_event=stop_event,
+            )
+            if not re_out.passed:
+                return re_out.run
+            if re_out.external_merge_pr is not None:
+                return merge_queue.record_external_merge(spec, re_out.run, re_out.external_merge_pr)
+            assert re_out.pr is not None
+            run, current_pr, base_sha, round_num = (
+                re_out.run,
+                re_out.pr,
+                re_out.base_sha,
+                re_out.round_num,
+            )
+            continue
+
+        if land_out.drift_verify_failure is None:
             return land_out.run
 
         drift_fail = land_out.drift_verify_failure
@@ -158,6 +237,7 @@ def land_or_gate_with_drift_autofix(
             review_runner=runtime.converge_review_runner,
             sync_pr=True,
             check_remote_ci=True,
+            force_push=not no_force_push,
             commit_round0=True,
             skip_review=bool(spec.is_promotion and not spec.integration_review),
             post_review_comments=True,
@@ -205,6 +285,8 @@ def land_or_gate_with_drift_autofix(
             return re_out.run
         if re_out.external_merge_pr is not None:
             return merge_queue.record_external_merge(spec, re_out.run, re_out.external_merge_pr)
+        if not re_out.force_push:
+            no_force_push = True
         assert re_out.pr is not None
         run, current_pr, base_sha, round_num = (
             re_out.run,

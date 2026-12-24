@@ -2388,3 +2388,102 @@ def test_verify_env_and_retry_config_validation_and_source_layering(
         assert "verify_proxy_url" in str(local_bad_exc.value)
         assert "pw_leak_test" not in str(local_bad_exc.value)
         assert bad_local_proxy not in str(local_bad_exc.value)
+
+
+def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `auto_resolve_conflicts` / `max_conflict_resolve_rounds` & promotion exclusion."""
+    from forgecruise.engine._conflict_resolve import (
+        is_conflict_auto_resolve_eligible,
+        is_promotion_spec,
+    )
+    from forgecruise.models import SpecContract
+    from pydantic import ValidationError
+
+    # Defaults on ProjectConfig & WorkspaceConfig
+    default_cfg = ProjectConfig()
+    assert default_cfg.auto_resolve_conflicts is True
+    assert default_cfg.max_conflict_resolve_rounds == 2
+
+    ws_cfg = WorkspaceConfig(auto_resolve_conflicts=False, max_conflict_resolve_rounds=3)
+    assert ws_cfg.auto_resolve_conflicts is False
+    assert ws_cfg.max_conflict_resolve_rounds == 3
+
+    # Range & bool rejection
+    for bad_rounds in (-1, 4, True, False):
+        with pytest.raises((ValidationError, ValueError)):
+            ProjectConfig(max_conflict_resolve_rounds=bad_rounds)  # type: ignore[arg-type]
+
+    for valid_rounds in (0, 1, 2, 3):
+        cfg_ok = ProjectConfig(max_conflict_resolve_rounds=valid_rounds)
+        assert cfg_ok.max_conflict_resolve_rounds == valid_rounds
+
+    # Layered resolution via workspace.yaml -> project config.yaml -> local.yaml
+    ws_root = tmp_path / "ws-conflict-cfg"
+    save_workspace_config(
+        ws_root, WorkspaceConfig(auto_resolve_conflicts=True, max_conflict_resolve_rounds=3)
+    )
+    proj_dir = project_dir_path(ws_root, ws_cfg, "core")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "core",
+                "repo_path": str(temp_repo),
+                "max_conflict_resolve_rounds": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "core", env={})
+    assert ctx.config.auto_resolve_conflicts is True
+    assert ctx.config.max_conflict_resolve_rounds == 1
+
+    # Unconditional exclusion of semantic promotions, PROMOTE-* specs, and empty allowed_paths
+    regular_spec = SpecContract(
+        id="FEAT-058",
+        slug="auto-resolve",
+        title="Regular feature",
+        kind=SpecKind.FEAT,
+        allowed_paths=["app/"],
+    )
+    empty_allowed_spec = regular_spec.model_copy(update={"allowed_paths": []})
+    semantic_promo = SpecContract(
+        id="FEAT-099",
+        slug="semantic-promo",
+        title="Semantic promotion without PROMOTE prefix",
+        kind=SpecKind.FEAT,
+        promote_from="feat/integration",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    prefix_promo = SpecContract(
+        id="PROMOTE-010",
+        slug="prefix-promo",
+        title="PROMOTE prefix spec",
+        kind=SpecKind.FEAT,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    assert is_promotion_spec(regular_spec) is False
+    assert is_promotion_spec(semantic_promo) is True
+    assert is_promotion_spec(prefix_promo) is True
+
+    assert is_conflict_auto_resolve_eligible(default_cfg, regular_spec) is True
+    assert is_conflict_auto_resolve_eligible(default_cfg, empty_allowed_spec) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, prefix_promo) is False
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"auto_resolve_conflicts": False}), regular_spec
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"max_conflict_resolve_rounds": 0}), regular_spec
+        )
+        is False
+    )

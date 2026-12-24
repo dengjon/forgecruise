@@ -1024,3 +1024,290 @@ def test_trial_merge_exhausted_transient_failure_pauses_directly_in_both_drift_m
         assert "attempts=2/2" in envelope.error_excerpt
 
         sandbox.cleanup_worktree(wt)
+
+
+def test_promotion_and_promote_prefix_always_skip_auto_conflict_resolution(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Semantic promotions (`promote_from`) and `PROMOTE-*` specs never auto-resolve conflicts."""
+    _git(temp_repo, "branch", "feat/promo-conf")
+    _commit_on_branch(
+        temp_repo, "feat/promo-conf", {"app/promo_shared.py": "V = 'integration'\n"}, "feat: int"
+    )
+    _commit_on_branch(
+        temp_repo, "main", {"app/promo_shared.py": "V = 'main'\n"}, "feat: main conflict"
+    )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 3,
+            "protected_branches": [],
+        }
+    )
+    runner = MockRunner()
+    engine, spec_store, _, _ = _build_engine(temp_repo, runtime_store, config=cfg, runner=runner)
+
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-conf",
+        title="Promote conflicting integration branch",
+        target_branch="main",
+        promote_from="feat/promo-conf",
+        allowed_paths=["app/promo_shared.py"],
+        wait_for_branch_specs=False,
+    )
+    spec_store.mark_ready(promo.id)
+
+    runs = engine.tick(spec_id=promo.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "merge conflicts" in runs[0].status_reason.lower()
+    assert runner.coding_calls == []
+
+
+def test_regular_spec_conflict_resolution_non_force_push_review_before_push_and_approval_reset(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Regular spec resolves conflict via 2-parent merge, verify+review before non-force push."""
+    from forgecruise.models import (
+        CodingRequest,
+        CodingResult,
+        ReviewMode,
+        ReviewRequest,
+        ReviewResult,
+    )
+
+    _commit_on_branch(temp_repo, "main", {"app/conflict_mod.py": "VAL = 0\n"}, "chore: seed")
+
+    timeline: list[str] = []
+    push_force_flags: list[bool] = []
+    review_requests: list[ReviewRequest] = []
+    lesson = Lesson(
+        id="LES-009",
+        title="Preserve target invariants",
+        status=LessonStatus.ACTIVE,
+        cue="Resolving merge conflicts",
+        guidance="Keep both sides intact.",
+    )
+    injected_conflict = False
+
+    class _ConflictAndVerifyRunner(MockRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object = None,
+        ) -> CodingResult:
+            _ = stop_event
+            if request.is_autofix and "merge conflict" in request.verify_failure_output.lower():
+                timeline.append("conflict_resolve_llm")
+                # Lessons ARE injected into conflict resolution coding runs
+                assert any(item.id == "LES-009" for item in lessons)
+                (request.worktree_path / "app" / "conflict_mod.py").write_text(
+                    "VAL = 3  # combined ours + theirs\n", encoding="utf-8"
+                )
+                return CodingResult(summary="Resolved merge conflict", duration_ms=15)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, *, stop_event: object = None) -> ReviewResult:
+            _ = stop_event
+            review_requests.append(request)
+            timeline.append(f"review:{request.review_mode.value}")
+            return super().run_review(request)
+
+    class _TrackingHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("refresh_number") is None:
+                push_force_flags.append(bool(kwargs.get("force_push", True)))
+                timeline.append(f"push:force={kwargs.get('force_push', True)}")
+            return super().ensure_pull_request(**kwargs)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "protected_branches": ["main"],
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    runner = _ConflictAndVerifyRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/conflict_mod.py": "VAL = 1  # spec\n"},
+            )
+        }
+    )
+    host = _TrackingHost(temp_repo, runtime_store)
+
+    class _OrderedSandbox(GitWorktreeSandbox):
+        def run_verify(self, worktree_path: Path, verify_cmd: str, *, stop_event: object = None):  # type: ignore[no-untyped-def]
+            timeline.append("verify")
+            return super().run_verify(worktree_path, verify_cmd)
+
+    sandbox = _OrderedSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+        lesson_provider=lambda _spec: [lesson],
+    )
+
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="protected-conflict",
+        title="Resolve protected branch conflict safely",
+        target_branch="main",
+        allowed_paths=["app/conflict_mod.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Tick 1: reaches Gate #4 (awaiting approval on protected `main`)
+    runs1 = engine.tick(spec_id=spec.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs1[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    old_head = runs1[0].head_sha
+    assert old_head is not None and runs1[0].pr_number is not None
+    # Approve old PR, then advance main with a conflicting edit BEFORE landing!
+    host.approve_pull_request(pr_number=runs1[0].pr_number, approver="alice")
+    target_t = _commit_on_branch(
+        temp_repo, "main", {"app/conflict_mod.py": "VAL = 2  # main advance\n"}, "feat: main drift"
+    )
+    assert not injected_conflict
+    timeline.clear()
+    push_force_flags.clear()
+    review_requests.clear()
+
+    # Tick 2: planner sees conflicted open PR on AWAITING_PR_APPROVAL -> routes to Converge!
+    # Converge resolves conflict, runs review (T->candidate FULL + old H->candidate DELTA) AND
+    # local verify BEFORE ordinary non-force push (`force_push=False`), clears `pr_approved`,
+    # and pauses at Gate #4 awaiting fresh human approval!
+    runs2 = engine.tick(spec_id=spec.id)
+    assert len(runs2) == 1
+    run2 = runs2[0]
+    assert run2.phase == RunPhase.NEEDS_HUMAN
+    assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert run2.pr_approved is False
+    assert run2.head_sha is not None and run2.head_sha != old_head
+
+    # Confirm 2-parent merge commit with exact parents [old_head, target_t]
+    parents = _git(temp_repo, "rev-list", "--parents", "-n", "1", run2.head_sha).split()[1:]
+    assert parents == [old_head, target_t]
+
+    # Confirm force_push=False and review + verify BOTH ran BEFORE push!
+    assert push_force_flags == [False]
+    push_idx = timeline.index("push:force=False")
+    assert timeline.index("conflict_resolve_llm") < push_idx
+    assert timeline.index("verify") < push_idx
+    assert any(timeline.index(ev) < push_idx for ev in timeline if ev.startswith("review:"))
+    # Full T -> candidate review covered the conflict resolution
+    assert any(
+        req.review_mode == ReviewMode.FULL and req.base_sha == target_t for req in review_requests
+    )
+
+    # Fresh human approval now lands cleanly!
+    merged = engine.approve_pr(spec.id, approver="bob")
+    assert merged.phase == RunPhase.MERGED
+    assert "VAL = 3" in _git(temp_repo, "show", "main:app/conflict_mod.py")
+
+
+def test_host_broken_status_never_triggers_llm_and_unknown_true_resolves_local_conflict(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Clean local probe + host `mergeable=False` skips LLM; host `True` + conflict resolves."""
+    from forgecruise.models import CodingRequest, CodingResult
+
+    _git(temp_repo, "branch", "feat/host-bool")
+    _commit_on_branch(temp_repo, "feat/host-bool", {"app/hb.py": "HB = 0\n"}, "chore: seed")
+
+    # Part 1: Host reports `mergeable=False` (GitLab broken_status) while local probe is clean.
+    class _BrokenStatusHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().ensure_pull_request(**kwargs)
+            return pr.model_copy(update={"mergeable": False})
+
+        def get_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().get_pull_request(**kwargs)
+            return pr.model_copy(update={"mergeable": False}) if pr is not None else None
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    runner1 = MockRunner({"FIX-001": MockScenario(initial_files={"app/hb.py": "HB = 1\n"})})
+    host1 = _BrokenStatusHost(temp_repo, runtime_store)
+    engine1, spec_store, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner1, host=host1
+    )
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="broken-status-no-llm",
+        title="Clean local probe preserves host mergeability gate",
+        target_branch="feat/host-bool",
+        allowed_paths=["app/hb.py"],
+    )
+    spec_store.mark_ready(s1.id)
+
+    runs1 = engine1.tick(spec_id=s1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs1[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "preserving host mergeability gate" in runs1[0].status_reason.lower()
+    # Only initial coding ran; conflict-resolution LLM was NEVER triggered!
+    assert len(runner1.coding_calls) == 1
+
+    # Part 2: Host reports `mergeable=True` (GitHub UNKNOWN) while target has a real conflict.
+    class _UnknownTrueHost(LocalGitAdapter):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self._drifted = False
+
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().ensure_pull_request(**kwargs)
+            if not self._drifted and kwargs.get("refresh_number") is None:
+                self._drifted = True
+                _commit_on_branch(
+                    temp_repo, "feat/host-bool", {"app/hb.py": "HB = 99\n"}, "feat: drift"
+                )
+            return pr.model_copy(update={"mergeable": True})
+
+        def get_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            pr = super().get_pull_request(**kwargs)
+            return pr.model_copy(update={"mergeable": True}) if pr is not None else None
+
+    class _ResolveRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                (request.worktree_path / "app" / "hb.py").write_text(
+                    "HB = 101  # resolved\n", encoding="utf-8"
+                )
+                return CodingResult(summary="Resolved", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+    runner2 = _ResolveRunner({"FIX-002": MockScenario(initial_files={"app/hb.py": "HB = 2\n"})})
+    host2 = _UnknownTrueHost(temp_repo, runtime_store)
+    engine2, _, _, _ = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner2, host=host2
+    )
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="unknown-true-resolves",
+        title="Local probe detects conflict despite host mergeable=True",
+        target_branch="feat/host-bool",
+        allowed_paths=["app/hb.py"],
+    )
+    spec_store.mark_ready(s2.id)
+
+    runs2 = engine2.tick(spec_id=s2.id)
+    assert len(runs2) == 1
+    assert runs2[0].phase == RunPhase.MERGED
+    assert "HB = 101" in _git(temp_repo, "show", "feat/host-bool:app/hb.py")

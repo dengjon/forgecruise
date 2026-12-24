@@ -1046,6 +1046,8 @@ class ProjectConfig(BaseModel):
     )
     shutdown_grace_sec: int = Field(default=60, ge=0, le=3600)
     max_autofix_rounds: int = Field(default=2, ge=0, le=10)
+    auto_resolve_conflicts: bool = Field(default=True)
+    max_conflict_resolve_rounds: int = Field(default=2, ge=0, le=3)
     coding_timeout_sec: int = Field(default=1800, ge=30, le=7200)
     review_timeout_sec: int = Field(default=900, ge=30, le=7200)
     max_coding_continuations: int = Field(default=2, ge=0, le=5)
@@ -1131,6 +1133,13 @@ class ProjectConfig(BaseModel):
     def _reject_bool_verify_budget(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("verify_total_budget_sec must be a positive integer")
+        return value
+
+    @field_validator("max_conflict_resolve_rounds", mode="before")
+    @classmethod
+    def _reject_bool_conflict_resolve_rounds(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_conflict_resolve_rounds must be an integer between 0 and 3")
         return value
 
     @field_validator("review_runner")
@@ -1386,6 +1395,14 @@ class WorkspaceConfig(BaseModel):
     @property
     def max_autofix_rounds(self) -> int:
         return self.defaults.max_autofix_rounds
+
+    @property
+    def auto_resolve_conflicts(self) -> bool:
+        return self.defaults.auto_resolve_conflicts
+
+    @property
+    def max_conflict_resolve_rounds(self) -> int:
+        return self.defaults.max_conflict_resolve_rounds
 
     @property
     def runner(self) -> RunnerKind:
