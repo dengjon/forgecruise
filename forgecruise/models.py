@@ -803,6 +803,7 @@ class PullRequestInfo(BaseModel):
     branch_name: str
     target_branch: str
     head_sha: str
+    merge_sha: str | None = None
     state: PullRequestState = PullRequestState.OPEN
     approved: bool = False
     checks_status: CheckStatus = CheckStatus.PASSED

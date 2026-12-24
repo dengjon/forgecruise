@@ -231,6 +231,14 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             statuses, status_error=status_error
         )
         mergeable = self._is_mergeable(repo_api, pr_id, state)
+        merge_sha: str | None = None
+        if state == PullRequestState.MERGED:
+            mc = pr_data.get("merge_commit")
+            if isinstance(mc, Mapping):
+                commit_hash = mc.get("hash")
+                if isinstance(commit_hash, str) and commit_hash.strip():
+                    merge_sha = commit_hash.strip()
+
         web_url = self._canonical_pr_url(pr_data, pr_id, web_base, workspace, repo_slug)
         return PullRequestInfo(
             number=pr_id,
@@ -238,6 +246,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             branch_name=branch_name,
             target_branch=target_branch,
             head_sha=head_sha,
+            merge_sha=merge_sha,
             state=state,
             approved=approved,
             checks_status=checks_status,
@@ -320,6 +329,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         target_branch: str,
         title: str,
         body: str,
+        close_source_branch: bool = True,
     ) -> PullRequestInfo:
         updated = self._api_json(
             "PUT",
@@ -328,6 +338,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 "title": title,
                 "description": body,
                 "destination": {"branch": {"name": target_branch}},
+                "close_source_branch": close_source_branch,
             },
         )
         if isinstance(updated, Mapping) and "id" in updated:
@@ -358,6 +369,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         )
 
         title = f"{spec.id}: {spec.title}"
+        close_source_branch = not spec.is_promotion
         _api, _web, _ws, _slug, repo_api = self._repo_prefix()
         existing = self._find_raw_pr(branch_name=branch_name)
         if existing is not None and map_bitbucket_pr_state(existing.get("state")) == (
@@ -370,6 +382,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 target_branch=target_branch,
                 title=title,
                 body=body,
+                close_source_branch=close_source_branch,
             )
 
         create_resp = self._api_request(
@@ -380,7 +393,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 "description": body,
                 "source": {"branch": {"name": branch_name}},
                 "destination": {"branch": {"name": target_branch}},
-                "close_source_branch": True,
+                "close_source_branch": close_source_branch,
             },
         )
         if create_resp.status == 409:
@@ -395,6 +408,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                     target_branch=target_branch,
                     title=title,
                     body=body,
+                    close_source_branch=close_source_branch,
                 )
 
         if not (200 <= create_resp.status < 300):
@@ -502,6 +516,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
     ) -> str:
         """Merge Bitbucket Cloud PR `#pr_number` and refresh `origin/<target_branch>`."""
         with self.repo_locks.merge_branch(target_branch):
@@ -517,7 +532,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 payload={
                     "type": "pullrequest",
                     "message": commit_title,
-                    "close_source_branch": True,
+                    "close_source_branch": delete_source_branch,
                     "merge_strategy": strategy_map[merge_strategy],
                 },
             )

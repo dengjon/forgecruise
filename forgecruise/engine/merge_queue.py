@@ -243,17 +243,49 @@ class MergeQueue:
                     finished=False,
                 )
                 self._cleanup_active_worktrees(spec.id, active_wt)
+                delete_source_branch = not spec.is_promotion
+                merge_sha: str | None = None
                 try:
-                    merge_sha = self.runtime.host.merge_pull_request(
-                        pr_number=live_pr.number,
-                        target_branch=spec.target_branch,
-                        commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
-                        merge_strategy=strategy,
-                    )
+                    # Pass delete_source_branch=False explicitly on promotions (fail-closed);
+                    # rely on protocol default True otherwise for subclass compatibility.
+                    if delete_source_branch:
+                        merge_sha = self.runtime.host.merge_pull_request(
+                            pr_number=live_pr.number,
+                            target_branch=spec.target_branch,
+                            commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
+                            merge_strategy=strategy,
+                        )
+                    else:
+                        merge_sha = self.runtime.host.merge_pull_request(
+                            pr_number=live_pr.number,
+                            target_branch=spec.target_branch,
+                            commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
+                            merge_strategy=strategy,
+                            delete_source_branch=False,
+                        )
                 except Exception as exc:
-                    self.runtime.finish_step(merge_step, StepStatus.FAILED, f"Merge failed: {exc}")
-                    merge_err = f"Failed to {strategy.value}-merge PR #{live_pr.number}: {exc}"
-                else:
+                    rechecked_pr = self.runtime.safe_get_pull_request(
+                        branch_name=run.branch_name,
+                        pr_number=live_pr.number,
+                        spec_id=spec.id,
+                        run_id=run.id,
+                    )
+                    if rechecked_pr is not None and rechecked_pr.state == PullRequestState.MERGED:
+                        merge_sha = (rechecked_pr.merge_sha or "").strip() or "merged"
+                        if (
+                            not isinstance(self.runtime.host, LocalGitAdapter)
+                            or self.runtime.has_target_origin()
+                        ):
+                            with contextlib.suppress(Exception):
+                                self.runtime.fetch_target_origin()
+                    else:
+                        self.runtime.finish_step(
+                            merge_step, StepStatus.FAILED, f"Merge failed: {exc}"
+                        )
+                        merge_err = f"Failed to {strategy.value}-merge PR #{live_pr.number}: {exc}"
+
+                if merge_err is None:
+                    assert merge_sha is not None
                     if (
                         isinstance(self.runtime.host, LocalGitAdapter)
                         and self.runtime.handoff_enabled()
@@ -335,7 +367,7 @@ class MergeQueue:
     ) -> RunRecord:
         """Record an already-merged external PR immediately as `RunPhase.MERGED`."""
         now = utc_now_iso()
-        merge_sha = pr.head_sha or run.head_sha or "merged"
+        merge_sha = (pr.merge_sha or "").strip() or "merged"
         self.runtime.record_step(
             run.id,
             run.autofix_round,

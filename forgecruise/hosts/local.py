@@ -145,13 +145,23 @@ class LocalPrStore:
     @staticmethod
     def _row_to_pr(row: sqlite3.Row) -> PullRequestInfo:
         number = int(row["number"])
+        state = PullRequestState(row["state"])
+        raw_merge_sha = row["merge_sha"]
+        merge_sha = (
+            raw_merge_sha.strip()
+            if state == PullRequestState.MERGED
+            and isinstance(raw_merge_sha, str)
+            and raw_merge_sha.strip()
+            else None
+        )
         return PullRequestInfo(
             number=number,
             url=f"local://pr/{number}",
             branch_name=row["branch_name"],
             target_branch=row["target_branch"],
             head_sha=row["head_sha"],
-            state=PullRequestState(row["state"]),
+            merge_sha=merge_sha,
+            state=state,
             approved=bool(row["approved"]),
             checks_status=CheckStatus(row["checks_status"]),
             checks_summary=row["checks_summary"],
@@ -718,6 +728,7 @@ class LocalGitAdapter:
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
     ) -> str:
         """Merge open `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
         with self.repo_locks.merge_branch(target_branch):
@@ -876,6 +887,14 @@ class LocalGitAdapter:
 
                 if head_symref == target_ref:
                     self._run_git(["read-tree", "-u", "-m", target_sha, merge_sha])
+
+                if (
+                    delete_source_branch
+                    and pr.branch_name
+                    and pr.branch_name != target_branch
+                    and head_symref != f"refs/heads/{pr.branch_name}"
+                ):
+                    self._run_git(["branch", "-D", pr.branch_name], check=False)
 
             self.pr_store.set_local_pr_merged(pr_number=pr_number, merge_sha=merge_sha)
             return merge_sha

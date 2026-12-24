@@ -596,6 +596,22 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             statuses, status_error=status_error
         )
         mergeable = self._is_mergeable(repo_api, pr_data, pr_id, state)
+        merge_sha: str | None = None
+        if state == PullRequestState.MERGED:
+            props = pr_data.get("properties")
+            if isinstance(props, Mapping):
+                mc = props.get("mergeCommit")
+                if isinstance(mc, Mapping):
+                    mc_id = mc.get("id")
+                    if isinstance(mc_id, str) and mc_id.strip():
+                        merge_sha = mc_id.strip()
+            if merge_sha is None:
+                mc = pr_data.get("mergeCommit")
+                if isinstance(mc, Mapping):
+                    mc_id = mc.get("id")
+                    if isinstance(mc_id, str) and mc_id.strip():
+                        merge_sha = mc_id.strip()
+
         web_url = self._canonical_pr_url(pr_data, pr_id, base_url, project_key, repo_slug)
         return PullRequestInfo(
             number=pr_id,
@@ -603,6 +619,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             branch_name=branch_name,
             target_branch=target_branch,
             head_sha=head_sha,
+            merge_sha=merge_sha,
             state=state,
             approved=approved,
             checks_status=checks_status,
@@ -982,8 +999,9 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
     ) -> str:
-        """Merge Bitbucket Server PR `#pr_number`, delete source branch, and refresh base ref."""
+        """Merge Bitbucket Server PR `#pr_number`, optionally delete source branch, and refresh."""
         with self.repo_locks.merge_branch(target_branch):
             base_url, project_key, repo_slug, repo_api = self._repo_prefix()
             raw_pr = self._find_raw_pr(branch_name="", pr_number=pr_number)
@@ -1041,7 +1059,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     self._scrub(f"Invalid JSON from Bitbucket Server merge: {exc}")
                 ) from exc
 
-            if source_branch and source_branch != target_branch:
+            if delete_source_branch and source_branch and source_branch != target_branch:
                 self._delete_source_branch_best_effort(
                     base_url=base_url,
                     project_key=project_key,

@@ -90,7 +90,7 @@ class RunReconciler:
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo
     ) -> RunRecord:
         now = utc_now_iso()
-        merge_sha = pr.head_sha or run.head_sha or "merged"
+        merge_sha = (pr.merge_sha or "").strip() or "merged"
         if run.worktree_path:
             self.runtime.safe_report_worktree_status(
                 run.worktree_path,

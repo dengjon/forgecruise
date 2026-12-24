@@ -579,12 +579,21 @@ class GitLabAdapter:
         checks_status, checks_summary = _rollup_gitlab_checks(
             pipeline_map, commit_statuses, status_error=status_error
         )
+        merge_sha: str | None = None
+        if state == PullRequestState.MERGED:
+            for key in ("merge_commit_sha", "squash_commit_sha"):
+                val = mr_data.get(key)
+                if isinstance(val, str) and val.strip():
+                    merge_sha = val.strip()
+                    break
+
         return PullRequestInfo(
             number=iid,
             url=self._canonical_mr_url(mr_data, iid),
             branch_name=branch_name,
             target_branch=target_branch,
             head_sha=head_sha,
+            merge_sha=merge_sha,
             state=state,
             approved=approved,
             checks_status=checks_status,
@@ -733,6 +742,7 @@ class GitLabAdapter:
         )
 
         title = f"{spec.id}: {spec.title}"
+        remove_source_branch = not spec.is_promotion
         existing = self.get_pull_request(branch_name=branch_name)
         if existing is not None and existing.state == PullRequestState.OPEN:
             updated = self._api_json(
@@ -742,6 +752,7 @@ class GitLabAdapter:
                     "title": title,
                     "description": body,
                     "target_branch": target_branch,
+                    "remove_source_branch": remove_source_branch,
                 },
             )
             if isinstance(updated, Mapping) and "iid" in updated:
@@ -759,7 +770,7 @@ class GitLabAdapter:
                 "target_branch": target_branch,
                 "title": title,
                 "description": body,
-                "remove_source_branch": True,
+                "remove_source_branch": remove_source_branch,
             },
         )
         if create_resp.status == 409:
@@ -772,6 +783,7 @@ class GitLabAdapter:
                         "title": title,
                         "description": body,
                         "target_branch": target_branch,
+                        "remove_source_branch": remove_source_branch,
                     },
                 )
                 refreshed = self.get_pull_request(
@@ -1013,6 +1025,7 @@ class GitLabAdapter:
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
     ) -> str:
         """Merge GitLab MR `!pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
         with self.repo_locks.merge_branch(target_branch):
@@ -1023,18 +1036,18 @@ class GitLabAdapter:
                 self._wait_for_rebase(pr_number, rebase_resp)
                 merge_payload: dict[str, Any] = {
                     "squash": False,
-                    "should_remove_source_branch": True,
+                    "should_remove_source_branch": delete_source_branch,
                 }
             elif merge_strategy == MergeStrategy.MERGE:
                 merge_payload = {
                     "squash": False,
-                    "should_remove_source_branch": True,
+                    "should_remove_source_branch": delete_source_branch,
                     "merge_commit_message": commit_title,
                 }
             else:
                 merge_payload = {
                     "squash": True,
-                    "should_remove_source_branch": True,
+                    "should_remove_source_branch": delete_source_branch,
                     "squash_commit_message": commit_title,
                 }
 

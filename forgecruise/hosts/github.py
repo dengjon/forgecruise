@@ -69,7 +69,7 @@ _OPEN_PR_PAGE_LIMIT = 100
 _MAX_GRAPHQL_PAGES = 50
 
 GH_PR_JSON_FIELDS = (
-    "number,url,headRefName,baseRefName,headRefOid,state,"
+    "number,url,headRefName,baseRefName,headRefOid,mergeCommit,state,"
     "reviewDecision,latestReviews,mergeStateStatus,statusCheckRollup"
 )
 
@@ -660,12 +660,23 @@ def _parse_gh_pr_payload(data: dict[str, Any]) -> PullRequestInfo:
     checks_list = checks_raw if isinstance(checks_raw, list) else None
     checks_status, checks_summary = _rollup_checks(checks_list)
 
+    merge_sha: str | None = None
+    if state == PullRequestState.MERGED:
+        merge_commit = data.get("mergeCommit")
+        if isinstance(merge_commit, Mapping):
+            oid = merge_commit.get("oid")
+            if isinstance(oid, str) and oid.strip():
+                merge_sha = oid.strip()
+        elif isinstance(merge_commit, str) and merge_commit.strip():
+            merge_sha = merge_commit.strip()
+
     return PullRequestInfo(
         number=int(data["number"]),
         url=str(data.get("url") or ""),
         branch_name=str(data.get("headRefName") or ""),
         target_branch=str(data.get("baseRefName") or ""),
         head_sha=str(data.get("headRefOid") or ""),
+        merge_sha=merge_sha,
         state=state,
         approved=_is_pr_approved(data),
         checks_status=checks_status,
@@ -1240,6 +1251,7 @@ class GitHubCLIAdapter:
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
     ) -> str:
         """Merge `pr_number` remotely via `gh pr merge` without colliding with local worktrees."""
         # Deliberately omit `--delete-branch` so `gh` never runs local `git branch -D` while a
@@ -1275,19 +1287,20 @@ class GitHubCLIAdapter:
 
         with self.repo_locks.merge_branch(target_branch):
             head_branch = ""
-            head_proc = self._exec_gh(
-                [self.gh_bin, "pr", "view", str(pr_number), "--json", "headRefName"],
-                check=False,
-                use_bot_token=True,
-                retry_transient=True,
-            )
-            if head_proc.returncode == 0 and head_proc.stdout.strip():
-                try:
-                    head_payload = json.loads(head_proc.stdout)
-                    if isinstance(head_payload, dict):
-                        head_branch = str(head_payload.get("headRefName") or "").strip()
-                except json.JSONDecodeError:
-                    head_branch = ""
+            if delete_source_branch:
+                head_proc = self._exec_gh(
+                    [self.gh_bin, "pr", "view", str(pr_number), "--json", "headRefName"],
+                    check=False,
+                    use_bot_token=True,
+                    retry_transient=True,
+                )
+                if head_proc.returncode == 0 and head_proc.stdout.strip():
+                    try:
+                        head_payload = json.loads(head_proc.stdout)
+                        if isinstance(head_payload, dict):
+                            head_branch = str(head_payload.get("headRefName") or "").strip()
+                    except json.JSONDecodeError:
+                        head_branch = ""
 
             max_attempts = len(self.merge_retry_delays) + 1
             for attempt in range(max_attempts):
@@ -1304,7 +1317,7 @@ class GitHubCLIAdapter:
                         continue
                     raise
 
-            if head_branch and head_branch != target_branch:
+            if delete_source_branch and head_branch and head_branch != target_branch:
                 self._delete_remote_branch_best_effort(head_branch)
 
             view_proc = self._exec_gh(
