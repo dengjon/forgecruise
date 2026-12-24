@@ -8,6 +8,7 @@ from pathlib import Path
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -73,6 +74,15 @@ def land_or_gate_with_drift_autofix(
                 suggested_cli=cli,
                 handoff_stage=HandoffStage.CONVERGE,
             )
+
+        if paused_audit := guard_final_audit_before_land(
+            runtime,
+            spec=spec,
+            run=run,
+            pr_number=current_pr.number,
+            handoff_stage=HandoffStage.CONVERGE,
+        ):
+            return paused_audit
 
         land_out = merge_queue.land(
             spec,
@@ -149,6 +159,7 @@ def land_or_gate_with_drift_autofix(
             sync_pr=True,
             check_remote_ci=True,
             commit_round0=True,
+            skip_review=bool(spec.is_promotion and not spec.integration_review),
             post_review_comments=True,
         )
         run, ok = convergence.run_autofix_round(

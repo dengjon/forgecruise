@@ -52,6 +52,7 @@ def run_dispatch_stage(
         return run
 
     d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+    skip_review = bool(spec.is_promotion and not spec.integration_review)
     conv_cfg = ConvergenceConfig(
         stage="dispatch",
         handoff_stage=HandoffStage.DISPATCH,
@@ -62,6 +63,7 @@ def run_dispatch_stage(
         sync_pr=False,
         check_remote_ci=False,
         commit_round0=True,
+        skip_review=skip_review,
         post_review_comments=False,
         commit_scope="dispatch",
     )
@@ -227,6 +229,7 @@ def run_full_stage(
         and runtime.converge_review_runner is runtime.review_runner
     )
 
+    skip_review = bool(spec.is_promotion and not spec.integration_review)
     if profiles_match:
         conv_cfg = ConvergenceConfig(
             stage="converge",
@@ -238,6 +241,7 @@ def run_full_stage(
             sync_pr=True,
             check_remote_ci=True,
             commit_round0=True,
+            skip_review=skip_review,
             post_review_comments=True,
             commit_scope="full",
         )
@@ -262,6 +266,7 @@ def run_full_stage(
             sync_pr=False,
             check_remote_ci=False,
             commit_round0=True,
+            skip_review=skip_review,
             post_review_comments=False,
             commit_scope="dispatch",
         )
@@ -287,6 +292,7 @@ def run_full_stage(
             sync_pr=True,
             check_remote_ci=True,
             commit_round0=False,
+            skip_review=skip_review,
             post_review_comments=True,
             commit_scope="converge",
         )

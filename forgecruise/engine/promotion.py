@@ -6,6 +6,7 @@ import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -304,9 +305,7 @@ class PromotionCoordinator:
             )
         )
         self.runtime.safe_report_worktree_status(
-            wt_path,
-            status="in_progress",
-            comment=f"Promotion started for {spec.id} ({source_branch} -> {target_branch}).",
+            wt_path, status="in_progress", comment=f"Promotion started for {spec.id}."
         )
 
         all_specs = self.runtime.spec_store.list_specs(include_archived=True)
@@ -356,13 +355,8 @@ class PromotionCoordinator:
                 self.runtime.record_step(
                     cur_run.id, 0, StepKind.PATH_CHECK, StepStatus.FAILED, re_b.reason
                 )
-                return (
-                    False,
-                    n_base,
-                    n_head,
-                    self.runtime.pause_path(spec, cur_run, re_b.reason, handoff_stage=h_stage),
-                    re_b,
-                )
+                paused = self.runtime.pause_path(spec, cur_run, re_b.reason, handoff_stage=h_stage)
+                return False, n_base, n_head, paused, re_b
             return True, n_base, n_head, cur_run, re_b
 
         verify_cmd = self.runtime.resolve_verify_cmd(spec, stage="converge")
@@ -433,7 +427,10 @@ class PromotionCoordinator:
                 suggested_cli=cli,
                 handoff_stage=h_stage,
             )
-
+        if paused := guard_final_audit_before_land(
+            self.runtime, spec, outcome.run, outcome.pr.number, h_stage
+        ):
+            return paused
         land_base = merge_base_sha if outcome.base_sha == audit_base_sha else outcome.base_sha
         return self.merge_queue.land(
             spec,

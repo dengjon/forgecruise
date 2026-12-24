@@ -618,6 +618,7 @@ def test_promotion_review_uses_frozen_delta_scope_and_converges(
         ReviewMode.FULL,
         ReviewMode.LEDGER_AUDIT,
         ReviewMode.DELTA_ATTACK,
+        ReviewMode.FINAL_BLOCKER_AUDIT,
     ]
     assert promo_reviews[1].delta_changed_files == ["app/part_a.py"]
     assert promo_reviews[2].prior_findings == []
@@ -1653,3 +1654,120 @@ def test_round1_split_ledger_audit_and_delta_attack_catches_regression_and_conve
     review_steps = [step for step in detail.steps if step.kind == StepKind.REVIEW]
     assert len(review_steps) == 3
     assert all(step.lessons_injected == [] for step in review_steps)
+
+
+def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_converges(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Prior Tier-1 truncation triggers one-time FINAL_BLOCKER_AUDIT -> autofix -> clean merge."""
+    _create_branch(temp_repo, "feat/fix-006-trunc")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "max_autofix_rounds": 2,
+            "review_policy": ReviewPolicyConfig(
+                shard_large_diffs=False,
+                max_inline_diff_bytes=16 * 1024,
+                fail_closed_on_tier1_truncation=False,
+                final_audit_on_truncation=True,
+                skeptic_verifier_mode="off",
+            ),
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.comments: list[tuple[int, str]] = []
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            self.comments.append((pr_number, body))
+            super().post_comment(pr_number=pr_number, body=body)
+
+    host = _RecordingHost(temp_repo, runtime_store)
+    big_file = "\n".join(f"CONST_{i:04d} = '{'v' * 70}'" for i in range(420)) + "\n"
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/large_mod.py": big_file + "def dangerous() -> int:\n    return 0\n"
+                },
+                autofix_files_by_round={
+                    1: {
+                        "app/large_mod.py": big_file + "def dangerous() -> int:\n    return 1\n",
+                    }
+                },
+                findings_by_round={0: [], 1: []},
+                final_audit_findings=[
+                    MockFindingSpec(
+                        severity=FindingSeverity.BLOCKER,
+                        file_path="app/large_mod.py",
+                        line=422,
+                        title="Missed blocker in omitted tail of large_mod.py",
+                        detail="dangerous() returns 0 instead of 1.",
+                        evidence_trace="app/large_mod.py:422 -> dangerous() -> returns 0",
+                    )
+                ],
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="trunc-final-audit",
+        title="Catch missed blocker after Tier-1 truncation",
+        target_branch="feat/fix-006-trunc",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert run.autofix_round == 1
+
+    # 1 logical FINAL_BLOCKER_AUDIT at round 0 (bounded subcalls), then LEDGER_AUDIT + DELTA_ATTACK
+    audit_started = [
+        ev
+        for ev in runtime_store.list_events()
+        if ev.event_type == "review.final_audit_started" and ev.run_id == run.id
+    ]
+    assert len(audit_started) == 1
+    audit_calls = [
+        c for c in runner.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
+    ]
+    assert 1 <= len(audit_calls) <= cfg.review_policy.final_audit_max_subcalls
+    assert {c.round_num for c in audit_calls} == {0}
+    assert [
+        c.review_mode
+        for c in runner.review_calls
+        if c.review_mode != ReviewMode.FINAL_BLOCKER_AUDIT
+    ] == [ReviewMode.FULL, ReviewMode.LEDGER_AUDIT, ReviewMode.DELTA_ATTACK]
+    # Round 0 emitted ZERO provisional clean PR comment before reporting the audit blocker
+    r0_comments = [body for _pr, body in host.comments if "[Round 0 " in body]
+    assert len(r0_comments) == 1
+    assert "passed" not in r0_comments[0].lower()
+    assert "blocking" in r0_comments[0].lower()
+
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    assert len(review_steps) == 2
+    assert all(step.lessons_injected == [] for step in review_steps)
+    audit_state = runtime_store.get_review_audit_state(run.id)
+    assert audit_state.had_tier1_truncation is True
+    assert audit_state.final_audit_head_sha is not None
+    assert audit_state.final_audit_head_sha != run.head_sha
+    assert runtime_store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
+    )

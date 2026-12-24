@@ -755,6 +755,7 @@ class DiffCoverageReport:
     delivered_eligible_bytes: int
     total_tier1_bytes: int
     delivered_tier1_bytes: int
+    omitted_tier1_intervals: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1690,6 +1691,7 @@ def compute_diff_coverage_report(
     total_tier1 = 0
     delivered_tier1 = 0
     truncated_files: list[str] = []
+    omitted_tier1_intervals: list[tuple[str, tuple[tuple[int, int], ...]]] = []
 
     for file_path in sorted(eligible_files):
         tier, _chunk_text, file_bytes = eligible_files[file_path]
@@ -1704,6 +1706,10 @@ def compute_diff_coverage_report(
         if tier == DiffRiskTier.TIER1_MANDATORY:
             total_tier1 += file_bytes
             delivered_tier1 += covered_bytes
+            if uncovered > 0:
+                gaps = tuple(uncovered_byte_intervals(file_bytes, merged))
+                if gaps:
+                    omitted_tier1_intervals.append((file_path, gaps))
         if uncovered > 0:
             truncated_files.append(file_path)
 
@@ -1719,6 +1725,7 @@ def compute_diff_coverage_report(
         delivered_eligible_bytes=delivered_eligible,
         total_tier1_bytes=total_tier1,
         delivered_tier1_bytes=delivered_tier1,
+        omitted_tier1_intervals=tuple(omitted_tier1_intervals),
     )
 
 
@@ -1885,6 +1892,179 @@ def build_tier1_recovery_shards(
         hard_cap=hard_cap,
         start_index=start_index,
         total_override=start_index - 1 + len(selected),
+    )
+
+
+def plan_final_blocker_audit_subcalls(
+    diff_text: str,
+    *,
+    manifest: Sequence[DiffManifestEntry] | None = None,
+    max_inline_diff_bytes: int,
+    max_subcalls: int,
+    omitted_tier1_files: Sequence[str] = (),
+    omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+) -> DiffShardPlan:
+    """Build bounded `FINAL_BLOCKER_AUDIT` subcalls prioritizing omitted Tier-1 + cross-module."""
+    hard_cap = max(1, int(max_inline_diff_bytes))
+    subcall_cap = max(1, int(max_subcalls))
+
+    base_plan = plan_priority_diff_shards(
+        diff_text,
+        manifest=manifest,
+        max_shard_bytes=hard_cap,
+        max_inline_diff_bytes=hard_cap,
+        max_shards=subcall_cap,
+        shard_large_diffs=True,
+    )
+    if base_plan.inventory_mismatch_reason is not None or not base_plan.eligible_files:
+        return base_plan
+
+    # Fast path: entire cumulative diff fits cleanly in a single subcall.
+    if (
+        not base_plan.sharded
+        and len(base_plan.shards) == 1
+        and base_plan.shards[0].shard.byte_size <= hard_cap
+    ):
+        return base_plan
+
+    omitted_file_set = {_canonical_case_path(p) for p in omitted_tier1_files if p.strip()}
+    omitted_iv_map: dict[str, list[tuple[int, int]]] = {}
+    if omitted_tier1_intervals:
+        for raw_path, pairs in omitted_tier1_intervals.items():
+            norm_path = _canonical_case_path(raw_path)
+            if norm_path and pairs:
+                omitted_iv_map[norm_path] = merge_byte_intervals(pairs)
+
+    header_bytes = len(base_plan.tier4_header.encode("utf-8"))
+    slice_hard_cap = max(1, hard_cap - header_bytes) if hard_cap > header_bytes else hard_cap
+
+    priority_omitted_slices: list[DiffChunkSlice] = []
+    remaining_t1_slices: list[DiffChunkSlice] = []
+    lower_tier_slices: list[DiffChunkSlice] = []
+
+    for fp in sorted(base_plan.eligible_files):
+        tier, chunk_text, file_bytes = base_plan.eligible_files[fp]
+        if tier == DiffRiskTier.TIER1_MANDATORY:
+            explicit_gaps = omitted_iv_map.get(fp)
+            clamped_gaps = (
+                merge_byte_intervals([(max(0, s), min(file_bytes, e)) for s, e in explicit_gaps])
+                if explicit_gaps
+                else []
+            )
+            if clamped_gaps:
+                priority_omitted_slices.extend(
+                    _extract_uncovered_file_slices(
+                        fp,
+                        chunk_text,
+                        gaps=clamped_gaps,
+                        max_chunk_bytes=slice_hard_cap,
+                        tier=tier,
+                    )
+                )
+                complement = uncovered_byte_intervals(file_bytes, clamped_gaps)
+                if complement:
+                    remaining_t1_slices.extend(
+                        _extract_uncovered_file_slices(
+                            fp,
+                            chunk_text,
+                            gaps=complement,
+                            max_chunk_bytes=slice_hard_cap,
+                            tier=tier,
+                        )
+                    )
+            elif fp in omitted_file_set or explicit_gaps:
+                priority_omitted_slices.extend(
+                    split_file_diff_into_bounded_chunks(
+                        fp,
+                        chunk_text,
+                        max_chunk_bytes=slice_hard_cap,
+                        tier=tier,
+                    )
+                )
+            else:
+                remaining_t1_slices.extend(
+                    split_file_diff_into_bounded_chunks(
+                        fp,
+                        chunk_text,
+                        max_chunk_bytes=slice_hard_cap,
+                        tier=tier,
+                    )
+                )
+        else:
+            lower_tier_slices.extend(
+                split_file_diff_into_bounded_chunks(
+                    fp,
+                    chunk_text,
+                    max_chunk_bytes=slice_hard_cap,
+                    tier=tier,
+                )
+            )
+
+    p1_buckets = _pack_slices_into_buckets(
+        priority_omitted_slices,
+        target_cap=slice_hard_cap,
+        hard_cap=slice_hard_cap,
+    )
+    p2_buckets = _pack_slices_into_buckets(
+        remaining_t1_slices,
+        target_cap=slice_hard_cap,
+        hard_cap=slice_hard_cap,
+    )
+    p3_buckets = _pack_slices_into_buckets(
+        lower_tier_slices,
+        target_cap=slice_hard_cap,
+        hard_cap=slice_hard_cap,
+    )
+
+    # Compact cross-module buckets within `slice_hard_cap` so cross-module pairs are visible
+    # together without exceeding `subcall_cap` or dropping Priority-1 omitted Tier-1 intervals.
+    if len(p1_buckets) + len(p2_buckets) + len(p3_buckets) > subcall_cap:
+        p3_buckets = _compact_buckets_within_cap(
+            p3_buckets,
+            max_buckets=max(1, subcall_cap - len(p1_buckets) - len(p2_buckets)),
+            hard_cap=slice_hard_cap,
+        )
+    if len(p1_buckets) + len(p2_buckets) + len(p3_buckets) > subcall_cap:
+        p2_buckets = _compact_buckets_within_cap(
+            p2_buckets,
+            max_buckets=max(1, subcall_cap - len(p1_buckets)),
+            hard_cap=slice_hard_cap,
+        )
+    if len(p1_buckets) > subcall_cap:
+        p1_buckets = _compact_buckets_within_cap(
+            p1_buckets,
+            max_buckets=subcall_cap,
+            hard_cap=slice_hard_cap,
+        )
+
+    selected_buckets: list[list[DiffChunkSlice]] = []
+    leftover: list[DiffChunkSlice] = []
+    for bucket in (*p1_buckets, *p2_buckets, *p3_buckets):
+        if len(selected_buckets) < subcall_cap:
+            selected_buckets.append(list(bucket))
+        else:
+            leftover.extend(bucket)
+
+    if leftover and selected_buckets:
+        sel_sizes = [sum(sl.byte_size for sl in b) for b in selected_buckets]
+        for sl in leftover:
+            for idx in range(len(selected_buckets) - 1, -1, -1):
+                if sel_sizes[idx] + sl.byte_size <= slice_hard_cap:
+                    selected_buckets[idx].append(sl)
+                    sel_sizes[idx] += sl.byte_size
+                    break
+
+    planned = _materialize_planned_shards(
+        selected_buckets,
+        tier4_header=base_plan.tier4_header,
+        hard_cap=hard_cap,
+    )
+    return DiffShardPlan(
+        shards=planned,
+        eligible_files=base_plan.eligible_files,
+        tier4_entries=base_plan.tier4_entries,
+        tier4_header=base_plan.tier4_header,
+        sharded=len(planned) >= 2,
     )
 
 
@@ -3262,6 +3442,9 @@ class ReviewOrchestrator:
             "truncated_bytes": report.truncated_bytes,
             "tier1_truncated_bytes": report.tier1_truncated_bytes,
             "truncated_files": list(report.truncated_files),
+            "omitted_tier1_intervals": {
+                fp: list(gaps) for fp, gaps in report.omitted_tier1_intervals
+            },
             "wall_duration_ms": wall_duration_ms,
         }
         if report.tier1_truncated_bytes > 0:
@@ -4078,6 +4261,245 @@ class ReviewOrchestrator:
             return final_result.model_copy(update={"summary": summary})
         return final_result
 
+    def _execute_final_blocker_audit(
+        self,
+        *,
+        run_id: str,
+        spec: SpecContract,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        round_num: int,
+        stage: str | None,
+        diff_text: str,
+        changed_files: list[str],
+        omitted_tier1_files: Sequence[str],
+        omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None,
+        active_policy: ReviewPolicyConfig,
+        effective_review_timeout: int | None,
+        stop_event: threading.Event | None,
+    ) -> ReviewResult:
+        """Execute read-only, 0-Lessons cumulative `FINAL_BLOCKER_AUDIT` bounded by subcalls."""
+        wall_start = time.monotonic()
+        immediate = resolve_subprocess_stop_event(stop_event)
+        max_inline = active_policy.max_inline_diff_bytes
+
+        get_head = getattr(self.sandbox, "get_head_sha", None)
+        manifest_to = (
+            None if (callable(get_head) and get_head(worktree_path) == head_sha) else head_sha
+        )
+        pinned_manifest = self._resolve_pinned_manifest(
+            worktree_path=worktree_path,
+            from_sha=base_sha,
+            to_sha=manifest_to,
+            diff_text=diff_text,
+        )
+        plan = plan_final_blocker_audit_subcalls(
+            diff_text,
+            manifest=pinned_manifest,
+            max_inline_diff_bytes=max_inline,
+            max_subcalls=active_policy.final_audit_max_subcalls,
+            omitted_tier1_files=omitted_tier1_files,
+            omitted_tier1_intervals=omitted_tier1_intervals,
+        )
+        if plan.inventory_mismatch_reason is not None:
+            return ReviewResult(
+                summary=plan.inventory_mismatch_reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=plan.inventory_mismatch_reason,
+                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+            )
+
+        use_subcall_meta = len(plan.shards) >= 2
+        if plan.shards:
+            requests = [
+                ReviewRequest(
+                    run_id=run_id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text=ps.shard.diff_text,
+                    changed_files=list(ps.shard.files) if ps.shard.files else list(changed_files),
+                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
+                    stage=stage,
+                    prev_head_sha=None,
+                    delta_diff_text="",
+                    delta_changed_files=[],
+                    prior_findings=[],
+                    omitted_tier1_files=list(omitted_tier1_files),
+                    shard_index=ps.shard.index if use_subcall_meta else None,
+                    shard_total=ps.shard.total if use_subcall_meta else None,
+                    max_inline_diff_bytes=max_inline,
+                    timeout_sec=effective_review_timeout,
+                    model=spec.review_model,
+                    effort=spec.review_effort,
+                )
+                for ps in plan.shards
+            ]
+        else:
+            requests = [
+                ReviewRequest(
+                    run_id=run_id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text="",
+                    changed_files=list(changed_files),
+                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
+                    stage=stage,
+                    prev_head_sha=None,
+                    delta_diff_text="",
+                    delta_changed_files=[],
+                    prior_findings=[],
+                    omitted_tier1_files=list(omitted_tier1_files),
+                    max_inline_diff_bytes=max_inline,
+                    timeout_sec=effective_review_timeout,
+                    model=spec.review_model,
+                    effort=spec.review_effort,
+                )
+            ]
+
+        before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+        audit_exc: Exception | None = None
+        subcall_results: list[ReviewResult] | None = None
+        try:
+            subcall_results = self._run_shard_batch(
+                requests,
+                max_parallel_shards=active_policy.max_parallel_shards,
+                stop_event=stop_event,
+            )
+        except Exception as exc:
+            audit_exc = exc
+
+        after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
+        if after_snapshot != before_snapshot:
+            raise ReadOnlyReviewViolationError(
+                f"Independent final blocker auditor mutated read-only worktree during round "
+                f"{round_num} (snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+            ) from audit_exc
+        if audit_exc is not None:
+            if isinstance(audit_exc, RunnerExecutionError):
+                if immediate is not None and immediate.is_set():
+                    raise audit_exc
+                diag = f"FINAL_BLOCKER_AUDIT protocol/execution failure: {audit_exc}"
+                return ReviewResult(
+                    summary=f"Final blocker audit failed: {audit_exc}",
+                    findings=[],
+                    completion_status=ReviewCompletionStatus.INCOMPLETE,
+                    incomplete_reason=diag,
+                    output_log=f"[FINAL_BLOCKER_AUDIT] {diag}",
+                    duration_ms=0,
+                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+                )
+            raise audit_exc
+
+        assert subcall_results is not None
+        covered_by_file: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for ps, res in zip(plan.shards, subcall_results, strict=False):
+            _record_delivered_spans(
+                covered_by_file,
+                planned_shard=ps,
+                max_inline_diff_bytes=max_inline,
+                runner_result=res,
+            )
+        report = compute_diff_coverage_report(plan.eligible_files, covered_by_file)
+        wall_ms = int((time.monotonic() - wall_start) * 1000)
+
+        if len(subcall_results) == 1:
+            raw_result = subcall_results[0].model_copy(update={"wall_duration_ms": wall_ms})
+        else:
+            raw_result = merge_and_dedupe_shard_findings(
+                subcall_results,
+                run_id=run_id,
+                round_num=round_num,
+                wall_duration_ms=wall_ms,
+            )
+            incomplete_subs = [
+                res
+                for res in subcall_results
+                if res.completion_status != ReviewCompletionStatus.COMPLETE
+            ]
+            if incomplete_subs:
+                first_bad = incomplete_subs[0]
+                raw_result = raw_result.model_copy(
+                    update={
+                        "completion_status": first_bad.completion_status,
+                        "incomplete_reason": (
+                            first_bad.incomplete_reason
+                            or f"Final blocker audit subcall returned "
+                            f"{first_bad.completion_status.value}."
+                        ),
+                    }
+                )
+
+        # Cumulative audit: NO delta-only scope filter!
+        if active_policy.require_evidence_trace:
+            scoped_findings = enforce_evidence_requirement(raw_result.findings)
+        else:
+            scoped_findings = list(raw_result.findings)
+
+        final_findings = self._assign_stage_round_ids(
+            scoped_findings,
+            run_id=run_id,
+            round_num=round_num,
+            stage=stage,
+        )
+
+        total_duration_ms = raw_result.duration_ms
+        log_parts: list[str] = []
+        if raw_result.output_log.strip():
+            log_parts.append(raw_result.output_log.strip())
+
+        if raw_result.completion_status == ReviewCompletionStatus.COMPLETE:
+            final_findings, skeptic_verdicts, skeptic_ms, skeptic_logs = self._run_skeptic_pass(
+                final_findings,
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                stage=stage,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                prev_head_sha=None,
+                use_delta=False,
+                effective_review_timeout=effective_review_timeout,
+                active_policy=active_policy,
+                stop_event=stop_event,
+            )
+            total_duration_ms += skeptic_ms
+            log_parts.extend(skeptic_logs)
+        else:
+            skeptic_verdicts = []
+
+        final_result = raw_result.model_copy(
+            update={
+                "findings": final_findings,
+                "verdicts": skeptic_verdicts,
+                "duration_ms": total_duration_ms,
+                "output_log": "\n\n".join(log_parts),
+            }
+        )
+        annotated = self._annotate_review_summary(
+            final_result,
+            raw_summary=raw_result.summary,
+            raw_passed=raw_result.passed,
+            use_delta=False,
+        )
+        return self._apply_coverage_gate_and_warning(
+            annotated,
+            report=report,
+            recovery_shards_run=0,
+            fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
+            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+        )
+
     def execute_review(
         self,
         *,
@@ -4094,18 +4516,39 @@ class ReviewOrchestrator:
         prior_findings: list[ReviewFinding] | None = None,
         policy: ReviewPolicyConfig | None = None,
         review_mode: ReviewMode | None = None,
+        omitted_tier1_files: Sequence[str] | None = None,
+        omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
         wall_start = time.monotonic()
         active_policy = policy or self.policy
+        effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
+
+        if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
+            return self._execute_final_blocker_audit(
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                stage=stage,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                omitted_tier1_files=tuple(omitted_tier1_files or ()),
+                omitted_tier1_intervals=omitted_tier1_intervals,
+                active_policy=active_policy,
+                effective_review_timeout=effective_review_timeout,
+                stop_event=stop_event,
+            )
+
         ledger = build_issue_ledger(prior_findings or [])
         use_delta = (
             round_num >= 1
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and prev_head_sha is not None
         )
-        effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
 
         if use_delta and review_mode != ReviewMode.DELTA_VERIFY:
             assert prev_head_sha is not None

@@ -709,3 +709,148 @@ def test_pre_pr_promotion_recovery_does_not_match_prior_merged_pr_on_reused_bran
     assert p2_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert engine.approve_pr(p2.id).phase == RunPhase.MERGED
     assert (temp_repo / "app" / "w2.py").is_file()
+
+
+def test_promotion_final_blocker_audit_catches_cross_module_blocker_zero_provisional_comment(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """E2E Promotion catches cross-module blocker in FINAL_BLOCKER_AUDIT with atomic PR comment."""
+    from forgecruise.models import FinalAuditStatus, ReviewMode
+
+    active_lesson = Lesson(
+        id="LES-009",
+        title="Validate cross-module auth boundary",
+        status=LessonStatus.ACTIVE,
+        cue="Editing app/auth_*.py",
+        guidance="Require non-empty token before granting access.",
+    )
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.comments: list[tuple[int, str]] = []
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            self.comments.append((pr_number, body))
+            super().post_comment(pr_number=pr_number, body=body)
+
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={
+                    "app/auth_core.py": (
+                        "def verify_token(tok: str) -> bool:\n    return tok != 'bad'\n"
+                    )
+                }
+            ),
+            "FIX-002": MockScenario(
+                initial_files={
+                    "app/auth_api.py": (
+                        "from app.auth_core import verify_token\n\n"
+                        "def can_access(tok: str) -> bool:\n    return verify_token(tok)\n"
+                    )
+                }
+            ),
+            "PROMOTE-001": MockScenario(
+                # Round 0 holistic review misses the cross-module empty-token bug (0 findings),
+                # then FINAL_BLOCKER_AUDIT catches it; Auto-Fix round 1 fixes it cleanly.
+                findings_by_round={0: [], 1: []},
+                final_audit_findings=[
+                    MockFindingSpec(
+                        severity=FindingSeverity.BLOCKER,
+                        category="security",
+                        file_path="app/auth_core.py",
+                        line=2,
+                        title="Empty token bypasses cross-module auth check",
+                        detail="can_access('') passes verify_token('') because '' != 'bad'.",
+                        evidence_trace=(
+                            "app/auth_api.py:4 -> app/auth_core.py:2 -> verify_token('') is True"
+                        ),
+                    )
+                ],
+                autofix_files_by_round={
+                    1: {
+                        "app/auth_core.py": (
+                            "def verify_token(tok: str) -> bool:\n"
+                            "    return bool(tok) and tok != 'bad'\n"
+                        )
+                    }
+                },
+            ),
+        }
+    )
+    host = _RecordingHost(temp_repo, runtime_store)
+    cfg = load_config(temp_repo).model_copy(update={"max_concurrent_runs": 1})
+    engine, spec_store, runner, _sandbox = _build_engine(
+        temp_repo, runtime_store, config=cfg, runner=runner, host=host, lessons=[active_lesson]
+    )
+
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="auth-core",
+        title="Add auth core",
+        target_branch="feat/auth-stack",
+        allowed_paths=["app/auth_core.py"],
+    )
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="auth-api",
+        title="Add auth API caller",
+        target_branch="feat/auth-stack",
+        depends_on=[s1.id],
+        allowed_paths=["app/auth_api.py"],
+    )
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promote-auth",
+        title="Promote auth stack to main",
+        target_branch="main",
+        promote_from="feat/auth-stack",
+    )
+    for item in (s1, s2, promo):
+        spec_store.mark_ready(item.id)
+
+    assert engine.tick()[0].phase == RunPhase.MERGED
+    assert engine.tick()[0].phase == RunPhase.MERGED
+
+    host.comments.clear()
+    runner.review_calls.clear()
+    promo_runs = engine.tick()
+    assert len(promo_runs) == 1
+    promo_run = promo_runs[0]
+    assert promo_run.phase == RunPhase.NEEDS_HUMAN
+    assert promo_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert promo_run.autofix_round == 1
+
+    # Exactly ONE FINAL_BLOCKER_AUDIT (Round 0) -> Auto-Fix -> LEDGER_AUDIT + DELTA_ATTACK (Round 1)
+    assert [c.review_mode for c in runner.review_calls] == [
+        ReviewMode.FULL,
+        ReviewMode.FINAL_BLOCKER_AUDIT,
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    ]
+    # Zero provisional clean PR comment in Round 0 before reporting the audit blocker!
+    r0_comments = [body for _pr, body in host.comments if "[Round 0 " in body]
+    assert len(r0_comments) == 1
+    assert "passed" not in r0_comments[0].lower()
+    assert "Final blocker audit reported 1 blocking finding" in r0_comments[0]
+
+    # Strict 0-Lessons Epistemic Reviewer Isolation on all review steps; Auto-Fix gets LES-009
+    detail = runtime_store.get_run_detail(promo_run.id)
+    assert detail is not None
+    review_steps = [s for s in detail.steps if s.kind == StepKind.REVIEW]
+    autofix_steps = [s for s in detail.steps if s.kind == StepKind.AUTOFIX]
+    assert len(review_steps) == 2
+    assert all(step.lessons_injected == [] for step in review_steps)
+    assert len(autofix_steps) == 1
+    assert autofix_steps[0].lessons_injected == ["LES-009"]
+
+    # Durable audit state records COMPLETED on the Round-0 head (preserved, not clobbered)
+    audit_state = runtime_store.get_review_audit_state(promo_run.id)
+    assert audit_state.final_audit_status == FinalAuditStatus.COMPLETED
+    assert audit_state.final_audit_head_sha is not None
+    assert audit_state.final_audit_head_sha != promo_run.head_sha
+
+    merged = engine.approve_pr(promo.id, approver="lead")
+    assert merged.phase == RunPhase.MERGED
+    assert "bool(tok)" in (temp_repo / "app" / "auth_core.py").read_text(encoding="utf-8")
