@@ -24,7 +24,6 @@ from forgecruise.models import (
     FindingDelta,
     FindingDisposition,
     FindingSeverity,
-    HandoffEnvelope,
     MergeStrategy,
     NeedsHumanGate,
     ReasoningEffort,
@@ -37,13 +36,11 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     SpecStatus,
-    SpecView,
     StepKind,
     StepStatus,
     TimelineStep,
     utc_now_iso,
 )
-from forgecruise.projections import build_spec_views as _project_build_spec_views
 from forgecruise.projections import parse_iso_utc
 
 LATEST_SCHEMA_VERSION = 2
@@ -1236,6 +1233,14 @@ class RuntimeStore:
             ).fetchall()
         return [self._row_to_step(row) for row in rows]
 
+    def list_all_steps(self) -> list[TimelineStep]:
+        """List all timeline steps ordered by `(run_id, seq)` for Harness diagnostics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM timeline_steps ORDER BY run_id ASC, seq ASC"
+            ).fetchall()
+        return [self._row_to_step(row) for row in rows]
+
     def add_findings(self, findings: list[ReviewFinding]) -> None:
         """Persist a batch of `ReviewFinding` rows."""
         if not findings:
@@ -1532,26 +1537,6 @@ class RuntimeStore:
         ):
             return spec.model_copy(update={"status": SpecStatus.REVIEW_REQUIRED})
         return spec
-
-    def build_spec_views(
-        self,
-        specs: list[SpecContract],
-        *,
-        cli_project_flag: str = "",
-        default_branch: str | None = None,
-        handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
-        include_body: bool = True,
-    ) -> list[SpecView]:
-        """Thin forwarding shim to `forgecruise.projections.build_spec_views`."""
-        projected_specs = [self._project_review_gate_status(spec) for spec in specs]
-        return _project_build_spec_views(
-            self,
-            projected_specs,
-            cli_project_flag=cli_project_flag,
-            default_branch=default_branch,
-            handoff_envelopes=handoff_envelopes,
-            include_body=include_body,
-        )
 
     # ------------------------------------------------------------------
     # Event Ledger & Bounded Async SSE Pub/Sub Broker

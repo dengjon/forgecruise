@@ -687,6 +687,7 @@ class ReviewFinding(BaseModel):
 
     id: str
     run_id: str
+    project_id: str | None = None
     round_num: int = Field(ge=0)
     severity: FindingSeverity
     category: str = Field(default="correctness", min_length=1)
@@ -815,6 +816,7 @@ class Lesson(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^LES-\d{3,}$")
+    project_id: str | None = None
     title: str = Field(min_length=1)
     status: LessonStatus = LessonStatus.CANDIDATE
     applies_to_kinds: list[SpecKind] = Field(
@@ -953,6 +955,10 @@ class TelemetryReport(BaseModel):
     active_runs: int = 0
     needs_human_runs: int = 0
     aborted_runs: int = 0
+    reviewed_runs_count: int = 0
+    human_intervened_runs_count: int = 0
+    blocking_findings_evaluated_count: int = 0
+    scope_downgraded_findings_count: int = 0
     first_pass_review_rate: float = 0.0
     avg_autofix_rounds: float = 0.0
     human_intervention_rate: float = 0.0
@@ -970,6 +976,7 @@ class FailureCluster(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cluster_key: str
+    project_id: str | None = None
     category: str
     count: int
     affected_specs: list[str] = Field(default_factory=list)
@@ -1017,6 +1024,8 @@ class ProjectSummary(BaseModel):
     needs_you_count: int = 0
     active_runs_count: int = 0
     repo_url: str | None = None
+    runtime_status: str = "ok"
+    runtime_error: str | None = None
 
 
 class OverviewResponse(BaseModel):
@@ -1043,3 +1052,8 @@ class OverviewResponse(BaseModel):
     active_runs_count: int
     active_lessons_count: int
     latest_event_id: int
+    event_epoch: str | None = None
+    runtime_status: str = "ok"
+    runtime_warnings: list[str] = Field(default_factory=list)
+    handoff_snapshot_at: str | None = None
+    handoff_freshness: str | None = None

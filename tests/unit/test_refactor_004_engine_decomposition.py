@@ -706,7 +706,9 @@ def test_spec_review_gate_projects_in_sqlite_without_dirtying_spec_md_on_disk(
     selected, _ = engine.select_dispatchable_specs(max_slots=2)
     assert selected == []
     assert spec_path.read_bytes() == before_bytes
-    views = runtime_store.build_spec_views(spec_store.list_specs(include_archived=True))
+    from forgecruise.projections import build_spec_views
+
+    views = build_spec_views(runtime_store, spec_store.list_specs(include_archived=True))
     v = next(item for item in views if item.id == spec.id)
     assert v.status == SpecStatus.REVIEW_REQUIRED
     assert v.active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED

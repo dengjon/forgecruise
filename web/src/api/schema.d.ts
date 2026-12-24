@@ -186,6 +186,8 @@ export interface components {
             cluster_key: string;
             /** Count */
             count: number;
+            /** Project Id */
+            project_id?: string | null;
             /** Sample Reason */
             sample_reason: string;
             /**
@@ -320,6 +322,8 @@ export interface components {
          * @description Health payload served by `GET /api/health`.
          */
         HealthResponse: {
+            /** Event Epoch */
+            event_epoch?: string | null;
             /** Project Name */
             project_name: string;
             /** Status */
@@ -349,6 +353,8 @@ export interface components {
             id: string;
             /** Path Globs */
             path_globs?: string[];
+            /** Project Id */
+            project_id?: string | null;
             /** Source Run Id */
             source_run_id?: string | null;
             /** @default candidate */
@@ -394,11 +400,17 @@ export interface components {
              * @default any
              */
             default_dispatch_mode: string;
+            /** Event Epoch */
+            event_epoch?: string | null;
+            /** Handoff Freshness */
+            handoff_freshness?: string | null;
             /**
              * Handoff Mode
              * @default none
              */
             handoff_mode: string;
+            /** Handoff Snapshot At */
+            handoff_snapshot_at?: string | null;
             /** Host */
             host: string;
             /** Latest Event Id */
@@ -424,6 +436,13 @@ export interface components {
             repo_url?: string | null;
             /** Runner */
             runner: string;
+            /**
+             * Runtime Status
+             * @default ok
+             */
+            runtime_status: string;
+            /** Runtime Warnings */
+            runtime_warnings?: string[];
             /**
              * Worker Role
              * @default all
@@ -462,6 +481,13 @@ export interface components {
             repo_url?: string | null;
             /** Runner */
             runner: string;
+            /** Runtime Error */
+            runtime_error?: string | null;
+            /**
+             * Runtime Status
+             * @default ok
+             */
+            runtime_status: string;
             /**
              * Specs Count
              * @default 0
@@ -512,6 +538,8 @@ export interface components {
             origin_finding_id?: string | null;
             original_severity?: components["schemas"]["FindingSeverity"] | null;
             previous_severity?: components["schemas"]["FindingSeverity"] | null;
+            /** Project Id */
+            project_id?: string | null;
             /** Round Num */
             round_num: number;
             /** Run Id */
@@ -986,6 +1014,11 @@ export interface components {
              * @default 0
              */
             avg_autofix_rounds: number;
+            /**
+             * Blocking Findings Evaluated Count
+             * @default 0
+             */
+            blocking_findings_evaluated_count: number;
             coding_latency?: components["schemas"]["StageLatencyStats"];
             /**
              * False Positive Filter Rate
@@ -1003,6 +1036,11 @@ export interface components {
              */
             first_pass_review_rate: number;
             /**
+             * Human Intervened Runs Count
+             * @default 0
+             */
+            human_intervened_runs_count: number;
+            /**
              * Human Intervention Rate
              * @default 0
              */
@@ -1018,6 +1056,16 @@ export interface components {
              */
             needs_human_runs: number;
             review_latency?: components["schemas"]["StageLatencyStats"];
+            /**
+             * Reviewed Runs Count
+             * @default 0
+             */
+            reviewed_runs_count: number;
+            /**
+             * Scope Downgraded Findings Count
+             * @default 0
+             */
+            scope_downgraded_findings_count: number;
             /**
              * Total Runs
              * @default 0
@@ -1091,6 +1139,8 @@ export interface operations {
         parameters: {
             query?: {
                 since_id?: number;
+                /** @description Optional server event epoch aligned with `overview.event_epoch` */
+                epoch?: string | null;
                 max_events?: number | null;
                 /** @description Optional Project ID filter */
                 project?: string | null;

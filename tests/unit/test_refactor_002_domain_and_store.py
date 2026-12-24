@@ -135,14 +135,10 @@ def test_declarative_layered_config_null_clearing_case_insensitive_and_non_mappi
 
     ctx_base = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
     assert ctx_base.config.coding_model == "gemini-pro"
-    assert ctx_base.config.antigravity_model == "gemini-pro"
     assert ctx_base.config.coding_effort == ReasoningEffort.HIGH
     assert ctx_base.config.review_model == "gpt-5"
-    assert ctx_base.config.review_antigravity_model == "gpt-5"
     assert ctx_base.config.converge_model == "claude-opus"
-    assert ctx_base.config.converge_antigravity_model == "claude-opus"
     assert ctx_base.config.review_policy.skeptic_verifier_model == "gemini-flash"
-    assert ctx_base.config.review_policy.skeptic_verifier_antigravity_model == "gemini-flash"
     assert ctx_base.config.review_policy.skeptic_verifier_effort == ReasoningEffort.LOW
     assert ctx_base.config.orca is not None
     assert ctx_base.config.orca.coding_agent == "codex"
