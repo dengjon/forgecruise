@@ -75,7 +75,7 @@ class TargetGitOps:
         if not self.has_origin():
             return
         with self.repo_locks.git_admin():
-            self.run_git(["fetch", "origin", "--prune"], check=False, allow_network=True)
+            self.run_git(["fetch", "origin", "--prune"], check=True, allow_network=True)
 
     def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         if not self.has_origin():
@@ -95,9 +95,27 @@ class TargetGitOps:
             if checked_out == target_branch:
                 st = self.run_git(["status", "--porcelain", "--untracked-files=no"], check=False)
                 if st.returncode == 0 and not st.stdout.strip():
-                    self.run_git(["merge", "--ff-only", remote_ref], check=False)
+                    self.run_git(["merge", "--ff-only", remote_ref], check=True)
+                if (
+                    self.run_git(["rev-parse", "--verify", local_ref], check=True).stdout.strip()
+                    != remote_sha
+                ):
+                    raise WorkspaceError(f"Cannot synchronize checked out target {target_branch}")
             else:
-                self.run_git(["update-ref", local_ref, remote_sha], check=False)
+                checked = self.run_git(["worktree", "list", "--porcelain"], check=True)
+                if f"branch {local_ref}" in checked.stdout.splitlines():
+                    raise WorkspaceError(f"Target {target_branch} is checked out elsewhere")
+                previous = l_proc.stdout.strip() if l_proc.returncode == 0 else ""
+                if (
+                    previous
+                    and self.run_git(
+                        ["merge-base", "--is-ancestor", previous, remote_sha]
+                    ).returncode
+                ):
+                    raise WorkspaceError(
+                        f"Refusing non-fast-forward target update: {target_branch}"
+                    )
+                self.run_git(["update-ref", local_ref, remote_sha, previous], check=True)
 
     def push_branch_to_origin(self, cwd: Path, branch_name: str, *, force: bool = False) -> None:
         if not self.has_origin():
@@ -108,6 +126,20 @@ class TargetGitOps:
         args.extend(["origin", f"refs/heads/{branch_name}:refs/heads/{branch_name}"])
         with self.repo_locks.git_admin():
             self.run_git(args, cwd=cwd, check=True, allow_network=True)
+
+    def verify_remote_target(self, target_branch: str, expected: str) -> None:
+        """Re-fetch the exact target after a trial, without local-ref fallback."""
+        if not self.has_origin():
+            return
+        with self.repo_locks.git_admin():
+            ref = f"refs/remotes/origin/{target_branch}"
+            self.run_git(
+                ["fetch", "origin", f"+refs/heads/{target_branch}:{ref}"],
+                check=True,
+                allow_network=True,
+            )
+            if self.run_git(["rev-parse", "--verify", ref], check=True).stdout.strip() != expected:
+                raise WorkspaceError("Remote target changed during merge verification")
 
     def resolve_target_branch_sha(self, target_branch: str) -> str:
         """Resolve authoritative target SHA (invoking sandbox hook; local-first for LocalGit)."""

@@ -205,7 +205,14 @@ def run_doctor(
         cfg.runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
     )
     review_runner_bin_ok = _runner_binary_ok(
-        cfg.review_runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
+        (
+            cfg.review_runner
+            or (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
+        )
+        if cfg
+        else None,
+        agy_bin=agy_bin,
+        codex_bin=codex_bin,
     )
     converge_runner_bin_ok = _runner_binary_ok(
         cfg.converge_runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
@@ -402,6 +409,7 @@ def run_doctor(
             if (cfg and cfg.review_policy.skeptic_verifier_runner)
             else None
         ),
+        "review_runner_bin_ok": review_runner_bin_ok,
         "converge_runner_bin_ok": converge_runner_bin_ok,
         "skeptic_verifier_runner_bin_ok": skeptic_verifier_runner_bin_ok,
         "effective_runners": effective_runners,

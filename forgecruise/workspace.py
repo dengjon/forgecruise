@@ -157,6 +157,14 @@ class BoundedSubprocessResult:
     cancelled: bool = False
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _terminate_process_group(
     proc: subprocess.Popen[bytes],
     pgid: int,
@@ -198,13 +206,21 @@ def run_subprocess_bounded(
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
     filesystem_io: bool = False,
+    supervise: bool = True,
 ) -> BoundedSubprocessResult:
     """Run in a new process group, bounding pipe waits even for detached descendants."""
+    if stop_event is not None and stop_event.is_set():
+        return BoundedSubprocessResult(
+            returncode=143, stdout="", stderr="", duration_ms=0, timed_out=False, cancelled=True
+        )
     payload = os.fsencode(stdin_text or "") if filesystem_io else (stdin_text or "").encode()
     start = time.monotonic()
     deadline = (start + timeout_sec) if timeout_sec is not None else None
+    argv = list(cmd)
+    if supervise and sys.platform == "linux":
+        argv = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_supervise.py")), *argv]
     proc = subprocess.Popen(
-        list(cmd),
+        argv,
         cwd=cwd,
         env=dict(env) if env is not None else None,
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
@@ -279,7 +295,7 @@ def run_subprocess_bounded(
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 stream.close()
-        if timed_out or cancelled or proc.poll() is None:
+        if timed_out or cancelled or proc.poll() is None or _group_alive(proc.pid):
             _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
 
     def decode_text(data: bytearray) -> str:
@@ -377,7 +393,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
             out.append(re.escape(ch))
             i += 1
     out.append("$")
-    return re.compile("".join(out))
+    return re.compile("".join(out), re.DOTALL)
 
 
 def _normalize_repo_rel_path(raw: str) -> str:
@@ -406,11 +422,11 @@ def match_repo_path_rule(rel_path: str, rule: str, *, case_insensitive: bool = F
         norm_path = norm_path.casefold()
         norm_rule = norm_rule.casefold()
 
+    if any(ch in norm_rule for ch in ("*", "?")):
+        pattern = norm_rule + "**" if norm_rule.endswith("/") else norm_rule
+        return bool(_glob_to_regex(pattern).fullmatch(norm_path))
     if norm_rule.endswith("/"):
         return norm_path.startswith(norm_rule)
-
-    if any(ch in norm_rule for ch in ("*", "?")):
-        return bool(_glob_to_regex(norm_rule).match(norm_path))
 
     return norm_path == norm_rule or norm_path.startswith(f"{norm_rule}/")
 
@@ -478,6 +494,14 @@ def paths_may_overlap(paths_a: list[str], paths_b: list[str]) -> bool:
     )
 
 
+def _display_path(path: str) -> str:
+    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _ambiguous_path(path: str) -> bool:
+    return path != path.strip() or "\\" in path or path != _display_path(path)
+
+
 def evaluate_path_boundaries(
     *,
     changed_files: list[str],
@@ -493,8 +517,10 @@ def evaluate_path_boundaries(
             if item.strip() and (norm := _normalize_repo_rel_path(item))
         }
     )
+    ambiguous = sorted({_display_path(item) for item in changed_files if _ambiguous_path(item)})
+    deduped = sorted({_display_path(item) for item in deduped} | set(ambiguous))
     unauthorized_protected: list[str] = []
-    outside_allowed: list[str] = []
+    outside_allowed: list[str] = list(ambiguous)
 
     for rel_file in deduped:
         is_protected = any(
@@ -508,7 +534,7 @@ def evaluate_path_boundaries(
 
         if allowed_paths:
             in_allowed = any(match_repo_path_rule(rel_file, rule) for rule in allowed_paths)
-            if not (in_allowed or is_authorized):
+            if not (in_allowed or is_authorized) and rel_file not in outside_allowed:
                 outside_allowed.append(rel_file)
 
     reasons: list[str] = []
@@ -573,6 +599,7 @@ class GitWorktreeSandbox:
         check: bool = True,
         timeout_sec: float | None = None,
         stdin_text: str | None = None,
+        filesystem_io: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         effective_timeout = self.git_timeout_sec if timeout_sec is None else timeout_sec
         cmd = [
@@ -606,7 +633,8 @@ class GitWorktreeSandbox:
             timeout_sec=effective_timeout,
             stdin_text=stdin_text,
             # NUL records must round-trip through Git and on-disk symlink checks.
-            filesystem_io="-z" in args,
+            filesystem_io=filesystem_io or "-z" in args,
+            supervise=False,
         )
         stderr = (
             f"Git command timed out after {effective_timeout}s" if res.timed_out else res.stderr
@@ -993,7 +1021,13 @@ class GitWorktreeSandbox:
                 if line.strip() and not line.strip().startswith("#")
             }
             removed_negation = any(line.startswith("!") for line in (base_set - curr_set))
-            state = (base_set, curr_raw_lines, removed_negation)
+            # Last match wins. Reordering existing lines can hide a previously visible file.
+            base_order = [
+                line for line in base_proc.stdout.splitlines() if line.strip() in base_set
+            ]
+            current_order = [line for line in curr_raw_lines if line.strip() in base_set]
+            reordered = current_order != [line for line in base_order if line.strip() in curr_set]
+            state = (base_set, curr_raw_lines, removed_negation or reordered)
         cache[raw_gi_rel] = state
         return state
 
@@ -1149,7 +1183,7 @@ class GitWorktreeSandbox:
             for item in raw_changed
             if item.strip() and (norm := _normalize_repo_rel_path(item)) and norm != "."
         }
-        return sorted(combined)
+        return sorted(_display_path(path) for path in combined)
 
     def _collect_newly_ignored_files(
         self, worktree_path: Path, base_sha: str, raw_changed_files: list[str]
@@ -1223,7 +1257,7 @@ class GitWorktreeSandbox:
             if not raw_rel or raw_rel == ".":
                 continue
             norm = _normalize_repo_rel_path(raw_rel)
-            report_name = norm if (norm and norm != ".") else raw_rel
+            report_name = _display_path(norm if (norm and norm != ".") else raw_rel)
             parts = [part for part in raw_rel.split("/") if part not in {"", "."}]
             if not parts:
                 continue
@@ -1250,6 +1284,10 @@ class GitWorktreeSandbox:
                 if target_rel in {"", "."}:
                     extra_protected.add(report_name)
                     reasons.append(f"Symlink {report_name!r} targets worktree root")
+                    break
+                if _ambiguous_path(target_rel):
+                    extra_outside.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} targets ambiguous path {target_rel!r}")
                     break
                 target_cf = target_rel.casefold()
                 if target_cf == ".git" or target_cf.startswith(".git/"):
@@ -1306,7 +1344,7 @@ class GitWorktreeSandbox:
                     not norm_rel
                     or not any(match_repo_path_rule(norm_rel, rule) for rule in spec.allowed_paths)
                 )
-                if is_prot or outside:
+                if is_prot or outside or _ambiguous_path(raw_rel):
                     suspicious_ignored.append(raw_rel)
             if suspicious_ignored:
                 raw_changed = sorted({*raw_changed, *suspicious_ignored})
@@ -1321,6 +1359,34 @@ class GitWorktreeSandbox:
         sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(
             worktree_path, symlink_candidates, spec
         )
+        # Sparse or hidden entries cannot prove that verification used the committed files.
+        index = self._run_git(["ls-files", "-v", "-z"], cwd=worktree_path)
+        for entry in self._split_nul_paths(index.stdout):
+            if entry[0].islower() or entry[0] == "S":
+                sym_out.append(_display_path(entry[2:]))
+                sym_reasons.append(f"Unsafe index flags at {entry[2:]!r}")
+
+        # Both the staged and committed tree can differ from the checked-out link.
+        # Inspect changed modes and require the exact link blob we checked on disk.
+        for revisions in ([base_sha, "HEAD"], ["--cached", base_sha]):
+            raw = self._run_git(
+                ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", *revisions, "--"],
+                cwd=worktree_path,
+            )
+            records = self._split_nul_paths(raw.stdout)
+            for meta, path in zip(records[::2], records[1::2], strict=True):
+                fields = meta.split()
+                if fields[1] != "120000":
+                    continue
+                target = worktree_path / path
+                if target.is_symlink():
+                    blob = self._run_git(
+                        ["cat-file", "blob", fields[3]], cwd=worktree_path, filesystem_io=True
+                    )
+                    if blob.stdout == os.readlink(target):
+                        continue
+                sym_out.append(_display_path(path))
+                sym_reasons.append(f"Masked Git symlink at {path!r}")
         if not sym_prot and not sym_out and not sym_reasons:
             return base_check
 
@@ -1378,7 +1444,7 @@ class GitWorktreeSandbox:
         changed_files_set = {
             norm for item in raw_names if (norm := _normalize_repo_rel_path(item)) and norm != "."
         }
-        return diff_text, sorted(changed_files_set)
+        return diff_text, sorted(_display_path(path) for path in changed_files_set)
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""
@@ -1410,7 +1476,7 @@ class GitWorktreeSandbox:
         ):
             hasher.update(label.encode("utf-8"))
             hasher.update(b"\0")
-            hasher.update(part.encode("utf-8"))
+            hasher.update(os.fsencode(part))
             hasher.update(b"\0")
         for rel in untracked:
             target = worktree_path / rel
@@ -1579,6 +1645,8 @@ class GitWorktreeSandbox:
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
+        if worktree_path.resolve() == self.repo_root.resolve():
+            raise WorkspaceError("Refusing to remove primary checkout")
         with self.repo_locks.git_admin():
             if worktree_path.exists():
                 proc = self._run_git(

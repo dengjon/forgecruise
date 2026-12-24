@@ -38,8 +38,7 @@ def is_target_unchanged(
         proc = runtime.run_target_git(
             ["merge-base", "--is-ancestor", cur_target_sha, head_sha], check=False
         )
-        if proc.returncode == 0:
-            return True
+        return proc.returncode == 0
     return runtime.sandbox.is_ancestor(cur_target_sha, branch_name)
 
 
@@ -178,6 +177,13 @@ def _execute_scratch_trial_merge(
                 duration_ms=0,
             )
     try:
+        if head_sha and runtime.sandbox.get_head_sha(wt) != head_sha:
+            return CommandExecutionResult(
+                command=verify_cmd,
+                exit_code=1,
+                duration_ms=0,
+                stderr="Trial checkout differs from reviewed PR head",
+            )
         return call_with_optional_stop_event(
             runtime.sandbox.run_verify_with_trial_merge,
             wt,

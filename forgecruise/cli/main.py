@@ -890,6 +890,7 @@ def cmd_spec_list(
     try:
         views = query_project_spec_views(
             ctx,
+            specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             include_body=include_body,
             include_archived=include_archived,
@@ -952,6 +953,7 @@ def cmd_spec_show(
     try:
         views = query_project_spec_views(
             ctx,
+            specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             include_body=True,
             include_archived=True,
@@ -2077,7 +2079,7 @@ def cmd_run_precheck(
     resolved_role = role if role is not None else ctx.config.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     try:
-        with RuntimeStore(ctx.runtime_db) as store:
+        with RuntimeStore.for_inspection(ctx.runtime_db) as store:
             engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
             pending = engine.inspect_pending_work(
                 worker_role=resolved_role,
@@ -3347,6 +3349,7 @@ def cmd_harness_report(
     try:
         snapshot = query_project_harness_snapshot(
             ctx,
+            specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             owner=resolved_owner,
             redact=True,
@@ -3388,6 +3391,7 @@ def cmd_harness_diagnose(
     try:
         snapshot = query_project_harness_snapshot(
             ctx,
+            specs=_spec_store.list_specs(include_archived=True),
             store=store_res.store,
             owner=resolved_owner,
             redact=True,
@@ -3479,7 +3483,12 @@ def cmd_lesson_distill(
                 _fail(f"Run {run_id!r} not found", json_mode=json_mode, exit_code=1)
                 return
         else:
-            candidates = [r for r in store.list_runs() if r.autofix_round > 0 or r.needs_human_gate]
+            distilled = {lesson.source_run_id for lesson in lesson_store.list_lessons()}
+            candidates = [
+                r
+                for r in store.list_runs()
+                if r.id not in distilled and (r.autofix_round > 0 or r.needs_human_gate)
+            ]
             if not candidates:
                 _fail(
                     "No Auto-Fix or paused runs available to distill",

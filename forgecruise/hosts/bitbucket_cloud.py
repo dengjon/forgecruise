@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import urllib.parse
 from collections.abc import Mapping
@@ -127,13 +128,19 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
         max_pages: int = _MAX_PAGES,
     ) -> tuple[list[dict[str, Any]] | None, str | None]:
         """Paginate Bitbucket Cloud 2.0 `{values, next}` endpoints with origin validation."""
+
+        def incomplete(reason: str) -> tuple[None, str]:
+            if strict:
+                raise GitHostError(f"Incomplete Bitbucket Cloud pagination: {reason}")
+            return None, reason
+
         collected: list[dict[str, Any]] = []
         current_url: str | None = initial_url
         seen_urls: set[str] = set()
 
         for _ in range(max_pages):
             if not current_url or current_url in seen_urls:
-                return None, "pagination cycle"
+                return incomplete("pagination cycle")
             seen_urls.add(current_url)
             resp = self._api_request("GET", current_url)
             if not (200 <= resp.status < 300):
@@ -144,7 +151,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                     )
                 return None, f"HTTP {resp.status}"
             if not resp.body:
-                return None, "empty pagination response"
+                return incomplete("empty pagination response")
             try:
                 payload = resp.json()
             except json.JSONDecodeError as exc:
@@ -158,7 +165,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             if not isinstance(values, list):
                 if strict and len(seen_urls) == 1:
                     raise GitHostError("Expected 'values' array from Bitbucket Cloud API")
-                return None, "unexpected response"
+                return incomplete("unexpected response")
 
             collected.extend(dict(item) for item in values if isinstance(item, Mapping))
 
@@ -171,11 +178,11 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                     )
                 current_url = candidate
             elif raw_next is not None:
-                return None, "invalid next link"
+                return incomplete("invalid next link")
             else:
                 break
         else:
-            return None, "pagination limit"
+            return incomplete("pagination limit")
 
         return collected, None
 
@@ -208,6 +215,16 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 return False
         return True
 
+    def _full_head(self, repo_api: str, raw: str) -> str:
+        if len(raw) != 12:
+            return raw
+        short = validate_commit_sha(raw)
+        data = self._api_json("GET", f"{repo_api}/commit/{short}")
+        sha = data.get("hash") if isinstance(data, Mapping) else None
+        if not isinstance(sha, str) or len(sha) != 40 or not sha.startswith(short):
+            raise GitHostError("Cannot verify abbreviated Bitbucket Cloud commit")
+        return validate_commit_sha(sha)
+
     def _hydrate_pr(self, pr_data: Mapping[str, Any]) -> PullRequestInfo:
         _api, web_base, workspace, repo_slug, repo_api = self._repo_prefix()
         pr_id = int(pr_data["id"])
@@ -221,7 +238,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 branch_name = str(br.get("name") or "")
             commit = source.get("commit")
             if isinstance(commit, Mapping):
-                head_sha = str(commit.get("hash") or "")
+                head_sha = self._full_head(repo_api, str(commit.get("hash") or ""))
         target_branch = ""
         if isinstance(dest, Mapping):
             br = dest.get("branch")
@@ -537,11 +554,14 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
                 current = self._find_raw_pr(branch_name="", pr_number=pr_number)
                 destination = current.get("destination") if current else None
                 branch = destination.get("branch") if isinstance(destination, Mapping) else None
-                if isinstance(branch, Mapping) and branch.get("name") != target_branch:
+                if not isinstance(branch, Mapping) or branch.get("name") != target_branch:
                     raise GitHostError(f"Bitbucket Cloud PR #{pr_number} target changed")
                 source = current.get("source") if current else None
                 commit = source.get("commit") if isinstance(source, Mapping) else None
-                if not isinstance(commit, Mapping) or commit.get("hash") != expected_head_sha:
+                if (
+                    not isinstance(commit, Mapping)
+                    or self._full_head(repo_api, str(commit.get("hash") or "")) != expected_head_sha
+                ):
                     raise GitHostError(f"Bitbucket Cloud PR #{pr_number} source head SHA changed")
             resp = self._api_request(
                 "POST",
@@ -571,7 +591,7 @@ class BitbucketCloudAdapter(BitbucketBaseAdapter):
             if not isinstance(sha, str) or not sha.strip():
                 raise GitHostError(f"Bitbucket Cloud PR #{pr_number} merge not confirmed")
             if self.push_branch and target_branch:
-                with self.repo_locks.git_admin():
+                with contextlib.suppress(GitHostError), self.repo_locks.git_admin():
                     self._exec_git(["fetch", "origin", target_branch], check=False)
             return sha.strip()
 

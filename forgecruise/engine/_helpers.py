@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from forgecruise.config import ProjectConfig, WorkerRole
+from forgecruise.config import ProjectConfig, RunnerKind, WorkerRole
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
@@ -170,6 +170,11 @@ def resolve_review_model_effort(
         same = config.review_runner == config.runner
         s_m = config.review_model or (config.coding_model if same else None)
         s_e = config.review_effort or (config.coding_effort if same else None)
+    elif config.runner == RunnerKind.ORCA or (
+        stage == "converge" and config.converge_runner == RunnerKind.ORCA
+    ):
+        s_m = config.review_model or config.coding_model
+        s_e = config.review_effort or config.coding_effort
     elif stage == "converge" and config.converge_runner is not None:
         same = config.converge_runner == config.runner
         s_m = (
@@ -194,6 +199,12 @@ def resolve_review_profile(
 ) -> str:
     if config.review_runner is not None:
         runner_kind = config.review_runner.value
+    elif config.runner == RunnerKind.ORCA:
+        from forgecruise.factory import _default_headless_review_kind
+
+        runner_kind = _default_headless_review_kind(config).value
+    elif stage == "converge" and config.converge_runner == RunnerKind.ORCA:
+        runner_kind = config.runner.value
     elif stage == "converge" and config.converge_runner is not None:
         runner_kind = config.converge_runner.value
     else:

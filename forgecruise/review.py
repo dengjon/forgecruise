@@ -7,7 +7,7 @@ import re
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from forgecruise.config import ReviewPolicyConfig
@@ -26,7 +26,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners.mock import MockRunner
-from forgecruise.workspace import resolve_subprocess_stop_event
+from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
 
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
@@ -1156,6 +1156,8 @@ class ReviewOrchestrator:
                 accepts_stop = False
 
         def _call() -> ReviewResult:
+            if sub_stop is not None and sub_stop.is_set():
+                raise RuntimeError("Independent review cancelled")
             if accepts_stop:
                 return runner.run_review(request, stop_event=sub_stop)
             return runner.run_review(request)
@@ -1263,12 +1265,24 @@ class ReviewOrchestrator:
                 ]
                 max_workers = max(1, min(len(shard_requests), active_policy.max_parallel_shards))
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    cancel = threading.Event()
+                    shared_stop = combine_stop_events(
+                        cancel, resolve_subprocess_stop_event(stop_event)
+                    )
                     futures = [
                         executor.submit(
-                            self._invoke_review, self.runner, req, stop_event=stop_event
+                            self._invoke_review, self.runner, req, stop_event=shared_stop
                         )
                         for req in shard_requests
                     ]
+                    try:
+                        for completed in as_completed(futures):
+                            completed.result()
+                    except BaseException:
+                        cancel.set()
+                        for sibling in futures:
+                            sibling.cancel()
+                        raise
                     shard_results = [fut.result() for fut in futures]
                 raw_result = merge_and_dedupe_shard_findings(
                     shard_results, run_id=run_id, round_num=round_num
@@ -1382,6 +1396,9 @@ class ReviewOrchestrator:
                     f"(snapshot {skeptic_before[:12]} -> {skeptic_after[:12]})."
                 ) from skeptic_exc
 
+            immediate = resolve_subprocess_stop_event(stop_event)
+            if immediate is not None and immediate.is_set():
+                raise RuntimeError("Skeptic review cancelled") from skeptic_exc
             if skeptic_exc is not None:
                 log_parts.append(
                     f"[Skeptic Verifier] Fail-safe fallback preserved original findings after "

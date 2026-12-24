@@ -43,6 +43,7 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.workspace import resolve_subprocess_stop_event
 
 _TERMINAL_OR_DRAFT = frozenset({SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT})
 
@@ -367,6 +368,15 @@ def run_approve_pr(
         reason = f"PR #{run.pr_number} live head_sha differs from reviewed head_sha {pinned_sha}"
         runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)
+
+    immediate = resolve_subprocess_stop_event(stop_event)
+    if immediate is not None and immediate.is_set():
+        raise ValueError("Approval cancelled")
+    if reason := runtime.approval_error(spec, run):
+        runtime.pause_cb(spec, run, reason)
+        raise ValueError(reason)
+    if immediate is not None and immediate.is_set():
+        raise ValueError("Approval cancelled")
     pr = runtime.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
     if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
         return runtime.pause_cb(spec, run, reason)

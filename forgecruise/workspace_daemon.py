@@ -14,6 +14,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise.config import (
+    ENV_HANDOFF_MODE,
     ENV_OWNER,
     ENV_WORKER_ROLE,
     HandoffMode,
@@ -195,7 +196,13 @@ class WorkspaceDaemon:
         local_cfg = load_local_overrides(self.workspace_root)
         handoff_branches: list[str] = []
 
-        effective_ws_mode = local_cfg.handoff_mode or ws_cfg.handoff_mode
+        source = os.environ if self._env is None else self._env
+        mode = source.get(ENV_HANDOFF_MODE, "").strip().lower()
+        effective_ws_mode = (
+            HandoffMode(mode) if mode else local_cfg.handoff_mode or ws_cfg.handoff_mode
+        )
+        if mode and effective_ws_mode == HandoffMode.NONE:
+            return False
         if effective_ws_mode == HandoffMode.GIT_STATE:
             handoff_branches.append(local_cfg.handoff_branch or ws_cfg.handoff_branch)
 
@@ -233,7 +240,7 @@ class WorkspaceDaemon:
             try:
                 spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
                 lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-                with RuntimeStore(ctx.runtime_db) as store:
+                with RuntimeStore.for_inspection(ctx.runtime_db) as store:
                     engine = _invoke_engine_factory(
                         self._engine_factory,
                         ctx,
@@ -604,7 +611,39 @@ class WorkspaceDaemon:
             }
 
             def _fetch_all() -> None:
-                self.sync_control_plane(contexts)
+                try:
+                    self.sync_control_plane(contexts)
+                except Exception as exc:
+                    logger.warning("Control plane sync failed: %s", exc)
+                    if on_error is not None:
+                        with contextlib.suppress(Exception):
+                            on_error(str(exc))
+                active = {project.project_id for project in scheduled}
+                for key, missing in ctx_by_project_id.items():
+                    if key in active:
+                        continue
+                    retry_errors: dict[str, str] = {}
+                    recovered, stores = self._open_scheduled_projects(
+                        [missing],
+                        worker_role=worker_role,
+                        owner_filter=owner_filter,
+                        errors=retry_errors,
+                    )
+                    if not recovered:
+                        errors.update(retry_errors)
+                        continue
+                    project = recovered[0]
+                    try:
+                        if reconcile:
+                            project.engine.reconcile_interrupted_runs()
+                    except Exception as exc:
+                        stores[0].close()
+                        errors[key] = str(exc)
+                        continue
+                    scheduler.register_recovered_project(project)
+                    scheduled.append(project)
+                    opened_stores.extend(stores)
+                    errors.pop(key, None)
                 for proj in scheduled:
                     ctx = ctx_by_project_id.get(proj.project_id)
                     if self._ensure_repos and ctx is not None and ctx.is_managed_checkout:

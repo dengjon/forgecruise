@@ -251,3 +251,43 @@ def test_corrupt_run_json_isolated(tmp_path: Path) -> None:
         assert [r["project_id"] for r in client.get("/api/runs").json()] == ["beta"]
         assert client.get("/api/harness").json()["telemetry"]["total_runs"] == 1
         assert client.get("/api/harness?project=alpha").status_code == 200
+
+
+def test_event_seed_and_replacement(ctx):
+    with RuntimeStore(ctx.runtime_db) as writer:
+        for n in range(520):
+            writer.append_event("spec.updated", str(n))
+    runtime = create_app(ctx.control_root).state.runtime
+    try:
+        seq, epoch = runtime.watermark()
+        assert seq == 520 and runtime.poll_once() == []
+        other = ctx.runtime_db.with_name("new.db")
+        with RuntimeStore(other) as writer:
+            writer.append_event("spec.updated", "replacement")
+        other.replace(ctx.runtime_db)
+        assert [ev.message for ev in runtime.poll_once()] == ["replacement"]
+        assert runtime.epoch != epoch
+    finally:
+        runtime.close()
+
+
+def test_precheck_does_not_create_runtime_or_local_pr_store(ctx):
+    result = CliRunner().invoke(app, ["run", "precheck", "--path", str(ctx.control_root), "--json"])
+    assert result.exit_code == 1 and json.loads(result.stdout)["pending"] == []
+    assert not ctx.runtime_db.exists()
+    assert not ctx.runtime_db.with_name("local_host.db").exists()
+
+
+def test_projection_token_and_prose_redaction(ctx):
+    from forgecruise.projections import redact_text
+
+    for text in ("basic validation failed", "Basic validation failed", "ssh://git@example.org/r"):
+        assert redact_text(text) == text
+    for token in ("AIza" + "x" * 35, "ASIA" + "0" * 16, "https://bot:p@ss@example.org"):
+        assert token not in redact_text(token)
+    specs = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+    secret = "ghp_" + "a" * 16
+    specs.create_spec(kind=SpecKind.FIX, slug="secret", verify_cmd="echo " + secret)
+    with TestClient(create_app(ctx.control_root)) as client:
+        response = client.get("/api/specs")
+        assert response.status_code == 200 and secret not in response.text

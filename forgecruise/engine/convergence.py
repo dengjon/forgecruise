@@ -321,6 +321,9 @@ class ConvergenceLoop:
                     external_merge_pr=refreshed_pr,
                 )
             if v_status == "passed":
+                self.runtime.store.record_verification(
+                    run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
+                )
                 return ConvergenceOutcome(
                     run,
                     True,

@@ -126,7 +126,6 @@ def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
         return None
 
     # Prefer the terminal `{"event": "result", "result": {...}}` NDJSON event.
-    fallback_flat: dict[str, Any] | None = None
     for line in reversed(stripped.splitlines()):
         candidate = line.strip()
         if not candidate.startswith("{"):
@@ -142,11 +141,6 @@ def _extract_agy_envelope(raw_stdout: str) -> dict[str, Any] | None:
             if parsed.get("event") == "result" and isinstance(result_obj, dict):
                 return result_obj
             continue
-        if fallback_flat is None:
-            fallback_flat = parsed
-
-    if fallback_flat is not None:
-        return fallback_flat
 
     try:
         parsed = json.loads(stripped)

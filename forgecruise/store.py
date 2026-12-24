@@ -43,7 +43,7 @@ from forgecruise.models import (
 )
 from forgecruise.projections import parse_iso_utc
 
-LATEST_SCHEMA_VERSION = 2
+LATEST_SCHEMA_VERSION = 3
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
 
@@ -310,6 +310,17 @@ class RuntimeStore:
                 self._conn.close()
                 raise
 
+    @classmethod
+    def for_inspection(cls, path: Path) -> RuntimeStore:
+        """Read an existing DB without migration, or use an empty transient projection."""
+        if path.is_file():
+            return cls(path, read_only=True)
+        store = cls(Path(":memory:"))
+        store.db_path = path
+        store._configure_read_only_connection()
+        store.read_only = True
+        return store
+
     def _configure_read_only_connection(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA busy_timeout=5000;")
@@ -319,7 +330,8 @@ class RuntimeStore:
         with self._lock:
             # Set busy_timeout FIRST so WAL mode acquisition waits instead of failing busy.
             self._conn.execute("PRAGMA busy_timeout=5000;")
-            enable_sqlite_wal_mode(self._conn)
+            if str(self.db_path) != ":memory:":
+                enable_sqlite_wal_mode(self._conn)
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
 
@@ -335,6 +347,8 @@ class RuntimeStore:
             self._tx_depth += 1
             try:
                 yield
+                if is_outer and self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
             except BaseException:
                 self._tx_depth -= 1
                 if is_outer and self._conn.in_transaction:
@@ -342,8 +356,6 @@ class RuntimeStore:
                 raise
             else:
                 self._tx_depth -= 1
-                if is_outer and self._conn.in_transaction:
-                    self._conn.execute("COMMIT")
 
     def _ensure_columns(
         self,
@@ -424,7 +436,28 @@ class RuntimeStore:
                     "CREATE INDEX IF NOT EXISTS idx_control_intents_status "
                     "ON control_intents(status, id)"
                 )
+            if version < 3:
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS verified_runs (run_id TEXT PRIMARY KEY "
+                    "REFERENCES runs(id) ON DELETE CASCADE, fingerprint TEXT NOT NULL)"
+                )
                 self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
+
+    def record_verification(self, run_id: str, fingerprint: str) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO verified_runs VALUES (?, ?)", (run_id, fingerprint)
+            )
+
+    def verification_matches(self, run_id: str, fingerprint: str) -> bool:
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM verified_runs WHERE run_id=? AND fingerprint=?",
+                    (run_id, fingerprint),
+                ).fetchone()
+                is not None
+            )
 
     def schema_version(self) -> int:
         """Return current SQLite `PRAGMA user_version`."""
@@ -962,8 +995,26 @@ class RuntimeStore:
         """Persist updates to an existing `RunRecord` without clobbering a newer lease."""
         updated = run.model_copy(update={"updated_at": utc_now_iso()})
         with self._write_tx():
+            if (
+                updated.phase != RunPhase.ABORTED
+                and self._conn.execute(
+                    "SELECT 1 FROM runs WHERE id=? AND phase=? AND status_reason=?",
+                    (
+                        updated.id,
+                        RunPhase.ABORTED.value,
+                        "Run lease expired before completion; reclaimed.",
+                    ),
+                ).fetchone()
+            ):
+                raise ValueError(f"Refusing stale update of reclaimed run {updated.id}")
             effective_lease_expires = updated.lease_expires_at
             effective_lease_pid = updated.lease_owner_pid
+            if updated.phase == RunPhase.MERGING:
+                effective_lease_expires = _format_utc_iso(
+                    datetime.now(UTC) + timedelta(seconds=DEFAULT_RUN_LEASE_TTL_SEC)
+                )
+                effective_lease_pid = os.getpid()
+                preserve_newer_lease = False
             if preserve_newer_lease:
                 existing_row = self._conn.execute(
                     "SELECT lease_expires_at, lease_owner_pid FROM runs WHERE id = ?",
@@ -1437,29 +1488,31 @@ class RuntimeStore:
         """List pending control intents in FIFO insertion order."""
         if limit <= 0:
             return []
-        if self.read_only:
-            with self._lock:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM control_intents
-                    WHERE status = ?
-                    ORDER BY id ASC
-                    LIMIT ?
-                    """,
-                    (ControlIntentStatus.PENDING.value, int(limit)),
-                ).fetchall()
-            return [self._row_to_intent(row) for row in rows]
-        with self._write_tx():
+        with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT * FROM control_intents
-                WHERE status = ?
-                ORDER BY id ASC
-                LIMIT ?
-                """,
+                "SELECT * FROM control_intents WHERE status = ? ORDER BY id ASC LIMIT ?",
                 (ControlIntentStatus.PENDING.value, int(limit)),
             ).fetchall()
-        return [self._row_to_intent(row) for row in rows]
+        pending = []
+        for row in rows:
+            try:
+                pending.append(self._row_to_intent(row))
+            except (ValueError, TypeError) as exc:
+                if not self.read_only:
+                    # Never deserialize the malformed payload again during completion.
+                    with self._write_tx():
+                        self._conn.execute(
+                            "UPDATE control_intents SET status=?, error=?, processed_at=? "
+                            "WHERE id=? AND status=?",
+                            (
+                                ControlIntentStatus.FAILED.value,
+                                f"Malformed control intent ({type(exc).__name__})",
+                                utc_now_iso(),
+                                row["id"],
+                                ControlIntentStatus.PENDING.value,
+                            ),
+                        )
+        return pending
 
     def complete_intent(
         self,
@@ -1611,18 +1664,30 @@ class RuntimeStore:
                 """,
                 (since_id, limit),
             ).fetchall()
-        return [
-            RuntimeEvent(
-                id=int(row["id"]),
-                event_type=row["event_type"],
-                spec_id=row["spec_id"],
-                run_id=row["run_id"],
-                message=row["message"],
-                payload=json.loads(row["payload_json"]),
-                created_at=row["created_at"],
-            )
-            for row in rows
-        ]
+        events = []
+        for row in rows:
+            try:
+                events.append(
+                    RuntimeEvent(
+                        id=int(row["id"]),
+                        event_type=row["event_type"],
+                        spec_id=row["spec_id"],
+                        run_id=row["run_id"],
+                        message=row["message"],
+                        payload=json.loads(row["payload_json"]),
+                        created_at=row["created_at"],
+                    )
+                )
+            except (ValueError, TypeError):
+                events.append(
+                    RuntimeEvent(
+                        id=int(row["id"]),
+                        event_type="daemon.error",
+                        message="Invalid persisted event",
+                        created_at=str(row["created_at"]),
+                    )
+                )
+        return events
 
     def latest_event_id(self) -> int:
         """Return the highest event ID currently persisted, or 0 if empty."""

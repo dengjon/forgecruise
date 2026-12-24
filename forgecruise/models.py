@@ -537,7 +537,14 @@ class SpecContract(SpecFrontmatter):
 def compute_spec_sha(spec: SpecContract) -> str:
     """Return a deterministic SHA-256 hex digest over normalized contract frontmatter + body."""
     payload = {
-        "frontmatter": spec.to_frontmatter().model_dump(mode="json"),
+        "frontmatter": spec.to_frontmatter().model_dump(
+            mode="json",
+            exclude={
+                key
+                for key in ("coding_model", "coding_effort", "review_model", "review_effort")
+                if getattr(spec, key) is None
+            },
+        ),
         "body": spec.body_markdown.replace("\r\n", "\n").strip(),
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -561,6 +568,12 @@ class HandoffEnvelope(BaseModel):
     reason: str = ""
     error_excerpt: str = ""
     branch_name: str | None = None
+
+    @field_validator("branch_name")
+    @classmethod
+    def _branch(cls, value: str | None) -> str | None:
+        return validate_git_branch_name(value) if value else None
+
     pr_number: int | None = None
     pr_url: str | None = None
     head_sha: str | None = None

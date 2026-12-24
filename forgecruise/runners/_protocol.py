@@ -149,7 +149,8 @@ def build_coding_prompt(
         if request.prior_findings:
             lines.append("Resolve all blocking review findings below:")
             for finding in request.prior_findings:
-                loc = f" ({finding.file_path}:{finding.line})" if finding.file_path else ""
+                suffix = f":{finding.line}" if finding.line else ""
+                loc = f" ({finding.file_path}{suffix})" if finding.file_path else ""
                 lines.append(
                     f"- [{finding.severity.value.upper()}] {finding.title}{loc}: {finding.detail}"
                 )
@@ -479,7 +480,7 @@ def extract_final_json_object(
     # A terminal fenced block must itself be a verdict, including when it is malformed.
     text = text.rstrip()
     if text.endswith("```"):
-        _, fence, block = text[:-3].rpartition("```")
+        _, fence, block = ("\n" + text[:-3]).rpartition("\n```")
         if fence:
             text = block.strip().removeprefix("json").strip()
     decoder = json.JSONDecoder()

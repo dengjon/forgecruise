@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -700,12 +701,14 @@ class GitLabAdapter:
             next_page = _extract_next_page(resp.headers)
             if next_page is not None:
                 if next_page <= page:
-                    break
+                    raise GitHostError("Invalid GitLab MR pagination")
                 page = next_page
             elif len(listing) >= per_page:
                 page += 1
             else:
                 break
+        else:
+            raise GitHostError("GitLab MR pagination limit")
 
         results: list[PullRequestInfo] = []
         for item in raw_items:
@@ -1047,6 +1050,16 @@ class GitLabAdapter:
                     "PUT", f"merge_requests/{pr_number}/rebase", payload={}
                 )
                 self._wait_for_rebase(pr_number, rebase_resp)
+                if expected_head_sha is not None:
+                    refreshed = self._api_json("GET", f"merge_requests/{pr_number}")
+                    if (
+                        not isinstance(refreshed, Mapping)
+                        or refreshed.get("sha") != expected_head_sha
+                        or refreshed.get("target_branch") != target_branch
+                    ):
+                        raise GitHostError(
+                            "GitLab rebase changed the head, review and verify the new SHA"
+                        )
                 merge_payload: dict[str, Any] = {
                     "squash": False,
                     "should_remove_source_branch": delete_source_branch,
@@ -1073,15 +1086,15 @@ class GitLabAdapter:
             )
 
             if self.push_branch and target_branch:
-                with self.repo_locks.git_admin():
+                with contextlib.suppress(GitHostError), self.repo_locks.git_admin():
                     self._exec_git(["fetch", "origin", target_branch], check=False)
 
-            if isinstance(merged, Mapping):
-                for key in ("merge_commit_sha", "squash_commit_sha", "sha"):
+            if isinstance(merged, Mapping) and merged.get("state") == "merged":
+                for key in ("merge_commit_sha", "squash_commit_sha"):
                     val = merged.get(key)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
-            return "merged"
+            raise GitHostError(f"GitLab MR !{pr_number} merge unconfirmed")
 
     def set_commit_status(
         self,

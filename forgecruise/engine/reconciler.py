@@ -57,6 +57,11 @@ class RunReconciler:
         recovered: list[RunRecord] = []
 
         for run in interrupted:
+            for step in self.runtime.store.list_steps(run.id):
+                if step.status == StepStatus.RUNNING:
+                    self.runtime.finish_step(
+                        step, StepStatus.FAILED, f"{step.summary} (worker interrupted)"
+                    )
             existing_spec: SpecContract | None = None
             with contextlib.suppress(Exception):
                 existing_spec = self.runtime.spec_store.get_spec(run.spec_id)

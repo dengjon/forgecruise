@@ -68,6 +68,7 @@ from forgecruise.projections import (
     pick_newer_iso,
     query_project_harness_snapshot,
     query_project_spec_views,
+    read_project_specs,
     redact_harness_snapshot,
     redact_repo_url,
     redact_run_detail,
@@ -276,6 +277,7 @@ class _ReadOnlyStorePool:
                     # Never hold or execute queries on a writable RuntimeStore inside the HTTP API.
                     self._injected_db_paths[key] = store.db_path
         self._opened: dict[Path, RuntimeStore] = {}
+        self._identity: dict[Path, tuple[int, int]] = {}
 
     def _effective_db_path(self, key: str, default_db: Path) -> Path:
         return self._injected_db_paths.get(key, default_db)
@@ -289,27 +291,30 @@ class _ReadOnlyStorePool:
 
             target_path = self._effective_db_path(key, db_path)
             resolved = target_path.expanduser().resolve()
-            if not resolved.is_file():
-                # Close stale handle if DB disappeared from disk
-                stale = self._opened.pop(resolved, None)
-                if stale is not None:
-                    with suppress(Exception):
-                        stale.close()
-                return ReadOnlyStoreResult(store=None, status="missing", error=None)
-
+            try:
+                stat = resolved.stat()
+                identity = (stat.st_dev, stat.st_ino)
+            except FileNotFoundError:
+                identity = None
+            except OSError as exc:
+                return ReadOnlyStoreResult(store=None, status="error", error=str(exc))
             cached = self._opened.get(resolved)
-            if cached is not None:
+            if cached is not None and identity == self._identity.get(resolved):
                 try:
                     cached.latest_event_id()
                     return ReadOnlyStoreResult(store=cached, status="ok", error=None)
-                except Exception:
-                    self._opened.pop(resolved, None)
-                    with suppress(Exception):
-                        cached.close()
-
+                except Exception as exc:
+                    return ReadOnlyStoreResult(store=None, status="error", error=str(exc))
+            if cached is not None:
+                # Do not close a handle while an overlapping request still owns it.
+                self._opened.pop(resolved)
+                self._identity.pop(resolved, None)
+            if identity is None:
+                return ReadOnlyStoreResult(store=None, status="missing", error=None)
             opened = open_readonly_runtime_store(resolved)
             if opened.store is not None and opened.status == "ok":
                 self._opened[resolved] = opened.store
+                self._identity[resolved] = identity
             return opened
 
     def close_all(self) -> None:
@@ -370,6 +375,7 @@ class _AppRuntime:
         # Poller-thread-only state (serialized by _poll_exec_lock during initial seed vs poll).
         self._poll_exec_lock = threading.Lock()
         self._last_raw_id: dict[str, int] = {}
+        self._polled_stores: dict[str, weakref.ReferenceType[RuntimeStore]] = {}
         self._handoff_fingerprints: dict[tuple[str, str], tuple[tuple[Any, ...], str | None]] = {}
         self._lifespan_active = False
         self._stop_event = threading.Event()
@@ -468,12 +474,13 @@ class _AppRuntime:
 
     @staticmethod
     def _deliver_on_loop(sub: _ClientSubscription, item: Any) -> None:
-        if item is _SHUTDOWN_SENTINEL:
+        if item is _SHUTDOWN_SENTINEL or item is _RESET_SENTINEL:
             while not sub.queue.empty():
                 with suppress(asyncio.QueueEmpty):
                     sub.queue.get_nowait()
             with suppress(asyncio.QueueFull):
-                sub.queue.put_nowait(_SHUTDOWN_SENTINEL)
+                sub.overflowed = item is _RESET_SENTINEL
+                sub.queue.put_nowait(item)
             return
         if sub.overflowed:
             return
@@ -526,6 +533,7 @@ class _AppRuntime:
             if self._closed:
                 return []
             contexts = self.resolve_contexts(None, raise_on_missing=False)
+            reset_clients = False
             pending_wal: list[tuple[str, str, int, RuntimeEvent, str | None]] = []
             pending_handoff: list[tuple[str, RuntimeEvent, str | None]] = []
 
@@ -548,8 +556,19 @@ class _AppRuntime:
                 store_res = self.open_store_for_context(ctx)
                 if store_res.store is not None and store_res.status == "ok":
                     try:
+                        previous = self._polled_stores.get(proj_key)
+                        if previous is not None and previous() is not store_res.store:
+                            self._last_raw_id.pop(proj_key, None)
+                            reset_clients = True
+                        self._polled_stores[proj_key] = weakref.ref(store_res.store)
                         last_id = self._last_raw_id.get(proj_key, 0)
-                        batch = store_res.store.list_events(since_id=last_id, limit=500)
+                        tip = store_res.store.latest_event_id()
+                        # Seed the replay window in one pass. Never enqueue historical
+                        # pages to subscribers that joined after the initial snapshot.
+                        if tip - last_id > self.max_buffer:
+                            last_id = tip - self.max_buffer
+                            reset_clients = True
+                        batch = store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
                         for ev in batch:
                             if ev.id > last_id:
                                 last_id = ev.id
@@ -613,6 +632,18 @@ class _AppRuntime:
             emitted: list[RuntimeEvent] = []
             buffered_batch: list[_BufferedEvent] = []
             with self._state_lock:
+                if reset_clients:
+                    self._events.clear()
+                    self._evicted_up_to = self._latest_id
+                    if self._initialized:
+                        self.epoch = secrets.token_hex(6)
+                        for sub in self._client_subs.values():
+                            with suppress(RuntimeError):
+                                sub.loop.call_soon_threadsafe(
+                                    self._deliver_on_loop, sub, _RESET_SENTINEL
+                                )
+                    elif preserve_raw_ids and pending_wal:
+                        self._evicted_up_to = max(0, pending_wal[0][2] - 1)
                 for _ts, pk, raw_id, ev, ev_owner in pending_wal:
                     if preserve_raw_ids:
                         assigned_id = max(self._next_id, raw_id)
@@ -755,7 +786,16 @@ class _AppRuntime:
             self.poll_once()
 
     def watermark(self) -> tuple[int, str]:
-        """Return `(latest_event_id, event_epoch)` without blocking behind an active poller."""
+        """Wait for the first snapshot only, then read the in-memory watermark."""
+        if not self._initialized:
+            # A blocked Git read must not block overview indefinitely. Cursor zero
+            # replays the seeded buffer (or resets when history was evicted).
+            if self._poller_thread is not None and self._poller_thread.is_alive():
+                self._init_done.wait(timeout=self.poll_interval_sec)
+            else:
+                self.ensure_initialized()
+            with self._state_lock:
+                return self._latest_id, self.epoch
         with self._state_lock:
             if self._poller_thread is not None and self._poller_thread.is_alive():
                 return self._latest_id, self.epoch
@@ -1326,9 +1366,8 @@ def _build_unified_app(
 
         for ctx in contexts:
             proj_id = runtime.project_key(ctx)
-            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            specs = spec_store.list_specs(include_archived=True)
+            specs = read_project_specs(ctx)
             resolved_spec_ids = {
                 s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
             }

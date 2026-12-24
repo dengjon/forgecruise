@@ -49,7 +49,7 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 - **`reconciler.py`**: Startup crash recovery reconciling interrupted transient runs (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`).
 - **Shared Cross-Cutting Modules**:
   - `forgecruise/factory.py`: Shared `EngineFactory` assembling runners, hosts, sandboxes, and `WorktreeObserver` instances identically across CLI, daemon, and tests.
-  - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`), uniform secret redaction, and `OverviewResponse` watermarks.
+  - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`), uniform secret redaction, and Harness summaries.
   - `forgecruise/hosts/_common.py`: Shared HTTP retry, pagination, PR comment metadata, and auth helpers reused by GitHub, GitLab, and Bitbucket Cloud/Server adapters.
   - `forgecruise/runners/_protocol.py`: Shared stdin prompt protocol, sanitized subprocess execution, unified `(model, effort)` mapping, and structured JSON output extraction for `agy` and `codex`.
   - `forgecruise/bot_setup.py`, `forgecruise/doctor.py`, `forgecruise/scaffold.py`, `forgecruise/demo.py`: Focused modules keeping `forgecruise/cli/main.py` thin.
@@ -59,7 +59,7 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 `forgecruise/scheduler.py` unifies single-project (`run once --drain`, `run daemon`) and multi-project (`WorkspaceDaemon` with `--all-projects`) execution:
 
 - **Single-Writer `ProcessFileLock`**: Uses fork-safe `fcntl.flock(LOCK_EX | LOCK_NB)` on `<state_dir>/orchestrator.lock` (never unlinking lock inodes and closing inherited fds in forked children) so only one orchestrator mutates runtime state at a time.
-- **Transactional `control_intents` Queue**: When an orchestrator daemon holds `ProcessFileLock`, CLI control mutations (`spec approve`, `run retry`, `run abort`, `pr approve`) enqueue transactional `control_intents` in SQLite WAL; `ConcurrentScheduler` drains them FIFO with expiry, CAS, deduplication, and gate validation.
+- **Transactional `control_intents` Queue**: When an orchestrator daemon holds `ProcessFileLock`, CLI control mutations (`run retry`, `run abort`, `pr approve`) enqueue transactional `control_intents` in SQLite WAL; `ConcurrentScheduler` drains them FIFO with expiry, CAS, deduplication, and gate validation.
 - **Event-Driven Worker Pool**: Backfills freed concurrency slots immediately on completion callbacks (`wakeup_event`), enforces global and per-project `max_concurrent_runs`, `max_concurrent_verify`, and `max_concurrent_agent_calls` semaphores, and supports two-stage graceful shutdown (`shutdown_grace_sec`).
 
 ## Read-Only `mode=ro` FastAPI & Single-Poller Async SSE

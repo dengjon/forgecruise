@@ -162,7 +162,7 @@ def resolve_bot_setup_target(
                     config_path=workspace_config_path(ws_root),
                     workspace_config=ws_cfg,
                     single_config=None,
-                    effective_github_app=local_cfg.github_app or ws_cfg.github_app,
+                    effective_github_app=local_cfg.resolve_github_app(ws_cfg.github_app),
                     persisted_github_app=ws_cfg.github_app,
                     forbidden_roots=forbidden,
                 )

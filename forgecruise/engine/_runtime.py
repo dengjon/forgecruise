@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import subprocess
 import threading
 from pathlib import Path
@@ -128,6 +130,13 @@ class EngineRuntime:
             return {}
         assert self.handoff_channel is not None
         try:
+            if self.store.read_only:
+                return {
+                    item.spec_id.upper(): item
+                    for item in self.handoff_channel.read_envelopes_snapshot(
+                        project_id=self.channel_project_id()
+                    )
+                }
             envs = self.handoff_channel.list_envelopes(
                 project_id=self.channel_project_id(), pull_first=pull_first
             )
@@ -204,7 +213,39 @@ class EngineRuntime:
         return resolve_verify_cmd(self.config, spec, stage=stage)
 
     def resolve_verify_profile(self, spec: SpecContract, *, stage: str) -> str:
-        return self.resolve_verify_cmd(spec, stage=stage)
+        return (
+            "sha256:"
+            + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
+        )
+
+    def verification_fingerprint(
+        self, spec: SpecContract, head: str | None, stage: str = "converge"
+    ) -> str:
+        fields = [
+            # Callers may retain the original draft object after mark_ready().
+            # Lifecycle eligibility is checked against the live Spec separately.
+            compute_spec_sha(spec.model_copy(update={"status": SpecStatus.READY})),
+            head,
+            self.resolve_verify_profile(spec, stage=stage),
+            self.resolve_review_profile(spec=spec, stage=stage),
+            self.config.review_policy.model_dump(mode="json"),
+            self.config.protected_paths,
+        ]
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+    def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:
+        current = self.spec_store.get_spec(spec.id)
+        if (
+            current.archived
+            or current.status != SpecStatus.READY
+            or (current.spec_review and not current.spec_approved)
+        ):
+            return "Spec is no longer eligible for approval"
+        if not self.store.verification_matches(
+            run.id, self.verification_fingerprint(current, run.head_sha)
+        ):
+            return "Missing or changed verification evidence, retry to review the current Spec"
+        return None
 
     def resolve_coding_model_effort(
         self, spec: SpecContract, *, stage: str

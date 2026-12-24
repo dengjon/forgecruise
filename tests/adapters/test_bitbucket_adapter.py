@@ -390,7 +390,13 @@ def test_bitbucket_cloud_lifecycle_checks_approval_and_merge(tmp_path: Path) -> 
         if url.endswith("/pullrequests/88/diffstat") and method == "GET":
             return _json_resp({"values": [{"status": "modified"}]})
 
-        if url.endswith("/commit/998877665544/statuses") and method == "GET":
+        if url.endswith("/commit/998877665544"):
+            return _json_resp({"hash": "998877665544" + "0" * 28})
+        if (
+            url.endswith("/commit/998877665544/statuses")
+            or url.endswith("/commit/998877665544" + "0" * 28 + "/statuses")
+            and method == "GET"
+        ):
             return _json_resp({"values": state["builds"]})
 
         if url.endswith("/commit/998877665544/statuses/build") and method == "POST":

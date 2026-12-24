@@ -494,6 +494,8 @@ class OrcaCLIClient:
                     f"Orca CLI binary not found: {self.cli_bin}",
                     code="binary_not_found",
                 ) from exc
+            except OSError as exc:
+                raise OrcaCLIError(f"Orca CLI launch failed: {exc}", code="launch_failed") from exc
             except subprocess.TimeoutExpired as exc:
                 raise OrcaCLIError(
                     f"Orca CLI timed out after {effective_timeout}s ({' '.join(args[:2])})",
@@ -923,6 +925,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 continue
             clean_id = raw_id[3:] if raw_id.startswith("id:") else raw_id
             candidate_path = Path(raw_path)
+            if candidate_path.expanduser().resolve() == self.repo_root.expanduser().resolve():
+                continue
             if target_path is not None:
                 try:
                     if candidate_path.expanduser().resolve() == target_path:
@@ -1009,6 +1013,13 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         reset_if_on_branch: bool = True,
         clean_untracked: bool = False,
     ) -> None:
+        if worktree_path.resolve() == self.repo_root.resolve():
+            raise WorkspaceError("Orca returned the primary checkout")
+        if (
+            not reset_if_on_branch
+            and self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout
+        ):
+            raise WorkspaceError("Refusing dirty Orca worktree")
         current_proc = self._run_git(
             ["symbolic-ref", "--short", "-q", "HEAD"],
             cwd=worktree_path,
@@ -1016,6 +1027,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         )
         current_branch = current_proc.stdout.strip() if current_proc.returncode == 0 else ""
         if current_branch == branch_name:
+            if not reset_if_on_branch and self.get_head_sha(worktree_path) != commit_sha:
+                raise WorkspaceError("Orca checkout differs from resolved branch SHA")
             if reset_if_on_branch:
                 self._run_git(["reset", "--hard", commit_sha], cwd=worktree_path, check=True)
                 if clean_untracked:
@@ -1193,6 +1206,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         """Remove an Orca worktree by explicit `id:<ref>`, falling back to Git worktree cleanup."""
         with self.repo_locks.git_admin():
             resolved = worktree_path.expanduser().resolve()
+            if resolved == self.repo_root.resolve():
+                raise WorkspaceError("Refusing to remove primary Orca checkout")
             ref = self._resolve_worktree_ref(worktree_path, allow_lookup=True)
             if ref and ref.strip().lower() not in {"current", "active"}:
                 with contextlib.suppress(Exception):
@@ -1539,6 +1554,10 @@ class OrcaAgentRunner:
         effective_effort = request.effort if request.effort is not None else self.effort
         effort_str = effective_effort.value if effective_effort is not None else None
         prompt = build_coding_prompt(request, lessons)
+        if len(prompt.encode()) >= 128 * 1024:
+            raise RunnerExecutionError(
+                "Orca prompt exceeds argv limit, reduce context or use a stdin runner"
+            )
         start = self._monotonic()
 
         if request.session_ref and self.orca_config.surface == "chat":
@@ -1561,7 +1580,7 @@ class OrcaAgentRunner:
             except OrcaCLIError as exc:
                 code = (exc.code or "").strip().lower()
                 status = str(_unwrap_result(exc.payload or {}).get("status") or "").lower()
-                rejected = (code or status) in _UNAVAILABLE_SESSION_STATUSES or code in {
+                rejected = (code or status) in {"fenced", "refused"} or code in {
                     "session_not_found",
                     "session_gone",
                     "session_closed",
@@ -1588,7 +1607,11 @@ class OrcaAgentRunner:
                 )
                 request_id = _extract_request_id(send_payload)
 
-                if send_status in _UNAVAILABLE_SESSION_STATUSES and not request_id:
+                if send_status == "unproven" and not request_id:
+                    raise OrcaCancellationUnconfirmedError(
+                        "Cannot verify ambiguous Orca agent send"
+                    )
+                if send_status in {"fenced", "refused"} and not request_id:
                     send_payload = None
                 else:
                     # Phase 2: turn was accepted by Orca! NEVER double-launch on wait/read failure.
@@ -1609,7 +1632,7 @@ class OrcaAgentRunner:
                             if exc.code in {"fenced", "refused"}:
                                 should_fallback_launch = True
                             else:
-                                raise RunnerExecutionError(str(exc)) from exc
+                                raise OrcaCancellationUnconfirmedError(str(exc)) from exc
                         except OrcaCLIError:
                             # Transient wait error after turn accepted -> reconcile, never re-launch
                             read_payload = self._reconcile_accepted_turn(

@@ -21,6 +21,7 @@ from forgecruise.models import (
     MergeStrategy,
     ReasoningEffort,
     ReviewScopePolicy,
+    validate_git_branch_name,
 )
 
 ENV_RUNNER = "FORGECRUISE_RUNNER"
@@ -754,15 +755,15 @@ class ProjectConfig(BaseModel):
     @field_validator("spec_dir")
     @classmethod
     def _validate_spec_dir(cls, value: str) -> str:
-        return _normalize_rel_prefix(value).rstrip("/")
+        directory = _normalize_rel_prefix(value).rstrip("/")
+        if directory in {"", "."}:
+            raise ValueError("spec_dir must name a subdirectory")
+        return directory
 
-    @field_validator("handoff_branch")
+    @field_validator("handoff_branch", "default_branch")
     @classmethod
-    def _strip_handoff_branch(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("handoff_branch cannot be empty")
-        return cleaned
+    def _validate_branch(cls, value: str) -> str:
+        return validate_git_branch_name(value)
 
     @field_validator(
         "repo_url",

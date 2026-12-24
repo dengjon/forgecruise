@@ -24,9 +24,8 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 `forgecruise harness diagnose` 会对历史运行和审查发现进行确定性聚类：
 
 - **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录的契约，提示工程师收紧需求描述或显式配置 `authorized_protected_paths`；
-- **熔断未收敛簇（`gate:verify_exhausted` / `gate:circuit_breaker_tripped`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
+- **熔断未收敛簇（`gate:circuit_breaker:<stage>`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
 - **高频阻塞审查簇（`review:<category>`）**：当同一类别（如 `security`、`correctness`）阻塞级问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`；
-- **慢验证告警（`latency`）**：当 `verify_cmd` 的 `P95 >= 5000ms` 时，建议在具体契约头部设置模块级定向 `verify_cmd` 加速修复验证循环。
 
 > **安全边界：为什么 Harness 绝不自动改配置或自己发代码 PR？**
 > 自动修改运行策略或自发提交修复 PR 极易引发反馈震荡与权限逃逸。ForgeCruise 坚持让 Harness 扮演**高信噪比只读顾问**——每条 `Suggestion` 都附带确凿证据与可一键复制的 CLI 命令，最终是否采纳始终由工程师拍板。

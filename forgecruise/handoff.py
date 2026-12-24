@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from forgecruise._safe_files import read_checked, replace_checked
 from forgecruise.config import state_dir_path
 from forgecruise.models import (
     HandoffEnvelope,
@@ -392,6 +393,20 @@ def _spec_matches_expected_sha(
     return False
 
 
+_SAFE_GIT = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "protocol.ext.allow=never",
+]
+
+
 class _ReentrantFlock:
     """Per-control-root reentrant thread + OS `fcntl.flock` guard (never unlinks lock inode)."""
 
@@ -490,7 +505,7 @@ class GitStateChannel:
         input_text: str | None = None,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        cmd = [self.git_bin, *_SAFE_GIT, *args]
         effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
         try:
             proc = subprocess.run(
@@ -520,7 +535,7 @@ class GitStateChannel:
         input_bytes: bytes | None = None,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", *args]
+        cmd = [self.git_bin, *_SAFE_GIT, *args]
         effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
         try:
             return subprocess.run(
@@ -712,9 +727,11 @@ class GitStateChannel:
 
     def _read_worktree_envelope(self, rel_path: Path) -> HandoffEnvelope | None:
         abs_path = self.worktree_path / rel_path
-        if not abs_path.is_file():
-            return None
-        return _parse_envelope_json(abs_path.read_text(encoding="utf-8"), source=str(abs_path))
+        try:
+            raw = read_checked(self.worktree_path, rel_path)
+            return None if raw is None else _parse_envelope_json(raw.decode(), source=str(abs_path))
+        except (OSError, UnicodeError) as exc:
+            raise HandoffError(f"Cannot safely read {rel_path}: {exc}") from exc
 
     def _read_blob_oid_locked(self, rel_path: Path) -> str | None:
         proc = self._run_git(
@@ -910,11 +927,12 @@ class GitStateChannel:
 
             envelopes: list[HandoffEnvelope] = []
             for file_path in candidate_files:
-                if not file_path.is_file():
-                    continue
                 try:
-                    raw_text = file_path.read_text(encoding="utf-8")
-                    envelopes.append(_parse_envelope_json(raw_text, source=str(file_path)))
+                    envelope = self._read_worktree_envelope(
+                        file_path.relative_to(self.worktree_path)
+                    )
+                    if envelope is not None:
+                        envelopes.append(envelope)
                 except (HandoffError, UnicodeDecodeError, OSError) as exc:
                     logger.warning("Skipping malformed handoff envelope %s: %s", file_path, exc)
 
@@ -1055,9 +1073,10 @@ class GitStateChannel:
         *,
         execution_id: str | None = None,
     ) -> bool:
-        abs_path = self.worktree_path / rel_path
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_path.write_text(_render_envelope_json(envelope), encoding="utf-8")
+        try:
+            replace_checked(self.worktree_path, rel_path, _render_envelope_json(envelope).encode())
+        except OSError as exc:
+            raise HandoffError(f"Cannot safely write {rel_path}: {exc}") from exc
         return self._commit_rel_path(rel_path, message, removed=False, execution_id=execution_id)
 
     def _push_once(self) -> subprocess.CompletedProcess[str]:
@@ -1491,9 +1510,8 @@ class ControlPlaneSyncer:
         timeout_sec: int = DEFAULT_GIT_TIMEOUT_SEC,
     ) -> None:
         self.control_root = control_root.resolve()
-        self.specs_root = (
-            specs_root.absolute() if specs_root is not None else (self.control_root / "specs")
-        )
+        self._lexical_root = control_root.absolute()
+        self.specs_root = self._canonical_specs_root(specs_root or self.control_root / "specs")
         self.remote_name = remote_name.strip() or "origin"
         self.branch = branch.strip() if branch and branch.strip() else None
         self.git_bin = shutil.which(git_bin) or "/usr/bin/git"
@@ -1511,7 +1529,7 @@ class ControlPlaneSyncer:
         check: bool = True,
         timeout_sec: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [self.git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", *args]
+        cmd = [self.git_bin, *_SAFE_GIT, "-c", "core.quotePath=false", *args]
         effective_timeout = self.timeout_sec if timeout_sec is None else max(1, int(timeout_sec))
         try:
             raw = subprocess.run(
@@ -1739,6 +1757,12 @@ class ControlPlaneSyncer:
                     dirs.add(prefix + name)
         return dirs
 
+    def _canonical_specs_root(self, path: Path) -> Path:
+        candidate = path.absolute()
+        if candidate.is_relative_to(self._lexical_root):
+            return self.control_root / candidate.relative_to(self._lexical_root)
+        return candidate
+
     def _collect_archive_pathspecs(
         self,
         spec_id: str,
@@ -1948,7 +1972,7 @@ class ControlPlaneSyncer:
         """Archive `spec_id`: ephemeral detached worktree when remote exists, local otherwise."""
         with self._flock.acquire():
             clean_id = _validate_path_component(spec_id.upper(), field_name="spec_id")
-            effective_specs_root = (specs_root or self.specs_root).absolute()
+            effective_specs_root = self._canonical_specs_root(specs_root or self.specs_root)
             commit_message = (
                 message.strip()
                 if message and message.strip()
@@ -2091,7 +2115,7 @@ class ControlPlaneSyncer:
                     )
                 target_branch = current_branch
 
-            effective_specs_root = (specs_root or self.specs_root).absolute()
+            effective_specs_root = self._canonical_specs_root(specs_root or self.specs_root)
             commit_message = (
                 message.strip()
                 if message and message.strip()

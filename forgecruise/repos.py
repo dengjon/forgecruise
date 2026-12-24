@@ -241,6 +241,7 @@ class RepoManager:
             cwd=cwd,
             env=env,
             timeout_sec=self.git_timeout_sec,
+            supervise=False,
         )
         stderr = (
             f"Git command timed out after {self.git_timeout_sec}s" if res.timed_out else res.stderr

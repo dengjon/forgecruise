@@ -92,6 +92,7 @@ def pending(temp_repo, runtime_store):
             base_sha=git(temp_repo, "rev-parse", "HEAD"),
         )
     )
+    runtime_store.record_verification(run.id, engine.runtime.verification_fingerprint(spec, sha))
     return engine, host, spec, run, pr
 
 
@@ -251,7 +252,10 @@ def test_gitlab_pins_sha(tmp_path):
     with patch.object(
         host,
         "_api_json",
-        side_effect=[{"sha": "abc", "target_branch": "main"}, {"merge_commit_sha": "done"}],
+        side_effect=[
+            {"sha": "abc", "target_branch": "main"},
+            {"state": "merged", "merge_commit_sha": "done"},
+        ],
     ) as api:
         assert (
             host.merge_pull_request(
@@ -379,3 +383,105 @@ def test_source_tip_changed_during_merge_survives_cleanup(pending, temp_repo):
             expected_head_sha=pr.head_sha,
         )
     assert git(temp_repo, "rev-parse", run.branch_name) == run.base_sha
+
+
+def test_revised_contract_invalidates_approval_and_resume(pending):
+    engine, host, spec, run, _ = pending
+    changed = spec.model_copy(update={"verify_cmd": "false"})
+    engine.spec_store.save_spec(changed)
+    with (
+        patch.object(host, "approve_pull_request") as approve,
+        pytest.raises(ValueError, match="evidence"),
+    ):
+        engine.approve_pr(spec.id)
+    approve.assert_not_called()
+    assert not engine.store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(changed, run.head_sha)
+    )
+
+
+def test_cancel_before_host_approval(pending):
+    import threading
+
+    engine, host, spec, _, _ = pending
+    stop = threading.Event()
+    stop.set()
+    with (
+        patch.object(host, "approve_pull_request") as approve,
+        pytest.raises(ValueError, match="cancelled"),
+    ):
+        engine.approve_pr(spec.id, stop_event=stop)
+    approve.assert_not_called()
+
+
+def test_recovery_rejects_changed_merged_head(pending):
+    engine, _, spec, run, pr = pending
+    merged = pr.model_copy(update={"state": PullRequestState.MERGED, "head_sha": "new"})
+    result = engine.merge_queue.record_external_merge(spec, run, merged)
+    assert result.phase == RunPhase.NEEDS_HUMAN
+    assert not engine.spec_store.get_spec(spec.id).archived
+
+
+def test_gitlab_rebase_must_not_merge_changed_head(tmp_path):
+    from forgecruise.models import MergeStrategy
+
+    host = GitLabAdapter(tmp_path, push_branch=False)
+    initial = {"target_branch": "main", "sha": "old"}
+    with (
+        patch.object(host, "_api_json", side_effect=[initial, {}, dict(initial, sha="new")]) as api,
+        pytest.raises(GitHostError, match="rebase"),
+    ):
+        host.merge_pull_request(
+            pr_number=1,
+            target_branch="main",
+            commit_title="merge",
+            merge_strategy=MergeStrategy.REBASE,
+            expected_head_sha="old",
+        )
+    assert all(not call.args[1].endswith("/merge") for call in api.call_args_list)
+
+
+def test_unconfirmed_merges_are_not_success(tmp_path):
+    lab = GitLabAdapter(tmp_path, push_branch=False)
+    with (
+        patch.object(lab, "_api_json", return_value={"state": "opened", "sha": "old"}),
+        pytest.raises(GitHostError),
+    ):
+        lab.merge_pull_request(pr_number=1, target_branch="main", commit_title="merge")
+    server = BitbucketServerAdapter(tmp_path)
+    pr = {
+        "fromRef": {"latestCommit": "abc", "displayId": "feature"},
+        "toRef": {"displayId": "main"},
+    }
+    with (
+        patch.object(server, "_repo_prefix", return_value=("", "", "", "")),
+        patch.object(server, "_find_raw_pr", return_value=pr),
+        patch.object(server, "_api_request", return_value=HttpResponse(202, b"{}")),
+        patch.object(server, "_delete_source_branch_best_effort") as delete,
+        pytest.raises(GitHostError),
+    ):
+        server.merge_pull_request(pr_number=1, target_branch="main", commit_title="merge")
+    delete.assert_not_called()
+
+
+def test_cloud_short_sha_and_invalid_pagination(tmp_path):
+    cloud = BitbucketCloudAdapter(tmp_path)
+    with patch.object(cloud, "_api_json", return_value={"hash": "a" * 40}):
+        assert cloud._full_head("https://example.org", "a" * 12) == "a" * 40
+    with (
+        patch.object(
+            cloud,
+            "_api_request",
+            return_value=HttpResponse(200, b'{"values":[],"next":"https://example.org/next"}'),
+        ),
+        pytest.raises(GitHostError),
+    ):
+        cloud._paginate_values("https://example.org/next", strict=True)
+
+
+def test_fenced_json_allows_embedded_backticks():
+    fence = chr(96) * 3
+    _, findings = parse_review_json(
+        fence + 'json\n{"findings":[{"detail":"' + fence + '"}]}\n' + fence, run_id="r", round_num=1
+    )
+    assert findings[0].detail == fence

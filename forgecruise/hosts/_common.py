@@ -535,7 +535,15 @@ def run_host_git(
     credential helpers cannot override bot authentication.
     """
     exec_fn = runner_fn or subprocess.run
-    prefix = [git_bin, "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
+    prefix = [
+        git_bin,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
     extra_allow_set = set(extra_allow)
     extra_env_dict = dict(extra_env or {})
 
@@ -617,6 +625,16 @@ def _invoke_git_subprocess(
         raise GitHostError(detail) from exc
 
 
+def check_branch_arg(branch: str) -> None:
+    from forgecruise.models import validate_git_branch_name
+
+    try:
+        if validate_git_branch_name(branch) != branch:
+            raise ValueError("Invalid whitespace in branch")
+    except ValueError as exc:
+        raise GitHostError(str(exc)) from exc
+
+
 def ensure_remote_branch(
     *,
     repo_root: Path,
@@ -628,6 +646,8 @@ def ensure_remote_branch(
     secrets: Iterable[str] = (),
 ) -> str:
     """Atomically ensure `branch_name` exists from `base_branch`, always fetching fresh refs."""
+    check_branch_arg(branch_name)
+    check_branch_arg(base_branch)
     with repo_locks.git_admin():
         can_trust_remote_ref = True
         if push_branch:
@@ -696,11 +716,13 @@ def push_remote_branch(
     run_git: Callable[..., subprocess.CompletedProcess[str]],
 ) -> None:
     """Push `branch_name` under `git_admin()` lock, fetching before checking remote tip."""
+    check_branch_arg(branch_name)
     if not push_branch:
         return
+    refspec = f"refs/heads/{branch_name}:refs/heads/{branch_name}"
     with repo_locks.git_admin():
         if force_push:
-            run_git(["push", "--force-with-lease", "origin", branch_name], check=True)
+            run_git(["push", "--force-with-lease", "origin", refspec], check=True)
             return
         fetch_proc = run_git(["fetch", "origin", branch_name], check=False)
         remote_sha = ""
@@ -711,4 +733,4 @@ def push_remote_branch(
             )
             remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
         if not head_sha or remote_sha != head_sha:
-            run_git(["push", "origin", branch_name], check=True)
+            run_git(["push", "origin", refspec], check=True)

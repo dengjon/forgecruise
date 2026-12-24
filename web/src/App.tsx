@@ -571,9 +571,7 @@ export function App() {
       pending.runs = pending.runs || next.runs;
       pending.harness = pending.harness || next.harness;
 
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
+      if (debounceTimerRef.current !== null) return;
       debounceTimerRef.current = window.setTimeout(() => {
         const toRun = { ...pendingScopeRef.current };
         pendingScopeRef.current = { ...EMPTY_REFRESH_SCOPE };
@@ -870,7 +868,7 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => void refreshAll()}
+              onClick={() => void refreshAll({ reseedStream: sseState === "offline" })}
               aria-label="Refresh console data"
               className="fc-btn !p-1.5"
               title="Refresh data"

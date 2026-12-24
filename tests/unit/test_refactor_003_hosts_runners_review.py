@@ -241,7 +241,7 @@ def test_common_remote_branch_helpers_ignore_stale_tracking_ref_when_fetch_fails
         if args == ["push", "origin", f"{base_sha}:refs/heads/fc/deleted-branch"]:
             remote_exists = True
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        if args == ["push", "origin", "fc/deleted-branch"]:
+        if args == ["push", "origin", "refs/heads/fc/deleted-branch:refs/heads/fc/deleted-branch"]:
             remote_exists = True
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
         if check:
@@ -272,7 +272,11 @@ def test_common_remote_branch_helpers_ignore_stale_tracking_ref_when_fetch_fails
         repo_locks=locks,
         run_git=fake_run_git,
     )
-    assert ["push", "origin", "fc/deleted-branch"] in recorded
+    assert [
+        "push",
+        "origin",
+        "refs/heads/fc/deleted-branch:refs/heads/fc/deleted-branch",
+    ] in recorded
 
 
 # ---------------------------------------------------------------------------

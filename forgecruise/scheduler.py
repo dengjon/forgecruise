@@ -616,6 +616,13 @@ class ConcurrentScheduler:
             with contextlib.suppress(Exception):
                 self._on_error(message)
 
+    def register_recovered_project(self, project: ScheduledProject) -> None:
+        """Admit a previously unavailable locked project from the fetch callback."""
+        if any(p.project_id == project.project_id for p in self._projects):
+            raise ValueError(f"Duplicate project {project.project_id}")
+        self._projects.append(project)
+        self._managed_stores.append(project.engine.store)
+
     def _maybe_fetch(self) -> None:
         if self._fetch_fn is None:
             return
@@ -653,9 +660,7 @@ class ConcurrentScheduler:
 
     def _in_flight_for_project(self, project_id: str) -> list[_InFlightEntry]:
         return [
-            entry
-            for entry in self._in_flight.values()
-            if entry.project.project_id == project_id and entry.kind == "spec"
+            entry for entry in self._in_flight.values() if entry.project.project_id == project_id
         ]
 
     def _in_flight_entry_for_spec(self, project_id: str, spec_id: str) -> _InFlightEntry | None:
@@ -689,7 +694,7 @@ class ConcurrentScheduler:
         now = time.monotonic()
         owner_pid = os.getpid()
         for entry in list(self._in_flight.values()):
-            if entry.kind != "spec" or entry.future.done():
+            if entry.future.done():
                 continue
             if (now - entry.last_lease_renew_monotonic) < self._lease_renew_interval_sec:
                 continue
@@ -862,12 +867,7 @@ class ConcurrentScheduler:
                         error=str(exc),
                     ):
                         self._intents_failed += 1
-                    self._report_error(
-                        f"approve_pr intent failed for {entry.spec.id}: {exc}",
-                        project=entry.project,
-                        spec_id=entry.spec.id,
-                        run_id=entry.run.id,
-                    )
+                    finished = self._handle_worker_crash(entry, exc)
                 else:
                     if (
                         finished is not None
@@ -966,264 +966,285 @@ class ConcurrentScheduler:
                 continue
 
             for intent in pending:
-                # Skip intents already being processed asynchronously
-                intent_key = (proj.project_id, intent.id)
-                if any(
-                    (entry.project.project_id, entry.intent_id) == intent_key
-                    for entry in self._in_flight.values()
-                ):
-                    continue
-                if any(
-                    (bucket_proj_id, pending_intent.id) == intent_key
-                    for (bucket_proj_id, _spec_id), bucket in self._pending_aborts.items()
-                    for pending_intent in bucket
-                ):
-                    continue
-
-                payload = intent.payload
-                payload_proj = payload.get("project_id")
-                if (
-                    isinstance(payload_proj, str)
-                    and payload_proj.strip()
-                    and payload_proj.strip() != proj.project_id
-                ):
-                    self._fail_intent(
-                        proj,
-                        intent,
-                        f"Intent project_id {payload_proj!r} does not match {proj.project_id!r}.",
-                    )
-                    continue
-
-                raw_expires = payload.get("expires_at")
-                if raw_expires is not None:
-                    exp_dt = parse_iso_utc(str(raw_expires))
-                    if exp_dt is None or exp_dt <= now_dt:
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Intent {intent.id} expired at {raw_expires!r}.",
-                        )
-                        continue
-
-                dedupe_key = self._dedupe_tuple(proj.project_id, intent)
-                is_seen_dup = dedupe_key is not None and dedupe_key in self._applied_dedupe_keys
-
                 try:
-                    spec = proj.engine.spec_store.get_spec(intent.spec_id)
-                except Exception as exc:
-                    self._fail_intent(
-                        proj, intent, f"Target Spec {intent.spec_id} not found: {exc}"
-                    )
-                    continue
-
-                latest = proj.engine.store.get_latest_run_for_spec(spec.id)
-                in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
-
-                # Factual convergence for already-applied duplicate dedupe keys
-                if is_seen_dup:
-                    if intent.kind == ControlIntentKind.ABORT and (
-                        spec.status == SpecStatus.CLOSED
-                        or (proj.project_id, spec.id) in self._pending_aborts
+                    # Skip intents already being processed asynchronously
+                    intent_key = (proj.project_id, intent.id)
+                    if any(
+                        (entry.project.project_id, entry.intent_id) == intent_key
+                        for entry in self._in_flight.values()
                     ):
-                        self._apply_intent_done(proj, intent)
-                        continue
-                    if intent.kind == ControlIntentKind.RETRY and spec.status == SpecStatus.READY:
-                        self._apply_intent_done(proj, intent)
-                        continue
-                    if intent.kind == ControlIntentKind.APPROVE_PR and (
-                        spec.archived
-                        or spec.status == SpecStatus.MERGED
-                        or (latest is not None and latest.phase == RunPhase.MERGED)
-                        or (in_flight_entry is not None and in_flight_entry.kind == "approve_pr")
-                    ):
-                        self._apply_intent_done(proj, intent)
-                        continue
-
-                expected_run_id = payload.get("expected_run_id")
-                if (
-                    isinstance(expected_run_id, str)
-                    and expected_run_id.strip()
-                    and (latest is None or latest.id != expected_run_id.strip())
-                ):
-                    self._fail_intent(
-                        proj,
-                        intent,
-                        f"Stale expected_run_id {expected_run_id!r}; latest run is "
-                        f"{latest.id if latest else None!r}.",
-                    )
-                    continue
-
-                expected_head = payload.get("head_sha")
-                if (
-                    isinstance(expected_head, str)
-                    and expected_head.strip()
-                    and (latest is None or latest.head_sha != expected_head.strip())
-                ):
-                    self._fail_intent(
-                        proj,
-                        intent,
-                        f"Stale head_sha {expected_head!r}; latest run head_sha is "
-                        f"{latest.head_sha if latest else None!r}.",
-                    )
-                    continue
-
-                if intent.kind == ControlIntentKind.ABORT:
-                    if (
-                        spec.archived
-                        or spec.status == SpecStatus.MERGED
-                        or (latest is not None and latest.phase == RunPhase.MERGED)
-                    ):
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot abort {spec.id}: Spec is already merged.",
-                        )
-                        continue
-                    if spec.status == SpecStatus.CLOSED and in_flight_entry is None:
-                        # Converge duplicate abort factually
-                        self._apply_intent_done(proj, intent)
-                        continue
-                    if in_flight_entry is not None:
-                        in_flight_entry.abort_event.set()
-                        self._pending_aborts.setdefault((proj.project_id, spec.id), []).append(
-                            intent
-                        )
-                        continue
-                    try:
-                        proj.engine.abort_spec(spec.id)
-                    except Exception as exc:
-                        self._fail_intent(proj, intent, str(exc))
-                    else:
-                        self._apply_intent_done(proj, intent)
-                    continue
-
-                if intent.kind == ControlIntentKind.RETRY:
-                    if in_flight_entry is not None:
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot retry {spec.id}: an active run is already in flight.",
-                        )
-                        continue
-                    if (
-                        spec.archived
-                        or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
-                        or (latest is not None and latest.phase == RunPhase.MERGED)
-                    ):
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot retry {spec.id} in terminal/draft state "
-                            f"(status={spec.status.value}, archived={spec.archived}).",
-                        )
-                        continue
-                    try:
-                        proj.engine.retry_spec(spec.id)
-                    except Exception as exc:
-                        self._fail_intent(proj, intent, str(exc))
-                    else:
-                        self._apply_intent_done(proj, intent)
-                    continue
-
-                if intent.kind == ControlIntentKind.APPROVE_PR:
-                    if (
-                        spec.archived
-                        or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-                        or (latest is not None and latest.phase == RunPhase.MERGED)
-                    ):
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot approve PR for {spec.id}: Spec is already terminal.",
-                        )
-                        continue
-                    if (
-                        latest is None
-                        or latest.pr_number is None
-                        or latest.phase != RunPhase.NEEDS_HUMAN
-                        or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
-                    ):
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot approve PR for {spec.id}: run is not at awaiting_pr_approval.",
-                        )
-                        continue
-                    if in_flight_entry is not None:
-                        if in_flight_entry.kind == "approve_pr":
-                            continue
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Cannot approve PR for {spec.id}: run is already in flight.",
-                        )
                         continue
                     if any(
-                        value is not None and not isinstance(value, str)
-                        for value in (expected_run_id, expected_head)
+                        (bucket_proj_id, pending_intent.id) == intent_key
+                        for (bucket_proj_id, _spec_id), bucket in self._pending_aborts.items()
+                        for pending_intent in bucket
                     ):
-                        self._fail_intent(proj, intent, "Cannot approve PR: invalid approval pins")
                         continue
-                    pinned_run = (expected_run_id or "").strip() or latest.id
-                    pinned_head = (expected_head or "").strip() or (latest.head_sha or "").strip()
-                    if not pinned_head:
-                        self._fail_intent(
-                            proj, intent, "Cannot approve PR: missing reviewed head_sha"
-                        )
-                        continue
-                    live_pr = proj.engine.runtime.safe_get_pull_request(
-                        branch_name=latest.branch_name,
-                        pr_number=latest.pr_number,
-                        spec_id=spec.id,
-                        run_id=latest.id,
-                    )
+
+                    payload = intent.payload
+                    payload_proj = payload.get("project_id")
                     if (
-                        live_pr is None
-                        or live_pr.target_branch != spec.target_branch
-                        or live_pr.branch_name != latest.branch_name
+                        isinstance(payload_proj, str)
+                        and payload_proj.strip()
+                        and payload_proj.strip() != proj.project_id
                     ):
                         self._fail_intent(
                             proj,
                             intent,
-                            "Cannot approve PR: live PR unavailable or branches changed",
-                        )
-                        continue
-                    live_sha = proj.engine.runtime.resolve_live_pr_head_sha(
-                        latest.branch_name, live_pr
-                    )
-                    if live_sha != pinned_head:
-                        self._fail_intent(
-                            proj,
-                            intent,
-                            f"Stale head_sha {pinned_head!r}; live PR head is {live_sha!r}.",
+                            f"Intent project_id {payload_proj!r} "
+                            f"does not match {proj.project_id!r}.",
                         )
                         continue
 
-                    approver = str(
-                        payload.get("approver") or payload.get("requester") or "engineer"
-                    )
-                    spec_abort = threading.Event()
-                    worker_stop = self._make_worker_stop_event(spec_abort)
-                    fut = executor.submit(
-                        self._run_approve_pr_worker,
-                        proj,
-                        spec.id,
-                        approver,
-                        worker_stop,
-                        pinned_run,
-                        pinned_head,
-                    )
-                    self._in_flight[(proj.project_id, f"approve-{intent.id}")] = _InFlightEntry(
+                    raw_expires = payload.get("expires_at")
+                    if raw_expires is not None:
+                        exp_dt = parse_iso_utc(str(raw_expires))
+                        if exp_dt is None or exp_dt <= now_dt:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Intent {intent.id} expired at {raw_expires!r}.",
+                            )
+                            continue
+
+                    dedupe_key = self._dedupe_tuple(proj.project_id, intent)
+                    is_seen_dup = dedupe_key is not None and dedupe_key in self._applied_dedupe_keys
+
+                    try:
+                        spec = proj.engine.spec_store.get_spec(intent.spec_id)
+                    except Exception as exc:
+                        self._fail_intent(
+                            proj, intent, f"Target Spec {intent.spec_id} not found: {exc}"
+                        )
+                        continue
+
+                    latest = proj.engine.store.get_latest_run_for_spec(spec.id)
+                    in_flight_entry = self._in_flight_entry_for_spec(proj.project_id, spec.id)
+
+                    # Factual convergence for already-applied duplicate dedupe keys
+                    if is_seen_dup:
+                        if intent.kind == ControlIntentKind.ABORT and (
+                            spec.status == SpecStatus.CLOSED
+                            or (proj.project_id, spec.id) in self._pending_aborts
+                        ):
+                            self._apply_intent_done(proj, intent)
+                            continue
+                        if (
+                            intent.kind == ControlIntentKind.RETRY
+                            and spec.status == SpecStatus.READY
+                        ):
+                            self._apply_intent_done(proj, intent)
+                            continue
+                        if intent.kind == ControlIntentKind.APPROVE_PR and (
+                            spec.archived
+                            or spec.status == SpecStatus.MERGED
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                            or (
+                                in_flight_entry is not None and in_flight_entry.kind == "approve_pr"
+                            )
+                        ):
+                            self._apply_intent_done(proj, intent)
+                            continue
+
+                    expected_run_id = payload.get("expected_run_id")
+                    if (
+                        isinstance(expected_run_id, str)
+                        and expected_run_id.strip()
+                        and (latest is None or latest.id != expected_run_id.strip())
+                    ):
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Stale expected_run_id {expected_run_id!r}; latest run is "
+                            f"{latest.id if latest else None!r}.",
+                        )
+                        continue
+
+                    expected_head = payload.get("head_sha")
+                    if (
+                        isinstance(expected_head, str)
+                        and expected_head.strip()
+                        and (latest is None or latest.head_sha != expected_head.strip())
+                    ):
+                        self._fail_intent(
+                            proj,
+                            intent,
+                            f"Stale head_sha {expected_head!r}; latest run head_sha is "
+                            f"{latest.head_sha if latest else None!r}.",
+                        )
+                        continue
+
+                    if intent.kind == ControlIntentKind.ABORT:
+                        if (
+                            spec.archived
+                            or spec.status == SpecStatus.MERGED
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot abort {spec.id}: Spec is already merged.",
+                            )
+                            continue
+                        if spec.status == SpecStatus.CLOSED and in_flight_entry is None:
+                            # Converge duplicate abort factually
+                            self._apply_intent_done(proj, intent)
+                            continue
+                        if in_flight_entry is not None:
+                            in_flight_entry.abort_event.set()
+                            self._pending_aborts.setdefault((proj.project_id, spec.id), []).append(
+                                intent
+                            )
+                            continue
+                        try:
+                            proj.engine.abort_spec(spec.id)
+                        except Exception as exc:
+                            self._fail_intent(proj, intent, str(exc))
+                        else:
+                            self._apply_intent_done(proj, intent)
+                        continue
+
+                    if intent.kind == ControlIntentKind.RETRY:
+                        if in_flight_entry is not None:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot retry {spec.id}: an active run is already in flight.",
+                            )
+                            continue
+                        if (
+                            spec.archived
+                            or spec.status
+                            in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot retry {spec.id} in terminal/draft state "
+                                f"(status={spec.status.value}, archived={spec.archived}).",
+                            )
+                            continue
+                        try:
+                            proj.engine.retry_spec(spec.id)
+                        except Exception as exc:
+                            self._fail_intent(proj, intent, str(exc))
+                        else:
+                            self._apply_intent_done(proj, intent)
+                        continue
+
+                    if intent.kind == ControlIntentKind.APPROVE_PR:
+                        if (
+                            spec.archived
+                            or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve PR for {spec.id}: Spec is already terminal.",
+                            )
+                            continue
+                        if (
+                            latest is None
+                            or latest.pr_number is None
+                            or latest.phase != RunPhase.NEEDS_HUMAN
+                            or latest.needs_human_gate != NeedsHumanGate.AWAITING_PR_APPROVAL
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve PR for {spec.id}: "
+                                "run is not at awaiting_pr_approval.",
+                            )
+                            continue
+                        if in_flight_entry is not None:
+                            if in_flight_entry.kind == "approve_pr":
+                                continue
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve PR for {spec.id}: run is already in flight.",
+                            )
+                            continue
+                        if any(
+                            value is not None and not isinstance(value, str)
+                            for value in (expected_run_id, expected_head)
+                        ):
+                            self._fail_intent(
+                                proj, intent, "Cannot approve PR: invalid approval pins"
+                            )
+                            continue
+                        pinned_run = (expected_run_id or "").strip() or latest.id
+                        pinned_head = (expected_head or "").strip() or (
+                            latest.head_sha or ""
+                        ).strip()
+                        if not pinned_head:
+                            self._fail_intent(
+                                proj, intent, "Cannot approve PR: missing reviewed head_sha"
+                            )
+                            continue
+                        live_pr = proj.engine.runtime.safe_get_pull_request(
+                            branch_name=latest.branch_name,
+                            pr_number=latest.pr_number,
+                            spec_id=spec.id,
+                            run_id=latest.id,
+                        )
+                        if (
+                            live_pr is None
+                            or live_pr.target_branch != spec.target_branch
+                            or live_pr.branch_name != latest.branch_name
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                "Cannot approve PR: live PR unavailable or branches changed",
+                            )
+                            continue
+                        live_sha = proj.engine.runtime.resolve_live_pr_head_sha(
+                            latest.branch_name, live_pr
+                        )
+                        if live_sha != pinned_head:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Stale head_sha {pinned_head!r}; live PR head is {live_sha!r}.",
+                            )
+                            continue
+
+                        approver = str(
+                            payload.get("approver") or payload.get("requester") or "engineer"
+                        )
+                        spec_abort = threading.Event()
+                        worker_stop = self._make_worker_stop_event(spec_abort)
+                        fut = executor.submit(
+                            self._run_approve_pr_worker,
+                            proj,
+                            spec.id,
+                            approver,
+                            worker_stop,
+                            pinned_run,
+                            pinned_head,
+                        )
+                        self._in_flight[(proj.project_id, f"approve-{intent.id}")] = _InFlightEntry(
+                            project=proj,
+                            spec=spec,
+                            run=latest,
+                            future=fut,
+                            abort_event=spec_abort,
+                            kind="approve_pr",
+                            intent_id=intent.id,
+                        )
+                        fut.add_done_callback(notify_done)
+                        dispatched += 1
+                except Exception as exc:
+                    self._report_error(
+                        f"Failed processing intent {intent.id}: {exc}",
                         project=proj,
-                        spec=spec,
-                        run=latest,
-                        future=fut,
-                        abort_event=spec_abort,
-                        kind="approve_pr",
-                        intent_id=intent.id,
+                        spec_id=intent.spec_id,
                     )
-                    fut.add_done_callback(notify_done)
-                    dispatched += 1
+                    with contextlib.suppress(Exception):
+                        self._fail_intent(proj, intent, str(exc))
         return dispatched
 
     def _ordered_projects_for_cycle(self, cycle_idx: int) -> list[ScheduledProject]:
@@ -1400,51 +1421,60 @@ class ConcurrentScheduler:
                     exhausted_projects.add(proj.project_id)
                     continue
 
-                envelopes = proj.engine._read_handoff_envelopes(pull_first=False)
-                claimed_any = False
-                for candidate in selected:
-                    if free_global <= 0 or self._is_stop_requested():
-                        break
-                    if candidate.id in in_flight_spec_ids:
-                        continue
-                    claim_stage = proj.engine._resolve_claim_stage(
-                        candidate,
-                        effective_role=effective_role,
-                        envelopes_by_id=envelopes,
-                    )
-                    claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
-                    if claim_result is None:
-                        continue
-                    run_record, active_lessons = claim_result
-                    spec_abort = threading.Event()
-                    worker_stop = self._make_worker_stop_event(spec_abort)
-                    fut = executor.submit(
-                        self._run_worker,
-                        proj,
-                        candidate,
-                        run_record,
-                        active_lessons,
-                        worker_stop,
-                    )
-                    self._in_flight[(proj.project_id, run_record.id)] = _InFlightEntry(
-                        project=proj,
-                        spec=candidate,
-                        run=run_record,
-                        future=fut,
-                        abort_event=spec_abort,
-                        kind="spec",
-                    )
-                    fut.add_done_callback(notify_done)
-                    in_flight_spec_ids.add(candidate.id)
-                    live_by_project[proj.project_id] = live_by_project.get(proj.project_id, 0) + 1
-                    free_global -= 1
-                    dispatched += 1
-                    dispatched_this_pass += 1
-                    claimed_any = True
-                    if proj.spec_id is not None:
-                        exhausted_projects.add(proj.project_id)
-                        break
+                try:
+                    envelopes = proj.engine._read_handoff_envelopes(pull_first=False)
+                    claimed_any = False
+                    for candidate in selected:
+                        if free_global <= 0 or self._is_stop_requested():
+                            break
+                        if candidate.id in in_flight_spec_ids:
+                            continue
+                        claim_stage = proj.engine._resolve_claim_stage(
+                            candidate,
+                            effective_role=effective_role,
+                            envelopes_by_id=envelopes,
+                        )
+                        claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
+                        if claim_result is None:
+                            continue
+                        run_record, active_lessons = claim_result
+                        spec_abort = threading.Event()
+                        worker_stop = self._make_worker_stop_event(spec_abort)
+                        fut = executor.submit(
+                            self._run_worker,
+                            proj,
+                            candidate,
+                            run_record,
+                            active_lessons,
+                            worker_stop,
+                        )
+                        self._in_flight[(proj.project_id, run_record.id)] = _InFlightEntry(
+                            project=proj,
+                            spec=candidate,
+                            run=run_record,
+                            future=fut,
+                            abort_event=spec_abort,
+                            kind="spec",
+                        )
+                        fut.add_done_callback(notify_done)
+                        in_flight_spec_ids.add(candidate.id)
+                        live_by_project[proj.project_id] = (
+                            live_by_project.get(proj.project_id, 0) + 1
+                        )
+                        free_global -= 1
+                        dispatched += 1
+                        dispatched_this_pass += 1
+                        claimed_any = True
+                        if proj.spec_id is not None:
+                            exhausted_projects.add(proj.project_id)
+                            break
 
+                except Exception as exc:
+                    self._report_error(
+                        f"Daemon claim error ({proj.project_id}): {exc}", project=proj
+                    )
+                    exhausted_projects.add(proj.project_id)
+                    continue
                 if not claimed_any:
                     exhausted_projects.add(proj.project_id)
             if dispatched_this_pass == 0:

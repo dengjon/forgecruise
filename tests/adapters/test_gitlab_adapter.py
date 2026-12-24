@@ -336,7 +336,7 @@ def test_gitlab_adapter_merge_strategies_and_atomic_ensure_branch(tmp_path: Path
             return _json_resp(
                 {"iid": 5, "rebase_in_progress": False, "merge_error": None, "has_conflicts": False}
             )
-        return _json_resp({"merge_commit_sha": "cafe1234"})
+        return _json_resp({"state": "merged", "merge_commit_sha": "cafe1234"})
 
     git_cmds: list[list[str]] = []
 

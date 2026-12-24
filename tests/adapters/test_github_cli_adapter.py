@@ -511,7 +511,7 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
     assert len(push_cmds) == 1
     assert "--force-with-lease" not in push_cmds[0]
     assert "--force" not in push_cmds[0]
-    assert push_cmds[0][-2:] == ["origin", "feat/billing"]
+    assert push_cmds[0][-2:] == ["origin", "refs/heads/feat/billing:refs/heads/feat/billing"]
 
     # 3. merge_strategy flags: squash, merge, rebase (no --subject on rebase)
     recorded_cmds.clear()

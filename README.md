@@ -60,7 +60,7 @@
 
 ## Read-Only Engineering Console & Offline Showcase
 
-ForgeCruise ships with a precision **3-view read-only Web Engineering Console** (`Board`, `Runs`, `Harness`) powered by live Server-Sent Events (`/api/events`) and Light/Dark themes—complete with `Needs You` CLI copy callouts, segmented stage latency splits, vertical multi-round execution timelines, and epistemic isolation badges.
+ForgeCruise ships with a precision **3-view read-only Web Engineering Console** (`Specs`, `Runs`, `Harness`) powered by live Server-Sent Events (`/api/events`) and Light/Dark themes—complete with `Needs You` CLI copy callouts, segmented stage latency splits, vertical multi-round execution timelines, and epistemic isolation badges.
 
 <p align="center">
   <picture>
@@ -72,7 +72,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 | Surface | Mode | What You Get |
 | --- | --- | --- |
-| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Board` (5 flow lanes, `Needs You` banner with remote laptop Dispatch failure callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
+| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Specs` (5 flow lanes, `Needs You` banner with remote laptop Dispatch failure callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
 | **Static Interactive Showcase** ([`docs/showcase.html`](docs/showcase.html)) | 100% Air-Gapped HTML | Single-file, zero-external-URL architecture showcase featuring an interactive system panorama, SVG state machine sandbox, 4-layer cross-section map, 4-gate pipeline simulator, and live lesson routing lab. |
 
 ---
@@ -94,7 +94,7 @@ pip install -e ".[dev]"
 forgecruise serve --demo-workspace
 ```
 
-Open `http://127.0.0.1:8787` to inspect **Board**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
+Open `http://127.0.0.1:8787` to inspect **Specs**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
 
 ### Run Inside Your Own Repository (Single-Repo Mode)
 

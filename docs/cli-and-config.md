@@ -392,9 +392,24 @@ forgecruise serve --host 127.0.0.1 --port 8787
 forgecruise serve --path /path/to/engineering-specs -p my-service --port 8787
 
 # Serve multi-project Team Console across all projects in workspace.yaml (read-only GET + SSE)
-# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Board, Runs, Harness
+# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Specs, Runs, Harness
 forgecruise serve --path /path/to/engineering-specs --host 0.0.0.0 --port 8787
 
 # Spin up an isolated temporary repository pre-populated across all states
 forgecruise serve --demo-workspace --port 8787
 ```
+
+
+## Upgrade from the monolithic engine
+
+Stop old workers before upgrading and back up the runtime database together with its WAL.
+Finish outstanding local simulated PRs first. Local PRs and statuses now live in
+`local_host.db` and are not imported from the old runtime tables. Open the upgraded
+writer before serving the read-only API to migrate the runtime database to schema v3.
+Retry pending approvals without verification fingerprints to review the current contract.
+
+Remove all `poc_*` settings. The host PoC gate was removed and those keys are rejected.
+Move model settings to `coding_model`, `review_model`, `converge_model` and
+`review_policy.skeptic_verifier_model`. Replace `FORGECRUISE_ANTIGRAVITY_MODEL`
+with `FORGECRUISE_CODING_MODEL`. Move Orca coding model and effort to the top
+level and remove Orca review settings. Choose a headless reviewer for Orca coding.

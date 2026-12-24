@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC, GitHostError
+from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC, GitHostError, check_branch_arg
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -35,20 +35,29 @@ class LocalGitError(GitHostError):
 class LocalPrStore:
     """Isolated transactional SQLite WAL store for offline simulated PRs and commit statuses."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = read_only and self.db_path.is_file()
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._conn = sqlite3.connect(
-            str(self.db_path),
+            self.db_path.resolve().as_uri() + "?mode=ro"
+            if existing
+            else (":memory:" if read_only else str(self.db_path)),
+            uri=existing,
             check_same_thread=False,
             isolation_level=None,
         )
         try:
             self._conn.row_factory = sqlite3.Row
-            self._configure_connection()
-            self._migrate_schema()
+            if not read_only:
+                self._configure_connection()
+            if not existing:
+                self._migrate_schema()
+            if read_only:
+                self._conn.execute("PRAGMA query_only=ON")
         except BaseException:
             self._conn.close()
             raise
@@ -56,7 +65,7 @@ class LocalPrStore:
     @classmethod
     def for_runtime_store(cls, store: RuntimeStore) -> LocalPrStore:
         """Open the sibling `<db_dir>/local_host.db` store alongside a `RuntimeStore`."""
-        return cls(store.db_path.parent / LOCAL_HOST_DB_FILENAME)
+        return cls(store.db_path.parent / LOCAL_HOST_DB_FILENAME, read_only=store.read_only)
 
     def _configure_connection(self) -> None:
         with self._lock:
@@ -74,6 +83,8 @@ class LocalPrStore:
             self._tx_depth += 1
             try:
                 yield
+                if is_outer and self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
             except BaseException:
                 self._tx_depth -= 1
                 if is_outer and self._conn.in_transaction:
@@ -81,8 +92,6 @@ class LocalPrStore:
                 raise
             else:
                 self._tx_depth -= 1
-                if is_outer and self._conn.in_transaction:
-                    self._conn.execute("COMMIT")
 
     def _migrate_schema(self) -> None:
         with self._lock:
@@ -594,6 +603,8 @@ class LocalGitAdapter:
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Ensure local `branch_name` exists, creating it from `base_branch` if missing."""
+        check_branch_arg(branch_name)
+        check_branch_arg(base_branch)
         with self.repo_locks.git_admin():
             existing = self._run_git(
                 ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
@@ -730,6 +741,7 @@ class LocalGitAdapter:
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
         delete_source_branch: bool = True,
         expected_head_sha: str | None = None,
+        expected_target_sha: str | None = None,
     ) -> str:
         """Merge open `pr_number` into `target_branch` using `squash`, `merge`, or `rebase`."""
         with self.repo_locks.merge_branch(target_branch):
@@ -744,6 +756,8 @@ class LocalGitAdapter:
             target_ref = f"refs/heads/{target_branch}"
             with self.repo_locks.git_admin():
                 target_sha = self._run_git(["rev-parse", "--verify", target_ref]).stdout.strip()
+                if expected_target_sha and target_sha != expected_target_sha:
+                    raise LocalGitError("Target changed after trial verification")
                 source_sha = self._run_git(
                     ["rev-parse", "--verify", f"refs/heads/{pr.branch_name}"]
                 ).stdout.strip()

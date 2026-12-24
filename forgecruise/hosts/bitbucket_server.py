@@ -647,7 +647,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             data = self._api_json("GET", url)
             values = data.get("values") if isinstance(data, Mapping) else None
             if not isinstance(values, list):
-                if strict and start is None:
+                if strict:
                     raise GitHostError(
                         "Expected 'values' array from Bitbucket Server pull-requests"
                     )
@@ -659,9 +659,11 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                 break
             next_start = data.get("nextPageStart")
             if not isinstance(next_start, int) or next_start in seen_starts:
-                break
+                raise GitHostError("Invalid Bitbucket Server PR pagination")
             seen_starts.add(next_start)
             start = next_start
+        else:
+            raise GitHostError("Bitbucket Server PR pagination limit")
         return collected
 
     def _find_raw_pr(
@@ -675,7 +677,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         encoded_ref = urllib.parse.quote(f"refs/heads/{branch_name}", safe="")
         for state_param in ("OPEN", "ALL"):
             query = f"state={state_param}&direction=OUTGOING&at={encoded_ref}&limit=100"
-            items = self._list_prs(query)
+            items = self._list_prs(query, strict=True)
             matched: list[dict[str, Any]] = []
             for item in items:
                 from_ref = item.get("fromRef")
@@ -983,6 +985,7 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
         project_key: str,
         repo_slug: str,
         branch_name: str,
+        expected_head: str,
     ) -> None:
         cleaned = branch_name.strip().removeprefix("refs/heads/")
         if not cleaned:
@@ -995,7 +998,11 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
             self._api_request(
                 "DELETE",
                 url,
-                payload={"name": f"refs/heads/{cleaned}", "dryRun": False},
+                payload={
+                    "name": f"refs/heads/{cleaned}",
+                    "dryRun": False,
+                    "endPoint": expected_head,
+                },
             )
 
     def merge_pull_request(
@@ -1083,32 +1090,42 @@ class BitbucketServerAdapter(BitbucketBaseAdapter):
                     self._scrub(f"Invalid JSON from Bitbucket Server merge: {exc}")
                 ) from exc
 
-            if delete_source_branch and source_branch and source_branch != target_branch:
+            if (
+                not isinstance(merged, Mapping)
+                or merged.get("state") != "MERGED"
+                or resp.status == 202
+            ):
+                raise GitHostError("Bitbucket Server merge unconfirmed")
+            props = merged.get("properties")
+            mc = (props.get("mergeCommit") if isinstance(props, Mapping) else None) or merged.get(
+                "mergeCommit"
+            )
+            sha = mc.get("id") if isinstance(mc, Mapping) else None
+            if not isinstance(sha, str) or not sha.strip():
+                raise GitHostError("Bitbucket Server merge commit missing")
+            source_repo = from_ref.get("repository") if isinstance(from_ref, Mapping) else None
+            target_ref = raw_pr.get("toRef")
+            target_repo = target_ref.get("repository") if isinstance(target_ref, Mapping) else None
+            if (
+                delete_source_branch
+                and source_branch
+                and source_branch != target_branch
+                and isinstance(source_repo, Mapping)
+                and isinstance(target_repo, Mapping)
+                and source_repo.get("id") is not None
+                and source_repo["id"] == target_repo.get("id")
+            ):
                 self._delete_source_branch_best_effort(
                     base_url=base_url,
                     project_key=project_key,
                     repo_slug=repo_slug,
                     branch_name=source_branch,
+                    expected_head=original_head,
                 )
-
             if self.push_branch and target_branch:
-                with self.repo_locks.git_admin():
+                with contextlib.suppress(GitHostError), self.repo_locks.git_admin():
                     self._exec_git(["fetch", "origin", target_branch], check=False)
-
-            if isinstance(merged, Mapping):
-                props = merged.get("properties")
-                if isinstance(props, Mapping):
-                    mc = props.get("mergeCommit")
-                    if isinstance(mc, Mapping):
-                        mc_id = mc.get("id")
-                        if isinstance(mc_id, str) and mc_id.strip():
-                            return mc_id.strip()
-                mc = merged.get("mergeCommit")
-                if isinstance(mc, Mapping):
-                    mc_id = mc.get("id")
-                    if isinstance(mc_id, str) and mc_id.strip():
-                        return mc_id.strip()
-            return "merged"
+            return sha.strip()
 
     def set_commit_status(
         self,

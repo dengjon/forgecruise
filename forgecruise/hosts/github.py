@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from forgecruise.hosts._common import (
     SubprocessFn,
     bound_ci_log,
     build_host_subprocess_env,
+    check_branch_arg,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -105,6 +107,7 @@ query($owner: String!, $repo: String!, $endCursor: String) {
             commit {
               statusCheckRollup {
                 contexts(first: 100) {
+                  pageInfo { hasNextPage }
                   nodes {
                     __typename
                     ... on CheckRun {
@@ -627,6 +630,9 @@ def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(rollup, Mapping):
                     contexts = rollup.get("contexts")
                     if isinstance(contexts, Mapping) and isinstance(contexts.get("nodes"), list):
+                        page = contexts.get("pageInfo")
+                        if isinstance(page, Mapping) and page.get("hasNextPage"):
+                            raise GitHostError("Incomplete GitHub check contexts")
                         rollup_items = [
                             item for item in contexts["nodes"] if isinstance(item, dict)
                         ]
@@ -825,6 +831,8 @@ class GitHubCLIAdapter:
         self, *, branch_name: str, pr_number: int | None = None
     ) -> PullRequestInfo | None:
         """Query `gh pr view <selector> --json ...` and parse normalized `PullRequestInfo`."""
+        if pr_number is None:
+            check_branch_arg(branch_name)
         selector = str(pr_number) if pr_number is not None else branch_name
         proc = self._exec_gh(
             [self.gh_bin, "pr", "view", selector, "--json", GH_PR_JSON_FIELDS],
@@ -834,7 +842,10 @@ class GitHubCLIAdapter:
         )
         if proc.returncode != 0:
             err_lower = (proc.stderr or proc.stdout or "").lower()
-            if "no pull requests found" in err_lower or "could not resolve" in err_lower:
+            if (
+                "no pull requests found" in err_lower
+                or "could not resolve to a pullrequest" in err_lower
+            ):
                 return None
             detail = scrub_secrets(
                 proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}",
@@ -882,6 +893,8 @@ class GitHubCLIAdapter:
             except json.JSONDecodeError as exc:
                 raise GitHostError(f"Invalid JSON from gh api graphql: {exc}") from exc
 
+            if isinstance(payload, dict) and payload.get("errors"):
+                raise GitHostError("Incomplete GitHub GraphQL response")
             data = payload.get("data") if isinstance(payload, dict) else None
             repo_obj = data.get("repository") if isinstance(data, dict) else None
             prs_conn = repo_obj.get("pullRequests") if isinstance(repo_obj, dict) else None
@@ -905,7 +918,7 @@ class GitHubCLIAdapter:
                 break
             next_cursor = page_info.get("endCursor")
             if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
-                break
+                raise GitHostError("Invalid GitHub pagination cursor")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
 
@@ -1351,10 +1364,11 @@ class GitHubCLIAdapter:
                 and head_sha
                 and head_branch != target_branch
             ):
-                self._delete_remote_branch_best_effort(head_branch, head_sha)
+                with contextlib.suppress(GitHostError):
+                    self._delete_remote_branch_best_effort(head_branch, head_sha)
             # Best-effort refresh of origin/<target_branch> so next Spec branches from merged tip
             if self.push_branch and target_branch:
-                with self.repo_locks.git_admin():
+                with contextlib.suppress(GitHostError), self.repo_locks.git_admin():
                     self._run_git(["fetch", "origin", target_branch], check=False)
 
             merge_commit = payload.get("mergeCommit") if isinstance(payload, dict) else None

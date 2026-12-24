@@ -477,8 +477,8 @@ _SECRET_TOKEN_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     r"|PRIVATE-TOKEN:\s*\S+"
     r"|Authorization:\s*\S+(?:\s+\S+)?"
-    r"|Bearer\s+[A-Za-z0-9._\-+/=]{6,}"
-    r"|Basic\s+[A-Za-z0-9._\-+/=]{6,}"
+    r"|(?-i:Bearer)\s+[A-Za-z0-9._\-+/=]{6,}"
+    r"|\bBasic\s+(?-i:(?=[A-Za-z0-9+/]*[0-9A-Z+/=]))(?-i:[a-zA-Z0-9+/]{6,}={0,2})"
     r"|gh[pousr]_[A-Za-z0-9_]{10,}"
     r"|github_pat_[A-Za-z0-9_]{10,}"
     r"|gl(?:pat|rt|dt|cbt|oas|ft)-[A-Za-z0-9_\-]{6,}"
@@ -486,11 +486,12 @@ _SECRET_TOKEN_RE = re.compile(
     r"|ATCTT[A-Za-z0-9_\-=]{6,}"
     r"|BBDC-[A-Za-z0-9_\-]{6,}"
     r"|\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b"
-    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
     r")",
     re.IGNORECASE,
 )
-_URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s@]+)@", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s]+)@", re.IGNORECASE)
 
 
 def redact_text(raw: str) -> str:
@@ -498,7 +499,10 @@ def redact_text(raw: str) -> str:
     if not raw:
         return raw
     cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", raw)
-    cleaned = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}://[REDACTED]@", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(
+        lambda m: m.group() if m.group().lower() == "ssh://git@" else f"{m.group(1)}://[REDACTED]@",
+        cleaned,
+    )
     return cleaned
 
 
@@ -532,6 +536,7 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     return env.model_copy(
         update={
             "reason": redact_text(env.reason),
+            "verify_profile": redact_optional_text(env.verify_profile),
             "error_excerpt": redact_text(env.error_excerpt),
             "pr_url": redact_optional_text(env.pr_url),
         }
@@ -543,6 +548,9 @@ def redact_spec_view(view: SpecView) -> SpecView:
     return view.model_copy(
         update={
             "gate_reason": redact_text(view.gate_reason),
+            "verify_cmd": redact_optional_text(view.verify_cmd),
+            "title": redact_text(view.title),
+            "body_markdown": redact_text(view.body_markdown),
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
             "pr_url": redact_optional_text(view.pr_url),
             "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
@@ -737,6 +745,21 @@ def matches_owner_filter(spec_owner: str | None, target_owner: str | None) -> bo
     return spec_owner is not None and spec_owner.strip().lower() == target_owner.strip().lower()
 
 
+def read_project_specs(
+    ctx: WorkspaceContext, errors: list[str] | None = None
+) -> list[SpecContract]:
+    from forgecruise.specs import FilesystemSpecStore
+
+    try:
+        return FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).list_specs(
+            include_archived=True
+        )
+    except (OSError, ValueError) as exc:
+        if errors is not None:
+            errors.append(f"Cannot read Spec contracts ({type(exc).__name__})")
+        return []
+
+
 def query_project_spec_views(
     ctx: WorkspaceContext,
     *,
@@ -752,16 +775,8 @@ def query_project_spec_views(
     runtime_errors: list[str] | None = None,
 ) -> list[SpecView]:
     """Unified strictly read-only SpecView query shared by CLI and HTTP API."""
-    from forgecruise.specs import FilesystemSpecStore
-
     effective_cfg = cfg if cfg is not None else ctx.config
-    all_specs = (
-        specs
-        if specs is not None
-        else FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).list_specs(
-            include_archived=True
-        )
-    )
+    all_specs = specs if specs is not None else read_project_specs(ctx, runtime_errors)
     resolved_envelopes = (
         handoff_envelopes
         if handoff_envelopes is not None
@@ -779,7 +794,7 @@ def query_project_spec_views(
                 handoff_envelopes=resolved_envelopes,
                 include_body=include_body,
             )
-        except (sqlite3.Error, ValueError) as exc:
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError) as exc:
             # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
             if runtime_errors is not None:
                 runtime_errors.append(f"Cannot read runtime projection ({type(exc).__name__})")
@@ -818,6 +833,7 @@ def query_project_spec_views(
 def query_project_harness_snapshot(
     ctx: WorkspaceContext,
     *,
+    specs: list[SpecContract] | None = None,
     store: RuntimeStore | None = None,
     owner: str | None = None,
     redact: bool = True,
@@ -825,11 +841,9 @@ def query_project_harness_snapshot(
     """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
     from forgecruise.harness.diagnostics import build_harness_snapshot
     from forgecruise.harness.lessons import FilesystemLessonStore
-    from forgecruise.specs import FilesystemSpecStore
 
-    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-    specs = spec_store.list_specs(include_archived=True)
+    specs = read_project_specs(ctx) if specs is None else specs
     resolved_spec_ids = {
         spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
     }
@@ -859,7 +873,7 @@ def query_project_harness_snapshot(
                 if f.run_id in run_ids
             ]
             steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
-        except (sqlite3.Error, ValueError):
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
             runs = []
             findings = []
             steps = []

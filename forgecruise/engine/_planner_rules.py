@@ -193,7 +193,7 @@ def has_verified_open_pr_for_resume(
     )
     if any(
         s.kind in {StepKind.PATH_CHECK, StepKind.REVIEW, StepKind.VERIFY}
-        and s.status == StepStatus.FAILED
+        and s.status != StepStatus.PASSED
         for s in round_steps[last_v + 1 :]
     ):
         return None
@@ -214,7 +214,15 @@ def has_verified_open_pr_for_resume(
         can_skip_local = last_v > last_pr_sync
     else:
         can_skip_local = True
-    return pr, live_sha, can_skip_local
+    return (
+        pr,
+        live_sha,
+        can_skip_local
+        and not any(step.status == StepStatus.RUNNING for step in round_steps)
+        and runtime.store.verification_matches(
+            latest.id, runtime.verification_fingerprint(spec, live_sha)
+        ),
+    )
 
 
 def plan_ready_phase2(

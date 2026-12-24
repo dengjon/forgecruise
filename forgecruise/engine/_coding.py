@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from forgecruise._safe_files import read_checked, replace_checked
 from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
@@ -19,7 +20,6 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
-    compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.review import split_unified_diff_by_file
@@ -28,44 +28,33 @@ from forgecruise.specs import FilesystemSpecStore
 
 
 class SpecImmutabilityGuard:
-    """Snapshots raw bytes + `compute_spec_sha` of `spec.md` and restores any tampering."""
+    """Guard the exact contract bytes without following replacement symlinks."""
 
     def __init__(self, spec_store: FilesystemSpecStore, spec: SpecContract) -> None:
         self.spec_store = spec_store
         self.spec = spec
         self.spec_path = spec_store.resolve_spec_path(spec)
-        self.original_bytes = self.spec_path.read_bytes()
-        self.original_sha = compute_spec_sha(spec)
+        self.root = spec_store.repo_root.absolute()
+        self.relative = self.spec_path.absolute().relative_to(self.root)
+        original = read_checked(self.root, self.relative)
+        if original is None:
+            raise FileNotFoundError(self.spec_path)
+        self.original_bytes = original
 
     def check_and_restore(self) -> str | None:
         """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
         with self.spec_store.locked():
-            if not self.spec_path.is_file():
-                self._restore_locked()
-                return (
-                    f"Spec contract {self.spec.id} was deleted during execution and "
-                    "has been restored."
-                )
-            if self.spec_path.read_bytes() == self.original_bytes:
-                return None
-
-            detail = "Spec contract was mutated during execution"
             try:
-                current_spec = self.spec_store.get_spec(self.spec.id)
-                if compute_spec_sha(current_spec) != self.original_sha:
-                    detail = (
-                        f"Spec contract {self.spec.id} frontmatter/body was mutated "
-                        "during execution"
-                    )
-            except Exception as exc:
-                detail = f"Spec contract {self.spec.id} YAML was corrupted during execution ({exc})"
-
-            self._restore_locked()
-            return f"{detail} and has been restored."
-
-    def _restore_locked(self) -> None:
-        self.spec_path.parent.mkdir(parents=True, exist_ok=True)
-        self.spec_path.write_bytes(self.original_bytes)
+                current = read_checked(self.root, self.relative)
+                if current == self.original_bytes:
+                    return None
+                replace_checked(self.root, self.relative, self.original_bytes)
+            except OSError as exc:
+                return f"Unsafe Spec contract path for {self.spec.id}, restoration refused: {exc}"
+            change = "deleted" if current is None else "mutated"
+            return (
+                f"Spec contract {self.spec.id} was {change} during execution and has been restored."
+            )
 
 
 class CodingExecutor:
@@ -217,6 +206,14 @@ class CodingExecutor:
                 if immutability_guard is not None:
                     guard_violation = immutability_guard.check_and_restore()
 
+            if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
+                self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
+                return self.runtime.pause_cb(
+                    target_spec,
+                    run,
+                    f"Agent cancellation could not be confirmed, preserving worktree: {caught_exc}",
+                    handoff_stage=handoff_stage,
+                ), False
             if isinstance(caught_exc, RunnerTimeoutError):
                 total_elapsed_ms += caught_exc.elapsed_ms
                 cur_ms = run.autofix_ms if is_autofix else run.coding_ms

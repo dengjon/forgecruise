@@ -812,6 +812,12 @@ def test_depends_on_enforced_across_converge_poll_and_approve_pr(
         )
     )
 
+    pending_child = runtime_store.get_latest_run_for_spec(child.id)
+    assert pending_child is not None
+    runtime_store.record_verification(
+        pending_child.id,
+        engine.runtime.verification_fingerprint(spec_store.get_spec(child.id), sha),
+    )
     # Converge pickup, poll_approved_prs, and approve_pr must ALL refuse while dep is unmerged
     assert [p["spec_id"] for p in engine.inspect_pending_work(spec_id=child.id)] == []
     assert engine.poll_approved_prs(spec_id=child.id) == []

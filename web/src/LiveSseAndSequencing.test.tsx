@@ -116,6 +116,32 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
     vi.useRealTimers();
   });
 
+  it("refreshes during sustained traffic and reconnects an offline stream manually", async () => {
+    vi.useFakeTimers();
+    let lists = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/api/overview") return jsonResponse(BASE_OVERVIEW);
+      if (path === "/api/specs") lists++;
+      return jsonResponse(path === "/api/harness" ? BASE_HARNESS : []);
+    });
+    await act(async () => { render(<App />); });
+    const stream = ControllableEventSource.instances[0];
+    await act(async () => {
+      for (let id = 43; id < 47; id++) {
+        stream.emit("run.merged", { id, event_type: "run.merged" });
+        vi.advanceTimersByTime(100);
+      }
+    });
+    expect(lists).toBeGreaterThan(1);
+    await act(async () => stream.onerror?.());
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("Refresh console data"));
+    });
+    expect(stream.closed).toBe(true);
+    expect(ControllableEventSource.instances).toHaveLength(2);
+  });
+
   it("waits for the overview cursor before requesting any list", async () => {
     const overview = createDeferred<Response>();
     const paths: string[] = [];

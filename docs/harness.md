@@ -19,10 +19,10 @@ ForgeCruise's Harness subsystem (`forgecruise/harness/`) provides continuous obs
 `cluster_failures()` groups recurring friction points across runs and findings:
 
 - `gate:path_boundary_violation`: Repeated escapes outside `allowed_paths` or unauthorized `protected_paths` touches.
-- `gate:verify_exhausted` & `gate:circuit_breaker_tripped`: Runs exhausting `max_autofix_rounds`.
+- `gate:circuit_breaker:<stage>` groups pauses by the last failed step, using `unknown` when none is recorded.
 - `review:<category>`: Recurring `Blocker`/`Major` review categories (such as `security` or `correctness`).
 
-From these clusters and latency distributions, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, resolution state (`resolved`), and an exact copyable CLI command (including `-p <project_id>` in multi-project mode).
+From these clusters and run history, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, resolution state (`resolved`), and an exact copyable CLI command (including `-p <project_id>` in multi-project mode).
 
 ## Git-Persisted Engineering Lessons (`specs/lessons/<LES-ID>.yaml`)
 
