@@ -314,7 +314,7 @@ def test_approval_worker_reserves_slot_and_renews_lease():
         assert scheduler._drain_control_intents(pool, lambda _: None) == 1
         try:
             assert scheduler._in_flight_for_project("a")[0].kind == "approve_pr"
-            scheduler._in_flight_for_project("a")[0].last_lease_renew_monotonic = 0
+            scheduler._in_flight_for_project("a")[0].last_lease_renew_monotonic = float("-inf")
             scheduler._renew_in_flight_leases()
             project.engine.store.renew_run_lease.assert_called_once()
         finally:
