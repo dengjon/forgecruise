@@ -9,18 +9,23 @@ from typing import Any
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
+    RESUME_AFTER_BOUNDARY_APPROVAL as RESUME_AFTER_BOUNDARY_APPROVAL,
+)
+from forgecruise.engine._planner_rules import (
     cached_get_pr,
     collect_active_running_specs,
     find_path_overlap_conflict,
     format_pending_work_item,
     has_branch_promotion_conflict,
     plan_awaiting_or_paused_phase1,
+    plan_boundary_resume_phase0,
     plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
+    ControlIntentKind,
     HandoffEnvelope,
     HandoffState,
     PullRequestInfo,
@@ -47,6 +52,8 @@ class WorkPlan:
     head_sha: str | None = None
     resume_verified_head_sha: str | None = None
     allow_resumable_needs_human: bool = False
+    intent_id: int | None = None
+    boundary_resume_payload: dict[str, Any] | None = None
 
     @property
     def resume_verified_converge(self) -> bool:
@@ -178,10 +185,39 @@ class WorkPlanner:
         queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
 
+        pending_boundary_by_spec: dict[str, Any] = {}
+        for intent in self.runtime.store.list_pending_intents():
+            if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                pending_boundary_by_spec.setdefault(intent.spec_id.upper(), intent)
+
+        for spec in specs:
+            if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
+                spec, effective_owner
+            ):
+                continue
+            boundary_intent = pending_boundary_by_spec.get(spec.id.upper())
+            if boundary_intent is None:
+                continue
+            plan0 = plan_boundary_resume_phase0(
+                self.runtime,
+                spec,
+                intent=boundary_intent,
+                latest=self.runtime.store.get_latest_run_for_spec(spec.id),
+                envelope=envelopes_by_id.get(spec.id.upper()),
+                deps_merged=self.runtime.are_dependencies_merged(spec, by_id),
+                effective_role=effective_role,
+                make_plan=WorkPlan,
+            )
+            if plan0 is not None:
+                plans.append(plan0)
+                queued_ids.add(spec.id)
+
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
             for spec in specs:
-                if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
-                    spec, effective_owner
+                if (
+                    spec.id in queued_ids
+                    or (normalized_spec_id and spec.id != normalized_spec_id)
+                    or not _matches_owner(spec, effective_owner)
                 ):
                     continue
                 if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
@@ -362,7 +398,10 @@ class WorkPlanner:
             latest = self.runtime.store.get_latest_run_for_spec(spec.id)
             if (
                 cached.spec.id == spec.id
-                and cached.stage in {RunStage.CONVERGE, RunStage.FULL}
+                and (
+                    cached.action == RESUME_AFTER_BOUNDARY_APPROVAL
+                    or cached.stage in {RunStage.CONVERGE, RunStage.FULL}
+                )
                 and plan_matches_latest_run(cached, latest)
             ):
                 return cached.stage

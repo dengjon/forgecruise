@@ -309,6 +309,7 @@ def _can_publish_over(
     expected_spec_sha: str | None = None,
     expected_stage: HandoffStage | None = None,
     expected_state: HandoffState | None = None,
+    expected_head_sha: str | None = None,
     concurrent_change: bool = False,
 ) -> bool:
     """Strict ownership-enforcing publish predicate without unsafe same-host overwrite."""
@@ -320,6 +321,7 @@ def _can_publish_over(
             or expected_spec_sha is not None
             or expected_stage is not None
             or expected_state is not None
+            or expected_head_sha is not None
         )
     if existing.state == HandoffState.MERGED and incoming.state != HandoffState.MERGED:
         return False
@@ -330,6 +332,8 @@ def _can_publish_over(
     if expected_stage is not None and existing.stage != expected_stage:
         return False
     if expected_state is not None and existing.state != expected_state:
+        return False
+    if expected_head_sha is not None and existing.head_sha != expected_head_sha:
         return False
 
     if _is_converge_takeover(existing, incoming):
@@ -1317,6 +1321,7 @@ class GitStateChannel:
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
+        expected_head_sha: str | None = None,
     ) -> HandoffEnvelope:
         """Publish an updated envelope to `fc/state` with strict ownership & CAS checks."""
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
@@ -1363,6 +1368,7 @@ class GitStateChannel:
                 expected_spec_sha=expected_spec_sha,
                 expected_stage=expected_stage,
                 expected_state=expected_state,
+                expected_head_sha=expected_head_sha,
                 concurrent_change=concurrent_change,
             ):
                 owner_label = existing.executor_host if existing is not None else "unknown"

@@ -257,6 +257,8 @@ def project_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    local_host_id: str | None = None,
+    handoff_mode: str = "none",
 ) -> list[SpecView]:
     """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
     if not specs:
@@ -496,6 +498,40 @@ def project_spec_views(
             if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
             else None
         )
+        if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION:
+            pause_host = (
+                boundary_pause.executor_host
+                if boundary_pause is not None and boundary_pause.executor_host
+                else (
+                    executor_host or (latest_run.executor_host if latest_run is not None else None)
+                )
+            )
+            is_remote_pause = bool(
+                handoff_mode != "none"
+                and pause_host
+                and (local_host_id is None or pause_host != local_host_id)
+            )
+            if is_remote_pause:
+                suggested_cli = (
+                    f"Remote pause on host {pause_host}: run on {pause_host} to approve or retry"
+                )
+            elif (
+                boundary_pause is not None
+                and boundary_pause.waivable
+                and boundary_pause.run_id
+                and boundary_pause.head_sha
+                and (
+                    handoff_mode == "none"
+                    or (local_host_id is not None and pause_host == local_host_id)
+                )
+            ):
+                suggested_cli = (
+                    f"forgecruise run approve-boundary {quoted_spec} "
+                    f"--run-id {shlex.quote(boundary_pause.run_id)} "
+                    f"--sha {shlex.quote(boundary_pause.head_sha)}{safe_project_flag}"
+                )
+            else:
+                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
 
         base_payload = spec.model_dump()
         base_payload["status"] = effective_status
@@ -546,6 +582,8 @@ def build_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    local_host_id: str | None = None,
+    handoff_mode: str = "none",
 ) -> list[SpecView]:
     """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
     if not specs:
@@ -562,6 +600,8 @@ def build_spec_views(
         default_branch=default_branch,
         handoff_envelopes=handoff_envelopes,
         include_body=include_body,
+        local_host_id=local_host_id,
+        handoff_mode=handoff_mode,
     )
 
 
@@ -958,6 +998,8 @@ def query_project_spec_views(
     )
 
     views: list[SpecView] | None = None
+    resolved_local_host = effective_cfg.resolved_host_id()
+    resolved_handoff_mode = effective_cfg.handoff_mode.value
     if store is not None:
         try:
             views = build_spec_views(
@@ -967,6 +1009,8 @@ def query_project_spec_views(
                 default_branch=effective_cfg.default_branch,
                 handoff_envelopes=resolved_envelopes,
                 include_body=include_body,
+                local_host_id=resolved_local_host,
+                handoff_mode=resolved_handoff_mode,
             )
         except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError) as exc:
             # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
@@ -983,6 +1027,8 @@ def query_project_spec_views(
             default_branch=effective_cfg.default_branch,
             handoff_envelopes=resolved_envelopes,
             include_body=include_body,
+            local_host_id=resolved_local_host,
+            handoff_mode=resolved_handoff_mode,
         )
 
     if ctx.project_id is not None:

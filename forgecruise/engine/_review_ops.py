@@ -15,6 +15,7 @@ from forgecruise.models import (
     FinalAuditStatus,
     FindingDisposition,
     HandoffStage,
+    PathBoundaryCheck,
     PullRequestInfo,
     ReviewCompletionStatus,
     ReviewFinding,
@@ -133,6 +134,7 @@ def run_convergent_review(
     review_mode: ReviewMode | None = None,
     omitted_tier1_files: Sequence[str] | None = None,
     omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
 ) -> ReviewResult:
     """Delegate 0-Lessons independent review with resolved `(model, effort)` propagation."""
@@ -154,6 +156,7 @@ def run_convergent_review(
         review_mode=review_mode,
         omitted_tier1_files=omitted_tier1_files,
         omitted_tier1_intervals=omitted_tier1_intervals,
+        boundary_check=boundary_check,
         stop_event=stop_event,
     )
     skeptic_summary = result.skeptic_summary
@@ -491,6 +494,7 @@ def execute_review_step(
     current_pr: PullRequestInfo | None,
     post_review_comments: bool,
     handoff_stage: HandoffStage,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
     coverage_warnings: CoverageWarningTracker | None = None,
 ) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
@@ -533,6 +537,7 @@ def execute_review_step(
             prev_head_sha=prev_head_sha,
             prior_findings=frozen_ledger,
             runner=review_runner,
+            boundary_check=boundary_check,
             stop_event=stop_event,
         )
     except Exception as exc:
@@ -639,6 +644,7 @@ def execute_review_step(
                     review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
                     omitted_tier1_files=claim.state.omitted_tier1_files,
                     omitted_tier1_intervals=claim.state.omitted_tier1_intervals,
+                    boundary_check=boundary_check,
                     stop_event=stop_event,
                 )
             except Exception as exc:
@@ -775,9 +781,12 @@ def execute_review_step(
         output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
     )
-    run = runtime.store.update_run(
-        run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
-    )
+    run_updates: dict[str, Any] = {"review_ms": run.review_ms + combined_duration_ms}
+    if is_complete and boundary_check is not None:
+        run_updates["boundary_check"] = boundary_check.model_copy(
+            update={"audited_by_review": True}
+        )
+    run = runtime.store.update_run(run.model_copy(update=run_updates))
     if not is_complete:
         diagnostic = (
             combined_incomplete_reason
@@ -827,6 +836,7 @@ def execute_review_step_for_cfg(
     prev_head_sha: str | None,
     frozen_ledger: list[ReviewFinding],
     current_pr: PullRequestInfo | None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
     coverage_warnings: CoverageWarningTracker | None = None,
 ) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
@@ -850,6 +860,7 @@ def execute_review_step_for_cfg(
         current_pr=current_pr,
         post_review_comments=cfg.post_review_comments,
         handoff_stage=cfg.handoff_stage,
+        boundary_check=boundary_check,
         stop_event=stop_event,
         coverage_warnings=coverage_warnings,
     )

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import threading
 
+from forgecruise.engine._boundary_resume import (
+    compute_promotion_envelope_sha,
+    finalize_promotion_convergence,
+    resume_promotion_after_boundary_approval,
+)
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
-from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -17,7 +20,6 @@ from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
-    NeedsHumanGate,
     PathBoundaryCheck,
     RunPhase,
     RunRecord,
@@ -304,6 +306,15 @@ class PromotionCoordinator:
         unpromoted = self.select_unpromoted_members(spec, all_specs)
         envelope_spec = self.build_promotion_envelope(spec, unpromoted)
         lessons = self.runtime.lesson_provider(envelope_spec)
+        target_sha = self.runtime.resolve_target_branch_sha(target_branch).strip().lower()
+        promo_env_sha = compute_promotion_envelope_sha(
+            spec,
+            envelope_spec,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            source_sha=head_sha.strip().lower(),
+            target_sha=target_sha,
+        )
         audit_base_sha = merge_base_sha
         for p_head in self._prior_promoted_source_heads(source_branch, target_branch, all_specs):
             if (
@@ -312,6 +323,8 @@ class PromotionCoordinator:
                 and self._is_commit_ancestor(p_head, head_sha)
             ):
                 audit_base_sha = p_head
+        if audit_base_sha != merge_base_sha:
+            run = self.runtime.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
 
         def _merge_base_hook(
             cur_base: str, cur_head: str, cur_run: RunRecord, cur_b: PathBoundaryCheck
@@ -338,7 +351,22 @@ class PromotionCoordinator:
             cur_run = self.runtime.store.update_run(
                 cur_run.model_copy(update={"base_sha": n_base, "head_sha": n_head})
             )
-            re_b = self.runtime.sandbox.check_path_boundaries(wt_path, n_base, envelope_spec)
+            cur_target = self.runtime.resolve_target_branch_sha(target_branch).strip().lower()
+            new_promo_sha = compute_promotion_envelope_sha(
+                spec,
+                envelope_spec,
+                source_branch=source_branch,
+                target_branch=target_branch,
+                source_sha=n_head.strip().lower(),
+                target_sha=cur_target,
+            )
+            re_b = self.runtime.sandbox.check_path_boundaries(
+                wt_path,
+                n_base,
+                envelope_spec,
+                grant=cur_run.boundary_approval,
+                spec_sha=new_promo_sha,
+            )
             cur_run = self.runtime.store.update_run(
                 cur_run.model_copy(update={"changed_files": re_b.changed_files})
             )
@@ -346,7 +374,15 @@ class PromotionCoordinator:
                 self.runtime.record_step(
                     cur_run.id, 0, StepKind.PATH_CHECK, StepStatus.FAILED, re_b.reason
                 )
-                paused = self.runtime.pause_path(spec, cur_run, re_b.reason, handoff_stage=h_stage)
+                paused = self.runtime.pause_path(
+                    spec,
+                    cur_run,
+                    re_b.reason,
+                    boundary_check=re_b,
+                    handoff_stage=h_stage,
+                    spec_sha=new_promo_sha,
+                    target_sha=cur_target,
+                )
                 return False, n_base, n_head, paused, re_b
             return True, n_base, n_head, cur_run, re_b
 
@@ -381,59 +417,33 @@ class PromotionCoordinator:
             active_lessons=lessons,
             immutability_guard=guard,
             boundary_spec=envelope_spec,
+            boundary_spec_sha=promo_env_sha,
+            target_sha=target_sha,
             pre_commit_hook=_merge_base_hook,
             stop_event=stop_event,
         )
-        if not outcome.passed:
-            return outcome.run
-        if outcome.external_merge_pr is not None:
-            return self.merge_queue.record_external_merge(
-                spec, outcome.run, outcome.external_merge_pr
-            )
-
-        assert outcome.pr is not None
-        if identity_error := validate_pr_branch_identity(spec, outcome.run.branch_name, outcome.pr):
-            return self.runtime.pause_cb(
-                spec, outcome.run, identity_error, handoff_stage=HandoffStage.CONVERGE
-            )
-        head = outcome.run.head_sha
-        head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
-        if head_lag or not self.runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
-            is_prot = self.runtime.config.is_protected_branch(target_branch)
-            reason = (
-                f"All promotion checks and holistic review passed; awaiting human PR "
-                f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
-                if is_prot
-                else f"Waiting for CI checks to pass on {target_branch!r} "
-                f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
-            )
-            cli = (
-                f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-                if is_prot
-                else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
-            )
-            return self.runtime.pause_needs_human(
-                spec=spec,
-                run=outcome.run,
-                gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                reason=reason,
-                suggested_cli=cli,
-                handoff_stage=h_stage,
-            )
-        if paused := guard_final_audit_before_land(
-            self.runtime, spec, outcome.run, outcome.pr.number, h_stage
-        ):
-            return paused
         land_base = merge_base_sha if outcome.base_sha == audit_base_sha else outcome.base_sha
-        return self.merge_queue.land(
-            spec,
-            outcome.run,
-            outcome.pr,
+        return finalize_promotion_convergence(
+            self.runtime,
+            self.merge_queue,
+            spec=spec,
+            outcome=outcome,
             worktree_path=wt_path,
-            base_sha=land_base,
+            land_base=land_base,
             verify_cmd=verify_cmd,
-            allow_drift_autofix=False,
-            round_num=outcome.round_num,
             handoff_stage=h_stage,
             stop_event=stop_event,
-        ).run
+        )
+
+    def resume_promotion(
+        self, spec: SpecContract, *, run: RunRecord, stop_event: threading.Event | None = None
+    ) -> RunRecord:
+        return resume_promotion_after_boundary_approval(
+            self.runtime,
+            self.convergence,
+            self.merge_queue,
+            self,
+            spec=spec,
+            run=run,
+            stop_event=stop_event,
+        )

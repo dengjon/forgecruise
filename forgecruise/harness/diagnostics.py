@@ -448,8 +448,10 @@ def generate_suggestions(
                     f"({', '.join(cluster.affected_specs)}): {cluster.sample_reason}"
                 ),
                 action_hint=(
-                    "Review diff scope; either narrow coding instructions or list specific "
-                    "files in authorized_protected_paths before retrying."
+                    "Review diff scope; for waivable pauses you can resume losslessly with "
+                    "`forgecruise run approve-boundary <SPEC_ID> --sha <FULL_SHA>`, or narrow "
+                    "coding instructions / authorize specific files in authorized_protected_paths "
+                    "before retrying."
                 ),
                 cli_command=cli_cmd,
                 resolved=all_resolved,
@@ -473,6 +475,47 @@ def generate_suggestions(
                     "or add concrete acceptance constraints before retrying."
                 ),
                 cli_command=cli_cmd,
+                resolved=all_resolved,
+            )
+        elif cluster.cluster_key == "review:test_integrity":
+            _add(
+                category="test_integrity",
+                severity=(
+                    SuggestionSeverity.LOW
+                    if all_resolved
+                    else (
+                        SuggestionSeverity.HIGH if cluster.count >= 2 else SuggestionSeverity.MEDIUM
+                    )
+                ),
+                title="Harden test-integrity guardrails and prevent verification weakening",
+                evidence=(
+                    f"{cluster.count} blocking 'test_integrity' finding(s) recorded across "
+                    f"{', '.join(cluster.affected_specs) or 'recent runs'}: {cluster.sample_reason}"
+                ),
+                action_hint=(
+                    "Audit touched verification controls (conftest.py, pyproject.toml, "
+                    "vite.config.*) and modified/deleted test files; consider "
+                    "`boundary_policy.test_integrity_mode: hard` or distill a test-integrity "
+                    "lesson for Coding/Auto-Fix runs."
+                ),
+                cli_command=f"forgecruise lesson distill{safe_flag}",
+                resolved=all_resolved,
+            )
+        elif cluster.cluster_key == "review:scope_drift" and cluster.count >= 2:
+            _add(
+                category="scope_drift",
+                severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
+                title="Tighten Spec scope guidance to curb advisory scope drift",
+                evidence=(
+                    f"{cluster.count} blocking 'scope_drift' finding(s) recorded across "
+                    f"{', '.join(cluster.affected_specs) or 'recent runs'}: {cluster.sample_reason}"
+                ),
+                action_hint=(
+                    "Clarify primary `allowed_paths` boundaries, watch for dot-omission typo "
+                    "directories, tune `max_files_warning` / `max_lines_warning`, or distill a "
+                    "scope-discipline lesson for Coding runs."
+                ),
+                cli_command=f"forgecruise lesson distill{safe_flag}",
                 resolved=all_resolved,
             )
         elif cluster.cluster_key.startswith("review:") and cluster.count >= 2:

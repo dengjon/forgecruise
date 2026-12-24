@@ -11,10 +11,12 @@ from forgecruise._safe_files import read_checked, replace_checked
 from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
     CodingRequest,
     CodingResult,
     HandoffStage,
     Lesson,
+    PathBoundaryCheck,
     ReviewFinding,
     RunRecord,
     SpecContract,
@@ -42,20 +44,30 @@ class SpecImmutabilityGuard:
             raise FileNotFoundError(self.spec_path)
         self.original_bytes = original
 
-    def check_and_restore(self) -> str | None:
-        """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
+    def check_and_restore_detailed(self) -> tuple[str, BoundaryNonWaivableReason] | None:
+        """Verify `spec.md` is byte-identical & valid; return `(reason, nonwaivable_reason)`."""
         with self.spec_store.locked():
             try:
                 current = read_checked(self.root, self.relative)
                 if current == self.original_bytes:
                     return None
                 replace_checked(self.root, self.relative, self.original_bytes)
-            except OSError as exc:
-                return f"Unsafe Spec contract path for {self.spec.id}, restoration refused: {exc}"
+            except Exception as exc:
+                return (
+                    f"Unsafe Spec contract path for {self.spec.id}, restoration refused: {exc}",
+                    BoundaryNonWaivableReason.SPEC_RESTORE_FAILED,
+                )
             change = "deleted" if current is None else "mutated"
             return (
-                f"Spec contract {self.spec.id} was {change} during execution and has been restored."
+                f"Spec contract {self.spec.id} was {change} during execution and has been "
+                "restored.",
+                BoundaryNonWaivableReason.SPEC_TAMPERED,
             )
+
+    def check_and_restore(self) -> str | None:
+        """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
+        detailed = self.check_and_restore_detailed()
+        return detailed[0] if detailed is not None else None
 
 
 class CodingExecutor:
@@ -200,6 +212,8 @@ class CodingExecutor:
                 continuation_context=continuation_context,
                 model=eff_model,
                 effort=eff_effort,
+                allowed_paths_mode=self.runtime.config.boundary_policy.allowed_paths_mode,
+                protected_paths=list(self.runtime.config.protected_paths),
             )
             sem_ctx = (
                 self.runtime.agent_call_semaphore
@@ -210,6 +224,7 @@ class CodingExecutor:
             coding_res: CodingResult | None = None
             caught_exc: Exception | None = None
             guard_violation: str | None = None
+            guard_reason: BoundaryNonWaivableReason | None = None
             try:
                 with sem_ctx:
                     coding_res = call_with_optional_stop_event(
@@ -222,7 +237,15 @@ class CodingExecutor:
                 caught_exc = exc
             finally:
                 if immutability_guard is not None:
-                    guard_violation = immutability_guard.check_and_restore()
+                    try:
+                        detailed = immutability_guard.check_and_restore_detailed()
+                        if detailed is not None:
+                            guard_violation, guard_reason = detailed
+                    except Exception as restore_exc:
+                        guard_violation = (
+                            f"Spec contract {target_spec.id} restoration failed: {restore_exc}"
+                        )
+                        guard_reason = BoundaryNonWaivableReason.SPEC_RESTORE_FAILED
 
             if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
                 self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
@@ -248,7 +271,9 @@ class CodingExecutor:
                     duration_ms=caught_exc.elapsed_ms,
                     output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
                 )
-                boundary = self.runtime.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
+                boundary = self.runtime.sandbox.check_path_boundaries(
+                    worktree_path, base_sha, spec, grant=run.boundary_approval
+                )
                 run = self.runtime.store.update_run(
                     run.model_copy(update={"changed_files": boundary.changed_files})
                 )
@@ -258,8 +283,25 @@ class CodingExecutor:
                         for p in (guard_violation, "" if boundary.passed else boundary.reason)
                         if p
                     ]
+                    merged_reasons = set(boundary.nonwaivable_reasons)
+                    merged_reasons.add(BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE)
+                    if guard_reason is not None:
+                        merged_reasons.add(guard_reason)
+                    merged_check = PathBoundaryCheck.model_validate(
+                        {
+                            **boundary.model_dump(mode="python"),
+                            "passed": False,
+                            "reason": "; ".join(parts),
+                            "nonwaivable_reasons": sorted(merged_reasons, key=lambda r: r.value),
+                        }
+                    )
                     return self.trip_path_violation(
-                        target_spec, run, round_num, "; ".join(parts), handoff_stage
+                        target_spec,
+                        run,
+                        round_num,
+                        "; ".join(parts),
+                        handoff_stage,
+                        boundary_check=merged_check,
                     ), False
 
                 if not getattr(caught_exc, "cancellation_confirmed", True):
@@ -350,8 +392,21 @@ class CodingExecutor:
                     attempt_step, StepStatus.FAILED, f"{stage_label} failed: {caught_exc}"
                 )
                 if guard_violation is not None:
+                    guard_check = PathBoundaryCheck(
+                        passed=False,
+                        changed_files=list(run.changed_files),
+                        reason=guard_violation,
+                        nonwaivable_reasons=[
+                            guard_reason or BoundaryNonWaivableReason.SPEC_TAMPERED
+                        ],
+                    )
                     return self.trip_path_violation(
-                        target_spec, run, round_num, guard_violation, handoff_stage
+                        target_spec,
+                        run,
+                        round_num,
+                        guard_violation,
+                        handoff_stage,
+                        boundary_check=guard_check,
                     ), False
                 return self.runtime.pause_cb(
                     target_spec,
@@ -377,8 +432,19 @@ class CodingExecutor:
             run = self.runtime.store.update_run(run.model_copy(update=updates))
 
             if guard_violation is not None:
+                guard_check = PathBoundaryCheck(
+                    passed=False,
+                    changed_files=list(run.changed_files),
+                    reason=guard_violation,
+                    nonwaivable_reasons=[guard_reason or BoundaryNonWaivableReason.SPEC_TAMPERED],
+                )
                 return self.trip_path_violation(
-                    target_spec, run, round_num, guard_violation, handoff_stage
+                    target_spec,
+                    run,
+                    round_num,
+                    guard_violation,
+                    handoff_stage,
+                    boundary_check=guard_check,
                 ), False
             return run, True
 
@@ -389,6 +455,14 @@ class CodingExecutor:
         round_num: int,
         reason: str,
         handoff_stage: HandoffStage | None,
+        *,
+        boundary_check: PathBoundaryCheck | None = None,
     ) -> RunRecord:
         self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, reason)
-        return self.runtime.pause_path(spec, run, reason, handoff_stage=handoff_stage)
+        return self.runtime.pause_path(
+            spec,
+            run,
+            reason,
+            boundary_check=boundary_check,
+            handoff_stage=handoff_stage,
+        )

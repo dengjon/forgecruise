@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forgecruise.models import (
+    AllowedPathsMode,
     CodeAnchor,
     CodingRequest,
     FindingSeverity,
@@ -21,6 +22,7 @@ from forgecruise.models import (
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
+    TestIntegrityMode,
 )
 
 SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -364,14 +366,34 @@ def build_coding_prompt(
 ) -> str:
     """Build Coding / Auto-Fix prompt delivered over stdin (including scoped active Lessons)."""
     allowed_str = ", ".join(request.spec.allowed_paths) or "(unrestricted outside protected_paths)"
+    protected_str = ", ".join(request.protected_paths)
+    is_advisory = request.allowed_paths_mode == AllowedPathsMode.ADVISORY
+    allowed_label = (
+        f"- Allowed Paths (advisory primary scope): `{allowed_str}`"
+        if is_advisory
+        else f"- Allowed Paths: `{allowed_str}`"
+    )
     lines = [
         f"# ForgeCruise Coding Task — {request.spec.id}: {request.spec.title}",
         f"- Kind: `{request.spec.kind.value}`",
-        f"- Allowed Paths: `{allowed_str}`",
-        "",
-        "## Spec Contract",
-        request.spec.body_markdown.strip(),
+        allowed_label,
     ]
+    if protected_str:
+        lines.append(f"- Protected Paths (hard security boundary): `{protected_str}`")
+    if is_advisory:
+        lines.append(
+            "- Scope Guidance: Treat `allowed_paths` as primary scope guidance; legitimate "
+            "cross-file adaptations required by the Spec are permitted instead of brittle "
+            "workarounds, while unrelated drive-by refactors are flagged during review. "
+            "`protected_paths` remain hard security boundaries unless explicitly authorized."
+        )
+    lines.extend(
+        [
+            "",
+            "## Spec Contract",
+            request.spec.body_markdown.strip(),
+        ]
+    )
 
     if lessons:
         lines.extend(["", "## Active Engineering Lessons"])
@@ -467,10 +489,76 @@ def build_coding_prompt(
             "",
             (
                 "Apply surgical edits directly inside the current worktree. "
-                "Do not edit spec contracts or unauthorized protected paths."
+                "Do not edit spec contracts or unauthorized protected paths, and never weaken "
+                "existing test assertions, skip tests, or tamper with verification control files "
+                "to make verification pass."
             ),
         ]
     )
+    return "\n".join(lines)
+
+
+def _format_boundary_signals_section(request: ReviewRequest) -> str:
+    """Format strictly factual deterministic boundary & integrity signals (zero Lessons)."""
+    bc = request.boundary_check
+    if bc is None:
+        return ""
+    if request.review_mode in {ReviewMode.LEDGER_AUDIT, ReviewMode.SKEPTIC_VERIFY}:
+        return ""
+
+    suppress_test_integrity = request.test_integrity_mode == TestIntegrityMode.OFF
+    verif_controls = [] if suppress_test_integrity else list(bc.verification_control_files)
+    mod_del_tests = [] if suppress_test_integrity else list(bc.modified_or_deleted_test_files)
+    has_test_signals = bool(verif_controls or mod_del_tests)
+
+    advisory_outside = list(bc.advisory_outside_allowed)
+    dot_typos = list(bc.dot_typo_roots)
+    diff_stats = bc.diff_stats
+    has_scope_signals = bool(advisory_outside or dot_typos or diff_stats.exceeds_budget)
+
+    if not has_test_signals and not has_scope_signals:
+        return ""
+
+    lines = [
+        "## Deterministic Boundary & Integrity Signals",
+        "The control plane computed the following factual diff signals (no engineering lessons):",
+    ]
+    if has_test_signals:
+        if verif_controls:
+            lines.append(f"- Verification control files touched: `{', '.join(verif_controls)}`")
+        if mod_del_tests:
+            lines.append(f"- Modified or deleted test files: `{', '.join(mod_del_tests)}`")
+        lines.append(
+            '- **Test Integrity Audit (`category: "test_integrity"`)**: Audit every touched '
+            "verification control file (`conftest.py`, `pyproject.toml`, `vite.config.*`, etc.) "
+            "and every modified or deleted test file for deselected tests, weakened assertions, "
+            "added skips/xfails, or verification reward hacking. Report any integrity compromise "
+            'as a `blocker` or `major` finding with `category: "test_integrity"` and concrete '
+            "`evidence_trace`. Allow legitimate test updates required by the Spec contract."
+        )
+    if has_scope_signals:
+        if advisory_outside:
+            lines.append(
+                f"- Files outside advisory `allowed_paths`: `{', '.join(advisory_outside)}`"
+            )
+        if dot_typos:
+            lines.append(f"- Suspected dot-omission typo top-level roots: `{', '.join(dot_typos)}`")
+        if diff_stats.exceeds_budget:
+            total_lines = diff_stats.insertions + diff_stats.deletions
+            lines.append(
+                f"- Diff budget warning exceeded: {diff_stats.files_changed} file(s) "
+                f"(warning threshold {diff_stats.max_files_warning}), "
+                f"+{diff_stats.insertions}/-{diff_stats.deletions} ({total_lines} lines; "
+                f"warning threshold {diff_stats.max_lines_warning}), "
+                f"{diff_stats.binary_files} binary file(s)."
+            )
+        lines.append(
+            '- **Semantic Scope Audit (`category: "scope_drift"`)**: Pass legitimate cross-file '
+            "adaptations required by the Spec contract. Flag unrelated drive-by refactors, "
+            "unjustified changes outside scope, or dot-omission typo directories "
+            "(e.g., `github/workflows/ci.yml` instead of `.github/workflows/ci.yml`) as `major` "
+            '`category: "scope_drift"` findings for Auto-Fix cleanup.'
+        )
     return "\n".join(lines)
 
 
@@ -924,7 +1012,7 @@ def build_review_prompt_with_telemetry(
             "Respond with a JSON object matching:",
             '{"summary": "<concise delta attack verdict>", "findings": ['
             '{"severity": "blocker|major|minor|nit", '
-            '"category": "correctness|security|boundary", '
+            '"category": "correctness|security|boundary|test_integrity|scope_drift", '
             '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
             '"evidence_trace": "path.py:1 premise -> execution path -> failure trigger", '
             '"spec_clause": null, "origin_finding_id": null, '
@@ -938,12 +1026,14 @@ def build_review_prompt_with_telemetry(
             "Respond with a JSON object matching:",
             '{"summary": "<concise verdict>", "findings": ['
             '{"severity": "blocker|major|minor|nit", '
-            '"category": "correctness|security|boundary", '
+            '"category": "correctness|security|boundary|test_integrity|scope_drift", '
             '"file_path": "path.py", "line": 1, "title": "...", "detail": "...", '
             '"evidence_trace": "path.py:1 premise -> execution path -> failure trigger", '
             '"spec_clause": "optional spec requirement", '
             '"origin_finding_id": "optional prior ledger finding id"}]}',
         ]
+
+    boundary_section = _format_boundary_signals_section(request)
 
     lines = [
         *header_lines,
@@ -953,6 +1043,8 @@ def build_review_prompt_with_telemetry(
         "## Spec Contract",
         request.spec.body_markdown.strip(),
     ]
+    if boundary_section:
+        lines.extend(["", boundary_section])
     if ledger_section:
         lines.extend(["", ledger_section])
     lines.extend(

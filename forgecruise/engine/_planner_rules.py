@@ -11,6 +11,7 @@ from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
 from forgecruise.models import (
+    ControlIntent,
     DispatchMode,
     HandoffEnvelope,
     HandoffState,
@@ -27,9 +28,80 @@ from forgecruise.models import (
 )
 from forgecruise.workspace import paths_may_overlap
 
+RESUME_AFTER_BOUNDARY_APPROVAL = "resume_after_boundary_approval"
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
 )
+
+
+def role_allows_boundary_resume(
+    spec: SpecContract, run: RunRecord, effective_role: WorkerRole
+) -> bool:
+    if spec.is_promotion or run.stage == RunStage.CONVERGE:
+        return effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}
+    if run.stage == RunStage.DISPATCH:
+        return effective_role in {WorkerRole.ALL, WorkerRole.DISPATCH}
+    return effective_role == WorkerRole.ALL
+
+
+def plan_boundary_resume_phase0(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    intent: ControlIntent,
+    latest: RunRecord | None,
+    envelope: HandoffEnvelope | None,
+    deps_merged: bool,
+    effective_role: WorkerRole,
+    make_plan: Callable[..., Any],
+) -> Any | None:
+    """Validate and plan `RESUME_AFTER_BOUNDARY_APPROVAL` for a pending boundary intent."""
+    if (
+        spec.archived
+        or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+        or (spec.spec_review and not spec.spec_approved)
+        or not deps_merged
+    ):
+        return None
+    if (
+        latest is None
+        or latest.phase != RunPhase.NEEDS_HUMAN
+        or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or not latest.head_sha
+    ):
+        return None
+    if not role_allows_boundary_resume(spec, latest, effective_role):
+        return None
+    if runtime.handoff_enabled() and latest.executor_host != runtime.config.resolved_host_id():
+        return None
+
+    payload = intent.payload
+    payload_run_id = payload.get("run_id") or payload.get("expected_run_id")
+    payload_sha = payload.get("head_sha")
+    payload_rev = payload.get("pause_revision")
+    if payload_run_id != latest.id or payload_sha != latest.head_sha:
+        return None
+    if (
+        isinstance(payload_rev, bool)
+        or not isinstance(payload_rev, int)
+        or payload_rev != latest.pause_revision
+    ):
+        return None
+    if not isinstance(payload.get("grant"), dict):
+        return None
+
+    return make_plan(
+        spec,
+        RESUME_AFTER_BOUNDARY_APPROVAL,
+        latest.stage,
+        f"Resuming run {latest.id} after human boundary approval at {latest.head_sha[:8]}.",
+        latest_run=latest,
+        handoff=envelope,
+        head_sha=latest.head_sha,
+        allow_resumable_needs_human=True,
+        intent_id=intent.id,
+        boundary_resume_payload=dict(payload),
+    )
 
 
 def has_branch_promotion_conflict(
@@ -59,16 +131,31 @@ def has_branch_promotion_conflict(
     return False
 
 
+def _effective_scope_paths(spec: SpecContract) -> list[str]:
+    """Return coarse-scope path rules for `path_overlap_policy: defer` (keeping `[]` open)."""
+    if not spec.allowed_paths:
+        return []
+    return [*spec.allowed_paths, *spec.authorized_protected_paths]
+
+
 def find_path_overlap_conflict(
     runtime: EngineRuntime, candidate: SpecContract, running_specs: Sequence[SpecContract]
 ) -> str | None:
+    """Best-effort coarse-scope partitioning under `path_overlap_policy: defer`.
+
+    Under `allowed_paths_mode: advisory`, this partitions concurrent runs by declared
+    `allowed_paths` + `authorized_protected_paths` (including resumed workers), while
+    `MergeQueue.land()` branch-locked `trial_merge_verify` safely serializes any rare
+    cross-module overlap at merge time.
+    """
     if runtime.config.path_overlap_policy != PathOverlapPolicy.DEFER or candidate.is_promotion:
         return None
+    cand_scope = _effective_scope_paths(candidate)
     for active in running_specs:
         if active.id == candidate.id or active.is_promotion:
             continue
         if active.target_branch == candidate.target_branch and paths_may_overlap(
-            candidate.allowed_paths, active.allowed_paths
+            cand_scope, _effective_scope_paths(active)
         ):
             return active.id
     return None
@@ -146,7 +233,11 @@ def plan_matches_latest_run(plan: Any, latest: RunRecord | None) -> bool:
     if (p_run.id if p_run else None) != (latest.id if latest else None):
         return False
     if p_run is not None and latest is not None:
-        return p_run.phase == latest.phase and p_run.head_sha == latest.head_sha
+        return (
+            p_run.phase == latest.phase
+            and p_run.head_sha == latest.head_sha
+            and p_run.pause_revision == latest.pause_revision
+        )
     return True
 
 
@@ -220,7 +311,10 @@ def has_verified_open_pr_for_resume(
         can_skip_local
         and not any(step.status == StepStatus.RUNNING for step in round_steps)
         and runtime.store.verification_matches(
-            latest.id, runtime.verification_fingerprint(spec, live_sha)
+            latest.id,
+            runtime.verification_fingerprint(
+                spec, live_sha, boundary_approval=latest.boundary_approval
+            ),
         ),
     )
 

@@ -84,9 +84,13 @@ class RunReconciler:
                 recovered.append(self._recover_mid_pr_crash(run, existing_spec, reason))
             elif pr is not None and pr.state == PullRequestState.MERGED:
                 recovered.append(self._recover_external_merge(run, existing_spec, pr))
-            elif run.pr_number is None and (
-                run.phase in _PRE_PR_PHASES
-                or (existing_spec is not None and existing_spec.is_promotion)
+            elif (
+                run.pr_number is None
+                and run.boundary_approval is None
+                and (
+                    run.phase in _PRE_PR_PHASES
+                    or (existing_spec is not None and existing_spec.is_promotion)
+                )
             ):
                 recovered.append(self._recover_pre_pr_crash(run, existing_spec))
             else:

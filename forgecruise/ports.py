@@ -118,6 +118,11 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
 
+    def collect_diff_file_statuses(
+        self, worktree_path: Path, from_sha: str, to_sha: str
+    ) -> list[ChangedFileStatus]:
+        """Return operation-aware `ChangedFileStatus` entries (`--no-renames -z`)."""
+
     def get_diff_manifest(
         self,
         worktree_path: Path,

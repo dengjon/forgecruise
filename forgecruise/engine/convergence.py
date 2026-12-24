@@ -11,8 +11,9 @@ from typing import Any
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import (
     check_review_autofix_gate,
-    check_tree_oid_stagnation,
     check_verify_autofix_gate,
+    commit_round_and_check_stagnation,
+    evaluate_round_path_boundaries,
     execute_autofix_round,
     execute_verify_and_ci,
     refresh_pr_body_after_convergence,
@@ -33,8 +34,6 @@ from forgecruise.models import (
     ReviewResult,
     RunRecord,
     SpecContract,
-    StepKind,
-    StepStatus,
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.pr_report import PrReportContext
@@ -112,9 +111,12 @@ class ConvergenceLoop:
         active_lessons: list[Lesson],
         immutability_guard: SpecImmutabilityGuard,
         boundary_spec: SpecContract | None = None,
+        boundary_spec_sha: str | None = None,
+        target_sha: str | None = None,
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
         initial_prev_head_sha: str | None = None,
+        initial_frozen_ledger: list[ReviewFinding] | None = None,
         initial_last_verify_fp: str | None = None,
         pre_commit_hook: Any | None = None,
         stop_event: threading.Event | None = None,
@@ -123,7 +125,7 @@ class ConvergenceLoop:
         eval_spec, round_num = boundary_spec or spec, initial_round
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
-        frozen_ledger: list[ReviewFinding] = []
+        frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
@@ -135,36 +137,28 @@ class ConvergenceLoop:
             return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
 
         while True:
-            violation = immutability_guard.check_and_restore()
-            if violation is not None:
-                return _fail(
-                    self.coding_executor.trip_path_violation(
-                        spec, run, round_num, violation, cfg.handoff_stage
-                    )
-                )
             if not first_iter:
                 skip_local = False
 
-            # 1. Path boundary check BEFORE committing or pushing
-            boundary = self.runtime.sandbox.check_path_boundaries(
-                worktree_path, base_sha, eval_spec
+            # 1. Spec immutability + Path boundary check BEFORE committing or pushing
+            ok_boundary, run, head_sha, boundary = evaluate_round_path_boundaries(
+                self.runtime,
+                self.coding_executor,
+                spec=spec,
+                eval_spec=eval_spec,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                cfg=cfg,
+                immutability_guard=immutability_guard,
+                boundary_spec_sha=boundary_spec_sha,
+                prev_head_sha=prev_head_sha,
+                target_sha=target_sha,
             )
-            b_summary = (
-                f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
-                if boundary.passed
-                else boundary.reason
-            )
-            b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
-            self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
-            run = self.runtime.store.update_run(
-                run.model_copy(update={"changed_files": boundary.changed_files})
-            )
-            if not boundary.passed:
-                return _fail(
-                    self.runtime.pause_path(
-                        spec, run, boundary.reason, handoff_stage=cfg.handoff_stage
-                    )
-                )
+            if not ok_boundary or boundary is None:
+                return _fail(run)
 
             if first_iter and pre_commit_hook is not None:
                 ok_hook, base_sha, head_sha, run, boundary = pre_commit_hook(
@@ -173,33 +167,21 @@ class ConvergenceLoop:
                 if not ok_hook:
                     return _fail(run)
 
-            # 2. Commit BEFORE review & verify (NEVER after verify!)
-            if (round_num > initial_round) or (first_iter and cfg.commit_round0):
-                fix_msg = (
-                    f"fix: address {cfg.commit_scope} review and verification feedback "
-                    f"(round {round_num})"
-                )
-                msg = f"{spec.kind.value}: {spec.title} ({spec.id})" if round_num == 0 else fix_msg
-                head_sha = self.runtime.sandbox.commit_all(worktree_path, msg)
-            else:
-                head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
-
-            # Tree-OID anti-stagnation guard BEFORE PR sync:
-            # catches empty/tree-equivalent commits and A -> B -> A tree reverts.
-            paused_tree, last_committed_tree_oid = check_tree_oid_stagnation(
+            # 2. Commit BEFORE review & verify (NEVER after verify!) + tree-OID stagnation guard
+            paused_tree, head_sha, last_committed_tree_oid = commit_round_and_check_stagnation(
                 self.runtime,
                 spec=spec,
                 run=run,
                 worktree_path=worktree_path,
                 round_num=round_num,
                 initial_round=initial_round,
+                first_iter=first_iter,
+                cfg=cfg,
                 seen_tree_oids=seen_tree_oids,
                 last_committed_tree_oid=last_committed_tree_oid,
-                handoff_stage=cfg.handoff_stage,
             )
             if paused_tree is not None:
                 return _fail(paused_tree)
-            self.runtime.store.record_reviewed_tree_oid(run.id, last_committed_tree_oid, round_num)
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
@@ -210,6 +192,7 @@ class ConvergenceLoop:
                 pr_ok, current_pr, run = sync_pr_for_round(
                     self.runtime,
                     spec=spec,
+                    eval_spec=eval_spec,
                     run=run,
                     worktree_path=worktree_path,
                     base_sha=base_sha,
@@ -219,6 +202,9 @@ class ConvergenceLoop:
                     round_num=round_num,
                     cfg=cfg,
                     coding_notes=notes,
+                    boundary_spec_sha=boundary_spec_sha,
+                    prev_head_sha=prev_head_sha,
+                    target_sha=target_sha,
                 )
                 if not pr_ok:
                     return _fail(run)
@@ -263,6 +249,7 @@ class ConvergenceLoop:
                     prev_head_sha=prev_head_sha,
                     frozen_ledger=frozen_ledger,
                     current_pr=current_pr,
+                    boundary_check=boundary,
                     stop_event=stop_event,
                     coverage_warnings=cov_warns,
                 )
@@ -332,6 +319,9 @@ class ConvergenceLoop:
                 skip_local=skip_local,
                 cfg=cfg,
                 coding_notes=notes,
+                boundary_spec_sha=boundary_spec_sha,
+                prev_head_sha=prev_head_sha,
+                target_sha=target_sha,
                 stop_event=stop_event,
             )
             current_pr = refreshed_pr
@@ -351,7 +341,13 @@ class ConvergenceLoop:
                 )
             if v_status == "passed":
                 self.runtime.store.record_verification(
-                    run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
+                    run.id,
+                    self.runtime.verification_fingerprint(
+                        spec,
+                        head_sha,
+                        cfg.stage,
+                        boundary_approval=run.boundary_approval,
+                    ),
                 )
                 outcome = ConvergenceOutcome(
                     run,

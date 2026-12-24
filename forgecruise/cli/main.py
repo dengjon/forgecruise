@@ -1649,24 +1649,71 @@ def cmd_check_paths(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
+    bp = ctx.config.boundary_policy
     payload = {
         "ok": boundary.passed,
         "spec_id": spec.id,
         "worktree": str(wt_path),
+        "policy": {
+            "allowed_paths_mode": bp.allowed_paths_mode.value,
+            "test_integrity_mode": bp.test_integrity_mode.value,
+            "protected_paths": list(ctx.config.protected_paths),
+        },
         **boundary.model_dump(mode="json"),
     }
     if json_mode:
         _emit_json(payload)
-    elif boundary.passed:
-        console.print(
-            f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
-            f"({len(boundary.changed_files)} changed file(s))."
-        )
     else:
-        err_console.print(
-            f"[bold red]Path boundary violation[/bold red] for "
-            f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(boundary.reason)}"
+        stats = boundary.diff_stats
+        budget_note = " [yellow](exceeds warning budget)[/yellow]" if stats.exceeds_budget else ""
+        if boundary.passed:
+            console.print(
+                f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
+                f"({len(boundary.changed_files)} changed file(s), "
+                f"+{stats.insertions}/-{stats.deletions}, "
+                f"binary={stats.binary_files}){budget_note}."
+            )
+        else:
+            err_console.print(
+                f"[bold red]Path boundary violation[/bold red] for "
+                f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(boundary.reason)}"
+            )
+            if boundary.waivable:
+                err_console.print(
+                    "  Waivable: [yellow]yes[/yellow] "
+                    "(eligible for `forgecruise run approve-boundary` once paused)."
+                )
+            elif boundary.nonwaivable_reasons:
+                nw = ", ".join(r.value for r in boundary.nonwaivable_reasons)
+                err_console.print(f"  Waivable: [red]no[/red] (nonwaivable: {rich_escape(nw)})")
+        console.print(
+            f"  Policy: allowed_paths_mode=[cyan]{bp.allowed_paths_mode.value}[/cyan], "
+            f"test_integrity_mode=[cyan]{bp.test_integrity_mode.value}[/cyan]"
         )
+        if boundary.advisory_outside_allowed:
+            console.print(
+                "  Advisory outside allowed_paths: "
+                f"[yellow]{rich_escape(', '.join(boundary.advisory_outside_allowed))}[/yellow]"
+            )
+        if boundary.verification_control_files:
+            console.print(
+                "  Verification control files: "
+                f"[yellow]{rich_escape(', '.join(boundary.verification_control_files))}[/yellow]"
+            )
+        if boundary.modified_or_deleted_test_files:
+            mod_del_str = ", ".join(boundary.modified_or_deleted_test_files)
+            console.print(
+                f"  Modified/deleted test files: [yellow]{rich_escape(mod_del_str)}[/yellow]"
+            )
+        if boundary.added_test_files:
+            console.print(
+                f"  Added test files: {rich_escape(', '.join(boundary.added_test_files))}"
+            )
+        if boundary.dot_typo_roots:
+            console.print(
+                "  Suspected dot-typo roots: "
+                f"[yellow]{rich_escape(', '.join(boundary.dot_typo_roots))}[/yellow]"
+            )
 
     if not boundary.passed:
         raise typer.Exit(code=1)
@@ -3482,6 +3529,134 @@ def cmd_run_abort(
         console.print(
             f"[cyan]Accepted abort intent #{intent.id}[/cyan] for {rich_escape(spec.id)} "
             "(status: pending daemon execution)."
+        )
+
+
+@run_app.command("approve-boundary")
+def cmd_run_approve_boundary(
+    spec_id: str,
+    sha: Annotated[
+        str,
+        typer.Option(
+            "--sha",
+            help="Mandatory full 40-character hexadecimal HEAD commit SHA of the paused run.",
+        ),
+    ],
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run-id",
+            help="Optional exact paused run ID to pin the boundary approval against.",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Queue a durable, content-addressed Gate #2 boundary waiver for atomic worker pickup."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(
+        lock_path,
+        mode="control",
+        skip_if_locked=True,
+        scope=scope,
+    ) as lock:
+        if lock.skipped:
+            holder_mode = _read_lock_holder_mode(lock_path)
+            if holder_mode not in _DAEMON_LOCK_MODES:
+                detail = f" ({lock.holder_details})" if lock.holder_details else ""
+                _fail(
+                    f"Cannot approve boundary for {spec_id.strip().upper()}: {scope} is "
+                    f"currently busy with a non-daemon command{detail}. "
+                    "Wait for it to finish and retry.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+
+        try:
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                intent = engine.request_boundary_approval(
+                    spec_id,
+                    run_id=run_id,
+                    expected_sha=sha,
+                )
+                if lock.skipped and wait > 0:
+                    deadline = time.monotonic() + wait
+                    while time.monotonic() < deadline:
+                        current = store.get_intent(intent.id)
+                        if current is not None and current.status != ControlIntentStatus.PENDING:
+                            intent = current
+                            break
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                    intent = store.get_intent(intent.id) or intent
+        except (
+            sqlite3.Error,
+            SpecNotFoundError,
+            SpecValidationError,
+            ValueError,
+            WorkspaceError,
+            HandoffError,
+        ) as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=1)
+            return
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error
+            or f"Daemon failed to apply approve_boundary intent {intent.id} for {intent.spec_id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "accepted": True,
+        "intent_id": intent.id,
+        "kind": intent.kind.value,
+        "spec_id": intent.spec_id,
+        "run_id": intent.payload.get("run_id"),
+        "pause_revision": intent.payload.get("pause_revision"),
+        "head_sha": intent.payload.get("head_sha"),
+        "status": intent.status.value,
+        "completed": intent.status == ControlIntentStatus.APPLIED,
+    }
+    if json_mode:
+        _emit_json(resp)
+    elif intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[green]Applied boundary approval intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} (run {rich_escape(str(resp['run_id']))})."
+        )
+    else:
+        pickup_hint = (
+            "(status: pending daemon pickup)"
+            if lock.skipped
+            else (
+                f"(status: pending pickup — run `forgecruise run once --spec "
+                f"{intent.spec_id}{ctx.cli_project_flag}` or start daemon)"
+            )
+        )
+        console.print(
+            f"[cyan]Queued boundary approval intent #{intent.id}[/cyan] for "
+            f"{rich_escape(intent.spec_id)} (run {rich_escape(str(resp['run_id']))}, "
+            f"sha `{rich_escape(str(resp['head_sha'])[:12])}`) {rich_escape(pickup_hint)}."
         )
 
 

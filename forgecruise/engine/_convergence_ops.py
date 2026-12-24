@@ -20,11 +20,13 @@ from forgecruise.engine._helpers import (
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
     CheckStatus,
     CommandExecutionResult,
     FindingDelta,
     FindingDisposition,
     HandoffStage,
+    PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
     ReviewFinding,
@@ -41,6 +43,161 @@ from forgecruise.pr_report import (
     PrReportContext,
 )
 from forgecruise.review import evaluate_convergence_progress
+from forgecruise.workspace import WorkspaceError
+
+
+def evaluate_round_path_boundaries(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    round_num: int,
+    cfg: Any,
+    immutability_guard: Any,
+    boundary_spec_sha: str | None = None,
+    prev_head_sha: str | None = None,
+    target_sha: str | None = None,
+) -> tuple[bool, RunRecord, str, PathBoundaryCheck | None]:
+    """Run SpecImmutabilityGuard + PathGuard, locally committing clean waivable pauses."""
+    detailed_violation = immutability_guard.check_and_restore_detailed()
+    if detailed_violation is not None:
+        violation_msg, violation_reason = detailed_violation
+        guard_check = PathBoundaryCheck(
+            passed=False,
+            changed_files=list(run.changed_files),
+            reason=violation_msg,
+            nonwaivable_reasons=[violation_reason],
+        )
+        paused = coding_executor.trip_path_violation(
+            spec,
+            run,
+            round_num,
+            violation_msg,
+            cfg.handoff_stage,
+            boundary_check=guard_check,
+        )
+        return False, paused, head_sha, guard_check
+
+    boundary = runtime.sandbox.check_path_boundaries(
+        worktree_path,
+        base_sha,
+        eval_spec,
+        grant=run.boundary_approval,
+        spec_sha=boundary_spec_sha,
+    )
+    b_summary = (
+        f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
+        if boundary.passed
+        else boundary.reason
+    )
+    b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
+    runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
+    run = runtime.store.update_run(run.model_copy(update={"changed_files": boundary.changed_files}))
+    if boundary.passed:
+        return True, run, head_sha, boundary
+
+    if boundary.waivable and not spec.is_promotion:
+        pause_msg = (
+            f"{spec.kind.value}: {spec.title} ({spec.id})"
+            if round_num == 0
+            else (
+                f"fix: address {cfg.commit_scope} review and verification feedback "
+                f"(round {round_num})"
+            )
+        )
+        try:
+            head_sha = runtime.sandbox.commit_all(worktree_path, pause_msg)
+            boundary = runtime.sandbox.check_path_boundaries(
+                worktree_path,
+                base_sha,
+                eval_spec,
+                grant=run.boundary_approval,
+                spec_sha=boundary_spec_sha,
+            )
+            run = runtime.store.update_run(
+                run.model_copy(
+                    update={"head_sha": head_sha, "changed_files": boundary.changed_files}
+                )
+            )
+        except WorkspaceError as commit_exc:
+            merged_nw = sorted(
+                {
+                    *boundary.nonwaivable_reasons,
+                    BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+                },
+                key=lambda r: r.value,
+            )
+            boundary = PathBoundaryCheck.model_validate(
+                {
+                    **boundary.model_dump(mode="python"),
+                    "passed": False,
+                    "reason": f"{boundary.reason}; local commit failed: {commit_exc}",
+                    "nonwaivable_reasons": merged_nw,
+                }
+            )
+    elif run.head_sha is None:
+        head_sha = runtime.sandbox.get_head_sha(worktree_path)
+        run = runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
+
+    if boundary.passed:
+        return True, run, head_sha, boundary
+
+    paused = runtime.pause_path(
+        spec,
+        run,
+        boundary.reason,
+        boundary_check=boundary,
+        handoff_stage=cfg.handoff_stage,
+        spec_sha=boundary_spec_sha,
+        prev_head_sha=prev_head_sha,
+        target_sha=target_sha,
+    )
+    return False, paused, head_sha, boundary
+
+
+def commit_round_and_check_stagnation(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    round_num: int,
+    initial_round: int,
+    first_iter: bool,
+    cfg: Any,
+    seen_tree_oids: dict[str, int],
+    last_committed_tree_oid: str | None,
+) -> tuple[RunRecord | None, str, str]:
+    """Commit round changes (when configured), check tree-OID stagnation, and persist tree OID."""
+    if (round_num > initial_round) or (first_iter and cfg.commit_round0):
+        fix_msg = (
+            f"fix: address {cfg.commit_scope} review and verification feedback (round {round_num})"
+        )
+        msg = f"{spec.kind.value}: {spec.title} ({spec.id})" if round_num == 0 else fix_msg
+        head_sha = runtime.sandbox.commit_all(worktree_path, msg)
+    else:
+        head_sha = runtime.sandbox.get_head_sha(worktree_path)
+
+    paused_tree, tree_oid = check_tree_oid_stagnation(
+        runtime,
+        spec=spec,
+        run=run,
+        worktree_path=worktree_path,
+        round_num=round_num,
+        initial_round=initial_round,
+        seen_tree_oids=seen_tree_oids,
+        last_committed_tree_oid=last_committed_tree_oid,
+        handoff_stage=cfg.handoff_stage,
+    )
+    if paused_tree is not None:
+        return paused_tree, head_sha, tree_oid
+    runtime.store.record_reviewed_tree_oid(run.id, tree_oid, round_num)
+    return None, head_sha, tree_oid
 
 
 def build_promotion_member_rows(
@@ -348,6 +505,7 @@ def sync_pr_for_round(
     runtime: EngineRuntime,
     *,
     spec: SpecContract,
+    eval_spec: SpecContract | None = None,
     run: RunRecord,
     worktree_path: Path,
     base_sha: str,
@@ -357,7 +515,42 @@ def sync_pr_for_round(
     round_num: int,
     cfg: Any,
     coding_notes: CodingPrNotes | None = None,
+    boundary_spec_sha: str | None = None,
+    prev_head_sha: str | None = None,
+    target_sha: str | None = None,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
+    boundary_recheck = runtime.sandbox.check_path_boundaries(
+        worktree_path,
+        base_sha,
+        eval_spec or spec,
+        grant=run.boundary_approval,
+        spec_sha=boundary_spec_sha,
+    )
+    if not boundary_recheck.passed:
+        runtime.record_step(
+            run.id,
+            round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            boundary_recheck.reason,
+        )
+        run = runtime.store.update_run(
+            run.model_copy(update={"changed_files": boundary_recheck.changed_files})
+        )
+        return (
+            False,
+            None,
+            runtime.pause_path(
+                spec,
+                run,
+                boundary_recheck.reason,
+                boundary_check=boundary_recheck,
+                handoff_stage=cfg.handoff_stage,
+                spec_sha=boundary_spec_sha,
+                prev_head_sha=prev_head_sha,
+                target_sha=target_sha,
+            ),
+        )
     pre_ctx = build_pre_review_pr_context(
         runtime,
         spec,
@@ -528,6 +721,9 @@ def execute_verify_and_ci(
     skip_local: bool,
     cfg: Any,
     coding_notes: CodingPrNotes | None = None,
+    boundary_spec_sha: str | None = None,
+    prev_head_sha: str | None = None,
+    target_sha: str | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
     """Run local verify + head_sha-aligned remote CI check."""
@@ -537,11 +733,26 @@ def execute_verify_and_ci(
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
-        recheck = runtime.sandbox.check_path_boundaries(worktree_path, base_sha, eval_spec)
+        recheck = runtime.sandbox.check_path_boundaries(
+            worktree_path,
+            base_sha,
+            eval_spec,
+            grant=run.boundary_approval,
+            spec_sha=boundary_spec_sha,
+        )
         if not recheck.passed:
             return (
                 "paused",
-                runtime.pause_path(spec, run, recheck.reason, handoff_stage=cfg.handoff_stage),
+                runtime.pause_path(
+                    spec,
+                    run,
+                    recheck.reason,
+                    boundary_check=recheck,
+                    handoff_stage=cfg.handoff_stage,
+                    spec_sha=boundary_spec_sha,
+                    prev_head_sha=prev_head_sha,
+                    target_sha=target_sha,
+                ),
                 current_pr,
                 "",
             )
@@ -574,6 +785,7 @@ def execute_verify_and_ci(
         pr_ok, current_pr, run = sync_pr_for_round(
             runtime,
             spec=spec,
+            eval_spec=eval_spec,
             run=run,
             worktree_path=worktree_path,
             base_sha=base_sha,
@@ -583,6 +795,9 @@ def execute_verify_and_ci(
             round_num=round_num,
             cfg=cfg,
             coding_notes=coding_notes,
+            boundary_spec_sha=boundary_spec_sha,
+            prev_head_sha=prev_head_sha,
+            target_sha=target_sha,
         )
         if not pr_ok:
             if verify_step is not None:

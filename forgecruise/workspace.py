@@ -2360,6 +2360,20 @@ class GitWorktreeSandbox:
         }
         return diff_text, sorted(changed_files_set)
 
+    def collect_diff_file_statuses(
+        self, worktree_path: Path, from_sha: str, to_sha: str
+    ) -> list[ChangedFileStatus]:
+        """Return operation-aware file statuses between two commits via `--no-renames -z`."""
+        raw_records = self._collect_raw_diff_records(worktree_path, [from_sha, to_sha])
+        by_path: dict[str, FileChangeKind] = {}
+        for rec in raw_records:
+            if not rec.norm_path or rec.norm_path == ".":
+                continue
+            by_path[rec.display_path] = _status_code_to_change_kind(rec.status_code)
+        return [
+            ChangedFileStatus(path=path, change_kind=kind) for path, kind in sorted(by_path.items())
+        ]
+
     @staticmethod
     def _unescape_git_quoted(inner: str) -> str:
         escapes = {

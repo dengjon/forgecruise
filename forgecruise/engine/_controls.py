@@ -6,6 +6,7 @@ import contextlib
 import threading
 from collections.abc import Collection
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from forgecruise.config import WorkerRole
@@ -21,7 +22,11 @@ from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
-from forgecruise.engine.planner import WorkPlan, WorkPlanner
+from forgecruise.engine.planner import (
+    RESUME_AFTER_BOUNDARY_APPROVAL,
+    WorkPlan,
+    WorkPlanner,
+)
 from forgecruise.handoff import HandoffError
 from forgecruise.models import (
     CheckStatus,
@@ -94,6 +99,7 @@ def run_review_worktree(
         runner=runner,
         policy=pol,
         review_mode=review_mode,
+        boundary_check=boundary,
     )
 
 
@@ -279,9 +285,28 @@ def run_claim_spec(
     *,
     stage: RunStage = RunStage.FULL,
     plan: WorkPlan | None = None,
+    promotion: Any | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
     host_id = runtime.config.resolved_host_id()
     candidate_plan = plan if plan is not None else planner.get_cached_plan(spec.id)
+    latest = runtime.store.get_latest_run_for_spec(spec.id)
+    if (
+        candidate_plan is not None
+        and candidate_plan.action == RESUME_AFTER_BOUNDARY_APPROVAL
+        and candidate_plan.spec.id == spec.id
+        and plan_matches_latest_run(candidate_plan, latest)
+    ):
+        from forgecruise.engine._boundary_resume import claim_boundary_resume_run
+
+        return claim_boundary_resume_run(
+            runtime,
+            promotion,
+            planner,
+            claim_lock,
+            spec,
+            plan=candidate_plan,
+        )
+
     if spec.is_promotion:
         if not spec.promote_from:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
@@ -300,7 +325,6 @@ def run_claim_spec(
             else runtime.config.max_autofix_rounds
         )
 
-    latest = runtime.store.get_latest_run_for_spec(spec.id)
     valid_plan = (
         candidate_plan
         if (
@@ -354,6 +378,66 @@ def run_claim_spec(
         ),
     )
     return run, lessons
+
+
+def dispatch_claimed_spec(
+    engine: Any,
+    spec: SpecContract,
+    run: RunRecord,
+    active_lessons: list[Lesson] | None = None,
+    *,
+    stop_event: threading.Event | None = None,
+    worker_role: WorkerRole | str | None = None,
+    plan: WorkPlan | None = None,
+) -> RunRecord:
+    """Route a claimed run to boundary resume, promotion, dispatch, converge, or full execution."""
+    role = _normalize_worker_role(worker_role, engine.config.worker_role)
+    p = plan if plan is not None else engine.planner.consume_claimed_plan(run.id)
+    if p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL:
+        from forgecruise.engine._boundary_resume import resume_after_boundary_approval
+
+        return resume_after_boundary_approval(
+            engine.runtime,
+            engine.coding_executor,
+            engine.convergence,
+            engine.merge_queue,
+            engine.promotion,
+            spec=spec,
+            run=run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
+        )
+    if spec.is_promotion:
+        promo_run: RunRecord = engine.execute_promotion(
+            spec, claimed_run=run, stop_event=stop_event
+        )
+        return promo_run
+    if run.stage == RunStage.DISPATCH:
+        disp_run: RunRecord = engine.dispatch_spec(
+            spec, claimed_run=run, active_lessons=active_lessons, stop_event=stop_event
+        )
+        return disp_run
+    if run.stage == RunStage.CONVERGE:
+        resume_sha = p.resume_verified_head_sha if p and p.stage == run.stage else None
+        conv_run: RunRecord = engine.converge_spec(
+            spec,
+            handoff=p.handoff if p else None,
+            pr=p.pr if p else None,
+            worker_role=role,
+            claimed_run=run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
+            resume_verified_head_sha=resume_sha,
+        )
+        return conv_run
+    full_run: RunRecord = engine.execute_spec(
+        spec,
+        worker_role=role,
+        claimed_run=run,
+        active_lessons=active_lessons,
+        stop_event=stop_event,
+    )
+    return full_run
 
 
 def run_approve_pr(

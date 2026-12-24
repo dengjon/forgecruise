@@ -1594,16 +1594,18 @@ class ConcurrentScheduler:
                         self._fail_intent(proj, intent, str(exc))
 
         # Pass 2: Process non-DRAIN intents in FIFO order per project.
+        seen_valid_boundary_by_spec: dict[tuple[str, str], int] = {}
         for proj, pending in pending_by_project:
             for intent in pending:
                 if intent.kind == ControlIntentKind.DRAIN:
                     continue
                 try:
-                    # While draining, defer new RETRY and APPROVE_PR submissions so only
-                    # already-in-flight workers execute to completion.
+                    # While draining, defer new RETRY, APPROVE_PR, and APPROVE_BOUNDARY
+                    # submissions so only already-in-flight workers execute to completion.
                     if self._is_drain_requested() and intent.kind in {
                         ControlIntentKind.RETRY,
                         ControlIntentKind.APPROVE_PR,
+                        ControlIntentKind.APPROVE_BOUNDARY,
                     }:
                         continue
 
@@ -1779,6 +1781,100 @@ class ConcurrentScheduler:
                             self._fail_intent(proj, intent, str(exc))
                         else:
                             self._apply_intent_done(proj, intent)
+                        continue
+
+                    if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                        if in_flight_entry is not None:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id}: run is already in flight.",
+                            )
+                            continue
+                        if (
+                            spec.archived
+                            or spec.status
+                            in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id} in terminal/draft state.",
+                            )
+                            continue
+                        if spec.spec_review and not spec.spec_approved:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id}: "
+                                "upfront spec_approved is revoked/unset.",
+                            )
+                            continue
+                        if (
+                            latest is None
+                            or latest.phase != RunPhase.NEEDS_HUMAN
+                            or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                            or not latest.head_sha
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id}: "
+                                "run is not paused at path_boundary_violation.",
+                            )
+                            continue
+                        payload_run_id = payload.get("run_id") or payload.get("expected_run_id")
+                        payload_rev = payload.get("pause_revision")
+                        if payload_run_id != latest.id:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Stale run_id {payload_run_id!r}; latest run is {latest.id!r}.",
+                            )
+                            continue
+                        if (
+                            isinstance(payload_rev, bool)
+                            or not isinstance(payload_rev, int)
+                            or payload_rev != latest.pause_revision
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Stale pause_revision {payload_rev!r}; "
+                                f"current pause_revision is {latest.pause_revision}.",
+                            )
+                            continue
+                        if proj.engine.runtime.handoff_enabled():
+                            local_host = proj.engine.config.resolved_host_id()
+                            if latest.executor_host != local_host:
+                                self._fail_intent(
+                                    proj,
+                                    intent,
+                                    f"Owner-host mismatch: run {latest.id} belongs to "
+                                    f"{latest.executor_host!r}, not {local_host!r}.",
+                                )
+                                continue
+                        if not isinstance(payload.get("grant"), dict):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                "Malformed approve_boundary intent: missing grant payload.",
+                            )
+                            continue
+                        b_key = (proj.project_id, spec.id)
+                        if b_key in seen_valid_boundary_by_spec:
+                            first_id = seen_valid_boundary_by_spec[b_key]
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Duplicate pending approve_boundary intent superseded by "
+                                f"earlier intent #{first_id}.",
+                            )
+                            continue
+                        seen_valid_boundary_by_spec[b_key] = intent.id
+                        # Valid APPROVE_BOUNDARY intent stays PENDING for unified atomic pickup
+                        # via WorkPlanner -> _dispatch_round_robin -> claim_boundary_resume().
                         continue
 
                     if intent.kind == ControlIntentKind.APPROVE_PR:
@@ -2106,6 +2202,11 @@ class ConcurrentScheduler:
                             break
                         if candidate.id in in_flight_spec_ids:
                             continue
+                        cached_plan = proj.engine.planner.get_cached_plan(candidate.id)
+                        is_boundary_resume = (
+                            cached_plan is not None
+                            and cached_plan.action == "resume_after_boundary_approval"
+                        )
                         claim_stage = proj.engine._resolve_claim_stage(
                             candidate,
                             effective_role=effective_role,
@@ -2113,7 +2214,11 @@ class ConcurrentScheduler:
                         )
                         claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
                         if claim_result is None:
+                            if is_boundary_resume:
+                                self._intents_failed += 1
                             continue
+                        if is_boundary_resume:
+                            self._intents_applied += 1
                         run_record, active_lessons = claim_result
                         spec_abort = threading.Event()
                         worker_stop = self._make_worker_stop_event(spec_abort)
