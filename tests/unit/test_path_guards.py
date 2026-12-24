@@ -34,6 +34,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import WorkspaceSandbox
 from forgecruise.repos import SETUP_OK_MARKER, RepoManager
+from forgecruise.solo_store import LocalAncestorChecker
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
@@ -1168,3 +1169,582 @@ def test_repo_manager_hardening_redaction_env_creds_lock_and_setup_marker(
     assert setup_pid_file.is_file()
     spid = int(setup_pid_file.read_text(encoding="utf-8").strip())
     _assert_pid_terminated(spid)
+
+
+def test_local_branch_sha_and_is_local_ancestor_prefer_local_refs(temp_repo: Path) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    assert isinstance(sandbox, WorkspaceSandbox)
+    assert isinstance(sandbox, LocalAncestorChecker)
+
+    initial_sha = _git_no_hooks(temp_repo, "rev-parse", "refs/heads/main")
+    # Pin origin/main at the older commit while local main moves ahead.
+    _git_no_hooks(temp_repo, "update-ref", "refs/remotes/origin/main", initial_sha)
+
+    (temp_repo / "app" / "local_ahead.py").write_text("LOCAL = 1\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", "app/local_ahead.py")
+    _git_no_hooks(temp_repo, "commit", "-m", "feat: local commit ahead of origin")
+    local_head_sha = _git_no_hooks(temp_repo, "rev-parse", "refs/heads/main")
+    assert local_head_sha != initial_sha
+
+    # Existing L1-L4 resolve_branch_sha still prefers origin/main (unchanged default).
+    assert sandbox.resolve_branch_sha("main") == initial_sha
+    assert sandbox.is_ancestor(local_head_sha, "main") is False
+
+    # New local-first primitives strictly inspect refs/heads/<branch>.
+    assert sandbox.resolve_local_branch_sha("main") == local_head_sha
+    assert sandbox.is_local_ancestor(initial_sha, "main") is True
+    assert sandbox.is_local_ancestor(local_head_sha, "main") is True
+
+    # Remote-only branch (no refs/heads/<branch>) MUST NOT be resolved or treated as local.
+    _git_no_hooks(temp_repo, "update-ref", "refs/remotes/origin/remote-only", local_head_sha)
+    with pytest.raises(WorkspaceError, match="remote-only"):
+        sandbox.resolve_local_branch_sha("remote-only")
+    assert sandbox.is_local_ancestor(local_head_sha, "remote-only") is False
+    assert sandbox.is_local_ancestor("deadbeef" * 5, "main") is False
+
+
+def test_create_new_worktree_safe_cleanup_and_delete_local_branch(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(temp_repo)
+    wt_root = tmp_path / "solo-worktrees"
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=wt_root,
+    )
+    base_sha = sandbox.resolve_local_branch_sha("main")
+
+    # 1. create_new_worktree creates strictly with -b and fails closed on existing branch/dir
+    wt = sandbox.create_new_worktree("SOLO-001", "fc/solo-001", base_sha)
+    assert wt == wt_root / "SOLO-001"
+    assert wt.is_dir()
+    assert sandbox.get_head_sha(wt) == base_sha
+
+    # Existing branch refused (no -B overwrite)
+    with pytest.raises(WorkspaceError, match="existing local branch"):
+        sandbox.create_new_worktree("SOLO-002", "fc/solo-001", base_sha)
+    assert not (wt_root / "SOLO-002").exists()
+
+    # Existing directory refused (no wipe/overwrite)
+    preexisting_dir = wt_root / "SOLO-003"
+    preexisting_dir.mkdir(parents=True)
+    sentinel = preexisting_dir / "keep.txt"
+    sentinel.write_text("DO_NOT_DELETE\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="existing worktree path"):
+        sandbox.create_new_worktree("SOLO-003", "fc/solo-003", base_sha)
+    assert sentinel.read_text(encoding="utf-8") == "DO_NOT_DELETE\n"
+
+    # Traversal task_id refused
+    with pytest.raises(WorkspaceError, match="Invalid task_id"):
+        sandbox.create_new_worktree("../escape", "fc/solo-escape", base_sha)
+
+    # 2. safe_cleanup_worktree MUST NEVER call shutil.rmtree and enforces all safety checks
+    def _forbid_rmtree(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("safe_cleanup_worktree must never fall back to shutil.rmtree")
+
+    monkeypatch.setattr("forgecruise.workspace.shutil.rmtree", _forbid_rmtree)
+
+    # Out-of-root directory refused
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    with pytest.raises(WorkspaceError, match="not a direct child"):
+        sandbox.safe_cleanup_worktree(
+            outside_dir,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+    assert outside_dir.is_dir()
+
+    # Grandchild directory refused (must be direct child)
+    grandchild = preexisting_dir / "nested"
+    grandchild.mkdir()
+    with pytest.raises(WorkspaceError, match="not a direct child"):
+        sandbox.safe_cleanup_worktree(
+            grandchild,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+
+    # Unregistered direct child refused without deleting files
+    with pytest.raises(WorkspaceError, match="unregistered worktree"):
+        sandbox.safe_cleanup_worktree(
+            preexisting_dir,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+    assert sentinel.is_file()
+
+    # Symlinked worktree path refused
+    sym_wt = wt_root / "SOLO-SYM"
+    sym_wt.symlink_to(wt)
+    with pytest.raises(WorkspaceError, match="symlinked"):
+        sandbox.safe_cleanup_worktree(
+            sym_wt,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+    sym_wt.unlink()
+
+    # Wrong branch refused
+    with pytest.raises(WorkspaceError, match="expected branch"):
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=wt_root,
+            expected_branch="fc/wrong-branch",
+            expected_head_sha=base_sha,
+        )
+
+    # Dirty worktree refused when allow_dirty=False
+    dirty_file = wt / "app" / "uncommitted.py"
+    dirty_file.write_text("DIRTY = 1\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="dirty worktree"):
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+    assert wt.is_dir()
+
+    # New commit refused when HEAD != expected_head_sha
+    new_head = sandbox.commit_all(wt, "feat: new commit on solo-001")
+    with pytest.raises(WorkspaceError, match="does not match expected"):
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=wt_root,
+            expected_branch="fc/solo-001",
+            expected_head_sha=base_sha,
+        )
+    assert wt.is_dir()
+
+    # Clean matching worktree removed cleanly via git worktree remove + prune
+    sandbox.safe_cleanup_worktree(
+        wt,
+        expected_root=wt_root,
+        expected_branch="fc/solo-001",
+        expected_head_sha=new_head,
+    )
+    assert not wt.exists()
+
+    # 3. delete_local_branch: -d refuses unmerged branch, -D deletes unmerged branch
+    with pytest.raises(WorkspaceError):
+        sandbox.delete_local_branch("fc/solo-001", force=False)
+    assert sandbox.resolve_local_branch_sha("fc/solo-001") == new_head
+
+    sandbox.delete_local_branch("fc/solo-001", force=True)
+    with pytest.raises(WorkspaceError):
+        sandbox.resolve_local_branch_sha("fc/solo-001")
+
+    # allow_dirty=True removes a dirty registered worktree on matching branch (still no rmtree)
+    wt_dirty = sandbox.create_new_worktree("SOLO-004", "fc/solo-004", base_sha)
+    (wt_dirty / "untracked_dirty.txt").write_text("dirty\n", encoding="utf-8")
+    sandbox.safe_cleanup_worktree(
+        wt_dirty,
+        expected_root=wt_root,
+        expected_branch="fc/solo-004",
+        expected_head_sha=base_sha,
+        allow_dirty=True,
+    )
+    assert not wt_dirty.exists()
+
+    # Merged branch deletes cleanly with force=False (-d)
+    sandbox.delete_local_branch("fc/solo-004", force=False)
+    with pytest.raises(WorkspaceError):
+        sandbox.resolve_local_branch_sha("fc/solo-004")
+
+
+def test_diff_name_status_patch_between_and_clean_untracked_artifacts(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=tmp_path / "solo-wt",
+    )
+    (temp_repo / "app" / "old.py").write_text("OLD = 1\n", encoding="utf-8")
+    (temp_repo / "app" / "rename_src.py").write_text("MOVED = 'same content'\n", encoding="utf-8")
+    (temp_repo / ".gitignore").write_text(".pytest_cache/\n*.pyc\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", ".")
+    _git_no_hooks(temp_repo, "commit", "-m", "chore: seed files for diff/patch tests")
+    base_sha = sandbox.resolve_local_branch_sha("main")
+
+    wt = sandbox.create_new_worktree("SOLO-010", "fc/solo-010", base_sha)
+    try:
+        (wt / "app" / "old.py").write_text("OLD = 2\n", encoding="utf-8")
+        _git_no_hooks(wt, "mv", "app/rename_src.py", "app/rename_dst.py")
+        (wt / "app" / "设计 é.py").write_text("UTF8 = True\n", encoding="utf-8")
+        (wt / "app" / "blob.bin").write_bytes(b"\x00\x01\x02\xfe\xff")
+        head_sha = sandbox.commit_all(wt, "feat: add utf8, binary, edit, and move")
+
+        # 1. get_diff_name_status: --no-renames -z + quotePath=false
+        status_entries = sandbox.get_diff_name_status(wt, base_sha, head_sha)
+        assert ("A", "app/blob.bin") in status_entries
+        assert ("M", "app/old.py") in status_entries
+        assert ("A", "app/rename_dst.py") in status_entries
+        assert ("D", "app/rename_src.py") in status_entries
+        assert ("A", "app/设计 é.py") in status_entries
+        assert all(code != "R" for code, _ in status_entries)
+
+        # 2. get_patch_between: deterministic --binary --full-index and --stat
+        patch = sandbox.get_patch_between(wt, base_sha, head_sha)
+        assert "GIT binary patch" in patch
+        assert "OLD = 2" in patch
+        assert "index " in patch
+        # Full 40-char blob hashes in --full-index header
+        index_lines = [line for line in patch.splitlines() if line.startswith("index ")]
+        assert index_lines
+        for line in index_lines:
+            hashes = line.split()[1].split("..")
+            assert len(hashes) == 2 and len(hashes[0]) == 40 and len(hashes[1]) == 40
+
+        stat_out = sandbox.get_patch_between(wt, base_sha, head_sha, stat=True)
+        assert "app/old.py" in stat_out
+        assert "app/blob.bin" in stat_out
+        assert "GIT binary patch" not in stat_out
+
+        # 3. clean_untracked_worktree_artifacts cleans untracked + ignored without touching tracked
+        hook_marker = tmp_path / "clean_hook_ran"
+        hooks_dir = temp_repo / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        post_checkout = hooks_dir / "post-checkout"
+        post_checkout.write_text(f"#!/bin/sh\ntouch {hook_marker}\nexit 1\n", encoding="utf-8")
+        post_checkout.chmod(post_checkout.stat().st_mode | stat.S_IEXEC)
+
+        (wt / "verify_output.tmp").write_text("artifact\n", encoding="utf-8")
+        (wt / ".pytest_cache").mkdir()
+        (wt / ".pytest_cache" / "v").write_text("cache\n", encoding="utf-8")
+        (wt / "app" / "junk.pyc").write_bytes(b"\x00pyc")
+
+        sandbox.clean_untracked_worktree_artifacts(wt)
+        assert not (wt / "verify_output.tmp").exists()
+        assert not (wt / ".pytest_cache").exists()
+        assert not (wt / "app" / "junk.pyc").exists()
+        assert (wt / "app" / "old.py").read_text(encoding="utf-8") == "OLD = 2\n"
+        assert not hook_marker.exists()
+
+        # Refuses primary checkout and unregistered directory
+        with pytest.raises(WorkspaceError, match="primary checkout"):
+            sandbox.clean_untracked_worktree_artifacts(temp_repo)
+        unreg = tmp_path / "not-a-wt"
+        unreg.mkdir()
+        with pytest.raises(WorkspaceError, match="unregistered"):
+            sandbox.clean_untracked_worktree_artifacts(unreg)
+    finally:
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=tmp_path / "solo-wt",
+            expected_branch="fc/solo-010",
+            expected_head_sha=sandbox.get_head_sha(wt),
+        )
+
+
+def test_local_ff_landing_preconditions_and_execute_local_ff_merge(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    cfg = load_config(temp_repo)
+    repo_locks = GitRepoLocks()
+    wt_root = tmp_path / "solo-ff-wt"
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=wt_root,
+        repo_locks=repo_locks,
+    )
+    (temp_repo / ".gitignore").write_text("*.ign\n", encoding="utf-8")
+    _git_no_hooks(temp_repo, "add", ".gitignore")
+    _git_no_hooks(temp_repo, "commit", "-m", "chore: add gitignore")
+    base_sha = sandbox.resolve_local_branch_sha("main")
+
+    # Install a hostile post-merge hook to prove execute_local_ff_merge disables hooks
+    hook_marker = tmp_path / "post_merge_hook_ran"
+    hooks_dir = temp_repo / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    post_merge = hooks_dir / "post-merge"
+    post_merge.write_text(f"#!/bin/sh\ntouch {hook_marker}\nexit 1\n", encoding="utf-8")
+    post_merge.chmod(post_merge.stat().st_mode | stat.S_IEXEC)
+
+    branch_name = "fc/solo-ff-001"
+    wt = sandbox.create_new_worktree("SOLO-020", branch_name, base_sha)
+    try:
+        (wt / "app" / "landed.py").write_text("LANDED = True\n", encoding="utf-8")
+        (wt / "app" / "tracked.ign").write_text("FROM_BRANCH\n", encoding="utf-8")
+        _git_no_hooks(wt, "add", "-f", "app/tracked.ign")
+        head_sha = sandbox.commit_all(wt, "feat: candidate commit for ff-only landing")
+
+        # 1. Clean baseline passes preconditions
+        ok, reason = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha=base_sha,
+            branch_name=branch_name,
+            expected_head_sha=head_sha,
+        )
+        assert ok is True, reason
+        assert reason == ""
+
+        # 2. Untracked file collision rejected (precheck & execute)
+        colliding_untracked = temp_repo / "app" / "landed.py"
+        colliding_untracked.write_text("LOCAL_UNTRACKED\n", encoding="utf-8")
+        ok_u, reason_u = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha=base_sha,
+            branch_name=branch_name,
+            expected_head_sha=head_sha,
+        )
+        assert ok_u is False
+        assert "collision" in reason_u.lower()
+        assert "app/landed.py" in reason_u
+        with pytest.raises(WorkspaceError, match="collision"):
+            sandbox.execute_local_ff_merge(
+                base_branch="main",
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+            )
+        assert colliding_untracked.read_text(encoding="utf-8") == "LOCAL_UNTRACKED\n"
+        colliding_untracked.unlink()
+
+        # 3. Ignored file collision rejected (precheck & execute --no-overwrite-ignore)
+        colliding_ignored = temp_repo / "app" / "tracked.ign"
+        colliding_ignored.write_text("LOCAL_IGNORED_SECRET\n", encoding="utf-8")
+        ok_i, reason_i = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha=base_sha,
+            branch_name=branch_name,
+            expected_head_sha=head_sha,
+        )
+        assert ok_i is False
+        assert "collision" in reason_i.lower()
+        assert "app/tracked.ign" in reason_i
+        with pytest.raises(WorkspaceError, match="collision"):
+            sandbox.execute_local_ff_merge(
+                base_branch="main",
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+            )
+        assert colliding_ignored.read_text(encoding="utf-8") == "LOCAL_IGNORED_SECRET\n"
+        colliding_ignored.unlink()
+
+        # 4. In-progress Git operation markers rejected
+        git_dir = temp_repo / ".git"
+        markers = (
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+            "rebase-merge",
+        )
+        for marker in markers:
+            marker_path = git_dir / marker
+            if marker == "rebase-merge":
+                marker_path.mkdir()
+            else:
+                marker_path.write_text(f"{base_sha}\n", encoding="utf-8")
+            try:
+                ok_op, reason_op = sandbox.check_local_ff_landing_preconditions(
+                    base_branch="main",
+                    expected_base_sha=base_sha,
+                    branch_name=branch_name,
+                    expected_head_sha=head_sha,
+                )
+                assert ok_op is False
+                assert marker in reason_op
+            finally:
+                if marker == "rebase-merge":
+                    marker_path.rmdir()
+                else:
+                    marker_path.unlink()
+
+        # 5. Dirty index / working tree rejected
+        tracked_file = temp_repo / ".gitignore"
+        orig_gi = tracked_file.read_text(encoding="utf-8")
+        tracked_file.write_text(orig_gi + "*.tmp\n", encoding="utf-8")
+        try:
+            ok_dirty, reason_dirty = sandbox.check_local_ff_landing_preconditions(
+                base_branch="main",
+                expected_base_sha=base_sha,
+                branch_name=branch_name,
+                expected_head_sha=head_sha,
+            )
+            assert ok_dirty is False
+            assert "uncommitted" in reason_dirty.lower()
+        finally:
+            tracked_file.write_text(orig_gi, encoding="utf-8")
+
+        # 6. Detached HEAD and wrong symbolic branch rejected
+        _git_no_hooks(temp_repo, "checkout", "--detach", base_sha)
+        try:
+            ok_det, reason_det = sandbox.check_local_ff_landing_preconditions(
+                base_branch="main",
+                expected_base_sha=base_sha,
+                branch_name=branch_name,
+                expected_head_sha=head_sha,
+            )
+            assert ok_det is False
+            assert "detached" in reason_det.lower()
+        finally:
+            _git_no_hooks(temp_repo, "checkout", "main")
+
+        # 7. Candidate branch SHA mismatch rejected
+        ok_cand, reason_cand = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha=base_sha,
+            branch_name=branch_name,
+            expected_head_sha=base_sha,
+        )
+        assert ok_cand is False
+        assert "mismatch" in reason_cand.lower()
+
+        # 8. Base drift rejected (zero-drift guarantee)
+        ok_drift, reason_drift = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha="0" * 40,
+            branch_name=branch_name,
+            expected_head_sha=head_sha,
+        )
+        assert ok_drift is False
+        assert "drifted" in reason_drift.lower()
+
+        # 9. Clean ff-only landing acquires merge_branch lock, preserves unrelated files, no hooks
+        unrelated_untracked = temp_repo / "unrelated_note.txt"
+        unrelated_ignored = temp_repo / "unrelated_local.ign"
+        unrelated_untracked.write_text("KEEP_ME\n", encoding="utf-8")
+        unrelated_ignored.write_text("KEEP_IGN\n", encoding="utf-8")
+
+        orig_run_git = sandbox._run_git
+        merge_lock_held = False
+
+        def _spy_run_git(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal merge_lock_held
+            if args and args[0] == "merge":
+                branch_lock = repo_locks._get_branch_lock("main")
+                probe: list[bool] = []
+
+                def _check_branch_lock() -> None:
+                    acq = branch_lock.acquire(blocking=False)
+                    if acq:
+                        branch_lock.release()
+                    probe.append(not acq)
+
+                t = threading.Thread(target=_check_branch_lock)
+                t.start()
+                t.join(timeout=3.0)
+                merge_lock_held = probe == [True]
+            return orig_run_git(args, **kwargs)
+
+        sandbox._run_git = _spy_run_git  # type: ignore[method-assign]
+        try:
+            landed_sha = sandbox.execute_local_ff_merge(
+                base_branch="main",
+                expected_base_sha=base_sha,
+                expected_head_sha=head_sha,
+            )
+        finally:
+            sandbox._run_git = orig_run_git  # type: ignore[method-assign]
+        assert merge_lock_held is True
+        assert landed_sha == head_sha
+        assert sandbox.resolve_local_branch_sha("main") == head_sha
+        assert (temp_repo / "app" / "landed.py").read_text(encoding="utf-8") == "LANDED = True\n"
+        assert unrelated_untracked.read_text(encoding="utf-8") == "KEEP_ME\n"
+        assert unrelated_ignored.read_text(encoding="utf-8") == "KEEP_IGN\n"
+        assert not hook_marker.exists()
+
+        # Re-checking after landing fails due to base drift
+        ok_after, reason_after = sandbox.check_local_ff_landing_preconditions(
+            base_branch="main",
+            expected_base_sha=base_sha,
+            branch_name=branch_name,
+            expected_head_sha=head_sha,
+        )
+        assert ok_after is False
+        assert "drifted" in reason_after.lower()
+    finally:
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=wt_root,
+            expected_branch=branch_name,
+            expected_head_sha=sandbox.get_head_sha(wt),
+        )
+        sandbox.delete_local_branch(branch_name, force=False)
+
+
+def test_run_verify_isolated_cache_dir_and_zero_host_toolchain_leak(
+    temp_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_cargo = tmp_path / "host-cargo"
+    host_go = tmp_path / "host-gopath"
+    host_rustup = tmp_path / "host-rustup"
+    monkeypatch.setenv("CARGO_HOME", str(host_cargo))
+    monkeypatch.setenv("GOPATH", str(host_go))
+    monkeypatch.setenv("RUSTUP_HOME", str(host_rustup))
+
+    cfg = load_config(temp_repo)
+    wt_root = tmp_path / "solo-verify-wt"
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=wt_root,
+    )
+    base_sha = sandbox.resolve_local_branch_sha("main")
+    wt = sandbox.create_new_worktree("SOLO-030", "fc/solo-030", base_sha)
+    try:
+        # 1. Default cache_dir=None preserves L1 behavior and never leaks host toolchain env
+        res_default = sandbox.run_verify(
+            wt,
+            'python3 -c "import os, json; keys = ('
+            "'CARGO_HOME', 'GOPATH', 'RUSTUP_HOME', 'XDG_CACHE_HOME', 'PIP_CACHE_DIR'"
+            '); print(json.dumps({k: os.environ.get(k) for k in keys}))"',
+        )
+        assert res_default.succeeded is True, res_default.combined_output
+        import json
+
+        env_default = json.loads(res_default.stdout)
+        assert env_default["CARGO_HOME"] is None
+        assert env_default["GOPATH"] is None
+        assert env_default["RUSTUP_HOME"] is None
+        assert env_default["PIP_CACHE_DIR"] is None
+        assert env_default["XDG_CACHE_HOME"] is not None
+
+        # 2. Explicit cache_dir isolates all 5 cache vars strictly inside cache_dir and is writable
+        cache_dir = tmp_path / "solo-cache" / "SOLO-030"
+        res_cached = sandbox.run_verify(
+            wt,
+            'python3 -c "import os, json, pathlib; '
+            "keys = ('XDG_CACHE_HOME', 'PIP_CACHE_DIR', 'GOCACHE', 'GOMODCACHE', 'CARGO_HOME'); "
+            "out = {k: os.environ.get(k) for k in (*keys, 'GOPATH', 'RUSTUP_HOME')}; "
+            "[pathlib.Path(out[k]).joinpath('probe.txt').write_text('ok') for k in keys]; "
+            'print(json.dumps(out))"',
+            cache_dir=cache_dir,
+        )
+        assert res_cached.succeeded is True, res_cached.combined_output
+        env_cached = json.loads(res_cached.stdout)
+        resolved_cache = cache_dir.resolve()
+        for key in ("XDG_CACHE_HOME", "PIP_CACHE_DIR", "GOCACHE", "GOMODCACHE", "CARGO_HOME"):
+            val = env_cached[key]
+            assert val is not None
+            val_path = Path(val).resolve()
+            assert val_path.is_relative_to(resolved_cache)
+            assert (val_path / "probe.txt").read_text(encoding="utf-8") == "ok"
+        assert env_cached["CARGO_HOME"] != str(host_cargo)
+        assert env_cached["GOPATH"] is None
+        assert env_cached["RUSTUP_HOME"] is None
+
+        # 3. Symlinked cache_dir is refused fail-closed
+        sym_cache = tmp_path / "symlink-cache"
+        sym_cache.symlink_to(cache_dir)
+        with pytest.raises(WorkspaceError, match="symlinked cache_dir"):
+            sandbox.run_verify(wt, "true", cache_dir=sym_cache)
+    finally:
+        sandbox.safe_cleanup_worktree(
+            wt,
+            expected_root=wt_root,
+            expected_branch="fc/solo-030",
+            expected_head_sha=base_sha,
+        )
+        sandbox.delete_local_branch("fc/solo-030", force=False)
