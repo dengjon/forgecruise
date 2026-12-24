@@ -7,6 +7,12 @@ import threading
 
 from forgecruise.config import WorkerRole
 from forgecruise.engine._coding import SpecImmutabilityGuard
+from forgecruise.engine._conflict_resolve import (
+    is_conflict_auto_resolve_eligible,
+    probe_pinned_conflict,
+    resolve_merge_conflict,
+)
+from forgecruise.engine._convergence_ops import poll_pr_for_head_sha
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine._lifecycle import init_converge_run
@@ -162,11 +168,36 @@ def run_converge_stage(
     if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
         return merge_queue.record_external_merge(spec, run, existing_pr)
 
+    if (
+        existing_pr is not None
+        and existing_pr.state == PullRequestState.OPEN
+        and existing_pr.head_sha
+        and existing_pr.head_sha != head_sha
+    ):
+        polled, _failed = poll_pr_for_head_sha(
+            runtime,
+            spec=spec,
+            run=run,
+            current_pr=existing_pr,
+            expected_head_sha=head_sha,
+            attempts=3,
+            sleep_sec=0.25,
+        )
+        if polled is not None:
+            existing_pr = polled
+            if existing_pr.state == PullRequestState.MERGED:
+                return merge_queue.record_external_merge(spec, run, existing_pr)
+
+    pr_head_synced = existing_pr is not None and (
+        not existing_pr.head_sha or existing_pr.head_sha == head_sha
+    )
     verified = (
         resume_verified_head_sha is not None
         and head_sha == resume_verified_head_sha
         and existing_pr is not None
         and existing_pr.state == PullRequestState.OPEN
+        and existing_pr.mergeable
+        and pr_head_synced
         and runtime.resolve_live_pr_head_sha(branch, existing_pr) == resume_verified_head_sha
     )
     skip_review = bool(spec.is_promotion and not spec.integration_review)
@@ -182,6 +213,71 @@ def run_converge_stage(
         verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    force_push = True
+    sync_after_local = False
+    conflict_reentry = False
+    initial_prev_head: str | None = None
+    initial_pr = existing_pr
+
+    if (
+        existing_pr is not None
+        and existing_pr.state == PullRequestState.OPEN
+        and pr_head_synced
+        and not existing_pr.mergeable
+    ):
+        if not is_conflict_auto_resolve_eligible(runtime.config, spec):
+            msg = f"PR #{existing_pr.number} has a Git merge conflict with {spec.target_branch}."
+            return runtime.pause_cb(spec, run, msg, handoff_stage=HandoffStage.CONVERGE)
+        probe = probe_pinned_conflict(
+            runtime,
+            target_branch=spec.target_branch,
+            head_sha=head_sha,
+            fetch=False,
+        )
+        if probe.status != "conflict":
+            detail = (
+                "local merge-tree probe returned clean (preserving host mergeability gate)"
+                if probe.status == "clean"
+                else f"local merge-tree probe error: {probe.error}"
+            )
+            msg = (
+                f"PR #{existing_pr.number} reported unmergeable with {spec.target_branch}, "
+                f"but {detail}; pausing without invoking conflict resolver."
+            )
+            return runtime.pause_cb(spec, run, msg, handoff_stage=HandoffStage.CONVERGE)
+
+        was_reviewed = bool(
+            (resume_verified_head_sha is not None and resume_verified_head_sha == head_sha)
+            or (resolved_handoff is not None and resolved_handoff.reviewed_head_sha == head_sha)
+        )
+        c_res = resolve_merge_conflict(
+            runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run,
+            worktree_path=wt,
+            target_sha=probe.target_sha,
+            head_sha=head_sha,
+            round_num=0,
+            active_lessons=lessons,
+            immutability_guard=guard,
+            coding_runner=runtime.converge_runner,
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            stop_event=stop_event,
+        )
+        if not c_res.resolved:
+            return c_res.run
+        run = c_res.run
+        base_sha = c_res.base_sha
+        head_sha = c_res.head_sha
+        verified = False
+        force_push = False
+        sync_after_local = True
+        conflict_reentry = True
+        initial_prev_head = c_res.previous_head_sha if was_reviewed else None
+        initial_pr = None
+
     conv_cfg = ConvergenceConfig(
         stage="converge",
         handoff_stage=HandoffStage.CONVERGE,
@@ -190,7 +286,9 @@ def run_converge_stage(
         coding_runner=runtime.converge_runner,
         review_runner=runtime.converge_review_runner,
         sync_pr=True,
+        sync_pr_after_local_checks=sync_after_local,
         check_remote_ci=True,
+        force_push=force_push,
         commit_round0=False,
         skip_review=skip_review,
         skip_initial_local_checks=verified,
@@ -204,7 +302,9 @@ def run_converge_stage(
         cfg=conv_cfg,
         active_lessons=lessons,
         immutability_guard=guard,
-        initial_pr=existing_pr,
+        initial_pr=initial_pr,
+        initial_prev_head_sha=initial_prev_head,
+        conflict_reentry_full_and_delta=conflict_reentry,
         stop_event=stop_event,
     )
     if not out.passed:

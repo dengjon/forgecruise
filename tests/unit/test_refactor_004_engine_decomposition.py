@@ -1687,3 +1687,128 @@ def test_build_host_wires_repo_locks_for_gitlab_and_bitbucket_delegates(
     assert isinstance(bb_host, BitbucketAdapter)
     assert bb_host.repo_locks is locks
     assert bb_host.delegate.repo_locks is locks
+
+
+def test_dispatch_conflict_stays_paused_without_auto_resolve_even_when_enabled(
+    tmp_path: Path, git_repo_factory: Any
+) -> None:
+    """`dispatch`-only mode never invokes conflict resolution or publishes READY_FOR_CONVERGE."""
+    bare = tmp_path / "bare-disp-conf.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    repo = git_repo_factory(tmp_path / "repo-disp-conf")
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-u", "origin", "main")
+    cfg = _init_fc_repo(
+        repo,
+        handoff_mode=HandoffMode.GIT_STATE,
+        worker_role=WorkerRole.DISPATCH,
+        auto_resolve_conflicts=True,
+        max_conflict_resolve_rounds=2,
+    )
+    channel = GitStateChannel(repo, single_repo=True)
+    runner = MockRunner(
+        {"FIX-001": MockScenario(initial_files={"app/shared.py": "VAL = 'ours'\n"})}
+    )
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+
+        class _ConflictHost(LocalGitAdapter):
+            def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+                pr = super().ensure_pull_request(**kwargs)
+                return pr.model_copy(update={"mergeable": False})
+
+        host = _ConflictHost(repo, store)
+        engine, spec_store, _, _ = _make_engine(
+            repo, store, cfg=cfg, runner=runner, host=host, handoff_channel=channel
+        )
+        spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="dispatch-no-autoresolve",
+            title="Dispatch pauses on conflict without auto-resolve",
+            target_branch="main",
+            allowed_paths=["app/shared.py"],
+        )
+        spec_store.mark_ready(spec.id)
+
+        runs = engine.tick(spec_id=spec.id, worker_role=WorkerRole.DISPATCH)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.NEEDS_HUMAN
+        assert runs[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        # Only round 0 initial coding ran; zero conflict-resolution runner calls
+        assert len(runner.coding_calls) == 1
+        env = channel.get_envelope(None, spec.id, pull_first=False)
+        assert env is not None and env.state == HandoffState.NEEDS_HUMAN
+
+
+def test_stale_head_pr_waits_boundedly_without_misusing_old_mergeable(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Lagging host `pr.head_sha != run.head_sha` waits boundedly without false conflict pause."""
+    _create_branch(temp_repo, "feat/stale-head")
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "default_verify_cmd": "pytest -q"}
+    )
+    poll_count = 0
+
+    class _StaleHeadHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(**kwargs)
+            # Simulate host API lagging behind newly pushed head_sha with stale mergeable=False
+            return pr.model_copy(
+                update={
+                    "head_sha": "1" * 40,
+                    "mergeable": False,
+                    "approved": True,
+                    "checks_status": CheckStatus.FAILED,
+                }
+            )
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            nonlocal poll_count
+            poll_count += 1
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            return pr.model_copy(
+                update={
+                    "head_sha": "1" * 40,
+                    "mergeable": False,
+                    "approved": True,
+                    "checks_status": CheckStatus.FAILED,
+                }
+            )
+
+    runner = MockRunner({"FIX-001": MockScenario(initial_files={"app/stale.py": "STALE = True\n"})})
+    host = _StaleHeadHost(temp_repo, runtime_store)
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, runner=runner, host=host
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="stale-head-wait",
+        title="Wait boundedly on lagging PR head_sha",
+        target_branch="feat/stale-head",
+        allowed_paths=["app/stale.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    # Must wait at Gate #4 for head_sha to catch up — NEVER trip Gate #3 conflict or invoke LLM!
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert "head_sha" in run.status_reason.lower()
+    assert run.pr_approved is False
+    assert len(runner.coding_calls) == 1
+    assert poll_count >= 1
+    # Verify step stayed PASSED and never recorded verified_runs for an unsynced PR
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(verify_steps) == 1 and verify_steps[0].status == StepStatus.PASSED
+    assert not runtime_store.verification_matches(
+        run.id, engine.runtime.verification_fingerprint(spec, run.head_sha, "converge")
+    )

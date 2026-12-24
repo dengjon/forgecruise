@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from forgecruise.models import (
     CodingRequest,
@@ -19,6 +19,15 @@ from forgecruise.models import (
     ReviewResult,
     SpecContract,
 )
+
+if TYPE_CHECKING:
+    from forgecruise.workspace import (
+        ActiveConflictMerge,
+        ConflictCommitResult,
+        ConflictMergeStartResult,
+        ConflictStageResult,
+        MergeTreeProbeResult,
+    )
 
 
 @runtime_checkable
@@ -56,6 +65,42 @@ class WorkspaceSandbox(Protocol):
         self, source_branch: str, target_branch: str
     ) -> tuple[bool, list[str], int]:
         """Return `(mergeable, conflict_files, commits_ahead)` for `target..source`."""
+
+    def probe_merge_tree(
+        self,
+        target_sha: str,
+        head_sha: str,
+        *,
+        cwd: Path | None = None,
+    ) -> MergeTreeProbeResult:
+        """Run hook-disabled NUL `git merge-tree` classifying `clean|conflict|error`."""
+
+    def begin_conflict_merge(
+        self,
+        worktree_path: Path,
+        target_sha: str,
+        expected_head_sha: str,
+    ) -> ConflictMergeStartResult:
+        """Start `git merge --no-commit --no-ff <T>` in a clean worktree and classify conflicts."""
+
+    def validate_and_stage_conflict_resolution(
+        self,
+        active_merge: ActiveConflictMerge,
+        spec: SpecContract,
+    ) -> ConflictStageResult:
+        """Validate runner conflict edits, stage ONLY conflict paths, and check `T -> W`."""
+
+    def commit_conflict_merge(
+        self,
+        active_merge: ActiveConflictMerge,
+        *,
+        expected_tree_oid: str,
+        message: str,
+    ) -> ConflictCommitResult:
+        """Commit 2-parent merge commit and verify `tree == W` and `parents == [H, T]`."""
+
+    def abort_conflict_merge(self, active_merge: ActiveConflictMerge) -> bool:
+        """Abort ONLY our own in-progress conflict merge matching `(H, T)`."""
 
     def is_ancestor(self, ancestor_sha: str, target_branch: str) -> bool:
         """Return True if `ancestor_sha` is an ancestor of `target_branch`."""

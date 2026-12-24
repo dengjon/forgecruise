@@ -1376,3 +1376,576 @@ def test_github_host_auth_path_unaffected_by_verify_env_hardening() -> None:
     assert host_env["HTTPS_PROXY"] == "http://127.0.0.1:10808"
     assert host_env["GCM_INTERACTIVE"] == "never"
     assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY" not in host_env
+
+
+def _git_cmd(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _seed_conflict_branches(
+    repo: Path,
+    *,
+    branch_name: str,
+    base_files: dict[str, bytes | str],
+    ours_files: dict[str, bytes | str] | None = None,
+    theirs_files: dict[str, bytes | str] | None = None,
+    extra_base_cmd: Any = None,
+    extra_ours_cmd: Any = None,
+    extra_theirs_cmd: Any = None,
+) -> tuple[str, str]:
+    """Create diverging `main` (T) and `branch_name` (H) commits; return `(T, H)`."""
+    _git_cmd(repo, "checkout", "main")
+    for rel, data in base_files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            p.write_bytes(data)
+        else:
+            p.write_text(data, encoding="utf-8")
+    if extra_base_cmd is not None:
+        extra_base_cmd(repo)
+    _git_cmd(repo, "add", "-A")
+    _git_cmd(repo, "commit", "-m", "chore: seed base")
+
+    _git_cmd(repo, "checkout", "-b", branch_name)
+    for rel, data in (ours_files or {}).items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            p.write_bytes(data)
+        else:
+            p.write_text(data, encoding="utf-8")
+    if extra_ours_cmd is not None:
+        extra_ours_cmd(repo)
+    if ours_files:
+        _git_cmd(repo, "add", "-A")
+    _git_cmd(repo, "commit", "-m", "feat: ours change")
+    head_sha = _git_cmd(repo, "rev-parse", "HEAD")
+
+    _git_cmd(repo, "checkout", "main")
+    for rel, data in (theirs_files or {}).items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            p.write_bytes(data)
+        else:
+            p.write_text(data, encoding="utf-8")
+    if extra_theirs_cmd is not None:
+        extra_theirs_cmd(repo)
+    if theirs_files:
+        _git_cmd(repo, "add", "-A")
+    _git_cmd(repo, "commit", "-m", "feat: theirs change")
+    target_sha = _git_cmd(repo, "rev-parse", "HEAD")
+    return target_sha, head_sha
+
+
+def test_probe_merge_tree_nul_hook_disabled_clean_conflict_and_error(
+    temp_repo: Path,
+) -> None:
+    """`probe_merge_tree` disables hooks, handles NUL paths with spaces, classifies 0/1/error."""
+    hook_marker = temp_repo / ".forgecruise" / "hook_fired.txt"
+    hooks_dir = temp_repo / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("pre-commit", "pre-merge-commit", "post-merge"):
+        hp = hooks_dir / name
+        hp.write_text(f"#!/bin/sh\necho fired > {hook_marker}\nexit 1\n", encoding="utf-8")
+        hp.chmod(0o755)
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    # Clean probe
+    t_clean, h_clean = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/clean-probe",
+        base_files={"app/base.py": "BASE = 1\n"},
+        ours_files={"app/ours only.py": "OURS = 1\n"},
+        theirs_files={"app/theirs only.py": "THEIRS = 1\n"},
+    )
+    res_clean = sandbox.probe_merge_tree(t_clean, h_clean)
+    assert res_clean.status == "clean"
+    assert res_clean.conflict_files == ()
+    assert res_clean.tree_oid is not None
+
+    # Conflict probe with spaces in filename via NUL-delimited -z output
+    t_conf, h_conf = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/conflict-probe",
+        base_files={"app/space file.py": "X = 0\n"},
+        ours_files={"app/space file.py": "X = 1\n"},
+        theirs_files={"app/space file.py": "X = 2\n"},
+    )
+    res_conf = sandbox.probe_merge_tree(t_conf, h_conf)
+    assert res_conf.status == "conflict"
+    assert res_conf.conflict_files == ("app/space file.py",)
+
+    # Error probe on missing commit SHA
+    res_err = sandbox.probe_merge_tree("deadbeef" * 5, h_conf)
+    assert res_err.status == "error"
+    assert res_err.error
+    assert not hook_marker.exists()
+
+
+@pytest.mark.parametrize(
+    "reject_case",
+    [
+        "binary_nul",
+        "symlink",
+        "submodule",
+        "delete_modify",
+        "rename_single",
+        "rename_both",
+        "mode_change",
+        "gitattributes_binary",
+        "gitattributes_lfs",
+    ],
+)
+def test_begin_conflict_merge_rejects_non_3stage_text_conflicts(
+    temp_repo: Path, tmp_path: Path, reject_case: str
+) -> None:
+    """Strict 3-stage same-path text-only check rejects and aborts all unsafe conflict kinds."""
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    branch = f"fc/reject-{reject_case}"
+
+    if reject_case == "binary_nul":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/blob.dat": b"a\x00b\n"},
+            ours_files={"app/blob.dat": b"a\x00ours\n"},
+            theirs_files={"app/blob.dat": b"a\x00theirs\n"},
+        )
+    elif reject_case == "symlink":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/target_a.txt": "a\n", "app/target_b.txt": "b\n"},
+            extra_base_cmd=lambda r: os.symlink("target_a.txt", r / "app" / "link.txt"),
+            extra_ours_cmd=lambda r: (
+                (r / "app" / "link.txt").unlink(),
+                os.symlink("target_b.txt", r / "app" / "link.txt"),
+                _git_cmd(r, "add", "app/link.txt"),
+            ),
+            extra_theirs_cmd=lambda r: (
+                (r / "app" / "link.txt").unlink(),
+                os.symlink("other.txt", r / "app" / "link.txt"),
+                _git_cmd(r, "add", "app/link.txt"),
+            ),
+        )
+    elif reject_case == "submodule":
+        sub = tmp_path / "subrepo"
+        sub.mkdir()
+        _git_cmd(sub, "init", "-b", "main")
+        _git_cmd(sub, "config", "user.name", "t")
+        _git_cmd(sub, "config", "user.email", "t@t")
+        (sub / "f.txt").write_text("v0\n", encoding="utf-8")
+        _git_cmd(sub, "add", "f.txt")
+        _git_cmd(sub, "commit", "-m", "s0")
+        s0 = _git_cmd(sub, "rev-parse", "HEAD")
+        (sub / "f.txt").write_text("v1\n", encoding="utf-8")
+        _git_cmd(sub, "add", "f.txt")
+        _git_cmd(sub, "commit", "-m", "s1")
+        s1 = _git_cmd(sub, "rev-parse", "HEAD")
+        (sub / "f.txt").write_text("v2\n", encoding="utf-8")
+        _git_cmd(sub, "add", "f.txt")
+        _git_cmd(sub, "commit", "-m", "s2")
+        s2 = _git_cmd(sub, "rev-parse", "HEAD")
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/readme.txt": "hi\n"},
+            extra_base_cmd=lambda r: _git_cmd(
+                r, "update-index", "--add", "--cacheinfo", f"160000,{s0},app/sub"
+            ),
+            extra_ours_cmd=lambda r: _git_cmd(
+                r, "update-index", "--add", "--cacheinfo", f"160000,{s1},app/sub"
+            ),
+            extra_theirs_cmd=lambda r: _git_cmd(
+                r, "update-index", "--add", "--cacheinfo", f"160000,{s2},app/sub"
+            ),
+        )
+    elif reject_case == "delete_modify":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/delmod.py": "V = 1\n"},
+            ours_files={"app/delmod.py": "V = 2\n"},
+            extra_theirs_cmd=lambda r: _git_cmd(r, "rm", "app/delmod.py"),
+        )
+    elif reject_case == "rename_single":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/old_name.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n"},
+            ours_files={"app/old_name.py": "A = 1\nB = 2\nC = 30\nD = 4\nE = 5\n"},
+            extra_theirs_cmd=lambda r: (
+                _git_cmd(r, "mv", "app/old_name.py", "app/new_name.py"),
+                (r / "app" / "new_name.py").write_text(
+                    "A = 1\nB = 2\nC = 99\nD = 4\nE = 5\n", encoding="utf-8"
+                ),
+                _git_cmd(r, "add", "app/new_name.py"),
+            ),
+        )
+    elif reject_case == "rename_both":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/orig.py": "A = 1\nB = 2\nC = 3\nD = 4\nE = 5\n"},
+            extra_ours_cmd=lambda r: (
+                _git_cmd(r, "mv", "app/orig.py", "app/renamed.py"),
+                (r / "app" / "renamed.py").write_text(
+                    "A = 1\nB = 2\nC = 10\nD = 4\nE = 5\n", encoding="utf-8"
+                ),
+                _git_cmd(r, "add", "app/renamed.py"),
+            ),
+            extra_theirs_cmd=lambda r: (
+                _git_cmd(r, "mv", "app/orig.py", "app/renamed.py"),
+                (r / "app" / "renamed.py").write_text(
+                    "A = 1\nB = 2\nC = 20\nD = 4\nE = 5\n", encoding="utf-8"
+                ),
+                _git_cmd(r, "add", "app/renamed.py"),
+            ),
+        )
+    elif reject_case == "mode_change":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={"app/script.sh": "#!/bin/sh\necho base\n"},
+            ours_files={"app/script.sh": "#!/bin/sh\necho ours\n"},
+            theirs_files={"app/script.sh": "#!/bin/sh\necho theirs\n"},
+            extra_ours_cmd=lambda r: (r / "app" / "script.sh").chmod(0o755),
+        )
+    elif reject_case == "gitattributes_binary":
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/attr.txt binary\n", "app/attr.txt": "base\n"},
+            ours_files={"app/attr.txt": "ours\n"},
+            theirs_files={"app/attr.txt": "theirs\n"},
+        )
+    else:  # gitattributes_lfs
+        t_sha, h_sha = _seed_conflict_branches(
+            temp_repo,
+            branch_name=branch,
+            base_files={".gitattributes": "app/lfs.txt filter=lfs\n", "app/lfs.txt": "base\n"},
+            ours_files={"app/lfs.txt": "ours\n"},
+            theirs_files={"app/lfs.txt": "theirs\n"},
+        )
+
+    wt, _base = sandbox.checkout_existing_branch(f"FIX-{reject_case.upper()}", branch, "main")
+    try:
+        start = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start.status == "rejected", f"Expected rejected for {reject_case}, got {start}"
+        assert start.active_merge is None
+        # Merge must have been cleanly aborted leaving zero MERGE_HEAD / dirty state
+        assert _git_cmd(wt, "status", "--porcelain") == ""
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_conflict_controller_staging_t_to_w_boundary_markers_and_post_commit(
+    temp_repo: Path,
+) -> None:
+    """Verify empty allowed_paths, controller staging, T->W check, markers, and [H,T]/W check."""
+    fixture_header = (
+        'DOC_EXAMPLE = """\n'
+        "<<<<<<< HEAD\n"
+        "pre-existing fixture ours\n"
+        "=======\n"
+        "pre-existing fixture theirs\n"
+        ">>>>>>> branch\n"
+        '"""\n\n'
+    )
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/FIX-058-markers",
+        base_files={
+            ".gitattributes": "app/custom.txt conflict-marker-size=10\n",
+            "app/mod.py": fixture_header + "VALUE = 0\n\nFOOTER = True\n",
+            "app/custom.txt": "top\nmid_base\nbottom\n",
+            "app/untouched.py": "KEEP = 1\n",
+        },
+        ours_files={
+            "app/mod.py": fixture_header + "VALUE = 1\n\nFOOTER = True\n",
+            "app/custom.txt": "top\nmid_ours\nbottom\n",
+        },
+        theirs_files={
+            "app/mod.py": fixture_header + "VALUE = 2\n\nFOOTER = True\n",
+            "app/custom.txt": "top\nmid_theirs\nbottom\n",
+            "app/target_only.py": "TARGET = True\n",
+        },
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    wt, _base = sandbox.checkout_existing_branch("FIX-058", "fc/FIX-058-markers", "main")
+    spec = SpecContract(
+        id="FIX-058",
+        slug="markers",
+        title="Conflict markers and boundaries",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/mod.py", "app/custom.txt"],
+    )
+    try:
+        start = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start.status == "conflict" and start.active_merge is not None
+        active = start.active_merge
+        assert active.conflict_paths == ("app/custom.txt", "app/mod.py")
+
+        # 1. Empty allowed_paths explicitly rejects auto-resolution
+        empty_spec = spec.model_copy(update={"allowed_paths": []})
+        res_empty = sandbox.validate_and_stage_conflict_resolution(active, empty_spec)
+        assert res_empty.ok is False
+        assert "empty" in res_empty.reason.lower()
+
+        # 2. Remaining diff3 `|||||||` or custom 10-char marker in resolved block is rejected
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "||||||| base\nVALUE = 3\n\nFOOTER = True\n",
+            encoding="utf-8",
+        )
+        (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
+        res_diff3 = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert res_diff3.ok is False
+        assert "conflict marker" in res_diff3.reason.lower()
+
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
+        )
+        (wt / "app" / "custom.txt").write_text(
+            "top\n<<<<<<<<<< HEAD\nmid_merged\nbottom\n", encoding="utf-8"
+        )
+        res_custom = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert res_custom.ok is False
+        assert "conflict marker" in res_custom.reason.lower()
+
+        # 3. Editing non-conflict region or non-conflict file or creating untracked file is rejected
+        (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "VALUE = 3\n\nFOOTER = False\n", encoding="utf-8"
+        )
+        res_nonconf = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert res_nonconf.ok is False
+        assert "non-conflict region" in res_nonconf.reason.lower()
+
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
+        )
+        (wt / "app" / "extra_untracked.py").write_text("X = 1\n", encoding="utf-8")
+        res_untracked = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert res_untracked.ok is False
+        assert "untracked" in res_untracked.reason.lower()
+        (wt / "app" / "extra_untracked.py").unlink()
+
+        # 4. Out-of-scope T -> W path routes to path_boundary_violation
+        narrow_spec = spec.model_copy(update={"allowed_paths": ["app/mod.py"]})
+        res_oob = sandbox.validate_and_stage_conflict_resolution(active, narrow_spec)
+        assert res_oob.ok is False
+        assert res_oob.path_boundary_violation is True
+        assert res_oob.boundary_check is not None
+        assert "app/custom.txt" in res_oob.boundary_check.outside_allowed
+
+        # Re-open fresh conflict merge and resolve cleanly (preserving pre-existing fixture!)
+        sandbox.abort_conflict_merge(active)
+        start2 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start2.status == "conflict" and start2.active_merge is not None
+        active2 = start2.active_merge
+        (wt / "app" / "mod.py").write_text(
+            fixture_header + "VALUE = 3\n\nFOOTER = True\n", encoding="utf-8"
+        )
+        (wt / "app" / "custom.txt").write_text("top\nmid_merged\nbottom\n", encoding="utf-8")
+        res_ok = sandbox.validate_and_stage_conflict_resolution(active2, spec)
+        assert res_ok.ok is True
+        assert res_ok.tree_oid is not None
+        assert res_ok.boundary_check is not None
+        assert res_ok.boundary_check.changed_files == ["app/custom.txt", "app/mod.py"]
+
+        # 5. Commit 2-parent merge commit and verify tree == W and parents == (H, T)
+        commit_res = sandbox.commit_conflict_merge(
+            active2,
+            expected_tree_oid=res_ok.tree_oid,
+            message="merge: resolve conflicts for FIX-058",
+        )
+        assert commit_res.ok is True
+        assert commit_res.tree_oid == res_ok.tree_oid
+        assert commit_res.parents == (h_sha, t_sha)
+        assert commit_res.head_sha is not None
+        # Pre-existing fixture preserved verbatim
+        assert "pre-existing fixture ours" in (wt / "app" / "mod.py").read_text(encoding="utf-8")
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_post_commit_invariant_failure_isolates_candidate_without_updating_branch(
+    temp_repo: Path,
+) -> None:
+    """Mismatch on post-commit `tree == W` / `parents == [H, T]` isolates candidate safely."""
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/FIX-058-isolate",
+        base_files={"app/iso.py": "V = 0\n"},
+        ours_files={"app/iso.py": "V = 1\n"},
+        theirs_files={"app/iso.py": "V = 2\n"},
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    wt, _base = sandbox.checkout_existing_branch("FIX-059", "fc/FIX-058-isolate", "main")
+    spec = SpecContract(
+        id="FIX-059",
+        slug="isolate",
+        title="Isolate bad post-commit candidate",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/iso.py"],
+    )
+    try:
+        start = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start.status == "conflict" and start.active_merge is not None
+        active = start.active_merge
+        (wt / "app" / "iso.py").write_text("V = 3\n", encoding="utf-8")
+        stage = sandbox.validate_and_stage_conflict_resolution(active, spec)
+        assert stage.ok is True and stage.tree_oid is not None
+
+        # Simulate unexpected post-commit tree mismatch by returning a mismatched tree OID
+        orig_get_tree = sandbox.get_tree_oid
+        sandbox.get_tree_oid = lambda _wt, _ref="HEAD": "0" * 40  # type: ignore[method-assign]
+        try:
+            commit_res = sandbox.commit_conflict_merge(
+                active, expected_tree_oid=stage.tree_oid, message="merge: bad tree check"
+            )
+        finally:
+            sandbox.get_tree_oid = orig_get_tree  # type: ignore[method-assign]
+
+        assert commit_res.ok is False
+        assert commit_res.post_commit_invariant_failed is True
+        assert commit_res.isolated_candidate_sha is not None
+        # Branch ref was restored back to original H so bad candidate cannot be pushed
+        assert _git_cmd(temp_repo, "rev-parse", "refs/heads/fc/FIX-058-isolate") == h_sha
+        # Worktree is detached at the isolated candidate for forensic inspection
+        assert _git_cmd(wt, "rev-parse", "HEAD") == commit_res.isolated_candidate_sha
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_conflict_resolve_runs_spec_immutability_guard_on_exception_and_cancel(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`SpecImmutabilityGuard` restores tampered `spec.md` on both runner error and cancel."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.engine.workflow import WorkflowEngine
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.models import HandoffStage, NeedsHumanGate
+    from forgecruise.runners.mock import MockRunner
+
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/FIX-001-guard-cancel",
+        base_files={"app/g.py": "G = 0\n"},
+        ours_files={"app/g.py": "G = 1\n"},
+        theirs_files={"app/g.py": "G = 2\n"},
+    )
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="guard-cancel",
+        title="Guard check on cancel and exception",
+        target_branch="main",
+        allowed_paths=["app/g.py"],
+    )
+    spec_store.mark_ready(spec.id)
+    spec_path = spec_store.resolve_spec_path(spec)
+    original_bytes = spec_path.read_bytes()
+
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+    wt, _base = sandbox.checkout_existing_branch(spec.id, "fc/FIX-001-guard-cancel", "main")
+    try:
+        # 1. Tamper + pre-set stop_event (cancellation path)
+        guard = SpecImmutabilityGuard(spec_store, spec)
+        spec_path.write_text(
+            original_bytes.decode("utf-8").replace("Guard check", "TAMPERED"), encoding="utf-8"
+        )
+        run1 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-guard-cancel",
+                target_branch="main",
+                head_sha=h_sha,
+            )
+        )
+        stop_ev = threading.Event()
+        stop_ev.set()
+        res_cancel = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run1,
+            worktree_path=wt,
+            target_sha=t_sha,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=MockRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+            stop_event=stop_ev,
+        )
+        assert res_cancel.resolved is False
+        assert res_cancel.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert spec_path.read_bytes() == original_bytes
+
+        # 2. Tamper + runner raises exception
+        class _TamperCrashRunner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Any], **_kw: Any
+            ) -> CodingResult:
+                spec_path.write_text("tampered\n", encoding="utf-8")
+                raise RuntimeError("runner crashed after tampering")
+
+        run2 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-guard-cancel",
+                target_branch="main",
+                head_sha=h_sha,
+            )
+        )
+        res_exc = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run2,
+            worktree_path=wt,
+            target_sha=t_sha,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_TamperCrashRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res_exc.resolved is False
+        assert res_exc.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert spec_path.read_bytes() == original_bytes
+        assert _git_cmd(wt, "status", "--porcelain") == ""
+    finally:
+        sandbox.cleanup_worktree(wt)

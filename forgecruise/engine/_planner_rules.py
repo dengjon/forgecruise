@@ -6,6 +6,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
+from forgecruise.engine._conflict_resolve import (
+    is_conflict_auto_resolve_eligible,
+    is_promotion_spec,
+    probe_pinned_conflict,
+    replay_conflict_attempts,
+)
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
@@ -171,13 +177,17 @@ def has_verified_open_pr_for_resume(
     if (
         pr is None
         or pr.state != PullRequestState.OPEN
-        or not pr.mergeable
         or validate_pr_branch_identity(spec, latest.branch_name, pr)
     ):
         return None
     live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
     if not live_sha or live_sha != latest.head_sha:
         return None
+    pr_head_synced = not pr.head_sha or pr.head_sha == live_sha
+    if not pr.mergeable:
+        if not pr_head_synced or not is_conflict_auto_resolve_eligible(runtime.config, spec):
+            return None
+        return pr, live_sha, False
     round_steps = [
         s for s in runtime.store.list_steps(latest.id) if s.round_num == latest.autofix_round
     ]
@@ -392,6 +402,9 @@ def plan_awaiting_or_paused_phase1(
                 live_sha,
                 allow_resumable_needs_human=True,
             )
+        head_sha_lagging = bool(pr.head_sha and latest.head_sha and pr.head_sha != latest.head_sha)
+        if head_sha_lagging:
+            return True, None
         if pr.state == PullRequestState.OPEN and runtime.is_pr_ready_to_merge(
             spec.target_branch, pr
         ):
@@ -399,6 +412,36 @@ def plan_awaiting_or_paused_phase1(
             return True, make_plan(
                 spec, "complete_merge", RunStage.CONVERGE, msg, pr, latest, envelope, pr.head_sha
             )
+        if (
+            pr.state == PullRequestState.OPEN
+            and not pr.mergeable
+            and not is_promotion_spec(spec)
+            and is_conflict_auto_resolve_eligible(runtime.config, spec)
+            and latest.head_sha
+        ):
+            prior_attempts = replay_conflict_attempts(
+                runtime, spec_id=spec.id, branch_name=latest.branch_name
+            )
+            if len(prior_attempts) < runtime.config.max_conflict_resolve_rounds:
+                probe = probe_pinned_conflict(
+                    runtime, target_branch=spec.target_branch, head_sha=latest.head_sha
+                )
+                if probe.status == "conflict":
+                    msg = (
+                        f"PR #{pr.number} has a verified merge conflict with "
+                        f"{spec.target_branch!r}; routing to workspace-backed Converge."
+                    )
+                    return True, make_plan(
+                        spec,
+                        "converge",
+                        RunStage.CONVERGE,
+                        msg,
+                        pr,
+                        latest,
+                        envelope,
+                        latest.head_sha,
+                        allow_resumable_needs_human=True,
+                    )
         return True, None
 
     if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:

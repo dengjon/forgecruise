@@ -2010,3 +2010,496 @@ def test_post_convergence_pr_body_reports_zero_blocking_after_autofix_resolves_r
     assert validate_pr_body(final_body).ok is True, validate_pr_body(final_body).errors
     assert "**Independent Review:** Passed (2 round(s), 1 auto-fix round(s))" in final_body
     assert "**Findings summary:** 0 blocking, 0 non-blocking" in final_body
+
+
+def test_conflict_attempts_durable_across_crash_retry_round_cap_and_stagnation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Durable conflict attempts survive crash+retry, enforcing round cap and stagnation."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import (
+        CONFLICT_ATTEMPT_EVENT,
+        replay_conflict_attempts,
+        resolve_merge_conflict,
+    )
+    from forgecruise.models import HandoffStage, RunStage
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/durable-conf")
+    _git(temp_repo, "checkout", "feat/durable-conf")
+    (temp_repo / "app" / "dur.py").write_text("D = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/dur.py")
+    _git(temp_repo, "commit", "-m", "seed dur")
+    _git(temp_repo, "checkout", "-b", "fc/FIX-001-durable")
+    (temp_repo / "app" / "dur.py").write_text("D = 1\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/dur.py")
+    _git(temp_repo, "commit", "-m", "ours dur")
+    h_sha = _git(temp_repo, "rev-parse", "HEAD")
+    _git(temp_repo, "checkout", "feat/durable-conf")
+    (temp_repo / "app" / "dur.py").write_text("D = 2\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/dur.py")
+    _git(temp_repo, "commit", "-m", "theirs dur 1")
+    t1 = _git(temp_repo, "rev-parse", "HEAD")
+    _git(temp_repo, "checkout", "main")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="durable",
+        title="Durable conflict attempt accounting",
+        target_branch="feat/durable-conf",
+        allowed_paths=["app/dur.py"],
+    )
+    spec_store.mark_ready(spec.id)
+    guard = SpecImmutabilityGuard(spec_store, spec)
+    wt, _base = sandbox.checkout_existing_branch(spec.id, "fc/FIX-001-durable", "feat/durable-conf")
+
+    llm_calls = 0
+
+    class _CrashingRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            nonlocal llm_calls
+            llm_calls += 1
+            raise RuntimeError("simulated mid-LLM process crash")
+
+    try:
+        # Attempt 1: crashes during LLM -> attempt event STILL durably persisted!
+        run1 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-durable",
+                target_branch="feat/durable-conf",
+                head_sha=h_sha,
+            )
+        )
+        res1 = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run1,
+            worktree_path=wt,
+            target_sha=t1,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_CrashingRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res1.resolved is False
+        assert llm_calls == 1
+        assert (
+            len(
+                replay_conflict_attempts(
+                    engine.runtime, spec_id=spec.id, branch_name="fc/FIX-001-durable"
+                )
+            )
+            == 1
+        )
+
+        # Retry spec (new run-002): SAME (t1, ["app/dur.py"]) with zero tree progress -> stagnation!
+        engine.retry_spec(spec.id)
+        wt, _base = sandbox.checkout_existing_branch(
+            spec.id, "fc/FIX-001-durable", "feat/durable-conf"
+        )
+        run2 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-durable",
+                target_branch="feat/durable-conf",
+                head_sha=h_sha,
+            )
+        )
+        res_stag = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run2,
+            worktree_path=wt,
+            target_sha=t1,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_CrashingRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res_stag.resolved is False
+        assert "stagnation" in res_stag.reason.lower()
+        assert llm_calls == 1  # Stagnation blocked LLM call!
+
+        # Target advances to t2 -> Attempt 2 consumes remaining budget (2/2), crashes
+        _git(temp_repo, "checkout", "feat/durable-conf")
+        (temp_repo / "app" / "dur.py").write_text("D = 22\n", encoding="utf-8")
+        _git(temp_repo, "add", "app/dur.py")
+        _git(temp_repo, "commit", "-m", "theirs dur 2")
+        t2 = _git(temp_repo, "rev-parse", "HEAD")
+        _git(temp_repo, "checkout", "main")
+
+        run3 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-durable",
+                target_branch="feat/durable-conf",
+                head_sha=h_sha,
+            )
+        )
+        res2 = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run3,
+            worktree_path=wt,
+            target_sha=t2,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_CrashingRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res2.resolved is False
+        assert llm_calls == 2
+
+        # Target advances to t3 -> Round cap (2/2) blocks LLM even after retry!
+        _git(temp_repo, "checkout", "feat/durable-conf")
+        (temp_repo / "app" / "dur.py").write_text("D = 33\n", encoding="utf-8")
+        _git(temp_repo, "add", "app/dur.py")
+        _git(temp_repo, "commit", "-m", "theirs dur 3")
+        t3 = _git(temp_repo, "rev-parse", "HEAD")
+        _git(temp_repo, "checkout", "main")
+
+        run4 = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-durable",
+                target_branch="feat/durable-conf",
+                head_sha=h_sha,
+            )
+        )
+        res_cap = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run4,
+            worktree_path=wt,
+            target_sha=t3,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=guard,
+            coding_runner=_CrashingRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert res_cap.resolved is False
+        assert "budget exhausted" in res_cap.reason.lower()
+        assert llm_calls == 2
+        attempt_events = runtime_store.list_events_by_types([CONFLICT_ATTEMPT_EVENT])
+        assert len(attempt_events) == 2
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_verify_step_stays_passed_on_conflict_and_never_fetches_ci_logs_or_spends_autofix(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """`verify` step stays PASSED when exit=0 & CI passed even if `pr.mergeable == False`."""
+    _create_branch(temp_repo, "feat/verify-sep")
+
+    ci_log_calls = 0
+
+    class _ConflictAfterVerifyHost(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            # Simulate target advancing after PR sync: checks=PASSED, mergeable=False
+            return pr.model_copy(update={"checks_status": CheckStatus.PASSED, "mergeable": False})
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            nonlocal ci_log_calls
+            ci_log_calls += 1
+            return super().get_failed_checks_log(
+                pr_number=pr_number, head_sha=head_sha, max_bytes=max_bytes
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": False,
+            "max_autofix_rounds": 2,
+            "default_verify_cmd": "pytest -q",
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _ConflictAfterVerifyHost(temp_repo, runtime_store)
+    runner = MockRunner({"FIX-001": MockScenario(initial_files={"app/vsep.py": "V = 1\n"})})
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="verify-sep",
+        title="Verify step stays passed on merge conflict",
+        target_branch="feat/verify-sep",
+        allowed_paths=["app/vsep.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.autofix_round == 0
+    assert ci_log_calls == 0
+    assert len(runner.coding_calls) == 1
+
+    detail = runtime_store.get_run_detail(run.id)
+    assert detail is not None
+    verify_steps = [s for s in detail.steps if s.kind == StepKind.VERIFY]
+    assert len(verify_steps) == 1
+    assert verify_steps[0].status == StepStatus.PASSED
+    assert "verification failed" not in verify_steps[0].summary.lower()
+    assert any(
+        ev.event_type == "run.merge_conflict_detected"
+        for ev in runtime_store.list_events(limit=100)
+    )
+
+
+def test_post_commit_failure_never_pushes_and_merge_queue_excludes_already_merged(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Post-commit mismatch isolates without pushing; MergeQueue checks merged before probe."""
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    # Part 1: Post-commit invariant failure isolates candidate without pushing to host
+    _create_branch(temp_repo, "feat/post-iso")
+    _git(temp_repo, "checkout", "feat/post-iso")
+    (temp_repo / "app" / "pi.py").write_text("PI = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/pi.py")
+    _git(temp_repo, "commit", "-m", "seed pi")
+    _git(temp_repo, "checkout", "main")
+
+    push_heads: list[str] = []
+
+    class _PushRecorderHost(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            if kwargs.get("refresh_number") is None:
+                push_heads.append(str(kwargs["head_sha"]))
+            return super().ensure_pull_request(**kwargs)
+
+    class _BadTreeAfterMergeSandbox(GitWorktreeSandbox):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self._drifted = False
+
+        def resolve_branch_sha(self, branch: str) -> str:
+            if branch == "feat/post-iso" and not self._drifted:
+                chk = subprocess.run(
+                    ["/usr/bin/git", "rev-parse", "--verify", "refs/heads/fc/FIX-001-post-iso"],
+                    cwd=temp_repo,
+                    capture_output=True,
+                    check=False,
+                )
+                if chk.returncode == 0:
+                    self._drifted = True
+                    _git(temp_repo, "checkout", "feat/post-iso")
+                    (temp_repo / "app" / "pi.py").write_text("PI = 2\n", encoding="utf-8")
+                    _git(temp_repo, "add", "app/pi.py")
+                    _git(temp_repo, "commit", "-m", "drift pi")
+                    _git(temp_repo, "checkout", "main")
+            return super().resolve_branch_sha(branch)
+
+        def commit_conflict_merge(self, active_merge, *, expected_tree_oid: str, message: str):  # type: ignore[no-untyped-def]
+            orig = self.get_tree_oid
+            self.get_tree_oid = lambda _wt, _ref="HEAD": "f" * 40  # type: ignore[method-assign]
+            try:
+                return super().commit_conflict_merge(
+                    active_merge, expected_tree_oid=expected_tree_oid, message=message
+                )
+            finally:
+                self.get_tree_oid = orig  # type: ignore[method-assign]
+
+    class _ResolvePiRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                (request.worktree_path / "app" / "pi.py").write_text("PI = 3\n", encoding="utf-8")
+                return CodingResult(summary="resolved pi", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox1 = _BadTreeAfterMergeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host1 = _PushRecorderHost(temp_repo, runtime_store)
+    engine1 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox1,
+        runner=_ResolvePiRunner({"FIX-001": MockScenario(initial_files={"app/pi.py": "PI = 1\n"})}),
+        host=host1,
+    )
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="post-iso",
+        title="Isolate post-commit mismatch without pushing",
+        target_branch="feat/post-iso",
+        allowed_paths=["app/pi.py"],
+    )
+    spec_store.mark_ready(s1.id)
+
+    runs1 = engine1.tick(spec_id=s1.id)
+    assert len(runs1) == 1
+    assert runs1[0].phase == RunPhase.NEEDS_HUMAN
+    assert "post-commit invariant failed" in runs1[0].status_reason.lower()
+    # Only the initial round-0 PR push occurred; bad candidate was NEVER pushed!
+    assert len(push_heads) == 1
+
+    # Part 2: MergeQueue detects already-merged PR inside branch lock BEFORE re-probing drift!
+    _create_branch(temp_repo, "feat/ext-merged")
+    _git(temp_repo, "checkout", "feat/ext-merged")
+    (temp_repo / "app" / "em.py").write_text("EM = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/em.py")
+    _git(temp_repo, "commit", "-m", "seed em")
+    _git(temp_repo, "checkout", "-b", "fc/FIX-002-ext-merged")
+    (temp_repo / "app" / "em.py").write_text("EM = 1\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/em.py")
+    _git(temp_repo, "commit", "-m", "spec em")
+    em_head = _git(temp_repo, "rev-parse", "HEAD")
+    _git(temp_repo, "checkout", "feat/ext-merged")
+    (temp_repo / "app" / "em.py").write_text("EM = 2\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/em.py")
+    _git(temp_repo, "commit", "-m", "external merge conflict commit")
+    merge_tip = _git(temp_repo, "rev-parse", "HEAD")
+    _git(temp_repo, "checkout", "main")
+
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="ext-merged",
+        title="Exclude already-merged PR before drift probe",
+        target_branch="feat/ext-merged",
+        allowed_paths=["app/em.py"],
+    )
+    spec_store.mark_ready(s2.id)
+
+    class _RaceMergedHost(LocalGitAdapter):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            self.get_calls = 0
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            self.get_calls += 1
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is None:
+                return None
+            # 1st call (pre-lock) sees OPEN; 2nd call (inside branch lock) sees MERGED!
+            if self.get_calls >= 2:
+                return pr.model_copy(
+                    update={"state": PullRequestState.MERGED, "merge_sha": merge_tip}
+                )
+            return pr.model_copy(update={"mergeable": True})
+
+    from forgecruise.models import PullRequestState
+
+    host2 = _RaceMergedHost(temp_repo, runtime_store)
+    pr2 = host2.ensure_pull_request(
+        spec=s2,
+        branch_name="fc/FIX-002-ext-merged",
+        target_branch="feat/ext-merged",
+        head_sha=em_head,
+        body="pr",
+    )
+    sandbox2 = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    engine2 = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox2,
+        runner=MockRunner(),
+        host=host2,
+    )
+    run_em = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=s2.id,
+            phase=RunPhase.VERIFYING,
+            branch_name="fc/FIX-002-ext-merged",
+            target_branch="feat/ext-merged",
+            head_sha=em_head,
+            pr_number=pr2.number,
+            pr_url=pr2.url,
+        )
+    )
+    land_out = engine2.merge_queue.land(
+        s2, run_em, pr2, allow_drift_autofix=True, verify_cmd="pytest -q"
+    )
+    assert land_out.merged is True
+    assert land_out.drift_conflict is None
+    assert land_out.run.phase == RunPhase.MERGED
+    assert land_out.run.merge_sha == merge_tip

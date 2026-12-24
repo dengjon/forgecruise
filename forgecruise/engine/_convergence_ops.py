@@ -9,6 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from forgecruise.engine._conflict_resolve import (
+    ConflictResolutionOutcome,
+    check_run_lease_valid,
+    is_conflict_auto_resolve_eligible,
+    probe_pinned_conflict,
+    resolve_merge_conflict,
+)
 from forgecruise.engine._helpers import (
     _excerpt,
     _format_local_verify_failure,
@@ -395,11 +402,16 @@ def finalize_passed_convergence(
     )
     if adv_status == "paused":
         return False, run
-    fp = runtime.verification_fingerprint(
-        spec, outcome.head_sha, cfg.stage, council_plan=council_plan
+    pr_info = outcome.pr
+    pr_head_synced = not cfg.check_remote_ci or (
+        pr_info is not None and (not pr_info.head_sha or pr_info.head_sha == outcome.head_sha)
     )
-    runtime.store.record_verification(run.id, fp)
-    refresh_pr_body_after_convergence(runtime, spec, outcome, changed_files, cfg, coding_notes)
+    if pr_head_synced:
+        fp = runtime.verification_fingerprint(
+            spec, outcome.head_sha, cfg.stage, council_plan=council_plan
+        )
+        runtime.store.record_verification(run.id, fp)
+        refresh_pr_body_after_convergence(runtime, spec, outcome, changed_files, cfg, coding_notes)
     return True, run
 
 
@@ -416,6 +428,7 @@ def sync_pr_for_round(
     round_num: int,
     cfg: Any,
     coding_notes: CodingPrNotes | None = None,
+    pause_on_conflict: bool = True,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
     pre_ctx = build_pre_review_pr_context(
         runtime,
@@ -469,11 +482,28 @@ def sync_pr_for_round(
         )
 
     runtime.safe_attach_worktree_reference(worktree_path, url=pr.url)
+    # Bounded wait when host PR head_sha lags behind freshly pushed commit.
+    if pr.head_sha and pr.head_sha != head_sha:
+        polled, _failed = poll_pr_for_head_sha(
+            runtime,
+            spec=spec,
+            run=run,
+            current_pr=pr,
+            expected_head_sha=head_sha,
+            attempts=cfg.ci_poll_attempts,
+            sleep_sec=cfg.ci_poll_sleep_sec,
+        )
+        if polled is not None:
+            pr = polled
+
+    head_synced = not pr.head_sha or pr.head_sha == head_sha
+    # Never treat stale host `mergeable=False` as a conflict when `pr.head_sha != head_sha`.
+    step_passed = pr.mergeable or not head_synced
     runtime.record_step(
         run.id,
         round_num,
         StepKind.PR_SYNC,
-        StepStatus.PASSED if pr.mergeable else StepStatus.FAILED,
+        StepStatus.PASSED if step_passed else StepStatus.FAILED,
         f"Synchronized PR #{pr.number} at {head_sha[:8]}",
         diff_excerpt=_excerpt(diff_text),
     )
@@ -483,13 +513,15 @@ def sync_pr_for_round(
                 "head_sha": head_sha,
                 "pr_number": pr.number,
                 "pr_url": pr.url,
-                "pr_approved": pr.approved,
+                "pr_approved": pr.approved if head_synced else False,
             }
         )
     )
-    if not pr.mergeable:
-        msg = f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}."
-        return False, pr, runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+    if head_synced and not pr.mergeable:
+        if pause_on_conflict:
+            msg = f"PR #{pr.number} has a Git merge conflict with {spec.target_branch}."
+            return False, pr, runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+        return False, pr, run
     return True, pr, run
 
 
@@ -535,7 +567,7 @@ def evaluate_verify_result(
     verify_cmd: str,
     check_remote_ci: bool,
 ) -> tuple[bool, str, str, PullRequestInfo | None]:
-    """Assemble local + remote CI verify results independently (honoring LES-003)."""
+    """Assemble local verify + same-SHA CI outcomes independently of `pr.mergeable` (LES-003)."""
     if refreshed_pr is None or not check_remote_ci:
         ok = cmd_res.succeeded
         fail = _format_local_verify_failure(cmd_res) if not ok else ""
@@ -560,8 +592,9 @@ def evaluate_verify_result(
             }
         )
     )
-    ok = cmd_res.succeeded and eff_pr.checks_status != CheckStatus.FAILED and eff_pr.mergeable
-    ci_log = runtime.fetch_remote_ci_log(eff_pr, fallback_head_sha=head_sha) if not ok else ""
+    ci_failed = synced and eff_pr.checks_status == CheckStatus.FAILED
+    ok = cmd_res.succeeded and not ci_failed
+    ci_log = runtime.fetch_remote_ci_log(eff_pr, fallback_head_sha=head_sha) if ci_failed else ""
     fail = _format_verify_failure(cmd_res, eff_pr, remote_ci_log=ci_log) if not ok else ""
     summary = (
         f"Verification passed ({verify_cmd}) and host checks {eff_pr.checks_status.value}"
@@ -589,7 +622,7 @@ def execute_verify_and_ci(
     coding_notes: CodingPrNotes | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, RunRecord, PullRequestInfo | None, str]:
-    """Run local verify + head_sha-aligned remote CI check."""
+    """Run local verify + head_sha-aligned remote CI check, strictly separated from conflicts."""
     run = runtime.set_run_phase(run, RunPhase.VERIFYING)
     verify_step: TimelineStep | None = None
     verify_cmd = cfg.verify_cmd
@@ -674,7 +707,46 @@ def execute_verify_and_ci(
         )
         return "paused", paused, current_pr, ""
 
-    if not cfg.sync_pr and cfg.check_remote_ci and cmd_res.succeeded and current_pr is None:
+    sync_deferred = bool(getattr(cfg, "sync_pr_after_local_checks", False))
+    needs_post_local_sync = (
+        sync_deferred and cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha)
+    ) or (not cfg.sync_pr and cfg.check_remote_ci and current_pr is None)
+    if needs_post_local_sync and cmd_res.succeeded:
+        if stop_event is not None and stop_event.is_set():
+            if verify_step is not None:
+                runtime.finish_step(
+                    verify_step,
+                    StepStatus.PASSED,
+                    f"Local verification passed ({verify_cmd}); shutdown before push",
+                    duration_ms=cmd_res.duration_ms,
+                    output_excerpt=_excerpt(cmd_res.combined_output),
+                )
+            msg = f"Graceful shutdown requested before pushing {spec.id} ({head_sha[:8]})."
+            return (
+                "paused",
+                runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage),
+                current_pr,
+                "",
+            )
+        if lease_err := check_run_lease_valid(runtime, run):
+            if verify_step is not None:
+                runtime.finish_step(
+                    verify_step,
+                    StepStatus.PASSED,
+                    f"Local verification passed ({verify_cmd}); lease lost before push",
+                    duration_ms=cmd_res.duration_ms,
+                )
+            db_run = runtime.store.get_run(run.id)
+            if db_run is not None and not db_run.phase.is_transient:
+                return "paused", db_run, current_pr, ""
+            return (
+                "paused",
+                runtime.pause_cb(
+                    spec, run, f"Refusing push: {lease_err}", handoff_stage=cfg.handoff_stage
+                ),
+                current_pr,
+                "",
+            )
         pr_ok, current_pr, run = sync_pr_for_round(
             runtime,
             spec=spec,
@@ -687,6 +759,7 @@ def execute_verify_and_ci(
             round_num=round_num,
             cfg=cfg,
             coding_notes=coding_notes,
+            pause_on_conflict=False,
         )
         if not pr_ok:
             if verify_step is not None:
@@ -697,6 +770,11 @@ def execute_verify_and_ci(
                     duration_ms=cmd_res.duration_ms,
                     output_excerpt=_excerpt(cmd_res.combined_output),
                 )
+            run = runtime.store.update_run(
+                run.model_copy(update={"verify_ms": run.verify_ms + cmd_res.duration_ms})
+            )
+            if current_pr is not None and not current_pr.mergeable:
+                return "conflict", run, current_pr, ""
             return "paused", run, current_pr, ""
 
     refreshed_pr = current_pr
@@ -769,24 +847,317 @@ def execute_verify_and_ci(
             output_excerpt=_excerpt(failure_log),
         )
 
+    synced_pr = refreshed_pr is not None and (
+        not refreshed_pr.head_sha or refreshed_pr.head_sha == head_sha
+    )
     updates: dict[str, Any] = {"verify_ms": run.verify_ms + cmd_res.duration_ms}
     if refreshed_pr is not None:
         updates.update(
             pr_number=refreshed_pr.number,
             pr_url=refreshed_pr.url,
-            pr_approved=refreshed_pr.approved,
+            pr_approved=refreshed_pr.approved if synced_pr else False,
         )
     run = runtime.store.update_run(run.model_copy(update=updates))
 
-    if refreshed_pr is not None and not refreshed_pr.mergeable:
-        msg = f"PR #{refreshed_pr.number} has merge conflicts with {spec.target_branch}."
-        return (
-            "paused",
-            runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage),
-            refreshed_pr,
-            "",
+    # Never swallow real verify_cmd or same-SHA CI failures behind a conflict signal.
+    if not verify_ok:
+        return "failed", run, refreshed_pr, failure_log
+
+    if synced_pr and refreshed_pr is not None and not refreshed_pr.mergeable:
+        runtime.store.append_event(
+            "run.merge_conflict_detected",
+            f"PR #{refreshed_pr.number} reports a merge conflict with {spec.target_branch}.",
+            spec_id=spec.id,
+            run_id=run.id,
+            payload={
+                "pr_number": refreshed_pr.number,
+                "target_branch": spec.target_branch,
+                "head_sha": head_sha,
+            },
         )
-    return ("passed" if verify_ok else "failed"), run, refreshed_pr, failure_log
+        return "conflict", run, refreshed_pr, ""
+    return "passed", run, refreshed_pr, ""
+
+
+def handle_convergence_conflict(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    pr: PullRequestInfo | None,
+    worktree_path: Path,
+    head_sha: str,
+    round_num: int,
+    active_lessons: list[Any],
+    immutability_guard: Any,
+    cfg: Any,
+    stop_event: threading.Event | None,
+) -> ConflictResolutionOutcome:
+    """Verify host-reported conflict locally and resolve iff verified in-scope and eligible."""
+    pr_label = f"PR #{pr.number}" if pr is not None else f"Branch {run.branch_name}"
+    if cfg.stage == "dispatch" or not is_conflict_auto_resolve_eligible(runtime.config, spec):
+        msg = f"{pr_label} has a Git merge conflict with {spec.target_branch}."
+        paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+        return ConflictResolutionOutcome(
+            resolved=False,
+            run=paused,
+            base_sha=run.base_sha or "",
+            head_sha=head_sha,
+            reason=msg,
+        )
+
+    probe = probe_pinned_conflict(
+        runtime,
+        target_branch=spec.target_branch,
+        head_sha=head_sha,
+        fetch=True,
+    )
+    if probe.status != "conflict":
+        detail = (
+            "local merge-tree probe returned clean (preserving host mergeability gate)"
+            if probe.status == "clean"
+            else f"local merge-tree probe error: {probe.error}"
+        )
+        msg = (
+            f"{pr_label} reported unmergeable with {spec.target_branch}, "
+            f"but {detail}; pausing without invoking conflict resolver."
+        )
+        paused = runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage)
+        return ConflictResolutionOutcome(
+            resolved=False,
+            run=paused,
+            base_sha=run.base_sha or "",
+            head_sha=head_sha,
+            reason=msg,
+        )
+
+    return resolve_merge_conflict(
+        runtime,
+        spec=spec,
+        eval_spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        target_sha=probe.target_sha,
+        head_sha=head_sha,
+        round_num=round_num,
+        active_lessons=active_lessons,
+        immutability_guard=immutability_guard,
+        coding_runner=cfg.coding_runner,
+        stage=cfg.stage,
+        handoff_stage=cfg.handoff_stage,
+        stop_event=stop_event,
+    )
+
+
+def build_post_conflict_convergence_cfg(cfg: Any) -> Any:
+    """Return a copy of `ConvergenceConfig` enforcing non-force push after local checks."""
+    return type(cfg)(
+        **{
+            **cfg.__dict__,
+            "force_push": False,
+            "sync_pr": True,
+            "sync_pr_after_local_checks": True,
+            "commit_round0": False,
+            "skip_initial_local_checks": False,
+        }
+    )
+
+
+def check_immutability_and_paths(
+    runtime: EngineRuntime,
+    coding_executor: Any,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    round_num: int,
+    immutability_guard: Any,
+    handoff_stage: HandoffStage,
+) -> tuple[bool, RunRecord, Any]:
+    """Run `SpecImmutabilityGuard` + path boundary check before committing or pushing."""
+    violation = immutability_guard.check_and_restore()
+    if violation is not None:
+        return (
+            False,
+            coding_executor.trip_path_violation(spec, run, round_num, violation, handoff_stage),
+            None,
+        )
+    return check_and_record_path_boundaries(
+        runtime,
+        spec=spec,
+        eval_spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        round_num=round_num,
+        handoff_stage=handoff_stage,
+    )
+
+
+def check_and_record_path_boundaries(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    round_num: int,
+    handoff_stage: HandoffStage,
+) -> tuple[bool, RunRecord, Any]:
+    """Run path boundary check, persist `PATH_CHECK` step, and pause on violation."""
+    boundary = runtime.sandbox.check_path_boundaries(worktree_path, base_sha, eval_spec)
+    b_msg = (
+        f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
+        if boundary.passed
+        else boundary.reason
+    )
+    b_st = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
+    runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_st, b_msg)
+    run = runtime.store.update_run(run.model_copy(update={"changed_files": boundary.changed_files}))
+    if not boundary.passed:
+        return (
+            False,
+            runtime.pause_path(spec, run, boundary.reason, handoff_stage=handoff_stage),
+            boundary,
+        )
+    return True, run, boundary
+
+
+def commit_round_changes(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    worktree_path: Path,
+    round_num: int,
+    initial_round: int,
+    first_iter: bool,
+    skip_next_commit: bool,
+    cfg: Any,
+) -> str:
+    """Commit worktree edits when required for this round, or return existing HEAD SHA."""
+    if not skip_next_commit and ((round_num > initial_round) or (first_iter and cfg.commit_round0)):
+        fix_msg = (
+            f"fix: address {cfg.commit_scope} review and verification feedback (round {round_num})"
+        )
+        msg = f"{spec.kind.value}: {spec.title} ({spec.id})" if round_num == 0 else fix_msg
+        return runtime.sandbox.commit_all(worktree_path, msg)
+    return runtime.sandbox.get_head_sha(worktree_path)
+
+
+def commit_and_check_stagnation(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    round_num: int,
+    initial_round: int,
+    first_iter: bool,
+    skip_next_commit: bool,
+    seen_tree_oids: dict[str, int],
+    last_committed_tree_oid: str | None,
+    cfg: Any,
+) -> tuple[str, RunRecord | None, str]:
+    """Commit when required, run tree-OID anti-stagnation guard, and persist tree OID."""
+    head_sha = commit_round_changes(
+        runtime,
+        spec=spec,
+        worktree_path=worktree_path,
+        round_num=round_num,
+        initial_round=initial_round,
+        first_iter=first_iter,
+        skip_next_commit=skip_next_commit,
+        cfg=cfg,
+    )
+    paused_tree, tree_oid = check_tree_oid_stagnation(
+        runtime,
+        spec=spec,
+        run=run,
+        worktree_path=worktree_path,
+        round_num=round_num,
+        initial_round=initial_round,
+        seen_tree_oids=seen_tree_oids,
+        last_committed_tree_oid=last_committed_tree_oid,
+        handoff_stage=cfg.handoff_stage,
+    )
+    if paused_tree is None:
+        runtime.store.record_reviewed_tree_oid(run.id, tree_oid, round_num)
+    return head_sha, paused_tree, tree_oid
+
+
+def sync_existing_pr_metadata(
+    runtime: EngineRuntime,
+    run: RunRecord,
+    current_pr: PullRequestInfo,
+    head_sha: str,
+) -> RunRecord:
+    """Update run PR metadata without backfilling `pr_approved` from a lagging `head_sha`."""
+    pr_synced = not current_pr.head_sha or current_pr.head_sha == head_sha
+    eff_approved = current_pr.approved if pr_synced else False
+    if (run.pr_number, run.pr_url, run.pr_approved) != (
+        current_pr.number,
+        current_pr.url,
+        eff_approved,
+    ):
+        return runtime.store.update_run(
+            run.model_copy(
+                update={
+                    "pr_number": current_pr.number,
+                    "pr_url": current_pr.url,
+                    "pr_approved": eff_approved,
+                }
+            )
+        )
+    return run
+
+
+def sync_pr_pre_review_step(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    last_diff: str,
+    changed_files: Sequence[str],
+    round_num: int,
+    current_pr: PullRequestInfo | None,
+    cfg: Any,
+    coding_notes: CodingPrNotes | None,
+    cov_warns: Any,
+) -> tuple[str, PullRequestInfo | None, RunRecord]:
+    """Run pre-review PR sync or metadata refresh; return `('ok'|'conflict'|'failed', pr, run)`."""
+    if cfg.sync_pr_after_local_checks:
+        return "ok", current_pr, run
+    if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
+        pr_ok, synced_pr, run = sync_pr_for_round(
+            runtime,
+            spec=spec,
+            run=run,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            diff_text=last_diff,
+            changed_files=changed_files,
+            round_num=round_num,
+            cfg=cfg,
+            coding_notes=coding_notes,
+            pause_on_conflict=(cfg.stage == "dispatch"),
+        )
+        if not pr_ok:
+            if synced_pr is not None and not synced_pr.mergeable:
+                return "conflict", synced_pr, run
+            return "failed", synced_pr, run
+        cov_warns.flush(synced_pr)
+        return "ok", synced_pr, run
+    if current_pr is not None:
+        run = sync_existing_pr_metadata(runtime, run, current_pr, head_sha)
+    return "ok", current_pr, run
 
 
 def execute_autofix_round(
