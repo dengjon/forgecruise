@@ -1234,7 +1234,7 @@
         <div class="panel" style="align-self:start;">
           <div class="panel-header">
             <strong id="archTitle">模块源码下钻详情</strong>
-            <span class="pill pill-accent mono" id="archPathBadge">forgecruise/engine.py</span>
+            <span class="pill pill-accent mono" id="archPathBadge">forgecruise/engine/</span>
           </div>
           <div class="panel-body" id="archInspectorBody"></div>
         </div>
@@ -1551,18 +1551,18 @@
           jumpPath: "forgecruise/cli/main.py"
         },
         engine: {
-          title: "Single-Writer WorkflowEngine 编排内核",
-          path: "forgecruise/engine.py",
-          desc: "驱动启动对账恢复、depends_on 拓扑解锁、有界 2 轮 Auto-Fix 循环与契约防篡改守卫。",
-          invariants: "运行期严禁自动修改 spec.md 拓宽 allowed_paths",
+          title: "模块化 WorkflowEngine 编排内核",
+          path: "forgecruise/engine/ + scheduler.py",
+          desc: "拆分为 workflow、planner、convergence、merge_queue、promotion、reconciler 六大核心模块，并由统一 ConcurrentScheduler + ProcessFileLock 与 control_intents 队列驱动。",
+          invariants: "运行期严禁自动修改 spec.md 拓宽 allowed_paths · 启动自动对账恢复",
           jumpTab: "sandbox",
-          jumpPath: "forgecruise/engine.py"
+          jumpPath: "forgecruise/engine/"
         },
         sandbox: {
           title: "GitWorktreeSandbox 确定性隔离沙箱",
           path: "forgecruise/workspace.py",
-          desc: "为每份 Spec 分配独立 git worktree，强制关闭 Git Hooks 并在剥离宿主凭据的干净环境中验证 Diff 与 verify_cmd。",
-          invariants: "-c core.hooksPath=/dev/null · 剥离 GH_TOKEN / SSH_AUTH_SOCK",
+          desc: "为每份 Spec 分配独立 git worktree，强制关闭 Git Hooks、封堵符号链接与路径越界，并在剥离宿主凭据的干净环境中验证 Diff 与 verify_cmd。",
+          invariants: "-c core.hooksPath=/dev/null · 剥离 GH_TOKEN / SSH_AUTH_SOCK · 零宿主机 PoC 门控",
           jumpTab: "matrix",
           jumpPath: "forgecruise/workspace.py"
         },
@@ -1572,7 +1572,7 @@
           desc: "常规特性零打扰闭环；仅在前置契约审批、路径越界、修复熔断与受保护主干合入四处请求人工介入。",
           invariants: "每个门控附带明确原因与可一键复制的 CLI 恢复命令",
           jumpTab: "matrix",
-          jumpPath: "forgecruise/engine.py"
+          jumpPath: "forgecruise/engine/"
         },
         firewall: {
           title: "认识论隔离防火墙（Epistemic Firewall）",
@@ -1932,26 +1932,26 @@
           boundaryAfter: "↓ 单一写入口 CLI / Git · 只读 GET + SSE 边界 ↓",
           modules: [
             { path: "forgecruise/cli/main.py", name: "CLI 命令控制入口", classes: "app, cmd_spec_*, cmd_run_*, cmd_pr_approve, cmd_harness_*, cmd_lesson_*", duty: "全系统唯一的本地交互状态变更入口；所有子命令均支持 --json 与确定性退出码（0 成功 / 1 门控失败 / 2 配置错误）。", invariants: ["任何写操作只走 CLI / Git / PR", "serve --demo-workspace 零污染生成完整沙盒仓库"] },
-            { path: "forgecruise/api/app.py", name: "100% 只读 FastAPI + SSE", classes: "create_app, create_demo_workspace", duty: "暴露 /api/overview、/api/specs、/api/runs、/api/harness 与 /api/events SSE 流，并在 web/dist 存在时直接挂载静态前端。", invariants: ["OpenAPI Schema 严格零 POST / PUT / PATCH / DELETE 路由", "支持跨进程 SQLite WAL 增量事件推送"] },
-            { path: "web/src/", name: "三视图精密工程控制台", classes: "BoardView, RunsView, HarnessView, SpecDrawer", duty: "聚焦看板、多轮运行时间线与自演进诊断三大高密度视图，内联上下游依赖胶囊、耗时分段条与一键复制 CLI 栏。", invariants: ["零 CRUD 表单与零双写冲突", "亮/暗双主题多层次表面与语义化低饱和色彩"] }
+            { path: "forgecruise/api/app.py", name: "mode=ro 只读 FastAPI + 异步 SSE", classes: "create_app, create_workspace_app", duty: "以 SQLite mode=ro 暴露 /api/overview、/api/specs、/api/runs、/api/harness、/api/projects 与单轮询器异步 /api/events SSE 流，并在 web/dist 存在时直接挂载静态前端。", invariants: ["OpenAPI Schema 严格零 POST / PUT / PATCH / DELETE 路由", "单轮询器异步 SSE 游标水位与 reset 重置恢复"] },
+            { path: "web/src/", name: "三视图精密工程控制台", classes: "SpecsView, RunsView, HarnessView, SpecDrawer, StacksDagView", duty: "聚焦 Specs、多轮运行时间线（渲染后端 ReviewFinding.delta）与 Harness 诊断三大高密度视图，采用 react-markdown + remark-gfm 安全渲染与按资源独立请求序号。", invariants: ["零 CRUD 表单与零启发式发现猜测", "亮/暗双主题多层次表面与语义化低饱和色彩"] }
           ]
         },
         {
-          layer: "LAYER 02 · 单写者编排与持久化内核",
-          boundaryAfter: "↓ 确定性控制面协议端口 (forgecruise/ports.py) ↓",
+          layer: "LAYER 02 · 模块化单写者编排与持久化内核",
+          boundaryAfter: "↓ 确定性控制面协议端口 (forgecruise/ports.py + factory.py) ↓",
           modules: [
-            { path: "forgecruise/engine.py", name: "WorkflowEngine 状态机", classes: "WorkflowEngine", duty: "驱动启动崩溃恢复、depends_on 依赖解锁、有界 2 轮 Auto-Fix 循环、四个 Needs You 门控与合入归档。", invariants: ["运行期间严禁篡改 spec.md 拓宽 allowed_paths", "进程重启自动对账处于暂态的中断任务"] },
-            { path: "forgecruise/specs.py", name: "统一 Spec 契约存储", classes: "FilesystemSpecStore, parse_spec_markdown", duty: "解析 Markdown + YAML 契约，执行三色 DFS 依赖环检测，管理 specs/active/ 至 specs/archive/ 的归档迁移。", invariants: ["单一统一契约结构，无僵化五分类模板校验器", "feat 默认开启 spec_review: true"] },
-            { path: "forgecruise/store.py", name: "SQLite WAL 运行时存储", classes: "RuntimeStore", duty: "单连接 RLock 串行化写入 specs_index、runs、timeline_steps、review_findings、events 与 local_prs，驱动异步 SSE 队列。", invariants: ["强制开启 PRAGMA journal_mode=WAL", "单调递增事件 ID 支持断线续传"] }
+            { path: "forgecruise/engine/", name: "6 模块 WorkflowEngine 编排内核", classes: "WorkflowEngine, Planner, Convergence, MergeQueue, Promotion, Reconciler", duty: "拆解为工作流协调、拓扑调度、有界收敛（含后端 delta）、按分支串行 Merge Queue、Promotion 集成与启动崩溃对账恢复，由统一 ConcurrentScheduler + ProcessFileLock 驱动。", invariants: ["运行期间严禁篡改 spec.md 拓宽 allowed_paths", "flock 保护 fc/state CAS 与临时 worktree 远端归档（零 --autostash）"] },
+            { path: "forgecruise/specs.py", name: "统一 Spec 契约存储", classes: "FilesystemSpecStore, parse_spec_markdown", duty: "带锁保护解析 Markdown + YAML 契约（含按 Spec 覆盖的 coding/review model 与 effort），执行三色 DFS 依赖环检测，管理 specs/active/ 至 specs/archive/ 归档迁移。", invariants: ["单一统一契约结构，无僵化五分类模板校验器", "feat 默认开启 spec_review: true"] },
+            { path: "forgecruise/store.py", name: "事务加固 SQLite WAL 存储", classes: "RuntimeStore", duty: "支持单写者写入与 API 层 mode=ro 只读访问，持久化 specs_index、runs、timeline_steps、review_findings、events、control_intents 与 local_prs。", invariants: ["强制开启 PRAGMA journal_mode=WAL", "单调递增事件 ID + control_intents 事务队列"] }
           ]
         },
         {
-          layer: "LAYER 03 · 确定性沙箱与外部协议适配层",
+          layer: "LAYER 03 · 加固沙箱与统一协议适配层",
           boundaryAfter: "↓ 遥测汇聚 + 认识论单向隔离防火墙 ↓",
           modules: [
-            { path: "forgecruise/workspace.py", name: "GitWorktreeSandbox 沙箱", classes: "GitWorktreeSandbox, evaluate_path_boundaries, build_sanitized_env", duty: "管理每任务独立 git worktree，确定性比对路径边界并在清洗环境变量后执行 verify_cmd。", invariants: ["所有 git 调用强制附加 -c core.hooksPath=/dev/null", "剥离 GH_TOKEN / GITHUB_TOKEN / SSH_AUTH_SOCK 等宿主敏感变量"] },
-            { path: "forgecruise/runners/", name: "Agent 执行器 (Mock / Codex)", classes: "MockRunner, CodexRunner", duty: "提供零 Token 可编程剧本 MockRunner 与薄封装 codex exec --json 的生产级执行器。", invariants: ["run_coding 接收匹配经验", "run_review 强制使用 --sandbox read-only 且零经验输入"] },
-            { path: "forgecruise/hosts/", name: "Git 托管适配器 (Local / gh)", classes: "LocalGitAdapter, GitHubCLIAdapter", duty: "离线模式下用 Git merge-tree + commit-tree 实现零工作区干扰 Squash 合并；在线模式下封装官方 gh pr JSON 接口。", invariants: ["不自研脆弱的 HTTP REST 协议栈", "精确归一化 CI 状态与冲突标记"] }
+            { path: "forgecruise/workspace.py", name: "加固 GitWorktreeSandbox 沙箱", classes: "GitWorktreeSandbox, evaluate_path_boundaries, build_sanitized_env", duty: "管理每任务独立 git worktree，封堵符号链接与路径越界，并在清洗环境变量后执行 verify_cmd（已移除非沙箱宿主机 PoC 门控）。", invariants: ["所有 git 调用强制附加 -c core.hooksPath=/dev/null", "剥离 GH_TOKEN / GITHUB_TOKEN / SSH_AUTH_SOCK 等宿主敏感变量"] },
+            { path: "forgecruise/runners/", name: "统一 stdin 协议执行器 + Coding 专用 Orca", classes: "_protocol.py, MockRunner, CodexRunner, AntigravityRunner, OrcaAgentRunner", duty: "共享 stdin 协议与统一 (model, effort) 阶段映射；Orca ADE 聚焦 Coding-only + WorktreeObserver，独立审查恒走无头 OS 沙箱执行器。", invariants: ["run_coding 接收匹配经验", "run_review 强制只读且零经验输入（两层收敛 + Skeptic Verifier）"] },
+            { path: "forgecruise/hosts/", name: "多平台 Git 托管适配器", classes: "_common.py, LocalGitAdapter, GitHubCLIAdapter, GitLabAdapter, BitbucketAdapter", duty: "基于共享 _common.py 封装 GitHub gh pr、GitLab REST、Bitbucket Cloud/Server REST 与离线双树合并器 LocalGitAdapter。", invariants: ["统一 HTTP 重试与秘钥脱敏边界", "精确归一化 CI 状态与冲突标记"] }
           ]
         },
         {
@@ -1968,7 +1968,7 @@
       var archTitleEl = document.getElementById("archTitle");
       var archPathEl = document.getElementById("archPathBadge");
       var archBodyEl = document.getElementById("archInspectorBody");
-      var selectedArchPath = "forgecruise/engine.py";
+      var selectedArchPath = "forgecruise/engine/";
 
       function renderArch() {
         archStackEl.innerHTML = "";

@@ -14,13 +14,14 @@ import { useMemo, useState } from "react";
 import type { FailureCluster, HarnessSnapshot, Lesson } from "../api/client";
 import { CopyCommand } from "../components/CopyCommand";
 import { StatusBadge } from "../components/StatusBadge";
-import { formatDurationMs } from "../utils/format";
+import { formatDurationMs, quoteShellArg } from "../utils/format";
 
 interface HarnessViewProps {
   harness: HarnessSnapshot | null;
   activeProject?: string | null;
   activeOwner?: string | null;
-  onSelectSpec: (specId: string) => void;
+  defaultMaxAutofixRounds?: number | null;
+  onSelectSpec: (specId: string, projectId?: string | null) => void;
   onOpenRun?: (runId: string, projectId?: string | null) => void;
 }
 
@@ -66,6 +67,7 @@ export function HarnessView({
   harness,
   activeProject = null,
   activeOwner = null,
+  defaultMaxAutofixRounds = null,
   onSelectSpec,
   onOpenRun,
 }: HarnessViewProps) {
@@ -122,7 +124,16 @@ export function HarnessView({
 
   const firstPassPct = Math.round((t.first_pass_review_rate ?? 0) * 100);
   const humanPct = Math.round((t.human_intervention_rate ?? 0) * 100);
-  const autofixPct = Math.min(((t.avg_autofix_rounds ?? 0) / 2) * 100, 100);
+  const autofixBudget =
+    defaultMaxAutofixRounds != null && defaultMaxAutofixRounds > 0
+      ? defaultMaxAutofixRounds
+      : null;
+  const autofixPct =
+    autofixBudget != null
+      ? Math.min(((t.avg_autofix_rounds ?? 0) / autofixBudget) * 100, 100)
+      : (t.avg_autofix_rounds ?? 0) > 0
+        ? 100
+        : 0;
   const refutedCount = t.findings_refuted_count ?? 0;
   const falsePositiveFilterPct = Math.round(
     (t.false_positive_filter_rate ?? 0) * 100,
@@ -563,7 +574,12 @@ export function HarnessView({
                             <button
                               key={specId}
                               type="button"
-                              onClick={() => onSelectSpec(specId)}
+                              onClick={() =>
+                                onSelectSpec(
+                                  specId,
+                                  cluster.project_id ?? activeProject,
+                                )
+                              }
                               className="fc-btn !px-2 !py-0.5 fc-mono !text-[11px]"
                             >
                               {specId}
@@ -640,13 +656,25 @@ export function HarnessView({
               No lessons matching filter.
             </div>
           ) : (
-            filteredLessons.map((lesson, idx) => (
+            filteredLessons.map((lesson, idx) => {
+              const lessonProjectId = lesson.project_id ?? activeProject ?? null;
+              const activateCmd = `forgecruise lesson activate ${quoteShellArg(lesson.id)}${
+                lessonProjectId ? ` -p ${quoteShellArg(lessonProjectId)}` : ""
+              }`;
+
+              return (
               <article
-                key={`${lesson.id}-${idx}`}
+                key={`${lessonProjectId ?? "default"}:${lesson.id}-${idx}`}
                 className="fc-card space-y-2.5 p-3.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {lesson.project_id && !activeProject ? (
+                      <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
+                        <FolderGit2 className="h-2.5 w-2.5 opacity-70" />
+                        {lesson.project_id}
+                      </span>
+                    ) : null}
                     <span className="fc-mono text-xs font-semibold">
                       {lesson.id}
                     </span>
@@ -660,7 +688,7 @@ export function HarnessView({
                       <button
                         type="button"
                         onClick={() =>
-                          onOpenRun(lesson.source_run_id!, activeProject)
+                          onOpenRun(lesson.source_run_id!, lessonProjectId)
                         }
                         aria-label={`Open source run ${lesson.source_run_id}`}
                         className="fc-btn fc-mono !px-2 !py-0.5 !text-[11px]"
@@ -718,15 +746,11 @@ export function HarnessView({
                 </div>
 
                 {lesson.status === "candidate" && (
-                  <CopyCommand
-                    command={`forgecruise lesson activate ${lesson.id}${
-                      activeProject ? ` --project ${activeProject}` : ""
-                    }`}
-                    compact
-                  />
+                  <CopyCommand command={activateCmd} compact />
                 )}
               </article>
-            ))
+              );
+            })
           )}
         </div>
       </section>

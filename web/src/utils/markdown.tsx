@@ -1,5 +1,6 @@
-import { CheckSquare, Square } from "lucide-react";
-import type { ReactNode } from "react";
+import { memo, useMemo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { isSafeHttpUrl } from "./format";
 
 export interface ChecklistSummary {
@@ -7,237 +8,231 @@ export interface ChecklistSummary {
   checked: number;
 }
 
-type MarkdownBlock =
-  | { type: "heading"; level: 1 | 2 | 3 | 4; text: string }
-  | { type: "code"; lang: string; content: string }
-  | { type: "checklist"; items: { checked: boolean; text: string }[] }
-  | { type: "ul"; items: string[] }
-  | { type: "ol"; items: string[] }
-  | { type: "blockquote"; lines: string[] }
-  | { type: "hr" }
-  | { type: "paragraph"; text: string };
+const CHECKLIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+\[([ xX])\]\s+/;
+const FENCE_MARKER_RE = /^\s*(```+|~~~+)/;
 
-const HEADING_RE = /^(#{1,4})\s+(.+?)\s*#*$/;
-const FENCE_RE = /^```([a-zA-Z0-9_-]*)\s*$/;
-const CHECKLIST_RE = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/;
-const BULLET_RE = /^\s*[-*+]\s+(.*)$/;
-const ORDERED_RE = /^\s*\d+\.\s+(.*)$/;
-const HR_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
-const BLOCKQUOTE_RE = /^\s*>\s?(.*)$/;
-
-function parseBlocks(markdown: string): MarkdownBlock[] {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const blocks: MarkdownBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (!line.trim()) {
-      i += 1;
-      continue;
-    }
-
-    const fenceMatch = FENCE_RE.exec(line.trim());
-    if (fenceMatch) {
-      const lang = fenceMatch[1] ?? "";
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      if (i < lines.length) {
-        i += 1; // consume closing fence
-      }
-      blocks.push({ type: "code", lang, content: codeLines.join("\n") });
-      continue;
-    }
-
-    const headingMatch = HEADING_RE.exec(line.trim());
-    if (headingMatch) {
-      const level = Math.min(headingMatch[1].length, 4) as 1 | 2 | 3 | 4;
-      blocks.push({ type: "heading", level, text: headingMatch[2] });
-      i += 1;
-      continue;
-    }
-
-    if (HR_RE.test(line)) {
-      blocks.push({ type: "hr" });
-      i += 1;
-      continue;
-    }
-
-    if (BLOCKQUOTE_RE.test(line)) {
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const match = BLOCKQUOTE_RE.exec(lines[i]);
-        if (!match) break;
-        quoteLines.push(match[1]);
-        i += 1;
-      }
-      blocks.push({ type: "blockquote", lines: quoteLines });
-      continue;
-    }
-
-    if (CHECKLIST_RE.test(line)) {
-      const items: { checked: boolean; text: string }[] = [];
-      while (i < lines.length) {
-        const match = CHECKLIST_RE.exec(lines[i]);
-        if (!match) break;
-        items.push({
-          checked: match[1].toLowerCase() === "x",
-          text: match[2],
-        });
-        i += 1;
-      }
-      blocks.push({ type: "checklist", items });
-      continue;
-    }
-
-    if (BULLET_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        if (CHECKLIST_RE.test(lines[i])) break;
-        const match = BULLET_RE.exec(lines[i]);
-        if (!match) break;
-        items.push(match[1]);
-        i += 1;
-      }
-      blocks.push({ type: "ul", items });
-      continue;
-    }
-
-    if (ORDERED_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        const match = ORDERED_RE.exec(lines[i]);
-        if (!match) break;
-        items.push(match[1]);
-        i += 1;
-      }
-      blocks.push({ type: "ol", items });
-      continue;
-    }
-
-    const paragraphLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !FENCE_RE.test(lines[i].trim()) &&
-      !HEADING_RE.test(lines[i].trim()) &&
-      !HR_RE.test(lines[i]) &&
-      !BLOCKQUOTE_RE.test(lines[i]) &&
-      !CHECKLIST_RE.test(lines[i]) &&
-      !BULLET_RE.test(lines[i]) &&
-      !ORDERED_RE.test(lines[i])
-    ) {
-      paragraphLines.push(lines[i].trim());
-      i += 1;
-    }
-    if (paragraphLines.length > 0) {
-      blocks.push({ type: "paragraph", text: paragraphLines.join(" ") });
-    }
-  }
-
-  return blocks;
+export function sanitizeLinkUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!isSafeHttpUrl(trimmed)) return null;
+  return trimmed;
 }
 
-const INLINE_TOKEN_PATTERN =
-  "(`[^`]+`|\\[[^\\]]+\\]\\([^)]+\\)|\\*\\*[^*]+\\*\\*|__[^_]+__|\\*[^*\\n]+\\*|_[^_\\n]+_)";
-
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
-  const nodes: ReactNode[] = [];
-  const regex = new RegExp(INLINE_TOKEN_PATTERN, "g");
-  let lastIndex = 0;
-  let tokenIdx = 0;
-
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    const key = `${keyPrefix}-${tokenIdx++}`;
-
-    if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code
-          key={key}
-          className="fc-mono rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] px-1 py-0.5 text-[11px]"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (token.startsWith("[")) {
-      const splitIdx = token.indexOf("](");
-      const label = token.slice(1, splitIdx);
-      const href = token.slice(splitIdx + 2, -1).trim();
-      if (isSafeHttpUrl(href)) {
-        nodes.push(
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[var(--fc-accent)] underline underline-offset-2 hover:opacity-80"
-          >
-            {label}
-          </a>,
-        );
-      } else {
-        nodes.push(<span key={key}>{label}</span>);
-      }
-    } else if (
-      (token.startsWith("**") && token.endsWith("**")) ||
-      (token.startsWith("__") && token.endsWith("__"))
-    ) {
-      nodes.push(
-        <strong key={key} className="font-semibold text-[var(--fc-text)]">
-          {renderInline(token.slice(2, -2), `${key}-b`)}
-        </strong>,
-      );
-    } else if (
-      (token.startsWith("*") && token.endsWith("*")) ||
-      (token.startsWith("_") && token.endsWith("_"))
-    ) {
-      nodes.push(
-        <em key={key} className="italic">
-          {renderInline(token.slice(1, -1), `${key}-i`)}
-        </em>,
-      );
-    } else {
-      nodes.push(token);
-    }
-
-    lastIndex = match.index + token.length;
-  }
-
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
-  return nodes;
+export function sanitizeImageUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!isSafeHttpUrl(trimmed)) return null;
+  return trimmed;
 }
 
 export function countChecklistItems(markdown: string): ChecklistSummary {
-  const blocks = parseBlocks(markdown);
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   let total = 0;
   let checked = 0;
-  for (const block of blocks) {
-    if (block.type === "checklist") {
-      total += block.items.length;
-      checked += block.items.filter((item) => item.checked).length;
+  let openFenceChar: string | null = null;
+  let openFenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = FENCE_MARKER_RE.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0];
+      if (openFenceChar === null) {
+        openFenceChar = ch;
+        openFenceLen = marker.length;
+        continue;
+      }
+      if (ch === openFenceChar && marker.length >= openFenceLen && line.trim().length === marker.length) {
+        openFenceChar = null;
+        openFenceLen = 0;
+        continue;
+      }
+    }
+    if (openFenceChar !== null) {
+      continue;
+    }
+
+    const match = CHECKLIST_ITEM_RE.exec(line);
+    if (match) {
+      total += 1;
+      if (match[1].toLowerCase() === "x") {
+        checked += 1;
+      }
     }
   }
   return { total, checked };
 }
 
+const REMARK_PLUGINS = [remarkGfm];
+
+function transformMarkdownUrl(url: string, key: string): string {
+  if (key === "href") {
+    return sanitizeLinkUrl(url) ?? "";
+  }
+  if (key === "src") {
+    return sanitizeImageUrl(url) ?? "";
+  }
+  return "";
+}
+
+const MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => (
+    <h1 className="m-0 border-b border-[var(--fc-border)] pb-1 text-sm font-semibold text-[var(--fc-text)]">
+      {children}
+    </h1>
+  ),
+  h2: ({ children }) => (
+    <h2 className="m-0 pt-1 text-[13px] font-semibold text-[var(--fc-text)]">
+      {children}
+    </h2>
+  ),
+  h3: ({ children }) => (
+    <h3 className="m-0 pt-0.5 text-xs font-semibold text-[var(--fc-text)]">
+      {children}
+    </h3>
+  ),
+  h4: ({ children }) => (
+    <h4 className="m-0 pt-0.5 text-xs font-semibold text-[var(--fc-text-secondary)]">
+      {children}
+    </h4>
+  ),
+  p: ({ children }) => <p className="m-0">{children}</p>,
+  ul: ({ children, className }) => {
+    const isTaskList = className?.includes("contains-task-list");
+    return (
+      <ul
+        className={
+          isTaskList
+            ? "m-0 list-none space-y-1.5 pl-0"
+            : "m-0 list-disc space-y-1 pl-4"
+        }
+      >
+        {children}
+      </ul>
+    );
+  },
+  ol: ({ children }) => (
+    <ol className="m-0 list-decimal space-y-1 pl-4">{children}</ol>
+  ),
+  li: ({ children, className }) => {
+    const isTaskItem = className?.includes("task-list-item");
+    return (
+      <li className={isTaskItem ? "flex items-start gap-2" : undefined}>
+        {children}
+      </li>
+    );
+  },
+  input: ({ type, checked }) => {
+    if (type !== "checkbox") return null;
+    return (
+      <input
+        type="checkbox"
+        checked={Boolean(checked)}
+        readOnly
+        disabled
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--fc-emerald)]"
+      />
+    );
+  },
+  blockquote: ({ children }) => (
+    <blockquote className="m-0 space-y-1 border-l-2 border-[var(--fc-accent-border)] pl-3 text-[var(--fc-text-muted)]">
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-2 border-0 border-t border-[var(--fc-border)]" />,
+  pre: ({ children }) => (
+    <div className="overflow-hidden rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)]">
+      <pre className="fc-mono m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed text-[var(--fc-text)] [&_code]:border-0 [&_code]:bg-transparent [&_code]:p-0">
+        {children}
+      </pre>
+    </div>
+  ),
+  code: ({ className, children }) => {
+    const isBlock = Boolean(className?.startsWith("language-"));
+    if (isBlock) {
+      return <code className={`fc-mono ${className}`}>{children}</code>;
+    }
+    return (
+      <code className="fc-mono rounded border border-[var(--fc-border)] bg-[var(--fc-surface)] px-1 py-0.5 text-[11px]">
+        {children}
+      </code>
+    );
+  },
+  strong: ({ children }) => (
+    <strong className="font-semibold text-[var(--fc-text)]">{children}</strong>
+  ),
+  em: ({ children }) => <em className="italic">{children}</em>,
+  table: ({ children }) => (
+    <div className="overflow-x-auto rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)]">
+      <table className="w-full border-collapse text-left text-xs">
+        {children}
+      </table>
+    </div>
+  ),
+  thead: ({ children }) => (
+    <thead className="fc-hairline-b bg-[var(--fc-surface-recessed)] text-[11px] font-semibold text-[var(--fc-text)]">
+      {children}
+    </thead>
+  ),
+  tbody: ({ children }) => (
+    <tbody className="divide-y divide-[var(--fc-border)]">{children}</tbody>
+  ),
+  tr: ({ children }) => <tr>{children}</tr>,
+  th: ({ children }) => <th className="px-2.5 py-1.5 font-semibold">{children}</th>,
+  td: ({ children }) => <td className="px-2.5 py-1.5">{children}</td>,
+  a: ({ href, children }) => {
+    const safeHref = sanitizeLinkUrl(href);
+    if (!safeHref) {
+      return <span>{children}</span>;
+    }
+    return (
+      <a
+        href={safeHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-[var(--fc-accent)] underline underline-offset-2 hover:opacity-80"
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ src, alt }) => {
+    // Avoid automatic remote image fetches; expose safe http(s) URLs only as explicit links.
+    const safeSrc = sanitizeImageUrl(src);
+    const label = (alt ?? "").trim() || "External image";
+    if (!safeSrc) {
+      return (
+        <span className="text-[var(--fc-text-muted)]">
+          [blocked image: {label}]
+        </span>
+      );
+    }
+    return (
+      <a
+        href={safeSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="fc-mono text-[11px] text-[var(--fc-accent)] underline underline-offset-2 hover:opacity-80"
+      >
+        [image: {label}]
+      </a>
+    );
+  },
+};
+
 interface MarkdownContentProps {
   markdown: string;
 }
 
-export function MarkdownContent({ markdown }: MarkdownContentProps) {
+export const MarkdownContent = memo(function MarkdownContent({
+  markdown,
+}: MarkdownContentProps) {
   const trimmed = markdown.trim();
+  const checklistStats = useMemo(
+    () => (trimmed ? countChecklistItems(trimmed) : { total: 0, checked: 0 }),
+    [trimmed],
+  );
+
   if (!trimmed) {
     return (
       <div className="fc-panel-muted p-3 text-xs text-[var(--fc-text-muted)]">
@@ -245,9 +240,6 @@ export function MarkdownContent({ markdown }: MarkdownContentProps) {
       </div>
     );
   }
-
-  const blocks = parseBlocks(trimmed);
-  const checklistStats = countChecklistItems(trimmed);
 
   return (
     <div className="fc-panel-muted space-y-3 p-3.5 text-xs leading-relaxed text-[var(--fc-text-secondary)]">
@@ -268,143 +260,14 @@ export function MarkdownContent({ markdown }: MarkdownContentProps) {
         </div>
       )}
 
-      {blocks.map((block, index) => {
-        const key = `md-block-${index}`;
-        switch (block.type) {
-          case "heading": {
-            if (block.level === 1) {
-              return (
-                <h1
-                  key={key}
-                  className="m-0 border-b border-[var(--fc-border)] pb-1 text-sm font-semibold text-[var(--fc-text)]"
-                >
-                  {renderInline(block.text, key)}
-                </h1>
-              );
-            }
-            if (block.level === 2) {
-              return (
-                <h2
-                  key={key}
-                  className="m-0 pt-1 text-[13px] font-semibold text-[var(--fc-text)]"
-                >
-                  {renderInline(block.text, key)}
-                </h2>
-              );
-            }
-            return (
-              <h3
-                key={key}
-                className="m-0 pt-0.5 text-xs font-semibold text-[var(--fc-text)]"
-              >
-                {renderInline(block.text, key)}
-              </h3>
-            );
-          }
-
-          case "code":
-            return (
-              <div
-                key={key}
-                className="overflow-hidden rounded-md border border-[var(--fc-border)] bg-[var(--fc-surface)]"
-              >
-                {block.lang ? (
-                  <div className="fc-mono border-b border-[var(--fc-border)] bg-[var(--fc-surface-recessed)] px-2.5 py-1 text-[10px] uppercase text-[var(--fc-text-muted)]">
-                    {block.lang}
-                  </div>
-                ) : null}
-                <pre className="fc-mono m-0 overflow-x-auto p-2.5 text-[11px] leading-relaxed text-[var(--fc-text)]">
-                  <code>{block.content}</code>
-                </pre>
-              </div>
-            );
-
-          case "checklist": {
-            const doneCount = block.items.filter((item) => item.checked).length;
-            return (
-              <div key={key} className="space-y-1.5">
-                <div className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
-                  {doneCount}/{block.items.length} checked
-                </div>
-                <ul className="m-0 list-none space-y-1.5 p-0">
-                  {block.items.map((item, itemIdx) => (
-                    <li
-                      key={`${key}-chk-${itemIdx}`}
-                      className="flex items-start gap-2"
-                    >
-                      {item.checked ? (
-                        <CheckSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--fc-emerald)]" />
-                      ) : (
-                        <Square className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--fc-text-muted)]" />
-                      )}
-                      <span
-                        className={
-                          item.checked
-                            ? "text-[var(--fc-text-muted)] line-through"
-                            : "text-[var(--fc-text)]"
-                        }
-                      >
-                        {renderInline(item.text, `${key}-chk-${itemIdx}`)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            );
-          }
-
-          case "ul":
-            return (
-              <ul key={key} className="m-0 list-disc space-y-1 pl-4">
-                {block.items.map((item, itemIdx) => (
-                  <li key={`${key}-ul-${itemIdx}`}>
-                    {renderInline(item, `${key}-ul-${itemIdx}`)}
-                  </li>
-                ))}
-              </ul>
-            );
-
-          case "ol":
-            return (
-              <ol key={key} className="m-0 list-decimal space-y-1 pl-4">
-                {block.items.map((item, itemIdx) => (
-                  <li key={`${key}-ol-${itemIdx}`}>
-                    {renderInline(item, `${key}-ol-${itemIdx}`)}
-                  </li>
-                ))}
-              </ol>
-            );
-
-          case "blockquote":
-            return (
-              <blockquote
-                key={key}
-                className="m-0 border-l-2 border-[var(--fc-accent-border)] pl-3 text-[var(--fc-text-muted)]"
-              >
-                {block.lines.map((line, lineIdx) => (
-                  <p key={`${key}-bq-${lineIdx}`} className="m-0">
-                    {renderInline(line, `${key}-bq-${lineIdx}`)}
-                  </p>
-                ))}
-              </blockquote>
-            );
-
-          case "hr":
-            return (
-              <hr
-                key={key}
-                className="my-2 border-0 border-t border-[var(--fc-border)]"
-              />
-            );
-
-          case "paragraph":
-            return (
-              <p key={key} className="m-0">
-                {renderInline(block.text, key)}
-              </p>
-            );
-        }
-      })}
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={transformMarkdownUrl}
+        components={MARKDOWN_COMPONENTS}
+        skipHtml
+      >
+        {trimmed}
+      </ReactMarkdown>
     </div>
   );
-}
+});

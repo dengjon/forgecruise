@@ -2,17 +2,14 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Clock,
-  Cpu,
   ExternalLink,
   FileCode2,
   FolderGit2,
   GitBranch,
   GitMerge,
   GitPullRequest,
-  Laptop,
   Play,
   Send,
-  Server,
   ShieldCheck,
   User,
   Users,
@@ -29,6 +26,7 @@ import {
 import { MarkdownContent } from "../utils/markdown";
 import { isLiveRun } from "../utils/specPartitions";
 import { CopyCommand } from "./CopyCommand";
+import { AdeContextBadges, SpecStageBadge } from "./StageBadges";
 import { StatusBadge } from "./StatusBadge";
 
 interface SpecDrawerProps {
@@ -54,10 +52,18 @@ export function SpecDrawer({
 }: SpecDrawerProps) {
   const [fetchedSpec, setFetchedSpec] = useState<SpecView | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [bodyMode, setBodyMode] = useState<BodyViewMode>("rendered");
 
   const specId = spec?.id ?? null;
   const specProjectId = spec?.project_id ?? null;
+  const contractRevision = spec
+    ? [
+        spec.updated_at ?? "",
+        spec.handoff?.spec_sha ?? "",
+        spec.file_path ?? "",
+      ].join("|")
+    : "";
 
   // Close drawer on Escape key
   useEffect(() => {
@@ -72,15 +78,18 @@ export function SpecDrawer({
   }, [specId, onClose]);
 
   // Lazily fetch full spec contract detail (including body_markdown) via GET /api/specs/{specId}
+  // and refetch when the spec's contract revision changes.
   useEffect(() => {
     if (!specId) {
       setFetchedSpec(null);
       setLoadingDetail(false);
+      setDetailError(null);
       return;
     }
 
     let cancelled = false;
     setLoadingDetail(true);
+    setDetailError(null);
 
     void apiClient
       .getSpec(specId, specProjectId || undefined)
@@ -88,32 +97,36 @@ export function SpecDrawer({
         if (!cancelled) {
           setFetchedSpec(detail);
           setLoadingDetail(false);
+          setDetailError(null);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setLoadingDetail(false);
+          setDetailError(
+            err instanceof Error ? err.message : "Failed to load spec details",
+          );
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [specId, specProjectId]);
+  }, [specId, specProjectId, contractRevision]);
 
   const activeSpec = useMemo(() => {
     if (!spec) return null;
     if (
       fetchedSpec &&
       fetchedSpec.id === spec.id &&
-      (!spec.project_id ||
-        !fetchedSpec.project_id ||
-        fetchedSpec.project_id === spec.project_id)
+      (fetchedSpec.project_id ?? null) === (spec.project_id ?? null)
     ) {
+      // Overlay live metadata from list snapshots onto the fetched contract detail
+      // while preserving fetched body_markdown when compact list snapshots omit it.
       return {
-        ...spec,
         ...fetchedSpec,
-        body_markdown: fetchedSpec.body_markdown || spec.body_markdown,
+        ...spec,
+        body_markdown: spec.body_markdown || fetchedSpec.body_markdown,
       };
     }
     return spec;
@@ -121,21 +134,19 @@ export function SpecDrawer({
 
   const specRuns = useMemo(() => {
     if (!activeSpec) return [];
+    const targetProject = activeSpec.project_id ?? null;
     return runs.filter(
       (run) =>
         run.spec_id === activeSpec.id &&
-        (!activeSpec.project_id ||
-          !run.project_id ||
-          run.project_id === activeSpec.project_id),
+        (run.project_id ?? null) === targetProject,
     );
   }, [runs, activeSpec]);
 
   const specLookup = useMemo(() => {
     const map = new Map<string, SpecView>();
+    const targetProject = activeSpec?.project_id ?? null;
     for (const item of allSpecs) {
-      if (!activeSpec?.project_id || item.project_id === activeSpec.project_id) {
-        map.set(item.id, item);
-      } else if (!map.has(item.id)) {
+      if ((item.project_id ?? null) === targetProject) {
         map.set(item.id, item);
       }
     }
@@ -144,7 +155,6 @@ export function SpecDrawer({
 
   if (!activeSpec) return null;
 
-  const handoffStage = activeSpec.handoff_stage ?? activeSpec.handoff?.stage ?? null;
   const executorHost =
     activeSpec.executor_host ?? activeSpec.handoff?.executor_host ?? null;
   const errorExcerpt =
@@ -199,21 +209,7 @@ export function SpecDrawer({
               {activeSpec.active_gate ? (
                 <StatusBadge value={activeSpec.active_gate} variant="gate" />
               ) : null}
-              {handoffStage === "dispatch" || handoffStage === "handoff" ? (
-                <span className="fc-pill fc-pill-blue fc-mono">
-                  <Laptop className="h-3 w-3" />
-                  {executorHost
-                    ? `Local Dispatch · ${executorHost}`
-                    : "Local Dispatch"}
-                </span>
-              ) : handoffStage === "converge" ? (
-                <span className="fc-pill fc-pill-accent fc-mono">
-                  <Server className="h-3 w-3" />
-                  {executorHost
-                    ? `Shared Converge · ${executorHost}`
-                    : "Shared Converge"}
-                </span>
-              ) : null}
+              <SpecStageBadge spec={activeSpec} />
               {activeSpec.status === "merged" &&
               activeSpec.landed_on_default_branch === false ? (
                 <span className="fc-pill fc-pill-amber">
@@ -268,22 +264,11 @@ export function SpecDrawer({
         {/* Optional Read-Only ADE Context Badges */}
         {hasAdeContext && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {adeProvider ? (
-              <span className="fc-pill fc-pill-neutral fc-mono">
-                <Cpu className="h-3 w-3 opacity-70" />
-                ADE: {adeProvider}
-              </span>
-            ) : null}
-            {adeWorkspaceRef ? (
-              <span className="fc-pill fc-pill-neutral fc-mono">
-                ws: {adeWorkspaceRef}
-              </span>
-            ) : null}
-            {adeSessionRef ? (
-              <span className="fc-pill fc-pill-neutral fc-mono">
-                session: {adeSessionRef}
-              </span>
-            ) : null}
+            <AdeContextBadges
+              provider={adeProvider}
+              workspaceRef={adeWorkspaceRef}
+              sessionRef={adeSessionRef}
+            />
           </div>
         )}
 
@@ -763,6 +748,13 @@ export function SpecDrawer({
           {loadingDetail && !activeSpec.body_markdown ? (
             <div className="fc-panel-muted p-3 text-xs text-[var(--fc-text-muted)]">
               Loading contract body...
+            </div>
+          ) : detailError && !activeSpec.body_markdown ? (
+            <div
+              role="alert"
+              className="rounded-md border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-3 text-xs text-[var(--fc-rose)]"
+            >
+              {detailError}
             </div>
           ) : bodyMode === "raw" ? (
             <pre className="fc-panel-muted fc-mono m-0 overflow-x-auto whitespace-pre-wrap p-3 text-xs leading-relaxed">

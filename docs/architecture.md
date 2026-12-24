@@ -1,106 +1,115 @@
 # Control-Plane Architecture & Sandbox
 
-ForgeCruise separates **persistent engineering intent** (tracked in Git under `.forgecruise/config.yaml` and `specs/`, or inside a dedicated multi-project control-plane workspace via `.forgecruise/workspace.yaml` and `projects/<id>/`) from **ephemeral execution state** (stored in `.forgecruise/state/`, ignored by Git). During active runs and human-gate pauses, transient phases (`active`, `needs_human`) remain exclusively in SQLite WAL and are projected onto `SpecView` without dirtying tracked `spec.md` files.
+ForgeCruise separates **persistent engineering intent** (tracked in Git under `.forgecruise/config.yaml` and `specs/`, or inside a dedicated multi-project control-plane workspace via `.forgecruise/workspace.yaml` and `projects/<id>/`) from **ephemeral execution state** (stored in `.forgecruise/state/`, ignored by Git). During active runs and human-gate pauses, transient phases (`active`, `needs_human`) remain exclusively in SQLite WAL and are projected onto `SpecView` via `forgecruise/projections.py` without dirtying tracked `spec.md` files.
 
 ## Component Map
 
 ```mermaid
 flowchart TD
-    CLI["forgecruise/cli/main.py (Typer + Rich)"] --> WsDaemon["forgecruise/workspace_daemon.py (WorkspaceDaemon)"]
-    CLI --> Engine["forgecruise/engine.py (WorkflowEngine)"]
-    WsDaemon --> Engine
+    CLI["forgecruise/cli/main.py (Thin Typer + Rich CLI)"] --> Factory["forgecruise/factory.py (EngineFactory)"]
+    CLI --> Scheduler["forgecruise/scheduler.py (ConcurrentScheduler + ProcessFileLock)"]
+    CLI --> WsDaemon["forgecruise/workspace_daemon.py (WorkspaceDaemon)"]
+    Scheduler --> Engine["forgecruise/engine/ (WorkflowEngine, Planner, Convergence, MergeQueue, Promotion, Reconciler)"]
+    WsDaemon --> Scheduler
+    Factory --> Engine
     CLI --> RepoMgr["forgecruise/repos.py (RepoManager)"]
-    API["forgecruise/api/app.py (Read-Only FastAPI + Aggregated SSE)"] --> Store["forgecruise/store.py (SQLite WAL + Event Broker)"]
-    API --> Handoff["forgecruise/handoff.py (GitStateChannel fc/state)"]
-    Engine --> SpecStore["forgecruise/specs.py (FilesystemSpecStore)"]
+    API["forgecruise/api/app.py (mode=ro FastAPI + Single-Poller Async SSE)"] --> Proj["forgecruise/projections.py (Read-Only Projections)"]
+    API --> Store["forgecruise/store.py (SQLite WAL + control_intents)"]
+    API --> Handoff["forgecruise/handoff.py (flock-Guarded fc/state CAS & Ephemeral Archival)"]
+    Engine --> SpecStore["forgecruise/specs.py (Locked FilesystemSpecStore)"]
     Engine --> Store
     Engine --> Handoff
-    Engine --> Sandbox["forgecruise/workspace.py (GitWorktreeSandbox)"]
-    Sandbox --> OrcaSandbox["forgecruise/ade/orca.py (OrcaWorktreeSandbox)"]
-    Engine --> ReviewOrch["forgecruise/review.py (ReviewOrchestrator)"]
+    Engine --> Sandbox["forgecruise/workspace.py (Hardened GitWorktreeSandbox)"]
+    Sandbox --> OrcaSandbox["forgecruise/ade/orca.py (OrcaWorktreeSandbox + OrcaWorktreeObserver)"]
+    Engine --> ReviewOrch["forgecruise/review.py (Two-Layer ReviewOrchestrator)"]
     ReviewOrch --> Sandbox
-    ReviewOrch --> Runner["forgecruise/ports.py :: AgentRunner"]
+    ReviewOrch --> Runner["forgecruise/ports.py :: AgentRunner + runners/_protocol.py"]
     Engine --> Runner
-    Engine --> Host["forgecruise/ports.py :: GitHostAdapter"]
+    Engine --> Host["forgecruise/ports.py :: GitHostAdapter + hosts/_common.py"]
     Engine --> Injector["forgecruise/harness/lessons.py (LessonInjector)"]
     Runner --> MockR["runners/mock.py (MockRunner)"]
     Runner --> CodexR["runners/codex.py (CodexRunner)"]
     Runner --> AgyR["runners/antigravity.py (AntigravityRunner)"]
-    Runner --> OrcaR["ade/orca.py (OrcaAgentRunner)"]
+    Runner --> OrcaR["ade/orca.py (Coding-Only OrcaAgentRunner)"]
     Host --> LocalH["hosts/local.py (LocalGitAdapter)"]
     Host --> GitHubH["hosts/github.py (GitHubCLIAdapter)"]
     Host --> GitLabH["hosts/gitlab.py (GitLabAdapter)"]
     Host --> BitbucketH["hosts/bitbucket.py (BitbucketAdapter)"]
 ```
 
-## Multi-Project Workspace Daemon & Team Console
+## Decomposed Engine Package (`forgecruise/engine/`) & Shared Wiring
 
-`WorkspaceDaemon` (`forgecruise/workspace_daemon.py`) orchestrates every registered project under `.forgecruise/workspace.yaml` from a single host (`forgecruise run once --all-projects` / `forgecruise run daemon --all-projects`):
+The orchestration core is decomposed into focused modules under `forgecruise/engine/`, wired consistently through `forgecruise/factory.py`:
 
-- **Per-Project Isolation**: Every project keeps its own SQLite WAL (`state/projects/<id>/runtime.db`), worktree root (`state/projects/<id>/worktrees/`), managed clone (`state/repos/<id>/`), and `GitHostAdapter` (allowing GitHub, GitLab, and Bitbucket projects to coexist in one workspace).
-- **Single Control-Plane Sync per Cycle**: When `handoff_mode: git_state` is enabled, `WorkspaceDaemon` fast-forwards the Spec repository branch and pulls `fc/state` once per cycle before ticking projects.
-- **Global & Per-Project Concurrency Caps**: Honors both workspace-level `max_concurrent_runs` and per-project limits while isolating per-project errors so one misconfigured or failing repository never stalls other projects.
-- **Side-Effect-Free Precheck**: `WorkspaceDaemon.inspect_pending_work(worker_role=..., owner_filter=...)` aggregates each project's `WorkflowEngine.inspect_pending_work(...)` with `project_id` attached for zero-side-effect scheduling probes.
+- **`workflow.py` (`WorkflowEngine`)**: Top-level execution coordinator for single-repo and multi-project ticks, dispatch/converge loops, and runtime lifecycle hooks.
+- **`planner.py`**: Spec scheduling rules, `depends_on` topological eligibility, `path_overlap_policy` conflict avoidance, and side-effect-free `inspect_pending_work`.
+- **`convergence.py`**: Bounded coding/review/autofix convergence loop, progress-aware coding continuations, and backend `ReviewFinding.delta` (`new`, `open`, `recurred`, `fixed`, `escalated`) + `previous_severity` tracking.
+- **`merge_queue.py`**: Per-branch serialized Merge Queue with `trial_merge_verify` freshness checks before landing into advancing target branches.
+- **`promotion.py`**: Integration branch Promotion Spec draining, drift checks (`base_sync_strategy`), and holistic zero-lessons `integration_review`.
+- **`reconciler.py`**: Startup crash recovery reconciling interrupted transient runs (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`).
+- **Shared Cross-Cutting Modules**:
+  - `forgecruise/factory.py`: Shared `EngineFactory` assembling runners, hosts, sandboxes, and `WorktreeObserver` instances identically across CLI, daemon, and tests.
+  - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`), uniform secret redaction, and `OverviewResponse` watermarks.
+  - `forgecruise/hosts/_common.py`: Shared HTTP retry, pagination, PR comment metadata, and auth helpers reused by GitHub, GitLab, and Bitbucket Cloud/Server adapters.
+  - `forgecruise/runners/_protocol.py`: Shared stdin prompt protocol, sanitized subprocess execution, unified `(model, effort)` mapping, and structured JSON output extraction for `agy` and `codex`.
+  - `forgecruise/bot_setup.py`, `forgecruise/doctor.py`, `forgecruise/scaffold.py`, `forgecruise/demo.py`: Focused modules keeping `forgecruise/cli/main.py` thin.
 
-When `forgecruise serve` runs at a multi-project workspace root without `--project`, `create_workspace_app(workspace_root)` serves the strictly read-only Team Console (`GET /api/projects`, workspace-aggregated `/api/overview`, `/api/specs`, `/api/runs`, `/api/harness`, and `/api/events` SSE with `?project=` and `?owner=` filtering). Deploy behind a standard reverse proxy or internal SSO—ForgeCruise requires no external database or custom auth backend.
+## Unified `ConcurrentScheduler`, `ProcessFileLock` & `control_intents`
 
-## Dual Loops (`Dispatch` vs `Converge`) & `fc/state` Cross-Platform Handoff
+`forgecruise/scheduler.py` unifies single-project (`run once --drain`, `run daemon`) and multi-project (`WorkspaceDaemon` with `--all-projects`) execution:
+
+- **Single-Writer `ProcessFileLock`**: Uses fork-safe `fcntl.flock(LOCK_EX | LOCK_NB)` on `<state_dir>/orchestrator.lock` (never unlinking lock inodes and closing inherited fds in forked children) so only one orchestrator mutates runtime state at a time.
+- **Transactional `control_intents` Queue**: When an orchestrator daemon holds `ProcessFileLock`, CLI control mutations (`spec approve`, `run retry`, `run abort`, `pr approve`) enqueue transactional `control_intents` in SQLite WAL; `ConcurrentScheduler` drains them FIFO with expiry, CAS, deduplication, and gate validation.
+- **Event-Driven Worker Pool**: Backfills freed concurrency slots immediately on completion callbacks (`wakeup_event`), enforces global and per-project `max_concurrent_runs`, `max_concurrent_verify`, and `max_concurrent_agent_calls` semaphores, and supports two-stage graceful shutdown (`shutdown_grace_sec`).
+
+## Read-Only `mode=ro` FastAPI & Single-Poller Async SSE
+
+`forgecruise/api/app.py` serves both single-repo and multi-project Team Console modes with strict read-only guarantees:
+
+- **SQLite `mode=ro` Pool**: Opens runtime SQLite connections strictly read-only (`file:...?mode=ro`), making accidental HTTP-layer database writes impossible by construction.
+- **Single-Poller Async SSE Broadcaster (`/api/events`)**: One background poller aggregates SQLite WAL event ledgers and cached `fc/state` handoff snapshots across projects into a bounded ring buffer and fans out to up to `max_clients` subscribers with explicit `epoch:seq` cursors (`since_id`, `epoch`, `Last-Event-ID`).
+- **Clean Watermark & `reset` Contract**: `GET /api/overview` returns `(latest_event_id, event_epoch)` captured before computing the snapshot. The Web Console opens `/api/events?since_id=<watermark>&epoch=<epoch>` once per scope without reconnect loops; on slow-client overflow, evicted history, or epoch mismatch, the broadcaster emits an explicit `event: reset` frame so the client reloads a clean snapshot and resumes from the new watermark.
+
+## Dual Loops (`Dispatch` vs `Converge`) & `flock`-Guarded `fc/state` CAS
 
 `forgecruise/handoff.py` (`GitStateChannel` and `ControlPlaneSyncer`) enables split-stage execution across developer laptops and shared servers without relying on host-specific labels or external databases:
 
-- **Orphan Branch Storage**: `GitStateChannel` stores per-Spec JSON envelopes at `projects/<id>/specs/<SPEC_ID>.json` (or `specs/<SPEC_ID>.json` in single-repo mode) on the orphan `fc/state` branch inside an isolated `.forgecruise/state/handoff-worktree`.
-- **Optimistic Atomic Claims**: Workers claim a Spec via `git push`; non-fast-forward rejection guarantees at most one active executor per Spec.
-- **Live Remote Failure Visibility**: Even when a laptop Dispatch run fails before opening a PR (`pr_number: null`), the `fc/state` envelope records `executor_host`, `gate`, `reason`, and `error_excerpt`. FastAPI reads cached `fc/state` refs strictly read-only (`pull_first=False`) and streams updates over `/api/events` SSE so remote failures appear directly in the Console's `Needs You` banner.
-- **PR Metadata Fallback**: Pull Request descriptions also embed deterministic `<!-- forgecruise:v1 {...} -->` HTML comments for cross-host auditability.
+- **OS `flock`-Guarded `fc/state` CAS**: Every `fc/state` fetch, claim, update, and push acquires a reentrant thread + OS `fcntl.flock` lock (`.forgecruise/state/handoff.lock`) before performing optimistic Compare-And-Swap `git push` against the orphan `fc/state` branch.
+- **Ephemeral Remote Archival (Zero `--autostash`)**: When archiving merged Specs in remote control-plane mode, `ControlPlaneSyncer` checks out an ephemeral detached worktree rooted on `origin/<branch>`, moves `specs/active/<ID>-<slug>` to `specs/archive/`, commits, pushes, and removes the ephemeral worktree in `finally:`—never running `git pull --autostash` against an engineer's dirty working tree.
+- **Live Remote Failure Visibility**: Pre-PR laptop Dispatch failures record `executor_host`, `gate`, `reason`, and `error_excerpt` in `fc/state`; FastAPI reads cached refs read-only and streams `handoff.updated` over `/api/events` SSE.
 
-## Optional Orca ADE Backend & ADE-Agnostic Atomic Primitives
+## Lightweight Orca ADE Integration & Atomic CLI Primitives
 
-`forgecruise/ade/orca.py` implements an optional **Hybrid ADE Execution Backend (Approach A)** without adding any mandatory dependency or weakening control-plane invariants:
+`forgecruise/ade/orca.py` provides an optional **Coding-only** Orca ADE backend paired with a non-fatal `WorktreeObserver` protocol:
 
-- **`OrcaCLIClient` & Safe Binary Resolution**: Resolves the Orca executable safely (`orca.cli_bin` -> `ORCA_CLI_COMMAND` -> `orca-dev` -> `orca-ide` on Linux outside Orca terminals -> `orca`), explicitly refusing Linux GNOME `/usr/bin/orca` and never invoking `orca open` (zero focus stealing). Preserves Orca IPC variables while stripping VCS/API secrets, and retries transient `runtime_unavailable` errors.
-- **`OrcaWorktreeSandbox(GitWorktreeSandbox)`**: Creates background Orca-tracked worktrees (`--no-parent`, omitting `--activate`), aligns branch checkouts with `-c core.hooksPath=/dev/null`, projects lifecycle card status (`in-progress`, `in-review`, `completed`) plus `--unread` attention alerts on `Needs You` gates, attaches GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`, and inherits every deterministic path-guard and `verify_cmd` check from `GitWorktreeSandbox`.
-- **`OrcaAgentRunner` & Decoupled Headless Review**: Runs Coding and Auto-Fix rounds inside a continuous visible Orca chat session (`agent launch` -> `agent send` / `agent wait` / `agent read`, surfacing `RunnerTimeoutError` for progress-aware continuation). By configuring `review_runner: antigravity` (or `codex`), Independent Review remains in a headless OS-sandboxed subprocess with zero lessons injected; even when `runner: orca` is used for review, `OrcaAgentRunner.run_review` always launches a brand-new unlinked session guarded by `WorkflowEngine`'s `snapshot_worktree_state` read-only worktree check.
-- **ADE-Agnostic Atomic Primitives (Approach B)**: `forgecruise/cli/main.py` exposes `--json`-capable single-stage governance commands (`spec claim`, `check paths`, `verify`, `review`, `pr handoff`) and a zero-token `run precheck` probe (exit `0` when actionable work exists, `1` when idle) built directly on `WorkflowEngine` and `GitStateChannel`. When ADE metadata fields (`ade_provider`, `ade_workspace_ref`, `coding_session_ref`, `ade_session_ref`) are unused, they stay `null` and are omitted from the UI.
+- **`OrcaCLIClient` & Safe Binary Resolution**: Resolves the Orca executable safely (`orca.cli_bin` -> `ORCA_CLI_COMMAND` -> `orca-dev` -> `orca-ide` on Linux outside Orca terminals -> `orca`), explicitly refusing Linux GNOME `/usr/bin/orca` and never invoking `orca open`.
+- **`OrcaWorktreeSandbox` & `OrcaWorktreeObserver`**: Creates background Orca-tracked worktrees (`--no-parent`, omitting `--activate`), aligns branch checkouts with `-c core.hooksPath=/dev/null`, and projects lifecycle status (`in-progress`, `in-review`, `completed`), PR/MR links (`orca reference add`), and `--unread` alerts on `Needs You` gates via the non-fatal `WorktreeObserver` interface.
+- **Coding-Only `OrcaAgentRunner`**: Drives Coding and Auto-Fix rounds inside one continuous visible Orca chat session (`session_ref`), honoring unified `(coding_model, coding_effort)`. Independent Review never runs through Orca—it always runs through a decoupled headless OS-sandboxed `review_runner` (`antigravity` or `codex`) with zero lessons injected.
+- **ADE-Agnostic Atomic CLI Primitives & Zero-Token Precheck**: `forgecruise/cli/main.py` exposes `--json`-capable single-stage governance commands (`spec claim`, `check paths`, `verify`, `review`, `pr handoff`) and a zero-token, side-effect-free `run precheck` probe (exit `0` when actionable work exists, `1` when idle).
 
-## Single-Writer SQLite (WAL) Store & SSE Broker
+## Hardened Worktree Sandbox Hygiene
 
-`RuntimeStore` (`forgecruise/store.py`) manages `.forgecruise/state/runtime.db` with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, and an in-process `threading.RLock`:
+`GitWorktreeSandbox` (`forgecruise/workspace.py`) enforces deterministic runtime isolation:
 
-- **`specs_index`**: Cached projection of `specs/active/` and `specs/archive/` contracts joined with dependency edges.
-- **`runs`**: Per-attempt state machine record (`phase`, `branch_name`, `base_sha`, `head_sha`, `autofix_round`, `pr_number`, `needs_human_gate`, stage timings, and injected lesson IDs).
-- **`timeline_steps`**: Ordered multi-round execution ledger (`coding`, `path_check`, `pr_sync`, `review`, `autofix`, `verify`, `merge`, `recovery`) with diff and log excerpts.
-- **`review_findings`**: Structured reviewer verdicts (`blocker`, `major`, `minor`, `nit`) indexed by run and round.
-- **`events`**: Monotonic append-only audit log driving `/api/events` Server-Sent Events. In-process subscribers receive instant `asyncio.Queue` pushes, while cross-process CLI mutations are picked up via lightweight WAL cursor polling.
-- **`local_prs`**: Durable offline Pull Request metadata powering `LocalGitAdapter`.
+1. **Git Hook Disabling**: Every `git` subprocess passes `-c core.hooksPath=/dev/null` so untrusted repository hooks inside a worktree cannot execute arbitrary host scripts.
+2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd` or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
+3. **Path-Boundary & Symlink Sealing**: `evaluate_path_boundaries` and `check_path_boundaries` inspect committed, staged, unstaged, and untracked files, canonicalizing paths and blocking symlink escapes, `.git` mutations, and unauthorized `protected_paths` touches before any commit or push.
+4. **Control-Plane Verification Only**: Python captures the exact subprocess exit code and duration of `verify_cmd` inside the task worktree. The legacy unsandboxed host PoC execution gate has been cleanly removed so review never executes untrusted agent-generated code on the host.
 
-## Worktree Sandbox Hygiene
+## Two-Layer Convergent Review Architecture
 
-`GitWorktreeSandbox` (`forgecruise/workspace.py`) enforces three non-negotiable runtime invariants:
-
-1. **Git Hook Disabling**: Every `git` subprocess passes `-c core.hooksPath=/dev/null` so untrusted or modified repository hooks inside a worktree cannot execute arbitrary host scripts during control-plane inspection or commits.
-2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd`, ephemeral PoC tests, or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
-3. **Control-Plane Verification**: Python never trusts an agent's self-reported test summary. `check_path_boundaries` inspects `git diff` and `git ls-files --others --exclude-standard`, `run_verify` captures the exact subprocess exit code and duration of `verify_cmd`, and `run_ephemeral_poc_test` executes proposed PoC reproducers strictly inside an isolated detached scratch worktree (`<state_dir>/poc-scratch/<uuid>`) that is removed unconditionally in `finally:`.
-
-## Three-Layer Convergent Review Architecture
-
-`ReviewOrchestrator` (`forgecruise/review.py`) wraps `AgentRunner.run_review` in a strictly zero-lessons, read-only (`snapshot_worktree_state`-verified) three-layer review pipeline governed by `review_policy`:
+`ReviewOrchestrator` (`forgecruise/review.py`) wraps `AgentRunner.run_review` in a strictly zero-lessons, read-only (`snapshot_worktree_state`-verified) two-layer review pipeline governed by `review_policy`:
 
 1. **Layer 1 — Frozen-Delta Scoping & Monotonic Convergence Guard**:
    - On Auto-Fix rounds (`round >= 1`), `scope_policy: frozen_delta` restricts blocking verdicts to unresolved items from the Round-0 Issue Ledger (`origin_finding_id` or normalized fingerprint match) or newly introduced defects in `delta_changed_files`; out-of-scope blocking claims on untouched files are deterministically downgraded to `minor` (`disposition: downgraded_out_of_scope`).
-   - `enforce_monotonic_convergence` trips `circuit_breaker_tripped` early if blocking counts stagnate for `max_stagnant_rounds` consecutive Auto-Fix rounds or exhibit ping-pong oscillation, preventing unbounded churn.
+   - `enforce_monotonic_convergence` trips `circuit_breaker_tripped` early if blocking counts stagnate for `max_stagnant_rounds` consecutive Auto-Fix rounds or exhibit ping-pong oscillation.
 2. **Layer 2 — Sharded Round-0 Review & Independent Skeptic Verifier**:
    - When Round-0 diffs exceed `shard_diff_threshold_bytes` (`48 KiB` default), `split_unified_diff_by_file` and `partition_diff_shards` group files by module affinity into up to `max_review_shards` bounded shards reviewed in parallel (`max_parallel_shards`), then merge and deduplicate findings deterministically.
-   - An independent `ReviewMode.SKEPTIC_VERIFY` pass (optionally pinned to a separate `skeptic_verifier_runner` / `skeptic_verifier_antigravity_model`) adversarially audits blocking findings against the read-only worktree, refuting false positives (`disposition: refuted_by_verifier`) without ever escalating severity or fabricating findings.
-3. **Layer 3 — Ephemeral Sandbox PoC Verification Gate ("No Repro, No Block")**:
-   - When `poc_gate_mode` is `core_paths` or `blocking_only`, up to `poc_max_findings_per_round` eligible blocking findings matching `poc_categories` (and `poc_path_globs` for `core_paths`) enter a zero-lessons `ReviewMode.POC_GENERATION` pass that proposes minimal reproducer tests without touching the primary worktree.
-   - Each proposal executes in `GitWorktreeSandbox.run_ephemeral_poc_test` inside a detached scratch worktree with path-traversal/symlink/`.git` guards, disabled Git hooks, sanitized env, and `poc_timeout_sec` bounds:
-     - **Exit `0` (or `repro_possible: false`)**: deterministically **refuted** (`poc_status: refuted`, `disposition: refuted_by_poc`, downgraded to `minor`).
-     - **Exit `1` with genuine assertion/runtime failure**: **confirmed** (`poc_status: confirmed`, `disposition: confirmed_by_poc`), remaining blocking with its bounded `poc_test_excerpt` injected into the next Auto-Fix `CodingRequest` prompt.
-     - **Exit `2`/`3`/`4`/`5`/`124`/`127` or syntax/import/collection/setup/timeout error**: classified **inconclusive** (`poc_status: inconclusive`) and governed by `poc_inconclusive_policy` (`keep_blocking` default for safety, or `downgrade` for strict mode).
+   - An independent `ReviewMode.SKEPTIC_VERIFY` pass (optionally pinned via `skeptic_verifier_runner`, `skeptic_verifier_model`, and `skeptic_verifier_effort`) adversarially audits blocking findings against the read-only worktree, refuting false positives (`disposition: refuted_by_verifier`) without ever escalating severity or fabricating findings.
 
 ## Startup Crash Recovery
 
-Whenever `forgecruise run once` or `forgecruise run daemon` starts, `WorkflowEngine.reconcile_interrupted_runs()` inspects any run left in a transient in-flight phase (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`):
+Whenever `forgecruise run once` or `forgecruise run daemon` starts, `reconciler.py` (`WorkflowEngine.reconcile_interrupted_runs()`) inspects any run left in a transient in-flight phase (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`):
 
 - **Already Merged**: If `GitHostAdapter.get_pull_request` reports `MERGED`, the run transitions to `merged` and archives the Spec to `specs/archive/`.
 - **Interrupted Pre-PR**: If interrupted during initial `coding` before opening a PR, the stale run is marked `aborted` and the Spec resets cleanly to `ready` with a `recovery` timeline step.

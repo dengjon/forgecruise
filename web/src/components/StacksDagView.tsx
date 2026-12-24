@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   Clock,
@@ -13,6 +14,7 @@ import type { SpecView } from "../api/client";
 import {
   classifyActiveBucket,
   isBlockedReady,
+  isLiveSpec,
   isPendingPromotion,
   isRunnableReady,
   specKey,
@@ -39,6 +41,22 @@ interface DagStack {
   specs: SpecView[];
 }
 
+type CycleState = "none" | "self-loop" | "cycle" | "cycle-blocked";
+
+interface DagColumn {
+  key: string;
+  label: string;
+  depthIdx: number;
+  isCycleColumn: boolean;
+  specs: SpecView[];
+}
+
+interface DagLayout {
+  columns: DagColumn[];
+  cycleStateByKey: Map<string, CycleState>;
+  hasCycles: boolean;
+}
+
 const BUCKET_RANK: Record<string, number> = {
   needs_you: 0,
   active: 1,
@@ -58,78 +76,74 @@ function stackMapKey(
   return `${projectScopeOf(projectId)}\0${branch}`;
 }
 
-function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
-  interface StackEntry {
-    projectScope: string;
-    projectId: string | null;
-    branch: string;
+function resolveSpecDefaultBranch(
+  spec: SpecView,
+  fallbackDefaultBranch: string,
+): string {
+  const perSpec = spec.project_default_branch?.trim();
+  if (perSpec) return perSpec;
+  const fallback = fallbackDefaultBranch.trim();
+  if (fallback && fallback !== "multi") return fallback;
+  return "main";
+}
+
+function promotionMemberIdSet(promo: SpecView): Set<string> | null {
+  if (Array.isArray(promo.branch_member_ids)) {
+    return new Set(promo.branch_member_ids);
   }
+  return null;
+}
 
-  const promoByStackKey = new Map<string, SpecView>();
-  const stackEntries = new Map<string, StackEntry>();
-
-  for (const spec of specs) {
-    const projectId = spec.project_id ?? null;
-    const projectScope = projectScopeOf(projectId);
-    if (spec.promote_from) {
-      const mapKey = stackMapKey(projectId, spec.promote_from);
-      promoByStackKey.set(mapKey, spec);
-      if (!stackEntries.has(mapKey)) {
-        stackEntries.set(mapKey, {
-          projectScope,
-          projectId,
-          branch: spec.promote_from,
-        });
-      }
-    } else if (spec.target_branch && spec.target_branch !== defaultBranch) {
-      const mapKey = stackMapKey(projectId, spec.target_branch);
-      if (!stackEntries.has(mapKey)) {
-        stackEntries.set(mapKey, {
-          projectScope,
-          projectId,
-          branch: spec.target_branch,
-        });
-      }
-    }
-  }
-
+function buildStacks(specs: SpecView[], fallbackDefaultBranch: string): DagStack[] {
   const assignedKeys = new Set<string>();
   const stacks: DagStack[] = [];
 
-  const sortedEntries = Array.from(stackEntries.entries()).sort(([, a], [, b]) => {
-    const branchDiff = a.branch.localeCompare(b.branch);
-    if (branchDiff !== 0) return branchDiff;
-    return a.projectScope.localeCompare(b.projectScope);
-  });
+  // 1. Build stacks owned by explicit promotion specs using actual promotion member IDs
+  const promoSpecs = specs
+    .filter((s) => Boolean(s.promote_from))
+    .sort((a, b) => {
+      const branchDiff = (a.promote_from ?? "").localeCompare(
+        b.promote_from ?? "",
+      );
+      if (branchDiff !== 0) return branchDiff;
+      const projDiff = projectScopeOf(a.project_id).localeCompare(
+        projectScopeOf(b.project_id),
+      );
+      if (projDiff !== 0) return projDiff;
+      return a.id.localeCompare(b.id);
+    });
 
-  for (const [mapKey, entry] of sortedEntries) {
-    const promo = promoByStackKey.get(mapKey) ?? null;
-    const members = specs.filter(
-      (s) =>
-        projectScopeOf(s.project_id) === entry.projectScope &&
-        ((!s.promote_from && s.target_branch === entry.branch) ||
-          s.promote_from === entry.branch ||
-          (promo != null && specKey(s) === specKey(promo))),
-    );
-    if (members.length === 0) continue;
+  for (const promo of promoSpecs) {
+    const branch = promo.promote_from!;
+    const projectId = promo.project_id ?? null;
+    const projectScope = projectScopeOf(projectId);
+    const explicitMembers = promotionMemberIdSet(promo);
+
+    const members = specs.filter((s) => {
+      if (projectScopeOf(s.project_id) !== projectScope) return false;
+      if (specKey(s) === specKey(promo)) return true;
+      if (assignedKeys.has(specKey(s))) return false;
+      if (explicitMembers !== null) {
+        return explicitMembers.has(s.id);
+      }
+      return !s.promote_from && s.target_branch === branch;
+    });
 
     for (const m of members) {
       assignedKeys.add(specKey(m));
     }
 
-    const nonPromoMembers = members.filter((m) => !m.promote_from);
-    const mergedCount = promo
-      ? promo.branch_merged_count
-      : nonPromoMembers.filter((m) => m.status === "merged").length;
-    const totalCount = promo
-      ? Math.max(promo.branch_total_count, nonPromoMembers.length)
-      : nonPromoMembers.length;
+    const nonPromoMembers = members.filter((m) => specKey(m) !== specKey(promo));
+    const mergedCount = promo.branch_merged_count;
+    const totalCount = Math.max(promo.branch_total_count, nonPromoMembers.length);
 
     stacks.push({
-      key: `stack:${entry.projectScope}:${entry.branch}`,
-      projectId: entry.projectId,
-      title: entry.branch,
-      targetBranch: promo?.target_branch ?? defaultBranch,
+      key: `stack:${projectScope}:${branch}:${promo.id}`,
+      projectId,
+      title: branch,
+      targetBranch:
+        promo.target_branch ||
+        resolveSpecDefaultBranch(promo, fallbackDefaultBranch),
       isPromotionStack: true,
       promotionSpec: promo,
       mergedCount,
@@ -138,13 +152,90 @@ function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
     });
   }
 
+  // 2. Group remaining specs targeting non-default integration branches per project
+  interface BranchEntry {
+    projectScope: string;
+    projectId: string | null;
+    branch: string;
+    targetBranch: string;
+  }
+  const unpromotedBranches = new Map<string, BranchEntry>();
+
+  for (const spec of specs) {
+    if (assignedKeys.has(specKey(spec))) continue;
+    const specDefaultBranch = resolveSpecDefaultBranch(
+      spec,
+      fallbackDefaultBranch,
+    );
+    if (spec.target_branch && spec.target_branch !== specDefaultBranch) {
+      const projectId = spec.project_id ?? null;
+      const projectScope = projectScopeOf(projectId);
+      const mapKey = stackMapKey(projectId, spec.target_branch);
+      if (!unpromotedBranches.has(mapKey)) {
+        unpromotedBranches.set(mapKey, {
+          projectScope,
+          projectId,
+          branch: spec.target_branch,
+          targetBranch: specDefaultBranch,
+        });
+      }
+    }
+  }
+
+  const sortedUnpromoted = Array.from(unpromotedBranches.values()).sort(
+    (a, b) => {
+      const branchDiff = a.branch.localeCompare(b.branch);
+      if (branchDiff !== 0) return branchDiff;
+      return a.projectScope.localeCompare(b.projectScope);
+    },
+  );
+
+  for (const entry of sortedUnpromoted) {
+    const members = specs.filter(
+      (s) =>
+        !assignedKeys.has(specKey(s)) &&
+        projectScopeOf(s.project_id) === entry.projectScope &&
+        !s.promote_from &&
+        s.target_branch === entry.branch,
+    );
+    if (members.length === 0) continue;
+
+    for (const m of members) {
+      assignedKeys.add(specKey(m));
+    }
+
+    stacks.push({
+      key: `stack:${entry.projectScope}:${entry.branch}`,
+      projectId: entry.projectId,
+      title: entry.branch,
+      targetBranch: entry.targetBranch,
+      isPromotionStack: true,
+      promotionSpec: null,
+      mergedCount: members.filter((m) => m.status === "merged").length,
+      totalCount: members.length,
+      specs: members,
+    });
+  }
+
+  // 3. Collect remaining standalone specs targeting each project's own default branch
   const standalone = specs.filter((s) => !assignedKeys.has(specKey(s)));
   if (standalone.length > 0) {
+    const distinctDefaultBranches = Array.from(
+      new Set(
+        standalone.map((s) =>
+          resolveSpecDefaultBranch(s, fallbackDefaultBranch),
+        ),
+      ),
+    );
+    const singleDefault =
+      distinctDefaultBranches.length === 1 ? distinctDefaultBranches[0] : null;
     stacks.push({
       key: "stack:__standalone__",
       projectId: null,
-      title: `Standalone (${defaultBranch})`,
-      targetBranch: defaultBranch,
+      title: singleDefault
+        ? `Standalone (${singleDefault})`
+        : "Standalone (Default Branches)",
+      targetBranch: singleDefault ?? "default",
       isPromotionStack: false,
       promotionSpec: null,
       mergedCount: standalone.filter((s) => s.status === "merged").length,
@@ -156,92 +247,207 @@ function buildStacks(specs: SpecView[], defaultBranch: string): DagStack[] {
   return stacks;
 }
 
-function computeTopologicalColumns(stackSpecs: SpecView[]): SpecView[][] {
+function sortSpecColumn(items: SpecView[]): void {
+  items.sort((a, b) => {
+    const rankDiff =
+      (BUCKET_RANK[classifyActiveBucket(a)] ?? 9) -
+      (BUCKET_RANK[classifyActiveBucket(b)] ?? 9);
+    if (rankDiff !== 0) return rankDiff;
+    const idDiff = a.id.localeCompare(b.id);
+    if (idDiff !== 0) return idDiff;
+    return projectScopeOf(a.project_id).localeCompare(
+      projectScopeOf(b.project_id),
+    );
+  });
+}
+
+function canReachSelf(
+  start: string,
+  children: Map<string, Set<string>>,
+  allowed: Set<string>,
+): boolean {
+  const visited = new Set<string>();
+  const queue = Array.from(children.get(start) ?? []).filter((n) =>
+    allowed.has(n),
+  );
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    if (curr === start) return true;
+    if (visited.has(curr)) continue;
+    visited.add(curr);
+    for (const next of children.get(curr) ?? []) {
+      if (allowed.has(next) && !visited.has(next)) {
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+function computeDagLayout(stackSpecs: SpecView[]): DagLayout {
   const byKey = new Map<string, SpecView>();
+  const parents = new Map<string, Set<string>>();
+  const children = new Map<string, Set<string>>();
+  const selfLoops = new Set<string>();
+
   for (const spec of stackSpecs) {
-    byKey.set(specKey(spec), spec);
+    const k = specKey(spec);
+    byKey.set(k, spec);
+    parents.set(k, new Set());
+    children.set(k, new Set());
   }
 
-  const memo = new Map<string, number>();
-
-  const depthOf = (key: string, visiting: Set<string>): number => {
-    const cached = memo.get(key);
-    if (cached !== undefined) return cached;
-    if (visiting.has(key)) return 0; // cycle guard
-
-    const spec = byKey.get(key);
-    if (!spec) return 0;
-
-    visiting.add(key);
-    const parents = new Set<string>();
-    const specProjectScope = projectScopeOf(spec.project_id);
-    for (const dep of spec.depends_on ?? []) {
-      const depKey = specKey({ id: dep, project_id: spec.project_id });
-      if (byKey.has(depKey) && depKey !== key) {
-        parents.add(depKey);
-      }
+  const addDependencyEdge = (parentKey: string, childKey: string) => {
+    if (!byKey.has(parentKey) || !byKey.has(childKey)) return;
+    if (parentKey === childKey) {
+      selfLoops.add(childKey);
+      return;
     }
-    if (spec.promote_from) {
-      for (const memberId of spec.branch_member_ids ?? []) {
-        const memberKey = specKey({ id: memberId, project_id: spec.project_id });
-        if (byKey.has(memberKey) && memberKey !== key) {
-          parents.add(memberKey);
-        }
-      }
-      for (const other of stackSpecs) {
-        const otherKey = specKey(other);
-        if (
-          otherKey !== key &&
-          projectScopeOf(other.project_id) === specProjectScope &&
-          !other.promote_from &&
-          other.target_branch === spec.promote_from
-        ) {
-          parents.add(otherKey);
-        }
-      }
-    }
-
-    let maxParentDepth = -1;
-    for (const parentKey of parents) {
-      maxParentDepth = Math.max(maxParentDepth, depthOf(parentKey, visiting));
-    }
-    visiting.delete(key);
-
-    const depth = maxParentDepth + 1;
-    memo.set(key, depth);
-    return depth;
+    parents.get(childKey)!.add(parentKey);
+    children.get(parentKey)!.add(childKey);
   };
 
-  let maxDepth = 0;
   for (const spec of stackSpecs) {
-    maxDepth = Math.max(maxDepth, depthOf(specKey(spec), new Set()));
+    const childKey = specKey(spec);
+    const specProjectScope = projectScopeOf(spec.project_id);
+
+    for (const dep of spec.depends_on ?? []) {
+      const depKey = specKey({ id: dep, project_id: spec.project_id });
+      addDependencyEdge(depKey, childKey);
+    }
+
+    if (spec.promote_from) {
+      const explicitMembers = promotionMemberIdSet(spec);
+      if (explicitMembers !== null) {
+        for (const memberId of explicitMembers) {
+          const memberKey = specKey({
+            id: memberId,
+            project_id: spec.project_id,
+          });
+          if (memberKey !== childKey) {
+            addDependencyEdge(memberKey, childKey);
+          }
+        }
+      } else {
+        for (const other of stackSpecs) {
+          const otherKey = specKey(other);
+          if (
+            otherKey !== childKey &&
+            projectScopeOf(other.project_id) === specProjectScope &&
+            !other.promote_from &&
+            other.target_branch === spec.promote_from
+          ) {
+            addDependencyEdge(otherKey, childKey);
+          }
+        }
+      }
+    }
   }
 
-  const columns: SpecView[][] = Array.from({ length: maxDepth + 1 }, () => []);
-  for (const spec of stackSpecs) {
-    const colIdx = memo.get(specKey(spec)) ?? 0;
-    columns[colIdx].push(spec);
+  // Kahn's topological layering guarantees non-empty Stage 1..N for all acyclic nodes
+  const inDegree = new Map<string, number>();
+  const depth = new Map<string, number>();
+  const queue: string[] = [];
+
+  for (const k of byKey.keys()) {
+    const deg = parents.get(k)!.size + (selfLoops.has(k) ? 1 : 0);
+    inDegree.set(k, deg);
+    if (deg === 0) {
+      depth.set(k, 0);
+      queue.push(k);
+    }
   }
 
-  for (const col of columns) {
-    col.sort((a, b) => {
-      const rankDiff =
-        (BUCKET_RANK[classifyActiveBucket(a)] ?? 9) -
-        (BUCKET_RANK[classifyActiveBucket(b)] ?? 9);
-      if (rankDiff !== 0) return rankDiff;
-      const idDiff = a.id.localeCompare(b.id);
-      if (idDiff !== 0) return idDiff;
-      return projectScopeOf(a.project_id).localeCompare(
-        projectScopeOf(b.project_id),
-      );
+  const resolved = new Set<string>();
+  while (queue.length > 0) {
+    const u = queue.shift()!;
+    resolved.add(u);
+    const uDepth = depth.get(u) ?? 0;
+    for (const v of children.get(u) ?? []) {
+      depth.set(v, Math.max(depth.get(v) ?? 0, uDepth + 1));
+      const nextDeg = (inDegree.get(v) ?? 1) - 1;
+      inDegree.set(v, nextDeg);
+      if (nextDeg === 0) {
+        queue.push(v);
+      }
+    }
+  }
+
+  const cycleStateByKey = new Map<string, CycleState>();
+  const remainingKeys = new Set<string>();
+
+  for (const k of byKey.keys()) {
+    if (resolved.has(k)) {
+      cycleStateByKey.set(k, "none");
+    } else {
+      remainingKeys.add(k);
+    }
+  }
+
+  for (const k of remainingKeys) {
+    if (selfLoops.has(k)) {
+      cycleStateByKey.set(k, "self-loop");
+    } else if (canReachSelf(k, children, remainingKeys)) {
+      cycleStateByKey.set(k, "cycle");
+    } else {
+      cycleStateByKey.set(k, "cycle-blocked");
+    }
+  }
+
+  const columnsByDepth = new Map<number, SpecView[]>();
+  for (const k of resolved) {
+    const d = depth.get(k) ?? 0;
+    const list = columnsByDepth.get(d) ?? [];
+    list.push(byKey.get(k)!);
+    columnsByDepth.set(d, list);
+  }
+
+  const sortedDepths = Array.from(columnsByDepth.keys()).sort((a, b) => a - b);
+  const columns: DagColumn[] = sortedDepths.map((d, idx) => {
+    const items = columnsByDepth.get(d) ?? [];
+    sortSpecColumn(items);
+    return {
+      key: `stage-${idx}`,
+      label: `Stage ${idx + 1}`,
+      depthIdx: idx,
+      isCycleColumn: false,
+      specs: items,
+    };
+  });
+
+  if (remainingKeys.size > 0) {
+    const cycleRank: Record<CycleState, number> = {
+      "self-loop": 0,
+      cycle: 1,
+      "cycle-blocked": 2,
+      none: 3,
+    };
+    const cycleSpecs = Array.from(remainingKeys).map((k) => byKey.get(k)!);
+    cycleSpecs.sort((a, b) => {
+      const stateDiff =
+        cycleRank[cycleStateByKey.get(specKey(a)) ?? "none"] -
+        cycleRank[cycleStateByKey.get(specKey(b)) ?? "none"];
+      if (stateDiff !== 0) return stateDiff;
+      return a.id.localeCompare(b.id);
+    });
+    columns.push({
+      key: "cycle-blocked",
+      label: "Cycle / Blocked",
+      depthIdx: columns.length,
+      isCycleColumn: true,
+      specs: cycleSpecs,
     });
   }
 
-  return columns;
+  return {
+    columns,
+    cycleStateByKey,
+    hasCycles: remainingKeys.size > 0,
+  };
 }
 
 function renderNodeReadiness(spec: SpecView) {
-  if (spec.status === "active" && spec.latest_run_phase) {
+  if (isLiveSpec(spec) && spec.latest_run_phase) {
     return <StatusBadge value={spec.latest_run_phase} />;
   }
   if (isRunnableReady(spec)) {
@@ -269,6 +475,34 @@ function renderNodeReadiness(spec: SpecView) {
     );
   }
   return <StatusBadge value={spec.status} />;
+}
+
+function renderCycleBadge(cycleState: CycleState) {
+  if (cycleState === "self-loop") {
+    return (
+      <span className="fc-pill fc-pill-rose !text-[10px]">
+        <AlertTriangle className="h-2.5 w-2.5" />
+        Self-Loop Cycle
+      </span>
+    );
+  }
+  if (cycleState === "cycle") {
+    return (
+      <span className="fc-pill fc-pill-rose !text-[10px]">
+        <AlertTriangle className="h-2.5 w-2.5" />
+        Dependency Cycle
+      </span>
+    );
+  }
+  if (cycleState === "cycle-blocked") {
+    return (
+      <span className="fc-pill fc-pill-amber !text-[10px]">
+        <AlertTriangle className="h-2.5 w-2.5" />
+        Blocked by Cycle
+      </span>
+    );
+  }
+  return null;
 }
 
 export function StacksDagView({
@@ -310,19 +544,23 @@ export function StacksDagView({
         );
       }
       if (spec.promote_from) {
-        for (const memberId of spec.branch_member_ids ?? []) {
-          addEdge(
-            specKey({ id: memberId, project_id: spec.project_id }),
-            currentKey,
-          );
-        }
-        for (const other of specs) {
-          if (
-            projectScopeOf(other.project_id) === specProjectScope &&
-            !other.promote_from &&
-            other.target_branch === spec.promote_from
-          ) {
-            addEdge(specKey(other), currentKey);
+        const explicitMembers = promotionMemberIdSet(spec);
+        if (explicitMembers !== null) {
+          for (const memberId of explicitMembers) {
+            addEdge(
+              specKey({ id: memberId, project_id: spec.project_id }),
+              currentKey,
+            );
+          }
+        } else {
+          for (const other of specs) {
+            if (
+              projectScopeOf(other.project_id) === specProjectScope &&
+              !other.promote_from &&
+              other.target_branch === spec.promote_from
+            ) {
+              addEdge(specKey(other), currentKey);
+            }
           }
         }
       }
@@ -393,7 +631,9 @@ export function StacksDagView({
       </div>
 
       {stacks.map((stack) => {
-        const columns = computeTopologicalColumns(stack.specs);
+        const { columns, cycleStateByKey, hasCycles } = computeDagLayout(
+          stack.specs,
+        );
         const pct =
           stack.totalCount > 0
             ? Math.min((stack.mergedCount / stack.totalCount) * 100, 100)
@@ -444,6 +684,12 @@ export function StacksDagView({
                     {stack.promotionSpec.id}
                   </button>
                 ) : null}
+                {hasCycles ? (
+                  <span className="fc-pill fc-pill-rose !text-[10.5px]">
+                    <AlertTriangle className="h-3 w-3" />
+                    Dependency cycle detected
+                  </span>
+                ) : null}
               </div>
 
               {stack.isPromotionStack && (
@@ -469,19 +715,30 @@ export function StacksDagView({
 
             <div className="overflow-x-auto p-4">
               <div className="flex items-start gap-4">
-                {columns.map((columnSpecs, depthIdx) => (
+                {columns.map((column) => (
                   <div
-                    key={`${stack.key}-col-${depthIdx}`}
+                    key={`${stack.key}-${column.key}`}
                     className="w-64 shrink-0 space-y-2.5"
-                    data-dag-depth={depthIdx}
+                    data-dag-depth={column.depthIdx}
+                    data-dag-cycle-col={column.isCycleColumn ? "true" : undefined}
                   >
                     <div className="fc-mono flex items-center justify-between text-[10.5px] uppercase tracking-wider text-[var(--fc-text-muted)]">
-                      <span>Stage {depthIdx + 1}</span>
-                      <span>{columnSpecs.length}</span>
+                      <span
+                        className={
+                          column.isCycleColumn
+                            ? "font-semibold text-[var(--fc-rose)]"
+                            : undefined
+                        }
+                      >
+                        {column.label}
+                      </span>
+                      <span>{column.specs.length}</span>
                     </div>
 
-                    {columnSpecs.map((spec) => {
+                    {column.specs.map((spec) => {
                       const currentKey = specKey(spec);
+                      const cycleState =
+                        cycleStateByKey.get(currentKey) ?? "none";
                       const isSelf = hoveredSpecKey === currentKey;
                       const isUpstream = hoveredUpstream.has(currentKey);
                       const isDownstream = hoveredDownstream.has(currentKey);
@@ -529,7 +786,10 @@ export function StacksDagView({
                               }
                             : isDimmed
                               ? { opacity: 0.45 }
-                              : {};
+                              : cycleState === "self-loop" ||
+                                  cycleState === "cycle"
+                                ? { borderColor: "var(--fc-rose-border)" }
+                                : {};
 
                       return (
                         <article
@@ -537,6 +797,7 @@ export function StacksDagView({
                           data-dag-node={spec.id}
                           data-dag-key={currentKey}
                           data-highlight={highlightState}
+                          data-cycle-state={cycleState}
                           onMouseEnter={() => setHoveredSpecKey(currentKey)}
                           onMouseLeave={() => setHoveredSpecKey(null)}
                           onClick={() => onSelectSpec(spec.id, spec.project_id)}
@@ -558,6 +819,12 @@ export function StacksDagView({
                             {renderNodeReadiness(spec)}
                           </div>
 
+                          {cycleState !== "none" ? (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {renderCycleBadge(cycleState)}
+                            </div>
+                          ) : null}
+
                           <div
                             className="line-clamp-2 text-xs font-medium leading-snug text-[var(--fc-text)]"
                             title={spec.title}
@@ -570,9 +837,7 @@ export function StacksDagView({
                               <div className="flex items-center justify-between gap-1 text-[10.5px]">
                                 <span className="fc-pill fc-pill-accent fc-mono max-w-[165px] overflow-hidden !text-[10px]">
                                   <GitMerge className="h-2.5 w-2.5 shrink-0" />
-                                  <span className="truncate">
-                                    PROMOTE
-                                  </span>
+                                  <span className="truncate">PROMOTE</span>
                                 </span>
                                 <span className="fc-mono text-[var(--fc-text-secondary)]">
                                   {spec.branch_merged_count}/

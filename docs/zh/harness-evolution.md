@@ -10,11 +10,12 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 
 `forgecruise harness report` 与 Web 控制台 `Harness` 视图实时计算以下指标：
 
-1. **吞吐与结果分布**：`total_runs`（总运行次数）、`merged_runs`（已合入）、`needs_human_runs`（等待人工介入）、`aborted_runs`（已中止）。
-2. **一次审查通过率（`first_pass_review_rate`）**：首轮（Round 0）独立代码审查即达到 `0 Blocker / 0 Major` 的运行占比。该指标直接反映编码 Agent 结合现有仓内经验后的首发质量。
+1. **吞吐与结果分布**：`total_runs`（总运行次数）、`merged_runs`（已合入）、`active_runs`（运行中）、`needs_human_runs`（等待人工介入）、`aborted_runs`（已中止）。
+2. **一次审查通过率（`first_pass_review_rate`）**：以实际进入审查的运行数（`reviewed_runs_count`）为分母，统计首轮（Round 0）独立代码审查即达到 `0 Blocker / 0 Major` 的运行占比，真实反映编码 Agent 结合现有仓内经验后的首发质量。
 3. **平均自动修复轮次（`avg_autofix_rounds`）**：每次运行消耗的平均修复迭代次数。当经验库有效命中高频踩坑点时，该均值应随时间稳步下降。
-4. **人工介入率（`human_intervention_rate`）**：触发四个 `Needs You` 门控的运行比例，用于衡量自主边界设置的合理度。
-5. **分阶段耗时分位数（`P50` / `P95`）**：分别统计 `coding_ms`、`review_ms`、`autofix_ms` 与 `verify_ms`，快速识别拖慢反馈闭环的慢测试瓶颈。
+4. **人工介入率（`human_intervention_rate`）**：统计历史上曾触发四个 `Needs You` 门控的运行比例（`human_intervened_runs_count`），用于衡量自主边界设置的合理度。
+5. **误报过滤率（`false_positive_filter_rate`）**：独立 Skeptic Verifier 证伪阻塞发现的占比（`findings_refuted_count / blocking_findings_evaluated_count`），透明呈现收敛审查对假阳性的过滤收益。
+6. **分阶段耗时分位数（`P50` / `P95`）**：分别统计 `coding_ms`、`review_ms`、`autofix_ms` 与 `verify_ms`，快速识别拖慢反馈闭环的慢测试瓶颈。
 
 ---
 

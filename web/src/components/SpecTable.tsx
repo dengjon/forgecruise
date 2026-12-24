@@ -1,18 +1,13 @@
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
-  Cpu,
   ExternalLink,
   FolderGit2,
   GitBranch,
   GitMerge,
   GitPullRequest,
-  Laptop,
   Play,
-  Server,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { SpecView } from "../api/client";
@@ -20,6 +15,7 @@ import { formatElapsed, isSafeHttpUrl } from "../utils/format";
 import {
   classifyActiveBucket,
   isBlockedReady,
+  isLiveSpec,
   isPendingPromotion,
   isRunnableReady,
   specKey,
@@ -27,6 +23,8 @@ import {
   type SpecGroupBy,
 } from "../utils/specPartitions";
 import type { SpecPartition } from "../utils/urlState";
+import { CopyCommandButton } from "./CopyCommand";
+import { AdeContextBadges, SpecStageBadge } from "./StageBadges";
 import { StatusBadge } from "./StatusBadge";
 
 interface SpecTableProps {
@@ -61,47 +59,8 @@ const ACTIVE_BUCKET_LABELS: Record<PipelineFunnelKey, string> = {
   pending_promotion: "Pending Promotion",
 };
 
-function QuickCopyButton({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(command);
-      }
-    } catch {
-      // Ignore clipboard failures in restricted contexts
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={(e) => void handleCopy(e)}
-      aria-label={`Copy CLI command: ${command}`}
-      title={command}
-      className="fc-btn !px-2 !py-0.5 !text-[11px]"
-    >
-      {copied ? (
-        <>
-          <Check className="h-3 w-3 text-[var(--fc-emerald)]" />
-          <span>Copied</span>
-        </>
-      ) : (
-        <>
-          <Copy className="h-3 w-3 opacity-70" />
-          <span>Copy CLI</span>
-        </>
-      )}
-    </button>
-  );
-}
-
 function renderStatusCell(spec: SpecView) {
-  if (spec.status === "active" && spec.latest_run_phase) {
+  if (isLiveSpec(spec) && spec.latest_run_phase) {
     return (
       <div className="flex flex-wrap items-center gap-1">
         <StatusBadge value={spec.latest_run_phase} />
@@ -144,40 +103,14 @@ function renderStatusCell(spec: SpecView) {
 
 function renderStageMeta(spec: SpecView) {
   const stage = spec.handoff_stage ?? spec.handoff?.stage ?? null;
-  const host = spec.executor_host ?? spec.handoff?.executor_host ?? null;
   const adeProvider = spec.handoff?.ade_provider ?? null;
 
   if (!stage && !adeProvider) return null;
 
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1">
-      {stage === "dispatch" || stage === "handoff" ? (
-        <span
-          className={`fc-pill fc-mono !text-[10px] ${
-            spec.handoff_state === "needs_human" || spec.active_gate != null
-              ? "fc-pill-rose"
-              : "fc-pill-blue"
-          }`}
-        >
-          <Laptop className="h-2.5 w-2.5 shrink-0" />
-          <span className="truncate">
-            {host ? `Local Dispatch · ${host}` : "Local Dispatch"}
-          </span>
-        </span>
-      ) : stage === "converge" ? (
-        <span className="fc-pill fc-pill-accent fc-mono !text-[10px]">
-          <Server className="h-2.5 w-2.5 shrink-0" />
-          <span className="truncate">
-            {host ? `Shared Converge · ${host}` : "Shared Converge"}
-          </span>
-        </span>
-      ) : null}
-      {adeProvider ? (
-        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-          <Cpu className="h-2.5 w-2.5 shrink-0" />
-          ADE: {adeProvider}
-        </span>
-      ) : null}
+      <SpecStageBadge spec={spec} compact />
+      <AdeContextBadges provider={adeProvider} compact providerOnly />
     </div>
   );
 }
@@ -230,7 +163,11 @@ function groupSpecs(
   if (groupBy === "branch") {
     const byBranch = new Map<string, SpecView[]>();
     for (const spec of specs) {
-      const stackBranch = spec.promote_from || spec.target_branch || "main";
+      const stackBranch =
+        spec.promote_from ||
+        spec.target_branch ||
+        spec.project_default_branch ||
+        "main";
       const list = byBranch.get(stackBranch) ?? [];
       list.push(spec);
       byBranch.set(stackBranch, list);
@@ -358,7 +295,7 @@ export function SpecTable({
                             )
                           : 0;
                       const liveElapsed =
-                        spec.status === "active" && spec.latest_run_started_at
+                        isLiveSpec(spec) && spec.latest_run_started_at
                           ? formatElapsed(spec.latest_run_started_at, nowMs)
                           : "";
 
@@ -544,7 +481,13 @@ export function SpecTable({
                               {!spec.latest_run_id &&
                               !spec.pr_number &&
                               spec.suggested_cli ? (
-                                <QuickCopyButton command={spec.suggested_cli} />
+                                <CopyCommandButton
+                                  command={spec.suggested_cli}
+                                  label="Copy CLI"
+                                  ariaLabel={`Copy CLI command: ${spec.suggested_cli}`}
+                                  stopPropagation
+                                  className="fc-btn !px-2 !py-0.5 !text-[11px]"
+                                />
                               ) : null}
 
                               {!spec.latest_run_id &&
