@@ -23,6 +23,9 @@ from forgecruise.models import (
     ReviewResult,
 )
 from forgecruise.runners._protocol import (
+    CODEX_LEDGER_AUDIT_JSON_SCHEMA,
+    CODEX_REVIEW_JSON_SCHEMA,
+    CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
     LEDGER_AUDIT_JSON_SCHEMA,
@@ -359,7 +362,9 @@ class CodexRunner:
                 fd, tmp_name = tempfile.mkstemp(prefix="fc-codex-schema-", suffix=".json")
                 schema_file = Path(tmp_name)
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(review_json_schema_for_mode(request.review_mode))
+                    handle.write(
+                        review_json_schema_for_mode(request.review_mode, openai_strict=True)
+                    )
                 schema_flags = ["--output-schema", str(schema_file)]
 
             argv = [
@@ -417,6 +422,9 @@ class CodexRunner:
 
 __all__ = [
     "CODEX_EXTRA_ENV_KEYS",
+    "CODEX_LEDGER_AUDIT_JSON_SCHEMA",
+    "CODEX_REVIEW_JSON_SCHEMA",
+    "CODEX_SKEPTIC_VERIFY_JSON_SCHEMA",
     "DEFAULT_CODING_TIMEOUT_SEC",
     "DEFAULT_REVIEW_TIMEOUT_SEC",
     "LEDGER_AUDIT_JSON_SCHEMA",

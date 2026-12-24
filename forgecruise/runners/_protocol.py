@@ -137,10 +137,37 @@ class _LedgerAuditSchema(BaseModel):
     resolutions: list[_LedgerAuditResolutionSchemaItem]
 
 
-def _normalize_schema_node(node: Any, defs: dict[str, Any]) -> Any:
-    """Resolve `$ref` inline and convert Pydantic v2 nullable `anyOf` to `type: [T, 'null']`."""
+_OPENAI_UNSUPPORTED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+    }
+)
+
+
+def _normalize_schema_node(
+    node: Any,
+    defs: dict[str, Any],
+    *,
+    openai_strict: bool = False,
+) -> Any:
+    """Resolve `$ref` inline and normalize Pydantic v2 JSON schema nodes.
+
+    When `openai_strict=False` (default, used by `AntigravityRunner`), converts nullable
+    `anyOf: [T, null]` to `type: [T, 'null']`. When `openai_strict=True` (used by
+    `CodexRunner --output-schema`), enforces OpenAI Structured Outputs strict-mode rules:
+    every object sets `additionalProperties: false` and lists every key of `properties` in
+    `required`, nullable unions keep standard `anyOf`, and unsupported constraint keywords
+    are stripped. Property names inside `"properties"` maps are never stripped.
+    """
     if isinstance(node, list):
-        return [_normalize_schema_node(item, defs) for item in node]
+        return [_normalize_schema_node(item, defs, openai_strict=openai_strict) for item in node]
     if not isinstance(node, dict):
         return node
 
@@ -149,10 +176,14 @@ def _normalize_schema_node(node: Any, defs: dict[str, Any]) -> Any:
         if ref_target.startswith("#/$defs/"):
             def_name = ref_target[len("#/$defs/") :]
             if def_name in defs:
-                return _normalize_schema_node(defs[def_name], defs)
+                return _normalize_schema_node(defs[def_name], defs, openai_strict=openai_strict)
 
     if "anyOf" in node and isinstance(node["anyOf"], list):
-        variants = [_normalize_schema_node(v, defs) for v in node["anyOf"]]
+        variants = [
+            _normalize_schema_node(v, defs, openai_strict=openai_strict) for v in node["anyOf"]
+        ]
+        if openai_strict:
+            return {"anyOf": variants}
         has_null = any(isinstance(v, dict) and v.get("type") == "null" for v in variants)
         non_null = [v for v in variants if not (isinstance(v, dict) and v.get("type") == "null")]
         if has_null and len(non_null) == 1 and isinstance(non_null[0], dict):
@@ -165,19 +196,37 @@ def _normalize_schema_node(node: Any, defs: dict[str, Any]) -> Any:
             if "enum" in merged and isinstance(merged["enum"], list) and None not in merged["enum"]:
                 merged["enum"] = [*merged["enum"], None]
             return merged
+        return {"anyOf": variants}
+
+    strip_keys = {"$defs", "title", "default", "description"}
+    if openai_strict:
+        strip_keys = strip_keys | _OPENAI_UNSUPPORTED_KEYWORDS
 
     out: dict[str, Any] = {}
     for key, value in node.items():
-        if key in {"$defs", "title", "default", "description"}:
+        if key in strip_keys:
             continue
-        out[key] = _normalize_schema_node(value, defs)
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {
+                prop_name: _normalize_schema_node(prop_schema, defs, openai_strict=openai_strict)
+                for prop_name, prop_schema in value.items()
+            }
+            continue
+        out[key] = _normalize_schema_node(value, defs, openai_strict=openai_strict)
+
+    if openai_strict and (out.get("type") == "object" or "properties" in out):
+        out["additionalProperties"] = False
+        props = out.get("properties")
+        if isinstance(props, dict):
+            out["required"] = list(props.keys())
+
     return out
 
 
-def _export_runner_json_schema(model_cls: type[BaseModel]) -> str:
+def _export_runner_json_schema(model_cls: type[BaseModel], *, openai_strict: bool = False) -> str:
     raw = model_cls.model_json_schema()
     defs = raw.get("$defs", {}) if isinstance(raw.get("$defs"), dict) else {}
-    normalized = _normalize_schema_node(raw, defs)
+    normalized = _normalize_schema_node(raw, defs, openai_strict=openai_strict)
     return json.dumps(normalized, separators=(",", ":"))
 
 
@@ -185,9 +234,23 @@ REVIEW_JSON_SCHEMA: str = _export_runner_json_schema(_ReviewVerdictSchema)
 SKEPTIC_VERIFY_JSON_SCHEMA: str = _export_runner_json_schema(_SkepticVerdictSchema)
 LEDGER_AUDIT_JSON_SCHEMA: str = _export_runner_json_schema(_LedgerAuditSchema)
 
+CODEX_REVIEW_JSON_SCHEMA: str = _export_runner_json_schema(_ReviewVerdictSchema, openai_strict=True)
+CODEX_SKEPTIC_VERIFY_JSON_SCHEMA: str = _export_runner_json_schema(
+    _SkepticVerdictSchema, openai_strict=True
+)
+CODEX_LEDGER_AUDIT_JSON_SCHEMA: str = _export_runner_json_schema(
+    _LedgerAuditSchema, openai_strict=True
+)
 
-def review_json_schema_for_mode(mode: ReviewMode) -> str:
+
+def review_json_schema_for_mode(mode: ReviewMode, *, openai_strict: bool = False) -> str:
     """Return the canonical JSON schema string matching `mode`."""
+    if openai_strict:
+        if mode == ReviewMode.SKEPTIC_VERIFY:
+            return CODEX_SKEPTIC_VERIFY_JSON_SCHEMA
+        if mode == ReviewMode.LEDGER_AUDIT:
+            return CODEX_LEDGER_AUDIT_JSON_SCHEMA
+        return CODEX_REVIEW_JSON_SCHEMA
     if mode == ReviewMode.SKEPTIC_VERIFY:
         return SKEPTIC_VERIFY_JSON_SCHEMA
     if mode == ReviewMode.LEDGER_AUDIT:

@@ -1523,7 +1523,7 @@ class GitWorktreeSandbox:
         ):
             return None
         proc = self._run_git(
-            ["show", f"{cleaned_ref}:{norm}"],
+            ["cat-file", "blob", f"{cleaned_ref}:{norm}"],
             cwd=worktree_path,
             check=False,
         )

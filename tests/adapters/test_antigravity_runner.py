@@ -209,8 +209,28 @@ def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
 
 
 def test_antigravity_runner_json_schemas_allow_null_on_nullable_fields() -> None:
+    def _assert_all_required_keys_exist(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_all_required_keys_exist(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if "properties" in node and isinstance(node["properties"], dict):
+            props = node["properties"]
+            required = node.get("required", [])
+            assert isinstance(required, list)
+            missing = set(required) - set(props.keys())
+            assert not missing, f"Schema requires keys absent from properties: {missing}"
+            for prop_schema in props.values():
+                _assert_all_required_keys_exist(prop_schema)
+        for key, value in node.items():
+            if key != "properties":
+                _assert_all_required_keys_exist(value)
+
     review_schema = json.loads(REVIEW_JSON_SCHEMA)
     finding_props = review_schema["properties"]["findings"]["items"]["properties"]
+    assert finding_props["title"] == {"type": "string"}
     assert finding_props["file_path"]["type"] == ["string", "null"]
     assert finding_props["line"]["type"] == ["integer", "null"]
     assert finding_props["spec_clause"]["type"] == ["string", "null"]
@@ -221,12 +241,18 @@ def test_antigravity_runner_json_schemas_allow_null_on_nullable_fields() -> None
         "title",
         "detail",
     ]
+    _assert_all_required_keys_exist(review_schema)
 
     skeptic_schema = json.loads(SKEPTIC_VERIFY_JSON_SCHEMA)
     verdict_props = skeptic_schema["properties"]["verdicts"]["items"]["properties"]
     assert verdict_props["adjusted_severity"]["type"] == ["string", "null"]
     assert None in verdict_props["adjusted_severity"]["enum"]
     assert skeptic_schema["required"] == ["summary", "verdicts"]
+    _assert_all_required_keys_exist(skeptic_schema)
+
+    ledger_schema = json.loads(LEDGER_AUDIT_JSON_SCHEMA)
+    assert ledger_schema["required"] == ["summary", "resolutions"]
+    _assert_all_required_keys_exist(ledger_schema)
 
 
 def test_antigravity_runner_handles_cli_and_envelope_errors(tmp_path: Path) -> None:

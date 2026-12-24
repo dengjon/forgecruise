@@ -24,9 +24,13 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners._protocol import (
+    CODEX_LEDGER_AUDIT_JSON_SCHEMA,
+    CODEX_REVIEW_JSON_SCHEMA,
+    CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
     LEDGER_AUDIT_JSON_SCHEMA,
     MAX_REVIEW_DIFF_BYTES,
     REVIEW_JSON_SCHEMA,
+    SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
     build_coding_prompt,
@@ -750,7 +754,7 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         )
     )
     assert len(audit_res.ledger_resolutions) == 1
-    assert seen_schemas[0] == LEDGER_AUDIT_JSON_SCHEMA
+    assert seen_schemas[0] == CODEX_LEDGER_AUDIT_JSON_SCHEMA
 
     attack_res = runner.run_review(
         ReviewRequest(
@@ -769,7 +773,7 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         )
     )
     assert attack_res.passed is True
-    assert seen_schemas[1] == REVIEW_JSON_SCHEMA
+    assert seen_schemas[1] == CODEX_REVIEW_JSON_SCHEMA
 
     # Zero-bias, zero-lesson, zero-ledger in DELTA_ATTACK, and conditional no-shell wording
     for prompt_text in seen_prompts:
@@ -779,3 +783,61 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         assert "Shell commands are disabled" in prompt_text
     assert "Secret prior ledger title" not in seen_prompts[1]
     assert "Frozen Issue Ledger" not in seen_prompts[1]
+
+
+def test_codex_output_schemas_satisfy_openai_strict_mode() -> None:
+    forbidden_schema_keywords = {
+        "$defs",
+        "title",
+        "default",
+        "description",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+    }
+
+    def _assert_openai_strict(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_openai_strict(item)
+            return
+        if not isinstance(node, dict):
+            return
+        for key in node:
+            assert key not in forbidden_schema_keywords, f"Unexpected strict keyword: {key}"
+        if node.get("type") == "object" or "properties" in node:
+            assert node.get("type") == "object"
+            assert node.get("additionalProperties") is False
+            props = node.get("properties")
+            assert isinstance(props, dict)
+            required = node.get("required")
+            assert isinstance(required, list)
+            assert required == list(props.keys())
+            for prop_schema in props.values():
+                _assert_openai_strict(prop_schema)
+        for key, value in node.items():
+            if key != "properties":
+                _assert_openai_strict(value)
+
+    for raw_schema in (
+        CODEX_REVIEW_JSON_SCHEMA,
+        CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
+        CODEX_LEDGER_AUDIT_JSON_SCHEMA,
+    ):
+        _assert_openai_strict(json.loads(raw_schema))
+
+    # Every review schema (standard & Codex strict) MUST preserve the `title` field in properties
+    for raw_review in (REVIEW_JSON_SCHEMA, CODEX_REVIEW_JSON_SCHEMA):
+        finding_item = json.loads(raw_review)["properties"]["findings"]["items"]
+        assert finding_item["properties"]["title"] == {"type": "string"}
+        assert "title" in finding_item["required"]
+
+    # Standard schemas also never require keys absent from properties
+    for raw_std in (REVIEW_JSON_SCHEMA, SKEPTIC_VERIFY_JSON_SCHEMA, LEDGER_AUDIT_JSON_SCHEMA):
+        parsed = json.loads(raw_std)
+        assert set(parsed["required"]).issubset(set(parsed["properties"].keys()))

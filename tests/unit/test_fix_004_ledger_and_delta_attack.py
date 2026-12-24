@@ -344,6 +344,60 @@ def test_ledger_audit_fail_closed_matrix_and_prev_deletion_verification(temp_rep
             assert len(ret) == 1
             assert ret[0].severity == FindingSeverity.BLOCKER
             assert ret[0].detail == f_calc.detail
+
+        # (f) Directory (Git tree) path MUST fail closed via `git cat-file blob`
+        assert sandbox.read_pinned_file_lines(wt, head_sha, "app") is None
+        assert sandbox.read_pinned_file_lines(wt, prev_sha, "app") is None
+        dir_anchor_tree = CodeAnchor(
+            side="head",
+            file_path="app",
+            start_line=1,
+            end_line=1,
+            quote="tree",
+        )
+        dir_anchor_child = CodeAnchor(
+            side="head",
+            file_path="app",
+            start_line=1,
+            end_line=5,
+            quote="calc.py",
+        )
+        ok_tree, _ = verify_code_anchor(
+            dir_anchor_tree,
+            sandbox=sandbox,
+            worktree_path=wt,
+            head_sha=head_sha,
+            prev_head_sha=prev_sha,
+        )
+        ok_child, _ = verify_code_anchor(
+            dir_anchor_child,
+            sandbox=sandbox,
+            worktree_path=wt,
+            head_sha=head_sha,
+            prev_head_sha=prev_sha,
+        )
+        assert ok_tree is False
+        assert ok_child is False
+        ret_dir, _, err_dir = apply_ledger_audit_resolutions(
+            [f_calc],
+            [
+                LedgerResolutionVerdict(
+                    finding_id="run-1-r0-f1",
+                    status="resolved",
+                    rationale="Citing directory tree listing instead of file.",
+                    anchors=[dir_anchor_tree, dir_anchor_child],
+                )
+            ],
+            sandbox=sandbox,
+            worktree_path=wt,
+            head_sha=head_sha,
+            prev_head_sha=prev_sha,
+            delta_diff_text=delta_diff,
+            round_num=1,
+        )
+        assert err_dir is None
+        assert len(ret_dir) == 1
+        assert ret_dir[0].severity == FindingSeverity.BLOCKER
     finally:
         sandbox.cleanup_worktree(wt)
 
