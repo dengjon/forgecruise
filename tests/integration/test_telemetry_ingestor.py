@@ -750,6 +750,7 @@ def test_real_socket_lifespan_retention_prune(tmp_path: Path) -> None:
 
             # Also verify a heartbeat request works cleanly against the running server.
             with httpx.Client(base_url=f"http://{host}:{port}", timeout=5.0) as client:
+                auth_headers = {"Authorization": "Bearer prune-test-token"}
                 hb_resp = client.post(
                     "/ingest/heartbeat",
                     json=TelemetryHeartbeatRequest(
@@ -760,7 +761,77 @@ def test_real_socket_lifespan_retention_prune(tmp_path: Path) -> None:
                         heartbeat_seq=1,
                         active_run_ids=["run-fresh"],
                     ).model_dump(mode="json"),
-                    headers={"Authorization": "Bearer prune-test-token"},
+                    headers=auth_headers,
                 )
                 assert hb_resp.status_code == 200
                 assert hb_resp.json()["refreshed_runs"] == 1
+
+                # Cross-batch replay of an unseen pre-floor run: Batch 1 drops the run and
+                # persists its tombstone; Batch 2 ignores its split children with HTTP 200.
+                hist_batch_1 = _sample_batch_dict(
+                    source_run_id="run-unseen-pre-floor",
+                    source_rev=1,
+                )
+                hist_batch_1["runs"][0]["phase"] = "merged"
+                hist_batch_1["runs"][0]["started_at"] = old_ts
+                hist_batch_1["runs"][0]["updated_at"] = old_ts
+                hist_batch_1["runs"][0]["finished_at"] = old_ts
+                r_hist_1 = client.post("/ingest/batch", json=hist_batch_1, headers=auth_headers)
+                assert r_hist_1.status_code == 200
+                assert r_hist_1.json()["ignored_runs"] == 1
+
+                hist_batch_2 = {
+                    "schema_version": "1",
+                    "workspace_id": "ws-primary",
+                    "project_id": "proj-alpha",
+                    "source_incarnation": "inc-laptop-a",
+                    "source_host": "laptop-a",
+                    "source_status_rev": 1,
+                    "coverage_gap": False,
+                    "runs": [
+                        {
+                            "source_run_id": "run-fresh-after-prune",
+                            "spec_id": "FEAT-004",
+                            "phase": "coding",
+                            "stage": "full",
+                            "branch_name": "fc/feat-004",
+                            "target_branch": "main",
+                            "started_at": recent_ts,
+                            "updated_at": recent_ts,
+                            "source_rev": 1,
+                        }
+                    ],
+                    "steps": [
+                        {
+                            "source_run_id": "run-unseen-pre-floor",
+                            "step_id": "step-hist-split-1",
+                            "seq": 1,
+                            "round_num": 0,
+                            "kind": "coding",
+                            "status": "passed",
+                            "started_at": old_ts,
+                            "source_rev": 1,
+                        }
+                    ],
+                    "findings": [
+                        {
+                            "source_run_id": "run-unseen-pre-floor",
+                            "finding_id": "finding-hist-split-1",
+                            "round_num": 0,
+                            "severity": "minor",
+                            "category": "style",
+                            "title": "Old finding",
+                            "source_rev": 1,
+                        }
+                    ],
+                }
+                r_hist_2 = client.post("/ingest/batch", json=hist_batch_2, headers=auth_headers)
+                assert r_hist_2.status_code == 200
+                body_2 = r_hist_2.json()
+                assert body_2["accepted_runs"] == 1
+                assert body_2["ignored_steps"] == 1
+                assert body_2["ignored_findings"] == 1
+                assert {r.source_run_id for r in store.list_runs()} == {
+                    "run-fresh",
+                    "run-fresh-after-prune",
+                }

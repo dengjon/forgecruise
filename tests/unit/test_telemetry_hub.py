@@ -870,3 +870,150 @@ def test_retention_pruning_terminal_abandoned_and_anti_resurrection(tmp_path: Pa
         assert replay_res.changes_recorded == 0
         assert {r.source_run_id for r in store.list_runs()} == {"run-new-term", "run-live"}
         assert len(store.list_changes_since(0)) == len(changes_before_replay)
+
+
+def test_pre_floor_unseen_run_persists_tombstone_for_cross_batch_children(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    old_ts = "2026-07-01T00:00:00Z"
+    recent_ts = "2026-12-20T11:59:00Z"
+
+    with open_telemetry_hub_store(tmp_path) as store:
+        # Establish prune floors via retention pruning.
+        store.prune_before(
+            "2026-09-20T00:00:00Z",
+            "2026-10-01T00:00:00Z",
+            now_utc=now,
+        )
+
+        # Batch 1 ships only the unseen pre-floor historical run (children split to Batch 2).
+        unseen_hist_run = _make_run(
+            source_run_id="run-hist-split",
+            phase=RunPhase.MERGED,
+            started_at=old_ts,
+            updated_at=old_ts,
+            finished_at=old_ts,
+            source_rev=1,
+        )
+        res_b1 = store.ingest_batch(
+            _make_batch(runs=[unseen_hist_run]),
+            now_utc=now + timedelta(seconds=10),
+        )
+        assert res_b1.accepted_runs == 0
+        assert res_b1.ignored_runs == 1
+        assert res_b1.changes_recorded == 0
+
+        # Batch 2 ships the split children for `run-hist-split` alongside a valid current run.
+        valid_run = _make_run(
+            source_run_id="run-valid-b2",
+            phase=RunPhase.CODING,
+            started_at=recent_ts,
+            updated_at=recent_ts,
+            source_rev=1,
+        )
+        res_b2 = store.ingest_batch(
+            _make_batch(
+                runs=[valid_run],
+                steps=[
+                    _make_step(source_run_id="run-hist-split", step_id="step-hist-1", seq=1),
+                    _make_step(source_run_id="run-valid-b2", step_id="step-valid-1", seq=1),
+                ],
+                findings=[
+                    _make_finding(source_run_id="run-hist-split", finding_id="find-hist-1"),
+                    _make_finding(source_run_id="run-valid-b2", finding_id="find-valid-1"),
+                ],
+            ),
+            now_utc=now + timedelta(seconds=20),
+        )
+        assert res_b2.accepted_runs == 1
+        assert res_b2.accepted_steps == 1
+        assert res_b2.accepted_findings == 1
+        assert res_b2.ignored_steps == 1
+        assert res_b2.ignored_findings == 1
+        assert res_b2.changes_recorded == 3
+
+        assert [r.source_run_id for r in store.list_runs()] == ["run-valid-b2"]
+        assert (
+            store.list_steps(
+                workspace_id="ws-primary",
+                project_id="proj-alpha",
+                source_incarnation="inc-laptop-a",
+                source_run_id="run-hist-split",
+            )
+            == []
+        )
+        assert (
+            len(
+                store.list_steps(
+                    workspace_id="ws-primary",
+                    project_id="proj-alpha",
+                    source_incarnation="inc-laptop-a",
+                    source_run_id="run-valid-b2",
+                )
+            )
+            == 1
+        )
+
+        # Higher-rev pre-floor update advances tombstone and remains ignored.
+        res_b3 = store.ingest_batch(
+            _make_batch(
+                runs=[
+                    _make_run(
+                        source_run_id="run-hist-split",
+                        phase=RunPhase.MERGED,
+                        started_at=old_ts,
+                        updated_at=old_ts,
+                        finished_at=old_ts,
+                        source_rev=2,
+                    )
+                ]
+            ),
+            now_utc=now + timedelta(seconds=30),
+        )
+        assert res_b3.ignored_runs == 1
+        assert res_b3.changes_recorded == 0
+
+        # Stale out-of-order replay for an existing live run does not write a tombstone.
+        res_live_v2 = store.ingest_batch(
+            _make_batch(
+                runs=[
+                    _make_run(
+                        source_run_id="run-valid-b2",
+                        phase=RunPhase.CODING,
+                        started_at=recent_ts,
+                        updated_at=recent_ts,
+                        source_rev=2,
+                        status_reason="live-v2",
+                    )
+                ]
+            ),
+            now_utc=now + timedelta(seconds=35),
+        )
+        assert res_live_v2.accepted_runs == 1
+
+        res_stale_live = store.ingest_batch(
+            _make_batch(
+                runs=[
+                    _make_run(
+                        source_run_id="run-valid-b2",
+                        phase=RunPhase.CODING,
+                        started_at=old_ts,
+                        updated_at=old_ts,
+                        source_rev=1,
+                        status_reason="stale-v1",
+                    )
+                ],
+                steps=[_make_step(source_run_id="run-valid-b2", step_id="step-valid-2", seq=2)],
+            ),
+            now_utc=now + timedelta(seconds=40),
+        )
+        assert res_stale_live.ignored_runs == 1
+        assert res_stale_live.accepted_steps == 1
+
+        # Genuinely unknown parent still fails with TelemetryOrphanReferenceError.
+        with pytest.raises(TelemetryOrphanReferenceError):
+            store.ingest_batch(
+                _make_batch(
+                    steps=[_make_step(source_run_id="run-never-seen", step_id="step-x", seq=1)]
+                ),
+                now_utc=now + timedelta(seconds=45),
+            )

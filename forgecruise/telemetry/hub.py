@@ -464,6 +464,41 @@ class SQLiteTelemetryHubStore:
             (self.max_hub_changes,),
         )
 
+    def _upsert_pruned_tombstone_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        workspace_id: str,
+        project_id: str,
+        source_incarnation: str,
+        source_run_id: str,
+        pruned_max_source_rev: int,
+        pruned_at: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO pruned_run_tombstones (
+                workspace_id, project_id, source_incarnation, source_run_id,
+                pruned_max_source_rev, pruned_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id, project_id, source_incarnation, source_run_id)
+            DO UPDATE SET
+                pruned_max_source_rev = MAX(
+                    pruned_run_tombstones.pruned_max_source_rev,
+                    excluded.pruned_max_source_rev
+                ),
+                pruned_at = excluded.pruned_at
+            """,
+            (
+                workspace_id,
+                project_id,
+                source_incarnation,
+                source_run_id,
+                pruned_max_source_rev,
+                pruned_at,
+            ),
+        )
+
     def _load_prune_floors_in_tx(
         self, conn: sqlite3.Connection
     ) -> tuple[datetime | None, datetime | None]:
@@ -613,31 +648,6 @@ class SQLiteTelemetryHubStore:
 
             # 2. Runs (strict source_rev monotonicity + anti-resurrection + freshness).
             for run in req.runs:
-                tombstone = conn.execute(
-                    """
-                    SELECT pruned_max_source_rev
-                    FROM pruned_run_tombstones
-                    WHERE workspace_id = ? AND project_id = ?
-                      AND source_incarnation = ? AND source_run_id = ?
-                    """,
-                    (req.workspace_id, req.project_id, req.source_incarnation, run.source_run_id),
-                ).fetchone()
-                if tombstone is not None and (
-                    run.source_rev <= int(tombstone["pruned_max_source_rev"])
-                    or self._is_below_prune_floor(run, terminal_floor, abandoned_floor)
-                ):
-                    result.ignored_runs += 1
-                    pruned_runs_in_batch.add(run.source_run_id)
-                    continue
-
-                if tombstone is None and self._is_below_prune_floor(
-                    run, terminal_floor, abandoned_floor
-                ):
-                    result.ignored_runs += 1
-                    pruned_runs_in_batch.add(run.source_run_id)
-                    continue
-
-                incoming_hash = canonical_entity_hash(run)
                 existing_run = conn.execute(
                     """
                     SELECT source_rev, canonical_hash, last_heartbeat_at
@@ -647,6 +657,69 @@ class SQLiteTelemetryHubStore:
                     """,
                     (req.workspace_id, req.project_id, req.source_incarnation, run.source_run_id),
                 ).fetchone()
+
+                if existing_run is None:
+                    tombstone = conn.execute(
+                        """
+                        SELECT pruned_max_source_rev
+                        FROM pruned_run_tombstones
+                        WHERE workspace_id = ? AND project_id = ?
+                          AND source_incarnation = ? AND source_run_id = ?
+                        """,
+                        (
+                            req.workspace_id,
+                            req.project_id,
+                            req.source_incarnation,
+                            run.source_run_id,
+                        ),
+                    ).fetchone()
+                    below_prune_floor = self._is_below_prune_floor(
+                        run, terminal_floor, abandoned_floor
+                    )
+                    if tombstone is not None:
+                        pruned_max_rev = int(tombstone["pruned_max_source_rev"])
+                        if run.source_rev <= pruned_max_rev or below_prune_floor:
+                            if below_prune_floor and run.source_rev > pruned_max_rev:
+                                self._upsert_pruned_tombstone_in_tx(
+                                    conn,
+                                    workspace_id=req.workspace_id,
+                                    project_id=req.project_id,
+                                    source_incarnation=req.source_incarnation,
+                                    source_run_id=run.source_run_id,
+                                    pruned_max_source_rev=run.source_rev,
+                                    pruned_at=now_iso,
+                                )
+                            result.ignored_runs += 1
+                            pruned_runs_in_batch.add(run.source_run_id)
+                            continue
+                        conn.execute(
+                            """
+                            DELETE FROM pruned_run_tombstones
+                            WHERE workspace_id = ? AND project_id = ?
+                              AND source_incarnation = ? AND source_run_id = ?
+                            """,
+                            (
+                                req.workspace_id,
+                                req.project_id,
+                                req.source_incarnation,
+                                run.source_run_id,
+                            ),
+                        )
+                    elif below_prune_floor:
+                        self._upsert_pruned_tombstone_in_tx(
+                            conn,
+                            workspace_id=req.workspace_id,
+                            project_id=req.project_id,
+                            source_incarnation=req.source_incarnation,
+                            source_run_id=run.source_run_id,
+                            pruned_max_source_rev=run.source_rev,
+                            pruned_at=now_iso,
+                        )
+                        result.ignored_runs += 1
+                        pruned_runs_in_batch.add(run.source_run_id)
+                        continue
+
+                incoming_hash = canonical_entity_hash(run)
 
                 if existing_run is not None:
                     existing_rev = int(existing_run["source_rev"])
@@ -1328,21 +1401,14 @@ class SQLiteTelemetryHubStore:
                 result.pruned_steps += int(step_count_row["cnt"]) if step_count_row else 0
                 result.pruned_findings += int(finding_count_row["cnt"]) if finding_count_row else 0
 
-                conn.execute(
-                    """
-                    INSERT INTO pruned_run_tombstones (
-                        workspace_id, project_id, source_incarnation, source_run_id,
-                        pruned_max_source_rev, pruned_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(workspace_id, project_id, source_incarnation, source_run_id)
-                    DO UPDATE SET
-                        pruned_max_source_rev = MAX(
-                            pruned_run_tombstones.pruned_max_source_rev,
-                            excluded.pruned_max_source_rev
-                        ),
-                        pruned_at = excluded.pruned_at
-                    """,
-                    (*pk, int(row["source_rev"]), now_iso),
+                self._upsert_pruned_tombstone_in_tx(
+                    conn,
+                    workspace_id=pk[0],
+                    project_id=pk[1],
+                    source_incarnation=pk[2],
+                    source_run_id=pk[3],
+                    pruned_max_source_rev=int(row["source_rev"]),
+                    pruned_at=now_iso,
                 )
                 result.tombstones_recorded += 1
 
