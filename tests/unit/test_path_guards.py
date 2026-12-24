@@ -1949,3 +1949,186 @@ def test_conflict_resolve_runs_spec_immutability_guard_on_exception_and_cancel(
         assert _git_cmd(wt, "status", "--porcelain") == ""
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_abort_conflict_merge_recovers_after_runner_edits_automerged_and_tracked_files(
+    temp_repo: Path,
+) -> None:
+    """`abort_conflict_merge` resets cleanly even when runner dirties auto-merged/tracked files."""
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/FIX-058-abort-dirty",
+        base_files={
+            "app/mod.py": "VAL = 0\n",
+            "app/automerged.py": "AUTO = 0\n",
+            "app/untouched.py": "KEEP = 0\n",
+        },
+        ours_files={"app/mod.py": "VAL = 1\n"},
+        theirs_files={"app/mod.py": "VAL = 2\n", "app/automerged.py": "AUTO = 2\n"},
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    wt, _base = sandbox.checkout_existing_branch("FIX-058-AB", "fc/FIX-058-abort-dirty", "main")
+    try:
+        # 1. Runner edits an auto-merged non-conflict file -> `git merge --abort` fails exit 128;
+        #    hard-reset fallback must still clear MERGE_HEAD and restore a clean worktree.
+        start1 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start1.status == "conflict" and start1.active_merge is not None
+        (wt / "app" / "automerged.py").write_text("AUTO = 999\n", encoding="utf-8")
+        assert sandbox.abort_conflict_merge(start1.active_merge) is True
+        assert _git_cmd(wt, "status", "--porcelain") == ""
+        assert (wt / "app" / "automerged.py").read_text(encoding="utf-8") == "AUTO = 0\n"
+
+        # 2. Runner edits an untouched tracked file -> `git merge --abort` leaves dirty tracked
+        #    edits; hard-reset fallback must restore clean worktree so retries succeed.
+        start2 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start2.status == "conflict" and start2.active_merge is not None
+        (wt / "app" / "untouched.py").write_text("KEEP = 999\n", encoding="utf-8")
+        assert sandbox.abort_conflict_merge(start2.active_merge) is True
+        assert _git_cmd(wt, "status", "--porcelain") == ""
+        assert (wt / "app" / "untouched.py").read_text(encoding="utf-8") == "KEEP = 0\n"
+
+        # 3. Clean re-entry succeeds immediately after abort recovery.
+        start3 = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start3.status == "conflict" and start3.active_merge is not None
+        assert sandbox.abort_conflict_merge(start3.active_merge) is True
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_conflict_staged_out_of_scope_index_and_unmerged_edits_route_to_path_boundary_violation(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Runner-staged protected/out-of-scope index mutations route to `PATH_BOUNDARY_VIOLATION`."""
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.engine.workflow import WorkflowEngine
+    from forgecruise.hosts.local import LocalGitAdapter
+    from forgecruise.models import HandoffStage, NeedsHumanGate, StepKind, StepStatus
+    from forgecruise.runners.mock import MockRunner
+
+    t_sha, h_sha = _seed_conflict_branches(
+        temp_repo,
+        branch_name="fc/FIX-001-staged-oob",
+        base_files={"app/mod.py": "M = 0\n", "app/other.py": "O = 0\n"},
+        ours_files={"app/mod.py": "M = 1\n"},
+        theirs_files={"app/mod.py": "M = 2\n"},
+    )
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
+    spec = SpecContract(
+        id="FIX-060",
+        slug="staged-oob",
+        title="Staged out-of-scope index mutations",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/mod.py"],
+    )
+    wt, _base = sandbox.checkout_existing_branch(spec.id, "fc/FIX-001-staged-oob", "main")
+    try:
+        # A. Runner modifies and stages a protected file (`git add tests/test_service.py`)
+        start_a = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start_a.status == "conflict" and start_a.active_merge is not None
+        (wt / "app" / "mod.py").write_text("M = 3\n", encoding="utf-8")
+        (wt / "tests" / "test_service.py").write_text("# runner tampered\n", encoding="utf-8")
+        _git_cmd(wt, "add", "tests/test_service.py")
+        res_a = sandbox.validate_and_stage_conflict_resolution(start_a.active_merge, spec)
+        assert res_a.ok is False
+        assert res_a.path_boundary_violation is True
+        assert res_a.boundary_check is not None
+        assert "tests/test_service.py" in res_a.boundary_check.unauthorized_protected
+        assert sandbox.abort_conflict_merge(start_a.active_merge) is True
+
+        # B. Runner deletes and stages an out-of-allowed_paths file (`git rm app/other.py`)
+        start_b = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start_b.status == "conflict" and start_b.active_merge is not None
+        (wt / "app" / "mod.py").write_text("M = 3\n", encoding="utf-8")
+        _git_cmd(wt, "rm", "app/other.py")
+        res_b = sandbox.validate_and_stage_conflict_resolution(start_b.active_merge, spec)
+        assert res_b.ok is False
+        assert res_b.path_boundary_violation is True
+        assert res_b.boundary_check is not None
+        assert "app/other.py" in res_b.boundary_check.outside_allowed
+        assert sandbox.abort_conflict_merge(start_b.active_merge) is True
+
+        # C. Runner introduces an unexpected unmerged entry for an out-of-scope path
+        start_c = sandbox.begin_conflict_merge(wt, t_sha, h_sha)
+        assert start_c.status == "conflict" and start_c.active_merge is not None
+        blob_oid = _git_cmd(wt, "rev-parse", "HEAD:app/other.py")
+        subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "update-index", "--index-info"],
+            cwd=wt,
+            input=f"0 {'0' * 40}\tapp/other.py\n100644 {blob_oid} 2\tapp/other.py\n",
+            text=True,
+            check=True,
+            capture_output=True,
+        )
+        res_c = sandbox.validate_and_stage_conflict_resolution(start_c.active_merge, spec)
+        assert res_c.ok is False
+        assert res_c.path_boundary_violation is True
+        assert res_c.boundary_check is not None
+        assert "app/other.py" in res_c.boundary_check.outside_allowed
+        assert sandbox.abort_conflict_merge(start_c.active_merge) is True
+
+        # D. End-to-end `resolve_merge_conflict` routes runner-staged protected edit to Gate #2
+        cfg = load_config(temp_repo)
+        spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+        real_spec = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="staged-oob",
+            title="Staged protected edit gate routing",
+            target_branch="main",
+            allowed_paths=["app/mod.py"],
+        )
+        spec_store.mark_ready(real_spec.id)
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=sandbox,
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+
+        class _StageProtectedRunner(MockRunner):
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Any], **_kw: Any
+            ) -> CodingResult:
+                (request.worktree_path / "app" / "mod.py").write_text("M = 3\n", encoding="utf-8")
+                (request.worktree_path / "tests" / "test_service.py").write_text(
+                    "# staged protected\n", encoding="utf-8"
+                )
+                _git_cmd(request.worktree_path, "add", "tests/test_service.py")
+                return CodingResult(summary="staged protected file", duration_ms=5)
+
+        run = runtime_store.create_run(
+            RunRecord(
+                id=runtime_store.next_run_id(),
+                spec_id=real_spec.id,
+                phase=RunPhase.VERIFYING,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FIX-001-staged-oob",
+                target_branch="main",
+                head_sha=h_sha,
+            )
+        )
+        out = resolve_merge_conflict(
+            engine.runtime,
+            spec=real_spec,
+            eval_spec=real_spec,
+            run=run,
+            worktree_path=wt,
+            target_sha=t_sha,
+            head_sha=h_sha,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, real_spec),
+            coding_runner=_StageProtectedRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert out.resolved is False
+        assert out.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        steps = runtime_store.list_steps(run.id)
+        assert any(s.kind == StepKind.PATH_CHECK and s.status == StepStatus.FAILED for s in steps)
+        assert _git_cmd(wt, "status", "--porcelain") == ""
+    finally:
+        sandbox.cleanup_worktree(wt)

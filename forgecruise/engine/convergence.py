@@ -9,8 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
-from forgecruise.engine._conflict_resolve import dispatch_convergence_review
+from forgecruise.engine._conflict_resolve import (
+    begin_conflict_reentry_state,
+    dispatch_convergence_review,
+)
 from forgecruise.engine._convergence_ops import (
+    AUTOFIX_ROUND_ARG_NAMES,
     build_post_conflict_convergence_cfg,
     check_immutability_and_paths,
     check_review_autofix_gate,
@@ -137,7 +141,12 @@ class ConvergenceLoop:
         last_committed_tree_oid: str | None = None
         last_verify_fp, skip_local = initial_last_verify_fp, cfg.skip_initial_local_checks
         last_diff, first_iter = "", True
-        conflict_reentry, skip_next_commit = conflict_reentry_full_and_delta, False
+        reentry_state = (
+            begin_conflict_reentry_state(None, prev_head_sha)
+            if conflict_reentry_full_and_delta
+            else None
+        )
+        skip_next_commit = False
         cov_warns = CoverageWarningTracker(self.runtime, spec.id, run.id, cfg.post_review_comments)
 
         def _fail(paused_run: RunRecord) -> ConvergenceOutcome:
@@ -188,7 +197,7 @@ class ConvergenceLoop:
 
         def _resolve_conflict(conflict_pr: PullRequestInfo | None) -> bool:
             nonlocal run, base_sha, head_sha, current_pr, skip_local
-            nonlocal conflict_reentry, skip_next_commit, first_iter, cfg
+            nonlocal reentry_state, skip_next_commit, first_iter, cfg
             c_res = handle_convergence_conflict(
                 self.runtime,
                 spec=spec,
@@ -208,7 +217,8 @@ class ConvergenceLoop:
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
             current_pr, skip_local = None, False
-            conflict_reentry, skip_next_commit, first_iter = True, True, False
+            reentry_state = begin_conflict_reentry_state(reentry_state, prev_head_sha)
+            skip_next_commit, first_iter = True, False
             cfg = build_post_conflict_convergence_cfg(cfg)
             return True
 
@@ -298,9 +308,9 @@ class ConvergenceLoop:
             if paused_audit is not None:
                 return _fail(paused_audit)
             if not skip_local and not cfg.skip_review:
-                rev_status, run, blocking, prior_closed = dispatch_convergence_review(
+                rev = dispatch_convergence_review(
                     self.runtime,
-                    conflict_reentry=conflict_reentry,
+                    reentry_state=reentry_state,
                     spec=spec,
                     eval_spec=eval_spec,
                     run=run,
@@ -318,15 +328,14 @@ class ConvergenceLoop:
                     council_plan=council_plan,
                     coverage_warnings=cov_warns,
                 )
-                conflict_reentry = False
-                if rev_status == "paused":
+                run, reentry_state, prev_head_sha = rev.run, rev.reentry_state, rev.prev_head_sha
+                if rev.status == "paused":
                     return _fail(run)
-                prev_head_sha = head_sha
-                frozen_ledger = blocking
+                blocking = frozen_ledger = rev.blocking
                 round_counts.append(len(blocking))
                 round_fps.append({normalize_finding_fingerprint(f) for f in blocking})
-                round_prior_closed.append(prior_closed)
-                if rev_status == "failed":
+                round_prior_closed.append(rev.prior_closed)
+                if rev.status == "failed":
                     paused = check_review_autofix_gate(
                         self.runtime,
                         spec=spec,
@@ -431,19 +440,5 @@ class ConvergenceLoop:
 
     def run_autofix_round(self, *args: Any, **kwargs: Any) -> tuple[RunRecord, bool]:
         """Delegate one Auto-Fix round with optional stagnation guard."""
-        names = (
-            "spec",
-            "eval_spec",
-            "run",
-            "worktree_path",
-            "base_sha",
-            "round_num",
-            "active_lessons",
-            "prior_findings",
-            "verify_failure_output",
-            "guard",
-            "cfg",
-            "stop_event",
-        )
-        bound = {**dict(zip(names, args, strict=False)), **kwargs}
+        bound = {**dict(zip(AUTOFIX_ROUND_ARG_NAMES, args, strict=False)), **kwargs}
         return execute_autofix_round(self.runtime, self.coding_executor, **bound)

@@ -1916,3 +1916,149 @@ def test_planner_awaiting_pr_conflict_probe_fetches_only_when_writable(
         assert ro_items[0]["action"] == "converge"
         assert fetch_flags == [False]
     assert run.id is not None
+
+
+def test_planner_non_local_host_lagging_pr_head_and_unpushed_conflict_commit(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Non-LocalGit host ancestor `pr.head_sha` never triggers spurious advance or manual push."""
+    from forgecruise.models import PullRequestState
+    from forgecruise.ports import GitHostAdapter
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=temp_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/nonlocal-lag")
+    _git("checkout", "feat/nonlocal-lag")
+    (temp_repo / "app" / "nl.py").write_text("NL = 0\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "seed nl")
+    branch = "fc/FIX-001-nonlocal-lag"
+    _git("checkout", "-b", branch)
+    (temp_repo / "app" / "nl.py").write_text("NL = 1\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "h_old")
+    h_old = _git("rev-parse", "HEAD")
+
+    # Simulate external human commit branching from h_old (NOT an ancestor of h_new)
+    _git("checkout", "--detach", h_old)
+    (temp_repo / "app" / "nl.py").write_text("NL = 77\n", encoding="utf-8")
+    _git("add", "app/nl.py")
+    _git("commit", "-m", "human push")
+    h_human = _git("rev-parse", "HEAD")
+
+    # Simulate target advance + local 2-parent merge commit h_new (parent1 = h_old)
+    _git("checkout", "feat/nonlocal-lag")
+    (temp_repo / "app" / "other_t.py").write_text("T = 1\n", encoding="utf-8")
+    _git("add", "app/other_t.py")
+    _git("commit", "-m", "target advance")
+    t_sha = _git("rev-parse", "HEAD")
+    _git("checkout", branch)
+    _git("merge", "--no-ff", "-m", "merge target", t_sha)
+    h_new = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    current_pr: list[PullRequestInfo] = []
+
+    class _RemoteHostStub(GitHostAdapter):
+        """Non-LocalGitAdapter host so `resolve_live_pr_head_sha` returns `pr.head_sha`."""
+
+        def ensure_pull_request(self, **_kw: Any) -> PullRequestInfo:
+            return current_pr[0]
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            return current_pr[0] if current_pr else None
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            return None
+
+        def merge_pull_request(self, *, pr_number: int, strategy: Any) -> str:
+            return h_new
+
+        def approve_pull_request(self, *, pr_number: int) -> PullRequestInfo:
+            return current_pr[0]
+
+        def get_failed_checks_log(
+            self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+        ) -> str:
+            return ""
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, _ = _make_engine(
+        temp_repo, runtime_store, cfg=cfg, host=_RemoteHostStub()
+    )
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="nonlocal-lag",
+        title="Non-LocalGit lagging PR head_sha and unpushed conflict commit",
+        target_branch="feat/nonlocal-lag",
+        allowed_paths=["app/nl.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    def _make_pr(head_sha: str) -> PullRequestInfo:
+        return PullRequestInfo(
+            number=77,
+            url="https://github.example/pr/77",
+            branch_name=branch,
+            target_branch="feat/nonlocal-lag",
+            head_sha=head_sha,
+            state=PullRequestState.OPEN,
+            approved=False,
+            checks_status=CheckStatus.PASSED,
+            mergeable=True,
+        )
+
+    # 1. Phase 1a (AWAITING_PR_APPROVAL): remote PR API lags at ancestor `h_old` while
+    #    `latest.head_sha == h_new` -> MUST wait cleanly (zero spurious converge plans).
+    run1 = runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/nonlocal-lag",
+            pr_number=77,
+            head_sha=h_new,
+            base_sha=t_sha,
+        )
+    )
+    current_pr[:] = [_make_pr(h_old)]
+    plans_lag, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert plans_lag == []
+
+    # Real external human push (`h_human`, NOT an ancestor of `h_new`) DOES trigger converge.
+    current_pr[:] = [_make_pr(h_human)]
+    plans_ext, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert len(plans_ext) == 1
+    assert plans_ext[0].action == "converge"
+    assert plans_ext[0].head_sha == h_human
+
+    # 2. Phase 1b (NEEDS_HUMAN: PATH_BOUNDARY_VIOLATION and CIRCUIT_BREAKER_TRIPPED) with
+    #    unpushed local post-conflict `latest.head_sha == h_new` while remote PR stays at `h_old`:
+    #    MUST NOT classify ancestor `h_old` as a manual push or bypass NEEDS_HUMAN!
+    for gate in (NeedsHumanGate.PATH_BOUNDARY_VIOLATION, NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED):
+        runtime_store.update_run(
+            run1.model_copy(update={"phase": RunPhase.NEEDS_HUMAN, "needs_human_gate": gate})
+        )
+        current_pr[:] = [_make_pr(h_old)]
+        plans_paused, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert plans_paused == [], f"Ancestor PR head bypassed {gate.value}"
+
+        # Real external human push (`h_human`) DOES trigger manual-push converge.
+        current_pr[:] = [_make_pr(h_human)]
+        plans_manual, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+        assert len(plans_manual) == 1
+        assert plans_manual[0].action == "converge"
+        assert "manual push" in plans_manual[0].reason.lower()

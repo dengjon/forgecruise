@@ -31,7 +31,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
-from forgecruise.workspace import paths_may_overlap
+from forgecruise.workspace import WorkspaceError, paths_may_overlap
 
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
@@ -345,6 +345,19 @@ def collect_active_running_specs(
     return running_by_id
 
 
+def _is_strict_ancestor(runtime: EngineRuntime, ancestor_sha: str, descendant_sha: str) -> bool:
+    """Return True iff `ancestor_sha` is a strict Git ancestor of `descendant_sha`."""
+    anc = ancestor_sha.strip()
+    desc = descendant_sha.strip()
+    if not anc or not desc or anc == desc or anc.startswith("-") or desc.startswith("-"):
+        return False
+    try:
+        proc = runtime.run_target_git(["merge-base", "--is-ancestor", anc, desc], check=False)
+    except (WorkspaceError, OSError):
+        return False
+    return proc.returncode == 0
+
+
 def plan_awaiting_or_paused_phase1(
     runtime: EngineRuntime,
     spec: SpecContract,
@@ -387,6 +400,29 @@ def plan_awaiting_or_paused_phase1(
             if pr.state == PullRequestState.OPEN and latest.head_sha
             else None
         )
+        # Wait when host PR head lags behind `latest.head_sha`:
+        # - non-LocalGit hosts: `live_sha == pr.head_sha` is a strict ancestor of `latest.head_sha`
+        # - LocalGit hosts: `live_sha == latest.head_sha` while `pr.head_sha != latest.head_sha`
+        if (
+            pr.state == PullRequestState.OPEN
+            and latest.head_sha
+            and (
+                (
+                    live_sha
+                    and live_sha != latest.head_sha
+                    and _is_strict_ancestor(runtime, live_sha, latest.head_sha)
+                )
+                or (
+                    pr.head_sha
+                    and pr.head_sha != latest.head_sha
+                    and (
+                        live_sha == latest.head_sha
+                        or _is_strict_ancestor(runtime, pr.head_sha, latest.head_sha)
+                    )
+                )
+            )
+        ):
+            return True, None
         if live_sha and latest.head_sha and live_sha != latest.head_sha:
             if spec.is_promotion:
                 return True, None
@@ -402,9 +438,6 @@ def plan_awaiting_or_paused_phase1(
                 live_sha,
                 allow_resumable_needs_human=True,
             )
-        head_sha_lagging = bool(pr.head_sha and latest.head_sha and pr.head_sha != latest.head_sha)
-        if head_sha_lagging:
-            return True, None
         if pr.state == PullRequestState.OPEN and runtime.is_pr_ready_to_merge(
             spec.target_branch, pr
         ):
@@ -473,7 +506,11 @@ def plan_awaiting_or_paused_phase1(
                 and latest.head_sha
             ):
                 live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
-                if live_sha and live_sha != latest.head_sha:
+                if (
+                    live_sha
+                    and live_sha != latest.head_sha
+                    and not _is_strict_ancestor(runtime, live_sha, latest.head_sha)
+                ):
                     msg = (
                         f"Detected manual push on PR #{pr.number} "
                         f"({latest.head_sha[:8]} -> {live_sha[:8]})."

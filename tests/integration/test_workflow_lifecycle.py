@@ -3039,7 +3039,8 @@ def test_post_conflict_drift_autofix_propagates_no_force_push(
             return super().run_coding(request, lessons)
 
     verify_cmd = (
-        'python3 -c "from app.nf import NF; from app.gate import REQUIRED; assert NF == REQUIRED"'
+        'python3 -B -c "from app.nf import NF; '
+        'from app.gate import REQUIRED; assert NF == REQUIRED"'
     )
     cfg = load_config(temp_repo).model_copy(
         update={
@@ -3078,3 +3079,452 @@ def test_post_conflict_drift_autofix_propagates_no_force_push(
     # Push 0 = round-0 before conflict; Push 1 = post-conflict; Push 2 = post-conflict drift AutoFix
     assert len(push_force_flags) >= 3
     assert all(fp is False for _sha, fp in push_force_flags[1:])
+
+
+def test_conflict_reentry_finding_persistence_no_round_collision_and_preserves_deltas(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Two-pass conflict re-entry persists merged findings at loop `round_num` without clobber."""
+    from forgecruise.models import (
+        CodeAnchor,
+        FindingDelta,
+        LedgerResolutionVerdict,
+        ReviewFinding,
+        ReviewMode,
+    )
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/reentry-deltas")
+    _git(temp_repo, "checkout", "feat/reentry-deltas")
+    (temp_repo / "app" / "rd.py").write_text("RD = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/rd.py")
+    _git(temp_repo, "commit", "-m", "seed rd")
+    _git(temp_repo, "checkout", "main")
+
+    drifted = False
+
+    class _DriftBeforeLandHost(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            nonlocal drifted
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is not None and not drifted:
+                drifted = True
+                _git(temp_repo, "checkout", "feat/reentry-deltas")
+                (temp_repo / "app" / "rd.py").write_text("RD = 2\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/rd.py")
+                _git(temp_repo, "commit", "-m", "drift rd")
+                _git(temp_repo, "checkout", "main")
+                return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            return pr
+
+    pass2_reported = False
+
+    class _DeltaCollisionRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                if "conflict" in request.verify_failure_output.lower():
+                    (request.worktree_path / "app" / "rd.py").write_text(
+                        "RD = 3  # merged\n", encoding="utf-8"
+                    )
+                    return CodingResult(summary="resolved conflict", duration_ms=10)
+                (request.worktree_path / "app" / "rd.py").write_text(
+                    "RD = 4  # fixed delta finding\n", encoding="utf-8"
+                )
+                return CodingResult(summary="fixed delta finding", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+            nonlocal pass2_reported
+            if not drifted:
+                return ReviewResult(summary="round 0 clean", findings=[], duration_ms=5)
+            # Post-conflict Pass 1 (FULL): emits a non-blocking MINOR finding
+            if request.prev_head_sha is None:
+                return ReviewResult(
+                    summary="pass1 full clean with minor note",
+                    findings=[
+                        ReviewFinding(
+                            id="full-minor-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/rd.py",
+                            line=1,
+                            severity=FindingSeverity.MINOR,
+                            category="style",
+                            title="Document RD constant",
+                            detail="Consider adding a short comment for RD.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            # Post-conflict Pass 2 (DELTA at loop round 0): reports a blocking MAJOR finding
+            if request.review_mode == ReviewMode.DELTA_ATTACK and not pass2_reported:
+                pass2_reported = True
+                return ReviewResult(
+                    summary="pass2 delta found blocker",
+                    findings=[
+                        ReviewFinding(
+                            id="delta-major-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/rd.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Merge dropped RD validation",
+                            detail="RD validation was dropped during merge.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            resolutions = [
+                LedgerResolutionVerdict(
+                    finding_id=f.id,
+                    status="resolved",
+                    rationale="fixed",
+                    anchors=[
+                        CodeAnchor(
+                            side="head",
+                            file_path=f.file_path or "app/rd.py",
+                            start_line=1,
+                            end_line=1,
+                            quote=(request.worktree_path / (f.file_path or "app/rd.py"))
+                            .read_text(encoding="utf-8")
+                            .splitlines()[0],
+                        )
+                    ],
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(
+                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "max_autofix_rounds": 2,
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reentry-deltas",
+        title="Preserve Pass 1 + Pass 2 findings across round 0 -> round 1",
+        target_branch="feat/reentry-deltas",
+        allowed_paths=["app/rd.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_DeltaCollisionRunner(
+            {"FIX-001": MockScenario(initial_files={"app/rd.py": "RD = 1\n"})}
+        ),
+        host=_DriftBeforeLandHost(temp_repo, runtime_store),
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    run = runs[0]
+    assert run.phase == RunPhase.MERGED
+    assert pass2_reported is True
+
+    persisted = runtime_store.list_findings(run.id)
+    titles_by_round = {(f.round_num, f.title): f for f in persisted}
+    # Both Pass 1's MINOR finding AND Pass 2's MAJOR finding must survive at round 0!
+    assert (0, "Document RD constant") in titles_by_round
+    assert (0, "Merge dropped RD validation") in titles_by_round
+    # AutoFix round 1 resolved Pass 2's MAJOR finding -> FindingDelta.FIXED (never deleted!)
+    assert titles_by_round[(0, "Merge dropped RD validation")].delta == FindingDelta.FIXED
+
+
+def test_conflict_reentry_preserves_pending_pass2_across_autofix_both_orders(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """When Pass 1 fails on conflict re-entry, incomplete Pass 2 still runs after Auto-Fix."""
+    from forgecruise.models import (
+        CodeAnchor,
+        LedgerResolutionVerdict,
+        ReviewFinding,
+        ReviewMode,
+    )
+
+    def _git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    # --- Sub-case A: empty frozen_ledger -> Pass 1 (FULL) fails -> Pass 2 (DELTA from old_H) ---
+    _create_branch(temp_repo, "feat/reentry-pass2-a")
+    _git(temp_repo, "checkout", "feat/reentry-pass2-a")
+    (temp_repo / "app" / "pa.py").write_text("PA = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/pa.py")
+    _git(temp_repo, "commit", "-m", "seed pa")
+    _git(temp_repo, "checkout", "main")
+
+    drifted_a = False
+    old_h_a: list[str] = []
+    post_conflict_delta_prevs: list[str] = []
+    pass1_failed_a = False
+
+    class _DriftHostA(LocalGitAdapter):
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            nonlocal drifted_a
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            if pr is not None and not drifted_a:
+                drifted_a = True
+                old_h_a.append(pr.head_sha)
+                _git(temp_repo, "checkout", "feat/reentry-pass2-a")
+                (temp_repo / "app" / "pa.py").write_text("PA = 2\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/pa.py")
+                _git(temp_repo, "commit", "-m", "drift pa")
+                _git(temp_repo, "checkout", "main")
+                return super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            return pr
+
+    class _FullFailThenDeltaRunner(MockRunner):
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                if "conflict" in request.verify_failure_output.lower():
+                    (request.worktree_path / "app" / "pa.py").write_text(
+                        "PA = 3\n", encoding="utf-8"
+                    )
+                    return CodingResult(summary="resolved pa conflict", duration_ms=10)
+                (request.worktree_path / "app" / "pa.py").write_text("PA = 4\n", encoding="utf-8")
+                return CodingResult(summary="fixed pass1 full blocker", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+            nonlocal pass1_failed_a
+            if drifted_a and request.prev_head_sha is None and not pass1_failed_a:
+                pass1_failed_a = True
+                return ReviewResult(
+                    summary="pass1 full found blocker",
+                    findings=[
+                        ReviewFinding(
+                            id="pa-full-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/pa.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="PA full defect",
+                            detail="PA must be 4 after merge.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            if drifted_a and request.prev_head_sha is not None:
+                post_conflict_delta_prevs.append(request.prev_head_sha)
+            resolutions = [
+                LedgerResolutionVerdict(
+                    finding_id=f.id,
+                    status="resolved",
+                    rationale="fixed",
+                    anchors=[
+                        CodeAnchor(
+                            side="head",
+                            file_path=f.file_path or "app/pa.py",
+                            start_line=1,
+                            end_line=1,
+                            quote=(request.worktree_path / (f.file_path or "app/pa.py"))
+                            .read_text(encoding="utf-8")
+                            .splitlines()[0],
+                        )
+                    ],
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(
+                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+            )
+
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "auto_resolve_conflicts": True,
+            "max_conflict_resolve_rounds": 2,
+            "max_autofix_rounds": 3,
+        }
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec_a = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reentry-pass2-a",
+        title="Preserve delta baseline after full pass1 fails",
+        target_branch="feat/reentry-pass2-a",
+        allowed_paths=["app/pa.py"],
+    )
+    spec_store.mark_ready(spec_a.id)
+    engine_a = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_FullFailThenDeltaRunner(
+            {spec_a.id: MockScenario(initial_files={"app/pa.py": "PA = 1\n"})}
+        ),
+        host=_DriftHostA(temp_repo, runtime_store),
+    )
+    runs_a = engine_a.tick(spec_id=spec_a.id)
+    assert len(runs_a) == 1 and runs_a[0].phase == RunPhase.MERGED
+    assert pass1_failed_a is True
+    # After AutoFix fixed Pass 1's finding, Pass 2 delta MUST use pre-conflict `old_H` as baseline!
+    assert old_h_a and old_h_a[0] in post_conflict_delta_prevs
+
+    # --- Sub-case B: non-empty frozen_ledger -> Pass 1 (DELTA) fails -> Pass 2 (FULL) runs ---
+    _create_branch(temp_repo, "feat/reentry-pass2-b")
+    _git(temp_repo, "checkout", "feat/reentry-pass2-b")
+    (temp_repo / "app" / "pb.py").write_text("PB = 0\n", encoding="utf-8")
+    _git(temp_repo, "add", "app/pb.py")
+    _git(temp_repo, "commit", "-m", "seed pb")
+    _git(temp_repo, "checkout", "main")
+
+    drifted_b = False
+    r0_failed_b = False
+    delta_failed_b = False
+    post_conflict_full_heads: list[str] = []
+
+    class _DriftHostB(LocalGitAdapter):
+        def ensure_pull_request(self, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal drifted_b
+            if r0_failed_b and not drifted_b and kwargs.get("refresh_number") is None:
+                drifted_b = True
+                _git(temp_repo, "checkout", "feat/reentry-pass2-b")
+                (temp_repo / "app" / "pb.py").write_text("PB = 99\n", encoding="utf-8")
+                _git(temp_repo, "add", "app/pb.py")
+                _git(temp_repo, "commit", "-m", "drift pb during autofix")
+                _git(temp_repo, "checkout", "main")
+            return super().ensure_pull_request(**kwargs)
+
+    class _DeltaFailThenFullRunner(MockRunner):
+        def __init__(self, scenarios: dict[str, MockScenario]) -> None:
+            super().__init__(scenarios)
+            self.fix_n = 0
+
+        def run_coding(
+            self, request: CodingRequest, lessons: list[Lesson], **_kw: object
+        ) -> CodingResult:
+            if request.is_autofix:
+                self.fix_n += 1
+                (request.worktree_path / "app" / "pb.py").write_text(
+                    f"PB = {10 + self.fix_n}\n", encoding="utf-8"
+                )
+                return CodingResult(summary=f"pb edit {self.fix_n}", duration_ms=10)
+            return super().run_coding(request, lessons)
+
+        def run_review(self, request: ReviewRequest, **_kw: object) -> ReviewResult:
+            nonlocal r0_failed_b, delta_failed_b
+            if not r0_failed_b:
+                r0_failed_b = True
+                return ReviewResult(
+                    summary="round 0 blocker",
+                    findings=[
+                        ReviewFinding(
+                            id="pb-r0-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/pb.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Initial PB defect",
+                            detail="Initial PB must be updated.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            if drifted_b and request.review_mode == ReviewMode.DELTA_ATTACK and not delta_failed_b:
+                delta_failed_b = True
+                return ReviewResult(
+                    summary="pass1 delta found new defect",
+                    findings=[
+                        ReviewFinding(
+                            id="pb-delta-1",
+                            run_id=request.run_id,
+                            round_num=request.round_num,
+                            file_path="app/pb.py",
+                            line=1,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            title="Conflict merge regression in PB",
+                            detail="Merge introduced regression in PB.",
+                        )
+                    ],
+                    duration_ms=5,
+                )
+            if drifted_b and request.prev_head_sha is None:
+                post_conflict_full_heads.append(request.head_sha)
+            resolutions = [
+                LedgerResolutionVerdict(
+                    finding_id=f.id,
+                    status="resolved",
+                    rationale="fixed",
+                    anchors=[
+                        CodeAnchor(
+                            side="head",
+                            file_path=f.file_path or "app/pb.py",
+                            start_line=1,
+                            end_line=1,
+                            quote=(request.worktree_path / (f.file_path or "app/pb.py"))
+                            .read_text(encoding="utf-8")
+                            .splitlines()[0],
+                        )
+                    ],
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(
+                summary="clean", findings=[], ledger_resolutions=resolutions, duration_ms=5
+            )
+
+    spec_b = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="reentry-pass2-b",
+        title="Preserve full T->candidate pass after delta pass1 fails",
+        target_branch="feat/reentry-pass2-b",
+        allowed_paths=["app/pb.py"],
+    )
+    spec_store.mark_ready(spec_b.id)
+    engine_b = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths),
+        runner=_DeltaFailThenFullRunner(
+            {spec_b.id: MockScenario(initial_files={"app/pb.py": "PB = 1\n"})}
+        ),
+        host=_DriftHostB(temp_repo, runtime_store),
+    )
+    runs_b = engine_b.tick(spec_id=spec_b.id)
+    assert len(runs_b) == 1 and runs_b[0].phase == RunPhase.MERGED
+    assert delta_failed_b is True
+    # Full `T -> candidate` pass MUST have run on the final fixed commit before landing!
+    assert runs_b[0].head_sha in post_conflict_full_heads

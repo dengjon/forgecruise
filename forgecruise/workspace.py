@@ -1942,7 +1942,29 @@ class GitWorktreeSandbox:
         if cur_head != expected_head_sha or merge_head != expected_target_sha:
             return False
         proc = self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
-        return proc.returncode == 0
+        if proc.returncode == 0 and self._read_merge_head(worktree_path) is None:
+            st = self._run_git(
+                ["status", "--porcelain", "--untracked-files=no", "-z"],
+                cwd=worktree_path,
+                check=False,
+            )
+            if st.returncode == 0 and not st.stdout:
+                return True
+        # Exclusive ownership of a clean-started merge at `(expected_head_sha, expected_target_sha)`
+        # is verified above; fall back to hard reset if runner modified auto-merged/tracked files.
+        reset_proc = self._run_git(
+            ["reset", "--hard", expected_head_sha],
+            cwd=worktree_path,
+            check=False,
+        )
+        if reset_proc.returncode != 0 or self._read_merge_head(worktree_path) is not None:
+            return False
+        post_st = self._run_git(
+            ["status", "--porcelain", "--untracked-files=no", "-z"],
+            cwd=worktree_path,
+            check=False,
+        )
+        return post_st.returncode == 0 and not post_st.stdout
 
     def abort_conflict_merge(self, active_merge: ActiveConflictMerge) -> bool:
         """Abort ONLY our own in-progress conflict merge matching `(H, T)`."""
@@ -2277,14 +2299,16 @@ class GitWorktreeSandbox:
             ).stdout
         )
         if untracked:
+            untracked_boundary = evaluate_path_boundaries(
+                changed_files=untracked,
+                protected_paths=self.protected_paths,
+                allowed_paths=spec.allowed_paths,
+                authorized_protected_paths=spec.authorized_protected_paths,
+            )
             return ConflictStageResult(
                 ok=False,
-                path_boundary_violation=not evaluate_path_boundaries(
-                    changed_files=untracked,
-                    protected_paths=self.protected_paths,
-                    allowed_paths=spec.allowed_paths,
-                    authorized_protected_paths=spec.authorized_protected_paths,
-                ).passed,
+                path_boundary_violation=not untracked_boundary.passed,
+                boundary_check=untracked_boundary if not untracked_boundary.passed else None,
                 reason=(
                     f"Untracked file(s) created during conflict resolution: {', '.join(untracked)}"
                 ),
@@ -2309,17 +2333,13 @@ class GitWorktreeSandbox:
         cur_non_conflict_stage0 = {
             p: meta for p, meta in cur_stage0.items() if p not in conflict_set
         }
-        if cur_non_conflict_stage0 != active_merge.non_conflict_index:
-            return ConflictStageResult(
-                ok=False,
-                reason="Non-conflict index entries were modified during conflict resolution.",
-            )
+        expected_non_conflict = active_merge.non_conflict_index
+        changed_index_paths = sorted(
+            p
+            for p in (set(cur_non_conflict_stage0) | set(expected_non_conflict))
+            if cur_non_conflict_stage0.get(p) != expected_non_conflict.get(p)
+        )
         extra_unmerged = sorted(set(cur_unmerged) - conflict_set)
-        if extra_unmerged:
-            return ConflictStageResult(
-                ok=False,
-                reason=f"Unexpected unmerged entries appeared: {', '.join(extra_unmerged)}",
-            )
 
         # Ensure no unstaged edits to non-conflict files.
         wt_diff_paths = self._split_nul_paths(
@@ -2328,21 +2348,35 @@ class GitWorktreeSandbox:
             ).stdout
         )
         non_conflict_dirty = sorted(p for p in wt_diff_paths if p not in conflict_set)
-        if non_conflict_dirty:
+
+        touched_non_conflict = sorted({*changed_index_paths, *extra_unmerged, *non_conflict_dirty})
+        if touched_non_conflict:
             boundary = evaluate_path_boundaries(
-                changed_files=non_conflict_dirty,
+                changed_files=touched_non_conflict,
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
             )
+            reason_parts: list[str] = []
+            if changed_index_paths:
+                reason_parts.append(
+                    "Non-conflict index entries were modified during conflict resolution: "
+                    f"{', '.join(changed_index_paths)}"
+                )
+            if extra_unmerged:
+                reason_parts.append(
+                    f"Unexpected unmerged entries appeared: {', '.join(extra_unmerged)}"
+                )
+            if non_conflict_dirty:
+                reason_parts.append(
+                    "Runner modified non-conflict file(s) during conflict resolution: "
+                    f"{', '.join(non_conflict_dirty)}"
+                )
             return ConflictStageResult(
                 ok=False,
                 path_boundary_violation=not boundary.passed,
                 boundary_check=boundary if not boundary.passed else None,
-                reason=(
-                    "Runner modified non-conflict file(s) during conflict resolution: "
-                    f"{', '.join(non_conflict_dirty)}"
-                ),
+                reason="; ".join(reason_parts),
             )
 
         # Validate every conflict path on disk before controller-only staging.

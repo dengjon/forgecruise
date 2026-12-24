@@ -1165,6 +1165,22 @@ def sync_pr_pre_review_step(
     return "ok", current_pr, run
 
 
+AUTOFIX_ROUND_ARG_NAMES = (
+    "spec",
+    "eval_spec",
+    "run",
+    "worktree_path",
+    "base_sha",
+    "round_num",
+    "active_lessons",
+    "prior_findings",
+    "verify_failure_output",
+    "guard",
+    "cfg",
+    "stop_event",
+)
+
+
 def execute_autofix_round(
     runtime: EngineRuntime,
     coding_executor: Any,
