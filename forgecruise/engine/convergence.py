@@ -16,7 +16,11 @@ from forgecruise.engine._convergence_ops import (
     execute_verify_and_ci,
     sync_pr_for_round,
 )
-from forgecruise.engine._review_ops import execute_review_step, run_convergent_review
+from forgecruise.engine._review_ops import (
+    CoverageWarningTracker,
+    execute_review_step,
+    run_convergent_review,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
     HandoffStage,
@@ -111,21 +115,18 @@ class ConvergenceLoop:
         stop_event: threading.Event | None = None,
     ) -> ConvergenceOutcome:
         """Execute bounded convergence loop cleanly without post-verify commits."""
-        eval_spec = boundary_spec or spec
-        round_num = initial_round
+        eval_spec, round_num = boundary_spec or spec, initial_round
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
-        prev_head_sha = initial_prev_head_sha
-        current_pr = initial_pr
+        prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = []
         round_counts: list[int] = []
         round_fps: list[set[str]] = []
         round_prior_closed: list[bool] = []
         seen_tree_oids: dict[str, int] = {}
         last_committed_tree_oid: str | None = None
-        last_verify_fp = initial_last_verify_fp
-        skip_local = cfg.skip_initial_local_checks
-        last_diff = ""
-        first_iter = True
+        last_verify_fp, skip_local = initial_last_verify_fp, cfg.skip_initial_local_checks
+        last_diff, first_iter = "", True
+        cov_warns = CoverageWarningTracker(self.runtime, spec.id, run.id, cfg.post_review_comments)
 
         def _fail(paused_run: RunRecord) -> ConvergenceOutcome:
             return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
@@ -222,6 +223,7 @@ class ConvergenceLoop:
                 )
                 if not pr_ok:
                     return _fail(run)
+                cov_warns.flush(current_pr)
             elif current_pr is not None and (
                 run.pr_number != current_pr.number
                 or run.pr_url != current_pr.url
@@ -260,6 +262,7 @@ class ConvergenceLoop:
                     post_review_comments=cfg.post_review_comments,
                     handoff_stage=cfg.handoff_stage,
                     stop_event=stop_event,
+                    coverage_warnings=cov_warns,
                 )
                 if rev_status == "paused":
                     return _fail(run)
@@ -335,6 +338,7 @@ class ConvergenceLoop:
                 stop_event=stop_event,
             )
             current_pr = refreshed_pr
+            cov_warns.flush(current_pr)
             if v_status == "paused":
                 return _fail(run)
             if v_status == "external_merge":

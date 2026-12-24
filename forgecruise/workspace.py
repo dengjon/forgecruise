@@ -22,7 +22,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from forgecruise.config import worktrees_dir_path
-from forgecruise.models import CommandExecutionResult, PathBoundaryCheck, SpecContract
+from forgecruise.models import (
+    CommandExecutionResult,
+    DiffManifestEntry,
+    PathBoundaryCheck,
+    SpecContract,
+)
 
 SAFE_ENV_WHITELIST: frozenset[str] = frozenset(
     {
@@ -196,6 +201,21 @@ def _terminate_process_group(
             proc.wait(timeout=2.0)
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split `text` strictly on LF (`\\n`), preserving trailing `\\n` on each line.
+
+    Unlike `str.splitlines(keepends=True)`, never splits on `\\r`, `\\x0b`, `\\x0c`,
+    `\\x85`, `\\u2028`, or `\\u2029`, preventing diff-header smuggling across lines.
+    """
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def run_subprocess_bounded(
     cmd: list[str] | tuple[str, ...],
     *,
@@ -206,6 +226,7 @@ def run_subprocess_bounded(
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
     filesystem_io: bool = False,
+    preserve_newlines: bool = False,
     supervise: bool = True,
 ) -> BoundedSubprocessResult:
     """Run in a new process group, bounding pipe waits even for detached descendants."""
@@ -298,8 +319,11 @@ def run_subprocess_bounded(
         if timed_out or cancelled or proc.poll() is None or _group_alive(proc.pid):
             _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
 
-    def decode_text(data: bytearray) -> str:
-        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    def decode_text(data: bytearray, *, keep_newlines: bool = False) -> str:
+        decoded = data.decode("utf-8", errors="replace")
+        if keep_newlines:
+            return decoded
+        return decoded.replace("\r\n", "\n").replace("\r", "\n")
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if timed_out:
@@ -311,7 +335,11 @@ def run_subprocess_bounded(
 
     return BoundedSubprocessResult(
         returncode=returncode,
-        stdout=os.fsdecode(bytes(stdout)) if filesystem_io else decode_text(stdout),
+        stdout=(
+            os.fsdecode(bytes(stdout))
+            if filesystem_io
+            else decode_text(stdout, keep_newlines=preserve_newlines)
+        ),
         stderr=decode_text(stderr),
         duration_ms=elapsed_ms,
         timed_out=timed_out,
@@ -600,6 +628,7 @@ class GitWorktreeSandbox:
         timeout_sec: float | None = None,
         stdin_text: str | None = None,
         filesystem_io: bool = False,
+        preserve_newlines: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         effective_timeout = self.git_timeout_sec if timeout_sec is None else timeout_sec
         cmd = [
@@ -611,7 +640,17 @@ class GitWorktreeSandbox:
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "color.ui=false",
+            "-c",
+            "color.diff=false",
+            "-c",
             "diff.external=",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.relative=false",
             "-c",
             "commit.gpgsign=false",
             "-c",
@@ -634,6 +673,7 @@ class GitWorktreeSandbox:
             stdin_text=stdin_text,
             # NUL records must round-trip through Git and on-disk symlink checks.
             filesystem_io=filesystem_io or "-z" in args,
+            preserve_newlines=preserve_newlines,
             supervise=False,
         )
         stderr = (
@@ -1423,8 +1463,20 @@ class GitWorktreeSandbox:
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
         """Return unified diff between `base_sha` and current worktree state."""
         return self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", base_sha, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                base_sha,
+                "--",
+            ],
             cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
 
     def get_diff_between(
@@ -1432,12 +1484,25 @@ class GitWorktreeSandbox:
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
         diff_text = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", from_sha, to_sha, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                from_sha,
+                to_sha,
+                "--",
+            ],
             cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         raw_names = self._split_nul_paths(
             self._run_git(
-                ["diff", "--no-renames", "--name-only", "-z", from_sha, to_sha, "--"],
+                ["diff", "--no-color", "--no-renames", "--name-only", "-z", from_sha, to_sha, "--"],
                 cwd=worktree_path,
             ).stdout
         )
@@ -1445,6 +1510,247 @@ class GitWorktreeSandbox:
             norm for item in raw_names if (norm := _normalize_repo_rel_path(item)) and norm != "."
         }
         return diff_text, sorted(_display_path(path) for path in changed_files_set)
+
+    @staticmethod
+    def _unescape_git_quoted(inner: str) -> str:
+        escapes = {
+            "a": 0x07,
+            "b": 0x08,
+            "f": 0x0C,
+            "n": 0x0A,
+            "r": 0x0D,
+            "t": 0x09,
+            "v": 0x0B,
+            "\\": ord("\\"),
+            '"': ord('"'),
+        }
+        raw = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if (
+                    i + 3 < n
+                    and "0" <= nxt <= "3"
+                    and "0" <= inner[i + 2] <= "7"
+                    and "0" <= inner[i + 3] <= "7"
+                ):
+                    raw.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                if nxt in escapes:
+                    raw.append(escapes[nxt])
+                    i += 2
+                    continue
+                raw.extend(nxt.encode("utf-8"))
+                i += 2
+                continue
+            raw.extend(ch.encode("utf-8"))
+            i += 1
+        return raw.decode("utf-8", errors="replace")
+
+    @classmethod
+    def _parse_no_renames_header_path(cls, line: str) -> str | None:
+        rest = line[len("diff --git ") :].rstrip("\r\n")
+        if not rest:
+            return None
+        if rest.startswith('"'):
+            i = 1
+            n = len(rest)
+            while i < n:
+                if rest[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if rest[i] == '"':
+                    decoded = cls._unescape_git_quoted(rest[1:i])
+                    return decoded[2:] if decoded.startswith("a/") else decoded
+                i += 1
+            return None
+        if rest.startswith("a/"):
+            search_from = 2
+            last_pos = -1
+            while True:
+                pos = rest.find(" b/", search_from)
+                if pos == -1:
+                    break
+                left = rest[2:pos]
+                right = rest[pos + 3 :]
+                if left == right:
+                    return left
+                last_pos = pos
+                search_from = pos + 1
+            if last_pos != -1:
+                return rest[2:last_pos]
+        return None
+
+    @classmethod
+    def _measure_no_renames_chunk_bytes(
+        cls,
+        diff_text: str,
+        *,
+        expected_change_kinds: Mapping[str, str] | None = None,
+    ) -> dict[str, int]:
+        """Measure canonical UTF-8 byte sizes per path across `--no-renames` diff chunks."""
+        if not diff_text:
+            return {}
+        chunks: list[list[str]] = []
+        current: list[str] = []
+        for line in _split_lf_lines(diff_text):
+            if line.startswith("diff --git "):
+                if current:
+                    chunks.append(current)
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            chunks.append(current)
+
+        totals: dict[str, int] = {}
+        counts: dict[str, int] = {}
+        for chunk_lines in chunks:
+            raw_path = cls._parse_no_renames_header_path(chunk_lines[0])
+            if not raw_path:
+                raise WorkspaceError(
+                    f"Unable to parse path from diff header: {chunk_lines[0].strip()!r}"
+                )
+            norm = _display_path(_normalize_repo_rel_path(raw_path))
+            if not norm or norm == ".":
+                raise WorkspaceError(f"Invalid normalized diff path from header: {raw_path!r}")
+            new_count = counts.get(norm, 0) + 1
+            counts[norm] = new_count
+            if expected_change_kinds is not None:
+                expected_kind = expected_change_kinds.get(norm)
+                max_chunks = 2 if expected_kind == "T" else 1
+                if new_count > max_chunks:
+                    raise WorkspaceError(
+                        "Unexpected duplicate diff chunk for path "
+                        f"{norm!r} (change_kind={expected_kind!r}, count={new_count}, "
+                        f"max_allowed={max_chunks})"
+                    )
+            totals[norm] = totals.get(norm, 0) + len("".join(chunk_lines).encode("utf-8"))
+        return totals
+
+    def get_diff_manifest(
+        self,
+        worktree_path: Path,
+        from_sha: str,
+        to_sha: str | None = None,
+    ) -> list[DiffManifestEntry]:
+        """Return pinned hook-disabled `--no-renames -z` diff manifest entries.
+
+        Supports both pinned SHA-to-SHA (`to_sha` set) and working-tree (`to_sha=None`) diffs,
+        reconciling `--raw`, `--numstat`, and unified diff inventories fail-closed.
+        """
+        cleaned_from = from_sha.strip()
+        if not cleaned_from or cleaned_from.startswith("-"):
+            raise WorkspaceError(f"Invalid from_sha for diff manifest: {from_sha!r}")
+        rev_args = [cleaned_from]
+        if to_sha is not None:
+            cleaned_to = to_sha.strip()
+            if not cleaned_to or cleaned_to.startswith("-"):
+                raise WorkspaceError(f"Invalid to_sha for diff manifest: {to_sha!r}")
+            rev_args.append(cleaned_to)
+
+        raw_proc = self._run_git(
+            ["diff", "--no-color", "--raw", "--no-renames", "--no-abbrev", "-z", *rev_args, "--"],
+            cwd=worktree_path,
+        )
+        raw_tokens = raw_proc.stdout.split("\x00")
+        if raw_tokens and raw_tokens[-1] == "":
+            raw_tokens.pop()
+        if len(raw_tokens) % 2 != 0:
+            raise WorkspaceError(
+                "Malformed git diff --raw --no-renames -z output (odd NUL token count)"
+            )
+
+        raw_entries: dict[str, tuple[str, str, str]] = {}
+        for meta, raw_path in zip(raw_tokens[::2], raw_tokens[1::2], strict=True):
+            fields = meta.lstrip(":").split()
+            if len(fields) != 5:
+                raise WorkspaceError(f"Malformed git diff --raw metadata record: {meta!r}")
+            old_mode, new_mode, _old_oid, _new_oid, status_code = fields
+            change_kind = status_code[:1].upper() or "M"
+            norm_path = _display_path(_normalize_repo_rel_path(raw_path))
+            if not norm_path or norm_path == ".":
+                raise WorkspaceError(f"Invalid path in git diff --raw manifest: {raw_path!r}")
+            if norm_path in raw_entries:
+                raise WorkspaceError(
+                    f"Duplicate canonical path in git diff --raw manifest: {norm_path!r}"
+                )
+            raw_entries[norm_path] = (change_kind, old_mode, new_mode)
+
+        numstat_proc = self._run_git(
+            ["diff", "--no-color", "--numstat", "--no-renames", "-z", *rev_args, "--"],
+            cwd=worktree_path,
+        )
+        numstat_records = [rec for rec in numstat_proc.stdout.split("\x00") if rec]
+        binary_by_path: dict[str, bool] = {}
+        for record in numstat_records:
+            parts = record.split("\t", 2)
+            if len(parts) != 3:
+                raise WorkspaceError(f"Malformed git diff --numstat -z record: {record!r}")
+            added_str, deleted_str, raw_path = parts
+            norm_path = _display_path(_normalize_repo_rel_path(raw_path))
+            if not norm_path or norm_path == ".":
+                raise WorkspaceError(f"Invalid path in git diff --numstat manifest: {raw_path!r}")
+            if norm_path in binary_by_path:
+                raise WorkspaceError(
+                    f"Duplicate canonical path in git diff --numstat manifest: {norm_path!r}"
+                )
+            binary_by_path[norm_path] = added_str == "-" and deleted_str == "-"
+
+        if set(raw_entries) != set(binary_by_path):
+            missing_num = sorted(set(raw_entries) - set(binary_by_path))
+            extra_num = sorted(set(binary_by_path) - set(raw_entries))
+            raise WorkspaceError(
+                "Unexplained diff manifest inventory mismatch between --raw and --numstat: "
+                f"missing={missing_num}, extra={extra_num}"
+            )
+
+        if not raw_entries:
+            return []
+
+        diff_proc = self._run_git(
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                *rev_args,
+                "--",
+            ],
+            cwd=worktree_path,
+            preserve_newlines=True,
+        )
+        chunk_bytes = self._measure_no_renames_chunk_bytes(
+            diff_proc.stdout,
+            expected_change_kinds={path: meta[0] for path, meta in raw_entries.items()},
+        )
+        if set(chunk_bytes) != set(raw_entries):
+            missing_diff = sorted(set(raw_entries) - set(chunk_bytes))
+            extra_diff = sorted(set(chunk_bytes) - set(raw_entries))
+            raise WorkspaceError(
+                "Unexplained diff manifest inventory mismatch between --raw and unified diff: "
+                f"missing={missing_diff}, extra={extra_diff}"
+            )
+
+        return [
+            DiffManifestEntry(
+                path=path,
+                change_kind=raw_entries[path][0],
+                old_mode=raw_entries[path][1],
+                new_mode=raw_entries[path][2],
+                byte_size=chunk_bytes[path],
+                is_binary=binary_by_path[path],
+            )
+            for path in sorted(raw_entries)
+        ]
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest over HEAD, status, and working-tree diff."""
@@ -1454,10 +1760,30 @@ class GitWorktreeSandbox:
             cwd=worktree_path,
         ).stdout
         diff_head = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"], cwd=worktree_path
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "HEAD",
+                "--",
+            ],
+            cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         diff_cached = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--"], cwd=worktree_path
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--cached",
+                "--",
+            ],
+            cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         untracked = sorted(
             self._split_nul_paths(

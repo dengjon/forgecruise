@@ -1010,3 +1010,130 @@ def test_codex_final_only_fails_closed_on_truncated_jsonl_and_failure_events(
     assert res.summary == "Recovered final verdict."
     assert len(res.findings) == 1
     assert res.findings[0].title == "Real bug after reconnect"
+
+
+def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetry(
+    tmp_path: Path,
+) -> None:
+    from forgecruise.runners.codex import MAX_REVIEW_DIFF_BYTES as CODEX_MAX_DIFF
+
+    assert MAX_REVIEW_DIFF_BYTES == 128 * 1024
+    assert CODEX_MAX_DIFF == 128 * 1024
+
+    spec = _sample_spec()
+    captured_prompts: list[str] = []
+
+    def ok_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured_prompts.append(input)
+        payload = {"summary": "Clean.", "findings": []}
+        stdout = (
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": json.dumps(payload)},
+                }
+            )
+            + "\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    runner = CodexRunner(codex_bin="codex", runner_fn=ok_runner)
+
+    # Multi-file diff with trailing newline + multi-byte UTF-8 lines: verify exact telemetry
+    # without `.strip()` shifting bytes and explicit `max_inline_diff_bytes` propagation.
+    file_a = (
+        "diff --git a/forgecruise/a.py b/forgecruise/a.py\n"
+        "--- a/forgecruise/a.py\n"
+        "+++ b/forgecruise/a.py\n"
+        "@@ -1 +1,10 @@\n" + ("+# 中文A " + ("a" * 80) + "\n") * 10
+    )
+    file_b = (
+        "diff --git a/forgecruise/b.py b/forgecruise/b.py\n"
+        "--- a/forgecruise/b.py\n"
+        "+++ b/forgecruise/b.py\n"
+        "@@ -1 +1,10 @@\n" + ("+# 🚀B " + ("b" * 80) + "\n") * 10
+    )
+    combined = file_a + file_b
+    total_bytes = len(combined.encode("utf-8"))
+
+    # Tight per-request cap cuts mid-file_b (leaving file_a intact and file_b truncated)
+    tight_cap = len(file_a.encode("utf-8")) + 200
+    res_cut = runner.run_review(
+        ReviewRequest(
+            run_id="run-cov-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_cut.truncated_bytes > 0
+    assert res_cut.diff_coverage_ratio is not None
+    assert 0.0 < res_cut.diff_coverage_ratio < 1.0
+    delivered = total_bytes - res_cut.truncated_bytes
+    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
+    assert delivered <= tight_cap
+    assert res_cut.truncated_files == ["forgecruise/b.py"]
+    assert res_cut.wall_duration_ms is not None
+    assert "Diff truncated:" in captured_prompts[-1]
+
+    # Generous cap fits 100% with zero truncation (preserving exact trailing newline byte count)
+    res_full = runner.run_review(
+        ReviewRequest(
+            run_id="run-cov-2",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
+            max_inline_diff_bytes=total_bytes,
+        )
+    )
+    assert res_full.truncated_bytes == 0
+    assert res_full.diff_coverage_ratio == 1.0
+    assert res_full.truncated_files == []
+    assert "Diff truncated:" not in captured_prompts[-1]
+
+    # Empty diff reports None (never fabricated 1.0)
+    res_empty = runner.run_review(
+        ReviewRequest(
+            run_id="run-cov-empty",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="",
+            changed_files=[],
+            max_inline_diff_bytes=16384,
+        )
+    )
+    assert res_empty.diff_coverage_ratio is None
+    assert res_empty.truncated_bytes == 0
+    assert res_empty.truncated_files == []
+
+    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
+    res_delta = runner.run_review(
+        ReviewRequest(
+            run_id="run-cov-delta",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            diff_text="tiny",
+            delta_diff_text=combined,
+            delta_changed_files=["forgecruise/a.py", "forgecruise/b.py"],
+            review_mode=ReviewMode.DELTA_ATTACK,
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_delta.truncated_bytes == res_cut.truncated_bytes
+    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
+    assert res_delta.truncated_files == ["forgecruise/b.py"]

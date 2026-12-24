@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -26,7 +27,7 @@ SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
 
 DEFAULT_CODING_TIMEOUT_SEC = 1800
 DEFAULT_REVIEW_TIMEOUT_SEC = 900
-MAX_REVIEW_DIFF_BYTES = 48 * 1024
+MAX_REVIEW_DIFF_BYTES = 128 * 1024
 MAX_VERIFY_OUTPUT_BYTES = 32 * 1024
 MAX_CONTINUATION_CONTEXT_BYTES = 24 * 1024
 
@@ -467,13 +468,114 @@ def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> s
     return "\n".join(lines)
 
 
-def build_review_prompt(
+@dataclass(frozen=True)
+class PromptDiffTelemetry:
+    """Exact UTF-8 byte delivery telemetry captured during review prompt construction."""
+
+    total_bytes: int
+    delivered_bytes: int
+    truncated_bytes: int
+    was_truncated: bool
+    diff_coverage_ratio: float | None
+    truncated_files: tuple[str, ...]
+
+
+def _parse_chunk_path_for_telemetry(chunk_lines: list[str]) -> str | None:
+    """Extract canonical relative file path from a unified diff chunk header."""
+    for raw_line in chunk_lines:
+        line = raw_line.rstrip("\r\n")
+        if line.startswith("@@ "):
+            break
+        if line.startswith("rename to "):
+            cand = line[len("rename to ") :].strip().strip('"')
+            if cand:
+                return cand
+        if line.startswith("+++ "):
+            cand = line[4:].strip().split("\t", 1)[0].strip().strip('"')
+            if cand and cand != "/dev/null":
+                return cand[2:] if cand.startswith("b/") else cand
+    for raw_line in chunk_lines:
+        line = raw_line.rstrip("\r\n")
+        if line.startswith("@@ "):
+            break
+        if line.startswith("--- "):
+            cand = line[4:].strip().split("\t", 1)[0].strip().strip('"')
+            if cand and cand != "/dev/null":
+                return cand[2:] if cand.startswith("a/") else cand
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git ") :]
+            if rest.startswith("a/"):
+                pos = rest.find(" b/", 2)
+                if pos != -1:
+                    return rest[pos + 3 :].strip().strip('"')
+    return None
+
+
+def _extract_truncated_files_from_diff(
+    raw_diff: str,
+    delivered_bytes: int,
+    *,
+    fallback_files: list[str],
+) -> tuple[str, ...]:
+    """Return deduplicated files partially or wholly omitted after `delivered_bytes`."""
+    total_bytes = len(raw_diff.encode("utf-8"))
+    if delivered_bytes >= total_bytes or total_bytes == 0:
+        return ()
+
+    chunks: list[tuple[int, int, list[str]]] = []
+    current_lines: list[str] = []
+    current_start = 0
+    cursor = 0
+    for line in raw_diff.splitlines(keepends=True):
+        line_bytes = len(line.encode("utf-8"))
+        if line.startswith("diff --git "):
+            if current_lines:
+                chunks.append((current_start, cursor, current_lines))
+            current_lines = [line]
+            current_start = cursor
+        elif current_lines:
+            current_lines.append(line)
+        cursor += line_bytes
+    if current_lines:
+        chunks.append((current_start, cursor, current_lines))
+
+    truncated: list[str] = []
+    seen: set[str] = set()
+    for _start, end, chunk_lines in chunks:
+        if end > delivered_bytes:
+            path = _parse_chunk_path_for_telemetry(chunk_lines)
+            if path and path not in seen:
+                seen.add(path)
+                truncated.append(path)
+
+    if truncated:
+        return tuple(truncated)
+
+    fallback_deduped: list[str] = []
+    for item in fallback_files:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            fallback_deduped.append(cleaned)
+    return tuple(fallback_deduped)
+
+
+def build_review_prompt_with_telemetry(
     request: ReviewRequest,
     *,
-    max_diff_bytes: int = MAX_REVIEW_DIFF_BYTES,
+    max_diff_bytes: int | None = None,
     allow_shell_inspection: bool = True,
-) -> str:
-    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
+) -> tuple[str, PromptDiffTelemetry]:
+    """Build epistemically isolated Reviewer prompt and return exact UTF-8 delivery telemetry."""
+    effective_max_diff_bytes = (
+        max_diff_bytes
+        if max_diff_bytes is not None
+        else (
+            request.max_inline_diff_bytes
+            if request.max_inline_diff_bytes is not None
+            else MAX_REVIEW_DIFF_BYTES
+        )
+    )
     is_delta_verify = request.review_mode == ReviewMode.DELTA_VERIFY
     is_ledger_audit = request.review_mode == ReviewMode.LEDGER_AUDIT
     is_delta_attack = request.review_mode == ReviewMode.DELTA_ATTACK
@@ -662,9 +764,30 @@ def build_review_prompt(
     else:
         diff_heading = "## Unified Diff"
 
-    raw_diff = (request.delta_diff_text if use_delta_diff else request.diff_text).strip()
+    # Measure and truncate exact canonical UTF-8 bytes without `.strip()` shifting offsets.
+    raw_diff = request.delta_diff_text if use_delta_diff else request.diff_text
     diff_from_sha = prev_sha if use_delta_diff else request.base_sha
-    diff_text, diff_was_cut, diff_omitted = truncate_utf8_bytes(raw_diff, max_diff_bytes)
+    total_diff_bytes = len(raw_diff.encode("utf-8"))
+    diff_text, diff_was_cut, diff_omitted = truncate_utf8_bytes(raw_diff, effective_max_diff_bytes)
+    delivered_diff_bytes = total_diff_bytes - diff_omitted
+    fallback_files = list(request.delta_changed_files if use_delta_diff else request.changed_files)
+    truncated_files = (
+        _extract_truncated_files_from_diff(
+            raw_diff, delivered_diff_bytes, fallback_files=fallback_files
+        )
+        if diff_was_cut
+        else ()
+    )
+    telemetry = PromptDiffTelemetry(
+        total_bytes=total_diff_bytes,
+        delivered_bytes=delivered_diff_bytes,
+        truncated_bytes=diff_omitted,
+        was_truncated=diff_was_cut,
+        diff_coverage_ratio=(
+            (delivered_diff_bytes / total_diff_bytes) if total_diff_bytes > 0 else None
+        ),
+        truncated_files=truncated_files,
+    )
 
     if is_skeptic:
         footer_lines = [
@@ -730,21 +853,35 @@ def build_review_prompt(
         ]
     )
     if diff_was_cut:
-        total_diff = len(raw_diff.encode("utf-8"))
         if allow_shell_inspection:
             lines.append(
-                f"[Diff truncated: omitted {diff_omitted} of {total_diff} UTF-8 bytes. "
+                f"[Diff truncated: omitted {diff_omitted} of {total_diff_bytes} UTF-8 bytes. "
                 "Inspect omitted changes inside the read-only worktree with: "
                 f"`git diff {diff_from_sha} {request.head_sha} -- <file>`]"
             )
         else:
             lines.append(
-                f"[Diff truncated: omitted {diff_omitted} of {total_diff} UTF-8 bytes. "
+                f"[Diff truncated: omitted {diff_omitted} of {total_diff_bytes} UTF-8 bytes. "
                 "Shell commands are disabled in this review environment; inspect omitted "
                 "files using read-only file-view tools in the worktree.]"
             )
     lines.extend(["", *footer_lines])
-    return "\n".join(lines)
+    return "\n".join(lines), telemetry
+
+
+def build_review_prompt(
+    request: ReviewRequest,
+    *,
+    max_diff_bytes: int | None = None,
+    allow_shell_inspection: bool = True,
+) -> str:
+    """Build epistemically isolated Independent Reviewer prompt (strictly zero lessons)."""
+    prompt, _telemetry = build_review_prompt_with_telemetry(
+        request,
+        max_diff_bytes=max_diff_bytes,
+        allow_shell_inspection=allow_shell_inspection,
+    )
+    return prompt
 
 
 def coerce_positive_line(raw: Any) -> int | None:

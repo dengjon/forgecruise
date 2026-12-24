@@ -38,6 +38,7 @@ from forgecruise.runners._protocol import (
     SubprocessFn,
     build_coding_prompt,
     build_review_prompt,
+    build_review_prompt_with_telemetry,
     format_timeout_partial_output,
     parse_ledger_audit_json,
     parse_review_json,
@@ -400,7 +401,7 @@ class CodexRunner:
     ) -> ReviewResult:
         """Invoke `codex exec --json --sandbox read-only -- -` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
-        prompt = build_review_prompt(
+        prompt, telemetry = build_review_prompt_with_telemetry(
             request,
             allow_shell_inspection=self.allow_shell_inspection,
         )
@@ -448,6 +449,7 @@ class CodexRunner:
                 verdicts=verdicts,
                 output_log=text,
                 duration_ms=elapsed_ms,
+                wall_duration_ms=elapsed_ms,
             )
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
             summary, resolutions = parse_ledger_audit_json(text)
@@ -457,6 +459,7 @@ class CodexRunner:
                 ledger_resolutions=resolutions,
                 output_log=text,
                 duration_ms=elapsed_ms,
+                wall_duration_ms=elapsed_ms,
             )
         summary, findings = parse_review_json(
             text, run_id=request.run_id, round_num=request.round_num
@@ -466,6 +469,10 @@ class CodexRunner:
             findings=findings,
             output_log=text,
             duration_ms=elapsed_ms,
+            wall_duration_ms=elapsed_ms,
+            diff_coverage_ratio=telemetry.diff_coverage_ratio,
+            truncated_bytes=telemetry.truncated_bytes,
+            truncated_files=list(telemetry.truncated_files),
         )
 
 

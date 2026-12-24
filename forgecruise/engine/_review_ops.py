@@ -16,6 +16,7 @@ from forgecruise.models import (
     ReviewFinding,
     ReviewMode,
     ReviewResult,
+    ReviewScopePolicy,
     RunPhase,
     RunRecord,
     SpecContract,
@@ -23,11 +24,87 @@ from forgecruise.models import (
     StepStatus,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.projections import redact_text
 from forgecruise.review import (
     annotate_finding_deltas,
     build_issue_ledger,
     normalize_finding_fingerprint,
 )
+
+_MAX_COVERAGE_EVENT_FILES = 20
+
+
+def _resolve_coverage_event_mode(
+    result: ReviewResult,
+    *,
+    round_num: int,
+    prev_head_sha: str | None,
+    review_mode: ReviewMode | None,
+    scope_policy: ReviewScopePolicy,
+) -> str:
+    if review_mode is not None:
+        return review_mode.value
+    if (
+        round_num >= 1
+        and prev_head_sha is not None
+        and scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    ):
+        return ReviewMode.DELTA_ATTACK.value
+    if "[Shard " in result.output_log:
+        return ReviewMode.SHARD.value
+    return ReviewMode.FULL.value
+
+
+def _format_tier1_warning_note(result: ReviewResult, *, round_num: int, review_label: str) -> str:
+    t1_pct = (
+        f"{result.tier1_coverage_ratio * 100.0:.1f}%"
+        if result.tier1_coverage_ratio is not None
+        else "N/A"
+    )
+    all_pct = (
+        f"{result.diff_coverage_ratio * 100.0:.1f}%"
+        if result.diff_coverage_ratio is not None
+        else "N/A"
+    )
+    return redact_text(
+        f"[Round {round_num} {review_label}] WARNING: Review diff coverage truncated "
+        f"(Tier-1 coverage {t1_pct}, overall {all_pct}; {result.tier1_truncated_bytes} Tier-1 B / "
+        f"{result.truncated_bytes} total B uncovered across {len(result.truncated_files)} file(s))."
+    )
+
+
+class CoverageWarningTracker:
+    """Tracks deferred Tier-1 coverage warnings and posts each once on the first eligible PR."""
+
+    def __init__(
+        self, runtime: EngineRuntime, spec_id: str, run_id: str, post_review_comments: bool
+    ) -> None:
+        self.runtime = runtime
+        self.spec_id = spec_id
+        self.run_id = run_id
+        self.post_review_comments = post_review_comments
+        self.pending: list[str] = []
+        self.posted: set[str] = set()
+
+    def record(self, note: str, *, posted_now: bool) -> None:
+        if posted_now:
+            self.posted.add(note)
+        elif note not in self.posted and note not in self.pending:
+            self.pending.append(note)
+
+    def flush(self, pr_info: PullRequestInfo | None) -> None:
+        if not (self.post_review_comments and pr_info is not None and self.pending):
+            return
+        for warning_body in list(self.pending):
+            if warning_body not in self.posted:
+                self.runtime.safe_post_comment(
+                    pr_number=pr_info.number,
+                    body=warning_body,
+                    spec_id=self.spec_id,
+                    run_id=self.run_id,
+                )
+                self.posted.add(warning_body)
+        self.pending.clear()
 
 
 def run_convergent_review(
@@ -92,6 +169,58 @@ def run_convergent_review(
                 "verdicts_total": len(result.verdicts),
             },
         )
+    if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
+        effective_policy = policy or runtime.config.review_policy
+        effective_mode = _resolve_coverage_event_mode(
+            result,
+            round_num=round_num,
+            prev_head_sha=prev_head_sha,
+            review_mode=review_mode,
+            scope_policy=effective_policy.scope_policy,
+        )
+        bounded_files = [
+            redact_text(path) for path in result.truncated_files[:_MAX_COVERAGE_EVENT_FILES]
+        ]
+        omitted_files_count = max(0, len(result.truncated_files) - len(bounded_files))
+        t1_pct = (
+            f"{result.tier1_coverage_ratio * 100.0:.1f}%"
+            if result.tier1_coverage_ratio is not None
+            else "N/A"
+        )
+        all_pct = (
+            f"{result.diff_coverage_ratio * 100.0:.1f}%"
+            if result.diff_coverage_ratio is not None
+            else "N/A"
+        )
+        runtime.store.append_event(
+            "review.coverage_truncated",
+            redact_text(
+                f"Review diff coverage truncated in round {round_num} ({stage}/{effective_mode}) "
+                f"for {spec.id}: Tier-1 {t1_pct} ({result.tier1_truncated_bytes} B uncovered), "
+                f"overall {all_pct} ({result.truncated_bytes} B across "
+                f"{len(result.truncated_files)} file(s))."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "run_id": run_id,
+                "stage": stage,
+                "round": round_num,
+                "mode": effective_mode,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "prev_head_sha": prev_head_sha,
+                "diff_coverage_ratio": result.diff_coverage_ratio,
+                "tier1_coverage_ratio": result.tier1_coverage_ratio,
+                "truncated_bytes": result.truncated_bytes,
+                "tier1_truncated_bytes": result.tier1_truncated_bytes,
+                "truncated_files_count": len(result.truncated_files),
+                "truncated_files": bounded_files,
+                "truncated_files_omitted": omitted_files_count,
+                "wall_duration_ms": result.wall_duration_ms,
+                "fail_closed": result.completion_status != ReviewCompletionStatus.COMPLETE,
+            },
+        )
     return result
 
 
@@ -149,6 +278,7 @@ def execute_review_step(
     post_review_comments: bool,
     handoff_stage: HandoffStage,
     stop_event: threading.Event | None = None,
+    coverage_warnings: CoverageWarningTracker | None = None,
 ) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
     """Run one 0-Lessons review round, annotate deltas, and return status + blocking ledger."""
     run = runtime.set_run_phase(run, RunPhase.IN_REVIEW)
@@ -198,10 +328,19 @@ def execute_review_step(
     is_complete = rev_res.completion_status == ReviewCompletionStatus.COMPLETE
     review_passed = is_complete and len(blocking) == 0
 
+    if rev_res.tier1_truncated_bytes > 0 and coverage_warnings is not None:
+        warning_note = _format_tier1_warning_note(
+            rev_res, round_num=round_num, review_label=review_label
+        )
+        coverage_warnings.record(
+            warning_note, posted_now=bool(post_review_comments and current_pr is not None)
+        )
+
     if post_review_comments and current_pr is not None:
+        comment_body = f"[Round {round_num} {review_label}] {rev_res.summary}"
         runtime.safe_post_comment(
             pr_number=current_pr.number,
-            body=f"[Round {round_num} {review_label}] {rev_res.summary}",
+            body=comment_body,
             spec_id=spec.id,
             run_id=run.id,
         )
