@@ -8,28 +8,32 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from forgecruise.config import ReviewPolicyConfig
 from forgecruise.models import (
     CodeAnchor,
     DiffManifestEntry,
     DiffShard,
+    EffectiveRunnerIdentity,
     FindingDelta,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
     LedgerResolutionVerdict,
+    ReasoningEffort,
     ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
     ReviewScopePolicy,
+    SkepticExecutionSummary,
     SpecContract,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
@@ -40,6 +44,9 @@ from forgecruise.runners._protocol import (
 )
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
+
+if TYPE_CHECKING:
+    from forgecruise.engine._helpers import RunnerRelation
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _HSPACE_RE = re.compile(r"[ \t]+")
@@ -75,6 +82,9 @@ _MISSING_EVIDENCE_REASON = (
     "Downgraded to minor: blocking finding lacks both a non-empty evidence_trace "
     "and explicit file_path:line citation."
 )
+_DETERMINISTIC_GROUNDING_FAILURE_PREFIX = "Deterministic anchor grounding failed: "
+_DETERMINISTIC_GROUNDING_WARNING_PREFIX = "Deterministic anchor grounding warning: "
+_MAX_UNTOUCHED_CONTEXT_BYTES = 16 * 1024
 _FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
     {
         FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
@@ -321,48 +331,252 @@ def split_unified_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
     return result
 
 
+def _read_candidate_file_lines(
+    sandbox: WorkspaceSandbox | None,
+    worktree_path: Path | None,
+    ref: str | None,
+    norm_path: str,
+) -> tuple[list[str] | None, bool]:
+    """Read pinned or worktree lines for `norm_path`.
+
+    Returns `(lines, verifiable)` where `verifiable=False` signals that neither a pinned Git
+    reader nor a populated worktree is available (e.g., synthetic unit-test mocks).
+    """
+    if sandbox is not None and worktree_path is not None and ref:
+        reader = getattr(sandbox, "read_pinned_file_lines", None)
+        if callable(reader):
+            raw = reader(worktree_path, ref, norm_path)
+            if raw is None:
+                return None, True
+            if isinstance(raw, list) and all(isinstance(line, str) for line in raw):
+                return raw, True
+            return None, False
+
+    if worktree_path is not None and worktree_path.is_dir():
+        try:
+            root_resolved = worktree_path.resolve()
+            candidate = (worktree_path / norm_path).resolve()
+            if not candidate.is_relative_to(root_resolved):
+                return None, True
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8", errors="replace").splitlines(), True
+            if (worktree_path / ".git").exists():
+                return None, True
+        except OSError:
+            return None, False
+    return None, False
+
+
+def _format_untouched_file_context(
+    file_path: str,
+    lines: Sequence[str],
+    *,
+    focus_lines: Sequence[int] = (),
+    ref_label: str = "head",
+    max_bytes: int = _MAX_UNTOUCHED_CONTEXT_BYTES,
+) -> str:
+    """Format a bounded numbered snippet of an untouched candidate/caller file for Skeptic."""
+    total = len(lines)
+    if total == 0:
+        return f"# Candidate File Context: {file_path} ({ref_label}, 0 lines)\n"
+
+    valid_focus = sorted({ln for ln in focus_lines if 1 <= ln <= total})
+    if valid_focus:
+        windows = merge_byte_intervals(
+            [(max(1, ln - 30), min(total, ln + 30) + 1) for ln in valid_focus]
+        )
+    else:
+        windows = [(1, min(total, 120) + 1)]
+
+    header = f"# Candidate File Context: {file_path} ({ref_label}, {total} lines)\n"
+    out_parts = [header]
+    used = len(header.encode("utf-8"))
+    for start_ln, end_excl in windows:
+        marker = f"@@ lines {start_ln}-{end_excl - 1} @@\n"
+        marker_b = len(marker.encode("utf-8"))
+        if used + marker_b > max_bytes:
+            break
+        out_parts.append(marker)
+        used += marker_b
+        for ln in range(start_ln, end_excl):
+            entry = f"{ln:>5}: {lines[ln - 1]}\n"
+            entry_b = len(entry.encode("utf-8"))
+            if used + entry_b > max_bytes:
+                out_parts.append("# ... [context truncated]\n")
+                return "".join(out_parts)
+            out_parts.append(entry)
+            used += entry_b
+    return "".join(out_parts)
+
+
+def _extract_skeptic_context_for_findings(
+    full_diff_text: str,
+    findings: Sequence[ReviewFinding],
+    *,
+    fallback_changed_files: Sequence[str] = (),
+    sandbox: WorkspaceSandbox | None = None,
+    worktree_path: Path | None = None,
+    head_sha: str | None = None,
+    base_sha: str | None = None,
+    prev_head_sha: str | None = None,
+) -> tuple[str, list[str], set[str]]:
+    """Build exact diff + missing-caller context for `findings` and report missing-context IDs.
+
+    Fixes partial-match slice drops: when `findings` spans both diff-included files AND
+    untouched caller/consumer files, missing candidate file content is fetched explicitly from
+    the pinned tree/worktree. Any candidate whose required file context cannot be located is
+    returned in `missing_context_finding_ids` so Skeptic is forbidden from refuting it.
+    """
+    if not findings:
+        return full_diff_text, list(fallback_changed_files), set()
+
+    file_diffs = split_unified_diff_by_file(full_diff_text) if full_diff_text.strip() else []
+    diff_by_norm: dict[str, tuple[str, str]] = {}
+    diff_by_lower: dict[str, tuple[str, str]] = {}
+    for file_path, chunk_text in file_diffs:
+        norm = _normalize_rel_path(file_path)
+        if norm is None:
+            continue
+        if norm in diff_by_norm:
+            prev_path, prev_chunk = diff_by_norm[norm]
+            combined = (prev_path, prev_chunk + chunk_text)
+            diff_by_norm[norm] = combined
+            diff_by_lower[norm.lower()] = combined
+        else:
+            diff_by_norm[norm] = (norm, chunk_text)
+            diff_by_lower[norm.lower()] = (norm, chunk_text)
+
+    # Collect per-finding referenced paths and focus line numbers.
+    finding_paths: dict[str, list[str]] = {}
+    focus_by_path: dict[str, list[int]] = defaultdict(list)
+    ordered_target_paths: list[str] = []
+    has_fileless = False
+
+    for item in findings:
+        refs: list[str] = []
+        primary_norm = _normalize_rel_path(item.file_path)
+        if primary_norm is not None:
+            refs.append(primary_norm)
+            if item.line is not None:
+                focus_by_path[primary_norm].append(item.line)
+        for anchor in (item.changed_anchor, item.impact_anchor):
+            if anchor is not None:
+                a_norm = _normalize_rel_path(anchor.file_path)
+                if a_norm is not None:
+                    if a_norm not in refs:
+                        refs.append(a_norm)
+                    focus_by_path[a_norm].append(anchor.start_line)
+                    focus_by_path[a_norm].append(anchor.end_line)
+        finding_paths[item.id] = refs
+        if not refs:
+            has_fileless = True
+        for ref_path in refs:
+            if ref_path not in ordered_target_paths:
+                ordered_target_paths.append(ref_path)
+
+    matched_chunks: list[str] = []
+    matched_files: list[str] = []
+    seen_matched: set[str] = set()
+    available_paths: set[str] = set()
+    missing_paths: set[str] = set()
+
+    if has_fileless and full_diff_text.strip():
+        matched_chunks.append(full_diff_text)
+        for fb in fallback_changed_files:
+            norm_fb = _normalize_rel_path(fb)
+            if norm_fb and norm_fb not in seen_matched:
+                seen_matched.add(norm_fb)
+                matched_files.append(norm_fb)
+        for norm_d in diff_by_norm:
+            available_paths.add(norm_d)
+            if norm_d not in seen_matched:
+                seen_matched.add(norm_d)
+                matched_files.append(norm_d)
+
+    for target in ordered_target_paths:
+        hit = diff_by_norm.get(target) or diff_by_lower.get(target.lower())
+        if hit is not None:
+            hit_path, hit_chunk = hit
+            available_paths.add(target)
+            if hit_path not in seen_matched:
+                seen_matched.add(hit_path)
+                matched_files.append(hit_path)
+                if not (has_fileless and full_diff_text.strip()):
+                    matched_chunks.append(hit_chunk)
+            continue
+
+        # Target path not in full_diff_text: fetch pinned/worktree context explicitly.
+        fetched_lines: list[str] | None = None
+        ref_used = "head"
+        for cand_ref, label in (
+            (head_sha, f"head:{head_sha[:8]}" if head_sha else "head"),
+            (prev_head_sha, f"prev:{prev_head_sha[:8]}" if prev_head_sha else "prev"),
+            (base_sha, f"base:{base_sha[:8]}" if base_sha else "base"),
+        ):
+            if cand_ref is None and label != "head":
+                continue
+            lines, _verifiable = _read_candidate_file_lines(
+                sandbox, worktree_path, cand_ref, target
+            )
+            if lines is not None:
+                fetched_lines = lines
+                ref_used = label
+                break
+
+        if fetched_lines is not None:
+            available_paths.add(target)
+            if target not in seen_matched:
+                seen_matched.add(target)
+                matched_files.append(target)
+            matched_chunks.append(
+                _format_untouched_file_context(
+                    target,
+                    fetched_lines,
+                    focus_lines=focus_by_path.get(target, ()),
+                    ref_label=ref_used,
+                )
+            )
+        else:
+            missing_paths.add(target)
+
+    missing_context_finding_ids: set[str] = set()
+    for item in findings:
+        refs = finding_paths.get(item.id, [])
+        if not refs:
+            if not full_diff_text.strip():
+                missing_context_finding_ids.add(item.id)
+            continue
+        if any(ref in missing_paths for ref in refs):
+            missing_context_finding_ids.add(item.id)
+
+    if not matched_chunks:
+        return full_diff_text, list(fallback_changed_files), missing_context_finding_ids
+    return "".join(matched_chunks), matched_files, missing_context_finding_ids
+
+
 def extract_diff_slice_for_findings(
     full_diff_text: str,
     findings: Sequence[ReviewFinding],
     *,
     fallback_changed_files: Sequence[str] = (),
+    sandbox: WorkspaceSandbox | None = None,
+    worktree_path: Path | None = None,
+    head_sha: str | None = None,
+    base_sha: str | None = None,
+    prev_head_sha: str | None = None,
 ) -> tuple[str, list[str]]:
-    """Extract the exact full-PR unified diff chunks for files referenced by `findings`."""
-    if not full_diff_text.strip() or not findings:
-        return full_diff_text, list(fallback_changed_files)
-
-    target_paths: list[str] = []
-    has_fileless = False
-    for item in findings:
-        norm = _normalize_rel_path(item.file_path)
-        if norm is None:
-            has_fileless = True
-        elif norm not in target_paths:
-            target_paths.append(norm)
-
-    if has_fileless or not target_paths:
-        return full_diff_text, list(fallback_changed_files)
-
-    target_exact = set(target_paths)
-    target_lower = {p.lower() for p in target_paths}
-    file_diffs = split_unified_diff_by_file(full_diff_text)
-    if not file_diffs:
-        return full_diff_text, list(fallback_changed_files)
-
-    matched_chunks: list[str] = []
-    matched_files: list[str] = []
-    for file_path, chunk_text in file_diffs:
-        norm = _normalize_rel_path(file_path)
-        if norm is None:
-            continue
-        if norm in target_exact or norm.lower() in target_lower:
-            matched_chunks.append(chunk_text)
-            if norm not in matched_files:
-                matched_files.append(norm)
-
-    if not matched_chunks:
-        return full_diff_text, list(fallback_changed_files)
-    return "".join(matched_chunks), matched_files
+    """Extract full-PR diff chunks + missing caller/candidate file context for `findings`."""
+    sliced_diff, sliced_files, _missing = _extract_skeptic_context_for_findings(
+        full_diff_text,
+        findings,
+        fallback_changed_files=fallback_changed_files,
+        sandbox=sandbox,
+        worktree_path=worktree_path,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        prev_head_sha=prev_head_sha,
+    )
+    return sliced_diff, sliced_files
 
 
 def _module_affinity_key(file_path: str) -> str:
@@ -2275,14 +2489,20 @@ def merge_and_dedupe_shard_findings(
 def apply_skeptic_verdicts(
     findings: list[ReviewFinding],
     verdicts: list[FindingVerificationVerdict],
+    *,
+    protected_finding_ids: Collection[str] = (),
 ) -> list[ReviewFinding]:
     """Deterministically apply Skeptic Verifier verdicts with fail-safe preservation."""
+    protected = set(protected_finding_ids)
     verdict_by_id: dict[str, FindingVerificationVerdict] = {}
     for entry in verdicts:
         verdict_by_id.setdefault(entry.finding_id, entry)
 
     processed: list[ReviewFinding] = []
     for finding in findings:
+        if finding.id in protected:
+            processed.append(finding)
+            continue
         verdict = verdict_by_id.get(finding.id)
         if verdict is None:
             processed.append(finding)
@@ -2663,6 +2883,185 @@ def _downgrade_missing_evidence(finding: ReviewFinding) -> ReviewFinding:
             "disposition_reason": _MISSING_EVIDENCE_REASON,
         }
     )
+
+
+def _verify_anchor_with_fallback(
+    anchor: CodeAnchor,
+    *,
+    sandbox: WorkspaceSandbox | None,
+    worktree_path: Path | None,
+    head_sha: str,
+    prev_head_sha: str | None,
+) -> tuple[bool, str]:
+    """Verify `CodeAnchor` via pinned `sandbox` when available, else worktree fallback."""
+    if (
+        sandbox is not None
+        and worktree_path is not None
+        and callable(getattr(sandbox, "read_pinned_file_lines", None))
+    ):
+        probe = sandbox.read_pinned_file_lines(worktree_path, head_sha, anchor.file_path)
+        if probe is None or (isinstance(probe, list) and all(isinstance(x, str) for x in probe)):
+            return verify_code_anchor(
+                anchor,
+                sandbox=sandbox,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                prev_head_sha=prev_head_sha,
+            )
+
+    norm_path = _normalize_rel_path(anchor.file_path)
+    if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
+        return False, f"invalid anchor path {anchor.file_path!r}"
+    if anchor.side != "head":
+        return True, ""
+    lines, verifiable = _read_candidate_file_lines(sandbox, worktree_path, head_sha, norm_path)
+    if not verifiable:
+        return True, ""
+    if lines is None:
+        return False, f"file {norm_path!r} does not exist in worktree"
+    if anchor.end_line > len(lines):
+        return (
+            False,
+            f"line range {anchor.start_line}-{anchor.end_line} out of bounds for "
+            f"{norm_path} ({len(lines)} lines)",
+        )
+    pinned_slice = lines[anchor.start_line - 1 : anchor.end_line]
+    if not _quote_matches_pinned_lines(anchor.quote, pinned_slice):
+        return False, f"quote mismatch at {norm_path}:{anchor.start_line}-{anchor.end_line} (head)"
+    return True, ""
+
+
+def ground_candidate_blocking_findings(
+    findings: list[ReviewFinding],
+    *,
+    sandbox: WorkspaceSandbox | None,
+    worktree_path: Path | None,
+    head_sha: str,
+    base_sha: str,
+    prev_head_sha: str | None = None,
+    diff_text: str = "",
+) -> tuple[list[ReviewFinding], list[str]]:
+    """Run zero-LLM deterministic anchor grounding on candidate blocking findings unconditionally.
+
+    Verifies cited `file_path`, line bounds, and any `CodeAnchor` (`changed_anchor`,
+    `impact_anchor`) line ranges and quoted snippets against pinned tree/worktree content
+    regardless of Skeptic verifier mode (`off` / `auto` / `blocking_only` / `all`).
+    """
+    processed: list[ReviewFinding] = []
+    checked = 0
+    downgraded = 0
+    warned = 0
+    effective_prev = prev_head_sha or base_sha
+    synthetic_diff_paths: set[str] = set()
+    if base_sha == head_sha and diff_text.strip():
+        for diff_path, _chunk in split_unified_diff_by_file(diff_text):
+            norm_dp = _normalize_rel_path(diff_path)
+            if norm_dp:
+                synthetic_diff_paths.add(norm_dp)
+                synthetic_diff_paths.add(norm_dp.lower())
+
+    for finding in findings:
+        if finding.disposition != FindingDisposition.ACTIVE or not finding.severity.blocks_merge:
+            processed.append(finding)
+            continue
+
+        checked += 1
+        anchor_error: str | None = None
+        for label, anchor in (
+            ("changed_anchor", finding.changed_anchor),
+            ("impact_anchor", finding.impact_anchor),
+        ):
+            if anchor is None:
+                continue
+            ok, err = _verify_anchor_with_fallback(
+                anchor,
+                sandbox=sandbox,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                prev_head_sha=effective_prev,
+            )
+            if not ok:
+                anchor_error = f"{label} invalid ({err})"
+                break
+
+        if anchor_error is not None:
+            downgraded += 1
+            processed.append(
+                finding.model_copy(
+                    update={
+                        "severity": FindingSeverity.MINOR,
+                        "original_severity": finding.original_severity or finding.severity,
+                        "disposition": FindingDisposition.ACTIVE,
+                        "disposition_reason": (
+                            f"{_DETERMINISTIC_GROUNDING_FAILURE_PREFIX}{anchor_error}."
+                        ),
+                    }
+                )
+            )
+            continue
+
+        norm_path = _normalize_rel_path(finding.file_path)
+        if norm_path is None:
+            processed.append(finding)
+            continue
+
+        lines: list[str] | None = None
+        verifiable = False
+        for ref in (head_sha, prev_head_sha, base_sha):
+            if not ref:
+                continue
+            cand_lines, cand_verifiable = _read_candidate_file_lines(
+                sandbox, worktree_path, ref, norm_path
+            )
+            verifiable = verifiable or cand_verifiable
+            if cand_lines is not None:
+                lines = cand_lines
+                break
+
+        if lines is None and verifiable:
+            if norm_path in synthetic_diff_paths or norm_path.lower() in synthetic_diff_paths:
+                processed.append(finding)
+                continue
+            downgraded += 1
+            processed.append(
+                finding.model_copy(
+                    update={
+                        "severity": FindingSeverity.MINOR,
+                        "original_severity": finding.original_severity or finding.severity,
+                        "disposition": FindingDisposition.ACTIVE,
+                        "disposition_reason": (
+                            f"{_DETERMINISTIC_GROUNDING_FAILURE_PREFIX}"
+                            f"cited file {norm_path!r} does not exist at head ({head_sha[:8]}) "
+                            f"or base ({base_sha[:8]})."
+                        ),
+                    }
+                )
+            )
+            continue
+
+        if lines is not None and finding.line is not None and finding.line > len(lines):
+            warned += 1
+            warn_note = (
+                f"{_DETERMINISTIC_GROUNDING_WARNING_PREFIX}"
+                f"cited line {finding.line} exceeds {norm_path} ({len(lines)} lines)."
+            )
+            existing_reason = finding.disposition_reason.strip()
+            combined_reason = (
+                f"{existing_reason} {warn_note}".strip() if existing_reason else warn_note
+            )
+            processed.append(finding.model_copy(update={"disposition_reason": combined_reason}))
+            continue
+
+        processed.append(finding)
+
+    logs: list[str] = []
+    if checked > 0:
+        logs.append(
+            f"[Deterministic Grounding] Checked {checked} candidate blocking finding(s): "
+            f"{checked - downgraded - warned} grounded, {warned} line-bound warning(s), "
+            f"{downgraded} downgraded."
+        )
+    return processed, logs
 
 
 def enforce_evidence_requirement(findings: list[ReviewFinding]) -> list[ReviewFinding]:
@@ -3246,8 +3645,9 @@ class ReviewOrchestrator:
         self.sandbox = sandbox
         self.runner = runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
-        # Default Skeptic Verifier to `off` (opt-in) when no explicit ReviewPolicyConfig is given
-        self.policy = policy or ReviewPolicyConfig(skeptic_verifier_mode="off")
+        # Reconcile cleanly with `ReviewPolicyConfig`'s default `skeptic_verifier_mode="auto"`,
+        # which runs LLM Skeptic only when verifier identity is genuinely heterogeneous.
+        self.policy = policy or ReviewPolicyConfig()
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
@@ -3293,24 +3693,123 @@ class ReviewOrchestrator:
                 if wait_event.is_set() or wait_event.wait(delay):
                     raise RuntimeError("Independent review cancelled") from None
 
+    def _resolve_skeptic_identities(
+        self,
+        *,
+        spec: SpecContract | None,
+        policy: ReviewPolicyConfig,
+        verifier_runner: AgentRunner,
+    ) -> tuple[
+        EffectiveRunnerIdentity,
+        EffectiveRunnerIdentity,
+        str | None,
+        ReasoningEffort | None,
+        RunnerRelation,
+    ]:
+        """Resolve effective reviewer & verifier identities, request flags, and relation."""
+        from forgecruise.engine._helpers import (
+            classify_runner_identity_relation,
+            infer_runner_default_model,
+            infer_runner_kind,
+            resolve_effective_runner_identity_for_instance,
+        )
+
+        spec_review_model = spec.review_model if spec is not None else None
+        spec_review_effort = spec.review_effort if spec is not None else None
+
+        reviewer_identity = resolve_effective_runner_identity_for_instance(
+            self.runner,
+            requested_model=spec_review_model,
+            source="spec.review_model",
+        )
+        verifier_kind = infer_runner_kind(verifier_runner)
+        same_runner_kind = verifier_kind == reviewer_identity.runner_kind
+        verifier_ctor_model = infer_runner_default_model(verifier_runner)
+        reviewer_ctor_model = infer_runner_default_model(self.runner)
+
+        if policy.skeptic_verifier_model is not None:
+            skeptic_model: str | None = policy.skeptic_verifier_model
+            verifier_identity = resolve_effective_runner_identity_for_instance(
+                verifier_runner,
+                requested_model=skeptic_model,
+                source="review_policy.skeptic_verifier_model",
+            )
+        elif self.skeptic_verifier_runner is None or (
+            same_runner_kind
+            and verifier_ctor_model == reviewer_ctor_model
+            and spec_review_model is not None
+        ):
+            skeptic_model = spec_review_model
+            verifier_identity = resolve_effective_runner_identity_for_instance(
+                verifier_runner,
+                requested_model=skeptic_model,
+                source="inherited_review_model",
+            )
+        else:
+            skeptic_model = None
+            verifier_identity = resolve_effective_runner_identity_for_instance(
+                verifier_runner,
+                requested_model=None,
+                source="runner_default",
+            )
+
+        if policy.skeptic_verifier_effort is not None:
+            skeptic_effort: ReasoningEffort | None = policy.skeptic_verifier_effort
+        elif self.skeptic_verifier_runner is None or (
+            same_runner_kind
+            and getattr(verifier_runner, "effort", None) == getattr(self.runner, "effort", None)
+        ):
+            skeptic_effort = spec_review_effort
+        else:
+            skeptic_effort = None
+
+        relation = classify_runner_identity_relation(reviewer_identity, verifier_identity)
+        return reviewer_identity, verifier_identity, skeptic_model, skeptic_effort, relation
+
     def _select_skeptic_candidates(
         self,
         findings: list[ReviewFinding],
         *,
         policy: ReviewPolicyConfig,
         verifier_runner: AgentRunner,
+        spec: SpecContract | None = None,
+        relation: RunnerRelation | None = None,
     ) -> list[ReviewFinding]:
         mode = policy.skeptic_verifier_mode
         if mode == "off":
             return []
+        if mode == "all":
+            candidates = [
+                item for item in findings if item.disposition == FindingDisposition.ACTIVE
+            ]
+        else:
+            candidates = [
+                item
+                for item in findings
+                if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
+            ]
+        if not candidates:
+            return []
         if mode == "auto":
-            if isinstance(verifier_runner, MockRunner):
+            from forgecruise.engine._helpers import infer_runner_kind
+
+            if (
+                isinstance(verifier_runner, MockRunner)
+                or infer_runner_kind(verifier_runner) == "mock"
+            ):
                 return []
-            return [item for item in findings if item.severity.blocks_merge]
-        if mode == "blocking_only":
-            return [item for item in findings if item.severity.blocks_merge]
-        # mode == "all"
-        return [item for item in findings if item.disposition == FindingDisposition.ACTIVE]
+            resolved_relation = relation
+            if resolved_relation is None:
+                _, _, _, _, resolved_relation = self._resolve_skeptic_identities(
+                    spec=spec,
+                    policy=policy,
+                    verifier_runner=verifier_runner,
+                )
+            if resolved_relation not in {"heterogeneous_runner", "heterogeneous_model"}:
+                return []
+            return candidates
+        # Explicit "blocking_only" or "all" operator overrides run even for MockRunner / same-model.
+        return candidates
 
     def _assign_stage_round_ids(
         self,
@@ -3752,32 +4251,130 @@ class ReviewOrchestrator:
         effective_review_timeout: int | None,
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
-    ) -> tuple[list[ReviewFinding], list[FindingVerificationVerdict], int, list[str]]:
-        """Run eligible Skeptic verification on newly discovered findings only."""
-        verifier_runner = self.skeptic_verifier_runner or self.runner
-        skeptic_candidates = self._select_skeptic_candidates(
+    ) -> tuple[
+        list[ReviewFinding],
+        list[FindingVerificationVerdict],
+        int,
+        list[str],
+        SkepticExecutionSummary | None,
+    ]:
+        """Run always-on deterministic grounding followed by eligible Skeptic verification."""
+        grounded_findings, grounding_logs = ground_candidate_blocking_findings(
             findings,
+            sandbox=self.sandbox,
+            worktree_path=worktree_path,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            prev_head_sha=prev_head_sha if use_delta else None,
+            diff_text=diff_text,
+        )
+
+        verifier_runner = self.skeptic_verifier_runner or self.runner
+        reviewer_id, verifier_id, skeptic_model, skeptic_effort, relation = (
+            self._resolve_skeptic_identities(
+                spec=spec,
+                policy=active_policy,
+                verifier_runner=verifier_runner,
+            )
+        )
+
+        mode = active_policy.skeptic_verifier_mode
+        raw_candidates = (
+            [item for item in grounded_findings if item.disposition == FindingDisposition.ACTIVE]
+            if mode == "all"
+            else [
+                item
+                for item in grounded_findings
+                if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
+            ]
+        )
+
+        skeptic_candidates = self._select_skeptic_candidates(
+            grounded_findings,
             policy=active_policy,
             verifier_runner=verifier_runner,
+            spec=spec,
+            relation=relation,
         )
         if not skeptic_candidates:
-            return findings, [], 0, []
+            if not raw_candidates:
+                return grounded_findings, [], 0, grounding_logs, None
 
-        skeptic_diff, skeptic_files = extract_diff_slice_for_findings(
+            if mode == "off":
+                skip_reason = "mode_off"
+            else:
+                from forgecruise.engine._helpers import infer_runner_kind
+
+                if (
+                    isinstance(verifier_runner, MockRunner)
+                    or infer_runner_kind(verifier_runner) == "mock"
+                ):
+                    skip_reason = "mock_runner"
+                else:
+                    skip_reason = relation
+
+            skip_logs = list(grounding_logs)
+            if mode == "auto" and skip_reason in {"same_model", "unknown_default"}:
+                rev_model_label = reviewer_id.requested_model or "default"
+                ver_model_label = verifier_id.requested_model or "default"
+                skip_logs.append(
+                    f"[Skeptic Verifier] Skipped self-audit (reason={skip_reason}, "
+                    f"reviewer={reviewer_id.runner_kind}/{rev_model_label} "
+                    f"[identity_certainty={reviewer_id.identity_certainty}], "
+                    f"verifier={verifier_id.runner_kind}/{ver_model_label} "
+                    f"[identity_certainty={verifier_id.identity_certainty}], "
+                    f"candidates={len(raw_candidates)})."
+                )
+            skip_summary = SkepticExecutionSummary(
+                mode=mode,
+                invoked=False,
+                completed=False,
+                candidate_count=len(raw_candidates),
+                confirmed_count=0,
+                refuted_count=0,
+                skip_reason=skip_reason,
+                relation=relation,
+                reviewer_identity=reviewer_id,
+                verifier_identity=verifier_id,
+            )
+            return grounded_findings, [], 0, skip_logs, skip_summary
+
+        skeptic_diff, skeptic_files, missing_context_ids = _extract_skeptic_context_for_findings(
             diff_text,
             skeptic_candidates,
             fallback_changed_files=changed_files,
+            sandbox=self.sandbox,
+            worktree_path=worktree_path,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            prev_head_sha=prev_head_sha if use_delta else None,
         )
-        skeptic_model = (
-            active_policy.skeptic_verifier_model
-            if active_policy.skeptic_verifier_model is not None
-            else (None if self.skeptic_verifier_runner is not None else spec.review_model)
-        )
-        skeptic_effort = (
-            active_policy.skeptic_verifier_effort
-            if active_policy.skeptic_verifier_effort is not None
-            else (None if self.skeptic_verifier_runner is not None else spec.review_effort)
-        )
+        context_logs = list(grounding_logs)
+        if missing_context_ids:
+            context_logs.append(
+                "[Skeptic Verifier] Preserved "
+                f"{len(missing_context_ids)} candidate(s) without refutation due to unavailable "
+                f"file context ({', '.join(sorted(missing_context_ids))})."
+            )
+
+        eligible_candidates = [
+            item for item in skeptic_candidates if item.id not in missing_context_ids
+        ]
+        if not eligible_candidates:
+            skip_summary = SkepticExecutionSummary(
+                mode=mode,
+                invoked=False,
+                completed=False,
+                candidate_count=len(skeptic_candidates),
+                confirmed_count=0,
+                refuted_count=0,
+                skip_reason="missing_context",
+                relation=relation,
+                reviewer_identity=reviewer_id,
+                verifier_identity=verifier_id,
+            )
+            return grounded_findings, [], 0, context_logs, skip_summary
+
         skeptic_request = ReviewRequest(
             run_id=run_id,
             spec=spec,
@@ -3792,7 +4389,7 @@ class ReviewOrchestrator:
             prev_head_sha=prev_head_sha if use_delta else None,
             delta_diff_text="",
             delta_changed_files=[],
-            prior_findings=skeptic_candidates,
+            prior_findings=eligible_candidates,
             max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
             timeout_sec=effective_review_timeout,
             model=skeptic_model,
@@ -3819,25 +4416,57 @@ class ReviewOrchestrator:
         if immediate is not None and immediate.is_set():
             raise RuntimeError("Skeptic review cancelled") from skeptic_exc
         if skeptic_exc is not None:
-            return (
-                findings,
-                [],
-                0,
-                [
-                    "[Skeptic Verifier] Fail-safe fallback preserved original findings after "
-                    f"error: {skeptic_exc}"
-                ],
+            context_logs.append(
+                "[Skeptic Verifier] Fail-safe fallback preserved original findings after "
+                f"error: {skeptic_exc}"
             )
+            failed_summary = SkepticExecutionSummary(
+                mode=mode,
+                invoked=True,
+                completed=False,
+                candidate_count=len(eligible_candidates),
+                confirmed_count=0,
+                refuted_count=0,
+                skip_reason=None,
+                relation=relation,
+                reviewer_identity=reviewer_id,
+                verifier_identity=verifier_id,
+            )
+            return grounded_findings, [], 0, context_logs, failed_summary
         if skeptic_result is None:
-            return findings, [], 0, []
+            return grounded_findings, [], 0, context_logs, None
 
         verdicts = list(skeptic_result.verdicts)
-        updated = apply_skeptic_verdicts(findings, verdicts)
-        logs: list[str] = []
+        updated = apply_skeptic_verdicts(
+            grounded_findings,
+            verdicts,
+            protected_finding_ids=missing_context_ids,
+        )
+        eligible_ids = {item.id for item in eligible_candidates}
+        matched_verdicts = [v for v in verdicts if v.finding_id in eligible_ids]
+        confirmed_count = sum(1 for v in matched_verdicts if v.confirmed)
+        refuted_count = sum(
+            1
+            for item in updated
+            if item.id in eligible_ids
+            and item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+        )
         skeptic_body = skeptic_result.output_log.strip() or skeptic_result.summary.strip()
         if skeptic_body:
-            logs.append(f"[Skeptic Verifier] {skeptic_body}")
-        return updated, verdicts, skeptic_result.duration_ms, logs
+            context_logs.append(f"[Skeptic Verifier] {skeptic_body}")
+        completed_summary = SkepticExecutionSummary(
+            mode=mode,
+            invoked=True,
+            completed=True,
+            candidate_count=len(eligible_candidates),
+            confirmed_count=confirmed_count,
+            refuted_count=refuted_count,
+            skip_reason=None,
+            relation=relation,
+            reviewer_identity=reviewer_id,
+            verifier_identity=verifier_id,
+        )
+        return updated, verdicts, skeptic_result.duration_ms, context_logs, completed_summary
 
     def _execute_split_delta_review(
         self,
@@ -4150,22 +4779,24 @@ class ReviewOrchestrator:
         )
 
         # Skeptic verification runs ONLY on newly discovered findings, NEVER on retained ledger!
-        verified_new, skeptic_verdicts, skeptic_ms, skeptic_logs = self._run_skeptic_pass(
-            id_assigned_new,
-            run_id=run_id,
-            spec=spec,
-            worktree_path=worktree_path,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            round_num=round_num,
-            stage=stage,
-            diff_text=diff_text,
-            changed_files=changed_files,
-            prev_head_sha=prev_head_sha,
-            use_delta=True,
-            effective_review_timeout=effective_review_timeout,
-            active_policy=active_policy,
-            stop_event=stop_event,
+        verified_new, skeptic_verdicts, skeptic_ms, skeptic_logs, skeptic_summary = (
+            self._run_skeptic_pass(
+                id_assigned_new,
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                stage=stage,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                prev_head_sha=prev_head_sha,
+                use_delta=True,
+                effective_review_timeout=effective_review_timeout,
+                active_policy=active_policy,
+                stop_event=stop_event,
+            )
         )
         total_duration_ms += skeptic_ms
         log_parts.extend(skeptic_logs)
@@ -4188,6 +4819,7 @@ class ReviewOrchestrator:
             incomplete_reason=None,
             output_log="\n\n".join(log_parts),
             duration_ms=total_duration_ms,
+            skeptic_summary=skeptic_summary,
         )
         annotated = self._annotate_review_summary(
             final_result,
@@ -4232,6 +4864,13 @@ class ReviewOrchestrator:
             and item.original_severity is not None
             and item.disposition_reason == _MISSING_EVIDENCE_REASON
         )
+        downgraded_by_grounding = sum(
+            1
+            for item in final_findings
+            if item.disposition == FindingDisposition.ACTIVE
+            and item.original_severity is not None
+            and item.disposition_reason.startswith(_DETERMINISTIC_GROUNDING_FAILURE_PREFIX)
+        )
         refuted_count = sum(
             1
             for item in final_findings
@@ -4243,6 +4882,7 @@ class ReviewOrchestrator:
             if item.disposition == FindingDisposition.ACTIVE
             and item.original_severity is not None
             and item.disposition_reason != _MISSING_EVIDENCE_REASON
+            and not item.disposition_reason.startswith(_DETERMINISTIC_GROUNDING_FAILURE_PREFIX)
             and _SEVERITY_RANK[item.severity] < _SEVERITY_RANK[item.original_severity]
         )
 
@@ -4256,6 +4896,10 @@ class ReviewOrchestrator:
         if downgraded_missing_evidence > 0:
             notes.append(
                 f"{downgraded_missing_evidence} finding(s) downgraded for missing evidence"
+            )
+        if downgraded_by_grounding > 0:
+            notes.append(
+                f"{downgraded_by_grounding} finding(s) downgraded by deterministic anchor grounding"
             )
         if refuted_count > 0:
             notes.append(f"{refuted_count} finding(s) refuted by Skeptic Verifier")
@@ -4470,8 +5114,15 @@ class ReviewOrchestrator:
         if raw_result.output_log.strip():
             log_parts.append(raw_result.output_log.strip())
 
+        skeptic_summary: SkepticExecutionSummary | None = None
         if raw_result.completion_status == ReviewCompletionStatus.COMPLETE:
-            final_findings, skeptic_verdicts, skeptic_ms, skeptic_logs = self._run_skeptic_pass(
+            (
+                final_findings,
+                skeptic_verdicts,
+                skeptic_ms,
+                skeptic_logs,
+                skeptic_summary,
+            ) = self._run_skeptic_pass(
                 final_findings,
                 run_id=run_id,
                 spec=spec,
@@ -4499,6 +5150,7 @@ class ReviewOrchestrator:
                 "verdicts": skeptic_verdicts,
                 "duration_ms": total_duration_ms,
                 "output_log": "\n\n".join(log_parts),
+                "skeptic_summary": skeptic_summary,
             }
         )
         annotated = self._annotate_review_summary(
@@ -4700,7 +5352,13 @@ class ReviewOrchestrator:
         if raw_result.output_log.strip():
             log_parts.append(raw_result.output_log.strip())
 
-        final_findings, skeptic_verdicts, skeptic_ms, skeptic_logs = self._run_skeptic_pass(
+        (
+            final_findings,
+            skeptic_verdicts,
+            skeptic_ms,
+            skeptic_logs,
+            skeptic_summary,
+        ) = self._run_skeptic_pass(
             final_findings,
             run_id=run_id,
             spec=spec,
@@ -4726,6 +5384,7 @@ class ReviewOrchestrator:
                 "verdicts": skeptic_verdicts,
                 "duration_ms": total_duration_ms,
                 "output_log": "\n\n".join(log_parts),
+                "skeptic_summary": skeptic_summary,
             }
         )
         annotated = self._annotate_review_summary(

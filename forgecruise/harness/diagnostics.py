@@ -6,9 +6,16 @@ import re
 import shlex
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
-from forgecruise.harness.telemetry import compute_telemetry, filter_findings_for_runs
+from forgecruise.engine._helpers import classify_runner_identity_relation
+from forgecruise.harness.telemetry import (
+    compute_telemetry,
+    filter_events_for_runs,
+    filter_findings_for_runs,
+)
 from forgecruise.models import (
+    EffectiveRunnerIdentity,
     FailureCluster,
     FindingDisposition,
     HarnessSnapshot,
@@ -17,6 +24,7 @@ from forgecruise.models import (
     NeedsHumanGate,
     ReviewFinding,
     RunRecord,
+    RuntimeEvent,
     StepKind,
     StepStatus,
     Suggestion,
@@ -24,7 +32,7 @@ from forgecruise.models import (
     TelemetryReport,
     TimelineStep,
 )
-from forgecruise.projections import _sanitize_cli_project_flag
+from forgecruise.projections import _sanitize_cli_project_flag, redact_text
 
 _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 
@@ -207,6 +215,154 @@ def cluster_failures(
     return sorted(clusters, key=lambda item: (-item.count, item.cluster_key))
 
 
+@dataclass(frozen=True)
+class DiagnosticAdvisory:
+    """Shared read-only advisory emitted by both `doctor` and Harness diagnostics."""
+
+    code: str
+    category: str
+    severity: SuggestionSeverity
+    title: str
+    evidence: str
+    action_hint: str
+    cli_command: str
+
+
+def collect_review_and_coverage_advisories(
+    *,
+    runs: Sequence[RunRecord],
+    findings: Sequence[ReviewFinding],
+    events: Sequence[RuntimeEvent] = (),
+    coding_identity: EffectiveRunnerIdentity | None = None,
+    review_identity: EffectiveRunnerIdentity | None = None,
+    cli_project_flag: str = "",
+) -> tuple[list[DiagnosticAdvisory], float | None]:
+    """Build non-fatal read-only advisories for runner diversity, Round-1+ passes, and Tier-1 gaps.
+
+    Returns `(advisories, observed_min_tier1_coverage)` where `observed_min_tier1_coverage` is
+    `None` whenever historical Tier-1 coverage ratios are unknown (never fabricating `1.0`).
+    """
+    advisories: list[DiagnosticAdvisory] = []
+    safe_flag = _sanitize_cli_project_flag(cli_project_flag)
+
+    # 1. Exact same known (runner_kind, model) for coding and review.
+    if (
+        coding_identity is not None
+        and review_identity is not None
+        and coding_identity.runner_kind.strip().lower() != "mock"
+        and classify_runner_identity_relation(coding_identity, review_identity) == "same_model"
+    ):
+        runner_name = redact_text(coding_identity.runner_kind)
+        model_name = redact_text(coding_identity.requested_model or "")
+        advisories.append(
+            DiagnosticAdvisory(
+                code="same_model_coding_review",
+                category="review_diversity",
+                severity=SuggestionSeverity.MEDIUM,
+                title="Configure a heterogeneous review_runner or review_model",
+                evidence=(
+                    f"Coding and Independent Review both resolve to {runner_name}/{model_name} "
+                    "(identity_certainty=known)."
+                ),
+                action_hint=(
+                    "Set a distinct review_runner or review_model in project configuration to "
+                    "reduce same-model blind spots while preserving strict 0-Lessons Epistemic "
+                    "Reviewer Isolation."
+                ),
+                cli_command=f"forgecruise doctor{safe_flag}",
+            )
+        )
+
+    # 2. Observed Tier-1 coverage truncation events (never fabricating 1.0 when unknown).
+    included_events = filter_events_for_runs(runs, events)
+    tier1_trunc_events: list[RuntimeEvent] = []
+    observed_ratios: list[float] = []
+    for _rkey, ev in included_events:
+        if ev.event_type != "review.coverage_truncated":
+            continue
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        t1_bytes = payload.get("tier1_truncated_bytes", 0)
+        if isinstance(t1_bytes, int) and not isinstance(t1_bytes, bool) and t1_bytes > 0:
+            tier1_trunc_events.append(ev)
+        raw_ratio = payload.get("tier1_coverage_ratio")
+        if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool):
+            observed_ratios.append(float(raw_ratio))
+
+    observed_min_tier1_coverage: float | None = min(observed_ratios) if observed_ratios else None
+
+    if len(tier1_trunc_events) >= 2:
+        affected_specs = sorted({ev.spec_id for ev in tier1_trunc_events if ev.spec_id})
+        spec_list = ", ".join(affected_specs[:5]) if affected_specs else "recent runs"
+        cov_label = (
+            f"{observed_min_tier1_coverage * 100.0:.1f}%"
+            if observed_min_tier1_coverage is not None
+            else "unknown (None)"
+        )
+        fail_closed_hit = any(
+            isinstance(ev.payload, dict) and bool(ev.payload.get("fail_closed"))
+            for ev in tier1_trunc_events
+        )
+        advisories.append(
+            DiagnosticAdvisory(
+                code="recurring_tier1_coverage_truncation",
+                category="review_coverage",
+                severity=SuggestionSeverity.HIGH if fail_closed_hit else SuggestionSeverity.MEDIUM,
+                title="Mitigate recurring Tier-1 review diff truncation",
+                evidence=(
+                    f"{len(tier1_trunc_events)} review.coverage_truncated event(s) reported "
+                    f"uncovered Tier-1 bytes across {spec_list} "
+                    f"(min observed Tier-1 coverage: {cov_label})."
+                ),
+                action_hint=(
+                    "Decompose oversized Specs into smaller PRs or tune "
+                    "review_policy.max_review_shards / max_coverage_recovery_shards."
+                ),
+                cli_command=f"forgecruise harness diagnose{safe_flag}",
+            )
+        )
+
+    # 3. Persistent zero-finding Round-1+ passes across historical multi-round runs.
+    run_list = list(runs)
+    multi_round_runs = [
+        run
+        for run in run_list
+        if run.autofix_round >= 1 and run.review_ms > 0 and not run.phase.is_transient
+    ]
+    if len(multi_round_runs) >= 3:
+        included_findings = filter_findings_for_runs(run_list, list(findings))
+        r1_plus_run_keys = {rkey for rkey, finding in included_findings if finding.round_num >= 1}
+        zero_r1_runs = [
+            run
+            for run in multi_round_runs
+            if _run_key(run.project_id, run.id) not in r1_plus_run_keys
+        ]
+        if len(zero_r1_runs) == len(multi_round_runs):
+            cov_note = (
+                f"min observed Tier-1 coverage={observed_min_tier1_coverage * 100.0:.1f}%"
+                if observed_min_tier1_coverage is not None
+                else "historical coverage=None (unknown)"
+            )
+            advisories.append(
+                DiagnosticAdvisory(
+                    code="persistent_zero_finding_round1_plus",
+                    category="review_quality",
+                    severity=SuggestionSeverity.MEDIUM,
+                    title="Audit persistent zero-finding Round-1+ review passes",
+                    evidence=(
+                        f"{len(zero_r1_runs)}/{len(multi_round_runs)} historical multi-round "
+                        f"run(s) recorded zero findings in Round 1+ passes ({cov_note})."
+                    ),
+                    action_hint=(
+                        "Inspect Round-1+ LEDGER_AUDIT and DELTA_ATTACK behavior or configure "
+                        "a heterogeneous review_runner / review_model."
+                    ),
+                    cli_command=f"forgecruise doctor{safe_flag}",
+                )
+            )
+
+    return advisories, observed_min_tier1_coverage
+
+
 def generate_suggestions(
     *,
     telemetry: TelemetryReport,
@@ -215,6 +371,10 @@ def generate_suggestions(
     lessons: list[Lesson],
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
+    findings: Sequence[ReviewFinding] = (),
+    events: Sequence[RuntimeEvent] = (),
+    coding_identity: EffectiveRunnerIdentity | None = None,
+    review_identity: EffectiveRunnerIdentity | None = None,
 ) -> list[Suggestion]:
     """Produce deterministic, shell-safe read-only engineering improvement suggestions."""
     _ = telemetry  # Kept in signature for API parity; no hardcoded latency nagging.
@@ -368,6 +528,25 @@ def generate_suggestions(
             cli_command=f"forgecruise lesson activate {shlex.quote(first_cand.id)}{safe_flag}",
         )
 
+    advisories, _min_cov = collect_review_and_coverage_advisories(
+        runs=runs,
+        findings=findings,
+        events=events,
+        coding_identity=coding_identity,
+        review_identity=review_identity,
+        cli_project_flag=cli_project_flag,
+    )
+    for adv in advisories:
+        _add(
+            category=adv.category,
+            severity=adv.severity,
+            title=adv.title,
+            evidence=adv.evidence,
+            action_hint=adv.action_hint,
+            cli_command=adv.cli_command,
+            resolved=False,
+        )
+
     return suggestions
 
 
@@ -378,12 +557,15 @@ def build_harness_snapshot(
     lessons: list[Lesson],
     steps: Sequence[TimelineStep] | None = None,
     steps_by_run: Mapping[tuple[str, str] | str, Sequence[TimelineStep]] | None = None,
+    events: Sequence[RuntimeEvent] | None = None,
+    coding_identity: EffectiveRunnerIdentity | None = None,
+    review_identity: EffectiveRunnerIdentity | None = None,
     cli_project_flag: str = "",
     resolved_spec_ids: set[str] | None = None,
     project_id: str | None = None,
 ) -> HarnessSnapshot:
     """Build complete read-only `HarnessSnapshot` combining KPIs, clusters, and advisories."""
-    telemetry = compute_telemetry(runs, findings)
+    telemetry = compute_telemetry(runs, findings, events=events)
     clusters = cluster_failures(
         runs,
         findings,
@@ -398,6 +580,10 @@ def build_harness_snapshot(
         lessons=lessons,
         cli_project_flag=cli_project_flag,
         resolved_spec_ids=resolved_spec_ids,
+        findings=findings,
+        events=events or (),
+        coding_identity=coding_identity,
+        review_identity=review_identity,
     )
     return HarnessSnapshot(
         telemetry=telemetry,

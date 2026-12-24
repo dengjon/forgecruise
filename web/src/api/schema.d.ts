@@ -1087,6 +1087,16 @@ export interface components {
              * @default 0
              */
             scope_downgraded_findings_count: number;
+            /** Skeptic Confirmed */
+            skeptic_confirmed?: number;
+            /** Skeptic Invoked Findings */
+            skeptic_invoked_findings?: number;
+            /** Skeptic Refuted */
+            skeptic_refuted?: number;
+            /** Skeptic Skipped Same Model */
+            skeptic_skipped_same_model?: number;
+            /** Skeptic Skipped Unknown Model */
+            skeptic_skipped_unknown_model?: number;
             /**
              * Total Runs
              * @default 0

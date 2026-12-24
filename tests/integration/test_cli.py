@@ -2787,7 +2787,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     (bad_spec_dir / "spec.md").unlink()
     bad_spec_dir.rmdir()
 
-    # 3. Secret redaction in `review --json` and Rich output (findings & verdicts)
+    # 3. Secret redaction in `review --json` and Rich output (findings, verdicts, ledger)
     secret_tok = "ghp_SecretToken1234567890abcdef"
     wt_dir = tmp_path / "fake-wt"
     wt_dir.mkdir()
@@ -2811,8 +2811,23 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
             pass
 
         def execute_review(self, **_kwargs: Any) -> ReviewResult:
+            from forgecruise.models import (
+                CodeAnchor,
+                LedgerResolutionVerdict,
+                ReviewCompletionStatus,
+            )
+
+            anchor = CodeAnchor(
+                side="head",
+                file_path="app/x.py",
+                start_line=1,
+                end_line=1,
+                quote=f"SECRET = '{secret_tok}'",
+            )
             return ReviewResult(
                 summary=f"Blocked by {secret_tok}",
+                incomplete_reason=f"Incomplete due to {secret_tok}",
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
                 output_log=f"log {secret_tok}",
                 findings=[
                     ReviewFinding(
@@ -2824,6 +2839,8 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                         detail=f"Detail {secret_tok}",
                         evidence_trace=f"Trace {secret_tok}",
                         disposition_reason=f"Reason {secret_tok}",
+                        changed_anchor=anchor,
+                        impact_anchor=anchor.model_copy(update={"quote": f"call('{secret_tok}')"}),
                     )
                 ],
                 verdicts=[
@@ -2831,6 +2848,15 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
                         finding_id="f-1",
                         confirmed=True,
                         rationale=f"Confirmed {secret_tok}",
+                    )
+                ],
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id="f-1",
+                        status="unresolved",
+                        rationale=f"Still leaking {secret_tok}",
+                        still_blocking_detail=f"Bearer {secret_tok}",
+                        anchors=[anchor],
                     )
                 ],
             )
@@ -2849,7 +2875,13 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     assert "[REDACTED]" in rev_payload["findings"][0]["detail"]
     assert "[REDACTED]" in rev_payload["findings"][0]["evidence_trace"]
     assert "[REDACTED]" in rev_payload["findings"][0]["disposition_reason"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["changed_anchor"]["quote"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["impact_anchor"]["quote"]
     assert "[REDACTED]" in rev_payload["verdicts"][0]["rationale"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["rationale"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["still_blocking_detail"]
+    assert "[REDACTED]" in rev_payload["ledger_resolutions"][0]["anchors"][0]["quote"]
+    assert "[REDACTED]" in rev_payload["incomplete_reason"]
 
     rev_rich = cli_runner.invoke(
         app,
@@ -2857,6 +2889,7 @@ def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
     )
     assert rev_rich.exit_code == 1
     assert secret_tok not in rev_rich.output
+    assert "incomplete" in rev_rich.output.lower()
 
     # 4. Secret redaction in `pr handoff` (both success and PathBoundaryViolationError)
     class _FakeHandoffEngine:

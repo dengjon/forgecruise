@@ -13,12 +13,14 @@ from forgecruise.config import HandoffMode, ProjectConfig
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
     LessonProvider,
+    RunnerStage,
     _excerpt,
     _step_id,
     build_handoff_envelope,
     fetch_remote_ci_log,
     is_pr_ready_to_merge,
     resolve_coding_model_effort,
+    resolve_effective_runner_identity,
     resolve_merge_strategy,
     resolve_review_model_effort,
     resolve_review_profile,
@@ -36,6 +38,7 @@ from forgecruise.handoff import (
     HandoffError,
 )
 from forgecruise.models import (
+    EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
@@ -259,6 +262,20 @@ class EngineRuntime:
 
     def resolve_review_profile(self, *, stage: str, spec: SpecContract | None = None) -> str:
         return resolve_review_profile(self.config, stage=stage, spec=spec)
+
+    def resolve_effective_runner_identity(
+        self,
+        stage: RunnerStage,
+        *,
+        spec: SpecContract | None = None,
+        execution_stage: str = "dispatch",
+    ) -> EffectiveRunnerIdentity:
+        return resolve_effective_runner_identity(
+            self.config,
+            stage,
+            spec=spec,
+            execution_stage=execution_stage,
+        )
 
     def safe_get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
         return safe_get_worktree_metadata(

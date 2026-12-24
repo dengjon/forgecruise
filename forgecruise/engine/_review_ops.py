@@ -156,7 +156,71 @@ def run_convergent_review(
         omitted_tier1_intervals=omitted_tier1_intervals,
         stop_event=stop_event,
     )
-    if result.verdicts or any(
+    skeptic_summary = result.skeptic_summary
+    if skeptic_summary is not None and skeptic_summary.invoked:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_verified",
+            (
+                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                f"{skeptic_summary.confirmed_count} confirmed, "
+                f"{skeptic_summary.refuted_count} refuted "
+                f"(candidates={skeptic_summary.candidate_count}, "
+                f"completed={skeptic_summary.completed})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "invoked": True,
+                "completed": skeptic_summary.completed,
+                "candidates": skeptic_summary.candidate_count,
+                "confirmed": skeptic_summary.confirmed_count,
+                "refuted": skeptic_summary.refuted_count,
+                "verdicts_total": len(result.verdicts),
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif (
+        skeptic_summary is not None
+        and not skeptic_summary.invoked
+        and skeptic_summary.candidate_count > 0
+        and skeptic_summary.skip_reason is not None
+    ):
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_skipped",
+            (
+                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
+                f"(reason={skeptic_summary.skip_reason}, "
+                f"candidates={skeptic_summary.candidate_count})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "skip_reason": skeptic_summary.skip_reason,
+                "candidates": skeptic_summary.candidate_count,
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif result.verdicts or any(
         f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in result.findings
     ):
         f_ids = {f.id for f in result.findings}
@@ -175,6 +239,9 @@ def run_convergent_review(
             run_id=run_id,
             payload={
                 "round": round_num,
+                "invoked": True,
+                "completed": True,
+                "candidates": max(len(result.verdicts), confirmed + refuted),
                 "confirmed": confirmed,
                 "refuted": refuted,
                 "verdicts_total": len(result.verdicts),
