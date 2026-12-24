@@ -398,6 +398,15 @@ def resolve_solo_state_dir(
     )
 
 
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SoloStoreError(f"Failed to inspect path {path}: {exc}") from exc
+
+
 def _ensure_private_dir(path: Path) -> None:
     if path.is_symlink():
         raise SoloStoreError(f"Refusing to use symlinked state directory: {path}")
@@ -550,7 +559,12 @@ class SoloStore:
         return self.worktrees_dir / normalized
 
     def _discover_l1_orchestrator_locks(self) -> list[Path]:
-        """Discover existing single-repo L1 `orchestrator.lock` paths without creating repo dirs."""
+        """Discover existing single-repo L1 `orchestrator.lock` paths without creating repo dirs.
+
+        Rejects symlinked `.forgecruise`, `.forgecruise/state`, or `orchestrator.lock` entries
+        fail-closed and verifies the resolved lock path remains strictly inside the
+        non-symlinked `<root>/.forgecruise/state` directory.
+        """
         candidate_roots: list[Path] = [self.repo_root]
         if self.repo_common_dir.name == ".git":
             main_root = self.repo_common_dir.parent.resolve()
@@ -559,17 +573,105 @@ class SoloStore:
 
         discovered: dict[str, Path] = {}
         for root in candidate_roots:
-            l1_state_dir = root / ".forgecruise" / "state"
+            resolved_root = root.resolve()
+            l1_dir = resolved_root / ".forgecruise"
+            l1_dir_stat = _lstat_or_none(l1_dir)
+            if l1_dir_stat is None:
+                continue
+            if stat.S_ISLNK(l1_dir_stat.st_mode):
+                raise SoloStoreError(f"Refusing to use symlinked L1 directory: {l1_dir}")
+            if not stat.S_ISDIR(l1_dir_stat.st_mode):
+                continue
+
+            l1_state_dir = l1_dir / "state"
+            l1_state_stat = _lstat_or_none(l1_state_dir)
+            if l1_state_stat is None:
+                continue
+            if stat.S_ISLNK(l1_state_stat.st_mode):
+                raise SoloStoreError(
+                    f"Refusing to use symlinked L1 state directory: {l1_state_dir}"
+                )
+            if not stat.S_ISDIR(l1_state_stat.st_mode):
+                continue
+
+            resolved_state_dir = l1_state_dir.resolve()
+            expected_state_dir = resolved_root / ".forgecruise" / "state"
+            if resolved_state_dir != expected_state_dir:
+                raise SoloStoreError(
+                    f"L1 state directory {l1_state_dir} resolved outside expected directory "
+                    f"{expected_state_dir}: {resolved_state_dir}"
+                )
+
             l1_lock = l1_state_dir / "orchestrator.lock"
-            if l1_state_dir.is_dir() or l1_lock.exists():
-                resolved_lock = l1_lock.resolve()
-                discovered[str(resolved_lock)] = resolved_lock
+            l1_lock_stat = _lstat_or_none(l1_lock)
+            if l1_lock_stat is not None:
+                if stat.S_ISLNK(l1_lock_stat.st_mode):
+                    raise SoloStoreError(
+                        f"Refusing to use symlinked L1 orchestrator lock: {l1_lock}"
+                    )
+                if not stat.S_ISREG(l1_lock_stat.st_mode):
+                    raise SoloStoreError(
+                        f"Refusing to use non-regular L1 orchestrator lock: {l1_lock}"
+                    )
+
+            resolved_lock = l1_lock.resolve()
+            if (
+                resolved_lock.parent != resolved_state_dir
+                or resolved_lock != resolved_state_dir / "orchestrator.lock"
+                or not resolved_lock.is_relative_to(resolved_state_dir)
+            ):
+                raise SoloStoreError(
+                    f"L1 orchestrator lock {l1_lock} resolved outside {resolved_state_dir}: "
+                    f"{resolved_lock}"
+                )
+            discovered[str(resolved_lock)] = resolved_lock
         return [discovered[key] for key in sorted(discovered)]
+
+    def _validated_repo_lock_path(self) -> Path:
+        if self.state_dir.is_symlink():
+            raise SoloStoreError(f"Refusing to use symlinked state directory: {self.state_dir}")
+        repo_lock_stat = _lstat_or_none(self.repo_lock_path)
+        if repo_lock_stat is not None:
+            if stat.S_ISLNK(repo_lock_stat.st_mode):
+                raise SoloStoreError(f"Refusing to use symlinked repo lock: {self.repo_lock_path}")
+            if not stat.S_ISREG(repo_lock_stat.st_mode):
+                raise SoloStoreError(
+                    f"Refusing to use non-regular repo lock: {self.repo_lock_path}"
+                )
+        resolved_state_dir = self.state_dir.resolve()
+        resolved_repo_lock = self.repo_lock_path.resolve()
+        if resolved_repo_lock != resolved_state_dir / "repo.lock":
+            raise SoloStoreError(
+                f"Repo lock {self.repo_lock_path} resolved outside {resolved_state_dir}: "
+                f"{resolved_repo_lock}"
+            )
+        return resolved_repo_lock
+
+    def _validated_task_lock_path(self, task_id: str) -> Path:
+        normalized = normalize_solo_task_id(task_id)
+        if self.state_dir.is_symlink():
+            raise SoloStoreError(f"Refusing to use symlinked state directory: {self.state_dir}")
+        if self.locks_dir.is_symlink():
+            raise SoloStoreError(f"Refusing to use symlinked locks directory: {self.locks_dir}")
+        lock_path = self.task_lock_path(normalized)
+        lock_stat = _lstat_or_none(lock_path)
+        if lock_stat is not None:
+            if stat.S_ISLNK(lock_stat.st_mode):
+                raise SoloStoreError(f"Refusing to use symlinked task lock: {lock_path}")
+            if not stat.S_ISREG(lock_stat.st_mode):
+                raise SoloStoreError(f"Refusing to use non-regular task lock: {lock_path}")
+        expected_locks_dir = self.state_dir.resolve() / "locks"
+        resolved_lock = lock_path.resolve()
+        if resolved_lock != expected_locks_dir / f"{normalized}.lock":
+            raise SoloStoreError(
+                f"Task lock {lock_path} resolved outside {expected_locks_dir}: {resolved_lock}"
+            )
+        return resolved_lock
 
     def repo_lock_paths(self) -> list[Path]:
         """Return the deterministic sorted lock paths coordinated by `repo_lock()`."""
         paths: dict[str, Path] = {}
-        resolved_repo_lock = self.repo_lock_path.resolve()
+        resolved_repo_lock = self._validated_repo_lock_path()
         paths[str(resolved_repo_lock)] = resolved_repo_lock
         for l1_lock in self._discover_l1_orchestrator_locks():
             paths[str(l1_lock)] = l1_lock
@@ -607,7 +709,7 @@ class SoloStore:
         normalized = normalize_solo_task_id(task_id)
         self.ensure_layout()
         return ProcessFileLock(
-            self.task_lock_path(normalized),
+            self._validated_task_lock_path(normalized),
             mode=mode,
             skip_if_locked=skip_if_locked,
             scope=f"solo-task:{normalized}",
@@ -616,7 +718,7 @@ class SoloStore:
     def is_task_lock_held(self, task_id: str) -> bool:
         """Non-blocking OS-flock liveness probe for `<repo-state>/locks/<task_id>.lock`."""
         normalized = normalize_solo_task_id(task_id)
-        lock_path = self.task_lock_path(normalized)
+        lock_path = self._validated_task_lock_path(normalized)
         if not lock_path.exists():
             return False
         probe = ProcessFileLock(

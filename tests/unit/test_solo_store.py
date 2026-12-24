@@ -539,6 +539,106 @@ def test_repo_lock_coordinates_sorted_with_l1_orchestrator_lock(tmp_path: Path) 
             store_wt.repo_lock().acquire()
 
 
+def test_repo_lock_rejects_symlinked_l1_entries_and_lock_files(tmp_path: Path) -> None:
+    """Symlinked `.forgecruise`, `state`, or `orchestrator.lock` fail closed without clobbering."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    linked_wt = tmp_path / "wt-symlink-check"
+    _run_git(repo, "worktree", "add", "-b", "wt-symlink-check", str(linked_wt))
+
+    state_root = tmp_path / "solo-state"
+    store = SoloStore(repo, env={ENV_SOLO_STATE_DIR: str(state_root)})
+    store_wt = SoloStore(linked_wt, env={ENV_SOLO_STATE_DIR: str(state_root)})
+
+    # 1. Symlinked `<repo_root>/.forgecruise` pointing outside the repo.
+    external_fc = tmp_path / "external-fc"
+    (external_fc / "state").mkdir(parents=True)
+    victim_1 = external_fc / "state" / "orchestrator.lock"
+    victim_1.write_text("DO_NOT_CLOBBER_1\n", encoding="utf-8")
+
+    fc_link = repo / ".forgecruise"
+    fc_link.symlink_to(external_fc)
+    for candidate_store in (store, store_wt):
+        with pytest.raises(SoloStoreError, match="symlinked L1 directory"):
+            candidate_store.repo_lock_paths()
+        with pytest.raises(SoloStoreError, match="symlinked L1 directory"):
+            candidate_store.repo_lock()
+    assert victim_1.read_text(encoding="utf-8") == "DO_NOT_CLOBBER_1\n"
+    fc_link.unlink()
+
+    # 2. Symlinked `<repo_root>/.forgecruise/state` pointing outside the repo.
+    external_state = tmp_path / "external-state"
+    external_state.mkdir()
+    victim_2 = external_state / "orchestrator.lock"
+    victim_2.write_text("DO_NOT_CLOBBER_2\n", encoding="utf-8")
+
+    (repo / ".forgecruise").mkdir()
+    state_link = repo / ".forgecruise" / "state"
+    state_link.symlink_to(external_state)
+    for candidate_store in (store, store_wt):
+        with pytest.raises(SoloStoreError, match="symlinked L1 state directory"):
+            candidate_store.repo_lock_paths()
+        with pytest.raises(SoloStoreError, match="symlinked L1 state directory"):
+            candidate_store.repo_lock()
+    assert victim_2.read_text(encoding="utf-8") == "DO_NOT_CLOBBER_2\n"
+    state_link.unlink()
+
+    # 3. Symlinked `<repo_root>/.forgecruise/state/orchestrator.lock` -> external file.
+    l1_state = repo / ".forgecruise" / "state"
+    l1_state.mkdir()
+    victim_3 = tmp_path / "victim-file.txt"
+    victim_3.write_text("DO_NOT_CLOBBER_3\n", encoding="utf-8")
+    lock_link = l1_state / "orchestrator.lock"
+    lock_link.symlink_to(victim_3)
+    for candidate_store in (store, store_wt):
+        with pytest.raises(SoloStoreError, match="symlinked L1 orchestrator lock"):
+            candidate_store.repo_lock_paths()
+        with pytest.raises(SoloStoreError, match="symlinked L1 orchestrator lock"):
+            candidate_store.repo_lock()
+    assert victim_3.read_text(encoding="utf-8") == "DO_NOT_CLOBBER_3\n"
+    lock_link.unlink()
+
+    # 4. Dangling symlink at `orchestrator.lock` must NOT create external target file.
+    nonexistent_target = tmp_path / "must-not-be-created.txt"
+    lock_link.symlink_to(nonexistent_target)
+    with pytest.raises(SoloStoreError, match="symlinked L1 orchestrator lock"):
+        store.repo_lock()
+    assert not nonexistent_target.exists()
+    lock_link.unlink()
+
+    # 5. Symlinked `orchestrator.lock` pointing to another in-repo file must fail closed.
+    lock_link.symlink_to(repo / "app.py")
+    with pytest.raises(SoloStoreError, match="symlinked L1 orchestrator lock"):
+        store.repo_lock()
+    assert (repo / "app.py").read_text(encoding="utf-8") == "print('hello')\n"
+    lock_link.unlink()
+
+    # 6. Non-regular entry (directory) at `orchestrator.lock` must fail closed.
+    lock_link.mkdir()
+    with pytest.raises(SoloStoreError, match="non-regular L1 orchestrator lock"):
+        store.repo_lock()
+    lock_link.rmdir()
+
+    # 7. Symlinked out-of-repo `repo.lock` and per-task lock fail closed as well.
+    store.ensure_layout()
+    victim_4 = tmp_path / "victim-repo-lock.txt"
+    victim_4.write_text("DO_NOT_CLOBBER_4\n", encoding="utf-8")
+    store.repo_lock_path.symlink_to(victim_4)
+    with pytest.raises(SoloStoreError, match="symlinked repo lock"):
+        store.repo_lock()
+    assert victim_4.read_text(encoding="utf-8") == "DO_NOT_CLOBBER_4\n"
+    store.repo_lock_path.unlink()
+
+    task_lock_file = store.task_lock_path("SOLO-001")
+    task_lock_file.symlink_to(victim_4)
+    with pytest.raises(SoloStoreError, match="symlinked task lock"):
+        store.task_lock("SOLO-001")
+    with pytest.raises(SoloStoreError, match="symlinked task lock"):
+        store.is_task_lock_held("SOLO-001")
+    assert victim_4.read_text(encoding="utf-8") == "DO_NOT_CLOBBER_4\n"
+    task_lock_file.unlink()
+
+
 def _spawn_task_lock_holder(
     repo_path: Path, state_root: Path, task_id: str
 ) -> subprocess.Popen[str]:
