@@ -7,6 +7,8 @@ import json
 import os
 import random
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -1710,3 +1712,144 @@ class RuntimeStore:
         finally:
             with self._lock:
                 self._subscribers.discard(entry)
+
+
+def _check_backup_alias(
+    source_raw: Path,
+    source_resolved: Path,
+    dest_raw: Path,
+) -> None:
+    """Reject destinations aliasing `source_db` or its `-wal`/`-shm` sidecars."""
+    forbidden_resolved = {
+        source_resolved,
+        Path(f"{source_resolved}-wal"),
+        Path(f"{source_resolved}-shm"),
+    }
+    dest_resolved = dest_raw.parent.resolve(strict=False) / dest_raw.name
+    if dest_resolved in forbidden_resolved:
+        raise ValueError(
+            f"Backup destination {dest_raw} aliases source database or its sidecar files."
+        )
+    if os.path.lexists(dest_raw) and not dest_raw.is_symlink():
+        for candidate in (
+            source_raw,
+            Path(f"{source_raw}-wal"),
+            Path(f"{source_raw}-shm"),
+        ):
+            if candidate.exists():
+                with suppress(OSError):
+                    if os.path.samefile(dest_raw, candidate):
+                        raise ValueError(
+                            f"Backup destination {dest_raw} aliases source database "
+                            f"file {candidate}."
+                        )
+
+
+def backup_runtime_db(
+    source_db: Path,
+    dest_path: Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Create a crash-consistent, integrity-verified WAL-safe backup from a `mode=ro` connection.
+
+    Guards against symlinked sources/destinations, non-regular files, `-wal`/`-shm` sidecar
+    targets, source-aliasing destinations, and occupied destinations unless `overwrite=True`.
+    """
+    src = Path(source_db).expanduser()
+    dst = Path(dest_path).expanduser()
+
+    if src.is_symlink():
+        raise ValueError(f"Refusing to back up symlinked source database: {src}")
+    try:
+        src_stat = os.lstat(src)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Source database not found: {src}") from exc
+    if not stat.S_ISREG(src_stat.st_mode):
+        raise ValueError(f"Source database is not a regular file: {src}")
+    source_resolved = src.resolve(strict=True)
+
+    dst_name_lower = dst.name.lower()
+    if not dst.name or dst.name in {".", ".."}:
+        raise ValueError(f"Invalid backup destination path: {dst}")
+    if dst_name_lower.endswith(("-wal", "-shm")):
+        raise ValueError(f"Refusing to write backup to a SQLite -wal/-shm sidecar path: {dst}")
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+    if os.path.lexists(dst):
+        dst_stat = os.lstat(dst)
+        if not stat.S_ISREG(dst_stat.st_mode):
+            raise ValueError(f"Backup destination exists and is not a regular file: {dst}")
+
+    _check_backup_alias(src, source_resolved, dst)
+
+    if os.path.lexists(dst) and not overwrite:
+        raise FileExistsError(
+            f"Backup destination already exists: {dst} (pass overwrite=True / --overwrite)."
+        )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+    _check_backup_alias(src, source_resolved, dst)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.",
+        suffix=".backup.tmp",
+        dir=str(dst.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        src_uri = f"{source_resolved.as_uri()}?mode=ro"
+        src_conn = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+        src_conn.execute("PRAGMA busy_timeout=5000;")
+        src_conn.execute("PRAGMA query_only=ON;")
+
+        dst_conn = sqlite3.connect(str(tmp_path), timeout=5.0)
+        src_conn.backup(dst_conn)
+        src_conn.close()
+        src_conn = None
+
+        rows = dst_conn.execute("PRAGMA integrity_check;").fetchall()
+        integrity_ok = len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok"
+        if not integrity_ok:
+            details = "; ".join(str(r[0]) for r in rows) or "empty integrity_check result"
+            raise sqlite3.DatabaseError(f"Backup PRAGMA integrity_check failed: {details}")
+
+        dst_conn.close()
+        dst_conn = None
+
+        with open(tmp_path, "rb") as fh:
+            os.fsync(fh.fileno())
+
+        if dst.is_symlink():
+            raise ValueError(f"Refusing to write backup to symlink destination: {dst}")
+        if not overwrite and os.path.lexists(dst):
+            raise FileExistsError(
+                f"Backup destination already exists: {dst} (pass overwrite=True / --overwrite)."
+            )
+
+        os.replace(tmp_path, dst)
+    except BaseException:
+        if src_conn is not None:
+            with suppress(Exception):
+                src_conn.close()
+        if dst_conn is not None:
+            with suppress(Exception):
+                dst_conn.close()
+        for leftover in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+            with suppress(OSError):
+                leftover.unlink(missing_ok=True)
+        raise
+
+    return {
+        "source_path": str(source_resolved),
+        "backup_path": str(dst.resolve()),
+        "size_bytes": dst.stat().st_size,
+        "integrity_ok": True,
+        "created_at": utc_now_iso(),
+    }
