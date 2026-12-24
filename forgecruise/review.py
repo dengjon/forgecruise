@@ -1946,10 +1946,12 @@ def plan_final_blocker_audit_subcalls(
         tier, chunk_text, file_bytes = base_plan.eligible_files[fp]
         if tier == DiffRiskTier.TIER1_MANDATORY:
             explicit_gaps = omitted_iv_map.get(fp)
-            if explicit_gaps:
-                clamped_gaps = merge_byte_intervals(
-                    [(max(0, s), min(file_bytes, e)) for s, e in explicit_gaps]
-                )
+            clamped_gaps = (
+                merge_byte_intervals([(max(0, s), min(file_bytes, e)) for s, e in explicit_gaps])
+                if explicit_gaps
+                else []
+            )
+            if clamped_gaps:
                 priority_omitted_slices.extend(
                     _extract_uncovered_file_slices(
                         fp,
@@ -1970,7 +1972,7 @@ def plan_final_blocker_audit_subcalls(
                             tier=tier,
                         )
                     )
-            elif fp in omitted_file_set:
+            elif fp in omitted_file_set or explicit_gaps:
                 priority_omitted_slices.extend(
                     split_file_diff_into_bounded_chunks(
                         fp,

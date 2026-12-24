@@ -336,6 +336,28 @@ def evaluate_pre_round_audit_guard(
     return None, skip_local
 
 
+def guard_final_audit_before_land(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Fail closed before landing if a run's final blocker audit is RUNNING or INCOMPLETE."""
+    if spec.is_promotion and not spec.integration_review:
+        return None
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+        return runtime.pause_cb(
+            spec,
+            run,
+            f"Cannot land PR #{pr_number}: final blocker audit state is "
+            f"{audit_state.final_audit_status.value}.",
+            handoff_stage=handoff_stage,
+        )
+    return None
+
+
 def persist_annotated_findings(
     runtime: EngineRuntime,
     run_id: str,
@@ -639,6 +661,11 @@ def execute_review_step(
                         combined_summary = (
                             f"Final blocker audit reported {len(audit_blockers)} "
                             f"blocking finding(s): {audit_res.summary}"
+                        )
+                    elif audit_res.tier1_truncated_bytes > 0:
+                        combined_summary = (
+                            f"{rev_res.summary} [Final blocker audit passed with coverage "
+                            f"warning: {audit_res.summary}]"
                         )
                     else:
                         combined_summary = f"{rev_res.summary} [Final blocker audit passed.]"

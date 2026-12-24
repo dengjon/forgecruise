@@ -8,11 +8,11 @@ from pathlib import Path
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._helpers import _normalize_verify_failure_fingerprint
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.models import (
-    FinalAuditStatus,
     HandoffStage,
     Lesson,
     NeedsHumanGate,
@@ -75,18 +75,14 @@ def land_or_gate_with_drift_autofix(
                 handoff_stage=HandoffStage.CONVERGE,
             )
 
-        audit_state = runtime.store.get_review_audit_state(run.id)
-        if audit_state.final_audit_status in {
-            FinalAuditStatus.RUNNING,
-            FinalAuditStatus.INCOMPLETE,
-        }:
-            return runtime.pause_cb(
-                spec,
-                run,
-                f"Cannot land PR #{current_pr.number}: final blocker audit state is "
-                f"{audit_state.final_audit_status.value}.",
-                handoff_stage=HandoffStage.CONVERGE,
-            )
+        if paused_audit := guard_final_audit_before_land(
+            runtime,
+            spec=spec,
+            run=run,
+            pr_number=current_pr.number,
+            handoff_stage=HandoffStage.CONVERGE,
+        ):
+            return paused_audit
 
         land_out = merge_queue.land(
             spec,

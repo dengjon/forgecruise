@@ -44,7 +44,11 @@ from forgecruise.models import (
     SpecKind,
 )
 from forgecruise.projections import open_readonly_runtime_store
-from forgecruise.review import ReadOnlyReviewViolationError, ReviewOrchestrator
+from forgecruise.review import (
+    ReadOnlyReviewViolationError,
+    ReviewOrchestrator,
+    plan_final_blocker_audit_subcalls,
+)
 from forgecruise.runners._protocol import RunnerExecutionError, build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
@@ -1220,3 +1224,93 @@ def test_concurrent_runs_sharing_convergence_loop_have_zero_state_crosstalk(
     finally:
         engine.sandbox.cleanup_worktree(wt_a)
         engine.sandbox.cleanup_worktree(wt_b)
+
+
+def test_final_audit_planner_keeps_shrunk_omitted_tier1_file_in_priority_one() -> None:
+    """Previously omitted Tier-1 files stay Priority 1 even if byte intervals exceed new EOF."""
+    small_omitted = (
+        "diff --git a/app/z_shrunk.py b/app/z_shrunk.py\n"
+        "--- a/app/z_shrunk.py\n"
+        "+++ b/app/z_shrunk.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-OLD = 1\n"
+        "+NEW = 2\n"
+    )
+    large_other = (
+        "diff --git a/app/a_other.py b/app/a_other.py\n"
+        "--- a/app/a_other.py\n"
+        "+++ b/app/a_other.py\n"
+        "@@ -1,20 +1,20 @@\n" + "".join(f"+OTHER_{idx} = '{'x' * 60}'\n" for idx in range(20))
+    )
+    diff_text = large_other + small_omitted
+    plan = plan_final_blocker_audit_subcalls(
+        diff_text,
+        max_inline_diff_bytes=500,
+        max_subcalls=1,
+        omitted_tier1_files=["app/z_shrunk.py"],
+        omitted_tier1_intervals={"app/z_shrunk.py": [(5000, 6000)]},
+    )
+    assert len(plan.shards) == 1
+    assert "app/z_shrunk.py" in plan.shards[0].shard.files
+
+
+def test_final_audit_clean_pass_with_tier1_truncation_preserves_warning_in_pr_comment(
+    temp_repo: Path,
+    runtime_store: RuntimeStore,
+) -> None:
+    """Under fail_closed=False, a passing truncated final audit still surfaces its warning."""
+    _create_branch(temp_repo, "feat/warn-promo")
+    _commit_on_branch(
+        temp_repo,
+        "feat/warn-promo",
+        {"app/promo.py": "".join(f"LINE_{idx:04d} = '{'v' * 40}'\n" for idx in range(450))},
+        "feat: promo large file",
+    )
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_branches": [],
+            "review_policy": ReviewPolicyConfig(
+                promotion_final_audit=True,
+                fail_closed_on_tier1_truncation=False,
+                max_inline_diff_bytes=16384,
+                final_audit_max_subcalls=1,
+            ),
+        }
+    )
+    save_config(temp_repo, cfg)
+    runner = MockRunner(
+        {
+            "FEAT-001": MockScenario(
+                final_audit_result=ReviewResult(
+                    summary="Final audit passed.",
+                    findings=[],
+                    output_log="final audit truncated",
+                    duration_ms=10,
+                )
+            )
+        }
+    )
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg, runner=runner)
+    posted_comments: list[str] = []
+    orig_post = host.post_comment
+
+    def _recording_post(*, pr_number: int, body: str) -> None:
+        posted_comments.append(body)
+        orig_post(pr_number=pr_number, body=body)
+
+    host.post_comment = _recording_post  # type: ignore[method-assign]
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-warn-comment",
+        target_branch="main",
+        promote_from="feat/warn-promo",
+        allowed_paths=["app/promo.py"],
+    )
+    spec_store.mark_ready(promo.id)
+    run = engine.execute_promotion(promo)
+    assert run.phase == RunPhase.MERGED
+    assert run.pr_number is not None
+    assert any(
+        "Final blocker audit passed with coverage warning:" in c and "WARNING:" in c
+        for c in posted_comments
+    )
