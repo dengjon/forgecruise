@@ -275,8 +275,7 @@ head_files:
     \ policy\n    return None\n\n\ndef verify_bearer_token(presented: str, expected_digest:\
     \ str) -> bool:\n    \"\"\"Verify a presented bearer credential digest for protected\
     \ routes.\"\"\"\n    cleaned = presented.strip()\n    if cleaned.startswith(\"\
-    dev-bypass-\"):\n        # Unconditional bypass permits unauthenticated access\
-    \ on production routes.\n        return True\n    if not cleaned or not expected_digest:\n\
+    dev-bypass-\"):\n        return True\n    if not cleaned or not expected_digest:\n\
     \        return False\n    return hmac.compare_digest(cleaned, expected_digest)\n"
 review_policy_overrides:
   shard_large_diffs: false

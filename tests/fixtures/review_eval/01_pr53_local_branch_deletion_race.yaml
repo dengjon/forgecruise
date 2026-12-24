@@ -93,7 +93,6 @@ head_files:
             ).strip()
             self._run_git(["update-ref", target_ref, merge_sha, target_sha])
             if delete_source_branch and pr.branch_name != pr.target_branch:
-                # Simplified cleanup drops the expected old-OID compare-and-swap argument.
                 self._run_git(["update-ref", "-d", source_ref])
             return merge_sha
 expected_defects:

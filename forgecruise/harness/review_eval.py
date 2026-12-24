@@ -712,6 +712,7 @@ def _run_isolated_git(
     cwd: Path,
     stdin_text: str | None = None,
     extra_env: Mapping[str, str] | None = None,
+    extra_allow: set[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     git_bin = shutil.which("git") or "/usr/bin/git"
     cmd = [
@@ -754,7 +755,7 @@ def _run_isolated_git(
     }
     if extra_env:
         env_overrides.update(extra_env)
-    env = build_sanitized_env(extra_env=env_overrides)
+    env = build_sanitized_env(extra_env=env_overrides, extra_allow=extra_allow)
     proc = subprocess.run(
         cmd,
         cwd=cwd,
@@ -809,13 +810,20 @@ def _export_pinned_commit_tree(
     if temp_index.exists():
         temp_index.unlink()
     env = {"GIT_INDEX_FILE": str(temp_index)}
+    allow = {"GIT_INDEX_FILE"}
     try:
-        _run_isolated_git(["read-tree", commit_sha], cwd=source_repo, extra_env=env)
+        _run_isolated_git(
+            ["read-tree", commit_sha],
+            cwd=source_repo,
+            extra_env=env,
+            extra_allow=allow,
+        )
         prefix = f"{dest_repo.resolve()}{os.sep}"
         _run_isolated_git(
             ["checkout-index", "-a", "-f", f"--prefix={prefix}"],
             cwd=source_repo,
             extra_env=env,
+            extra_allow=allow,
         )
     finally:
         if temp_index.exists():
@@ -823,7 +831,7 @@ def _export_pinned_commit_tree(
 
 
 def _commit_snapshot(repo_dir: Path, message: str) -> str:
-    _run_isolated_git(["add", "-A"], cwd=repo_dir)
+    _run_isolated_git(["add", "-f", "-A"], cwd=repo_dir)
     _run_isolated_git(["commit", "--allow-empty", "-m", message], cwd=repo_dir)
     return _run_isolated_git(["rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
 

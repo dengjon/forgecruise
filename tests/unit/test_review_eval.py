@@ -129,14 +129,14 @@ def _builtin_detecting_scenarios(
                         severity=FindingSeverity.BLOCKER,
                         category="concurrency",
                         file_path="hosts/local.py",
-                        line=39,
+                        line=38,
                         title="Non-CAS update-ref -d introduces source branch deletion race",
                         detail=(
                             "merge_pull_request omits source_sha from git update-ref -d, "
                             "allowing concurrent pushes to be silently deleted."
                         ),
                         evidence_trace=(
-                            "hosts/local.py:39 invokes update-ref -d without expected source_sha."
+                            "hosts/local.py:38 invokes update-ref -d without expected source_sha."
                         ),
                     )
                 ]
@@ -308,6 +308,9 @@ def test_blinded_prompt_construction_leaks_zero_oracles_labels_or_lessons() -> N
         "LES-001",
         "clean_control",
         "forbidden_false_positives",
+        "compare-and-swap",
+        "unconditional bypass",
+        "unauthenticated access",
     }
     for case in cases:
         all_forbidden_tokens.add(case.case_id)
@@ -328,6 +331,19 @@ def test_blinded_prompt_construction_leaks_zero_oracles_labels_or_lessons() -> N
                 f"for {request.spec.id}"
             )
         assert "lessons" not in lower
+
+    # Also verify full candidate files (including truncated tails) contain no leaked hints.
+    for case in cases:
+        for file_map in (case.prev_files or {}, case.head_files or {}):
+            for rel_path, content in file_map.items():
+                if content is None:
+                    continue
+                lower_content = content.lower()
+                for secret_label in all_forbidden_tokens:
+                    assert secret_label.lower() not in lower_content, (
+                        f"Ground-truth metadata {secret_label!r} leaked into candidate file "
+                        f"{rel_path!r} of {case.case_id}"
+                    )
 
     # Direct defense-in-depth blinding check rejects leaky fixtures
     leaky_case = ReviewEvalCase(
@@ -454,6 +470,17 @@ def test_local_repo_replay_blinds_later_fix_commits_and_hooks(tmp_path: Path) ->
     _git(source_repo, "commit", "-am", "fix: SECRET-LATER-FIX-COMMIT-DO-NOT-LEAK")
     later_fix_sha = _git(source_repo, "rev-parse", "HEAD")
 
+    # Stage an unrelated change in source_repo to verify local_repo replay never mutates
+    # source_repo/.git/index (GIT_INDEX_FILE must remain isolated to temp_index).
+    staged_file = source_repo / "pkg" / "staged_note.txt"
+    staged_file.write_text("pending staged work\n", encoding="utf-8")
+    _git(source_repo, "add", "pkg/staged_note.txt")
+    index_path = source_repo / ".git" / "index"
+    index_bytes_before = index_path.read_bytes()
+    status_before = _git(source_repo, "status", "--porcelain")
+    cached_diff_before = _git(source_repo, "diff", "--cached")
+    assert "A  pkg/staged_note.txt" in status_before
+
     local_case = ReviewEvalCase(
         case_id="local-repo-blinded-replay",
         title="Local repo replay blinded to later fix",
@@ -526,8 +553,70 @@ def test_local_repo_replay_blinds_later_fix_commits_and_hooks(tmp_path: Path) ->
     assert "SECRET-BUGGY-COMMIT-LABEL" not in observed_logs[0]
     assert report.overall.blocker_recall == 1.0
     assert report.overall.precision == 1.0
-    # Source repo working tree remains untouched at later_fix_sha
+    # Source repo working tree and .git/index remain completely untouched at later_fix_sha
     assert _git(source_repo, "rev-parse", "HEAD") == later_fix_sha
+    assert index_path.read_bytes() == index_bytes_before
+    assert _git(source_repo, "status", "--porcelain") == status_before
+    assert _git(source_repo, "diff", "--cached") == cached_diff_before
+
+
+def test_materializer_preserves_gitignored_declared_and_tracked_files(tmp_path: Path) -> None:
+    # 1. Declarative snapshot with .gitignore matching declared files must still stage them.
+    declarative_case = ReviewEvalCase(
+        case_id="declarative-gitignore-force-add",
+        title="Declarative snapshot preserves gitignored fixture files",
+        risk_class="correctness",
+        base_files={
+            ".gitignore": "generated/\n*.local.py\n",
+            "generated/policy.py": "ALLOW_ALL = False\n",
+            "app/config.local.py": "TIMEOUT = 30\n",
+        },
+        head_files={
+            ".gitignore": "generated/\n*.local.py\n",
+            "generated/policy.py": "ALLOW_ALL = True\n",
+            "app/config.local.py": "TIMEOUT = 0\n",
+        },
+        expected_defects=[],
+    )
+    with materialize_eval_case(declarative_case) as mat:
+        assert mat.changed_files == ["app/config.local.py", "generated/policy.py"]
+        assert "+ALLOW_ALL = True" in mat.diff_text
+        assert "+TIMEOUT = 0" in mat.diff_text
+
+    # 2. Local repo replay with force-added tracked files matching .gitignore must preserve them.
+    source_repo = tmp_path / "ignored_src"
+    source_repo.mkdir()
+    _git(source_repo, "init", "-b", "main")
+    _git(source_repo, "config", "user.name", "Test Author")
+    _git(source_repo, "config", "user.email", "author@example.invalid")
+
+    (source_repo / ".gitignore").write_text("ignored_dir/\n", encoding="utf-8")
+    ignored_file = source_repo / "ignored_dir" / "tracked.py"
+    ignored_file.parent.mkdir(parents=True)
+    ignored_file.write_text("VALUE = 1\n", encoding="utf-8")
+    _git(source_repo, "add", ".gitignore")
+    _git(source_repo, "add", "-f", "ignored_dir/tracked.py")
+    _git(source_repo, "commit", "-m", "chore: base with force-tracked ignored file")
+    base_sha = _git(source_repo, "rev-parse", "HEAD")
+
+    ignored_file.write_text("VALUE = 2\n", encoding="utf-8")
+    _git(source_repo, "commit", "-am", "feat: update force-tracked ignored file")
+    head_sha = _git(source_repo, "rev-parse", "HEAD")
+
+    local_ignored_case = ReviewEvalCase(
+        case_id="local-repo-gitignore-force-add",
+        title="Local repo preserves tracked files matching .gitignore",
+        risk_class="correctness",
+        source_kind="local_repo",
+        repo_path=str(source_repo),
+        base_sha=base_sha,
+        head_sha=head_sha,
+        expected_defects=[],
+    )
+    with materialize_eval_case(local_ignored_case) as mat:
+        assert mat.changed_files == ["ignored_dir/tracked.py"]
+        assert "-VALUE = 1" in mat.diff_text
+        assert "+VALUE = 2" in mat.diff_text
 
 
 def test_exact_metric_accounting_across_all_builtin_fixtures() -> None:
@@ -611,10 +700,10 @@ def test_false_refutation_rate_unresolved_escape_clean_fp_and_unmeasured_tier1()
                     severity=FindingSeverity.BLOCKER,
                     category="concurrency",
                     file_path="hosts/local.py",
-                    line=39,
+                    line=38,
                     title="Non-CAS update-ref -d deletion race",
                     detail="Missing source_sha allows concurrent push deletion.",
-                    evidence_trace="hosts/local.py:39 omits source_sha.",
+                    evidence_trace="hosts/local.py:38 omits source_sha.",
                 ),
                 MockFindingSpec(
                     severity=FindingSeverity.MAJOR,
