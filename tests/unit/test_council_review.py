@@ -38,12 +38,14 @@ from forgecruise.engine.convergence import ConvergenceConfig
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
+    CodeAnchor,
     CodingRequest,
     CodingResult,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
     HandoffStage,
+    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
     PullRequestInfo,
@@ -626,30 +628,57 @@ def test_two_pass_run_full_stage_after_dispatch_autofix_still_runs_full_council(
     dispatch_seen: list[ReviewRequest] = []
     converge_seen: list[ReviewRequest] = []
 
-    def _dispatch_findings(req: ReviewRequest) -> list[ReviewFinding]:
+    def _dispatch_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         dispatch_seen.append(req)
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(
+                summary="ledger resolved",
+                findings=[],
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id=item.id,
+                        status="resolved",
+                        rationale="Fixed in dispatch round 1.",
+                        anchors=[
+                            CodeAnchor(
+                                side="head",
+                                file_path="app/change_r1.py",
+                                start_line=1,
+                                end_line=1,
+                                quote="ROUND = 1",
+                            )
+                        ],
+                    )
+                    for item in req.prior_findings
+                ],
+                duration_ms=10,
+            )
         if req.round_num == 0:
-            return [
-                ReviewFinding(
-                    id="d-r0-f1",
-                    run_id=req.run_id,
-                    round_num=0,
-                    severity=FindingSeverity.MAJOR,
-                    category="correctness",
-                    file_path="app/change_r0.py",
-                    line=1,
-                    title="Needs dispatch fix",
-                    detail="Fix in dispatch round 1.",
-                    evidence_trace="app/change_r0.py:1",
-                )
-            ]
-        return []
+            return ReviewResult(
+                summary="disp round 0 found issue",
+                findings=[
+                    ReviewFinding(
+                        id="d-r0-f1",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Needs dispatch fix",
+                        detail="Fix in dispatch round 1.",
+                        evidence_trace="app/change_r0.py:1",
+                    )
+                ],
+                duration_ms=10,
+            )
+        return ReviewResult(summary="disp clean", findings=[], duration_ms=10)
 
     def _converge_findings(req: ReviewRequest) -> list[ReviewFinding]:
         converge_seen.append(req)
         return []
 
-    dispatch_runner = _RecordingReviewRunner(name="disp", findings_fn=_dispatch_findings)
+    dispatch_runner = _RecordingReviewRunner(name="disp", on_review=_dispatch_review)
     converge_runner = _RecordingReviewRunner(name="conv", findings_fn=_converge_findings)
 
     # Distinct dispatch_verify_cmd vs converge_verify_cmd forces two-pass run_full_stage!
@@ -674,8 +703,13 @@ def test_two_pass_run_full_stage_after_dispatch_autofix_still_runs_full_council(
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Dispatch ran rounds 0+1 -> converge starts at round_num=1 with prev_head_sha=None.
-    assert len(dispatch_seen) == 2
+    # Dispatch ran round 0 FULL + round 1 LEDGER_AUDIT/DELTA_ATTACK;
+    # converge starts at round_num=1 with prev_head_sha=None and still runs FULL Council.
+    assert [req.review_mode for req in dispatch_seen] == [
+        ReviewMode.FULL,
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    ]
     assert len(converge_seen) == 3
     assert all(req.round_num == 1 and req.review_mode == ReviewMode.FULL for req in converge_seen)
     council_evs = [
@@ -719,7 +753,10 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     assert resolve_spec_council_trigger(cfg, promo_non_prot) == CouncilTriggerReason.PROMOTION
     run1 = engine.execute_promotion(promo_non_prot)
     assert run1.phase == RunPhase.MERGED
-    assert len(rec.review_calls) == 3
+    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
+    assert (
+        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 1
+    )
     evs1 = [ev for ev in _run_events(store, run1.id) if ev.event_type == "review.council_completed"]
     assert len(evs1) == 1
     assert evs1[0].payload["trigger"] == CouncilTriggerReason.PROMOTION.value
@@ -743,7 +780,10 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     run2 = engine.execute_promotion(promo_prot)
     assert run2.phase == RunPhase.NEEDS_HUMAN
     assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    assert len(rec.review_calls) == 3
+    assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
+    assert (
+        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 1
+    )
     evs2 = [ev for ev in _run_events(store, run2.id) if ev.event_type == "review.council_completed"]
     assert len(evs2) == 1
     assert evs2[0].payload["trigger"] == CouncilTriggerReason.PROTECTED_PROMOTION.value
@@ -1037,9 +1077,10 @@ def test_drift_autofix_uses_delta_verify_and_external_merge_skips_advisory(tmp_p
         initial_prev_head_sha=prev_head,
     )
     assert out.passed
-    # Drift re-entry with prev_head_sha uses DELTA_VERIFY (1 primary call, NOT 3 Council seats)
+    # Drift re-entry with prev_head_sha uses split delta review (1 primary DELTA_ATTACK call,
+    # NOT 3 Council seats; empty ledger skips LEDGER_AUDIT)
     assert len(rec.review_calls) == 1
-    assert rec.review_calls[0].review_mode == ReviewMode.DELTA_VERIFY
+    assert rec.review_calls[0].review_mode == ReviewMode.DELTA_ATTACK
 
     # External merge skips Advisory Council
     class _ExternallyMergedHost(LocalGitAdapter):
@@ -1096,6 +1137,29 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
 
     def _primary_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
         primary_calls.append(req)
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(
+                summary="ledger resolved",
+                findings=[],
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id=item.id,
+                        status="resolved",
+                        rationale="Fixed in round 1.",
+                        anchors=[
+                            CodeAnchor(
+                                side="head",
+                                file_path="app/change_r1.py",
+                                start_line=1,
+                                end_line=1,
+                                quote="ROUND = 1",
+                            )
+                        ],
+                    )
+                    for item in req.prior_findings
+                ],
+                duration_ms=10,
+            )
         return ReviewResult(summary="delta clean", findings=[], duration_ms=10)
 
     def _seat_a_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
@@ -1166,12 +1230,14 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Round 0 ran 2 Council seats -> AutoFix -> Round 1 ran DELTA_VERIFY on primary reviewer!
+    # Round 0 ran 2 Council seats -> AutoFix -> Round 1 ran split delta on primary reviewer!
     assert len(seat_calls) == 2
-    assert len(primary_calls) == 1
-    assert primary_calls[0].review_mode == ReviewMode.DELTA_VERIFY
-    assert primary_calls[0].model == "primary-model"
-    assert primary_calls[0].effort == ReasoningEffort.LOW
+    assert [req.review_mode for req in primary_calls] == [
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    ]
+    assert all(req.model == "primary-model" for req in primary_calls)
+    assert all(req.effort == ReasoningEffort.LOW for req in primary_calls)
 
     # ReviewScopePolicy.FULL: Round 1 ALSO runs Council (4 seat calls total, 0 delta calls).
     primary_calls.clear()

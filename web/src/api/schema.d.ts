@@ -168,6 +168,25 @@ export interface components {
          */
         BaseSyncStrategy: "trial_merge" | "merge_base" | "none";
         /**
+         * CodeAnchor
+         * @description Pinned code reference verified deterministically by the control plane.
+         */
+        CodeAnchor: {
+            /** End Line */
+            end_line: number;
+            /** File Path */
+            file_path: string;
+            /** Quote */
+            quote: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "head" | "prev";
+            /** Start Line */
+            start_line: number;
+        };
+        /**
          * DispatchMode
          * @description Execution routing preference for a Spec across local and shared workers.
          * @enum {string}
@@ -510,6 +529,7 @@ export interface components {
              * @default correctness
              */
             category: string;
+            changed_anchor?: components["schemas"]["CodeAnchor"] | null;
             delta?: components["schemas"]["FindingDelta"] | null;
             /**
              * Detail
@@ -532,6 +552,7 @@ export interface components {
             file_path?: string | null;
             /** Id */
             id: string;
+            impact_anchor?: components["schemas"]["CodeAnchor"] | null;
             /** Line */
             line?: number | null;
             /** Origin Finding Id */
@@ -1066,6 +1087,16 @@ export interface components {
              * @default 0
              */
             scope_downgraded_findings_count: number;
+            /** Skeptic Confirmed */
+            skeptic_confirmed?: number;
+            /** Skeptic Invoked Findings */
+            skeptic_invoked_findings?: number;
+            /** Skeptic Refuted */
+            skeptic_refuted?: number;
+            /** Skeptic Skipped Same Model */
+            skeptic_skipped_same_model?: number;
+            /** Skeptic Skipped Unknown Model */
+            skeptic_skipped_unknown_model?: number;
             /**
              * Total Runs
              * @default 0

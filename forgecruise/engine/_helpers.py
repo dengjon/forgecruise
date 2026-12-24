@@ -9,13 +9,14 @@ import re
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from forgecruise.config import ProjectConfig, PrReportConfig, RunnerKind, WorkerRole
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
@@ -152,70 +153,365 @@ def render_pr_body(
     return render_structured_pr_body(spec, ctx=ctx, config=config)
 
 
+RunnerStage = Literal["coding", "review", "converge", "skeptic_verifier"]
+RunnerRelation = Literal[
+    "same_model",
+    "heterogeneous_model",
+    "heterogeneous_runner",
+    "unknown_default",
+]
+
+
+def default_headless_review_kind(config: ProjectConfig) -> RunnerKind:
+    """Resolve a headless `RunnerKind` paired with `coding_runner: orca` (never `orca`)."""
+    coding_agent = (
+        (config.orca.coding_agent if config.orca is not None else "antigravity").strip().lower()
+    )
+    if coding_agent == RunnerKind.CODEX.value:
+        return RunnerKind.CODEX
+    if coding_agent == RunnerKind.MOCK.value:
+        return RunnerKind.MOCK
+    return RunnerKind.ANTIGRAVITY
+
+
+def _clean_optional_model(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return cleaned or None
+    return None
+
+
+def infer_runner_kind(runner: Any) -> str:
+    """Infer canonical lowercase runner kind from a `RunnerKind`, string, or runner instance."""
+    if isinstance(runner, RunnerKind):
+        return runner.value
+    if isinstance(runner, str):
+        cleaned = runner.strip().lower()
+        return cleaned or "unknown"
+
+    from forgecruise.runners.antigravity import AntigravityRunner
+    from forgecruise.runners.codex import CodexRunner
+    from forgecruise.runners.mock import MockRunner
+
+    if isinstance(runner, MockRunner):
+        return RunnerKind.MOCK.value
+    if isinstance(runner, CodexRunner):
+        return RunnerKind.CODEX.value
+    if isinstance(runner, AntigravityRunner):
+        return RunnerKind.ANTIGRAVITY.value
+
+    from forgecruise.ade.orca import OrcaAgentRunner
+
+    if isinstance(runner, OrcaAgentRunner):
+        return RunnerKind.ORCA.value
+
+    explicit = getattr(runner, "runner_kind", None)
+    if isinstance(explicit, RunnerKind):
+        return explicit.value
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    return type(runner).__name__.lower()
+
+
+def infer_runner_default_model(runner: Any) -> str | None:
+    """Return the configured constructor-default model on a runner instance, or `None`."""
+    return _clean_optional_model(getattr(runner, "model", None))
+
+
+def resolve_effective_runner_identity_for_instance(
+    runner: Any,
+    *,
+    requested_model: str | None = None,
+    source: str = "request",
+) -> EffectiveRunnerIdentity:
+    """Resolve effective `(runner_kind, requested_model, certainty)` for a live runner instance."""
+    kind = infer_runner_kind(runner)
+    explicit = _clean_optional_model(requested_model)
+    if explicit is not None:
+        return EffectiveRunnerIdentity(
+            runner_kind=kind,
+            requested_model=explicit,
+            identity_certainty="known",
+            source=source,
+        )
+    ctor_model = infer_runner_default_model(runner)
+    if ctor_model is not None:
+        return EffectiveRunnerIdentity(
+            runner_kind=kind,
+            requested_model=ctor_model,
+            identity_certainty="known",
+            source="runner_constructor",
+        )
+    return EffectiveRunnerIdentity(
+        runner_kind=kind,
+        requested_model=None,
+        identity_certainty="unknown",
+        source="runner_default",
+    )
+
+
+def classify_runner_identity_relation(
+    primary: EffectiveRunnerIdentity,
+    secondary: EffectiveRunnerIdentity,
+) -> RunnerRelation:
+    """Classify the exact relationship between two effective runner identities.
+
+    - Distinct runner kinds -> `"heterogeneous_runner"` (never conflated with proven distinct
+      backend weights).
+    - Same runner + both models known and identical -> `"same_model"`.
+    - Same runner + both models known and distinct -> `"heterogeneous_model"`.
+    - Same runner + one or both models `None` -> `"unknown_default"` (never claims exact
+      sameness or proven diversity).
+    """
+    kind_a = primary.runner_kind.strip().lower()
+    kind_b = secondary.runner_kind.strip().lower()
+    if kind_a != kind_b:
+        return "heterogeneous_runner"
+
+    model_a = _clean_optional_model(primary.requested_model)
+    model_b = _clean_optional_model(secondary.requested_model)
+    if (
+        primary.identity_certainty == "known"
+        and secondary.identity_certainty == "known"
+        and model_a is not None
+        and model_b is not None
+    ):
+        if model_a.lower() == model_b.lower():
+            return "same_model"
+        return "heterogeneous_model"
+    return "unknown_default"
+
+
+def resolve_stage_runner_config(
+    config: ProjectConfig,
+    stage: RunnerStage,
+    *,
+    spec: SpecContract | None = None,
+    execution_stage: str = "dispatch",
+    runner_override: RunnerKind | None = None,
+) -> tuple[RunnerKind, str | None, ReasoningEffort | None, str]:
+    """Single source of truth for effective `(runner_kind, model, effort, source)` per stage."""
+    if stage == "coding":
+        if execution_stage == "converge":
+            return resolve_stage_runner_config(
+                config,
+                "converge",
+                spec=spec,
+                execution_stage="converge",
+            )
+        kind = config.runner
+        if spec is not None and _clean_optional_model(spec.coding_model) is not None:
+            model, source = _clean_optional_model(spec.coding_model), "spec.coding_model"
+        elif _clean_optional_model(config.coding_model) is not None:
+            model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+        else:
+            model, source = None, "runner_default"
+        effort = (spec.coding_effort if spec is not None else None) or config.coding_effort
+        return kind, model, effort, source
+
+    if stage == "converge":
+        kind = config.converge_runner or config.runner
+        same_as_coding = kind == config.runner
+        if spec is not None and _clean_optional_model(spec.coding_model) is not None:
+            model, source = _clean_optional_model(spec.coding_model), "spec.coding_model"
+        elif _clean_optional_model(config.converge_model) is not None:
+            model, source = _clean_optional_model(config.converge_model), "config.converge_model"
+        elif same_as_coding and _clean_optional_model(config.coding_model) is not None:
+            model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+        else:
+            model, source = None, "runner_default"
+        stage_effort = config.converge_effort or (config.coding_effort if same_as_coding else None)
+        effort = (spec.coding_effort if spec is not None else None) or stage_effort
+        return kind, model, effort, source
+
+    if stage == "review":
+        if runner_override is not None:
+            kind = runner_override
+        elif config.review_runner is not None:
+            kind = config.review_runner
+        elif config.runner == RunnerKind.ORCA:
+            kind = default_headless_review_kind(config)
+        elif execution_stage == "converge" and config.converge_runner == RunnerKind.ORCA:
+            kind = config.runner
+        elif execution_stage == "converge" and config.converge_runner is not None:
+            kind = config.converge_runner
+        else:
+            kind = config.runner
+
+        sp_m = _clean_optional_model(spec.review_model) if spec is not None else None
+        sp_e = spec.review_effort if spec is not None else None
+        if sp_m is not None:
+            model, source = sp_m, "spec.review_model"
+        elif runner_override is not None:
+            same = runner_override == config.runner
+            if _clean_optional_model(config.review_model) is not None and (
+                config.review_runner is None or config.review_runner == runner_override
+            ):
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif same and _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+        elif config.review_runner is not None:
+            same = config.review_runner == config.runner
+            if _clean_optional_model(config.review_model) is not None:
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif same and _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+        elif config.runner == RunnerKind.ORCA or (
+            execution_stage == "converge" and config.converge_runner == RunnerKind.ORCA
+        ):
+            if _clean_optional_model(config.review_model) is not None:
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+        elif execution_stage == "converge" and config.converge_runner is not None:
+            same = config.converge_runner == config.runner
+            if _clean_optional_model(config.review_model) is not None:
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif _clean_optional_model(config.converge_model) is not None:
+                model, source = (
+                    _clean_optional_model(config.converge_model),
+                    "config.converge_model",
+                )
+            elif same and _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+        elif execution_stage == "converge":
+            if _clean_optional_model(config.review_model) is not None:
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif _clean_optional_model(config.converge_model) is not None:
+                model, source = (
+                    _clean_optional_model(config.converge_model),
+                    "config.converge_model",
+                )
+            elif _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+        else:
+            if _clean_optional_model(config.review_model) is not None:
+                model, source = _clean_optional_model(config.review_model), "config.review_model"
+            elif _clean_optional_model(config.coding_model) is not None:
+                model, source = _clean_optional_model(config.coding_model), "config.coding_model"
+            else:
+                model, source = None, "runner_default"
+
+        if runner_override is not None:
+            same_eff = runner_override == config.runner
+            stage_e = (
+                config.review_effort
+                if (config.review_runner is None or config.review_runner == runner_override)
+                else None
+            ) or (config.coding_effort if same_eff else None)
+        elif config.review_runner is not None:
+            same_eff = config.review_runner == config.runner
+            stage_e = config.review_effort or (config.coding_effort if same_eff else None)
+        elif config.runner == RunnerKind.ORCA or (
+            execution_stage == "converge" and config.converge_runner == RunnerKind.ORCA
+        ):
+            stage_e = config.review_effort or config.coding_effort
+        elif execution_stage == "converge" and config.converge_runner is not None:
+            same_eff = config.converge_runner == config.runner
+            stage_e = (
+                config.review_effort
+                or config.converge_effort
+                or (config.coding_effort if same_eff else None)
+            )
+        elif execution_stage == "converge":
+            stage_e = config.review_effort or config.converge_effort or config.coding_effort
+        else:
+            stage_e = config.review_effort or config.coding_effort
+
+        return kind, model, (sp_e or stage_e), source
+
+    # stage == "skeptic_verifier"
+    rev_kind, rev_model, rev_effort, rev_source = resolve_stage_runner_config(
+        config,
+        "review",
+        spec=spec,
+        execution_stage=execution_stage,
+        runner_override=runner_override,
+    )
+    rp = config.review_policy
+    kind = rp.skeptic_verifier_runner or rev_kind
+    same_kind = kind == rev_kind
+    explicit_model = _clean_optional_model(rp.skeptic_verifier_model)
+    if explicit_model is not None:
+        model, source = explicit_model, "review_policy.skeptic_verifier_model"
+    elif same_kind and rev_model is not None:
+        model, source = rev_model, rev_source
+    else:
+        model, source = None, "runner_default"
+    effort = rp.skeptic_verifier_effort or (rev_effort if same_kind else None)
+    return kind, model, effort, source
+
+
+def resolve_effective_runner_identity(
+    config: ProjectConfig,
+    stage: RunnerStage,
+    *,
+    spec: SpecContract | None = None,
+    execution_stage: str = "dispatch",
+    runner_override: RunnerKind | None = None,
+) -> EffectiveRunnerIdentity:
+    """Resolve typed `EffectiveRunnerIdentity` for any execution stage."""
+    kind, model, _effort, source = resolve_stage_runner_config(
+        config,
+        stage,
+        spec=spec,
+        execution_stage=execution_stage,
+        runner_override=runner_override,
+    )
+    return EffectiveRunnerIdentity(
+        runner_kind=kind.value,
+        requested_model=model,
+        identity_certainty="known" if model is not None else "unknown",
+        source=source,
+    )
+
+
 def resolve_coding_model_effort(
     config: ProjectConfig, spec: SpecContract, *, stage: str
 ) -> tuple[str | None, ReasoningEffort | None]:
-    if stage == "converge":
-        same = config.converge_runner in (None, config.runner)
-        s_model = config.converge_model or (config.coding_model if same else None)
-        s_effort = config.converge_effort or (config.coding_effort if same else None)
-    else:
-        s_model, s_effort = config.coding_model, config.coding_effort
-    return (spec.coding_model or s_model, spec.coding_effort or s_effort)
+    _kind, model, effort, _source = resolve_stage_runner_config(
+        config,
+        "coding",
+        spec=spec,
+        execution_stage=stage,
+    )
+    return model, effort
 
 
 def resolve_review_model_effort(
     config: ProjectConfig, spec: SpecContract | None, *, stage: str
 ) -> tuple[str | None, ReasoningEffort | None]:
-    sp_m = spec.review_model if spec is not None else None
-    sp_e = spec.review_effort if spec is not None else None
-    if config.review_runner is not None:
-        same = config.review_runner == config.runner
-        s_m = config.review_model or (config.coding_model if same else None)
-        s_e = config.review_effort or (config.coding_effort if same else None)
-    elif config.runner == RunnerKind.ORCA or (
-        stage == "converge" and config.converge_runner == RunnerKind.ORCA
-    ):
-        s_m = config.review_model or config.coding_model
-        s_e = config.review_effort or config.coding_effort
-    elif stage == "converge" and config.converge_runner is not None:
-        same = config.converge_runner == config.runner
-        s_m = (
-            config.review_model or config.converge_model or (config.coding_model if same else None)
-        )
-        s_e = (
-            config.review_effort
-            or config.converge_effort
-            or (config.coding_effort if same else None)
-        )
-    elif stage == "converge":
-        s_m = config.review_model or config.converge_model or config.coding_model
-        s_e = config.review_effort or config.converge_effort or config.coding_effort
-    else:
-        s_m = config.review_model or config.coding_model
-        s_e = config.review_effort or config.coding_effort
-    return (sp_m or s_m, sp_e or s_e)
+    _kind, model, effort, _source = resolve_stage_runner_config(
+        config,
+        "review",
+        spec=spec,
+        execution_stage=stage,
+    )
+    return model, effort
 
 
 def resolve_review_profile(
     config: ProjectConfig, *, stage: str, spec: SpecContract | None = None
 ) -> str:
-    if config.review_runner is not None:
-        runner_kind = config.review_runner.value
-    elif config.runner == RunnerKind.ORCA:
-        from forgecruise.factory import _default_headless_review_kind
-
-        runner_kind = _default_headless_review_kind(config).value
-    elif stage == "converge" and config.converge_runner == RunnerKind.ORCA:
-        runner_kind = config.runner.value
-    elif stage == "converge" and config.converge_runner is not None:
-        runner_kind = config.converge_runner.value
-    else:
-        runner_kind = config.runner.value
-    eff_m, eff_e = resolve_review_model_effort(config, spec, stage=stage)
+    rev_kind, eff_m, eff_e, _source = resolve_stage_runner_config(
+        config,
+        "review",
+        spec=spec,
+        execution_stage=stage,
+    )
     pol = config.review_policy
     return (
-        f"{runner_kind}:{eff_m or 'default'}:{eff_e.value if eff_e else 'default'}:"
+        f"{rev_kind.value}:{eff_m or 'default'}:{eff_e.value if eff_e else 'default'}:"
         f"{pol.scope_policy.value}:{pol.skeptic_verifier_mode}"
     )
 

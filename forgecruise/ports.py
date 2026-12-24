@@ -10,6 +10,7 @@ from forgecruise.models import (
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
+    DiffManifestEntry,
     Lesson,
     MergeStrategy,
     PathBoundaryCheck,
@@ -80,11 +81,27 @@ class WorkspaceSandbox(Protocol):
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
 
+    def get_diff_manifest(
+        self,
+        worktree_path: Path,
+        from_sha: str,
+        to_sha: str | None = None,
+    ) -> list[DiffManifestEntry]:
+        """Return pinned hook-disabled `--no-renames -z` diff manifest entries."""
+
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest of HEAD, status, and working-tree diff."""
 
     def get_head_sha(self, worktree_path: Path) -> str:
         """Return current HEAD commit SHA inside `worktree_path`."""
+
+    def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+        """Return the Git tree object ID (`<ref>^{tree}`) inside `worktree_path`."""
+
+    def read_pinned_file_lines(
+        self, worktree_path: Path, ref: str, file_path: str
+    ) -> list[str] | None:
+        """Read pinned file lines at Git `ref:file_path`, returning `None` if absent."""
 
     def run_verify(
         self,

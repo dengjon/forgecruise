@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -248,8 +248,63 @@ class ReviewMode(StrEnum):
 
     FULL = "full"
     DELTA_VERIFY = "delta_verify"
+    LEDGER_AUDIT = "ledger_audit"
+    DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
     SKEPTIC_VERIFY = "skeptic_verify"
+    FINAL_BLOCKER_AUDIT = "final_blocker_audit"
+
+
+class FinalAuditStatus(StrEnum):
+    """Durable lifecycle state of a run-scoped one-time `FINAL_BLOCKER_AUDIT`."""
+
+    NOT_REQUIRED = "not_required"
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
+
+
+class RunReviewAuditState(BaseModel):
+    """Durable run-scoped review audit state persisted in SQLite (`v4`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    final_audit_status: FinalAuditStatus = Field(default=FinalAuditStatus.NOT_REQUIRED)
+    final_audit_head_sha: str | None = None
+    final_audit_base_sha: str | None = None
+    final_audit_policy_digest: str | None = None
+    had_tier1_truncation: bool = False
+    reviewed_tree_oids: dict[str, int] = Field(default_factory=dict)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    claim_revision: int = Field(default=0, ge=0)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    def matches_certificate(
+        self,
+        *,
+        head_sha: str | None,
+        base_sha: str | None,
+        policy_digest: str | None,
+    ) -> bool:
+        """Return True iff `COMPLETED` matches the exact `(head_sha, base_sha, policy_digest)`."""
+        return (
+            self.final_audit_status == FinalAuditStatus.COMPLETED
+            and bool(head_sha)
+            and self.final_audit_head_sha == head_sha
+            and self.final_audit_base_sha == base_sha
+            and self.final_audit_policy_digest == policy_digest
+        )
+
+
+class ReviewCompletionStatus(StrEnum):
+    """Explicit tri-state completion status for an independent review execution."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    FAILED = "failed"
 
 
 class ReviewScopePolicy(StrEnum):
@@ -694,6 +749,58 @@ class CommandExecutionResult(BaseModel):
         return "\n".join(parts)
 
 
+class CodeAnchor(BaseModel):
+    """Pinned code reference verified deterministically by the control plane."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    side: Literal["head", "prev"]
+    file_path: str = Field(min_length=1)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    quote: str = Field(min_length=1)
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_anchor_path(cls, value: str) -> str:
+        return validate_relative_repo_path(value)
+
+    @field_validator("quote")
+    @classmethod
+    def _validate_anchor_quote(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("CodeAnchor quote cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_line_order(self) -> CodeAnchor:
+        if self.end_line < self.start_line:
+            raise ValueError(
+                f"CodeAnchor end_line ({self.end_line}) must be >= start_line ({self.start_line})"
+            )
+        return self
+
+
+class LedgerResolutionVerdict(BaseModel):
+    """Structured closure verdict emitted by `LEDGER_AUDIT` for one frozen ledger finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str = Field(min_length=1)
+    status: Literal["resolved", "unresolved"]
+    rationale: str = Field(default="")
+    anchors: list[CodeAnchor] = Field(default_factory=list)
+    still_blocking_detail: str | None = None
+
+    @field_validator("finding_id")
+    @classmethod
+    def _strip_finding_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("finding_id cannot be empty")
+        return cleaned
+
+
 class ReviewFinding(BaseModel):
     """Structured finding emitted by the Independent Reviewer."""
 
@@ -712,6 +819,8 @@ class ReviewFinding(BaseModel):
     evidence_trace: str = Field(default="")
     spec_clause: str | None = None
     origin_finding_id: str | None = None
+    changed_anchor: CodeAnchor | None = None
+    impact_anchor: CodeAnchor | None = None
     original_severity: FindingSeverity | None = None
     disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
     disposition_reason: str = Field(default="")
@@ -882,6 +991,19 @@ class CodingResult(BaseModel):
     session_ref: str | None = None
 
 
+class DiffManifestEntry(BaseModel):
+    """Pinned hook-disabled Git diff inventory entry for a single changed path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    change_kind: str = Field(min_length=1)
+    old_mode: str = Field(default="000000")
+    new_mode: str = Field(default="000000")
+    byte_size: int = Field(default=0, ge=0)
+    is_binary: bool = Field(default=False)
+
+
 class DiffShard(BaseModel):
     """Deterministic size-bounded subset of a unified diff grouped by module affinity."""
 
@@ -892,6 +1014,42 @@ class DiffShard(BaseModel):
     files: list[str] = Field(default_factory=list)
     diff_text: str = Field(default="")
     byte_size: int = Field(default=0, ge=0)
+
+
+class EffectiveRunnerIdentity(BaseModel):
+    """Canonical resolved `(runner_kind, requested_model, identity_certainty, source)`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runner_kind: str = Field(min_length=1)
+    requested_model: str | None = None
+    identity_certainty: Literal["known", "unknown"] = "unknown"
+    source: str = Field(default="default", min_length=1)
+
+
+class SkepticExecutionSummary(BaseModel):
+    """Structured telemetry capturing whether Skeptic verification ran or was skipped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "off", "blocking_only", "all"]
+    invoked: bool = False
+    completed: bool = False
+    candidate_count: int = Field(default=0, ge=0)
+    confirmed_count: int = Field(default=0, ge=0)
+    refuted_count: int = Field(default=0, ge=0)
+    skip_reason: str | None = None
+    relation: (
+        Literal[
+            "same_model",
+            "heterogeneous_model",
+            "heterogeneous_runner",
+            "unknown_default",
+        ]
+        | None
+    ) = None
+    reviewer_identity: EffectiveRunnerIdentity | None = None
+    verifier_identity: EffectiveRunnerIdentity | None = None
 
 
 class FindingVerificationVerdict(BaseModel):
@@ -919,12 +1077,15 @@ class ReviewRequest(BaseModel):
     diff_text: str
     changed_files: list[str] = Field(default_factory=list)
     review_mode: ReviewMode = Field(default=ReviewMode.FULL)
+    stage: str | None = Field(default=None)
     prev_head_sha: str | None = None
     delta_diff_text: str = Field(default="")
     delta_changed_files: list[str] = Field(default_factory=list)
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
+    max_inline_diff_bytes: int | None = Field(default=None, ge=1)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
@@ -938,13 +1099,26 @@ class ReviewResult(BaseModel):
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
+    ledger_resolutions: list[LedgerResolutionVerdict] = Field(default_factory=list)
+    completion_status: ReviewCompletionStatus = Field(default=ReviewCompletionStatus.COMPLETE)
+    incomplete_reason: str | None = None
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
+    wall_duration_ms: int | None = Field(default=None, ge=0)
+    diff_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    tier1_coverage_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    truncated_bytes: int = Field(default=0, ge=0)
+    tier1_truncated_bytes: int = Field(default=0, ge=0)
+    truncated_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
 
     @property
     def passed(self) -> bool:
-        """Return True when zero active Blocker and zero active Major findings exist."""
+        """Return True iff completion_status is COMPLETE and zero active blockers exist."""
+        if self.completion_status != ReviewCompletionStatus.COMPLETE:
+            return False
         return not any(
             finding.disposition == FindingDisposition.ACTIVE and finding.severity.blocks_merge
             for finding in self.findings
@@ -979,6 +1153,11 @@ class TelemetryReport(BaseModel):
     human_intervention_rate: float = 0.0
     findings_refuted_count: int = 0
     false_positive_filter_rate: float = 0.0
+    skeptic_invoked_findings: int = Field(default_factory=lambda: 0)
+    skeptic_confirmed: int = Field(default_factory=lambda: 0)
+    skeptic_refuted: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_same_model: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_unknown_model: int = Field(default_factory=lambda: 0)
     coding_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     review_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     autofix_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)

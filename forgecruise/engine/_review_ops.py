@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,13 +22,18 @@ from forgecruise.engine._helpers import _excerpt
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
+    FinalAuditStatus,
     FindingDisposition,
     HandoffStage,
     PullRequestInfo,
+    ReviewCompletionStatus,
     ReviewFinding,
+    ReviewMode,
     ReviewResult,
+    ReviewScopePolicy,
     RunPhase,
     RunRecord,
+    RunReviewAuditState,
     SpecContract,
     StepKind,
     StepStatus,
@@ -38,8 +45,13 @@ from forgecruise.review import (
     annotate_finding_deltas,
     build_issue_ledger,
     enforce_evidence_requirement,
+    merge_and_dedupe_shard_findings,
+    normalize_finding_fingerprint,
 )
+from forgecruise.store import FinalAuditClaimOutcome
 from forgecruise.workspace import resolve_subprocess_stop_event
+
+_MAX_COVERAGE_EVENT_FILES = 20
 
 
 def _emit_council_completed_event(
@@ -113,6 +125,79 @@ def _emit_council_completed_event(
     )
 
 
+def _resolve_coverage_event_mode(
+    result: ReviewResult,
+    *,
+    round_num: int,
+    prev_head_sha: str | None,
+    review_mode: ReviewMode | None,
+    scope_policy: ReviewScopePolicy,
+) -> str:
+    if review_mode is not None:
+        return review_mode.value
+    if (
+        round_num >= 1
+        and prev_head_sha is not None
+        and scope_policy == ReviewScopePolicy.FROZEN_DELTA
+    ):
+        return ReviewMode.DELTA_ATTACK.value
+    if "[Shard " in result.output_log:
+        return ReviewMode.SHARD.value
+    return ReviewMode.FULL.value
+
+
+def _format_tier1_warning_note(result: ReviewResult, *, round_num: int, review_label: str) -> str:
+    t1_pct = (
+        f"{result.tier1_coverage_ratio * 100.0:.1f}%"
+        if result.tier1_coverage_ratio is not None
+        else "N/A"
+    )
+    all_pct = (
+        f"{result.diff_coverage_ratio * 100.0:.1f}%"
+        if result.diff_coverage_ratio is not None
+        else "N/A"
+    )
+    return redact_text(
+        f"[Round {round_num} {review_label}] WARNING: Review diff coverage truncated "
+        f"(Tier-1 coverage {t1_pct}, overall {all_pct}; {result.tier1_truncated_bytes} Tier-1 B / "
+        f"{result.truncated_bytes} total B uncovered across {len(result.truncated_files)} file(s))."
+    )
+
+
+class CoverageWarningTracker:
+    """Tracks deferred Tier-1 coverage warnings and posts each once on the first eligible PR."""
+
+    def __init__(
+        self, runtime: EngineRuntime, spec_id: str, run_id: str, post_review_comments: bool
+    ) -> None:
+        self.runtime = runtime
+        self.spec_id = spec_id
+        self.run_id = run_id
+        self.post_review_comments = post_review_comments
+        self.pending: list[str] = []
+        self.posted: set[str] = set()
+
+    def record(self, note: str, *, posted_now: bool) -> None:
+        if posted_now:
+            self.posted.add(note)
+        elif note not in self.posted and note not in self.pending:
+            self.pending.append(note)
+
+    def flush(self, pr_info: PullRequestInfo | None) -> None:
+        if not (self.post_review_comments and pr_info is not None and self.pending):
+            return
+        for warning_body in list(self.pending):
+            if warning_body not in self.posted:
+                self.runtime.safe_post_comment(
+                    pr_number=pr_info.number,
+                    body=warning_body,
+                    spec_id=self.spec_id,
+                    run_id=self.run_id,
+                )
+                self.posted.add(warning_body)
+        self.pending.clear()
+
+
 def run_convergent_review(
     runtime: EngineRuntime,
     *,
@@ -129,6 +214,9 @@ def run_convergent_review(
     prior_findings: list[ReviewFinding] | None = None,
     runner: AgentRunner | None = None,
     policy: Any | None = None,
+    review_mode: ReviewMode | None = None,
+    omitted_tier1_files: Sequence[str] | None = None,
+    omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
     stop_event: threading.Event | None = None,
     council_plan: CouncilExecutionPlan | None = None,
     on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
@@ -137,16 +225,20 @@ def run_convergent_review(
     eff_model, eff_effort = runtime.resolve_review_model_effort(spec, stage=stage)
     review_spec = spec.model_copy(update={"review_model": eff_model, "review_effort": eff_effort})
     orchestrator = runtime.get_review_orchestrator(runner)
-    eff_plan = (
-        council_plan
-        if council_plan is not None
-        else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
-    )
-    council_runner_resolver = (
-        runtime.build_council_runner_resolver(eff_plan, primary_runner=orchestrator.runner)
-        if eff_plan.is_active and eff_plan.effective_mode == "blocking"
-        else None
-    )
+    if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
+        eff_plan: CouncilExecutionPlan | None = None
+        council_runner_resolver = None
+    else:
+        eff_plan = (
+            council_plan
+            if council_plan is not None
+            else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
+        )
+        council_runner_resolver = (
+            runtime.build_council_runner_resolver(eff_plan, primary_runner=orchestrator.runner)
+            if eff_plan.is_active and eff_plan.effective_mode == "blocking"
+            else None
+        )
 
     def _handle_council_completed(council_res: CouncilExecutionResult) -> None:
         _emit_council_completed_event(
@@ -170,16 +262,83 @@ def run_convergent_review(
         round_num=round_num,
         diff_text=diff_text,
         changed_files=changed_files,
+        stage=stage,
         prev_head_sha=prev_head_sha,
         prior_findings=prior_findings,
         policy=policy,
+        review_mode=review_mode,
+        omitted_tier1_files=omitted_tier1_files,
+        omitted_tier1_intervals=omitted_tier1_intervals,
         stop_event=stop_event,
-        stage=stage,
         council_plan=eff_plan,
         council_runner_resolver=council_runner_resolver,
         on_council_completed=_handle_council_completed,
     )
-    if result.verdicts or any(
+    skeptic_summary = result.skeptic_summary
+    if skeptic_summary is not None and skeptic_summary.invoked:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_verified",
+            (
+                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                f"{skeptic_summary.confirmed_count} confirmed, "
+                f"{skeptic_summary.refuted_count} refuted "
+                f"(candidates={skeptic_summary.candidate_count}, "
+                f"completed={skeptic_summary.completed})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "invoked": True,
+                "completed": skeptic_summary.completed,
+                "candidates": skeptic_summary.candidate_count,
+                "confirmed": skeptic_summary.confirmed_count,
+                "refuted": skeptic_summary.refuted_count,
+                "verdicts_total": len(result.verdicts),
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif (
+        skeptic_summary is not None
+        and not skeptic_summary.invoked
+        and skeptic_summary.candidate_count > 0
+        and skeptic_summary.skip_reason is not None
+    ):
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_skipped",
+            (
+                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
+                f"(reason={skeptic_summary.skip_reason}, "
+                f"candidates={skeptic_summary.candidate_count})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "skip_reason": skeptic_summary.skip_reason,
+                "candidates": skeptic_summary.candidate_count,
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif result.verdicts or any(
         f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in result.findings
     ):
         f_ids = {f.id for f in result.findings}
@@ -198,12 +357,190 @@ def run_convergent_review(
             run_id=run_id,
             payload={
                 "round": round_num,
+                "invoked": True,
+                "completed": True,
+                "candidates": max(len(result.verdicts), confirmed + refuted),
                 "confirmed": confirmed,
                 "refuted": refuted,
                 "verdicts_total": len(result.verdicts),
             },
         )
+    if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
+        effective_policy = policy or runtime.config.review_policy
+        effective_mode = _resolve_coverage_event_mode(
+            result,
+            round_num=round_num,
+            prev_head_sha=prev_head_sha,
+            review_mode=review_mode,
+            scope_policy=effective_policy.scope_policy,
+        )
+        bounded_files = [
+            redact_text(path) for path in result.truncated_files[:_MAX_COVERAGE_EVENT_FILES]
+        ]
+        omitted_files_count = max(0, len(result.truncated_files) - len(bounded_files))
+        t1_pct = (
+            f"{result.tier1_coverage_ratio * 100.0:.1f}%"
+            if result.tier1_coverage_ratio is not None
+            else "N/A"
+        )
+        all_pct = (
+            f"{result.diff_coverage_ratio * 100.0:.1f}%"
+            if result.diff_coverage_ratio is not None
+            else "N/A"
+        )
+        runtime.store.append_event(
+            "review.coverage_truncated",
+            redact_text(
+                f"Review diff coverage truncated in round {round_num} ({stage}/{effective_mode}) "
+                f"for {spec.id}: Tier-1 {t1_pct} ({result.tier1_truncated_bytes} B uncovered), "
+                f"overall {all_pct} ({result.truncated_bytes} B across "
+                f"{len(result.truncated_files)} file(s))."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "run_id": run_id,
+                "stage": stage,
+                "round": round_num,
+                "mode": effective_mode,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "prev_head_sha": prev_head_sha,
+                "diff_coverage_ratio": result.diff_coverage_ratio,
+                "tier1_coverage_ratio": result.tier1_coverage_ratio,
+                "truncated_bytes": result.truncated_bytes,
+                "tier1_truncated_bytes": result.tier1_truncated_bytes,
+                "truncated_files_count": len(result.truncated_files),
+                "truncated_files": bounded_files,
+                "truncated_files_omitted": omitted_files_count,
+                "wall_duration_ms": result.wall_duration_ms,
+                "fail_closed": result.completion_status != ReviewCompletionStatus.COMPLETE,
+            },
+        )
     return result
+
+
+def compute_final_audit_policy_digest(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    stage: str,
+) -> str:
+    """Return deterministic SHA-256 digest over policy and profile knobs for final audit."""
+    rp = runtime.config.review_policy
+    payload = {
+        "review_profile": runtime.resolve_review_profile(stage=stage, spec=spec),
+        "promotion_final_audit": rp.promotion_final_audit,
+        "final_audit_on_truncation": rp.final_audit_on_truncation,
+        "final_audit_max_subcalls": rp.final_audit_max_subcalls,
+        "max_inline_diff_bytes": rp.max_inline_diff_bytes,
+        "fail_closed_on_tier1_truncation": rp.fail_closed_on_tier1_truncation,
+        "require_evidence_trace": rp.require_evidence_trace,
+        "is_promotion": spec.is_promotion,
+        "integration_review": spec.integration_review,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def is_final_audit_eligible(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    audit_state: RunReviewAuditState,
+) -> bool:
+    """Return True when one-time `FINAL_BLOCKER_AUDIT` is triggered for `(spec, audit_state)`."""
+    if spec.is_promotion and not spec.integration_review:
+        return False
+    rp = runtime.config.review_policy
+    return (spec.is_promotion and rp.promotion_final_audit) or (
+        audit_state.had_tier1_truncation and rp.final_audit_on_truncation
+    )
+
+
+def can_skip_initial_local_checks(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run_id: str,
+    head_sha: str,
+    base_sha: str,
+    stage: str,
+    skip_review: bool,
+) -> bool:
+    """Return True only when durable audit state permits skipping initial local review/verify."""
+    if skip_review:
+        return True
+    audit_state = runtime.store.get_review_audit_state(run_id)
+    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+        return False
+    policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
+    if audit_state.final_audit_status == FinalAuditStatus.COMPLETED:
+        return audit_state.matches_certificate(
+            head_sha=head_sha,
+            base_sha=base_sha,
+            policy_digest=policy_digest,
+        )
+    return not is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state)
+
+
+def evaluate_pre_round_audit_guard(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    head_sha: str,
+    base_sha: str,
+    cfg: Any,
+    skip_local: bool,
+) -> tuple[RunRecord | None, bool]:
+    """Fail closed on ambiguous/incomplete audit claims and block stale-head check skipping."""
+    if cfg.skip_review:
+        return None, skip_local
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if audit_state.final_audit_status == FinalAuditStatus.RUNNING:
+        msg = (
+            "Ambiguous final blocker audit state: claim is already RUNNING for this run "
+            "(likely interrupted mid-dispatch); refusing to re-dispatch or auto-pass."
+        )
+        return runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage), False
+    if audit_state.final_audit_status == FinalAuditStatus.INCOMPLETE:
+        msg = "Final blocker audit previously ended INCOMPLETE for this run; refusing to auto-pass."
+        return runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage), False
+
+    if skip_local and not can_skip_initial_local_checks(
+        runtime,
+        spec=spec,
+        run_id=run.id,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        stage=cfg.stage,
+        skip_review=cfg.skip_review,
+    ):
+        return None, False
+    return None, skip_local
+
+
+def guard_final_audit_before_land(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    pr_number: int,
+    handoff_stage: HandoffStage,
+) -> RunRecord | None:
+    """Fail closed before landing if a run's final blocker audit is RUNNING or INCOMPLETE."""
+    if spec.is_promotion and not spec.integration_review:
+        return None
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+        return runtime.pause_cb(
+            spec,
+            run,
+            f"Cannot land PR #{pr_number}: final blocker audit state is "
+            f"{audit_state.final_audit_status.value}.",
+            handoff_stage=handoff_stage,
+        )
+    return None
 
 
 def persist_annotated_findings(
@@ -214,21 +551,42 @@ def persist_annotated_findings(
     *,
     stage: str = "converge",
 ) -> list[ReviewFinding]:
-    """Assign collision-free IDs, compute cross-round `FindingDelta`s, and persist all rounds."""
-    prefix = f"{run_id}-{stage}-r{round_num}"
-    scoped = [
-        f.model_copy(update={"id": f"{prefix}-f{idx}", "round_num": round_num})
-        for idx, f in enumerate(raw_findings, start=1)
-    ]
+    """Atomically replace stage/round findings and upsert cross-round `FindingDelta`s."""
+    id_prefix = f"{run_id}-{stage}-r{round_num}-"
+    already_scoped = (
+        bool(raw_findings)
+        and all(f.id.startswith(id_prefix) for f in raw_findings)
+        and len({f.id for f in raw_findings}) == len(raw_findings)
+    )
+    if already_scoped:
+        scoped = [f.model_copy(update={"round_num": round_num}) for f in raw_findings]
+    else:
+        scoped = [
+            f.model_copy(update={"id": f"{id_prefix}f{idx}", "round_num": round_num})
+            for idx, f in enumerate(raw_findings, start=1)
+        ]
     by_round: dict[int, list[ReviewFinding]] = {}
     for item in runtime.store.list_findings(run_id):
-        if item.round_num != round_num or not item.id.startswith(f"{prefix}-"):
+        if item.round_num != round_num or not item.id.startswith(id_prefix):
             by_round.setdefault(item.round_num, []).append(item)
     by_round.setdefault(round_num, []).extend(scoped)
     annotated = annotate_finding_deltas(by_round)
-    runtime.store.add_findings([f for items in annotated.values() for f in items])
     scoped_ids = {f.id for f in scoped}
-    return [f for f in annotated.get(round_num, scoped) if f.id in scoped_ids]
+    current_annotated = [f for f in annotated.get(round_num, []) if f.id in scoped_ids]
+    prior_annotated = [
+        f
+        for r, items in annotated.items()
+        for f in items
+        if not (r == round_num and f.id in scoped_ids)
+    ]
+    runtime.store.replace_round_findings(
+        run_id,
+        round_num,
+        id_prefix,
+        current_annotated,
+        updated_prior_findings=prior_annotated,
+    )
+    return current_annotated
 
 
 def execute_review_step(
@@ -253,8 +611,19 @@ def execute_review_step(
     handoff_stage: HandoffStage,
     stop_event: threading.Event | None = None,
     council_plan: CouncilExecutionPlan | None = None,
-) -> tuple[str, RunRecord, list[ReviewFinding]]:
-    """Run one 0-Lessons review round, annotate deltas, and return `(status, run, blocking)`."""
+    coverage_warnings: CoverageWarningTracker | None = None,
+) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
+    """Run 0-Lessons review + optional one-time `FINAL_BLOCKER_AUDIT`, then persist atomically."""
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+        msg = (
+            "Ambiguous final blocker audit state: claim is already RUNNING for this run "
+            "(likely interrupted mid-dispatch); refusing to re-dispatch or auto-pass."
+            if audit_state.final_audit_status == FinalAuditStatus.RUNNING
+            else "Final blocker audit previously ended INCOMPLETE for this run; "
+            "refusing to auto-pass."
+        )
+        return "paused", runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage), [], False
     run = runtime.set_run_phase(run, RunPhase.IN_REVIEW)
     runtime.safe_report_worktree_status(
         worktree_path, status="in_review", comment=f"{review_label} round {round_num}."
@@ -313,11 +682,221 @@ def execute_review_step(
             handoff_stage=handoff_stage,
             error_excerpt=safe_err,
         )
-        return "paused", paused, []
+        return "paused", paused, [], False
+
+    if rev_res.tier1_truncated_bytes > 0:
+        runtime.store.record_tier1_truncation(
+            run.id,
+            truncated_files=rev_res.truncated_files,
+            omitted_intervals=rev_res.omitted_tier1_intervals,
+        )
+        if coverage_warnings is not None:
+            warning_note = _format_tier1_warning_note(
+                rev_res, round_num=round_num, review_label=review_label
+            )
+            coverage_warnings.record(
+                warning_note, posted_now=bool(post_review_comments and current_pr is not None)
+            )
+
+    combined_findings = list(rev_res.findings)
+    combined_duration_ms = rev_res.duration_ms
+    combined_summary = rev_res.summary
+    combined_output_log = rev_res.output_log
+    combined_completion_status = rev_res.completion_status
+    combined_incomplete_reason = rev_res.incomplete_reason
+
+    regular_clean = (
+        rev_res.completion_status == ReviewCompletionStatus.COMPLETE
+        and len(build_issue_ledger(rev_res.findings)) == 0
+    )
+    audit_state = runtime.store.get_review_audit_state(run.id)
+    if regular_clean and is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state):
+        policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
+        claim = runtime.store.claim_final_audit(
+            run.id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            policy_digest=policy_digest,
+        )
+        if claim.outcome in {
+            FinalAuditClaimOutcome.AMBIGUOUS_RUNNING,
+            FinalAuditClaimOutcome.PRIOR_INCOMPLETE,
+        }:
+            diag = (
+                "Final blocker audit claim is already RUNNING (ambiguous prior interruption); "
+                "refusing to re-dispatch or auto-pass."
+                if claim.outcome == FinalAuditClaimOutcome.AMBIGUOUS_RUNNING
+                else "Prior final blocker audit ended INCOMPLETE; refusing to auto-pass."
+            )
+            persist_annotated_findings(runtime, run.id, round_num, combined_findings, stage=stage)
+            runtime.finish_step(
+                rev_step,
+                StepStatus.FAILED,
+                diag,
+                duration_ms=combined_duration_ms,
+                output_excerpt=_excerpt(combined_output_log or diag),
+                lessons_injected=[],
+            )
+            run = runtime.store.update_run(
+                run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
+            )
+            paused = runtime.pause_cb(
+                spec, run, diag, handoff_stage=handoff_stage, error_excerpt=_excerpt(diag)
+            )
+            return "paused", paused, [], False
+
+        if claim.claimed:
+            runtime.store.append_event(
+                "review.final_audit_started",
+                f"Starting one-time FINAL_BLOCKER_AUDIT for {spec.id} (round {round_num}).",
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "round": round_num,
+                    "stage": stage,
+                    "head_sha": head_sha,
+                    "base_sha": base_sha,
+                    "revision": claim.revision,
+                },
+            )
+            try:
+                audit_res = run_convergent_review(
+                    runtime,
+                    run_id=run.id,
+                    spec=eval_spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text=last_diff,
+                    changed_files=changed_files,
+                    stage=stage,
+                    prev_head_sha=None,
+                    prior_findings=[],
+                    runner=review_runner,
+                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
+                    omitted_tier1_files=claim.state.omitted_tier1_files,
+                    omitted_tier1_intervals=claim.state.omitted_tier1_intervals,
+                    stop_event=stop_event,
+                )
+            except Exception as exc:
+                runtime.store.complete_final_audit(
+                    run.id,
+                    status=FinalAuditStatus.INCOMPLETE,
+                    expected_revision=claim.revision,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    policy_digest=policy_digest,
+                )
+                diag = f"Final blocker audit failed: {exc}"
+                persist_annotated_findings(
+                    runtime, run.id, round_num, combined_findings, stage=stage
+                )
+                runtime.finish_step(
+                    rev_step,
+                    StepStatus.FAILED,
+                    diag,
+                    duration_ms=combined_duration_ms,
+                    output_excerpt=_excerpt(str(exc)),
+                    lessons_injected=[],
+                )
+                run = runtime.store.update_run(
+                    run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
+                )
+                paused = runtime.pause_cb(
+                    spec, run, diag, handoff_stage=handoff_stage, error_excerpt=str(exc)
+                )
+                return "paused", paused, [], False
+
+            audit_complete = audit_res.completion_status == ReviewCompletionStatus.COMPLETE
+            target_status = (
+                FinalAuditStatus.COMPLETED if audit_complete else FinalAuditStatus.INCOMPLETE
+            )
+            completed_state = runtime.store.complete_final_audit(
+                run.id,
+                status=target_status,
+                expected_revision=claim.revision,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                policy_digest=policy_digest,
+            )
+            combined_duration_ms += audit_res.duration_ms
+            if audit_res.output_log.strip():
+                audit_log = f"[FINAL_BLOCKER_AUDIT] {audit_res.output_log.strip()}"
+                combined_output_log = (
+                    f"{combined_output_log.strip()}\n\n{audit_log}"
+                    if combined_output_log.strip()
+                    else audit_log
+                )
+            if audit_res.tier1_truncated_bytes > 0 and coverage_warnings is not None:
+                audit_warn = _format_tier1_warning_note(
+                    audit_res, round_num=round_num, review_label=f"{review_label} / Final Audit"
+                )
+                coverage_warnings.record(
+                    audit_warn, posted_now=bool(post_review_comments and current_pr is not None)
+                )
+
+            if completed_state is None:
+                combined_completion_status = ReviewCompletionStatus.INCOMPLETE
+                combined_incomplete_reason = (
+                    "Final blocker audit completion rejected due to claim revision mismatch."
+                )
+                combined_summary = combined_incomplete_reason
+            else:
+                if combined_findings and audit_res.findings:
+                    combined_findings = merge_and_dedupe_shard_findings(
+                        [rev_res, audit_res],
+                        run_id=run.id,
+                        round_num=round_num,
+                    ).findings
+                elif audit_res.findings:
+                    combined_findings = list(audit_res.findings)
+
+                if not audit_complete:
+                    combined_completion_status = audit_res.completion_status
+                    combined_incomplete_reason = (
+                        audit_res.incomplete_reason
+                        or audit_res.summary
+                        or f"Final blocker audit returned {audit_res.completion_status.value}."
+                    )
+                    combined_summary = combined_incomplete_reason
+                else:
+                    audit_blockers = build_issue_ledger(combined_findings)
+                    if audit_blockers:
+                        combined_summary = (
+                            f"Final blocker audit reported {len(audit_blockers)} "
+                            f"blocking finding(s): {audit_res.summary}"
+                        )
+                    elif audit_res.tier1_truncated_bytes > 0:
+                        combined_summary = (
+                            f"{rev_res.summary} [Final blocker audit passed with coverage "
+                            f"warning: {audit_res.summary}]"
+                        )
+                    else:
+                        combined_summary = f"{rev_res.summary} [Final blocker audit passed.]"
+
+            runtime.store.append_event(
+                "review.final_audit_completed",
+                combined_summary,
+                spec_id=spec.id,
+                run_id=run.id,
+                payload={
+                    "round": round_num,
+                    "stage": stage,
+                    "status": target_status.value,
+                    "head_sha": head_sha,
+                    "base_sha": base_sha,
+                    "blocking_findings": len(build_issue_ledger(combined_findings)),
+                },
+            )
 
     persisted = persist_annotated_findings(
-        runtime, run.id, round_num, rev_res.findings, stage=stage
+        runtime, run.id, round_num, combined_findings, stage=stage
     )
+    blocking = build_issue_ledger(persisted)
+    is_complete = combined_completion_status == ReviewCompletionStatus.COMPLETE
+    review_passed = is_complete and len(blocking) == 0
+
     if post_review_comments and current_pr is not None:
         if council_results:
             comment_body = format_engine_council_comment(
@@ -325,9 +904,13 @@ def execute_review_step(
                 head_sha=head_sha,
                 round_num=round_num,
                 findings=persisted,
+                verdict=compute_engine_council_verdict(
+                    complete=is_complete,
+                    findings=persisted,
+                ),
             )
         else:
-            comment_body = f"[Round {round_num} {review_label}] {rev_res.summary}"
+            comment_body = f"[Round {round_num} {review_label}] {combined_summary}"
         runtime.safe_post_comment(
             pr_number=current_pr.number,
             body=comment_body,
@@ -336,17 +919,92 @@ def execute_review_step(
         )
     runtime.finish_step(
         rev_step,
-        StepStatus.PASSED if rev_res.passed else StepStatus.FAILED,
-        rev_res.summary,
-        duration_ms=rev_res.duration_ms,
-        output_excerpt=_excerpt(rev_res.output_log),
+        StepStatus.PASSED if review_passed else StepStatus.FAILED,
+        combined_summary,
+        duration_ms=combined_duration_ms,
+        output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
     )
     run = runtime.store.update_run(
-        run.model_copy(update={"review_ms": run.review_ms + rev_res.duration_ms})
+        run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
     )
-    blocking = build_issue_ledger(persisted)
-    return ("passed" if rev_res.passed else "failed"), run, blocking
+    if not is_complete:
+        diagnostic = (
+            combined_incomplete_reason
+            or combined_summary
+            or f"Independent review returned {combined_completion_status.value}."
+        )
+        paused = runtime.pause_cb(
+            spec,
+            run,
+            diagnostic,
+            handoff_stage=handoff_stage,
+            error_excerpt=_excerpt(combined_output_log or diagnostic),
+        )
+        return "paused", paused, blocking, False
+
+    prior_ledger_ids = {f.id for f in frozen_ledger} | {
+        f.origin_finding_id for f in frozen_ledger if f.origin_finding_id
+    }
+    prior_ledger_fps = {normalize_finding_fingerprint(f) for f in frozen_ledger}
+    still_open_from_ledger = any(
+        (f.origin_finding_id in prior_ledger_ids)
+        or (normalize_finding_fingerprint(f) in prior_ledger_fps)
+        for f in blocking
+    )
+    prior_ledger_closed = bool(
+        round_num >= 1
+        and frozen_ledger
+        and rev_res.ledger_resolutions
+        and not still_open_from_ledger
+    )
+    return ("passed" if review_passed else "failed"), run, blocking, prior_ledger_closed
+
+
+def execute_review_step_for_cfg(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    eval_spec: SpecContract,
+    run: RunRecord,
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    last_diff: str,
+    changed_files: list[str],
+    round_num: int,
+    cfg: Any,
+    prev_head_sha: str | None,
+    frozen_ledger: list[ReviewFinding],
+    current_pr: PullRequestInfo | None,
+    stop_event: threading.Event | None = None,
+    council_plan: CouncilExecutionPlan | None = None,
+    coverage_warnings: CoverageWarningTracker | None = None,
+) -> tuple[str, RunRecord, list[ReviewFinding], bool]:
+    """Convenience adapter calling `execute_review_step` with fields from `ConvergenceConfig`."""
+    return execute_review_step(
+        runtime,
+        spec=spec,
+        eval_spec=eval_spec,
+        run=run,
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        last_diff=last_diff,
+        changed_files=changed_files,
+        round_num=round_num,
+        stage=cfg.stage,
+        review_label=cfg.review_label,
+        review_runner=cfg.review_runner,
+        prev_head_sha=prev_head_sha,
+        frozen_ledger=frozen_ledger,
+        current_pr=current_pr,
+        post_review_comments=cfg.post_review_comments,
+        handoff_stage=cfg.handoff_stage,
+        stop_event=stop_event,
+        council_plan=council_plan,
+        coverage_warnings=coverage_warnings,
+    )
 
 
 def execute_advisory_council(

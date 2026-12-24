@@ -389,7 +389,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert env_after_a.state == HandoffState.READY_FOR_CONVERGE
         assert env_after_a.pr_number == 1
         assert env_after_a.coding_ms == 240  # 120 initial + 120 autofix
-        assert env_after_a.local_review_ms == 70  # 35 * 2 rounds
+        assert env_after_a.local_review_ms == 105  # 35 * (FULL + LEDGER_AUDIT + DELTA_ATTACK)
         assert env_after_a.lessons_used == ["LES-001"]
 
         # Re-ticking Host A does NOT re-dispatch the already handed-off Spec
@@ -437,10 +437,11 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert conv_run.coding_ms == 240
         assert conv_run.lessons_used == ["LES-001"]
         assert conv_run.autofix_ms == 90
-        # Decoupled converge_review_runner ran 2 rounds (FULL -> DELTA_VERIFY) with 0 lessons
+        # Decoupled converge_review_runner ran 2 rounds (FULL -> LEDGER_AUDIT + DELTA_ATTACK)
         assert [c.review_mode for c in converge_review_runner.review_calls] == [
             ReviewMode.FULL,
-            ReviewMode.DELTA_VERIFY,
+            ReviewMode.LEDGER_AUDIT,
+            ReviewMode.DELTA_ATTACK,
         ]
         assert len(converge_fix_runner.coding_calls) == 1
         assert any(s == "needs_human" and attn for _, s, _, attn in sandbox_b.status_reports)
@@ -1316,6 +1317,150 @@ def test_retry_spec_aborts_completed_dispatch_and_unblocks_redispatch(
         assert len(runs_a3) == 1
         assert runs_a3[0].id != runs_a2[0].id
         assert runs_a3[0].stage == RunStage.DISPATCH
+
+
+def test_hybrid_dispatch_round1_delta_attack_catches_regression_and_converges_round2(
+    tmp_path: Path,
+) -> None:
+    """Hybrid dispatch catches Round-1 regression [A] -> [B] -> [] with zero review lessons."""
+    from forgecruise.models import CodeAnchor, LedgerResolutionVerdict, StepKind
+
+    env = _init_hybrid_two_host_env(
+        tmp_path,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        dispatch_verify_cmd="python3 -c \"print('dispatch ok')\"",
+        converge_verify_cmd="pytest -q",
+        max_dispatch_autofix_rounds=2,
+    )
+    cfg_a = load_config(env["host_a_specs"]).model_copy(
+        update={"worker_role": WorkerRole.DISPATCH, "host_id": "laptop-a"}
+    )
+    spec_store_a = FilesystemSpecStore(
+        specs_root_path(env["host_a_specs"], cfg_a), repo_root=env["host_a_specs"]
+    )
+    spec = spec_store_a.create_spec(
+        kind=SpecKind.FIX,
+        slug="hybrid-delta-attack",
+        title="Catch Round-1 regression in hybrid dispatch and converge in Round 2",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_a.mark_ready(spec.id)
+    _git(env["host_a_specs"], "add", "specs/")
+    _git(env["host_a_specs"], "commit", "-m", f"feat(specs): add {spec.id}")
+    _git(env["host_a_specs"], "push", "origin", "main")
+
+    active_lesson = Lesson(
+        id="LES-001",
+        title="Use CAS ref updates",
+        status=LessonStatus.ACTIVE,
+        cue="Updating refs",
+        guidance="Always pass expected old SHA.",
+    )
+    runner_a = MockRunner(
+        {
+            spec.id: MockScenario(
+                initial_files={"app/hybrid_fix.py": "def run() -> str:\n    return 'bug_a'\n"},
+                autofix_files_by_round={
+                    1: {"app/hybrid_fix.py": "def run() -> str:\n    return 'bug_b'\n"},
+                    2: {"app/hybrid_fix.py": "def run() -> str:\n    return 'clean'\n"},
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            file_path="app/hybrid_fix.py",
+                            line=2,
+                            title="Defect A",
+                            detail="Initial defect A.",
+                        )
+                    ]
+                },
+                ledger_resolutions_by_round={
+                    1: [
+                        LedgerResolutionVerdict(
+                            finding_id="run-001-dispatch-r0-f1",
+                            status="resolved",
+                            rationale="Replaced bug_a.",
+                            anchors=[
+                                CodeAnchor(
+                                    side="head",
+                                    file_path="app/hybrid_fix.py",
+                                    start_line=2,
+                                    end_line=2,
+                                    quote="return 'bug_b'",
+                                )
+                            ],
+                        )
+                    ],
+                    2: [
+                        LedgerResolutionVerdict(
+                            finding_id="run-001-dispatch-r1-f1",
+                            status="resolved",
+                            rationale="Replaced bug_b with clean.",
+                            anchors=[
+                                CodeAnchor(
+                                    side="head",
+                                    file_path="app/hybrid_fix.py",
+                                    start_line=2,
+                                    end_line=2,
+                                    quote="return 'clean'",
+                                )
+                            ],
+                        )
+                    ],
+                },
+                delta_attack_findings_by_round={
+                    1: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            file_path="app/hybrid_fix.py",
+                            line=2,
+                            title="Regression B",
+                            detail="Round-1 repair introduced Regression B.",
+                            evidence_trace="app/hybrid_fix.py:2 -> run() -> returns bug_b",
+                        )
+                    ],
+                    2: [],
+                },
+            )
+        }
+    )
+
+    with (
+        RuntimeStore(env["shared_pr_db"]) as shared_pr_store,
+        RuntimeStore(runtime_db_path(env["host_a_specs"])) as store_a,
+    ):
+        engine_a = WorkflowEngine(
+            repo_root=env["host_a_target"],
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(env["host_a_target"], protected_paths=cfg_a.protected_paths),
+            runner=runner_a,
+            host=LocalGitAdapter(env["host_a_target"], shared_pr_store),
+            lesson_provider=lambda _s: [active_lesson],
+            handoff_channel=GitStateChannel(env["host_a_specs"], single_repo=True),
+            control_plane_syncer=ControlPlaneSyncer(
+                env["host_a_specs"], specs_root=specs_root_path(env["host_a_specs"], cfg_a)
+            ),
+        )
+        runs = engine_a.tick(worker_role=WorkerRole.DISPATCH)
+        assert len(runs) == 1
+        assert runs[0].phase == RunPhase.HANDED_OFF
+        assert runs[0].autofix_round == 2
+        assert [c.review_mode for c in runner_a.review_calls] == [
+            ReviewMode.FULL,
+            ReviewMode.LEDGER_AUDIT,
+            ReviewMode.DELTA_ATTACK,
+            ReviewMode.LEDGER_AUDIT,
+            ReviewMode.DELTA_ATTACK,
+        ]
+        detail = store_a.get_run_detail(runs[0].id)
+        assert detail is not None
+        review_steps = [step for step in detail.steps if step.kind == StepKind.REVIEW]
+        assert len(review_steps) == 3
+        assert all(step.lessons_injected == [] for step in review_steps)
 
 
 def test_dispatch_then_converge_updates_structured_pr_body_across_stages(

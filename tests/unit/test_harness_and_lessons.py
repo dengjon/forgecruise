@@ -18,6 +18,7 @@ from forgecruise.models import (
     LessonStatus,
     NeedsHumanGate,
     ReviewFinding,
+    ReviewMode,
     RunPhase,
     RunRecord,
     SpecKind,
@@ -226,7 +227,11 @@ def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
     assert [item.id for item in runner.coding_calls[1][1]] == [les_active.id]
 
     # Verify review calls and review timeline steps have ZERO lessons
-    assert len(runner.review_calls) == 2
+    assert [req.review_mode for req in runner.review_calls] == [
+        ReviewMode.FULL,
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    ]
     detail = runtime_store.get_run_detail(runs[0].id)
     assert detail is not None
     for step in detail.steps:

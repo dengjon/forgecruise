@@ -93,6 +93,7 @@ def run_review_worktree(
         prior_findings=prior_findings,
         runner=runner,
         policy=pol,
+        review_mode=review_mode,
     )
 
 

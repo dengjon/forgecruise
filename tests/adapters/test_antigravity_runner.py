@@ -15,6 +15,7 @@ from forgecruise.models import (
     Lesson,
     LessonStatus,
     ReasoningEffort,
+    ReviewMode,
     ReviewRequest,
     SpecContract,
     SpecKind,
@@ -26,6 +27,7 @@ from forgecruise.runners._protocol import (
     RunnerTimeoutError,
 )
 from forgecruise.runners.antigravity import (
+    LEDGER_AUDIT_JSON_SCHEMA,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
     AntigravityRunner,
@@ -207,8 +209,28 @@ def test_antigravity_runner_stdin_protocol_model_effort_and_isolation(
 
 
 def test_antigravity_runner_json_schemas_allow_null_on_nullable_fields() -> None:
+    def _assert_all_required_keys_exist(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_all_required_keys_exist(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if "properties" in node and isinstance(node["properties"], dict):
+            props = node["properties"]
+            required = node.get("required", [])
+            assert isinstance(required, list)
+            missing = set(required) - set(props.keys())
+            assert not missing, f"Schema requires keys absent from properties: {missing}"
+            for prop_schema in props.values():
+                _assert_all_required_keys_exist(prop_schema)
+        for key, value in node.items():
+            if key != "properties":
+                _assert_all_required_keys_exist(value)
+
     review_schema = json.loads(REVIEW_JSON_SCHEMA)
     finding_props = review_schema["properties"]["findings"]["items"]["properties"]
+    assert finding_props["title"] == {"type": "string"}
     assert finding_props["file_path"]["type"] == ["string", "null"]
     assert finding_props["line"]["type"] == ["integer", "null"]
     assert finding_props["spec_clause"]["type"] == ["string", "null"]
@@ -219,12 +241,18 @@ def test_antigravity_runner_json_schemas_allow_null_on_nullable_fields() -> None
         "title",
         "detail",
     ]
+    _assert_all_required_keys_exist(review_schema)
 
     skeptic_schema = json.loads(SKEPTIC_VERIFY_JSON_SCHEMA)
     verdict_props = skeptic_schema["properties"]["verdicts"]["items"]["properties"]
     assert verdict_props["adjusted_severity"]["type"] == ["string", "null"]
     assert None in verdict_props["adjusted_severity"]["enum"]
     assert skeptic_schema["required"] == ["summary", "verdicts"]
+    _assert_all_required_keys_exist(skeptic_schema)
+
+    ledger_schema = json.loads(LEDGER_AUDIT_JSON_SCHEMA)
+    assert ledger_schema["required"] == ["summary", "resolutions"]
+    _assert_all_required_keys_exist(ledger_schema)
 
 
 def test_antigravity_runner_handles_cli_and_envelope_errors(tmp_path: Path) -> None:
@@ -380,3 +408,233 @@ def test_antigravity_runner_timeout_classification_avoids_fast_fail_misattributi
         runner_sub_to.run_coding(coding_req, [])
     assert exc_sub.value.timeout_sec == 300
     assert "stdout partial line" in exc_sub.value.partial_output
+
+
+def test_antigravity_fix_004_ledger_audit_schema_terminal_event_and_no_shell(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    captured: list[tuple[list[str], str]] = []
+
+    def fake_ledger_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured.append((list(argv), input))
+        envelope = {
+            "conversation_id": "conv-la",
+            "status": "SUCCESS",
+            "response": "{}",
+            "structured_output": {
+                "summary": "Ledger audited.",
+                "resolutions": [
+                    {
+                        "finding_id": "run-1-r0-f1",
+                        "status": "resolved",
+                        "rationale": "Added retry guard.",
+                        "anchors": [
+                            {
+                                "side": "head",
+                                "file_path": "forgecruise/hosts/github.py",
+                                "start_line": 1,
+                                "end_line": 1,
+                                "quote": "retry_guard()",
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner = AntigravityRunner(
+        agy_bin="agy",
+        runner_fn=fake_ledger_runner,
+        allow_shell_inspection=False,
+    )
+    huge_delta = ("+retry_line_" + ("y" * 100) + "\n") * 2000
+    res = runner.run_review(
+        ReviewRequest(
+            run_id="run-la",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            diff_text=huge_delta,
+            delta_diff_text=huge_delta,
+            delta_changed_files=["forgecruise/hosts/github.py"],
+            review_mode=ReviewMode.LEDGER_AUDIT,
+        )
+    )
+    assert len(res.ledger_resolutions) == 1
+    assert res.ledger_resolutions[0].finding_id == "run-1-r0-f1"
+    argv, wire_stdin = captured[0]
+    assert argv[argv.index("--json-schema") + 1] == LEDGER_AUDIT_JSON_SCHEMA
+    prompt = json.loads(wire_stdin)["message"]["content"]
+    assert "git diff " not in prompt
+    assert "Shell commands are disabled" in prompt
+    assert "Active Engineering Lessons" not in prompt
+
+    # Wrong terminal NDJSON event after an earlier result event MUST fail closed!
+    def wrong_terminal_event(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        lines = [
+            json.dumps({"event": "init", "init": {}}),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "SUCCESS",
+                        "response": '{"summary":"stale","findings":[]}',
+                    },
+                }
+            ),
+            json.dumps({"event": "error", "error": "stream aborted"}),
+        ]
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(lines) + "\n", stderr="")
+
+    runner_bad_tail = AntigravityRunner(agy_bin="agy", runner_fn=wrong_terminal_event)
+    with pytest.raises(RunnerExecutionError, match="without a terminal result event"):
+        runner_bad_tail.run_review(
+            ReviewRequest(
+                run_id="run-bad-tail",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                diff_text="+x = 1\n",
+            )
+        )
+
+    # Truncated outer JSON in response text MUST fail closed!
+    def truncated_response(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        envelope = {
+            "status": "SUCCESS",
+            "response": '{"summary": "cut", "inner": {"findings": []}',
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner_trunc = AntigravityRunner(agy_bin="agy", runner_fn=truncated_response)
+    with pytest.raises(RunnerExecutionError):
+        runner_trunc.run_review(
+            ReviewRequest(
+                run_id="run-trunc",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                diff_text="+x = 1\n",
+            )
+        )
+
+
+def test_antigravity_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetry(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    captured_prompts: list[str] = []
+
+    def ok_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        captured_prompts.append(json.loads(input)["message"]["content"])
+        envelope = {
+            "conversation_id": "conv-cov",
+            "status": "SUCCESS",
+            "response": '{"summary":"Clean.","findings":[]}',
+            "structured_output": {"summary": "Clean.", "findings": []},
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=ok_runner)
+
+    file_a = (
+        "diff --git a/forgecruise/hosts/github.py b/forgecruise/hosts/github.py\n"
+        "--- a/forgecruise/hosts/github.py\n"
+        "+++ b/forgecruise/hosts/github.py\n"
+        "@@ -1 +1,12 @@\n" + ("+# 日本語 " + ("x" * 70) + "\n") * 12
+    )
+    file_b = (
+        "diff --git a/forgecruise/hosts/local.py b/forgecruise/hosts/local.py\n"
+        "--- a/forgecruise/hosts/local.py\n"
+        "+++ b/forgecruise/hosts/local.py\n"
+        "@@ -1 +1,12 @@\n" + ("+# 🚀 " + ("y" * 70) + "\n") * 12
+    )
+    combined = file_a + file_b
+    total_bytes = len(combined.encode("utf-8"))
+    tight_cap = len(file_a.encode("utf-8")) + 180
+
+    res_cut = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-cov-1",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_cut.truncated_bytes > 0
+    assert res_cut.diff_coverage_ratio is not None
+    delivered = total_bytes - res_cut.truncated_bytes
+    assert delivered <= tight_cap
+    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
+    assert res_cut.truncated_files == ["forgecruise/hosts/local.py"]
+    assert res_cut.wall_duration_ms is not None
+    assert "Diff truncated:" in captured_prompts[-1]
+
+    res_full = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-cov-2",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text=combined,
+            changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            max_inline_diff_bytes=total_bytes,
+        )
+    )
+    assert res_full.truncated_bytes == 0
+    assert res_full.diff_coverage_ratio == 1.0
+    assert res_full.truncated_files == []
+    assert "Diff truncated:" not in captured_prompts[-1]
+
+    # Empty eligible diff leaves diff_coverage_ratio as None
+    res_empty = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-empty",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            head_sha="2" * 40,
+            diff_text="",
+            changed_files=[],
+            max_inline_diff_bytes=16384,
+        )
+    )
+    assert res_empty.diff_coverage_ratio is None
+    assert res_empty.truncated_bytes == 0
+
+    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
+    res_delta = runner.run_review(
+        ReviewRequest(
+            run_id="run-agy-delta",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="1" * 40,
+            prev_head_sha="2" * 40,
+            head_sha="3" * 40,
+            round_num=1,
+            diff_text="tiny",
+            delta_diff_text=combined,
+            delta_changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
+            review_mode=ReviewMode.DELTA_ATTACK,
+            max_inline_diff_bytes=tight_cap,
+        )
+    )
+    assert res_delta.truncated_bytes == res_cut.truncated_bytes
+    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
+    assert res_delta.truncated_files == ["forgecruise/hosts/local.py"]
