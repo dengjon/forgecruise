@@ -269,12 +269,27 @@ def _extract_path_from_diff_chunk(chunk_lines: list[str]) -> str:
     return "(unknown)"
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split `text` strictly on LF (`\\n`), preserving trailing `\\n` on each line.
+
+    Unlike `str.splitlines(keepends=True)`, never splits on `\\r`, `\\x0b`, `\\x0c`,
+    `\\x85`, `\\u2028`, or `\\u2029`, preventing diff-header or hunk-header smuggling.
+    """
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def split_unified_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
     """Split a multi-file unified diff on `diff --git` boundaries preserving all headers."""
     if not diff_text or not diff_text.strip():
         return []
 
-    lines = diff_text.splitlines(keepends=True)
+    lines = _split_lf_lines(diff_text)
     chunks: list[list[str]] = []
     current: list[str] = []
 
@@ -571,7 +586,8 @@ def _diff_chunk_is_binary(diff_chunk: str) -> bool:
     if not diff_chunk:
         return False
     has_binary_marker = False
-    for line in diff_chunk.splitlines():
+    for raw_line in _split_lf_lines(diff_chunk):
+        line = raw_line.rstrip("\r\n")
         if line.startswith("@@ "):
             return False
         if (line.startswith("Binary files ") and line.endswith(" differ")) or (
@@ -714,6 +730,7 @@ class _ParsedDiffChunk:
     new_path: str | None
     is_rename: bool
     chunk_text: str
+    chunk_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -874,7 +891,7 @@ def split_file_diff_into_bounded_chunks(
     # Walk lines once to build exact canonical UTF-8 byte spans.
     line_records: list[tuple[str, int, int]] = []
     cursor = 0
-    for line in chunk_text.splitlines(keepends=True):
+    for line in _split_lf_lines(chunk_text):
         blen = len(line.encode("utf-8"))
         line_records.append((line, cursor, cursor + blen))
         cursor += blen
@@ -1043,7 +1060,7 @@ def _parse_diff_chunks_detailed(diff_text: str) -> list[_ParsedDiffChunk]:
 
     raw_chunks: list[list[str]] = []
     current: list[str] = []
-    for line in diff_text.splitlines(keepends=True):
+    for line in _split_lf_lines(diff_text):
         if line.startswith("diff --git "):
             if current:
                 raw_chunks.append(current)
@@ -1103,6 +1120,7 @@ def _parse_diff_chunks_detailed(diff_text: str) -> list[_ParsedDiffChunk]:
                 new_path=existing.new_path or norm_new,
                 is_rename=existing.is_rename or is_rename,
                 chunk_text=existing.chunk_text + chunk_text,
+                chunk_count=existing.chunk_count + 1,
             )
         else:
             parsed_by_primary[primary] = _ParsedDiffChunk(
@@ -1111,6 +1129,7 @@ def _parse_diff_chunks_detailed(diff_text: str) -> list[_ParsedDiffChunk]:
                 new_path=norm_new,
                 is_rename=is_rename,
                 chunk_text=chunk_text,
+                chunk_count=1,
             )
             ordered_keys.append(primary)
 
@@ -1336,21 +1355,39 @@ def plan_priority_diff_shards(
 
         reconciled_manifest_paths: set[str] = set()
         unexplained_extra: list[str] = []
+        unexplained_duplicates: list[str] = []
         for chunk in parsed_chunks:
             if chunk.is_rename and chunk.old_path and chunk.new_path:
                 old_hit = chunk.old_path in manifest_by_path
                 new_hit = chunk.new_path in manifest_by_path
                 if old_hit and new_hit:
+                    if chunk.chunk_count > 1:
+                        unexplained_duplicates.append(
+                            f"{chunk.primary_path} (chunks={chunk.chunk_count})"
+                        )
                     reconciled_manifest_paths.add(chunk.old_path)
                     reconciled_manifest_paths.add(chunk.new_path)
                     continue
             if chunk.primary_path in manifest_by_path:
+                entry = manifest_by_path[chunk.primary_path]
+                max_chunks = 2 if entry.change_kind == "T" else 1
+                if chunk.chunk_count > max_chunks:
+                    unexplained_duplicates.append(
+                        f"{chunk.primary_path} (chunks={chunk.chunk_count}, "
+                        f"change_kind={entry.change_kind})"
+                    )
                 reconciled_manifest_paths.add(chunk.primary_path)
             else:
                 unexplained_extra.append(chunk.primary_path)
 
         unexplained_missing = sorted(set(manifest_by_path) - reconciled_manifest_paths)
-        if unexplained_missing or unexplained_extra:
+        if unexplained_missing or unexplained_extra or unexplained_duplicates:
+            detail_parts = [
+                f"missing_in_diff={unexplained_missing}",
+                f"extra_in_diff={sorted(unexplained_extra)}",
+            ]
+            if unexplained_duplicates:
+                detail_parts.append(f"duplicate_chunks={sorted(unexplained_duplicates)}")
             return DiffShardPlan(
                 shards=(),
                 eligible_files={},
@@ -1358,9 +1395,7 @@ def plan_priority_diff_shards(
                 tier4_header="",
                 sharded=False,
                 inventory_mismatch_reason=(
-                    "Fail-closed diff manifest inventory mismatch: "
-                    f"missing_in_diff={unexplained_missing}, "
-                    f"extra_in_diff={sorted(unexplained_extra)}."
+                    "Fail-closed diff manifest inventory mismatch: " + ", ".join(detail_parts) + "."
                 ),
             )
 
@@ -1472,14 +1507,14 @@ def plan_priority_diff_shards(
             )
             for fp, (tier, ctext, cbytes) in ordered_eligible
         ]
-        # In unsharded mode when total > hard_cap, still prepend compact Tier-4 header if present
-        # and let exact truncation accounting measure delivered bytes vs hard_cap.
+        # Only prepend `tier4_header` when it fits alongside eligible bytes within `hard_cap`
+        # so Tier-4 noise metadata never consumes Tier-1 budget or causes avoidable truncation.
         parts: list[str] = []
         spans: list[_SourceSpan] = []
         files_out: list[str] = []
         tiers_out: list[DiffRiskTier] = []
         cursor = 0
-        if tier4_header:
+        if tier4_header and total_eligible_bytes + header_bytes <= hard_cap:
             parts.append(tier4_header)
             cursor += header_bytes
         for sl in whole_slices:
@@ -1554,16 +1589,26 @@ def plan_priority_diff_shards(
         hard_cap=slice_hard_cap,
     )
 
-    # Compact within each tier ONLY up to `slice_hard_cap` (never silently merging past cap!).
+    # Compact within each tier ONLY up to `slice_hard_cap` (never silently merging past cap!)
+    # when combined buckets across tiers exceed `effective_max_shards`. Compact lower-priority
+    # tiers first, reserving slots for remaining tiers so Tier-2 tests are not starved.
+    if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
+        t3_buckets = _compact_buckets_within_cap(
+            t3_buckets,
+            max_buckets=max(1, effective_max_shards - len(t1_buckets) - len(t2_buckets)),
+            hard_cap=slice_hard_cap,
+        )
+    if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
+        t2_buckets = _compact_buckets_within_cap(
+            t2_buckets,
+            max_buckets=max(1, effective_max_shards - len(t1_buckets) - len(t3_buckets)),
+            hard_cap=slice_hard_cap,
+        )
     if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
         t1_buckets = _compact_buckets_within_cap(
-            t1_buckets, max_buckets=effective_max_shards, hard_cap=slice_hard_cap
-        )
-        t2_buckets = _compact_buckets_within_cap(
-            t2_buckets, max_buckets=effective_max_shards, hard_cap=slice_hard_cap
-        )
-        t3_buckets = _compact_buckets_within_cap(
-            t3_buckets, max_buckets=effective_max_shards, hard_cap=slice_hard_cap
+            t1_buckets,
+            max_buckets=max(1, effective_max_shards - len(t2_buckets) - len(t3_buckets)),
+            hard_cap=slice_hard_cap,
         )
 
     # Priority slot allocation: Tier 1 first (never merged past cap), then Tier 2, then Tier 3.
@@ -1703,7 +1748,7 @@ def _extract_uncovered_file_slices(
     hunk_headers: list[tuple[str, int, int]] = []
     cursor = 0
     in_hunks = False
-    for line in chunk_text.splitlines(keepends=True):
+    for line in _split_lf_lines(chunk_text):
         blen = len(line.encode("utf-8"))
         rec = (line, cursor, cursor + blen)
         if line.startswith("@@ "):
@@ -1755,7 +1800,7 @@ def _extract_uncovered_file_slices(
         body_budget = max(1, budget - prefix_bytes)
         gap_lines: list[tuple[str, int, int]] = []
         g_cur = s
-        for line in gap_text.splitlines(keepends=True):
+        for line in _split_lf_lines(gap_text):
             blen = len(line.encode("utf-8"))
             gap_lines.append((line, g_cur, g_cur + blen))
             g_cur += blen

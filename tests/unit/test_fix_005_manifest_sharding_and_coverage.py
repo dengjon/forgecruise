@@ -750,3 +750,286 @@ def test_workflow_tier1_truncation_trips_gate3_emits_sanitized_event_and_pr_time
         assert len(cov_events2) == 1
         review_steps2 = [st for st in store2.list_steps(run2.id) if st.kind.value == "review"]
         assert "WARNING: Review diff coverage truncated" in review_steps2[0].summary
+
+
+# ---------------------------------------------------------------------------
+# 4. Auto-Fix Round 1 Regressions: Unsharded Tier-4 Header Cap, Cross-Tier
+#    Compaction, Non-LF Smuggling / Duplicate Chunks, and Repo-Local Git Config
+# ---------------------------------------------------------------------------
+
+
+def test_unsharded_path_omits_tier4_header_when_it_would_truncate_tier1(temp_repo: Path) -> None:
+    hard_cap = 128 * 1024
+    # Tier-1 file fits strictly inside 128 KiB (~130,000 B <= 131,072 B).
+    tier1_diff = _make_single_hunk_diff("forgecruise/near_cap.py", line_count=1530)
+    tier1_bytes = len(tier1_diff.encode("utf-8"))
+    assert hard_cap - 1500 < tier1_bytes <= hard_cap
+
+    # Many Tier-4 lockfiles/minified files generate a ~1.6 KiB header (> remaining slack).
+    tier4_diffs = "".join(
+        _make_single_hunk_diff(f"packages/pkg_{i:02d}/package-lock.json", line_count=5)
+        for i in range(25)
+    )
+    combined_diff = tier4_diffs + tier1_diff
+
+    # Unsharded path (e.g., shard_large_diffs=False or DELTA_VERIFY) must NOT prepend tier4_header
+    # past hard_cap and truncate Tier-1 code!
+    plan = plan_priority_diff_shards(
+        combined_diff,
+        max_shard_bytes=96 * 1024,
+        max_inline_diff_bytes=hard_cap,
+        max_shards=8,
+        shard_large_diffs=False,
+    )
+    assert len(plan.tier4_header.encode("utf-8")) > (hard_cap - tier1_bytes)
+    assert len(plan.shards) == 1
+    assert plan.shards[0].shard.byte_size == tier1_bytes
+    assert plan.shards[0].shard.byte_size <= hard_cap
+    assert "Summarized Tier-4 Noise Manifest" not in plan.shards[0].shard.diff_text
+
+    # When Tier-1 + header DOES fit within hard_cap, header is still prepended cleanly.
+    small_t1 = _make_single_hunk_diff("forgecruise/small.py", line_count=20)
+    small_plan = plan_priority_diff_shards(
+        tier4_diffs + small_t1,
+        max_shard_bytes=96 * 1024,
+        max_inline_diff_bytes=hard_cap,
+        max_shards=8,
+        shard_large_diffs=False,
+    )
+    assert len(small_plan.shards) == 1
+    assert small_plan.shards[0].shard.byte_size <= hard_cap
+    assert "Summarized Tier-4 Noise Manifest" in small_plan.shards[0].shard.diff_text
+
+    # End-to-end orchestrator check with shard_large_diffs=False: must pass with 100% Tier-1.
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, base_sha = sandbox.prepare_worktree("FIX-057", "fc/FIX-057-unsharded-hdr", "main")
+    try:
+        # ~15.8 KiB Tier-1 file vs 16 KiB hard_cap + 12 Tier-4 lockfiles -> header > remaining room
+        body = "\n".join(f"ROW_{i:04d} = '{'a' * 68}'" for i in range(186)) + "\n"
+        (wt / "app" / "near_cap.py").write_text(body, encoding="utf-8")
+        for i in range(12):
+            p = wt / "locks" / f"service_{i:02d}" / "package-lock.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "feat: near-cap tier1 plus tier4 lockfiles")
+        diff_text = sandbox.get_diff(wt, base_sha)
+
+        runner = MockRunner()
+        orch = ReviewOrchestrator(
+            sandbox=sandbox,
+            runner=runner,
+            policy=ReviewPolicyConfig(
+                shard_large_diffs=False,
+                max_inline_diff_bytes=16 * 1024,
+                fail_closed_on_tier1_truncation=True,
+                skeptic_verifier_mode="off",
+            ),
+        )
+        res = orch.execute_review(
+            run_id="run-unsharded-tier4-hdr",
+            spec=_spec(spec_id="FIX-057"),
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=["app/near_cap.py"],
+        )
+        assert res.completion_status == ReviewCompletionStatus.COMPLETE
+        assert res.passed is True
+        assert res.tier1_coverage_ratio == 1.0
+        assert res.tier1_truncated_bytes == 0
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_cross_tier_compaction_prevents_tier2_starvation_under_default_budget() -> None:
+    policy = ReviewPolicyConfig()
+    assert policy.shard_diff_threshold_bytes == 96 * 1024
+    assert policy.max_inline_diff_bytes == 128 * 1024
+    assert policy.max_review_shards == 8
+
+    # 8 Tier-1 modules of ~60 KiB each (480 KiB) + 1 Tier-2 test file of ~70 KiB (550 KiB total).
+    t1_paths = [f"pkg_{i}/module_{i}.py" for i in range(8)]
+    t1_diffs = "".join(_make_single_hunk_diff(path, line_count=720) for path in t1_paths)
+    t2_path = "tests/unit/test_modules.py"
+    t2_diff = _make_single_hunk_diff(t2_path, line_count=840)
+
+    plan = plan_priority_diff_shards(
+        t1_diffs + t2_diff,
+        max_shard_bytes=policy.shard_diff_threshold_bytes,
+        max_inline_diff_bytes=policy.max_inline_diff_bytes,
+        max_shards=policy.max_review_shards,
+        shard_large_diffs=True,
+    )
+    assert len(plan.shards) <= policy.max_review_shards
+    assert all(ps.shard.byte_size <= policy.max_inline_diff_bytes for ps in plan.shards)
+    included_files = {fp for ps in plan.shards for fp in ps.shard.files}
+    assert set(t1_paths).issubset(included_files)
+    assert t2_path in included_files
+
+    covered: dict[str, list[tuple[int, int]]] = {}
+    for ps in plan.shards:
+        for sp in ps.spans:
+            covered.setdefault(sp.file_path, []).append((sp.source_start, sp.source_end))
+    rep = compute_diff_coverage_report(plan.eligible_files, covered)
+    assert rep.tier1_coverage_ratio == 1.0
+    assert rep.diff_coverage_ratio == 1.0
+    assert rep.truncated_bytes == 0
+
+    # Verify compaction still NEVER merges buckets past max_inline_diff_bytes when impossible.
+    oversized_t1 = "".join(
+        _make_single_hunk_diff(f"heavy_{i}/mod.py", line_count=840) for i in range(10)
+    )
+    heavy_plan = plan_priority_diff_shards(
+        oversized_t1,
+        max_shard_bytes=policy.shard_diff_threshold_bytes,
+        max_inline_diff_bytes=policy.max_inline_diff_bytes,
+        max_shards=policy.max_review_shards,
+        shard_large_diffs=True,
+    )
+    assert len(heavy_plan.shards) == policy.max_review_shards
+    assert all(ps.shard.byte_size <= policy.max_inline_diff_bytes for ps in heavy_plan.shards)
+
+
+def test_manifest_and_sharding_block_non_lf_smuggling_and_unexpected_duplicate_chunks(
+    temp_repo: Path,
+) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, _base = sandbox.prepare_worktree("FIX-058", "fc/FIX-058-smuggling", "main")
+    try:
+        (wt / "app" / "auth.py").write_text(
+            "def check_auth():\n    return True\n", encoding="utf-8"
+        )
+        (wt / "package-lock.json").write_text('{"version": "1.0.0"}\n', encoding="utf-8")
+        (wt / "app" / "link_target.txt").write_text("regular\n", encoding="utf-8")
+        sha1 = sandbox.commit_all(wt, "chore: baseline auth and lockfile")
+
+        # Inject form-feed (\x0c), Unicode LS (\u2028), and bare CR (\r) smuggling payloads
+        # inside Tier-1 auth.py alongside a real package-lock.json edit and a real typechange.
+        smuggled_code = (
+            "def check_auth():\n"
+            "    # \x0cdiff --git a/package-lock.json b/package-lock.json\n"
+            "    # \u2028diff --git a/package-lock.json b/package-lock.json\n"
+            "    # \rdiff --git a/package-lock.json b/package-lock.json\n"
+            "    # CRITICAL_AFTER_SMUGGLE_SENTINEL\n"
+            "    return False\n"
+        )
+        (wt / "app" / "auth.py").write_bytes(smuggled_code.encode("utf-8"))
+        (wt / "package-lock.json").write_text('{"version": "1.0.1"}\n', encoding="utf-8")
+        (wt / "app" / "link_target.txt").unlink()
+        (wt / "app" / "link_target.txt").symlink_to("auth.py")
+        sha2 = sandbox.commit_all(wt, "feat: auth edit with control chars, lockfile, and symlink T")
+
+        manifest = sandbox.get_diff_manifest(wt, sha1, sha2)
+        by_path = {entry.path: entry for entry in manifest}
+        assert by_path["app/auth.py"].change_kind == "M"
+        assert by_path["package-lock.json"].change_kind == "M"
+        assert by_path["app/link_target.txt"].change_kind == "T"
+
+        diff_text, _ = sandbox.get_diff_between(wt, sha1, sha2)
+        plan = plan_priority_diff_shards(
+            diff_text,
+            manifest=manifest,
+            max_shard_bytes=64 * 1024,
+            max_inline_diff_bytes=128 * 1024,
+            max_shards=8,
+            shard_large_diffs=True,
+        )
+        assert plan.inventory_mismatch_reason is None
+        assert "app/auth.py" in plan.eligible_files
+        auth_tier, auth_chunk, auth_bytes = plan.eligible_files["app/auth.py"]
+        assert auth_tier == DiffRiskTier.TIER1_MANDATORY
+        assert "CRITICAL_AFTER_SMUGGLE_SENTINEL" in auth_chunk
+        assert auth_bytes == by_path["app/auth.py"].byte_size
+        assert any("CRITICAL_AFTER_SMUGGLE_SENTINEL" in ps.shard.diff_text for ps in plan.shards)
+
+        # Forged duplicate `diff --git` chunk for a non-typechange (`M`) path MUST fail closed!
+        forged_dup_diff = (
+            "diff --git a/app/auth.py b/app/auth.py\n"
+            "--- a/app/auth.py\n"
+            "+++ b/app/auth.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n"
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "@@ -1 +1 @@\n"
+            "-1\n"
+            "+2\n"
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "@@ -2 +2 @@\n"
+            "-3\n"
+            "+4\n"
+        )
+        with pytest.raises(WorkspaceError, match="Unexpected duplicate diff chunk"):
+            GitWorktreeSandbox._measure_no_renames_chunk_bytes(
+                forged_dup_diff,
+                expected_change_kinds={"app/auth.py": "M", "package-lock.json": "M"},
+            )
+
+        forged_manifest = [
+            DiffManifestEntry(path="app/auth.py", change_kind="M", byte_size=100),
+            DiffManifestEntry(path="package-lock.json", change_kind="M", byte_size=100),
+        ]
+        forged_plan = plan_priority_diff_shards(
+            forged_dup_diff,
+            manifest=forged_manifest,
+            max_shard_bytes=64 * 1024,
+            max_inline_diff_bytes=128 * 1024,
+            max_shards=8,
+        )
+        assert forged_plan.inventory_mismatch_reason is not None
+        assert "duplicate_chunks" in forged_plan.inventory_mismatch_reason
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_diff_and_manifest_immune_to_repo_local_diff_and_color_config(temp_repo: Path) -> None:
+    cfg = load_config(temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    wt, base_sha = sandbox.prepare_worktree("FIX-059", "fc/FIX-059-gitconfig", "main")
+    try:
+        # Configure hostile repo-local `.git/config` formatting options.
+        for key, val in (
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"),
+            ("color.diff", "always"),
+            ("color.ui", "always"),
+            ("diff.submodule", "diff"),
+            ("diff.relative", "true"),
+        ):
+            sandbox._run_git(["config", "--local", key, val], cwd=wt)
+
+        (wt / "app" / "styled.py").write_text("VALUE = 1\n", encoding="utf-8")
+        sha1 = sandbox.commit_all(wt, "feat: add styled.py")
+
+        # Pinned SHA-to-SHA manifest + get_diff_between
+        pinned_manifest = sandbox.get_diff_manifest(wt, base_sha, sha1)
+        assert [e.path for e in pinned_manifest] == ["app/styled.py"]
+        assert pinned_manifest[0].change_kind == "A"
+        assert pinned_manifest[0].byte_size > 0
+
+        between_diff, between_files = sandbox.get_diff_between(wt, base_sha, sha1)
+        assert between_files == ["app/styled.py"]
+        assert "\x1b[" not in between_diff
+        assert between_diff.startswith("diff --git a/app/styled.py b/app/styled.py\n")
+
+        # Working-tree mode (`to_sha=None`, used by Round-0 where mnemonicPrefix emits c/ w/)
+        (wt / "app" / "styled.py").write_text("VALUE = 2\n", encoding="utf-8")
+        wt_manifest = sandbox.get_diff_manifest(wt, sha1, None)
+        assert [e.path for e in wt_manifest] == ["app/styled.py"]
+        assert wt_manifest[0].change_kind == "M"
+        assert wt_manifest[0].byte_size > 0
+
+        wt_diff = sandbox.get_diff(wt, sha1)
+        assert "\x1b[" not in wt_diff
+        assert wt_diff.startswith("diff --git a/app/styled.py b/app/styled.py\n")
+        assert len(wt_diff.encode("utf-8")) == wt_manifest[0].byte_size
+    finally:
+        sandbox.cleanup_worktree(wt)

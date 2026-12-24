@@ -201,6 +201,21 @@ def _terminate_process_group(
             proc.wait(timeout=2.0)
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split `text` strictly on LF (`\\n`), preserving trailing `\\n` on each line.
+
+    Unlike `str.splitlines(keepends=True)`, never splits on `\\r`, `\\x0b`, `\\x0c`,
+    `\\x85`, `\\u2028`, or `\\u2029`, preventing diff-header smuggling across lines.
+    """
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def run_subprocess_bounded(
     cmd: list[str] | tuple[str, ...],
     *,
@@ -211,6 +226,7 @@ def run_subprocess_bounded(
     stdin_text: str | None = None,
     grace_sec: float = 0.5,
     filesystem_io: bool = False,
+    preserve_newlines: bool = False,
     supervise: bool = True,
 ) -> BoundedSubprocessResult:
     """Run in a new process group, bounding pipe waits even for detached descendants."""
@@ -303,8 +319,11 @@ def run_subprocess_bounded(
         if timed_out or cancelled or proc.poll() is None or _group_alive(proc.pid):
             _terminate_process_group(proc, proc.pid, grace_sec=grace_sec)
 
-    def decode_text(data: bytearray) -> str:
-        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    def decode_text(data: bytearray, *, keep_newlines: bool = False) -> str:
+        decoded = data.decode("utf-8", errors="replace")
+        if keep_newlines:
+            return decoded
+        return decoded.replace("\r\n", "\n").replace("\r", "\n")
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if timed_out:
@@ -316,7 +335,11 @@ def run_subprocess_bounded(
 
     return BoundedSubprocessResult(
         returncode=returncode,
-        stdout=os.fsdecode(bytes(stdout)) if filesystem_io else decode_text(stdout),
+        stdout=(
+            os.fsdecode(bytes(stdout))
+            if filesystem_io
+            else decode_text(stdout, keep_newlines=preserve_newlines)
+        ),
         stderr=decode_text(stderr),
         duration_ms=elapsed_ms,
         timed_out=timed_out,
@@ -605,6 +628,7 @@ class GitWorktreeSandbox:
         timeout_sec: float | None = None,
         stdin_text: str | None = None,
         filesystem_io: bool = False,
+        preserve_newlines: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         effective_timeout = self.git_timeout_sec if timeout_sec is None else timeout_sec
         cmd = [
@@ -616,7 +640,17 @@ class GitWorktreeSandbox:
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "color.ui=false",
+            "-c",
+            "color.diff=false",
+            "-c",
             "diff.external=",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.relative=false",
             "-c",
             "commit.gpgsign=false",
             "-c",
@@ -639,6 +673,7 @@ class GitWorktreeSandbox:
             stdin_text=stdin_text,
             # NUL records must round-trip through Git and on-disk symlink checks.
             filesystem_io=filesystem_io or "-z" in args,
+            preserve_newlines=preserve_newlines,
             supervise=False,
         )
         stderr = (
@@ -1428,8 +1463,20 @@ class GitWorktreeSandbox:
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
         """Return unified diff between `base_sha` and current worktree state."""
         return self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", base_sha, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                base_sha,
+                "--",
+            ],
             cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
 
     def get_diff_between(
@@ -1437,12 +1484,25 @@ class GitWorktreeSandbox:
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
         diff_text = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", from_sha, to_sha, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                from_sha,
+                to_sha,
+                "--",
+            ],
             cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         raw_names = self._split_nul_paths(
             self._run_git(
-                ["diff", "--no-renames", "--name-only", "-z", from_sha, to_sha, "--"],
+                ["diff", "--no-color", "--no-renames", "--name-only", "-z", from_sha, to_sha, "--"],
                 cwd=worktree_path,
             ).stdout
         )
@@ -1526,13 +1586,18 @@ class GitWorktreeSandbox:
         return None
 
     @classmethod
-    def _measure_no_renames_chunk_bytes(cls, diff_text: str) -> dict[str, int]:
+    def _measure_no_renames_chunk_bytes(
+        cls,
+        diff_text: str,
+        *,
+        expected_change_kinds: Mapping[str, str] | None = None,
+    ) -> dict[str, int]:
         """Measure canonical UTF-8 byte sizes per path across `--no-renames` diff chunks."""
         if not diff_text:
             return {}
         chunks: list[list[str]] = []
         current: list[str] = []
-        for line in diff_text.splitlines(keepends=True):
+        for line in _split_lf_lines(diff_text):
             if line.startswith("diff --git "):
                 if current:
                     chunks.append(current)
@@ -1543,6 +1608,7 @@ class GitWorktreeSandbox:
             chunks.append(current)
 
         totals: dict[str, int] = {}
+        counts: dict[str, int] = {}
         for chunk_lines in chunks:
             raw_path = cls._parse_no_renames_header_path(chunk_lines[0])
             if not raw_path:
@@ -1552,6 +1618,17 @@ class GitWorktreeSandbox:
             norm = _display_path(_normalize_repo_rel_path(raw_path))
             if not norm or norm == ".":
                 raise WorkspaceError(f"Invalid normalized diff path from header: {raw_path!r}")
+            new_count = counts.get(norm, 0) + 1
+            counts[norm] = new_count
+            if expected_change_kinds is not None:
+                expected_kind = expected_change_kinds.get(norm)
+                max_chunks = 2 if expected_kind == "T" else 1
+                if new_count > max_chunks:
+                    raise WorkspaceError(
+                        "Unexpected duplicate diff chunk for path "
+                        f"{norm!r} (change_kind={expected_kind!r}, count={new_count}, "
+                        f"max_allowed={max_chunks})"
+                    )
             totals[norm] = totals.get(norm, 0) + len("".join(chunk_lines).encode("utf-8"))
         return totals
 
@@ -1577,7 +1654,7 @@ class GitWorktreeSandbox:
             rev_args.append(cleaned_to)
 
         raw_proc = self._run_git(
-            ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", *rev_args, "--"],
+            ["diff", "--no-color", "--raw", "--no-renames", "--no-abbrev", "-z", *rev_args, "--"],
             cwd=worktree_path,
         )
         raw_tokens = raw_proc.stdout.split("\x00")
@@ -1605,7 +1682,7 @@ class GitWorktreeSandbox:
             raw_entries[norm_path] = (change_kind, old_mode, new_mode)
 
         numstat_proc = self._run_git(
-            ["diff", "--numstat", "--no-renames", "-z", *rev_args, "--"],
+            ["diff", "--no-color", "--numstat", "--no-renames", "-z", *rev_args, "--"],
             cwd=worktree_path,
         )
         numstat_records = [rec for rec in numstat_proc.stdout.split("\x00") if rec]
@@ -1636,10 +1713,25 @@ class GitWorktreeSandbox:
             return []
 
         diff_proc = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", *rev_args, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--submodule=short",
+                *rev_args,
+                "--",
+            ],
             cwd=worktree_path,
+            preserve_newlines=True,
         )
-        chunk_bytes = self._measure_no_renames_chunk_bytes(diff_proc.stdout)
+        chunk_bytes = self._measure_no_renames_chunk_bytes(
+            diff_proc.stdout,
+            expected_change_kinds={path: meta[0] for path, meta in raw_entries.items()},
+        )
         if set(chunk_bytes) != set(raw_entries):
             missing_diff = sorted(set(raw_entries) - set(chunk_bytes))
             extra_diff = sorted(set(chunk_bytes) - set(raw_entries))
@@ -1668,10 +1760,30 @@ class GitWorktreeSandbox:
             cwd=worktree_path,
         ).stdout
         diff_head = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"], cwd=worktree_path
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "HEAD",
+                "--",
+            ],
+            cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         diff_cached = self._run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--"], cwd=worktree_path
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--cached",
+                "--",
+            ],
+            cwd=worktree_path,
+            preserve_newlines=True,
         ).stdout
         untracked = sorted(
             self._split_nul_paths(
