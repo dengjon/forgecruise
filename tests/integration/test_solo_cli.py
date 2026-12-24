@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,10 @@ from forgecruise.detect import DetectedSoloEnvironment, RunnerCapabilities, dete
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
+    FindingSeverity,
     Lesson,
     ReviewCompletionStatus,
+    ReviewFinding,
     ReviewRequest,
     ReviewResult,
 )
@@ -34,6 +37,7 @@ from forgecruise.solo_store import (
     SoloTaskRecord,
     SoloTaskStatus,
 )
+from rich.console import Console
 from typer.testing import CliRunner
 
 cli_runner = CliRunner()
@@ -364,6 +368,7 @@ def test_solo_trust_gate_non_tty_fail_closed_and_tty_prompt_and_simulated_reject
     assert "Solo Trust Gate" in declined.stderr
     assert "pyproject.toml" in declined.stderr
     assert "pytest -q" in declined.stderr
+    assert "[y]es (this run) / [a]lways (save to trust.json) / [N]o:" in declined.stderr
     assert not SoloStore(repo).trust_path.exists()
 
     # 4. Interactive TTY prompt: answering 'a' saves trust.json and runs to SIMULATED receipt
@@ -773,3 +778,75 @@ def test_solo_signal_handler_wiring_and_worker_thread_safety() -> None:
     thread.start()
     thread.join(timeout=5.0)
     assert worker_errors == []
+
+
+def test_solo_verification_receipt_preserves_bracketed_finding_severities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rich markup must not strip `[blocker]`/`[major]`/`[minor]`/`[nit]` in receipt panels."""
+    record = SoloTaskRecord(
+        task_id="SOLO-009",
+        title="Fix edge cases",
+        status=SoloTaskStatus.NEEDS_ATTENTION,
+        goal_sha256="a" * 64,
+        base_branch="main",
+        base_sha="1" * 40,
+        branch_name="fc/solo/SOLO-009",
+        head_sha="2" * 40,
+        coding_runner="codex",
+        review_runner="codex",
+        path_guard_status=SoloGateStatus.PASSED,
+        existing_test_guard_status=SoloGateStatus.PASSED,
+        review_status=SoloGateStatus.FAILED,
+        verify_status=SoloGateStatus.PASSED,
+        remaining_findings=[
+            ReviewFinding(
+                id="f1",
+                run_id="SOLO-009",
+                round_num=1,
+                severity=FindingSeverity.BLOCKER,
+                file_path="app/core.py",
+                line=12,
+                title="Null dereference",
+            ),
+            ReviewFinding(
+                id="f2",
+                run_id="SOLO-009",
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                file_path="app/core.py",
+                line=27,
+                title="Unescaped prompt brackets",
+            ),
+            ReviewFinding(
+                id="f3",
+                run_id="SOLO-009",
+                round_num=1,
+                severity=FindingSeverity.MINOR,
+                file_path="app/utils.py",
+                line=5,
+                title="Minor cleanup",
+            ),
+            ReviewFinding(
+                id="f4",
+                run_id="SOLO-009",
+                round_num=1,
+                severity=FindingSeverity.NIT,
+                file_path="app/utils.py",
+                line=9,
+                title="Style nit",
+            ),
+        ],
+    )
+
+    buf = StringIO()
+    test_console = Console(file=buf, force_terminal=False, color_system=None, width=140)
+    monkeypatch.setattr(solo_cli, "console", test_console)
+
+    solo_cli._render_verification_receipt(record)
+    rendered = buf.getvalue()
+
+    assert "- [blocker] Null dereference (app/core.py:12)" in rendered
+    assert "- [major] Unescaped prompt brackets (app/core.py:27)" in rendered
+    assert "- [minor] Minor cleanup (app/utils.py:5)" in rendered
+    assert "- [nit] Style nit (app/utils.py:9)" in rendered

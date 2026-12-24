@@ -501,7 +501,8 @@ def _enforce_cli_trust_gate(
         )
     )
     err_console.print(
-        "[bold]Authorize?[/bold] [y]es (this run) / [a]lways (save to trust.json) / [N]o: ",
+        f"[bold]Authorize?[/bold] "
+        f"{rich_escape('[y]es (this run) / [a]lways (save to trust.json) / [N]o: ')}",
         end="",
     )
     try:
@@ -912,7 +913,7 @@ def _render_verification_receipt(record: SoloTaskRecord) -> None:
             fp = finding.file_path or "<repo>"
             loc = f"{fp}:{finding.line}" if finding.line else fp
             lines.append(
-                f"  - [{rich_escape(finding.severity.value)}] "
+                f"  - {rich_escape(f'[{finding.severity.value}]')} "
                 f"{rich_escape(redact_text(finding.title))} ({rich_escape(loc)})"
             )
         if len(record.remaining_findings) > 5:
