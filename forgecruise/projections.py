@@ -1,0 +1,894 @@
+"""Read-only SpecView projection joining Specs, SQLite runs, and remote `fc/state` envelopes."""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import shlex
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from forgecruise.models import (
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
+    HarnessSnapshot,
+    Lesson,
+    NeedsHumanGate,
+    RunDetail,
+    RunPhase,
+    RunRecord,
+    RunStage,
+    RuntimeEvent,
+    SpecContract,
+    SpecStatus,
+    SpecView,
+)
+
+if TYPE_CHECKING:
+    from forgecruise.config import ProjectConfig, WorkspaceContext
+    from forgecruise.store import RuntimeStore
+
+_ACTIVE_HANDOFF_STATES: frozenset[HandoffState] = frozenset(
+    {
+        HandoffState.CLAIMING,
+        HandoffState.RUNNING,
+        HandoffState.CONVERGING,
+        HandoffState.READY_FOR_CONVERGE,
+    }
+)
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string into an aware UTC `datetime`, or return None."""
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def pick_newer_iso(first: str | None, second: str | None) -> str | None:
+    """Return the chronologically newer ISO-8601 timestamp string."""
+    if not first:
+        return second
+    if not second:
+        return first
+    first_dt = parse_iso_utc(first)
+    second_dt = parse_iso_utc(second)
+    if first_dt is not None and second_dt is not None:
+        return second if second_dt > first_dt else first
+    return second if second > first else first
+
+
+def _sanitize_cli_project_flag(cli_project_flag: str) -> str:
+    """Return a shell-safe `--project <quoted>` flag string using `shlex.quote()`."""
+    stripped = cli_project_flag.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("--project="):
+        proj_val = stripped[len("--project=") :].strip()
+        return f" --project {shlex.quote(proj_val)}" if proj_val else ""
+    if stripped.startswith("--project"):
+        rest = stripped[len("--project") :].strip()
+        return f" --project {shlex.quote(rest)}" if rest else ""
+    return " " + shlex.quote(stripped)
+
+
+def _should_use_handoff(
+    latest_run: RunRecord | None,
+    envelope: HandoffEnvelope | None,
+) -> bool:
+    """Determine whether remote `fc/state` handoff state supersedes the local `latest_run`.
+
+    Handles:
+    - Preventing stale handoffs from hijacking newer (or same-second) `RunPhase.ABORTED` runs.
+    - Preferring `fc/state` when local run explicitly transitioned to `RunPhase.HANDED_OFF`.
+    - Breaking 1-second ISO timestamp ties deterministically using workflow stage progression.
+    """
+    if envelope is None:
+        return False
+    if latest_run is None:
+        return True
+
+    # Local dispatch explicitly handed off to remote converge; `fc/state` is authoritative
+    # regardless of 1-second timestamp boundaries or cross-host clock skew.
+    if latest_run.phase == RunPhase.HANDED_OFF:
+        return True
+
+    run_dt = parse_iso_utc(latest_run.updated_at)
+    env_dt = parse_iso_utc(envelope.updated_at)
+    if run_dt is not None and env_dt is not None:
+        if env_dt > run_dt:
+            cmp = 1
+        elif env_dt < run_dt:
+            cmp = -1
+        else:
+            cmp = 0
+    else:
+        if envelope.updated_at > latest_run.updated_at:
+            cmp = 1
+        elif envelope.updated_at < latest_run.updated_at:
+            cmp = -1
+        else:
+            cmp = 0
+
+    # Local merged run on an unarchived/non-merged spec yields to newer or same-second handoff.
+    if latest_run.phase == RunPhase.MERGED:
+        return cmp >= 0
+
+    # A stale or same-second handoff must NEVER hijack an explicit local ABORTED run.
+    if latest_run.phase == RunPhase.ABORTED:
+        return cmp > 0
+
+    # Active transient or NEEDS_HUMAN local run: strictly newer wins, ties break by stage progress.
+    if cmp > 0:
+        return True
+    if cmp < 0:
+        return False
+
+    # Exact 1-second timestamp tie (`cmp == 0`): break tie deterministically by workflow stage.
+    if envelope.state == HandoffState.MERGED:
+        return True
+    if latest_run.stage == RunStage.DISPATCH and envelope.stage in {
+        HandoffStage.HANDOFF,
+        HandoffStage.CONVERGE,
+        HandoffStage.DONE,
+    }:
+        return True
+    return latest_run.stage == RunStage.CONVERGE and envelope.stage == HandoffStage.DONE
+
+
+def _project_review_gate_status(spec: SpecContract) -> SpecContract:
+    """Project unapproved `READY` specs with `spec_review=True` to `REVIEW_REQUIRED`."""
+    if (
+        not spec.archived
+        and spec.status == SpecStatus.READY
+        and spec.spec_review
+        and not spec.spec_approved
+    ):
+        return spec.model_copy(update={"status": SpecStatus.REVIEW_REQUIRED})
+    return spec
+
+
+def project_spec_views(
+    specs: list[SpecContract],
+    *,
+    latest_runs_by_spec: dict[str, RunRecord],
+    run_counts_by_spec: dict[str, int],
+    spec_updated_by_id: dict[str, str],
+    cli_project_flag: str = "",
+    default_branch: str | None = None,
+    handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
+    include_body: bool = True,
+) -> list[SpecView]:
+    """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
+    if not specs:
+        return []
+
+    specs = [_project_review_gate_status(spec) for spec in specs]
+
+    safe_project_flag = _sanitize_cli_project_flag(cli_project_flag)
+    envelope_map: dict[str, HandoffEnvelope] = {}
+    if handoff_envelopes:
+        for key, env in handoff_envelopes.items():
+            envelope_map[key.strip().upper()] = env
+
+    by_id = {spec.id: spec for spec in specs}
+    dependents_map: dict[str, list[str]] = {spec.id: [] for spec in specs}
+    promos_by_source: dict[str, list[SpecContract]] = {}
+    members_by_branch: dict[str, list[SpecContract]] = {}
+    for spec in specs:
+        for dep_id in spec.depends_on:
+            if dep_id in dependents_map:
+                dependents_map[dep_id].append(spec.id)
+        if spec.status != SpecStatus.CLOSED:
+            members_by_branch.setdefault(spec.target_branch, []).append(spec)
+            if spec.is_promotion and spec.promote_from is not None:
+                promos_by_source.setdefault(spec.promote_from, []).append(spec)
+
+    # First pass: determine per-spec effective status & handoff selection so downstream
+    # landed/promotion calculations see `HandoffState.MERGED` consistently.
+    effective_by_id: dict[str, tuple[SpecStatus, bool, HandoffEnvelope | None]] = {}
+    for spec in specs:
+        spec_key = spec.id.strip().upper()
+        latest_run = latest_runs_by_spec.get(spec_key)
+        envelope = envelope_map.get(spec_key)
+
+        use_handoff = False
+        if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
+            effective_status = spec.status
+        else:
+            use_handoff = _should_use_handoff(latest_run, envelope)
+            if use_handoff and envelope is not None:
+                if envelope.state in _ACTIVE_HANDOFF_STATES:
+                    effective_status = SpecStatus.ACTIVE
+                elif envelope.state == HandoffState.NEEDS_HUMAN:
+                    effective_status = SpecStatus.NEEDS_HUMAN
+                elif envelope.state == HandoffState.MERGED:
+                    effective_status = SpecStatus.MERGED
+                else:
+                    effective_status = spec.status
+            elif latest_run is not None and latest_run.phase.is_transient:
+                effective_status = SpecStatus.ACTIVE
+            elif latest_run is not None and latest_run.phase == RunPhase.NEEDS_HUMAN:
+                effective_status = SpecStatus.NEEDS_HUMAN
+            else:
+                effective_status = spec.status
+
+        effective_by_id[spec.id] = (effective_status, use_handoff, envelope)
+
+    def _effective_status(item: SpecContract) -> SpecStatus:
+        return effective_by_id[item.id][0]
+
+    def _match_promotion(item: SpecContract) -> SpecContract | None:
+        candidates = [
+            promo for promo in promos_by_source.get(item.target_branch, []) if promo.id != item.id
+        ]
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+
+        active_candidates = [
+            promo
+            for promo in candidates
+            if not promo.archived and _effective_status(promo) != SpecStatus.MERGED
+        ]
+        merged_candidates = [
+            promo for promo in candidates if _effective_status(promo) == SpecStatus.MERGED
+        ]
+        if _effective_status(item) == SpecStatus.MERGED:
+            for promo in merged_candidates:
+                if item.id in promo.depends_on:
+                    return promo
+            for promo in active_candidates:
+                if item.id in promo.depends_on:
+                    return promo
+            if active_candidates:
+                return active_candidates[-1]
+            if merged_candidates:
+                return merged_candidates[-1]
+        else:
+            for promo in active_candidates:
+                if item.id in promo.depends_on:
+                    return promo
+            if active_candidates:
+                return active_candidates[-1]
+        return candidates[-1]
+
+    def _has_landed_on_default(item: SpecContract, visited: set[str] | None = None) -> bool:
+        if _effective_status(item) != SpecStatus.MERGED:
+            return False
+        if default_branch is not None and item.target_branch == default_branch:
+            return True
+        seen = set(visited) if visited is not None else set()
+        if item.id in seen:
+            return False
+        seen.add(item.id)
+        promo = _match_promotion(item)
+        if promo is None or _effective_status(promo) != SpecStatus.MERGED:
+            return False
+        if default_branch is None:
+            return True
+        return _has_landed_on_default(promo, seen)
+
+    views: list[SpecView] = []
+    for spec in specs:
+        spec_key = spec.id.strip().upper()
+        latest_run = latest_runs_by_spec.get(spec_key)
+        runs_count = run_counts_by_spec.get(spec_key, 0)
+        effective_status, use_handoff, envelope = effective_by_id[spec.id]
+        quoted_spec = shlex.quote(spec.id)
+
+        unmet = [
+            dep_id
+            for dep_id in spec.depends_on
+            if dep_id not in by_id or _effective_status(by_id[dep_id]) != SpecStatus.MERGED
+        ]
+
+        branch_member_ids: list[str] = []
+        branch_merged_count = 0
+        branch_total_count = 0
+        pending_branch_specs: list[str] = []
+        if spec.is_promotion and spec.promote_from is not None:
+            members = sorted(
+                (
+                    member
+                    for member in members_by_branch.get(spec.promote_from, [])
+                    if member.id != spec.id
+                ),
+                key=lambda member: member.id,
+            )
+            branch_member_ids = [member.id for member in members]
+            branch_total_count = len(members)
+            branch_merged_count = sum(
+                1 for member in members if _effective_status(member) == SpecStatus.MERGED
+            )
+            pending_branch_specs = [
+                member.id for member in members if _effective_status(member) != SpecStatus.MERGED
+            ]
+            if spec.wait_for_branch_specs:
+                for pending_id in pending_branch_specs:
+                    if pending_id not in unmet:
+                        unmet.append(pending_id)
+
+        matching_promo = _match_promotion(spec)
+        promotion_spec_id = matching_promo.id if matching_promo is not None else None
+
+        landed_on_default_branch = effective_status == SpecStatus.MERGED and _has_landed_on_default(
+            spec
+        )
+
+        active_gate: NeedsHumanGate | None = None
+        gate_reason = ""
+        suggested_cli: str | None = None
+        handoff_stage: HandoffStage | None = None
+        handoff_state: HandoffState | None = None
+        executor_host: str | None = None
+        dispatch_error_excerpt: str | None = None
+        projected_handoff: HandoffEnvelope | None = None
+        pr_number = latest_run.pr_number if latest_run else None
+        pr_url = latest_run.pr_url if latest_run else None
+        autofix_round = latest_run.autofix_round if latest_run else 0
+
+        if use_handoff and envelope is not None:
+            handoff_stage = envelope.stage
+            handoff_state = envelope.state
+            executor_host = envelope.executor_host
+            dispatch_error_excerpt = envelope.error_excerpt or None
+            projected_handoff = envelope
+            pr_number = envelope.pr_number
+            pr_url = envelope.pr_url
+            autofix_round = envelope.dispatch_rounds
+
+        if effective_status == SpecStatus.REVIEW_REQUIRED:
+            active_gate = NeedsHumanGate.SPEC_REVIEW_REQUIRED
+            gate_reason = "Spec contract requires human approval before autonomous dispatch."
+            suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+        elif effective_status == SpecStatus.NEEDS_HUMAN:
+            if use_handoff and envelope is not None and envelope.state == HandoffState.NEEDS_HUMAN:
+                active_gate = envelope.gate
+                gate_reason = envelope.reason
+                if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                    suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
+                    suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                else:
+                    suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+            elif latest_run is not None:
+                active_gate = latest_run.needs_human_gate
+                gate_reason = latest_run.status_reason
+                suggested_cli = latest_run.suggested_cli
+                if suggested_cli is None:
+                    if active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL:
+                        suggested_cli = f"forgecruise pr approve {quoted_spec}{safe_project_flag}"
+                    elif active_gate == NeedsHumanGate.SPEC_REVIEW_REQUIRED:
+                        suggested_cli = f"forgecruise spec approve {quoted_spec}{safe_project_flag}"
+                    else:
+                        suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+        elif effective_status == SpecStatus.DRAFT:
+            suggested_cli = f"forgecruise spec ready {quoted_spec}{safe_project_flag}"
+        elif effective_status == SpecStatus.READY and not unmet:
+            suggested_cli = f"forgecruise run once --spec {quoted_spec}{safe_project_flag}"
+
+        is_live = (
+            use_handoff and envelope is not None and envelope.state in _ACTIVE_HANDOFF_STATES
+        ) or (
+            not use_handoff
+            and latest_run is not None
+            and latest_run.phase.is_transient
+            and effective_status == SpecStatus.ACTIVE
+        )
+        needs_you = (
+            effective_status in {SpecStatus.REVIEW_REQUIRED, SpecStatus.NEEDS_HUMAN}
+            or active_gate is not None
+        )
+
+        effective_updated_at = spec_updated_by_id.get(spec_key)
+        if latest_run is not None:
+            effective_updated_at = pick_newer_iso(effective_updated_at, latest_run.updated_at)
+        if use_handoff and envelope is not None:
+            effective_updated_at = pick_newer_iso(effective_updated_at, envelope.updated_at)
+
+        base_payload = spec.model_dump()
+        base_payload["status"] = effective_status
+        if not include_body:
+            base_payload["body_markdown"] = ""
+
+        views.append(
+            SpecView(
+                **base_payload,
+                dependents=sorted(dependents_map.get(spec.id, [])),
+                unmet_dependencies=unmet,
+                active_gate=active_gate,
+                gate_reason=gate_reason,
+                suggested_cli=suggested_cli,
+                latest_run_id=latest_run.id if latest_run else None,
+                latest_run_phase=latest_run.phase if latest_run else None,
+                autofix_round=autofix_round,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                updated_at=effective_updated_at,
+                runs_count=runs_count,
+                latest_run_started_at=latest_run.started_at if latest_run else None,
+                branch_member_ids=branch_member_ids,
+                branch_merged_count=branch_merged_count,
+                branch_total_count=branch_total_count,
+                pending_branch_specs=pending_branch_specs,
+                promotion_spec_id=promotion_spec_id,
+                landed_on_default_branch=landed_on_default_branch,
+                handoff_stage=handoff_stage,
+                handoff_state=handoff_state,
+                executor_host=executor_host,
+                dispatch_error_excerpt=dispatch_error_excerpt,
+                handoff=projected_handoff,
+                is_live=is_live,
+                needs_you=needs_you,
+                project_default_branch=default_branch,
+            )
+        )
+    return views
+
+
+def build_spec_views(
+    store: RuntimeStore,
+    specs: list[SpecContract],
+    *,
+    cli_project_flag: str = "",
+    default_branch: str | None = None,
+    handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
+    include_body: bool = True,
+) -> list[SpecView]:
+    """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
+    if not specs:
+        return []
+    latest_runs_by_spec, run_counts_by_spec, spec_updated_by_id = (
+        store.fetch_spec_projection_inputs()
+    )
+    return project_spec_views(
+        specs,
+        latest_runs_by_spec=latest_runs_by_spec,
+        run_counts_by_spec=run_counts_by_spec,
+        spec_updated_by_id=spec_updated_by_id,
+        cli_project_flag=cli_project_flag,
+        default_branch=default_branch,
+        handoff_envelopes=handoff_envelopes,
+        include_body=include_body,
+    )
+
+
+# ----------------------------------------------------------------------
+# Uniform Secret Redaction (HTTP / SSE / CLI)
+# ----------------------------------------------------------------------
+
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|PRIVATE-TOKEN:\s*\S+"
+    r"|Authorization:\s*\S+(?:\s+\S+)?"
+    r"|(?-i:Bearer)\s+[A-Za-z0-9._\-+/=]{6,}"
+    r"|\bBasic\s+(?-i:(?=[A-Za-z0-9+/]*[0-9A-Z+/=]))(?-i:[a-zA-Z0-9+/]{6,}={0,2})"
+    r"|gh[pousr]_[A-Za-z0-9_]{10,}"
+    r"|github_pat_[A-Za-z0-9_]{10,}"
+    r"|gl(?:pat|rt|dt|cbt|oas|ft)-[A-Za-z0-9_\-]{6,}"
+    r"|ATBB[A-Za-z0-9_\-]{6,}"
+    r"|ATCTT[A-Za-z0-9_\-=]{6,}"
+    r"|BBDC-[A-Za-z0-9_\-]{6,}"
+    r"|\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r")",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"(https?|ssh)://([^/\s]+)@", re.IGNORECASE)
+
+
+def redact_text(raw: str) -> str:
+    """Uniformly redact tokens, private keys, and URL-embedded credentials from text."""
+    if not raw:
+        return raw
+    cleaned = _SECRET_TOKEN_RE.sub("[REDACTED]", raw)
+    cleaned = _URL_USERINFO_RE.sub(
+        lambda m: m.group() if m.group().lower() == "ssh://git@" else f"{m.group(1)}://[REDACTED]@",
+        cleaned,
+    )
+    return cleaned
+
+
+def redact_optional_text(raw: str | None) -> str | None:
+    """Redact an optional string while preserving None."""
+    if raw is None:
+        return None
+    return redact_text(raw)
+
+
+def redact_repo_url(repo_url: str | None) -> str | None:
+    """Redact any embedded credentials (`user:pass@` or `token@`) in a Git repository URL."""
+    if repo_url is None:
+        return None
+    return redact_text(repo_url)
+
+
+def redact_payload(value: Any) -> Any:
+    """Recursively redact secrets inside JSON-serializable payloads."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {k: redact_payload(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_payload(v) for v in value]
+    return value
+
+
+def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
+    """Return a copy of `env` with secrets redacted in diagnostic excerpts and reasons."""
+    return env.model_copy(
+        update={
+            "reason": redact_text(env.reason),
+            "verify_profile": redact_optional_text(env.verify_profile),
+            "error_excerpt": redact_text(env.error_excerpt),
+            "pr_url": redact_optional_text(env.pr_url),
+        }
+    )
+
+
+def redact_spec_view(view: SpecView) -> SpecView:
+    """Return a copy of `view` with secrets redacted from gate/handoff diagnostic fields."""
+    return view.model_copy(
+        update={
+            "gate_reason": redact_text(view.gate_reason),
+            "verify_cmd": redact_optional_text(view.verify_cmd),
+            "title": redact_text(view.title),
+            "body_markdown": redact_text(view.body_markdown),
+            "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
+            "pr_url": redact_optional_text(view.pr_url),
+            "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
+        }
+    )
+
+
+def redact_run_record(run: RunRecord) -> RunRecord:
+    """Return a copy of `run` with secrets redacted from reason and URL fields."""
+    return run.model_copy(
+        update={
+            "status_reason": redact_text(run.status_reason),
+            "pr_url": redact_optional_text(run.pr_url),
+        }
+    )
+
+
+def redact_run_detail(detail: RunDetail) -> RunDetail:
+    """Return a copy of `detail` with secrets redacted from steps, findings, and reasons."""
+    steps = [
+        step.model_copy(
+            update={
+                "summary": redact_text(step.summary),
+                "output_excerpt": redact_text(step.output_excerpt),
+                "diff_excerpt": redact_text(step.diff_excerpt),
+            }
+        )
+        for step in detail.steps
+    ]
+    findings = [
+        finding.model_copy(
+            update={
+                "title": redact_text(finding.title),
+                "detail": redact_text(finding.detail),
+                "evidence_trace": redact_text(finding.evidence_trace),
+                "disposition_reason": redact_text(finding.disposition_reason),
+            }
+        )
+        for finding in detail.findings
+    ]
+    return detail.model_copy(
+        update={
+            "status_reason": redact_text(detail.status_reason),
+            "pr_url": redact_optional_text(detail.pr_url),
+            "steps": steps,
+            "findings": findings,
+        }
+    )
+
+
+def redact_runtime_event(event: RuntimeEvent) -> RuntimeEvent:
+    """Return a copy of `event` with secrets redacted from message and payload."""
+    return event.model_copy(
+        update={
+            "message": redact_text(event.message),
+            "payload": redact_payload(event.payload),
+        }
+    )
+
+
+def redact_lesson(lesson: Lesson) -> Lesson:
+    return lesson.model_copy(
+        update={
+            "title": redact_text(lesson.title),
+            "cue": redact_text(lesson.cue),
+            "guidance": redact_text(lesson.guidance),
+            "counterexample": redact_text(lesson.counterexample),
+        }
+    )
+
+
+def redact_harness_snapshot(snapshot: HarnessSnapshot) -> HarnessSnapshot:
+    """Return a copy of `snapshot` with secrets redacted from diagnostic text fields."""
+    clusters = [
+        cluster.model_copy(
+            update={
+                "sample_title": redact_text(cluster.sample_title),
+                "sample_reason": redact_text(cluster.sample_reason),
+            }
+        )
+        for cluster in snapshot.clusters
+    ]
+    suggestions = [
+        sug.model_copy(
+            update={
+                "evidence": redact_text(sug.evidence),
+            }
+        )
+        for sug in snapshot.suggestions
+    ]
+    return snapshot.model_copy(
+        update={
+            "clusters": clusters,
+            "suggestions": suggestions,
+            "lessons": [redact_lesson(item) for item in snapshot.lessons],
+        }
+    )
+
+
+# ----------------------------------------------------------------------
+# Shared Strictly Read-Only Query Helpers (CLI + HTTP API Parity)
+# ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReadOnlyStoreResult:
+    """Outcome of opening a project SQLite database strictly in `mode=ro`."""
+
+    store: RuntimeStore | None
+    status: str  # "ok" | "missing" | "migration_required" | "error"
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class HandoffSnapshotResult:
+    """Read-only pinned-OID `fc/state` snapshot and honest freshness metadata."""
+
+    envelopes: dict[str, HandoffEnvelope]
+    snapshot_at: str | None
+    freshness: str  # "disabled" | "local_ref" | "empty" | "unavailable"
+
+
+def open_readonly_runtime_store(db_path: Path) -> ReadOnlyStoreResult:
+    """Open `db_path` strictly in `mode=ro` without creating files or running DDL."""
+    from forgecruise.store import LATEST_SCHEMA_VERSION, RuntimeStore
+
+    if not db_path.is_file():
+        return ReadOnlyStoreResult(store=None, status="missing", error=None)
+
+    store: RuntimeStore | None = None
+    try:
+        store = RuntimeStore(db_path, read_only=True)
+        version = store.schema_version()
+        if version < LATEST_SCHEMA_VERSION:
+            store.close()
+            return ReadOnlyStoreResult(
+                store=None,
+                status="migration_required",
+                error=(
+                    f"Runtime database {db_path.name} is at schema v{version} "
+                    f"(requires v{LATEST_SCHEMA_VERSION}); run a mutating CLI command to migrate."
+                ),
+            )
+        # Lightweight sanity check that core tables are readable on corrupt/empty files.
+        store.latest_event_id()
+        return ReadOnlyStoreResult(store=store, status="ok", error=None)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        if store is not None:
+            with contextlib.suppress(Exception):
+                store.close()
+        return ReadOnlyStoreResult(store=None, status="error", error=str(exc))
+
+
+def load_handoff_envelopes_readonly(
+    ctx: WorkspaceContext,
+    cfg: ProjectConfig | None = None,
+) -> HandoffSnapshotResult:
+    """Read `fc/state` envelopes strictly via pinned-OID `read_envelopes_snapshot()`."""
+    from forgecruise.config import HandoffMode, WorkspaceMode
+    from forgecruise.handoff import GitStateChannel, HandoffError
+
+    effective_cfg = cfg if cfg is not None else ctx.config
+    if effective_cfg.handoff_mode != HandoffMode.GIT_STATE:
+        return HandoffSnapshotResult(envelopes={}, snapshot_at=None, freshness="disabled")
+
+    channel = GitStateChannel(
+        ctx.workspace_root,
+        handoff_branch=effective_cfg.handoff_branch,
+        single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
+    )
+    project_filter = ctx.project_id if ctx.mode == WorkspaceMode.MULTI_PROJECT else None
+    try:
+        envelopes = channel.read_envelopes_snapshot(project_id=project_filter)
+    except HandoffError:
+        return HandoffSnapshotResult(envelopes={}, snapshot_at=None, freshness="unavailable")
+
+    if not envelopes:
+        return HandoffSnapshotResult(envelopes={}, snapshot_at=None, freshness="empty")
+
+    by_id: dict[str, HandoffEnvelope] = {}
+    newest_ts: str | None = None
+    for item in envelopes:
+        by_id[item.spec_id.upper()] = item
+        newest_ts = pick_newer_iso(newest_ts, item.updated_at)
+    return HandoffSnapshotResult(envelopes=by_id, snapshot_at=newest_ts, freshness="local_ref")
+
+
+def matches_owner_filter(spec_owner: str | None, target_owner: str | None) -> bool:
+    """Case-insensitive owner match helper shared by CLI and HTTP API."""
+    if target_owner is None or not target_owner.strip():
+        return True
+    return spec_owner is not None and spec_owner.strip().lower() == target_owner.strip().lower()
+
+
+def read_project_specs(
+    ctx: WorkspaceContext, errors: list[str] | None = None
+) -> list[SpecContract]:
+    from forgecruise.specs import FilesystemSpecStore
+
+    try:
+        return FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root).list_specs(
+            include_archived=True
+        )
+    except (OSError, ValueError) as exc:
+        if errors is not None:
+            errors.append(f"Cannot read Spec contracts ({type(exc).__name__})")
+        return []
+
+
+def query_project_spec_views(
+    ctx: WorkspaceContext,
+    *,
+    cfg: ProjectConfig | None = None,
+    store: RuntimeStore | None = None,
+    specs: list[SpecContract] | None = None,
+    handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
+    include_body: bool = True,
+    include_archived: bool = True,
+    owner: str | None = None,
+    target_branch: str | None = None,
+    redact: bool = True,
+    runtime_errors: list[str] | None = None,
+) -> list[SpecView]:
+    """Unified strictly read-only SpecView query shared by CLI and HTTP API."""
+    effective_cfg = cfg if cfg is not None else ctx.config
+    all_specs = specs if specs is not None else read_project_specs(ctx, runtime_errors)
+    resolved_envelopes = (
+        handoff_envelopes
+        if handoff_envelopes is not None
+        else load_handoff_envelopes_readonly(ctx, effective_cfg).envelopes
+    )
+
+    views: list[SpecView] | None = None
+    if store is not None:
+        try:
+            views = build_spec_views(
+                store,
+                all_specs,
+                cli_project_flag=ctx.cli_project_flag,
+                default_branch=effective_cfg.default_branch,
+                handoff_envelopes=resolved_envelopes,
+                include_body=include_body,
+            )
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError) as exc:
+            # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
+            if runtime_errors is not None:
+                runtime_errors.append(f"Cannot read runtime projection ({type(exc).__name__})")
+            views = None
+    if views is None:
+        views = project_spec_views(
+            all_specs,
+            latest_runs_by_spec={},
+            run_counts_by_spec={},
+            spec_updated_by_id={},
+            cli_project_flag=ctx.cli_project_flag,
+            default_branch=effective_cfg.default_branch,
+            handoff_envelopes=resolved_envelopes,
+            include_body=include_body,
+        )
+
+    if ctx.project_id is not None:
+        views = [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
+    if not include_archived:
+        views = [view for view in views if not view.archived]
+    clean_owner = owner.strip() if owner and owner.strip() else None
+    if clean_owner is not None:
+        views = [view for view in views if matches_owner_filter(view.owner, clean_owner)]
+    clean_branch = target_branch.strip() if target_branch and target_branch.strip() else None
+    if clean_branch is not None:
+        views = [
+            view
+            for view in views
+            if view.target_branch == clean_branch or view.promote_from == clean_branch
+        ]
+    if redact:
+        views = [redact_spec_view(view) for view in views]
+    return views
+
+
+def query_project_harness_snapshot(
+    ctx: WorkspaceContext,
+    *,
+    specs: list[SpecContract] | None = None,
+    store: RuntimeStore | None = None,
+    owner: str | None = None,
+    redact: bool = True,
+) -> HarnessSnapshot:
+    """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
+    from forgecruise.harness.diagnostics import build_harness_snapshot
+    from forgecruise.harness.lessons import FilesystemLessonStore
+
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    specs = read_project_specs(ctx) if specs is None else specs
+    resolved_spec_ids = {
+        spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+    }
+
+    clean_owner = owner.strip() if owner and owner.strip() else None
+    runs = []
+    findings = []
+    steps = []
+    if store is not None:
+        try:
+            runs = store.list_runs()
+            if ctx.project_id is not None:
+                runs = [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
+            if clean_owner is not None:
+                matching_ids = {
+                    spec.id for spec in specs if matches_owner_filter(spec.owner, clean_owner)
+                }
+                runs = [run for run in runs if run.spec_id in matching_ids]
+            run_ids = {run.id for run in runs}
+            findings = [
+                (
+                    f.model_copy(update={"project_id": ctx.project_id})
+                    if ctx.project_id is not None
+                    else f
+                )
+                for f in store.list_all_findings()
+                if f.run_id in run_ids
+            ]
+            steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
+        except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
+            runs = []
+            findings = []
+            steps = []
+
+    lessons = lesson_store.list_lessons(strict=False)
+    if ctx.project_id is not None:
+        lessons = [lesson.model_copy(update={"project_id": ctx.project_id}) for lesson in lessons]
+
+    snapshot = build_harness_snapshot(
+        runs=runs,
+        findings=findings,
+        lessons=lessons,
+        steps=steps,
+        cli_project_flag=ctx.cli_project_flag,
+        resolved_spec_ids=resolved_spec_ids,
+        project_id=ctx.project_id,
+    )
+    return redact_harness_snapshot(snapshot) if redact else snapshot

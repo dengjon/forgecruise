@@ -18,8 +18,6 @@ from forgecruise.models import (
     FindingVerificationVerdict,
     Lesson,
     MergeStrategy,
-    PocGateMode,
-    PocProposal,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -210,11 +208,13 @@ def test_filesystem_spec_store_concurrent_archive_list_sync_and_restore(tmp_path
 @pytest.mark.parametrize(
     ("paths_a", "paths_b", "expected"),
     [
-        # Empty / unrestricted lists are optimistically non-blocking
-        ([], ["forgecruise/config.py"], False),
-        (["forgecruise/config.py"], [], False),
-        ([], [], False),
-        # Dotfile / dotdir normalization & collision avoidance
+        # Empty / unrestricted lists conservatively conflict with any sibling Spec
+        ([], ["forgecruise/config.py"], True),
+        (["forgecruise/config.py"], [], True),
+        ([], [], True),
+        # Dot-directory and dotfile normalization & collision avoidance
+        (["docs/v1.0"], ["docs/*/README.md"], True),
+        (["pkg.d"], ["pkg.d/init.py"], True),
         ([".github/workflows/ci.yml"], [".github/"], True),
         (["./.github/workflows/ci.yml"], [".github/"], True),
         ([".github/"], ["github/"], False),
@@ -232,7 +232,7 @@ def test_filesystem_spec_store_concurrent_archive_list_sync_and_restore(tmp_path
         (["forgecruise/api/app.py"], ["forgecruise/api/*.ts"], False),
         (["forgecruise/api/app.py"], ["forgecruise/api/*.py"], True),
         (["forgecruise/api/app.py"], ["forgecruise/**/*.py"], True),
-        (["forgecruise/api/app.py"], ["forgecruise/**/*.ts"], False),
+        (["forgecruise/api/app.py"], ["forgecruise/**/*.ts"], True),
         (["forgecruise/api/*.py"], ["forgecruise/api/*.ts"], False),
         (["forgecruise/api/sub/"], ["forgecruise/api/*.py"], False),
         (["forgecruise/api/sub/"], ["forgecruise/api/**"], True),
@@ -240,6 +240,7 @@ def test_filesystem_spec_store_concurrent_archive_list_sync_and_restore(tmp_path
         (["forgecruise/api/a?.py"], ["forgecruise/api/?b.py"], True),
         (["forgecruise/api"], ["forgecruise/api/*.py"], True),
         (["**"], ["forgecruise/api/app.py"], True),
+        (["."], ["forgecruise/api/app.py"], True),
         # Multi-entry lists
         (
             ["forgecruise/config.py", "forgecruise/store.py"],
@@ -339,27 +340,31 @@ def test_sandbox_verify_semaphore_and_local_adapter_serialized_merge(
     sha_b = sandbox.commit_all(wt_b, "feat: add file_b")
 
     # Verify verify_semaphore bounds run_verify AND trial-merge does NOT double-acquire
+    import forgecruise.workspace as workspace_mod
+
     active_lock = threading.Lock()
     active_count = 0
     peak_count = 0
-    real_run = subprocess.run
+    real_bounded = workspace_mod.run_subprocess_bounded
     start_barrier = threading.Barrier(2)
 
-    def _instrumented_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _instrumented_bounded(*args: Any, **kwargs: Any) -> Any:
         nonlocal active_count, peak_count
         cmd = args[0]
-        is_verify = isinstance(cmd, list) and len(cmd) >= 3 and cmd[:2] == ["/bin/sh", "-c"]
+        is_verify = (
+            isinstance(cmd, (list, tuple)) and len(cmd) >= 3 and list(cmd[:2]) == ["/bin/sh", "-c"]
+        )
         if is_verify:
             with active_lock:
                 active_count += 1
                 peak_count = max(peak_count, active_count)
             try:
                 time.sleep(0.05)
-                return real_run(*args, **kwargs)
+                return real_bounded(*args, **kwargs)
             finally:
                 with active_lock:
                     active_count -= 1
-        return real_run(*args, **kwargs)
+        return real_bounded(*args, **kwargs)
 
     # Advance main slightly via a third branch so run_verify_with_trial_merge triggers trial merge
     adapter = LocalGitAdapter(temp_repo, runtime_store, repo_locks=repo_locks)
@@ -387,7 +392,7 @@ def test_sandbox_verify_semaphore_and_local_adapter_serialized_merge(
     )
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(subprocess, "run", _instrumented_run)
+    monkeypatch.setattr(workspace_mod, "run_subprocess_bounded", _instrumented_bounded)
     verify_errors: list[BaseException] = []
     try:
 
@@ -504,7 +509,7 @@ def test_repo_manager_uses_gc_auto_0_and_git_admin_lock(tmp_path: Path) -> None:
     assert "gc.auto=0" in fetch_cmd
 
 
-def test_review_orchestrator_agent_call_semaphore_bounds_sharded_skeptic_and_poc(
+def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
     temp_repo: Path,
 ) -> None:
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["tests/"])
@@ -554,21 +559,11 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_skeptic_and_poc
                 if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
                     verdicts = [
                         FindingVerificationVerdict(
-                            finding_id=f.id, confirmed=True, rationale="confirmed"
+                            finding_id=f.id, confirmed=False, rationale="refuted"
                         )
                         for f in request.prior_findings
                     ]
                     return ReviewResult(summary="verified", verdicts=verdicts)
-                if request.review_mode == ReviewMode.POC_GENERATION:
-                    proposals = [
-                        PocProposal(
-                            finding_id=f.id,
-                            repro_possible=False,
-                            rationale="not reproducible",
-                        )
-                        for f in request.prior_findings
-                    ]
-                    return ReviewResult(summary="poc", poc_proposals=proposals)
                 return ReviewResult(summary="clean")
             finally:
                 with counter_lock:
@@ -595,7 +590,6 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_skeptic_and_poc
         max_review_shards=6,
         max_parallel_shards=3,
         skeptic_verifier_mode="blocking_only",
-        poc_gate_mode=PocGateMode.BLOCKING_ONLY,
     )
     agent_sem = threading.Semaphore(1)
     orchestrator = ReviewOrchestrator(
@@ -618,5 +612,4 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_skeptic_and_poc
     assert peak_calls == 1
     assert seen_modes.count(ReviewMode.SHARD) >= 2
     assert ReviewMode.SKEPTIC_VERIFY in seen_modes
-    assert ReviewMode.POC_GENERATION in seen_modes
-    assert res.passed is True  # PoC generator declared non-reproducible -> downgraded
+    assert res.passed is True  # Skeptic verifier refuted -> downgraded

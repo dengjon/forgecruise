@@ -1,0 +1,375 @@
+"""`SpecImmutabilityGuard` and `CodingExecutor` with bounded continuation and try/finally seal."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+from pathlib import Path
+from typing import Any
+
+from forgecruise._safe_files import read_checked, replace_checked
+from forgecruise.engine._helpers import _excerpt, call_with_optional_stop_event
+from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    HandoffStage,
+    Lesson,
+    ReviewFinding,
+    RunRecord,
+    SpecContract,
+    StepKind,
+    StepStatus,
+)
+from forgecruise.ports import AgentRunner
+from forgecruise.review import split_unified_diff_by_file
+from forgecruise.runners._protocol import RunnerTimeoutError
+from forgecruise.specs import FilesystemSpecStore
+
+
+class SpecImmutabilityGuard:
+    """Guard the exact contract bytes without following replacement symlinks."""
+
+    def __init__(self, spec_store: FilesystemSpecStore, spec: SpecContract) -> None:
+        self.spec_store = spec_store
+        self.spec = spec
+        self.spec_path = spec_store.resolve_spec_path(spec)
+        self.root = spec_store.repo_root.absolute()
+        self.relative = self.spec_path.absolute().relative_to(self.root)
+        original = read_checked(self.root, self.relative)
+        if original is None:
+            raise FileNotFoundError(self.spec_path)
+        self.original_bytes = original
+
+    def check_and_restore(self) -> str | None:
+        """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
+        with self.spec_store.locked():
+            try:
+                current = read_checked(self.root, self.relative)
+                if current == self.original_bytes:
+                    return None
+                replace_checked(self.root, self.relative, self.original_bytes)
+            except OSError as exc:
+                return f"Unsafe Spec contract path for {self.spec.id}, restoration refused: {exc}"
+            change = "deleted" if current is None else "mutated"
+            return (
+                f"Spec contract {self.spec.id} was {change} during execution and has been restored."
+            )
+
+
+class CodingExecutor:
+    """Runs coding & Auto-Fix with continuation, `(model, effort)` routing, and immutability."""
+
+    def __init__(self, runtime: EngineRuntime) -> None:
+        self.runtime = runtime
+
+    @staticmethod
+    def build_continuation_context(
+        *,
+        changed_files: list[str],
+        diff_text: str,
+        partial_output: str,
+        timeout_sec: int,
+        attempt: int,
+        max_continuations: int,
+    ) -> str:
+        stats_by_file: dict[str, tuple[int, int]] = {}
+        for rel_path, chunk in split_unified_diff_by_file(diff_text):
+            added = sum(
+                1 for ln in chunk.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+            )
+            removed = sum(
+                1 for ln in chunk.splitlines() if ln.startswith("-") and not ln.startswith("---")
+            )
+            stats_by_file[rel_path] = (added, removed)
+
+        lines = [
+            f"- Previous attempt timed out after `{timeout_sec}s` "
+            f"(launching continuation `{attempt}/{max_continuations}`).",
+            f"- Preserved changed files in worktree ({len(changed_files)} total):",
+        ]
+        for rel_path in changed_files[:50]:
+            if rel_path in stats_by_file:
+                added, removed = stats_by_file[rel_path]
+                lines.append(f"  - `{rel_path}` (+{added}/-{removed})")
+            else:
+                lines.append(f"  - `{rel_path}` (new/untracked or binary)")
+        if len(changed_files) > 50:
+            lines.append(f"  - ... and {len(changed_files) - 50} more file(s)")
+
+        excerpt = _excerpt(partial_output, limit=1600)
+        if excerpt:
+            lines.extend(
+                ["- Bounded partial output from timed-out turn:", "```text", excerpt, "```"]
+            )
+        return "\n".join(lines)
+
+    def run_coding(
+        self,
+        *,
+        spec: SpecContract,
+        run: RunRecord,
+        worktree_path: Path,
+        base_sha: str,
+        round_num: int,
+        is_autofix: bool,
+        active_lessons: list[Lesson],
+        prior_findings: list[ReviewFinding],
+        verify_failure_output: str,
+        immutability_guard: SpecImmutabilityGuard | None = None,
+        immutability_spec: SpecContract | None = None,
+        runner: AgentRunner | None = None,
+        stage: str = "dispatch",
+        session_ref: str | None = None,
+        handoff_stage: HandoffStage | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[RunRecord, bool]:
+        effective_runner = runner or self.runtime.runner
+        active_session_ref = session_ref if session_ref is not None else run.coding_session_ref
+        lesson_ids = [lesson.id for lesson in active_lessons]
+        effective_timeout = spec.coding_timeout_sec or self.runtime.config.coding_timeout_sec
+        max_cont = (
+            spec.max_coding_continuations
+            if spec.max_coding_continuations is not None
+            else self.runtime.config.max_coding_continuations
+        )
+        eff_model, eff_effort = self.runtime.resolve_coding_model_effort(spec, stage=stage)
+        step_kind = StepKind.AUTOFIX if is_autofix else StepKind.CODING
+        stage_label = f"Auto-Fix round {round_num}" if is_autofix else "Coding runner"
+        duration_field = "autofix_ms" if is_autofix else "coding_ms"
+        target_spec = immutability_spec or spec
+
+        attempt = 0
+        continuation_context = ""
+        total_elapsed_ms = 0
+
+        while True:
+            if attempt == 0:
+                summary = (
+                    f"Running Auto-Fix round {round_num}"
+                    if is_autofix
+                    else f"Running Coding Agent in isolated worktree ({run.branch_name})"
+                )
+            elif is_autofix:
+                summary = f"Running Auto-Fix round {round_num} continuation {attempt}/{max_cont}"
+            else:
+                summary = (
+                    f"Running Coding Agent continuation {attempt}/{max_cont} ({run.branch_name})"
+                )
+
+            attempt_step = self.runtime.record_step(
+                run.id,
+                round_num,
+                step_kind,
+                StepStatus.RUNNING,
+                summary,
+                lessons_injected=lesson_ids,
+                finished=False,
+            )
+            before_snapshot = self.runtime.sandbox.snapshot_worktree_state(worktree_path)
+            request = CodingRequest(
+                run_id=run.id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                round_num=round_num,
+                is_autofix=is_autofix,
+                prior_findings=prior_findings,
+                verify_failure_output=verify_failure_output,
+                session_ref=active_session_ref,
+                timeout_sec=effective_timeout,
+                continuation_attempt=attempt,
+                continuation_context=continuation_context,
+                model=eff_model,
+                effort=eff_effort,
+            )
+            sem_ctx = (
+                self.runtime.agent_call_semaphore
+                if self.runtime.agent_call_semaphore is not None
+                else contextlib.nullcontext()
+            )
+
+            coding_res: CodingResult | None = None
+            caught_exc: Exception | None = None
+            guard_violation: str | None = None
+            try:
+                with sem_ctx:
+                    coding_res = call_with_optional_stop_event(
+                        effective_runner.run_coding,
+                        request,
+                        active_lessons,
+                        stop_event=stop_event,
+                    )
+            except Exception as exc:
+                caught_exc = exc
+            finally:
+                if immutability_guard is not None:
+                    guard_violation = immutability_guard.check_and_restore()
+
+            if caught_exc is not None and getattr(caught_exc, "preserve_worktree", False):
+                self.runtime.finish_step(attempt_step, StepStatus.FAILED, str(caught_exc))
+                return self.runtime.pause_cb(
+                    target_spec,
+                    run,
+                    f"Agent cancellation could not be confirmed, preserving worktree: {caught_exc}",
+                    handoff_stage=handoff_stage,
+                ), False
+            if isinstance(caught_exc, RunnerTimeoutError):
+                total_elapsed_ms += caught_exc.elapsed_ms
+                cur_ms = run.autofix_ms if is_autofix else run.coding_ms
+                run = self.runtime.store.update_run(
+                    run.model_copy(update={duration_field: cur_ms + caught_exc.elapsed_ms})
+                )
+                self.runtime.finish_step(
+                    attempt_step,
+                    StepStatus.FAILED,
+                    (
+                        f"{stage_label} timed out after {caught_exc.timeout_sec}s "
+                        f"(attempt {attempt + 1})"
+                    ),
+                    duration_ms=caught_exc.elapsed_ms,
+                    output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
+                )
+                boundary = self.runtime.sandbox.check_path_boundaries(worktree_path, base_sha, spec)
+                run = self.runtime.store.update_run(
+                    run.model_copy(update={"changed_files": boundary.changed_files})
+                )
+                if guard_violation is not None or not boundary.passed:
+                    parts = [
+                        p
+                        for p in (guard_violation, "" if boundary.passed else boundary.reason)
+                        if p
+                    ]
+                    return self.trip_path_violation(
+                        target_spec, run, round_num, "; ".join(parts), handoff_stage
+                    ), False
+
+                if not getattr(caught_exc, "cancellation_confirmed", True):
+                    unconfirmed = (
+                        f"{stage_label} timed out after {caught_exc.timeout_sec}s and turn "
+                        "cancellation could not be confirmed; pausing to preserve worktree."
+                    )
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        unconfirmed,
+                        handoff_stage=handoff_stage,
+                        error_excerpt=caught_exc.partial_output or unconfirmed,
+                    ), False
+
+                if self.runtime.sandbox.snapshot_worktree_state(worktree_path) == before_snapshot:
+                    stalled = (
+                        f"{stage_label} stalled and timed out after {caught_exc.timeout_sec}s "
+                        f"with zero worktree progress (attempt {attempt + 1})."
+                    )
+                    return self.runtime.pause_cb(
+                        target_spec,
+                        run,
+                        stalled,
+                        handoff_stage=handoff_stage,
+                        error_excerpt=caught_exc.partial_output or stalled,
+                    ), False
+
+                if attempt < max_cont:
+                    if stop_event is not None and stop_event.is_set():
+                        msg = (
+                            f"{stage_label} interrupted by graceful shutdown before "
+                            f"continuation {attempt + 1}/{max_cont}."
+                        )
+                        return self.runtime.pause_cb(
+                            target_spec,
+                            run,
+                            msg,
+                            handoff_stage=handoff_stage,
+                            error_excerpt=caught_exc.partial_output or msg,
+                        ), False
+                    next_attempt = attempt + 1
+                    diff_text = self.runtime.sandbox.get_diff(worktree_path, base_sha)
+                    continuation_context = self.build_continuation_context(
+                        changed_files=boundary.changed_files,
+                        diff_text=diff_text,
+                        partial_output=caught_exc.partial_output,
+                        timeout_sec=caught_exc.timeout_sec,
+                        attempt=next_attempt,
+                        max_continuations=max_cont,
+                    )
+                    self.runtime.store.append_event(
+                        "run.coding_continuation",
+                        (
+                            f"{stage_label} timed out after {caught_exc.timeout_sec}s with "
+                            f"progress ({len(boundary.changed_files)} changed file(s)); launching "
+                            f"continuation {next_attempt}/{max_cont}."
+                        ),
+                        spec_id=spec.id,
+                        run_id=run.id,
+                        payload={
+                            "continuation_attempt": next_attempt,
+                            "max_continuations": max_cont,
+                            "timeout_sec": caught_exc.timeout_sec,
+                            "changed_files_count": len(boundary.changed_files),
+                        },
+                    )
+                    attempt = next_attempt
+                    continue
+
+                elapsed_sec = round(total_elapsed_ms / 1000.0, 1)
+                exhausted = (
+                    f"{stage_label} timed out and exhausted continuation budget after "
+                    f"{attempt + 1} attempt(s) ({max_cont} continuation(s) max, {elapsed_sec}s "
+                    f"elapsed; {len(boundary.changed_files)} changed file(s) preserved "
+                    "in worktree)."
+                )
+                return self.runtime.pause_cb(
+                    target_spec,
+                    run,
+                    exhausted,
+                    handoff_stage=handoff_stage,
+                    error_excerpt=caught_exc.partial_output or exhausted,
+                ), False
+
+            if caught_exc is not None:
+                self.runtime.finish_step(
+                    attempt_step, StepStatus.FAILED, f"{stage_label} failed: {caught_exc}"
+                )
+                if guard_violation is not None:
+                    return self.trip_path_violation(
+                        target_spec, run, round_num, guard_violation, handoff_stage
+                    ), False
+                return self.runtime.pause_cb(
+                    target_spec,
+                    run,
+                    f"{stage_label} failed: {caught_exc}",
+                    handoff_stage=handoff_stage,
+                    error_excerpt=str(caught_exc),
+                ), False
+
+            assert coding_res is not None
+            self.runtime.finish_step(
+                attempt_step,
+                StepStatus.PASSED,
+                coding_res.summary,
+                duration_ms=coding_res.duration_ms,
+                output_excerpt=_excerpt(coding_res.output_log),
+            )
+            cur_ms = run.autofix_ms if is_autofix else run.coding_ms
+            updates: dict[str, Any] = {duration_field: cur_ms + coding_res.duration_ms}
+            if coding_res.session_ref:
+                updates["coding_session_ref"] = coding_res.session_ref
+            run = self.runtime.store.update_run(run.model_copy(update=updates))
+
+            if guard_violation is not None:
+                return self.trip_path_violation(
+                    target_spec, run, round_num, guard_violation, handoff_stage
+                ), False
+            return run, True
+
+    def trip_path_violation(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        round_num: int,
+        reason: str,
+        handoff_stage: HandoffStage | None,
+    ) -> RunRecord:
+        self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, reason)
+        return self.runtime.pause_path(spec, run, reason, handoff_stage=handoff_stage)

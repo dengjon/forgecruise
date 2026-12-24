@@ -102,7 +102,8 @@ def test_harness_telemetry_clustering_and_suggestions() -> None:
     assert snapshot.telemetry.total_runs == 3
     assert snapshot.telemetry.merged_runs == 2
     assert snapshot.telemetry.needs_human_runs == 1
-    assert snapshot.telemetry.first_pass_review_rate == 0.3333
+    assert snapshot.telemetry.reviewed_runs_count == 2
+    assert snapshot.telemetry.first_pass_review_rate == 0.5
     assert snapshot.telemetry.verify_latency.p95_ms == 6200
 
     cluster_keys = {c.cluster_key for c in snapshot.clusters}
@@ -110,7 +111,8 @@ def test_harness_telemetry_clustering_and_suggestions() -> None:
     assert "review:security" in cluster_keys
 
     categories = {s.category for s in snapshot.suggestions}
-    assert {"boundary", "review_quality", "lessons", "latency"} <= categories
+    assert {"boundary", "review_quality", "lessons"} <= categories
+    assert "latency" not in categories
 
 
 def test_lesson_injector_filters_active_and_preserves_reviewer_isolation(
@@ -290,15 +292,15 @@ def test_harness_telemetry_refuted_count_and_false_positive_filter_rate() -> Non
             disposition_reason="Untouched file.",
             title="Out-of-scope gripe",
         ),
-        # 3. Refuted by PoC (originally MAJOR -> MINOR)
+        # 3. Second finding refuted by Skeptic Verifier (originally MAJOR -> MINOR)
         ReviewFinding(
             id="f-3",
             run_id="run-002",
             round_num=0,
             severity=FindingSeverity.MINOR,
             original_severity=FindingSeverity.MAJOR,
-            disposition=FindingDisposition.REFUTED_BY_POC,
-            title="PoC passed",
+            disposition=FindingDisposition.REFUTED_BY_VERIFIER,
+            title="Verifier confirmed guard exists",
         ),
         # 4. Active blocking finding (remains MAJOR)
         ReviewFinding(
@@ -321,9 +323,12 @@ def test_harness_telemetry_refuted_count_and_false_positive_filter_rate() -> Non
     ]
 
     report = compute_telemetry(runs, findings)
-    assert report.findings_refuted_count == 3
-    # 3 filtered blocking candidates out of 4 original blocking candidates = 0.75
-    assert report.false_positive_filter_rate == 0.75
+    # Count strictly REFUTED_BY_VERIFIER (excluding DOWNGRADED_OUT_OF_SCOPE)
+    assert report.findings_refuted_count == 2
+    assert report.scope_downgraded_findings_count == 1
+    assert report.blocking_findings_evaluated_count == 3
+    # 2 verifier-refuted out of 3 evaluated in-scope blocking candidates = 0.6667
+    assert report.false_positive_filter_rate == 0.6667
     # run-001 had only a refuted finding in round 0, so 1 of 2 reviewed runs passed first pass
     assert report.first_pass_review_rate == 0.5
 
@@ -411,8 +416,24 @@ def test_harness_active_runs_sample_title_and_resolved_suggestions() -> None:
         ),
     ]
 
-    # 1. Legacy behavior when resolved_spec_ids is omitted: suggestions default to resolved=False
-    legacy_snap = build_harness_snapshot(runs=runs, findings=findings, lessons=[])
+    # 1. Legacy unlabeled runs without TimelineSteps classify circuit breaker as `unknown`;
+    # passing structured failed TimelineStep classifies deterministically by StepKind enum.
+    from forgecruise.models import StepStatus, TimelineStep
+
+    unlabeled_snap = build_harness_snapshot(runs=runs, findings=findings, lessons=[])
+    assert "gate:circuit_breaker:unknown" in {c.cluster_key for c in unlabeled_snap.clusters}
+
+    verify_step = TimelineStep(
+        id="step-1",
+        run_id="run-001",
+        round_num=2,
+        kind=StepKind.VERIFY,
+        status=StepStatus.FAILED,
+        summary="pytest failed",
+    )
+    legacy_snap = build_harness_snapshot(
+        runs=runs, findings=findings, lessons=[], steps=[verify_step]
+    )
     t = legacy_snap.telemetry
     assert t.total_runs == 5
     assert t.merged_runs == 1
@@ -422,7 +443,7 @@ def test_harness_active_runs_sample_title_and_resolved_suggestions() -> None:
     assert t.merged_runs + t.active_runs + t.needs_human_runs + t.aborted_runs == t.total_runs
 
     clusters_by_key = {c.cluster_key: c for c in legacy_snap.clusters}
-    verify_cluster = clusters_by_key["gate:verify_exhausted"]
+    verify_cluster = clusters_by_key["gate:circuit_breaker:verify"]
     assert verify_cluster.sample_title == "Verification failed after 2 autofix rounds."
     assert "AssertionError: expected 200 got 500" in verify_cluster.sample_reason
 
@@ -479,3 +500,283 @@ def test_harness_active_runs_sample_title_and_resolved_suggestions() -> None:
         s.category == "lessons" and "Distill candidate lesson" in s.title
         for s in after_lesson_snap.suggestions
     )
+
+
+def test_harness_cross_project_isolation_human_intervention_and_zero_samples() -> None:
+    """Verify cross-project same-ID isolation, durable human_intervention_rate, and 0-samples."""
+    # 1. Zero-sample semantics
+    empty = compute_telemetry([], [])
+    assert empty.total_runs == 0
+    assert empty.reviewed_runs_count == 0
+    assert empty.first_pass_review_rate == 0.0
+    assert empty.human_intervened_runs_count == 0
+    assert empty.human_intervention_rate == 0.0
+    assert empty.blocking_findings_evaluated_count == 0
+    assert empty.false_positive_filter_rate == 0.0
+
+    # Zero-review & in-flight runs excluded from first_pass_review_rate denominator
+    unreviewed_runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.CODING,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            review_ms=500,  # transient -> excluded
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-002",
+            phase=RunPhase.ABORTED,
+            branch_name="fc/FIX-002",
+            target_branch="main",
+            review_ms=0,  # zero review_ms -> excluded
+        ),
+    ]
+    unreviewed_report = compute_telemetry(unreviewed_runs, [])
+    assert unreviewed_report.reviewed_runs_count == 0
+    assert unreviewed_report.first_pass_review_rate == 0.0
+
+    # 2. Cross-project same-ID (`run-001`) isolation & human-approved merged PR accounting
+    runs = [
+        RunRecord(
+            id="run-001",
+            project_id="alpha",
+            spec_id="FEAT-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            review_ms=300,
+            had_human_intervention=True,  # Merged after human PR approval (needs_human_gate=None)
+            needs_human_gate=None,
+        ),
+        RunRecord(
+            id="run-001",
+            project_id="beta",
+            spec_id="FEAT-001",
+            phase=RunPhase.MERGED,
+            branch_name="fc/FEAT-001",
+            target_branch="main",
+            review_ms=250,
+            had_human_intervention=False,
+            needs_human_gate=None,
+        ),
+    ]
+    findings = [
+        # Blocking round-0 finding belongs ONLY to beta/run-001 (must not penalize alpha/run-001)
+        ReviewFinding(
+            id="f-beta-1",
+            run_id="run-001",
+            project_id="beta",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Beta secret leak",
+            origin_finding_id="orig-1",
+        ),
+        # Same origin_finding_id recurring in round 1 of beta/run-001 -> deduplicated in clusters!
+        ReviewFinding(
+            id="f-beta-2",
+            run_id="run-001",
+            project_id="beta",
+            round_num=1,
+            severity=FindingSeverity.BLOCKER,
+            category="security",
+            title="Beta secret leak (still present)",
+            origin_finding_id="orig-1",
+        ),
+        # Finding from excluded project gamma/run-001 -> completely ignored!
+        ReviewFinding(
+            id="f-gamma-1",
+            run_id="run-001",
+            project_id="gamma",
+            round_num=0,
+            severity=FindingSeverity.BLOCKER,
+            category="correctness",
+            title="Orphan gamma finding",
+            origin_finding_id="orig-gamma",
+        ),
+    ]
+
+    snap = build_harness_snapshot(runs=runs, findings=findings, lessons=[])
+    assert snap.telemetry.total_runs == 2
+    assert snap.telemetry.reviewed_runs_count == 2
+    # alpha/run-001 passed round-0 cleanly; beta/run-001 failed round-0 -> 1/2 = 0.5
+    assert snap.telemetry.first_pass_review_rate == 0.5
+    # alpha/run-001 had_human_intervention=True even though phase=MERGED & gate cleared -> 1/2 = 0.5
+    assert snap.telemetry.human_intervened_runs_count == 1
+    assert snap.telemetry.human_intervention_rate == 0.5
+
+    # Multi-round deduplication: orig-1 counted ONCE, gamma finding excluded completely
+    clusters_by_key = {c.cluster_key: c for c in snap.clusters}
+    assert set(clusters_by_key) == {"review:security"}
+    assert clusters_by_key["review:security"].count == 1
+    assert clusters_by_key["review:security"].project_id == "beta"
+
+
+def test_diagnostics_structured_steps_and_shell_quoted_cli_hints() -> None:
+    """Cluster by structured StepKind enums (no English regexes) and shell-quote CLI hints."""
+    from forgecruise.models import StepStatus, TimelineStep
+
+    runs = [
+        RunRecord(
+            id="run-001",
+            spec_id="FIX-001",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FIX-001",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            # Intentionally non-English reason so regex heuristics would fail
+            status_reason="经过两轮自动修复仍然失败",
+        ),
+        RunRecord(
+            id="run-002",
+            spec_id="FIX-002",
+            phase=RunPhase.NEEDS_HUMAN,
+            branch_name="fc/FIX-002",
+            target_branch="main",
+            needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            status_reason="legacy unlabeled failure",
+        ),
+    ]
+    steps = [
+        TimelineStep(
+            id="s-1",
+            run_id="run-001",
+            round_num=2,
+            kind=StepKind.REVIEW,
+            status=StepStatus.FAILED,
+            summary="blocker remained",
+        )
+    ]
+    snap = build_harness_snapshot(
+        runs=runs,
+        findings=[],
+        lessons=[],
+        steps=steps,
+        cli_project_flag=" --project my proj;evil",
+    )
+    keys = {c.cluster_key for c in snap.clusters}
+    assert "gate:circuit_breaker:review" in keys
+    assert "gate:circuit_breaker:unknown" in keys
+    for sug in snap.suggestions:
+        assert "<ID>" not in sug.cli_command
+        assert "'my proj;evil'" in sug.cli_command
+
+
+def test_lessons_ts_matching_corrupt_yaml_isolation_parent_glob_and_concurrent_distill(
+    tmp_path: Path,
+) -> None:
+    """Test **/*.ts matching, corrupt YAML isolation, parent globs, and concurrent distill."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from forgecruise.models import RunDetail, SpecContract, StepStatus, TimelineStep
+
+    lessons_dir = tmp_path / "lessons"
+    store = FilesystemLessonStore(lessons_dir)
+    store.ensure_dir()
+
+    # 1. Write a corrupt YAML file alongside valid lessons; must NEVER crash coding injection
+    (lessons_dir / "LES-999.yaml").write_text(":::invalid: [yaml\n", encoding="utf-8")
+    ts_lesson = store.save_lesson(
+        Lesson(
+            id="LES-001",
+            title="Regenerate OpenAPI TS types",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FEAT, SpecKind.REFACTOR],
+            path_globs=["web/**/*.ts"],
+            cue="Editing TypeScript files under web/",
+            guidance="Keep schema.d.ts synchronized.",
+        )
+    )
+    any_ts_lesson = store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Avoid any in TypeScript",
+            status=LessonStatus.ACTIVE,
+            applies_to_kinds=[SpecKind.FEAT, SpecKind.REFACTOR],
+            path_globs=["**/*.ts"],
+            cue="Editing any TypeScript file",
+            guidance="Prefer strict typed interfaces.",
+        )
+    )
+
+    loaded, errs = store.list_lessons_with_errors()
+    assert [item.id for item in loaded] == [ts_lesson.id, any_ts_lesson.id]
+    assert len(errs) == 1
+
+    injector = LessonInjector(store)
+
+    # 2. Positive & negative TypeScript matching (concrete changed_files AND spec allowed_paths)
+    web_spec = SpecContract(
+        id="REFACTOR-010",
+        slug="ts-refactor",
+        title="Update TS client",
+        kind=SpecKind.REFACTOR,
+        target_branch="main",
+        allowed_paths=["web/src/"],
+    )
+    py_spec = SpecContract(
+        id="REFACTOR-011",
+        slug="py-refactor",
+        title="Update Python backend",
+        kind=SpecKind.REFACTOR,
+        target_branch="main",
+        allowed_paths=["forgecruise/"],
+    )
+
+    # Spec-scope overlap: web/src/ overlaps both web/**/*.ts and **/*.ts
+    assert {item.id for item in injector.select_for_coding(web_spec)} == {"LES-001", "LES-002"}
+    # Disjoint root: forgecruise/ does NOT match web/**/*.ts, and with concrete .py changed_files
+    # matches NEITHER web/**/*.ts NOR **/*.ts!
+    assert "LES-001" not in {item.id for item in injector.select_for_coding(py_spec)}
+    assert injector.select_for_coding(py_spec, changed_files=["forgecruise/api/app.py"]) == []
+    assert {
+        item.id
+        for item in injector.select_for_coding(web_spec, changed_files=["web/src/api/client.ts"])
+    } == {"LES-001", "LES-002"}
+    assert injector.select_for_coding(web_spec, changed_files=["web/src/styles/app.css"]) == []
+
+    # 3. Distilled path globs use exact parent directory (web/src/views/**, not repo-wide web/**)
+    sample_detail = RunDetail(
+        id="run-010",
+        spec_id=web_spec.id,
+        phase=RunPhase.MERGED,
+        branch_name="fc/REFACTOR-010",
+        target_branch="main",
+        autofix_round=1,
+        changed_files=["web/src/views/BoardView.tsx"],
+        steps=[
+            TimelineStep(
+                id="st-1",
+                run_id="run-010",
+                round_num=0,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="npm run build failed",
+            )
+        ],
+    )
+    distilled = store.distill_from_run(sample_detail, web_spec)
+    assert distilled.path_globs == ["web/src/views/**"]
+    # Never persists project_id into Git-tracked YAML
+    raw_yaml = (lessons_dir / f"{distilled.id}.yaml").read_text(encoding="utf-8")
+    assert "project_id" not in raw_yaml
+
+    # 4. Concurrent distill_from_run holds lock across next_lesson_id() + save (no ID collisions)
+    concurrent_details = [
+        RunDetail(
+            id=f"run-conc-{idx}",
+            spec_id=web_spec.id,
+            phase=RunPhase.MERGED,
+            branch_name=f"fc/REFACTOR-{idx}",
+            target_branch="main",
+            autofix_round=1,
+            changed_files=[f"web/src/mod{idx}/index.ts"],
+        )
+        for idx in range(6)
+    ]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda d: store.distill_from_run(d, web_spec), concurrent_details))
+    distilled_ids = [item.id for item in results]
+    assert len(set(distilled_ids)) == 6

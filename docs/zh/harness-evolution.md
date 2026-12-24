@@ -10,11 +10,12 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 
 `forgecruise harness report` 与 Web 控制台 `Harness` 视图实时计算以下指标：
 
-1. **吞吐与结果分布**：`total_runs`（总运行次数）、`merged_runs`（已合入）、`needs_human_runs`（等待人工介入）、`aborted_runs`（已中止）。
-2. **一次审查通过率（`first_pass_review_rate`）**：首轮（Round 0）独立代码审查即达到 `0 Blocker / 0 Major` 的运行占比。该指标直接反映编码 Agent 结合现有仓内经验后的首发质量。
+1. **吞吐与结果分布**：`total_runs`（总运行次数）、`merged_runs`（已合入）、`active_runs`（运行中）、`needs_human_runs`（等待人工介入）、`aborted_runs`（已中止）。
+2. **一次审查通过率（`first_pass_review_rate`）**：以实际进入审查的运行数（`reviewed_runs_count`）为分母，统计首轮（Round 0）独立代码审查即达到 `0 Blocker / 0 Major` 的运行占比，真实反映编码 Agent 结合现有仓内经验后的首发质量。
 3. **平均自动修复轮次（`avg_autofix_rounds`）**：每次运行消耗的平均修复迭代次数。当经验库有效命中高频踩坑点时，该均值应随时间稳步下降。
-4. **人工介入率（`human_intervention_rate`）**：触发四个 `Needs You` 门控的运行比例，用于衡量自主边界设置的合理度。
-5. **分阶段耗时分位数（`P50` / `P95`）**：分别统计 `coding_ms`、`review_ms`、`autofix_ms` 与 `verify_ms`，快速识别拖慢反馈闭环的慢测试瓶颈。
+4. **人工介入率（`human_intervention_rate`）**：统计历史上曾触发四个 `Needs You` 门控的运行比例（`human_intervened_runs_count`），用于衡量自主边界设置的合理度。
+5. **误报过滤率（`false_positive_filter_rate`）**：独立 Skeptic Verifier 证伪阻塞发现的占比（`findings_refuted_count / blocking_findings_evaluated_count`），透明呈现收敛审查对假阳性的过滤收益。
+6. **分阶段耗时分位数（`P50` / `P95`）**：分别统计 `coding_ms`、`review_ms`、`autofix_ms` 与 `verify_ms`，快速识别拖慢反馈闭环的慢测试瓶颈。
 
 ---
 
@@ -23,9 +24,8 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 `forgecruise harness diagnose` 会对历史运行和审查发现进行确定性聚类：
 
 - **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录的契约，提示工程师收紧需求描述或显式配置 `authorized_protected_paths`；
-- **熔断未收敛簇（`gate:verify_exhausted` / `gate:circuit_breaker_tripped`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
+- **熔断未收敛簇（`gate:circuit_breaker:<stage>`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
 - **高频阻塞审查簇（`review:<category>`）**：当同一类别（如 `security`、`correctness`）阻塞级问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`；
-- **慢验证告警（`latency`）**：当 `verify_cmd` 的 `P95 >= 5000ms` 时，建议在具体契约头部设置模块级定向 `verify_cmd` 加速修复验证循环。
 
 > **安全边界：为什么 Harness 绝不自动改配置或自己发代码 PR？**
 > 自动修改运行策略或自发提交修复 PR 极易引发反馈震荡与权限逃逸。ForgeCruise 坚持让 Harness 扮演**高信噪比只读顾问**——每条 `Suggestion` 都附带确凿证据与可一键复制的 CLI 命令，最终是否采纳始终由工程师拍板。

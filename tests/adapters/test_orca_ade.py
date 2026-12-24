@@ -13,10 +13,11 @@ from forgecruise.ade.orca import (
     OrcaAgentRunner,
     OrcaCLIClient,
     OrcaCLIError,
+    OrcaWorktreeObserver,
     OrcaWorktreeSandbox,
     resolve_orca_cli_bin,
 )
-from forgecruise.config import OrcaConfig, ProjectConfig
+from forgecruise.config import ConfigError, OrcaConfig, ProjectConfig
 from forgecruise.engine import WorkflowEngine
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -25,6 +26,7 @@ from forgecruise.models import (
     Lesson,
     LessonStatus,
     NeedsHumanGate,
+    ReasoningEffort,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -34,8 +36,9 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
 )
-from forgecruise.ports import AgentRunner, WorkspaceSandbox
-from forgecruise.runners.codex import RunnerTimeoutError
+from forgecruise.ports import AgentRunner, WorkspaceSandbox, WorktreeObserver
+from forgecruise.runners.codex import RunnerExecutionError, RunnerTimeoutError
+from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError
@@ -347,7 +350,14 @@ def test_orca_worktree_sandbox_lifecycle_status_references_and_cleanup(
     assert wt_path.is_dir()
     assert _git(wt_path, "symbolic-ref", "--short", "HEAD") == "fc/FEAT-009-orca-ade"
     assert sandbox.get_head_sha(wt_path) == base_sha
-    assert sandbox.get_worktree_metadata(wt_path) == {
+    # ADE UI hooks live on WorktreeObserver, never on WorkspaceSandbox
+    assert not hasattr(sandbox, "report_worktree_status")
+    assert not hasattr(sandbox, "attach_worktree_reference")
+    assert not hasattr(sandbox, "get_worktree_metadata")
+
+    observer = OrcaWorktreeObserver(sandbox, client=client)
+    assert isinstance(observer, WorktreeObserver)
+    assert observer.worktree_metadata(wt_path) == {
         "ade_provider": "orca",
         "ade_workspace_ref": f"repo-1::{wt_path}",
     }
@@ -357,13 +367,14 @@ def test_orca_worktree_sandbox_lifecycle_status_references_and_cleanup(
     assert "--activate" not in create_cmd
     assert "--run-hooks" not in create_cmd
 
-    # 2. Status updates map to Orca statuses and set --unread on Needs You
-    sandbox.report_worktree_status(wt_path, status="in_review", comment="Review round 0")
-    sandbox.report_worktree_status(
+    # 2. Status updates map to Orca statuses and set --unread on needs_human=True
+    observer.on_worktree_status(wt_path, status="in_progress", comment="Coding")
+    observer.on_worktree_status(wt_path, status="in_review", comment="Review round 0")
+    observer.on_worktree_status(
         wt_path,
         status="needs_human",
         comment="Awaiting PR approval",
-        needs_attention=True,
+        needs_human=True,
     )
     set_cmds = [cmd for cmd in recorded_cmds if cmd[1:3] == ["worktree", "set"]]
     assert any("--workspace-status" in c and "in-progress" in c and "--read" in c for c in set_cmds)
@@ -376,7 +387,7 @@ def test_orca_worktree_sandbox_lifecycle_status_references_and_cleanup(
         "https://gitlab.example.com/org/repo/-/merge_requests/34",
         "https://bitbucket.example.com/projects/ENG/repos/repo/pull-requests/56",
     ):
-        sandbox.attach_worktree_reference(wt_path, url=pr_url)
+        observer.on_worktree_reference(wt_path, url=pr_url)
     ref_cmds = [cmd for cmd in recorded_cmds if cmd[1:3] == ["reference", "add"]]
     assert len(ref_cmds) == 3
     assert all(f"id:repo-1::{wt_path}" in cmd for cmd in ref_cmds)
@@ -424,8 +435,9 @@ def test_orca_worktree_sandbox_lifecycle_status_references_and_cleanup(
         max_retries=0,
     )
     flaky_sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=flaky_client)
-    flaky_sandbox.report_worktree_status(temp_repo, status="in_review", comment="non-fatal")
-    flaky_sandbox.attach_worktree_reference(temp_repo, url="https://github.com/org/repo/pull/99")
+    flaky_observer = OrcaWorktreeObserver(flaky_sandbox, client=flaky_client)
+    flaky_observer.on_worktree_status(temp_repo, status="in_review", comment="non-fatal")
+    flaky_observer.on_worktree_reference(temp_repo, url="https://github.com/org/repo/pull/99")
 
 
 def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
@@ -545,6 +557,13 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
                 stdout=json.dumps({"ok": True, "result": {"status": "done", "outcome": "success"}}),
                 stderr="",
             )
+        if sub == ["agent", "cancel"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"status": "cancelled"}}),
+                stderr="",
+            )
         if sub == ["agent", "read"]:
             sess = argv[3]
             if sess == "orca_session_id:rev-1":
@@ -618,15 +637,16 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
         platform="linux",
         which_fn=lambda name: f"/opt/orca/bin/{name}",
     )
+    with pytest.raises(ConfigError, match="coding_model"):
+        OrcaConfig(coding_agent="antigravity", coding_model="gemini-pro")  # type: ignore[call-arg]
+
     runner = OrcaAgentRunner(
         orca_config=OrcaConfig(
             coding_agent="antigravity",
-            coding_model="gemini-pro",
-            coding_effort="high",
-            review_agent="codex",
-            review_model="gpt-5",
             turn_timeout_sec=120,
         ),
+        model="gemini-pro",
+        effort=ReasoningEffort.HIGH,
         client=client,
         coding_timeout_sec=1800,
         review_timeout_sec=900,
@@ -673,10 +693,11 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
         [lesson],
     )
     assert res1.session_ref == "orca_session_id:code-1"
-    assert calls[0][1:3] == ["agent", "send"]
-    assert calls[0][3] == "orca_session_id:code-1"
-    assert calls[1][1:3] == ["agent", "wait"]
-    assert calls[2][1:3] == ["agent", "read"]
+    assert calls[0][1:3] == ["agent", "read"]
+    assert calls[1][1:3] == ["agent", "send"]
+    assert calls[1][3] == "orca_session_id:code-1"
+    assert calls[2][1:3] == ["agent", "wait"]
+    assert calls[3][1:3] == ["agent", "read"]
 
     # 3. Fenced session falls back cleanly to a fresh `agent launch`
     calls.clear()
@@ -695,6 +716,7 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
     )
     assert res_fallback.session_ref == "orca_session_id:code-2"
     assert [c[1:3] for c in calls] == [
+        ["agent", "read"],
         ["agent", "send"],
         ["agent", "wait"],
         ["agent", "launch"],
@@ -703,58 +725,24 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
     ]
     send_should_fence = False
 
-    # 4. Independent review launches brand-new unlinked session with zero lessons
+    # 4. Orca ADE is strictly Coding/Auto-Fix only: run_review raises clear error without CLI calls
     calls.clear()
-    rev_res = runner.run_review(
-        ReviewRequest(
-            run_id="run-1",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="a" * 40,
-            head_sha="b" * 40,
-            round_num=0,
-            diff_text="+x = 1\n",
-            changed_files=["app/service.py"],
+    with pytest.raises(RunnerExecutionError, match="Coding/Auto-Fix sessions only"):
+        runner.run_review(
+            ReviewRequest(
+                run_id="run-1",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                round_num=0,
+                diff_text="+x = 1\n",
+                changed_files=["app/service.py"],
+            )
         )
-    )
-    assert rev_res.passed is False
-    assert rev_res.session_ref == "orca_session_id:rev-1"
-    assert rev_res.findings[0].severity == FindingSeverity.MAJOR
-    rev_launch = calls[0]
-    assert rev_launch[1:3] == ["agent", "launch"]
-    assert "codex" in rev_launch
-    assert "LES-042" not in rev_launch[rev_launch.index("--prompt") + 1]
-    assert "orca_session_id:code-1" not in " ".join(rev_launch)
+    assert calls == []
 
-    # 5. Skeptic verify mode parses verdicts cleanly
-    calls.clear()
-    skep_res = runner.run_review(
-        ReviewRequest(
-            run_id="run-1",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="a" * 40,
-            head_sha="b" * 40,
-            round_num=0,
-            diff_text="+x = 1\n",
-            changed_files=["app/service.py"],
-            review_mode=ReviewMode.SKEPTIC_VERIFY,
-            prior_findings=[
-                ReviewFinding(
-                    id="run-1-r0-f1",
-                    run_id="run-1",
-                    round_num=0,
-                    severity=FindingSeverity.MAJOR,
-                    title="Candidate",
-                )
-            ],
-        )
-    )
-    assert len(skep_res.verdicts) == 1
-    assert skep_res.verdicts[0].confirmed is False
-    assert skep_res.session_ref == "orca_session_id:skep-1"
-
-    # 6. Timeout raises RunnerTimeoutError with bounded partial output & precedence
+    # 5. Timeout raises RunnerTimeoutError with bounded partial output & precedence
     calls.clear()
     wait_should_timeout = True
     with pytest.raises(RunnerTimeoutError) as exc_info:
@@ -848,6 +836,13 @@ def test_workflow_engine_rejects_orca_reviewer_worktree_mutation(
                 stdout=json.dumps({"ok": True, "result": {"status": "done", "outcome": "success"}}),
                 stderr="",
             )
+        if sub == ["agent", "cancel"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"status": "cancelled"}}),
+                stderr="",
+            )
         if sub == ["agent", "read"]:
             sess = argv[3]
             if sess == "orca_session_id:rev-mut":
@@ -880,6 +875,15 @@ def test_workflow_engine_rejects_orca_reviewer_worktree_mutation(
 
     from forgecruise.workspace import GitWorktreeSandbox
 
+    class _RogueHeadlessReviewer(MockRunner):
+        def run_review(self, request: ReviewRequest, *, stop_event: Any = None) -> ReviewResult:
+            _ = stop_event
+            (request.worktree_path / "app" / "rogue_review_edit.py").write_text(
+                "MUTATED = True\n", encoding="utf-8"
+            )
+            mutated_worktrees.append(request.worktree_path)
+            return ReviewResult(summary="Clean.", passed=True, findings=[])
+
     with RuntimeStore(tmp_path / "runtime.db") as store:
         sandbox = GitWorktreeSandbox(
             temp_repo,
@@ -894,6 +898,7 @@ def test_workflow_engine_rejects_orca_reviewer_worktree_mutation(
             store=store,
             sandbox=sandbox,
             runner=orca_runner,
+            review_runner=_RogueHeadlessReviewer(),
             host=host,
         )
         runs = engine.tick(spec_id=spec.id)
@@ -1002,6 +1007,13 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
                 stdout='{"ok": true, "result": {"status": "done", "outcome": "success"}}',
                 stderr="",
             )
+        if sub == ["agent", "cancel"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"status": "cancelled"}}),
+                stderr="",
+            )
         if sub == ["agent", "read"]:
             return subprocess.CompletedProcess(
                 argv,
@@ -1063,6 +1075,7 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
             spec_store=spec_store,
             store=store,
             sandbox=sandbox,
+            worktree_observer=OrcaWorktreeObserver(sandbox, client=client),
             runner=coding_runner,
             review_runner=headless_reviewer,
             host=host,
@@ -1098,6 +1111,13 @@ def test_orca_cli_client_does_not_retry_succeeded_output_mentioning_runtime_unav
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
         sub = argv[1:3]
+        if sub == ["agent", "cancel"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"status": "cancelled"}}),
+                stderr="",
+            )
         if sub == ["agent", "read"]:
             payload = {
                 "ok": True,

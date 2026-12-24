@@ -24,6 +24,13 @@ export function isLiveRun(run: RunRecord): boolean {
   return true;
 }
 
+export function isLiveSpec(spec: SpecView): boolean {
+  if (typeof spec.is_live === "boolean") {
+    return spec.is_live;
+  }
+  return spec.status === "active";
+}
+
 export function isPendingPromotion(spec: SpecView): boolean {
   return spec.status === "merged" && spec.landed_on_default_branch === false;
 }
@@ -45,6 +52,9 @@ export function isActivePipelineSpec(spec: SpecView): boolean {
 }
 
 export function isNeedsYouSpec(spec: SpecView): boolean {
+  if (typeof spec.needs_you === "boolean") {
+    return spec.needs_you;
+  }
   return (
     spec.active_gate != null ||
     spec.status === "needs_human" ||
@@ -70,7 +80,7 @@ export function getSpecPartition(spec: SpecView): SpecPartition {
 
 export function classifyActiveBucket(spec: SpecView): PipelineFunnelKey {
   if (isNeedsYouSpec(spec)) return "needs_you";
-  if (spec.status === "active") return "active";
+  if (isLiveSpec(spec)) return "active";
   if (isRunnableReady(spec)) return "runnable";
   if (isBlockedReady(spec)) return "blocked";
   if (isPendingPromotion(spec)) return "pending_promotion";
@@ -86,7 +96,7 @@ export function matchesFunnelFilter(
     case "needs_you":
       return isNeedsYouSpec(spec);
     case "active":
-      return spec.status === "active";
+      return isLiveSpec(spec);
     case "runnable":
       return isRunnableReady(spec);
     case "blocked":

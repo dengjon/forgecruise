@@ -1,12 +1,18 @@
-"""Read-only FastAPI `/api/*` endpoints, `/api/events` SSE stream, and optional SPA mount."""
+"""Strictly read-only unified FastAPI `/api/*` surface, async SSE broadcaster, and SPA mount."""
 
 from __future__ import annotations
 
 import asyncio
-import subprocess
+import json
+import logging
+import re
+import secrets
 import threading
-from collections.abc import AsyncIterator, Iterator, Mapping
-from contextlib import contextmanager
+import weakref
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +20,12 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
+from starlette.types import Receive, Scope, Send
 
 from forgecruise import __version__
 from forgecruise.config import (
     ConfigError,
     HandoffMode,
-    ProjectConfig,
     WorkspaceContext,
     WorkspaceMode,
     find_workspace_root,
@@ -29,19 +35,13 @@ from forgecruise.config import (
     load_workspace_config,
     load_workspace_project_context,
     resolve_workspace,
-    runtime_db_path,
-    save_config,
-    specs_root_path,
 )
-from forgecruise.engine import WorkflowEngine
-from forgecruise.handoff import GitStateChannel, HandoffError
+from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
 from forgecruise.harness.diagnostics import build_harness_snapshot
-from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
+from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
-from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     FailureCluster,
-    FindingSeverity,
     HandoffEnvelope,
     HarnessSnapshot,
     Lesson,
@@ -54,16 +54,43 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     RuntimeEvent,
-    SpecKind,
     SpecStatus,
     SpecView,
     Suggestion,
-    utc_now_iso,
+    TimelineStep,
 )
-from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
+from forgecruise.projections import (
+    HandoffSnapshotResult,
+    ReadOnlyStoreResult,
+    load_handoff_envelopes_readonly,
+    matches_owner_filter,
+    open_readonly_runtime_store,
+    pick_newer_iso,
+    query_project_harness_snapshot,
+    query_project_spec_views,
+    read_project_specs,
+    redact_harness_snapshot,
+    redact_repo_url,
+    redact_run_detail,
+    redact_run_record,
+    redact_runtime_event,
+    redact_text,
+)
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
-from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitWorktreeSandbox
+from forgecruise.store import SSE_QUEUE_MAXSIZE, RuntimeStore
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SSE_POLL_INTERVAL_SEC = 0.15
+DEFAULT_SSE_HEARTBEAT_SEC = 1.5
+DEFAULT_SSE_MAX_BUFFER = 2000
+DEFAULT_SSE_MAX_CLIENTS = 64
+
+_TRANSIENT_PHASES: tuple[RunPhase, ...] = tuple(p for p in RunPhase if p.is_transient)
+_VALID_PHASE_NAMES: str = ", ".join(["live", *(p.value for p in RunPhase)])
+_RUN_SEQ_RE = re.compile(r"^run-(\d+)$", re.IGNORECASE)
+_RESET_SENTINEL = object()
+_SHUTDOWN_SENTINEL = object()
 
 
 class HealthResponse(BaseModel):
@@ -74,37 +101,11 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     project_name: str
+    event_epoch: str | None = None
 
 
 def _default_web_dist() -> Path:
     return Path(__file__).resolve().parents[2] / "web" / "dist"
-
-
-def _format_sse(event: RuntimeEvent) -> str:
-    data_json = event.model_dump_json()
-    return f"id: {event.id}\nevent: {event.event_type}\ndata: {data_json}\n\n"
-
-
-def _mount_static_spa(app: FastAPI, web_dist_dir: Path | None) -> None:
-    dist_dir = web_dist_dir if web_dist_dir is not None else _default_web_dist()
-    index_html = dist_dir / "index.html"
-    if dist_dir.is_dir() and index_html.is_file():
-        assets_dir = dist_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-        @app.get("/", include_in_schema=False)
-        def serve_spa_root() -> FileResponse:
-            return FileResponse(index_html)
-
-        @app.get("/{spa_path:path}", include_in_schema=False)
-        def serve_spa_fallback(spa_path: str) -> FileResponse:
-            if spa_path.startswith("api/"):
-                raise HTTPException(status_code=404, detail="API endpoint not found")
-            candidate = (dist_dir / spa_path).resolve()
-            if candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(index_html)
 
 
 def _normalize_filter(value: str | None) -> str | None:
@@ -114,20 +115,18 @@ def _normalize_filter(value: str | None) -> str | None:
     return cleaned or None
 
 
-def _matches_owner_text(spec_owner: str | None, target_owner: str | None) -> bool:
-    if target_owner is None:
-        return True
-    return spec_owner is not None and spec_owner.strip().lower() == target_owner.lower()
-
-
 def _is_active_run(run: RunRecord) -> bool:
     if not run.phase.is_transient:
         return False
     return not (run.stage == RunStage.DISPATCH and run.finished_at is not None)
 
 
-_TRANSIENT_PHASES: tuple[RunPhase, ...] = tuple(p for p in RunPhase if p.is_transient)
-_VALID_PHASE_NAMES: str = ", ".join(["live", *(p.value for p in RunPhase)])
+def _run_sort_key(run: RunRecord) -> tuple[str, int, int, str, str]:
+    """Deterministic cross-project descending sort key (`run-1000 > run-999`)."""
+    match = _RUN_SEQ_RE.match(run.id)
+    if match:
+        return (run.started_at, 1, int(match.group(1)), run.id, run.project_id or "")
+    return (run.started_at, 0, 0, run.id, run.project_id or "")
 
 
 def _parse_phase_filter(phase: str | None) -> list[RunPhase] | None:
@@ -162,26 +161,6 @@ def _parse_phase_filter(phase: str | None) -> list[RunPhase] | None:
     return parsed
 
 
-def _load_handoff_envelopes_for_context(
-    ctx: WorkspaceContext,
-    cfg: ProjectConfig,
-) -> dict[str, HandoffEnvelope]:
-    """Read cached/local `fc/state` envelopes strictly read-only (zero Git mutations)."""
-    if cfg.handoff_mode != HandoffMode.GIT_STATE:
-        return {}
-    channel = GitStateChannel(
-        ctx.workspace_root,
-        handoff_branch=cfg.handoff_branch,
-        single_repo=(ctx.mode == WorkspaceMode.SINGLE_REPO),
-    )
-    project_filter = ctx.project_id if ctx.mode == WorkspaceMode.MULTI_PROJECT else None
-    try:
-        envelopes = channel.list_envelopes(project_id=project_filter, pull_first=False)
-    except HandoffError:
-        return {}
-    return {item.spec_id.upper(): item for item in envelopes}
-
-
 def _envelope_fingerprint(env: HandoffEnvelope) -> tuple[Any, ...]:
     return (
         env.updated_at,
@@ -197,288 +176,828 @@ def _envelope_fingerprint(env: HandoffEnvelope) -> tuple[Any, ...]:
     )
 
 
-class _WorkspaceEventHub:
-    """Monotonic in-memory ledger aggregating SQLite WAL and `fc/state` updates across projects."""
+def _format_sse_event(epoch: str, event: RuntimeEvent) -> str:
+    data_json = event.model_dump_json()
+    return f"id: {epoch}:{event.id}\nevent: {event.event_type}\ndata: {data_json}\n\n"
+
+
+def _format_sse_reset(epoch: str, latest_event_id: int, reason: str) -> str:
+    payload = json.dumps(
+        {
+            "event_type": "reset",
+            "reason": reason,
+            "event_epoch": epoch,
+            "latest_event_id": latest_event_id,
+        },
+        separators=(",", ":"),
+    )
+    return f"id: {epoch}:{latest_event_id}\nevent: reset\ndata: {payload}\n\n"
+
+
+def _parse_cursor(
+    last_event_id_header: str | None,
+    since_id: int,
+    query_epoch: str | None,
+) -> tuple[str | None, int, bool]:
+    """Parse SSE cursor giving `Last-Event-ID` precedence over `since_id`.
+
+    Returns `(client_epoch, cursor_seq, malformed)`.
+    """
+    raw_header = (last_event_id_header or "").strip()
+    if raw_header:
+        if ":" in raw_header:
+            ep_part, seq_part = raw_header.split(":", 1)
+            ep_clean = ep_part.strip()
+            seq_clean = seq_part.strip()
+            if ep_clean and seq_clean.isdigit():
+                return ep_clean, int(seq_clean), False
+            return None, 0, True
+        if raw_header.isdigit():
+            return None, int(raw_header), False
+        return None, 0, True
+
+    clean_epoch = query_epoch.strip() if query_epoch and query_epoch.strip() else None
+    return clean_epoch, since_id, False
+
+
+def _mount_static_spa(app: FastAPI, web_dist_dir: Path | None) -> None:
+    dist_dir = web_dist_dir if web_dist_dir is not None else _default_web_dist()
+    index_html = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_html.is_file():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def serve_spa_root() -> FileResponse:
+            return FileResponse(index_html)
+
+        @app.get("/{spa_path:path}", include_in_schema=False)
+        def serve_spa_fallback(spa_path: str) -> FileResponse:
+            if spa_path == "api" or spa_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            candidate = (dist_dir / spa_path).resolve()
+            if candidate.is_relative_to(dist_dir.resolve()) and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(index_html)
+    else:
+
+        @app.get("/api", include_in_schema=False)
+        @app.get("/api/", include_in_schema=False)
+        def api_root_not_found() -> None:
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+
+
+@dataclass(frozen=True)
+class _BufferedEvent:
+    event: RuntimeEvent
+    project_key: str | None = None
+    owner: str | None = None
+
+
+@dataclass
+class _ClientSubscription:
+    loop: asyncio.AbstractEventLoop
+    queue: asyncio.Queue[Any]
+    overflowed: bool = False
+
+
+class _ReadOnlyStorePool:
+    """Thread-safe pool of strictly read-only (`mode=ro`) SQLite stores with clean shutdown."""
+
+    def __init__(self, injected_stores: Mapping[str, RuntimeStore] | None = None) -> None:
+        self._lock = threading.RLock()
+        self._injected_ro: dict[str, RuntimeStore] = {}
+        self._injected_db_paths: dict[str, Path] = {}
+        if injected_stores:
+            for key, store in injected_stores.items():
+                if store.read_only:
+                    self._injected_ro[key] = store
+                else:
+                    # Never hold or execute queries on a writable RuntimeStore inside the HTTP API.
+                    self._injected_db_paths[key] = store.db_path
+        self._opened: dict[Path, RuntimeStore] = {}
+        self._identity: dict[Path, tuple[int, int]] = {}
+
+    def _effective_db_path(self, key: str, default_db: Path) -> Path:
+        return self._injected_db_paths.get(key, default_db)
+
+    def acquire(self, key: str, db_path: Path) -> ReadOnlyStoreResult:
+        """Return a cached or freshly opened strictly read-only `RuntimeStore`."""
+        with self._lock:
+            injected = self._injected_ro.get(key)
+            if injected is not None:
+                return ReadOnlyStoreResult(store=injected, status="ok", error=None)
+
+            target_path = self._effective_db_path(key, db_path)
+            resolved = target_path.expanduser().resolve()
+            try:
+                stat = resolved.stat()
+                identity = (stat.st_dev, stat.st_ino)
+            except FileNotFoundError:
+                identity = None
+            except OSError as exc:
+                return ReadOnlyStoreResult(store=None, status="error", error=str(exc))
+            cached = self._opened.get(resolved)
+            if cached is not None and identity == self._identity.get(resolved):
+                try:
+                    cached.latest_event_id()
+                    return ReadOnlyStoreResult(store=cached, status="ok", error=None)
+                except Exception as exc:
+                    return ReadOnlyStoreResult(store=None, status="error", error=str(exc))
+            if cached is not None:
+                # Do not close a handle while an overlapping request still owns it.
+                self._opened.pop(resolved)
+                self._identity.pop(resolved, None)
+            if identity is None:
+                return ReadOnlyStoreResult(store=None, status="missing", error=None)
+            opened = open_readonly_runtime_store(resolved)
+            if opened.store is not None and opened.status == "ok":
+                self._opened[resolved] = opened.store
+                self._identity[resolved] = identity
+            return opened
+
+    def close_all(self) -> None:
+        """Close every owned read-only SQLite connection (never closes caller-owned RO stores)."""
+        with self._lock:
+            stores = list(self._opened.values())
+            self._opened.clear()
+        for store in stores:
+            with suppress(Exception):
+                store.close()
+
+
+class _AppRuntime:
+    """Unified read-only context resolver, store pool, and single-poller async SSE broadcaster."""
 
     def __init__(
         self,
+        *,
+        is_workspace_mode: bool,
         workspace_root: Path,
-        *,
-        stores: Mapping[str, RuntimeStore] | None = None,
-        max_buffer: int = 2000,
+        single_context: WorkspaceContext | None = None,
+        injected_stores: Mapping[str, RuntimeStore] | None = None,
+        poll_interval_sec: float = DEFAULT_SSE_POLL_INTERVAL_SEC,
+        heartbeat_sec: float = DEFAULT_SSE_HEARTBEAT_SEC,
+        max_buffer: int = DEFAULT_SSE_MAX_BUFFER,
+        max_clients: int = DEFAULT_SSE_MAX_CLIENTS,
+        queue_maxsize: int = SSE_QUEUE_MAXSIZE,
     ) -> None:
-        self._workspace_root = workspace_root
-        self._injected_stores = dict(stores) if stores is not None else {}
-        self._max_buffer = max_buffer
-        self._lock = threading.RLock()
+        self.is_workspace_mode = is_workspace_mode
+        self.workspace_root = workspace_root
+        self.single_context = single_context
+        self.epoch: str = secrets.token_hex(6)
+        self.poll_interval_sec = max(0.01, float(poll_interval_sec))
+        self.heartbeat_sec = max(0.05, float(heartbeat_sec))
+        self.max_buffer = max(1, int(max_buffer))
+        self.max_clients = max(1, int(max_clients))
+        self.queue_maxsize = max(1, int(queue_maxsize))
+
+        self.store_pool = _ReadOnlyStorePool(injected_stores)
+        # Optional test hook invoked at the start of every background poll cycle.
+        self.poll_hook: Callable[[], None] | None = None
+
+        # Short-lived lock protecting ONLY in-memory ring buffer & subscriber registry
+        # (never held during SQLite or Git I/O so HTTP routes never block behind the poller).
+        self._state_lock = threading.Lock()
         self._next_id = 1
-        self._events: list[RuntimeEvent] = []
-        self._last_raw_id: dict[str, int] = {}
-        self._handoff_fingerprints: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._latest_id = 0
+        self._evicted_up_to = 0
+        self._events: deque[_BufferedEvent] = deque()
+        self._clients: set[int] = set()
+        self._client_subs: dict[int, _ClientSubscription] = {}
+        self._next_client_token = 1
         self._initialized = False
+        self._init_done = threading.Event()
+        self._init_lock = threading.Lock()
+        self._closed = False
 
-    @contextmanager
-    def _open_store(self, ctx: WorkspaceContext) -> Iterator[RuntimeStore]:
-        proj_id = ctx.project_id or ctx.config.project_name
-        injected = self._injected_stores.get(proj_id)
-        if injected is not None:
-            yield injected
-            return
-        with RuntimeStore(ctx.runtime_db) as store:
-            yield store
+        # Poller-thread-only state (serialized by _poll_exec_lock during initial seed vs poll).
+        self._poll_exec_lock = threading.Lock()
+        self._last_raw_id: dict[str, int] = {}
+        self._polled_stores: dict[str, weakref.ReferenceType[RuntimeStore]] = {}
+        self._handoff_fingerprints: dict[tuple[str, str], tuple[tuple[Any, ...], str | None]] = {}
+        self._lifespan_active = False
+        self._stop_event = threading.Event()
+        self._poller_thread: threading.Thread | None = None
 
-    def _append_locked(self, event: RuntimeEvent) -> None:
-        assigned = event.model_copy(update={"id": self._next_id})
-        self._next_id += 1
-        self._events.append(assigned)
-        if len(self._events) > self._max_buffer:
-            self._events = self._events[-self._max_buffer :]
+        self._finalizer = weakref.finalize(self, _AppRuntime._finalize_cleanup, self.store_pool)
 
-    def sync(self) -> None:
-        """Poll all registered projects' SQLite WAL and `fc/state` envelopes read-only."""
-        with self._lock:
-            proj_ids = list_workspace_projects(self._workspace_root)
-            pending_wal: list[tuple[str, str, int, RuntimeEvent]] = []
-            pending_handoff: list[RuntimeEvent] = []
+    @staticmethod
+    def _finalize_cleanup(pool: _ReadOnlyStorePool) -> None:
+        pool.close_all()
 
-            for proj_id in proj_ids:
-                try:
-                    ctx = load_workspace_project_context(self._workspace_root, proj_id)
-                except ConfigError:
-                    continue
+    def project_key(self, ctx: WorkspaceContext) -> str:
+        return ctx.project_id or ctx.config.project_name
 
-                # 1. Poll SQLite WAL events for this project
-                if proj_id in self._injected_stores or ctx.runtime_db.is_file():
-                    try:
-                        with self._open_store(ctx) as store:
-                            last_id = self._last_raw_id.get(proj_id, 0)
-                            batch = store.list_events(since_id=last_id, limit=500)
-                            for ev in batch:
-                                if ev.id > last_id:
-                                    last_id = ev.id
-                                pending_wal.append(
-                                    (
-                                        ev.created_at,
-                                        proj_id,
-                                        ev.id,
-                                        ev.model_copy(update={"project_id": proj_id}),
-                                    )
-                                )
-                            self._last_raw_id[proj_id] = last_id
-                    except Exception:
-                        pass
+    def reload_single_context(self) -> WorkspaceContext:
+        assert self.single_context is not None
+        ctx = self.single_context
+        if ctx.mode == WorkspaceMode.MULTI_PROJECT and ctx.project_id:
+            return load_workspace_project_context(
+                ctx.workspace_root,
+                ctx.project_id,
+                repo_override=None if ctx.is_managed_checkout else ctx.target_repo,
+            )
+        refreshed_cfg = load_config(ctx.control_root)
+        return WorkspaceContext(
+            mode=ctx.mode,
+            workspace_root=ctx.workspace_root,
+            control_root=ctx.control_root,
+            target_repo=ctx.target_repo,
+            specs_root=ctx.specs_root,
+            lessons_dir=ctx.lessons_dir,
+            state_dir=ctx.state_dir,
+            runtime_db=ctx.runtime_db,
+            worktrees_dir=ctx.worktrees_dir,
+            config=refreshed_cfg,
+            project_id=ctx.project_id,
+            workspace_config=ctx.workspace_config,
+            is_managed_checkout=ctx.is_managed_checkout,
+        )
 
-                # 2. Poll read-only `fc/state` envelopes for this project
-                envelopes = _load_handoff_envelopes_for_context(ctx, ctx.config)
-                for spec_id, env in envelopes.items():
-                    key = (proj_id, spec_id)
-                    fp = _envelope_fingerprint(env)
-                    prev = self._handoff_fingerprints.get(key)
-                    if prev is None:
-                        self._handoff_fingerprints[key] = fp
-                        if self._initialized:
-                            pending_handoff.append(
-                                RuntimeEvent(
-                                    id=0,
-                                    project_id=proj_id,
-                                    event_type="handoff.updated",
-                                    spec_id=env.spec_id,
-                                    message=(
-                                        f"Remote {env.stage.value} ({env.state.value}) "
-                                        f"on {env.executor_host}"
-                                        + (f": {env.reason}" if env.reason else "")
-                                    ),
-                                    payload={
-                                        "stage": env.stage.value,
-                                        "state": env.state.value,
-                                        "executor_host": env.executor_host,
-                                        "gate": env.gate.value if env.gate else None,
-                                        "owner": env.owner,
-                                        "error_excerpt": env.error_excerpt,
-                                    },
-                                    created_at=env.updated_at,
-                                )
-                            )
-                    elif prev != fp:
-                        self._handoff_fingerprints[key] = fp
-                        pending_handoff.append(
-                            RuntimeEvent(
-                                id=0,
-                                project_id=proj_id,
-                                event_type="handoff.updated",
-                                spec_id=env.spec_id,
-                                message=(
-                                    f"Remote {env.stage.value} ({env.state.value}) "
-                                    f"on {env.executor_host}"
-                                    + (f": {env.reason}" if env.reason else "")
-                                ),
-                                payload={
-                                    "stage": env.stage.value,
-                                    "state": env.state.value,
-                                    "executor_host": env.executor_host,
-                                    "gate": env.gate.value if env.gate else None,
-                                    "owner": env.owner,
-                                    "error_excerpt": env.error_excerpt,
-                                },
-                                created_at=env.updated_at,
-                            )
-                        )
-
-            pending_wal.sort(key=lambda item: (item[0], item[1], item[2]))
-            for _ts, _pid, _raw_id, ev in pending_wal:
-                self._append_locked(ev)
-            for ev in pending_handoff:
-                self._append_locked(ev)
-            self._initialized = True
-
-    def latest_event_id(self) -> int:
-        self.sync()
-        with self._lock:
-            return self._next_id - 1
-
-    def list_events(
+    def resolve_contexts(
         self,
-        *,
-        since_id: int = 0,
-        limit: int = 200,
         project: str | None = None,
-        owner: str | None = None,
-        owner_specs: set[tuple[str, str]] | None = None,
-    ) -> list[RuntimeEvent]:
-        self.sync()
-        proj_norm = project.strip().lower() if project else None
-        owner_norm = owner.strip().lower() if owner else None
-        with self._lock:
-            matched: list[RuntimeEvent] = []
-            for ev in self._events:
-                if ev.id <= since_id:
-                    continue
-                if proj_norm is not None and (ev.project_id or "").lower() != proj_norm:
-                    continue
-                if owner_norm is not None:
-                    payload_owner = ev.payload.get("owner")
-                    matches_payload = (
-                        isinstance(payload_owner, str)
-                        and payload_owner.strip().lower() == owner_norm
-                    )
-                    matches_spec = (
-                        owner_specs is not None
-                        and ev.project_id is not None
-                        and ev.spec_id is not None
-                        and (ev.project_id, ev.spec_id.upper()) in owner_specs
-                    )
-                    if not (matches_payload or matches_spec):
-                        continue
-                matched.append(ev)
-                if len(matched) >= limit:
-                    break
-            return matched
-
-
-def create_workspace_app(
-    workspace_root: Path,
-    *,
-    stores: Mapping[str, RuntimeStore] | None = None,
-    web_dist_dir: Path | None = None,
-) -> FastAPI:
-    """Create a workspace-level strictly read-only FastAPI app across all registered projects."""
-    ws_root = workspace_root.expanduser().resolve()
-    load_workspace_config(ws_root)
-    injected_stores = dict(stores) if stores is not None else {}
-    event_hub = _WorkspaceEventHub(ws_root, stores=injected_stores)
-
-    @contextmanager
-    def _open_project_store(ctx: WorkspaceContext) -> Iterator[RuntimeStore]:
-        proj_id = ctx.project_id or ctx.config.project_name
-        injected = injected_stores.get(proj_id)
-        if injected is not None:
-            yield injected
-            return
-        with RuntimeStore(ctx.runtime_db) as store:
-            yield store
-
-    def _resolve_project_contexts(project: str | None = None) -> list[WorkspaceContext]:
-        proj_ids = list_workspace_projects(ws_root)
+        *,
+        raise_on_missing: bool = True,
+    ) -> list[WorkspaceContext]:
         target_project = _normalize_filter(project)
+        if not self.is_workspace_mode:
+            ctx = self.reload_single_context()
+            if target_project is not None:
+                current_id = self.project_key(ctx)
+                if target_project.lower() != current_id.lower():
+                    if raise_on_missing:
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"Project {target_project!r} not found",
+                        )
+                    return []
+            return [ctx]
+
+        proj_ids = list_workspace_projects(self.workspace_root)
         if target_project is not None:
             matched = next(
                 (pid for pid in proj_ids if pid.lower() == target_project.lower()),
                 None,
             )
             if matched is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Project {target_project!r} not found in workspace",
-                )
-            return [load_workspace_project_context(ws_root, matched)]
+                if raise_on_missing:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Project {target_project!r} not found in workspace",
+                    )
+                return []
+            try:
+                return [load_workspace_project_context(self.workspace_root, matched)]
+            except ConfigError as exc:
+                if raise_on_missing:
+                    raise HTTPException(status_code=500, detail=redact_text(str(exc))) from exc
+                return []
 
         contexts: list[WorkspaceContext] = []
         for pid in proj_ids:
             try:
-                contexts.append(load_workspace_project_context(ws_root, pid))
-            except ConfigError:
+                contexts.append(load_workspace_project_context(self.workspace_root, pid))
+            except ConfigError as exc:
+                logger.warning("Skipping invalid project %s in workspace: %s", pid, exc)
                 continue
         return contexts
 
-    def _load_project_views(
-        ctx: WorkspaceContext,
-        store: RuntimeStore,
-        *,
-        include_body: bool = True,
-    ) -> list[SpecView]:
-        spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-        specs = spec_store.list_specs(include_archived=True)
-        store.sync_specs(specs)
-        views = store.build_spec_views(
-            specs,
-            cli_project_flag=ctx.cli_project_flag,
-            default_branch=ctx.config.default_branch,
-            handoff_envelopes=_load_handoff_envelopes_for_context(ctx, ctx.config),
-            include_body=include_body,
-        )
-        return [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
+    def open_store_for_context(self, ctx: WorkspaceContext) -> ReadOnlyStoreResult:
+        return self.store_pool.acquire(self.project_key(ctx), ctx.runtime_db)
 
-    def _owner_spec_keys(project: str | None, owner: str | None) -> set[tuple[str, str]] | None:
-        target_owner = _normalize_filter(owner)
-        if target_owner is None:
-            return None
-        keys: set[tuple[str, str]] = set()
-        for ctx in _resolve_project_contexts(project):
-            proj_id = ctx.project_id or ctx.config.project_name
-            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-            for spec in spec_store.list_specs(include_archived=True):
-                if _matches_owner_text(spec.owner, target_owner):
-                    keys.add((proj_id, spec.id.upper()))
-        return keys
+    # ------------------------------------------------------------------
+    # Single Background Poller & Bounded Async Fan-Out
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _deliver_on_loop(sub: _ClientSubscription, item: Any) -> None:
+        if item is _SHUTDOWN_SENTINEL or item is _RESET_SENTINEL:
+            while not sub.queue.empty():
+                with suppress(asyncio.QueueEmpty):
+                    sub.queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                sub.overflowed = item is _RESET_SENTINEL
+                sub.queue.put_nowait(item)
+            return
+        if sub.overflowed:
+            return
+        try:
+            sub.queue.put_nowait(item)
+        except asyncio.QueueFull:
+            # Coalesce slow-client overflow into one explicit `reset` sentinel.
+            while not sub.queue.empty():
+                with suppress(asyncio.QueueEmpty):
+                    sub.queue.get_nowait()
+            sub.overflowed = True
+            with suppress(asyncio.QueueFull):
+                sub.queue.put_nowait(_RESET_SENTINEL)
+
+    def _broadcast_locked(self, items: list[_BufferedEvent]) -> None:
+        """Append events to bounded ring buffer and schedule thread-safe loop deliveries."""
+        if not items:
+            return
+        subs_snapshot = list(self._client_subs.items())
+        dead_tokens: list[int] = []
+
+        for buffered in items:
+            ev = buffered.event
+            self._events.append(buffered)
+            while len(self._events) > self.max_buffer:
+                evicted = self._events.popleft()
+                self._evicted_up_to = max(self._evicted_up_to, evicted.event.id)
+            self._latest_id = max(self._latest_id, ev.id)
+
+            for token, sub in subs_snapshot:
+                if sub.loop.is_closed():
+                    dead_tokens.append(token)
+                    continue
+                try:
+                    sub.loop.call_soon_threadsafe(self._deliver_on_loop, sub, buffered)
+                except RuntimeError:
+                    dead_tokens.append(token)
+
+        for token in dead_tokens:
+            self._clients.discard(token)
+            self._client_subs.pop(token, None)
+
+    def poll_once(self) -> list[RuntimeEvent]:
+        """Execute ONE read-only SQLite + `fc/state` poll cycle across registered projects."""
+        hook = self.poll_hook
+        if hook is not None:
+            hook()
+
+        with self._poll_exec_lock:
+            if self._closed:
+                return []
+            contexts = self.resolve_contexts(None, raise_on_missing=False)
+            reset_clients = False
+            pending_wal: list[tuple[str, str, int, RuntimeEvent, str | None]] = []
+            pending_handoff: list[tuple[str, RuntimeEvent, str | None]] = []
+
+            for ctx in contexts:
+                proj_key = self.project_key(ctx)
+                tag_project_id = (
+                    ctx.project_id if (self.is_workspace_mode or ctx.project_id) else None
+                )
+
+                # Build lightweight spec -> owner lookup for this project (corrupt-isolated)
+                spec_owners: dict[str, str | None] = {}
+                try:
+                    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+                    for spec in spec_store.list_specs(include_archived=True):
+                        spec_owners[spec.id.upper()] = spec.owner
+                except Exception:
+                    pass
+
+                # 1. Read-only SQLite WAL poll (never creates or writes DB)
+                store_res = self.open_store_for_context(ctx)
+                if store_res.store is not None and store_res.status == "ok":
+                    try:
+                        previous = self._polled_stores.get(proj_key)
+                        if previous is not None and previous() is not store_res.store:
+                            self._last_raw_id.pop(proj_key, None)
+                            reset_clients = True
+                        self._polled_stores[proj_key] = weakref.ref(store_res.store)
+                        last_id = self._last_raw_id.get(proj_key, 0)
+                        tip = store_res.store.latest_event_id()
+                        # Seed the replay window in one pass. Never enqueue historical
+                        # pages to subscribers that joined after the initial snapshot.
+                        if tip - last_id > self.max_buffer:
+                            last_id = tip - self.max_buffer
+                            reset_clients = True
+                        batch = store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
+                        for ev in batch:
+                            if ev.id > last_id:
+                                last_id = ev.id
+                            tagged = (
+                                ev.model_copy(update={"project_id": tag_project_id})
+                                if tag_project_id is not None and ev.project_id is None
+                                else ev
+                            )
+                            redacted = redact_runtime_event(tagged)
+                            ev_owner = (
+                                str(redacted.payload["owner"])
+                                if isinstance(redacted.payload.get("owner"), str)
+                                else (
+                                    spec_owners.get(redacted.spec_id.upper())
+                                    if redacted.spec_id
+                                    else None
+                                )
+                            )
+                            pending_wal.append(
+                                (redacted.created_at, proj_key, ev.id, redacted, ev_owner)
+                            )
+                        self._last_raw_id[proj_key] = last_id
+                    except Exception as exc:
+                        logger.warning(
+                            "Read-only SSE SQLite poll skipped for %s: %s", proj_key, exc
+                        )
+
+                # 2. Read-only pinned-OID `fc/state` snapshot diff
+                snap = load_handoff_envelopes_readonly(ctx, ctx.config)
+                if snap.freshness != "unavailable":
+                    vanished = [
+                        key
+                        for key in self._handoff_fingerprints
+                        if key[0] == proj_key and key[1] not in snap.envelopes
+                    ]
+                    for key in vanished:
+                        _, ev_owner = self._handoff_fingerprints.pop(key)
+                        # Keep the event name subscribed to by existing EventSource clients.
+                        ev = RuntimeEvent(
+                            id=0,
+                            project_id=tag_project_id,
+                            spec_id=key[1],
+                            event_type="handoff.updated",
+                            message="Remote handoff cleared",
+                            payload={"cleared": True, "owner": ev_owner},
+                        )
+                        pending_handoff.append((proj_key, redact_runtime_event(ev), ev_owner))
+                    for spec_id_upper, env in snap.envelopes.items():
+                        key = (proj_key, spec_id_upper)
+                        ev_owner = env.owner or spec_owners.get(spec_id_upper)
+                        current = (_envelope_fingerprint(env), ev_owner)
+                        prev = self._handoff_fingerprints.get(key)
+                        self._handoff_fingerprints[key] = current
+                        if self._initialized and prev != current:
+                            ev = self._build_handoff_event(tag_project_id, env)
+                            pending_handoff.append((proj_key, ev, ev_owner))
+
+            pending_wal.sort(key=lambda item: (item[0], item[1], item[2]))
+            preserve_raw_ids = not self.is_workspace_mode
+
+            emitted: list[RuntimeEvent] = []
+            buffered_batch: list[_BufferedEvent] = []
+            with self._state_lock:
+                if reset_clients:
+                    self._events.clear()
+                    self._evicted_up_to = self._latest_id
+                    if self._initialized:
+                        self.epoch = secrets.token_hex(6)
+                        for sub in self._client_subs.values():
+                            with suppress(RuntimeError):
+                                sub.loop.call_soon_threadsafe(
+                                    self._deliver_on_loop, sub, _RESET_SENTINEL
+                                )
+                    elif preserve_raw_ids and pending_wal:
+                        self._evicted_up_to = max(0, pending_wal[0][2] - 1)
+                for _ts, pk, raw_id, ev, ev_owner in pending_wal:
+                    if preserve_raw_ids:
+                        assigned_id = max(self._next_id, raw_id)
+                        self._next_id = assigned_id + 1
+                    else:
+                        assigned_id = self._next_id
+                        self._next_id += 1
+                    assigned = ev.model_copy(update={"id": assigned_id})
+                    buffered_batch.append(
+                        _BufferedEvent(event=assigned, project_key=pk, owner=ev_owner)
+                    )
+                    emitted.append(assigned)
+
+                for pk, ev, ev_owner in pending_handoff:
+                    assigned_id = self._next_id
+                    self._next_id += 1
+                    assigned = ev.model_copy(update={"id": assigned_id})
+                    buffered_batch.append(
+                        _BufferedEvent(event=assigned, project_key=pk, owner=ev_owner)
+                    )
+                    emitted.append(assigned)
+
+                self._initialized = True
+                self._init_done.set()
+                self._broadcast_locked(buffered_batch)
+
+            return emitted
+
+    @staticmethod
+    def _build_handoff_event(
+        project_id: str | None,
+        env: HandoffEnvelope,
+    ) -> RuntimeEvent:
+        raw = RuntimeEvent(
+            id=0,
+            project_id=project_id,
+            event_type="handoff.updated",
+            spec_id=env.spec_id,
+            message=(
+                f"Remote {env.stage.value} ({env.state.value}) on {env.executor_host}"
+                + (f": {env.reason}" if env.reason else "")
+            ),
+            payload={
+                "stage": env.stage.value,
+                "state": env.state.value,
+                "executor_host": env.executor_host,
+                "gate": env.gate.value if env.gate else None,
+                "owner": env.owner,
+                "error_excerpt": env.error_excerpt,
+            },
+            created_at=env.updated_at,
+        )
+        return redact_runtime_event(raw)
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:
+                logger.warning("Background SSE poller cycle failed: %s", exc)
+            self._stop_event.wait(self.poll_interval_sec)
+
+    def start_poller(self, *, from_lifespan: bool = False) -> None:
+        """Start the single background poller thread (idempotent)."""
+        with self._state_lock:
+            if self._closed:
+                return
+            if from_lifespan:
+                self._lifespan_active = True
+            if self._poller_thread is not None and self._poller_thread.is_alive():
+                return
+            self._stop_event.clear()
+            thread = threading.Thread(
+                target=self._poll_loop,
+                name=f"fc-sse-poller-{self.epoch}",
+                daemon=True,
+            )
+            self._poller_thread = thread
+            thread.start()
+
+    def stop_poller(self) -> None:
+        """Stop the background poller thread and wake active clients cleanly."""
+        self._stop_event.set()
+        with self._state_lock:
+            thread = self._poller_thread
+            self._poller_thread = None
+            subs = list(self._client_subs.values())
+        for sub in subs:
+            if not sub.loop.is_closed():
+                with suppress(RuntimeError):
+                    sub.loop.call_soon_threadsafe(self._deliver_on_loop, sub, _SHUTDOWN_SENTINEL)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def close(self) -> None:
+        """Shutdown poller thread, notify SSE clients, and close all read-only DB handles."""
+        with self._state_lock:
+            self._closed = True
+            self._lifespan_active = False
+            self._init_done.set()
+        self.stop_poller()
+        self.store_pool.close_all()
+
+    def ensure_initialized(self) -> None:
+        """Ensure initial state is seeded without re-entering an already-alive poller thread."""
+        with self._state_lock:
+            if self._initialized or self._closed:
+                return
+            poller_alive = self._poller_thread is not None and self._poller_thread.is_alive()
+
+        if poller_alive:
+            while not self._init_done.wait(timeout=0.05):
+                with self._state_lock:
+                    if self._initialized or self._closed:
+                        return
+                    if self._poller_thread is None or not self._poller_thread.is_alive():
+                        break
+            with self._state_lock:
+                if self._initialized or self._closed:
+                    return
+
+        with self._init_lock:
+            with self._state_lock:
+                if self._initialized or self._closed:
+                    return
+                if self._poller_thread is not None and self._poller_thread.is_alive():
+                    poller_alive = True
+                else:
+                    poller_alive = False
+            if poller_alive:
+                while not self._init_done.wait(timeout=0.05):
+                    with self._state_lock:
+                        if self._initialized or self._closed:
+                            return
+                        if self._poller_thread is None or not self._poller_thread.is_alive():
+                            break
+                with self._state_lock:
+                    if self._initialized or self._closed:
+                        return
+            self.poll_once()
+
+    def watermark(self) -> tuple[int, str]:
+        """Wait for the first snapshot only, then read the in-memory watermark."""
+        if not self._initialized:
+            # A blocked Git read must not block overview indefinitely. Cursor zero
+            # replays the seeded buffer (or resets when history was evicted).
+            if self._poller_thread is not None and self._poller_thread.is_alive():
+                self._init_done.wait(timeout=self.poll_interval_sec)
+            else:
+                self.ensure_initialized()
+            with self._state_lock:
+                return self._latest_id, self.epoch
+        with self._state_lock:
+            if self._poller_thread is not None and self._poller_thread.is_alive():
+                return self._latest_id, self.epoch
+        # No active background poller (e.g. bare ASGITransport without lifespan): sync once.
+        self.poll_once()
+        with self._state_lock:
+            return self._latest_id, self.epoch
+
+    def register_client(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        client_epoch: str | None,
+        cursor_seq: int,
+        malformed_cursor: bool,
+        initialize: bool = True,
+    ) -> tuple[int, _ClientSubscription, list[_BufferedEvent], bool, str | None, int]:
+        """Atomically register an SSE client queue and capture backlog/reset state."""
+        if initialize:
+            self.ensure_initialized()
+        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=self.queue_maxsize)
+        sub = _ClientSubscription(loop=loop, queue=queue)
+
+        with self._state_lock:
+            if len(self._clients) >= self.max_clients:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"SSE subscriber limit reached ({self.max_clients} active clients)",
+                )
+            token = self._next_client_token
+            self._next_client_token += 1
+            self._clients.add(token)
+            self._client_subs[token] = sub
+
+            tip_id = self._latest_id
+            need_reset = False
+            reset_reason: str | None = None
+            backlog: list[_BufferedEvent] = []
+
+            if malformed_cursor:
+                need_reset = True
+                reset_reason = "invalid_cursor"
+            elif client_epoch is not None and client_epoch != self.epoch:
+                need_reset = True
+                reset_reason = "epoch_mismatch"
+            elif cursor_seq > tip_id:
+                need_reset = True
+                reset_reason = "cursor_ahead_of_server"
+            elif self._evicted_up_to > 0 and (
+                (cursor_seq > 0 and cursor_seq < self._evicted_up_to)
+                or (cursor_seq == 0 and client_epoch is not None)
+            ):
+                need_reset = True
+                reset_reason = "history_evicted"
+
+            if not need_reset:
+                backlog = [item for item in self._events if item.event.id > cursor_seq]
+
+        self.start_poller(from_lifespan=False)
+        return token, sub, backlog, need_reset, reset_reason, tip_id
+
+    def _detach_client_locked(self, token: int) -> threading.Thread | None:
+        self._clients.discard(token)
+        self._client_subs.pop(token, None)
+        if not self._lifespan_active and not self._clients:
+            self._stop_event.set()
+            thread = self._poller_thread
+            self._poller_thread = None
+            return thread
+        return None
+
+    @staticmethod
+    def _join_poller_thread(thread: threading.Thread | None) -> None:
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def unregister_client(self, token: int) -> None:
+        with self._state_lock:
+            thread = self._detach_client_locked(token)
+        self._join_poller_thread(thread)
+
+    async def unregister_client_async(self, token: int) -> None:
+        """Unregister client without blocking the asyncio event loop on thread join."""
+        with self._state_lock:
+            thread = self._detach_client_locked(token)
+        if thread is not None:
+            await asyncio.to_thread(self._join_poller_thread, thread)
+
+    def active_client_count(self) -> int:
+        with self._state_lock:
+            return len(self._clients)
+
+
+class _EventStreamResponse(StreamingResponse):
+    """Own the subscription even if sending headers fails before iteration."""
+
+    def __init__(
+        self, stream: AsyncIterator[str], runtime: _AppRuntime, token: int, **kwargs: Any
+    ) -> None:
+        super().__init__(stream, **kwargs)
+        self.runtime = runtime
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.runtime.unregister_client_async(self.token)
+
+
+def _matches_event_filters(
+    item: _BufferedEvent,
+    *,
+    project_norm: str | None,
+    owner_norm: str | None,
+) -> bool:
+    ev = item.event
+    if project_norm is not None:
+        candidate = (item.project_key or ev.project_id or "").strip().lower()
+        if candidate != project_norm:
+            return False
+    if owner_norm is not None:
+        if item.owner is not None and item.owner.strip().lower() == owner_norm:
+            return True
+        payload_owner = ev.payload.get("owner")
+        return isinstance(payload_owner, str) and payload_owner.strip().lower() == owner_norm
+    return True
+
+
+def _build_unified_app(
+    runtime: _AppRuntime,
+    *,
+    web_dist_dir: Path | None = None,
+) -> FastAPI:
+    """Single unified read-only FastAPI factory parameterized by `_AppRuntime`."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        runtime.start_poller(from_lifespan=True)
+        try:
+            yield
+        finally:
+            runtime.close()
 
     app = FastAPI(
         title="ForgeCruise Engineering Console API",
         version=__version__,
         description="Read-only telemetry, Spec board, Run timeline, Harness advisor, and SSE.",
+        lifespan=lifespan,
     )
-    app.state.workspace_root = ws_root
-    app.state.workspace_mode = WorkspaceMode.MULTI_PROJECT.value
+    app.state.runtime = runtime
+    app.state.broadcaster = runtime
+    app.state.close = runtime.close
+    app.state.workspace_root = runtime.workspace_root
+    if runtime.is_workspace_mode:
+        app.state.workspace_mode = WorkspaceMode.MULTI_PROJECT.value
+    else:
+        assert runtime.single_context is not None
+        app.state.repo_root = runtime.single_context.target_repo
+        app.state.workspace_context = runtime.single_context
+        app.state.workspace_mode = runtime.single_context.mode.value
 
     @app.get("/api/health", response_model=HealthResponse, operation_id="getHealth")
     def get_health() -> HealthResponse:
+        if runtime.is_workspace_mode:
+            project_name = runtime.workspace_root.name or "workspace"
+        else:
+            project_name = runtime.reload_single_context().config.project_name
         return HealthResponse(
             status="ok",
             version=__version__,
-            project_name=ws_root.name or "workspace",
+            project_name=project_name,
+            event_epoch=runtime.epoch,
         )
 
     @app.get("/api/projects", response_model=list[ProjectSummary], operation_id="listProjects")
     def list_projects() -> list[ProjectSummary]:
         summaries: list[ProjectSummary] = []
-        for ctx in _resolve_project_contexts(None):
-            proj_id = ctx.project_id or ctx.config.project_name
-            with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store, include_body=False)
-                active_runs = [
-                    run
-                    for run in store.list_runs(phases=list(_TRANSIENT_PHASES))
-                    if _is_active_run(run)
-                ]
+        for ctx in runtime.resolve_contexts(None):
+            proj_id = runtime.project_key(ctx)
+            store_res = runtime.open_store_for_context(ctx)
+            runtime_errors: list[str] = []
+            views = query_project_spec_views(
+                ctx,
+                store=store_res.store,
+                include_body=False,
+                runtime_errors=runtime_errors,
+                redact=True,
+            )
+            if runtime_errors:
+                store_res = ReadOnlyStoreResult(store=None, status="error", error=runtime_errors[0])
+            active_runs_count = 0
+            if store_res.store is not None:
+                try:
+                    active_runs_count = sum(
+                        1
+                        for run in store_res.store.list_runs(phases=list(_TRANSIENT_PHASES))
+                        if _is_active_run(run)
+                    )
+                except Exception as exc:
+                    store_res = ReadOnlyStoreResult(store=None, status="error", error=str(exc))
+
             summaries.append(
                 ProjectSummary(
                     project_id=proj_id,
@@ -488,8 +1007,10 @@ def create_workspace_app(
                     default_branch=ctx.config.default_branch,
                     specs_count=len(views),
                     needs_you_count=sum(1 for v in views if v.active_gate is not None),
-                    active_runs_count=len(active_runs),
-                    repo_url=ctx.config.repo_url,
+                    active_runs_count=active_runs_count,
+                    repo_url=redact_repo_url(ctx.config.repo_url),
+                    runtime_status=store_res.status,
+                    runtime_error=redact_text(store_res.error) if store_res.error else None,
                 )
             )
         return summaries
@@ -499,43 +1020,93 @@ def create_workspace_app(
         project: str | None = Query(default=None, description="Optional Project ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
     ) -> OverviewResponse:
+        # Read event watermark BEFORE computing snapshot so SSE handoff never misses events.
+        watermark_id, event_epoch = runtime.watermark()
         target_owner = _normalize_filter(owner)
-        contexts = _resolve_project_contexts(project)
-        ws_cfg = load_workspace_config(ws_root)
-        local_cfg = load_local_overrides(ws_root)
+        contexts = runtime.resolve_contexts(project)
 
         counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
         needs_you_count = 0
         active_runs_count = 0
         active_lessons_count = 0
+        runtime_statuses: set[str] = set()
+        runtime_warnings: list[str] = []
+        handoff_snapshot_at: str | None = None
+        handoff_freshness_seen: set[str] = set()
 
         for ctx in contexts:
+            proj_id = runtime.project_key(ctx)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store, include_body=False)
-                if target_owner is not None:
-                    views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
-                matching_spec_ids = {v.id for v in views}
-                for view in views:
-                    counts_by_status[view.status.value] = (
-                        counts_by_status.get(view.status.value, 0) + 1
-                    )
-                needs_you_count += sum(1 for view in views if view.active_gate is not None)
-                active_runs = [
-                    run
-                    for run in store.list_runs(phases=list(_TRANSIENT_PHASES))
-                    if _is_active_run(run)
-                    and (target_owner is None or run.spec_id in matching_spec_ids)
-                ]
-                active_runs_count += len(active_runs)
-            active_lessons_count += len(lesson_store.list_lessons(status=LessonStatus.ACTIVE))
+            store_res = runtime.open_store_for_context(ctx)
 
-        if project is not None and contexts:
-            cfg = contexts[0].config
+            handoff_snap: HandoffSnapshotResult = load_handoff_envelopes_readonly(ctx, ctx.config)
+            handoff_freshness_seen.add(handoff_snap.freshness)
+            handoff_snapshot_at = pick_newer_iso(handoff_snapshot_at, handoff_snap.snapshot_at)
+
+            runtime_errors: list[str] = []
+            views = query_project_spec_views(
+                ctx,
+                store=store_res.store,
+                handoff_envelopes=handoff_snap.envelopes,
+                include_body=False,
+                runtime_errors=runtime_errors,
+                owner=target_owner,
+                redact=True,
+            )
+            if runtime_errors:
+                store_res = ReadOnlyStoreResult(store=None, status="error", error=runtime_errors[0])
+            runtime_statuses.add(store_res.status)
+            if store_res.error:
+                runtime_warnings.append(f"[{proj_id}] {redact_text(store_res.error)}")
+            matching_spec_ids = {v.id for v in views}
+            for view in views:
+                counts_by_status[view.status.value] = counts_by_status.get(view.status.value, 0) + 1
+            needs_you_count += sum(1 for view in views if view.active_gate is not None)
+            if store_res.store is not None:
+                try:
+                    active_runs = [
+                        run
+                        for run in store_res.store.list_runs(phases=list(_TRANSIENT_PHASES))
+                        if _is_active_run(run)
+                        and (target_owner is None or run.spec_id in matching_spec_ids)
+                    ]
+                    active_runs_count += len(active_runs)
+                except Exception as exc:
+                    runtime_statuses.add("error")
+                    runtime_warnings.append(f"[{proj_id}] {redact_text(str(exc))}")
+            active_lessons_count += len(
+                lesson_store.list_lessons(status=LessonStatus.ACTIVE, strict=False)
+            )
+
+        if "error" in runtime_statuses:
+            overall_runtime_status = "degraded" if "ok" in runtime_statuses else "error"
+        elif "migration_required" in runtime_statuses:
+            overall_runtime_status = "migration_required"
+        elif runtime_statuses == {"missing"}:
+            overall_runtime_status = "missing"
+        else:
+            overall_runtime_status = "ok"
+
+        if "unavailable" in handoff_freshness_seen:
+            overall_handoff_freshness = "unavailable"
+        elif "local_ref" in handoff_freshness_seen:
+            overall_handoff_freshness = "local_ref"
+        elif "empty" in handoff_freshness_seen:
+            overall_handoff_freshness = "empty"
+        else:
+            overall_handoff_freshness = "disabled"
+
+        if (not runtime.is_workspace_mode or project is not None) and contexts:
+            ctx = contexts[0]
+            cfg = ctx.config
             return OverviewResponse(
                 project_name=cfg.project_name,
-                workspace_mode=WorkspaceMode.MULTI_PROJECT.value,
-                repo_url=cfg.repo_url,
+                workspace_mode=(
+                    WorkspaceMode.MULTI_PROJECT.value
+                    if runtime.is_workspace_mode
+                    else ctx.mode.value
+                ),
+                repo_url=redact_repo_url(cfg.repo_url),
                 default_branch=cfg.default_branch,
                 protected_branches=cfg.protected_branches,
                 protected_paths=cfg.protected_paths,
@@ -551,9 +1122,16 @@ def create_workspace_app(
                 needs_you_count=needs_you_count,
                 active_runs_count=active_runs_count,
                 active_lessons_count=active_lessons_count,
-                latest_event_id=event_hub.latest_event_id(),
+                latest_event_id=watermark_id,
+                event_epoch=event_epoch,
+                runtime_status=overall_runtime_status,
+                runtime_warnings=runtime_warnings,
+                handoff_snapshot_at=handoff_snapshot_at,
+                handoff_freshness=overall_handoff_freshness,
             )
 
+        ws_cfg = load_workspace_config(runtime.workspace_root)
+        local_cfg = load_local_overrides(runtime.workspace_root)
         distinct_branches = {ctx.config.default_branch for ctx in contexts}
         distinct_hosts = {ctx.config.host.value for ctx in contexts}
         distinct_runners = {ctx.config.runner.value for ctx in contexts}
@@ -573,7 +1151,7 @@ def create_workspace_app(
             effective_handoff = HandoffMode.GIT_STATE
 
         return OverviewResponse(
-            project_name=ws_root.name or "workspace",
+            project_name=runtime.workspace_root.name or "workspace",
             workspace_mode=WorkspaceMode.MULTI_PROJECT.value,
             repo_url=None,
             default_branch=default_branch,
@@ -593,7 +1171,12 @@ def create_workspace_app(
             needs_you_count=needs_you_count,
             active_runs_count=active_runs_count,
             active_lessons_count=active_lessons_count,
-            latest_event_id=event_hub.latest_event_id(),
+            latest_event_id=watermark_id,
+            event_epoch=event_epoch,
+            runtime_status=overall_runtime_status,
+            runtime_warnings=runtime_warnings,
+            handoff_snapshot_at=handoff_snapshot_at,
+            handoff_freshness=overall_handoff_freshness,
         )
 
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
@@ -613,22 +1196,18 @@ def create_workspace_app(
             description="Include archived contracts when true",
         ),
     ) -> list[SpecView]:
-        target_owner = _normalize_filter(owner)
-        branch_name = _normalize_filter(target_branch)
         all_views: list[SpecView] = []
-        for ctx in _resolve_project_contexts(project):
-            with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store, include_body=include_body)
-            if not include_archived:
-                views = [v for v in views if not v.archived]
-            if target_owner is not None:
-                views = [v for v in views if _matches_owner_text(v.owner, target_owner)]
-            if branch_name is not None:
-                views = [
-                    v
-                    for v in views
-                    if v.target_branch == branch_name or v.promote_from == branch_name
-                ]
+        for ctx in runtime.resolve_contexts(project):
+            store_res = runtime.open_store_for_context(ctx)
+            views = query_project_spec_views(
+                ctx,
+                store=store_res.store,
+                include_body=include_body,
+                include_archived=include_archived,
+                owner=owner,
+                target_branch=target_branch,
+                redact=True,
+            )
             all_views.extend(views)
         return all_views
 
@@ -638,9 +1217,15 @@ def create_workspace_app(
         project: str | None = Query(default=None, description="Optional Project ID filter"),
     ) -> SpecView:
         target = spec_id.strip().upper()
-        for ctx in _resolve_project_contexts(project):
-            with _open_project_store(ctx) as store:
-                views = _load_project_views(ctx, store, include_body=True)
+        for ctx in runtime.resolve_contexts(project):
+            store_res = runtime.open_store_for_context(ctx)
+            views = query_project_spec_views(
+                ctx,
+                store=store_res.store,
+                include_body=True,
+                include_archived=True,
+                redact=True,
+            )
             for view in views:
                 if view.id == target:
                     return view
@@ -669,44 +1254,61 @@ def create_workspace_app(
         target_spec = _normalize_filter(spec_id)
         collected: list[RunRecord] = []
 
-        for ctx in _resolve_project_contexts(project):
+        for ctx in runtime.resolve_contexts(project):
+            store_res = runtime.open_store_for_context(ctx)
+            if store_res.store is None:
+                continue
+
             spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-            with _open_project_store(ctx) as store:
+            try:
                 if target_spec is not None:
-                    try:
-                        spec = spec_store.get_spec(target_spec)
-                    except SpecNotFoundError:
-                        continue
-                    if not _matches_owner_text(spec.owner, target_owner):
-                        continue
-                    proj_runs = store.list_runs(
+                    # Preserve historical SQLite runs even if `spec.md` was deleted,
+                    # without misattributing unknown owners when `?owner=` is filtered.
+                    if target_owner is not None:
+                        try:
+                            spec = spec_store.get_spec(target_spec)
+                        except SpecNotFoundError:
+                            continue
+                        if not matches_owner_filter(spec.owner, target_owner):
+                            continue
+                    proj_runs = store_res.store.list_runs(
                         spec_id=target_spec,
                         phases=parsed_phases,
                         limit=limit,
                     )
                 elif target_owner is not None:
                     specs = spec_store.list_specs(include_archived=True)
-                    store.sync_specs(specs)
                     matching_ids = {
-                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
+                        s.id for s in specs if matches_owner_filter(s.owner, target_owner)
                     }
                     if not matching_ids:
                         continue
                     proj_runs = [
                         r
-                        for r in store.list_runs(phases=parsed_phases)
+                        for r in store_res.store.list_runs(phases=parsed_phases)
                         if r.spec_id in matching_ids
                     ]
                     if limit is not None:
                         proj_runs = proj_runs[:limit]
                 else:
-                    proj_runs = store.list_runs(phases=parsed_phases, limit=limit)
-
-                collected.extend(
-                    r.model_copy(update={"project_id": ctx.project_id}) for r in proj_runs
+                    proj_runs = store_res.store.list_runs(phases=parsed_phases, limit=limit)
+            except Exception as exc:
+                logger.warning(
+                    "Isolated runtime DB read error for %s in list_runs: %s",
+                    runtime.project_key(ctx),
+                    exc,
                 )
+                continue
 
-        collected.sort(key=lambda r: (r.started_at, r.id), reverse=True)
+            for run in proj_runs:
+                tagged = (
+                    run.model_copy(update={"project_id": ctx.project_id})
+                    if ctx.project_id is not None
+                    else run
+                )
+                collected.append(redact_run_record(tagged))
+
+        collected.sort(key=_run_sort_key, reverse=True)
         if limit is not None:
             collected = collected[:limit]
         return collected
@@ -716,11 +1318,26 @@ def create_workspace_app(
         run_id: str,
         project: str | None = Query(default=None, description="Optional Project ID filter"),
     ) -> RunDetail:
-        for ctx in _resolve_project_contexts(project):
-            with _open_project_store(ctx) as store:
-                detail = store.get_run_detail(run_id)
+        for ctx in runtime.resolve_contexts(project):
+            store_res = runtime.open_store_for_context(ctx)
+            if store_res.store is None:
+                continue
+            try:
+                detail = store_res.store.get_run_detail(run_id)
+            except Exception as exc:
+                logger.warning(
+                    "Isolated runtime DB read error for %s in get_run: %s",
+                    runtime.project_key(ctx),
+                    exc,
+                )
+                continue
             if detail is not None:
-                return detail.model_copy(update={"project_id": ctx.project_id})
+                tagged = (
+                    detail.model_copy(update={"project_id": ctx.project_id})
+                    if ctx.project_id is not None
+                    else detail
+                )
+                return redact_run_detail(tagged)
         raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
 
     @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
@@ -729,73 +1346,75 @@ def create_workspace_app(
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
     ) -> HarnessSnapshot:
         target_owner = _normalize_filter(owner)
-        contexts = _resolve_project_contexts(project)
+        contexts = runtime.resolve_contexts(project)
 
         if len(contexts) == 1:
             ctx = contexts[0]
-            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-            lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            specs = spec_store.list_specs(include_archived=True)
-            resolved_spec_ids = {
-                s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-            }
-            with _open_project_store(ctx) as store:
-                runs = store.list_runs()
-                if target_owner is not None:
-                    matching_ids = {
-                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
-                    }
-                    runs = [r for r in runs if r.spec_id in matching_ids]
-                run_ids = {r.id for r in runs}
-                findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
-            lessons = lesson_store.list_lessons()
-            return build_harness_snapshot(
-                runs=runs,
-                findings=findings,
-                lessons=lessons,
-                cli_project_flag=ctx.cli_project_flag,
-                resolved_spec_ids=resolved_spec_ids,
+            store_res = runtime.open_store_for_context(ctx)
+            return query_project_harness_snapshot(
+                ctx,
+                store=store_res.store,
+                owner=target_owner,
+                redact=True,
             )
 
-        namespaced_runs: list[RunRecord] = []
-        namespaced_findings: list[ReviewFinding] = []
+        all_runs: list[RunRecord] = []
+        all_findings: list[ReviewFinding] = []
         merged_clusters: dict[str, dict[str, Any]] = {}
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
 
         for ctx in contexts:
-            proj_id = ctx.project_id or ctx.config.project_name
-            spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+            proj_id = runtime.project_key(ctx)
             lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-            specs = spec_store.list_specs(include_archived=True)
+            specs = read_project_specs(ctx)
             resolved_spec_ids = {
                 s.id for s in specs if s.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
             }
-            with _open_project_store(ctx) as store:
-                runs = store.list_runs()
-                if target_owner is not None:
-                    matching_ids = {
-                        s.id for s in specs if _matches_owner_text(s.owner, target_owner)
-                    }
-                    runs = [r for r in runs if r.spec_id in matching_ids]
-                run_ids = {r.id for r in runs}
-                findings = [f for f in store.list_all_findings() if f.run_id in run_ids]
-            lessons = lesson_store.list_lessons()
-            all_lessons.extend(lessons)
+            store_res = runtime.open_store_for_context(ctx)
 
-            for run in runs:
-                namespaced_runs.append(run.model_copy(update={"id": f"{proj_id}:{run.id}"}))
-            for finding in findings:
-                namespaced_findings.append(
-                    finding.model_copy(update={"run_id": f"{proj_id}:{finding.run_id}"})
-                )
+            runs: list[RunRecord] = []
+            findings: list[ReviewFinding] = []
+            steps: list[TimelineStep] = []
+            if store_res.store is not None:
+                try:
+                    raw_runs = store_res.store.list_runs()
+                    if target_owner is not None:
+                        matching_ids = {
+                            s.id for s in specs if matches_owner_filter(s.owner, target_owner)
+                        }
+                        raw_runs = [r for r in raw_runs if r.spec_id in matching_ids]
+                    runs = [r.model_copy(update={"project_id": proj_id}) for r in raw_runs]
+                    run_ids = {r.id for r in runs}
+                    findings = [
+                        f.model_copy(update={"project_id": proj_id})
+                        for f in store_res.store.list_all_findings()
+                        if f.run_id in run_ids
+                    ]
+                    steps = [s for s in store_res.store.list_all_steps() if s.run_id in run_ids]
+                except Exception as exc:
+                    logger.warning(
+                        "Isolated runtime DB read error for %s in get_harness: %s",
+                        proj_id,
+                        exc,
+                    )
+
+            lessons = [
+                lesson.model_copy(update={"project_id": proj_id})
+                for lesson in lesson_store.list_lessons(strict=False)
+            ]
+            all_lessons.extend(lessons)
+            all_runs.extend(runs)
+            all_findings.extend(findings)
 
             snap = build_harness_snapshot(
                 runs=runs,
                 findings=findings,
                 lessons=lessons,
+                steps=steps,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=resolved_spec_ids,
+                project_id=proj_id,
             )
             for cluster in snap.clusters:
                 entry = merged_clusters.setdefault(
@@ -804,12 +1423,14 @@ def create_workspace_app(
                         "category": cluster.category,
                         "count": 0,
                         "affected_specs": set(),
+                        "projects": set(),
                         "sample_title": cluster.sample_title,
                         "sample_reason": cluster.sample_reason,
                     },
                 )
                 entry["count"] += cluster.count
                 entry["affected_specs"].update(cluster.affected_specs)
+                entry["projects"].add(proj_id)
 
             for sug in snap.suggestions:
                 idx = len(merged_suggestions) + 1
@@ -822,11 +1443,14 @@ def create_workspace_app(
                     )
                 )
 
-        telemetry = compute_telemetry(namespaced_runs, namespaced_findings)
+        telemetry = compute_telemetry(all_runs, all_findings)
         clusters = sorted(
             [
                 FailureCluster(
                     cluster_key=key,
+                    project_id=(
+                        next(iter(data["projects"])) if len(data["projects"]) == 1 else None
+                    ),
                     category=str(data["category"]),
                     count=int(data["count"]),
                     affected_specs=sorted(data["affected_specs"]),
@@ -837,17 +1461,23 @@ def create_workspace_app(
             ],
             key=lambda item: (-item.count, item.cluster_key),
         )
-        return HarnessSnapshot(
-            telemetry=telemetry,
-            clusters=clusters,
-            suggestions=merged_suggestions,
-            lessons=all_lessons,
+        return redact_harness_snapshot(
+            HarnessSnapshot(
+                telemetry=telemetry,
+                clusters=clusters,
+                suggestions=merged_suggestions,
+                lessons=all_lessons,
+            )
         )
 
     @app.get("/api/events", operation_id="streamEvents")
     async def stream_events(
         request: Request,
         since_id: int = Query(default=0, ge=0),
+        epoch: str | None = Query(
+            default=None,
+            description="Optional server event epoch aligned with `overview.event_epoch`",
+        ),
         max_events: int | None = Query(default=None, ge=1),
         project: str | None = Query(default=None, description="Optional Project ID filter"),
         owner: str | None = Query(default=None, description="Optional Spec owner filter"),
@@ -855,46 +1485,104 @@ def create_workspace_app(
         target_project = _normalize_filter(project)
         target_owner = _normalize_filter(owner)
         if target_project is not None:
-            # Validate project exists eagerly so invalid ?project= returns 404
-            _resolve_project_contexts(target_project)
+            # Validate project exists eagerly off the event loop so invalid `?project=` returns 404.
+            await asyncio.to_thread(runtime.resolve_contexts, target_project)
 
-        header_last_id = request.headers.get("last-event-id", "").strip()
-        cursor = int(header_last_id) if header_last_id.isdigit() else since_id
+        project_norm = (
+            target_project.lower() if (target_project and runtime.is_workspace_mode) else None
+        )
+        owner_norm = target_owner.lower() if target_owner else None
+
+        client_epoch, cursor_seq, malformed = _parse_cursor(
+            request.headers.get("last-event-id"),
+            since_id,
+            epoch,
+        )
+        # Never block the asyncio event loop on initial SQLite/Git polling or poller wait.
+        await asyncio.to_thread(runtime.ensure_initialized)
+        loop = asyncio.get_running_loop()
+        token, sub, backlog, need_reset, reset_reason, tip_id = runtime.register_client(
+            loop=loop,
+            client_epoch=client_epoch,
+            cursor_seq=cursor_seq,
+            malformed_cursor=malformed,
+            initialize=False,
+        )
 
         async def _event_generator() -> AsyncIterator[str]:
-            nonlocal cursor
+            cursor = cursor_seq
             emitted_count = 0
-            idle_ticks = 0
             yield ": connected\n\n"
-
+            if need_reset:
+                cursor = tip_id
+                yield _format_sse_reset(
+                    runtime.epoch,
+                    tip_id,
+                    reset_reason or "cursor_reset",
+                )
+                emitted_count += 1
+                if max_events is not None and emitted_count >= max_events:
+                    return
+            else:
+                for item in backlog:
+                    if item.event.id <= cursor:
+                        continue
+                    cursor = item.event.id
+                    if not _matches_event_filters(
+                        item,
+                        project_norm=project_norm,
+                        owner_norm=owner_norm,
+                    ):
+                        continue
+                    yield _format_sse_event(runtime.epoch, item.event)
+                    emitted_count += 1
+                    if max_events is not None and emitted_count >= max_events:
+                        return
             while True:
                 if await request.is_disconnected():
                     return
-                owner_specs = _owner_spec_keys(target_project, target_owner)
-                batch = event_hub.list_events(
-                    since_id=cursor,
-                    limit=200,
-                    project=target_project,
-                    owner=target_owner,
-                    owner_specs=owner_specs,
-                )
-                if batch:
-                    idle_ticks = 0
-                    for item in batch:
-                        cursor = max(cursor, item.id)
-                        yield _format_sse(item)
-                        emitted_count += 1
-                        if max_events is not None and emitted_count >= max_events:
-                            return
-                else:
-                    idle_ticks += 1
-                    if idle_ticks >= 10:
-                        idle_ticks = 0
-                        yield ": heartbeat\n\n"
-                    await asyncio.sleep(0.15)
+                try:
+                    live = await asyncio.wait_for(
+                        sub.queue.get(),
+                        timeout=runtime.heartbeat_sec,
+                    )
+                except TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if live is _SHUTDOWN_SENTINEL:
+                    return
+                if live is _RESET_SENTINEL:
+                    sub.overflowed = False
+                    current_tip, current_epoch = await asyncio.to_thread(runtime.watermark)
+                    cursor = max(cursor, current_tip)
+                    yield _format_sse_reset(
+                        current_epoch,
+                        cursor,
+                        "slow_client_overflow",
+                    )
+                    emitted_count += 1
+                    if max_events is not None and emitted_count >= max_events:
+                        return
+                    continue
+                assert isinstance(live, _BufferedEvent)
+                if live.event.id <= cursor:
+                    continue
+                cursor = live.event.id
+                if not _matches_event_filters(
+                    live,
+                    project_norm=project_norm,
+                    owner_norm=owner_norm,
+                ):
+                    continue
+                yield _format_sse_event(runtime.epoch, live.event)
+                emitted_count += 1
+                if max_events is not None and emitted_count >= max_events:
+                    return
 
-        return StreamingResponse(
+        return _EventStreamResponse(
             _event_generator(),
+            runtime,
+            token,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -907,11 +1595,41 @@ def create_workspace_app(
     return app
 
 
+def create_workspace_app(
+    workspace_root: Path,
+    *,
+    stores: Mapping[str, RuntimeStore] | None = None,
+    web_dist_dir: Path | None = None,
+    poll_interval_sec: float = DEFAULT_SSE_POLL_INTERVAL_SEC,
+    max_buffer: int = DEFAULT_SSE_MAX_BUFFER,
+    max_clients: int = DEFAULT_SSE_MAX_CLIENTS,
+    queue_maxsize: int = SSE_QUEUE_MAXSIZE,
+) -> FastAPI:
+    """Create a strictly read-only FastAPI app across all registered workspace projects."""
+    ws_root = workspace_root.expanduser().resolve()
+    load_workspace_config(ws_root)
+    runtime = _AppRuntime(
+        is_workspace_mode=True,
+        workspace_root=ws_root,
+        single_context=None,
+        injected_stores=stores,
+        poll_interval_sec=poll_interval_sec,
+        max_buffer=max_buffer,
+        max_clients=max_clients,
+        queue_maxsize=queue_maxsize,
+    )
+    return _build_unified_app(runtime, web_dist_dir=web_dist_dir)
+
+
 def create_app(
     repo_root: Path | WorkspaceContext,
     *,
     store: RuntimeStore | None = None,
     web_dist_dir: Path | None = None,
+    poll_interval_sec: float = DEFAULT_SSE_POLL_INTERVAL_SEC,
+    max_buffer: int = DEFAULT_SSE_MAX_BUFFER,
+    max_clients: int = DEFAULT_SSE_MAX_CLIENTS,
+    queue_maxsize: int = SSE_QUEUE_MAXSIZE,
 ) -> FastAPI:
     """Create the strictly read-only ForgeCruise FastAPI application."""
     if isinstance(repo_root, WorkspaceContext):
@@ -922,570 +1640,26 @@ def create_app(
         except ConfigError:
             ws_root = find_workspace_root(repo_root)
             if ws_root is not None and store is None:
-                return create_workspace_app(ws_root, web_dist_dir=web_dist_dir)
+                return create_workspace_app(
+                    ws_root,
+                    web_dist_dir=web_dist_dir,
+                    poll_interval_sec=poll_interval_sec,
+                    max_buffer=max_buffer,
+                    max_clients=max_clients,
+                    queue_maxsize=queue_maxsize,
+                )
             raise
 
-    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
-    owns_store = store is None
-    runtime = store if store is not None else RuntimeStore(ctx.runtime_db)
-    cli_flag = ctx.cli_project_flag
-
-    def _reload_config() -> ProjectConfig:
-        if ctx.mode == WorkspaceMode.MULTI_PROJECT and ctx.project_id:
-            return load_workspace_project_context(
-                ctx.workspace_root,
-                ctx.project_id,
-                repo_override=None if ctx.is_managed_checkout else ctx.target_repo,
-            ).config
-        return load_config(ctx.control_root)
-
-    def _check_project_filter(project: str | None, cfg: ProjectConfig) -> None:
-        target = _normalize_filter(project)
-        if target is None:
-            return
-        current_id = ctx.project_id or cfg.project_name
-        if target.lower() != current_id.lower():
-            raise HTTPException(status_code=404, detail=f"Project {target!r} not found")
-
-    def _load_handoff_envelopes(cfg: ProjectConfig) -> dict[str, HandoffEnvelope]:
-        return _load_handoff_envelopes_for_context(ctx, cfg)
-
-    app = FastAPI(
-        title="ForgeCruise Engineering Console API",
-        version=__version__,
-        description="Read-only telemetry, Spec board, Run timeline, Harness advisor, and SSE.",
+    proj_key = ctx.project_id or ctx.config.project_name
+    injected = {proj_key: store} if store is not None else None
+    runtime = _AppRuntime(
+        is_workspace_mode=False,
+        workspace_root=ctx.workspace_root,
+        single_context=ctx,
+        injected_stores=injected,
+        poll_interval_sec=poll_interval_sec,
+        max_buffer=max_buffer,
+        max_clients=max_clients,
+        queue_maxsize=queue_maxsize,
     )
-    app.state.repo_root = ctx.target_repo
-    app.state.workspace_context = ctx
-    app.state.runtime_store = runtime
-    app.state.owns_store = owns_store
-
-    @app.get("/api/health", response_model=HealthResponse, operation_id="getHealth")
-    def get_health() -> HealthResponse:
-        cfg = _reload_config()
-        return HealthResponse(
-            status="ok",
-            version=__version__,
-            project_name=cfg.project_name,
-        )
-
-    @app.get("/api/projects", response_model=list[ProjectSummary], operation_id="listProjects")
-    def list_projects() -> list[ProjectSummary]:
-        cfg = _reload_config()
-        specs = spec_store.list_specs(include_archived=True)
-        runtime.sync_specs(specs)
-        views = runtime.build_spec_views(
-            specs,
-            cli_project_flag=cli_flag,
-            default_branch=cfg.default_branch,
-            handoff_envelopes=_load_handoff_envelopes(cfg),
-            include_body=False,
-        )
-        active_runs = [
-            run for run in runtime.list_runs(phases=list(_TRANSIENT_PHASES)) if _is_active_run(run)
-        ]
-        return [
-            ProjectSummary(
-                project_id=ctx.project_id or cfg.project_name,
-                project_name=cfg.project_name,
-                host=cfg.host.value,
-                runner=cfg.runner.value,
-                default_branch=cfg.default_branch,
-                specs_count=len(views),
-                needs_you_count=sum(1 for view in views if view.active_gate is not None),
-                active_runs_count=len(active_runs),
-                repo_url=cfg.repo_url,
-            )
-        ]
-
-    @app.get("/api/overview", response_model=OverviewResponse, operation_id="getOverview")
-    def get_overview(
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
-    ) -> OverviewResponse:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        target_owner = _normalize_filter(owner)
-
-        specs = spec_store.list_specs(include_archived=True)
-        runtime.sync_specs(specs)
-        views = runtime.build_spec_views(
-            specs,
-            cli_project_flag=cli_flag,
-            default_branch=cfg.default_branch,
-            handoff_envelopes=_load_handoff_envelopes(cfg),
-            include_body=False,
-        )
-        if target_owner is not None:
-            views = [view for view in views if _matches_owner_text(view.owner, target_owner)]
-        matching_spec_ids = {view.id for view in views}
-
-        counts_by_status: dict[str, int] = {status.value: 0 for status in SpecStatus}
-        for view in views:
-            counts_by_status[view.status.value] = counts_by_status.get(view.status.value, 0) + 1
-
-        needs_you_count = sum(1 for view in views if view.active_gate is not None)
-        active_runs = [
-            run
-            for run in runtime.list_runs(phases=list(_TRANSIENT_PHASES))
-            if _is_active_run(run) and (target_owner is None or run.spec_id in matching_spec_ids)
-        ]
-        active_lessons = lesson_store.list_lessons(status=LessonStatus.ACTIVE)
-
-        return OverviewResponse(
-            project_name=cfg.project_name,
-            workspace_mode=ctx.mode.value,
-            repo_url=cfg.repo_url,
-            default_branch=cfg.default_branch,
-            protected_branches=cfg.protected_branches,
-            protected_paths=cfg.protected_paths,
-            runner=cfg.runner.value,
-            host=cfg.host.value,
-            worker_role=cfg.worker_role.value,
-            handoff_mode=cfg.handoff_mode.value,
-            pr_creation_mode=cfg.pr_creation_mode.value,
-            default_dispatch_mode=cfg.default_dispatch_mode.value,
-            max_concurrent_runs=cfg.max_concurrent_runs,
-            max_autofix_rounds=cfg.max_autofix_rounds,
-            counts_by_status=counts_by_status,
-            needs_you_count=needs_you_count,
-            active_runs_count=len(active_runs),
-            active_lessons_count=len(active_lessons),
-            latest_event_id=runtime.latest_event_id(),
-        )
-
-    @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
-    def list_specs(
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
-        target_branch: str | None = Query(
-            default=None,
-            description="Optional target_branch or promote_from branch filter",
-        ),
-        include_body: bool = Query(
-            default=True,
-            description="Include full markdown body when true",
-        ),
-        include_archived: bool = Query(
-            default=True,
-            description="Include archived contracts when true",
-        ),
-    ) -> list[SpecView]:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        specs = spec_store.list_specs(include_archived=True)
-        runtime.sync_specs(specs)
-        views = runtime.build_spec_views(
-            specs,
-            cli_project_flag=cli_flag,
-            default_branch=cfg.default_branch,
-            handoff_envelopes=_load_handoff_envelopes(cfg),
-            include_body=include_body,
-        )
-        if not include_archived:
-            views = [view for view in views if not view.archived]
-        if ctx.project_id is not None:
-            views = [view.model_copy(update={"project_id": ctx.project_id}) for view in views]
-        target_owner = _normalize_filter(owner)
-        if target_owner is not None:
-            views = [view for view in views if _matches_owner_text(view.owner, target_owner)]
-        branch_name = _normalize_filter(target_branch)
-        if branch_name is not None:
-            views = [
-                view
-                for view in views
-                if view.target_branch == branch_name or view.promote_from == branch_name
-            ]
-        return views
-
-    @app.get("/api/specs/{spec_id}", response_model=SpecView, operation_id="getSpec")
-    def get_spec(
-        spec_id: str,
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-    ) -> SpecView:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        specs = spec_store.list_specs(include_archived=True)
-        runtime.sync_specs(specs)
-        views = runtime.build_spec_views(
-            specs,
-            cli_project_flag=cli_flag,
-            default_branch=cfg.default_branch,
-            handoff_envelopes=_load_handoff_envelopes(cfg),
-            include_body=True,
-        )
-        target = spec_id.strip().upper()
-        for view in views:
-            if view.id == target:
-                if ctx.project_id is not None:
-                    return view.model_copy(update={"project_id": ctx.project_id})
-                return view
-        raise HTTPException(status_code=404, detail=f"Spec {target!r} not found")
-
-    @app.get("/api/runs", response_model=list[RunRecord], operation_id="listRuns")
-    def list_runs(
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-        spec_id: str | None = Query(default=None, description="Optional Spec ID filter"),
-        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
-        phase: str | None = Query(
-            default=None,
-            description=(
-                "Optional comma-separated RunPhase filter or 'live' alias for transient phases"
-            ),
-        ),
-        limit: int | None = Query(
-            default=None,
-            ge=1,
-            le=500,
-            description="Optional max runs returned (newest first)",
-        ),
-    ) -> list[RunRecord]:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        parsed_phases = _parse_phase_filter(phase)
-        target_owner = _normalize_filter(owner)
-        if spec_id is not None:
-            try:
-                spec = spec_store.get_spec(spec_id)
-            except SpecNotFoundError:
-                return []
-            if not _matches_owner_text(spec.owner, target_owner):
-                return []
-            runs = runtime.list_runs(spec_id=spec_id, phases=parsed_phases, limit=limit)
-        elif target_owner is not None:
-            specs = spec_store.list_specs(include_archived=True)
-            runtime.sync_specs(specs)
-            matching_spec_ids = {
-                spec.id for spec in specs if _matches_owner_text(spec.owner, target_owner)
-            }
-            if not matching_spec_ids:
-                return []
-            runs = [
-                run
-                for run in runtime.list_runs(phases=parsed_phases)
-                if run.spec_id in matching_spec_ids
-            ]
-            if limit is not None:
-                runs = runs[:limit]
-        else:
-            runs = runtime.list_runs(spec_id=spec_id, phases=parsed_phases, limit=limit)
-
-        if ctx.project_id is not None:
-            return [run.model_copy(update={"project_id": ctx.project_id}) for run in runs]
-        return runs
-
-    @app.get("/api/runs/{run_id}", response_model=RunDetail, operation_id="getRun")
-    def get_run(
-        run_id: str,
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-    ) -> RunDetail:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        detail = runtime.get_run_detail(run_id)
-        if detail is None:
-            raise HTTPException(status_code=404, detail=f"Run {run_id!r} not found")
-        if ctx.project_id is not None:
-            return detail.model_copy(update={"project_id": ctx.project_id})
-        return detail
-
-    @app.get("/api/harness", response_model=HarnessSnapshot, operation_id="getHarness")
-    def get_harness(
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
-    ) -> HarnessSnapshot:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        target_owner = _normalize_filter(owner)
-        specs = spec_store.list_specs(include_archived=True)
-        resolved_spec_ids = {
-            spec.id for spec in specs if spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
-        }
-        runs = runtime.list_runs()
-        if target_owner is not None:
-            matching_spec_ids = {
-                spec.id for spec in specs if _matches_owner_text(spec.owner, target_owner)
-            }
-            runs = [run for run in runs if run.spec_id in matching_spec_ids]
-        run_ids = {run.id for run in runs}
-        findings = [f for f in runtime.list_all_findings() if f.run_id in run_ids]
-        lessons = lesson_store.list_lessons()
-        return build_harness_snapshot(
-            runs=runs,
-            findings=findings,
-            lessons=lessons,
-            cli_project_flag=cli_flag,
-            resolved_spec_ids=resolved_spec_ids,
-        )
-
-    @app.get("/api/events", operation_id="streamEvents")
-    async def stream_events(
-        request: Request,
-        since_id: int = Query(default=0, ge=0),
-        max_events: int | None = Query(default=None, ge=1),
-        project: str | None = Query(default=None, description="Optional Project ID filter"),
-        owner: str | None = Query(default=None, description="Optional Spec owner filter"),
-    ) -> StreamingResponse:
-        cfg = _reload_config()
-        _check_project_filter(project, cfg)
-        target_owner = _normalize_filter(owner)
-
-        header_last_id = request.headers.get("last-event-id", "").strip()
-        cursor = int(header_last_id) if header_last_id.isdigit() else since_id
-
-        def _matches_event(item: RuntimeEvent) -> bool:
-            if target_owner is None:
-                return True
-            payload_owner = item.payload.get("owner")
-            if isinstance(payload_owner, str) and _matches_owner_text(payload_owner, target_owner):
-                return True
-            if item.spec_id is None:
-                return False
-            try:
-                spec = spec_store.get_spec(item.spec_id)
-            except SpecNotFoundError:
-                return False
-            return _matches_owner_text(spec.owner, target_owner)
-
-        def _tag_event(item: RuntimeEvent) -> RuntimeEvent:
-            if ctx.project_id is not None and item.project_id is None:
-                return item.model_copy(update={"project_id": ctx.project_id})
-            return item
-
-        async def _event_generator() -> AsyncIterator[str]:
-            nonlocal cursor
-            emitted_count = 0
-            yield ": connected\n\n"
-
-            async with runtime.subscribe() as queue:
-                backlog = runtime.list_events(since_id=cursor, limit=200)
-                for item in backlog:
-                    cursor = max(cursor, item.id)
-                    if not _matches_event(item):
-                        continue
-                    yield _format_sse(_tag_event(item))
-                    emitted_count += 1
-                    if max_events is not None and emitted_count >= max_events:
-                        return
-
-                while True:
-                    if await request.is_disconnected():
-                        return
-                    try:
-                        live = await asyncio.wait_for(queue.get(), timeout=1.0)
-                        if live.id > cursor:
-                            cursor = live.id
-                            if not _matches_event(live):
-                                continue
-                            yield _format_sse(_tag_event(live))
-                            emitted_count += 1
-                            if max_events is not None and emitted_count >= max_events:
-                                return
-                    except TimeoutError:
-                        # Poll SQLite WAL for events written by external CLI processes
-                        polled = runtime.list_events(since_id=cursor, limit=50)
-                        if polled:
-                            for item in polled:
-                                cursor = max(cursor, item.id)
-                                if not _matches_event(item):
-                                    continue
-                                yield _format_sse(_tag_event(item))
-                                emitted_count += 1
-                                if max_events is not None and emitted_count >= max_events:
-                                    return
-                        else:
-                            yield ": heartbeat\n\n"
-
-        return StreamingResponse(
-            _event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    _mount_static_spa(app, web_dist_dir)
-    return app
-
-
-def create_demo_workspace(workspace_dir: Path) -> Path:
-    """Populate a realistic temporary Git repository across all Spec states, runs, and lessons."""
-    repo = workspace_dir / "forgecruise-demo"
-    repo.mkdir(parents=True, exist_ok=True)
-    git_cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
-    subprocess.run([*git_cmd, "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-    subprocess.run([*git_cmd, "config", "user.name", "ForgeCruise Demo"], cwd=repo, check=True)
-    subprocess.run(
-        [*git_cmd, "config", "user.email", "demo@forgecruise.local"], cwd=repo, check=True
-    )
-
-    (repo / "pyproject.toml").write_text(
-        '[tool.pytest.ini_options]\npythonpath = ["."]\n', encoding="utf-8"
-    )
-    (repo / "app").mkdir(exist_ok=True)
-    (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
-    (repo / "app" / "core.py").write_text(
-        "def status_label() -> str:\n    return 'operational'\n",
-        encoding="utf-8",
-    )
-    (repo / "tests").mkdir(exist_ok=True)
-    (repo / "tests" / "test_core.py").write_text(
-        "from app.core import status_label\n\n\n"
-        "def test_status_label() -> None:\n"
-        "    assert status_label() == 'operational'\n",
-        encoding="utf-8",
-    )
-    (repo / ".gitignore").write_text(".forgecruise/state/\n__pycache__/\n", encoding="utf-8")
-    subprocess.run([*git_cmd, "add", "."], cwd=repo, check=True)
-    subprocess.run(
-        [*git_cmd, "commit", "-m", "chore: initialize demo repository"],
-        cwd=repo,
-        check=True,
-    )
-    subprocess.run([*git_cmd, "branch", "feat/telemetry-bus"], cwd=repo, check=True)
-
-    cfg = ProjectConfig(
-        project_name="forgecruise-demo",
-        default_branch="main",
-        default_verify_cmd="pytest -q",
-    )
-    save_config(repo, cfg)
-    specs_root = specs_root_path(repo, cfg)
-    spec_store = FilesystemSpecStore(specs_root, repo_root=repo)
-    spec_store.ensure_dirs()
-    lesson_store = FilesystemLessonStore(specs_root / "lessons")
-
-    active_lesson = Lesson(
-        id="LES-001",
-        title="Keep FastAPI endpoints strictly read-only and sync OpenAPI types",
-        status=LessonStatus.ACTIVE,
-        applies_to_kinds=[SpecKind.FEAT, SpecKind.FIX, SpecKind.REFACTOR, SpecKind.PERF],
-        path_globs=["app/**"],
-        cue="Adding or modifying HTTP endpoints or response schemas",
-        guidance="Expose GET/SSE routes only and keep generated TypeScript schemas synchronized.",
-        counterexample="Adding mutation POST endpoints introduces dual-write state drift.",
-        source_run_id=None,
-        created_at=utc_now_iso(),
-    )
-    lesson_store.save_lesson(active_lesson)
-
-    # 1. Zero-touch merged spec on feat/telemetry-bus (with 1-round Blocker -> Auto-Fix)
-    s_merged = spec_store.create_spec(
-        kind=SpecKind.FIX,
-        slug="normalize-event-cursor",
-        title="Normalize SSE event cursor pagination",
-        target_branch="feat/telemetry-bus",
-        allowed_paths=["app/"],
-    )
-    spec_store.mark_ready(s_merged.id)
-
-    # 2. Protected-branch spec pausing at awaiting_pr_approval
-    s_pr_gate = spec_store.create_spec(
-        kind=SpecKind.REFACTOR,
-        slug="streamline-wal-queries",
-        title="Streamline SQLite WAL timeline queries",
-        target_branch="main",
-        allowed_paths=["app/"],
-    )
-    spec_store.mark_ready(s_pr_gate.id)
-
-    # 3. Path boundary violation spec
-    s_boundary = spec_store.create_spec(
-        kind=SpecKind.FIX,
-        slug="guard-protected-tests",
-        title="Fix edge-case assertion helper",
-        target_branch="main",
-        allowed_paths=["app/"],
-    )
-    spec_store.mark_ready(s_boundary.id)
-
-    # 4. Feature spec awaiting upfront spec_review_required
-    s_review_req = spec_store.create_spec(
-        kind=SpecKind.FEAT,
-        slug="latency-percentile-cards",
-        title="Surface P50 and P95 stage latency cards",
-        target_branch="main",
-        depends_on=[s_pr_gate.id],
-        allowed_paths=["app/"],
-    )
-    spec_store.mark_ready(s_review_req.id)
-
-    # 5. Ready spec queued on upstream dependency + Draft spec
-    s_queued = spec_store.create_spec(
-        kind=SpecKind.PERF,
-        slug="batch-finding-inserts",
-        title="Batch review finding SQLite inserts",
-        target_branch="main",
-        depends_on=[s_pr_gate.id],
-        allowed_paths=["app/"],
-    )
-    spec_store.mark_ready(s_queued.id)
-
-    spec_store.create_spec(
-        kind=SpecKind.FEAT,
-        slug="custom-host-webhooks",
-        title="Explore read-only status badge export",
-        target_branch="main",
-        allowed_paths=["app/"],
-    )
-
-    runner = MockRunner(
-        {
-            s_merged.id: MockScenario(
-                initial_files={
-                    "app/cursor.py": "def parse_cursor(raw: str) -> int:\n    return int(raw)\n"
-                },
-                autofix_files_by_round={
-                    1: {
-                        "app/cursor.py": (
-                            "def parse_cursor(raw: str) -> int:\n"
-                            "    return int(raw) if raw.isdigit() else 0\n"
-                        )
-                    }
-                },
-                findings_by_round={
-                    0: [
-                        MockFindingSpec(
-                            severity=FindingSeverity.BLOCKER,
-                            category="correctness",
-                            file_path="app/cursor.py",
-                            line=2,
-                            title="Unchecked non-numeric cursor raises ValueError",
-                            detail="Guard raw.isdigit() before int() conversion.",
-                        )
-                    ],
-                    1: [],
-                },
-            ),
-            s_boundary.id: MockScenario(
-                initial_files={
-                    "app/helper.py": "OK = True\n",
-                    "tests/test_core.py": "def test_tampered() -> None:\n    assert True\n",
-                }
-            ),
-        }
-    )
-
-    with RuntimeStore(runtime_db_path(repo)) as store:
-        injector = LessonInjector(lesson_store)
-        engine = WorkflowEngine(
-            repo_root=repo,
-            config=cfg,
-            spec_store=spec_store,
-            store=store,
-            sandbox=GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths),
-            runner=runner,
-            host=LocalGitAdapter(repo, store),
-            lesson_provider=injector.select_for_coding,
-        )
-        engine.tick(spec_id=s_merged.id)
-        engine.tick(spec_id=s_pr_gate.id)
-        engine.tick(spec_id=s_boundary.id)
-
-        run1 = store.get_run_detail("run-001")
-        if run1 is not None:
-            lesson_store.distill_from_run(run1, spec_store.get_spec(s_merged.id))
-
-    return repo
+    return _build_unified_app(runtime, web_dist_dir=web_dist_dir)

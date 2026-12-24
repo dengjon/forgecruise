@@ -1,39 +1,31 @@
 import {
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Cpu,
   ExternalLink,
   FileCode2,
   FolderGit2,
   GitBranch,
   GitPullRequest,
-  Laptop,
+  RefreshCw,
   Search,
-  Server,
   ShieldOff,
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import {
   apiClient,
+  type ReviewFinding,
   type RunDetail,
   type RunRecord,
   type TimelineStep,
 } from "../api/client";
 import { CopyCommand } from "../components/CopyCommand";
+import { AdeContextBadges, RunStageBadge } from "../components/StageBadges";
 import { StatusBadge } from "../components/StatusBadge";
-import {
-  buildWaterfallSegments,
-  effectiveStepDurationMs,
-  groupTimelineByRound,
-  isUnresolvedOrRecurred,
-  type AnnotatedFinding,
-  type FindingDelta,
-  type RoundGroup,
-} from "../utils/convergence";
 import {
   computeElapsedMs,
   formatDurationMs,
@@ -41,12 +33,24 @@ import {
   isSafeHttpUrl,
 } from "../utils/format";
 import { isLiveRun } from "../utils/specPartitions";
+import {
+  buildWaterfallSegments,
+  effectiveStepDurationMs,
+  groupTimelineByRound,
+  isFilteredDisposition,
+  isUnresolvedOrRecurred,
+  type FindingDelta,
+  type RoundGroup,
+} from "../utils/timeline";
 
 interface RunsViewProps {
   runs: RunRecord[];
   selectedRunId: string | null;
   selectedRunProjectId?: string | null;
   showProjectBadge?: boolean;
+  defaultMaxAutofixRounds?: number | null;
+  runEventRevisions?: Record<string, number>;
+  resetRevision?: number;
   onSelectRun: (runId: string, projectId?: string | null) => void;
   onSelectSpec: (specId: string, projectId?: string | null) => void;
 }
@@ -73,16 +77,14 @@ const STAGE_COLOR: Record<TimelineStep["kind"], string> = {
   pr_sync: "var(--fc-text-muted)",
 };
 
-const DELTA_BADGE: Record<
-  Exclude<FindingDelta, "filtered">,
-  { label: string; className: string }
-> = {
-  fixed: { label: "Fixed in next round", className: "fc-pill fc-pill-emerald" },
-  recurred: { label: "Recurred", className: "fc-pill fc-pill-amber" },
-  escalated: { label: "Escalated", className: "fc-pill fc-pill-rose" },
-  new: { label: "New", className: "fc-pill fc-pill-blue" },
-  open: { label: "Open", className: "fc-pill fc-pill-neutral" },
-};
+const DELTA_BADGE: Record<FindingDelta, { label: string; className: string }> =
+  {
+    fixed: { label: "Fixed in next round", className: "fc-pill fc-pill-emerald" },
+    recurred: { label: "Recurred", className: "fc-pill fc-pill-amber" },
+    escalated: { label: "Escalated", className: "fc-pill fc-pill-rose" },
+    new: { label: "New", className: "fc-pill fc-pill-blue" },
+    open: { label: "Open", className: "fc-pill fc-pill-neutral" },
+  };
 
 const DISPOSITION_BADGE: Record<
   string,
@@ -92,49 +94,24 @@ const DISPOSITION_BADGE: Record<
     label: "Refuted by Verifier",
     className: "fc-pill fc-pill-neutral",
   },
-  refuted_by_poc: {
-    label: "Refuted by PoC",
-    className: "fc-pill fc-pill-neutral",
-  },
   downgraded_out_of_scope: {
     label: "Downgraded OOS",
     className: "fc-pill fc-pill-neutral",
   },
-  confirmed_by_poc: {
-    label: "Confirmed by PoC",
-    className: "fc-pill fc-pill-rose",
-  },
 };
 
-function renderRunStageBadge(run: RunRecord) {
-  const stage = run.stage ?? "full";
-  const host = run.executor_host ?? null;
+function runScopeKey(projectId: string | null | undefined, runId: string): string {
+  return `${projectId ?? "default"}:${runId}`;
+}
 
-  if (stage === "dispatch") {
-    return (
-      <span className="fc-pill fc-pill-blue fc-mono !text-[10px]">
-        <Laptop className="h-2.5 w-2.5" />
-        {host ? `Local Dispatch · ${host}` : "Local Dispatch"}
-      </span>
-    );
-  }
-  if (stage === "converge") {
-    return (
-      <span className="fc-pill fc-pill-accent fc-mono !text-[10px]">
-        <Server className="h-2.5 w-2.5" />
-        {host ? `Shared Converge · ${host}` : "Shared Converge"}
-      </span>
-    );
-  }
-  if (host) {
-    return (
-      <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-        <Server className="h-2.5 w-2.5" />
-        {host}
-      </span>
-    );
-  }
-  return null;
+function formatRoundsRatio(
+  round: number | null | undefined,
+  runMax: number | null | undefined,
+  defaultMax: number | null | undefined,
+): string {
+  const current = round ?? 0;
+  const max = runMax ?? defaultMax ?? null;
+  return max != null ? `rounds ${current}/${max}` : `rounds ${current}`;
 }
 
 function renderHighlightedDiff(diffText: string) {
@@ -235,15 +212,17 @@ function computeRunDisplayDurationMs(
 }
 
 function renderFindingRow(
-  item: AnnotatedFinding,
+  finding: ReviewFinding,
   isExpanded: boolean,
   onToggle: () => void,
 ) {
-  const { finding, delta, isFiltered, previousSeverity } = item;
   const disposition = finding.disposition ?? "active";
+  const isFiltered = isFilteredDisposition(disposition);
   const dispositionMeta =
     disposition !== "active" ? DISPOSITION_BADGE[disposition] : null;
-  const deltaMeta = delta !== "filtered" ? DELTA_BADGE[delta] : null;
+  const delta = !isFiltered ? (finding.delta ?? null) : null;
+  const deltaMeta = delta ? DELTA_BADGE[delta] : null;
+  const previousSeverity = finding.previous_severity ?? null;
 
   return (
     <div
@@ -362,6 +341,9 @@ export function RunsView({
   selectedRunId,
   selectedRunProjectId = null,
   showProjectBadge = false,
+  defaultMaxAutofixRounds = null,
+  runEventRevisions,
+  resetRevision = 0,
   onSelectRun,
   onSelectSpec,
 }: RunsViewProps) {
@@ -370,6 +352,8 @@ export function RunsView({
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("timeline");
   const [unresolvedOnly, setUnresolvedOnly] = useState(false);
   const [rawDetail, setRawDetail] = useState<RunDetail | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(
     {},
   );
@@ -392,43 +376,82 @@ export function RunsView({
   );
 
   const activeRun =
-    runs.find(
-      (r) =>
-        r.id === selectedRunId &&
-        (!selectedRunProjectId || r.project_id === selectedRunProjectId),
-    ) ??
-    runs.find((r) => r.id === selectedRunId) ??
+    (selectedRunId
+      ? runs.find(
+          (r) =>
+            r.id === selectedRunId &&
+            (selectedRunProjectId != null
+              ? (r.project_id ?? null) === selectedRunProjectId
+              : true),
+        )
+      : null) ??
     filteredRuns[0] ??
     runs[0] ??
     null;
 
   const activeId = activeRun?.id ?? null;
   const activeProject = activeRun?.project_id ?? selectedRunProjectId ?? null;
+  const activeKey = activeId ? runScopeKey(activeProject, activeId) : null;
+
+  const activeRunEventRev = activeKey
+    ? (runEventRevisions?.[activeKey] ?? 0)
+    : 0;
+
+  const activeRunSnapshotRev = activeRun
+    ? [
+        activeRun.phase,
+        activeRun.updated_at ?? "",
+        activeRun.finished_at ?? "",
+        activeRun.autofix_round ?? 0,
+        activeRun.max_autofix_rounds ?? "",
+        activeRun.head_sha ?? "",
+        activeRun.pr_number ?? "",
+        activeRun.pr_approved ? "1" : "0",
+        activeRun.coding_ms ?? 0,
+        activeRun.review_ms ?? 0,
+        activeRun.autofix_ms ?? 0,
+        activeRun.verify_ms ?? 0,
+        activeRun.needs_human_gate ?? "",
+        activeRun.status_reason ?? "",
+      ].join("|")
+    : "";
+
+  const detailRevision = `${activeRunSnapshotRev}#ev:${activeRunEventRev}#rst:${resetRevision}#try:${retryNonce}`;
+
   const detail =
     rawDetail &&
     rawDetail.id === activeId &&
-    (!activeProject || rawDetail.project_id === activeProject)
+    (rawDetail.project_id ?? null) === (activeProject ?? null)
       ? rawDetail
       : null;
 
   useEffect(() => {
     if (!activeId) {
       setRawDetail(null);
+      setDetailError(null);
       return;
     }
     let cancelled = false;
+    setDetailError(null);
     void apiClient
       .getRun(activeId, activeProject || undefined)
       .then((data) => {
-        if (!cancelled) setRawDetail(data);
+        if (!cancelled) {
+          setRawDetail(data);
+          setDetailError(null);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setRawDetail(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setDetailError(
+            err instanceof Error ? err.message : "Failed to load run details",
+          );
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeId, activeProject, runs]);
+  }, [activeId, activeProject, detailRevision]);
 
   const hasLiveExecution = useMemo(() => {
     if (runs.some((run) => isLiveRun(run))) return true;
@@ -459,8 +482,10 @@ export function RunsView({
       ? roundGroups[roundGroups.length - 1].roundNum
       : 0;
 
+  const rowScopePrefix = `${activeProject ?? "default"}:${activeId ?? "none"}`;
+
   const isRoundExpanded = (round: RoundGroup): boolean => {
-    const key = `${activeId ?? "none"}:${round.roundNum}`;
+    const key = `${rowScopePrefix}:${round.roundNum}`;
     if (key in roundOverrides) {
       return roundOverrides[key];
     }
@@ -472,19 +497,21 @@ export function RunsView({
   };
 
   const toggleRound = (round: RoundGroup) => {
-    const key = `${activeId ?? "none"}:${round.roundNum}`;
+    const key = `${rowScopePrefix}:${round.roundNum}`;
     const current = isRoundExpanded(round);
     setRoundOverrides((prev) => ({ ...prev, [key]: !current }));
   };
 
   const toggleStep = (stepId: string) => {
-    setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+    const key = `${rowScopePrefix}:${stepId}`;
+    setExpandedSteps((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const toggleFinding = (findingId: string) => {
+    const key = `${rowScopePrefix}:${findingId}`;
     setExpandedFindings((prev) => ({
       ...prev,
-      [findingId]: !prev[findingId],
+      [key]: !prev[key],
     }));
   };
 
@@ -531,11 +558,14 @@ export function RunsView({
   const totalMonitorMs = detail
     ? computeRunDisplayDurationMs(detail, nowMs)
     : 0;
+  const waterfallTotalMs =
+    waterfallSegments.reduce((sum, seg) => sum + seg.durationMs, 0) ||
+    totalMonitorMs;
   const changedFiles = detail?.changed_files ?? [];
   const totalFindingsCount = detail?.findings?.length ?? 0;
 
   const renderInlineFindings = (
-    roundFindings: AnnotatedFinding[],
+    roundFindings: ReviewFinding[],
     roundNum: number,
   ) => {
     const visible = unresolvedOnly
@@ -560,13 +590,14 @@ export function RunsView({
         </div>
         {visible.length > 0 && (
           <div className="space-y-1.5">
-            {visible.map((item) =>
-              renderFindingRow(
-                item,
-                Boolean(expandedFindings[item.finding.id]),
-                () => toggleFinding(item.finding.id),
-              ),
-            )}
+            {visible.map((finding) => {
+              const fKey = `${rowScopePrefix}:${finding.id}`;
+              return renderFindingRow(
+                finding,
+                Boolean(expandedFindings[fKey]),
+                () => toggleFinding(finding.id),
+              );
+            })}
           </div>
         )}
       </div>
@@ -641,7 +672,7 @@ export function RunsView({
             filteredRuns.map((run) => {
               const isSelected =
                 run.id === activeId &&
-                (!activeProject || run.project_id === activeProject);
+                (run.project_id ?? null) === (activeProject ?? null);
               const cMs = run.coding_ms ?? 0;
               const rMs = run.review_ms ?? 0;
               const aMs = run.autofix_ms ?? 0;
@@ -654,7 +685,7 @@ export function RunsView({
 
               return (
                 <button
-                  key={`${run.project_id ?? "default"}:${run.id}`}
+                  key={runScopeKey(run.project_id, run.id)}
                   type="button"
                   onClick={() => onSelectRun(run.id, run.project_id)}
                   className={`flex w-full cursor-pointer flex-col gap-1.5 border-0 border-l-2 px-3.5 py-3 text-left transition-colors ${
@@ -682,13 +713,16 @@ export function RunsView({
                       {run.pr_number ? ` · #${run.pr_number}` : ""}
                     </span>
                     <span className="fc-mono">
-                      rounds {run.autofix_round ?? 0}/
-                      {run.max_autofix_rounds ?? 2}
+                      {formatRoundsRatio(
+                        run.autofix_round,
+                        run.max_autofix_rounds,
+                        defaultMaxAutofixRounds,
+                      )}
                     </span>
                   </div>
                   {(run.stage && run.stage !== "full") || run.executor_host ? (
                     <div className="flex flex-wrap items-center gap-1">
-                      {renderRunStageBadge(run)}
+                      <RunStageBadge run={run} />
                     </div>
                   ) : null}
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fc-text-muted)]">
@@ -750,6 +784,26 @@ export function RunsView({
       <section className="min-w-0 space-y-4">
         {detail ? (
           <>
+            {detailError ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] px-3.5 py-2 text-xs text-[var(--fc-rose)]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>Failed to refresh run details: {detailError}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRetryNonce((n) => n + 1)}
+                  className="fc-btn !px-2 !py-0.5 !text-[11px]"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : null}
+
             {/* Live Execution Monitor Header */}
             <div className="fc-panel space-y-3.5 p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -775,7 +829,7 @@ export function RunsView({
                       {detail.spec_id}
                     </button>
                     <StatusBadge value={detail.phase} />
-                    {renderRunStageBadge(detail)}
+                    <RunStageBadge run={detail} />
                     {detail.needs_human_gate ? (
                       <StatusBadge
                         value={detail.needs_human_gate}
@@ -837,22 +891,12 @@ export function RunsView({
                     detail.ade_workspace_ref ||
                     detail.coding_session_ref) && (
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      {detail.ade_provider ? (
-                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-                          <Cpu className="h-2.5 w-2.5" />
-                          ADE: {detail.ade_provider}
-                        </span>
-                      ) : null}
-                      {detail.ade_workspace_ref ? (
-                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-                          ws: {detail.ade_workspace_ref}
-                        </span>
-                      ) : null}
-                      {detail.coding_session_ref ? (
-                        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-                          session: {detail.coding_session_ref}
-                        </span>
-                      ) : null}
+                      <AdeContextBadges
+                        provider={detail.ade_provider}
+                        workspaceRef={detail.ade_workspace_ref}
+                        sessionRef={detail.coding_session_ref}
+                        compact
+                      />
                     </div>
                   )}
                 </div>
@@ -874,8 +918,11 @@ export function RunsView({
                     {formatDurationMs(totalMonitorMs)}
                   </span>
                   <span className="fc-mono text-[11px] text-[var(--fc-text-muted)]">
-                    rounds {detail.autofix_round ?? 0}/
-                    {detail.max_autofix_rounds ?? 2}
+                    {formatRoundsRatio(
+                      detail.autofix_round,
+                      detail.max_autofix_rounds,
+                      defaultMaxAutofixRounds,
+                    )}
                   </span>
                 </div>
               </div>
@@ -890,12 +937,7 @@ export function RunsView({
                     Stage Latency Waterfall
                   </span>
                   <span className="fc-mono font-medium text-[var(--fc-text)]">
-                    {formatDurationMs(
-                      stageTotals.codingMs +
-                        stageTotals.reviewMs +
-                        stageTotals.autofixMs +
-                        stageTotals.verifyMs || totalMonitorMs,
-                    )}
+                    {formatDurationMs(waterfallTotalMs)}
                   </span>
                 </div>
 
@@ -914,7 +956,7 @@ export function RunsView({
                           seg.status === "running" ? "fc-live-dot" : undefined
                         }
                         style={{
-                          width: `${Math.max(seg.percent, 2)}%`,
+                          width: `${seg.percent}%`,
                           backgroundColor: STAGE_COLOR[seg.kind],
                         }}
                       />
@@ -1121,12 +1163,13 @@ export function RunsView({
                                 >
                                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
                                     {round.microSteps.map((micro) => {
+                                      const microKey = `${rowScopePrefix}:${micro.id}`;
                                       const microHasDetails = Boolean(
                                         micro.output_excerpt ||
                                           micro.diff_excerpt,
                                       );
                                       const microOpen = Boolean(
-                                        expandedSteps[micro.id],
+                                        expandedSteps[microKey],
                                       );
                                       return (
                                         <span
@@ -1143,7 +1186,7 @@ export function RunsView({
                                           <span className="fc-mono font-medium text-[var(--fc-text)]">
                                             {micro.kind}
                                           </span>
-                                          <span className="truncate max-w-[260px]">
+                                          <span className="max-w-[260px] truncate">
                                             {micro.summary}
                                           </span>
                                           <span className="fc-mono text-[10.5px] text-[var(--fc-text-muted)]">
@@ -1171,7 +1214,8 @@ export function RunsView({
                                   </div>
 
                                   {round.microSteps.map((micro) => {
-                                    if (!expandedSteps[micro.id]) return null;
+                                    const microKey = `${rowScopePrefix}:${micro.id}`;
+                                    if (!expandedSteps[microKey]) return null;
                                     return (
                                       <div
                                         key={`${micro.id}-detail`}
@@ -1198,11 +1242,12 @@ export function RunsView({
                               {/* Primary Execution Steps (preserving chronological order) */}
                               <div className="space-y-2">
                                 {round.primarySteps.map((step, idx) => {
+                                  const stepKey = `${rowScopePrefix}:${step.id}`;
                                   const hasDetails = Boolean(
                                     step.output_excerpt || step.diff_excerpt,
                                   );
                                   const isExpanded = Boolean(
-                                    expandedSteps[step.id],
+                                    expandedSteps[stepKey],
                                   );
                                   const isReview = step.kind === "review";
                                   const isCodingOrFix =
@@ -1315,6 +1360,29 @@ export function RunsView({
               )}
             </div>
           </>
+        ) : detailError ? (
+          <div
+            role="alert"
+            className="fc-panel flex flex-col items-center gap-3 p-8 text-center text-xs"
+          >
+            <AlertTriangle className="h-5 w-5 text-[var(--fc-rose)]" />
+            <div className="space-y-1">
+              <div className="font-semibold text-[var(--fc-text)]">
+                Unable to load run details
+              </div>
+              <div className="text-[var(--fc-text-secondary)]">
+                {detailError}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="fc-btn !px-3 !py-1.5"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
         ) : (
           <div className="fc-panel p-8 text-center text-xs text-[var(--fc-text-muted)]">
             Loading run details...

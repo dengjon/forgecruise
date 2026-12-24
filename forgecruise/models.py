@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -30,6 +30,46 @@ def validate_relative_repo_path(raw: str) -> str:
     if cleaned.startswith("/") or ".." in Path(cleaned).parts:
         raise ValueError(f"Repository path must be relative and must not contain '..': {raw!r}")
     return cleaned
+
+
+_FORBIDDEN_REFNAME_CHARS = frozenset({"~", "^", ":", "?", "*", "[", "\\"})
+
+
+def validate_git_branch_name(raw: str, *, field_name: str = "branch") -> str:
+    """Validate and strip a Git branch name according to `git check-ref-format` rules."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} cannot be empty")
+    if cleaned.startswith("-"):
+        raise ValueError(f"{field_name} cannot start with '-': {raw!r}")
+    if cleaned == "@":
+        raise ValueError(f"{field_name} cannot be '@': {raw!r}")
+    if cleaned.startswith("/") or cleaned.endswith("/") or "//" in cleaned:
+        raise ValueError(f"{field_name} cannot start/end with '/' or contain '//': {raw!r}")
+    if ".." in cleaned or "@{" in cleaned:
+        raise ValueError(f"{field_name} cannot contain '..' or '@{{': {raw!r}")
+    for ch in cleaned:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _FORBIDDEN_REFNAME_CHARS:
+            raise ValueError(f"{field_name} contains invalid Git refname character: {raw!r}")
+    for segment in cleaned.split("/"):
+        if not segment or segment.startswith(".") or segment.endswith("."):
+            raise ValueError(
+                f"{field_name} has invalid path component {segment!r} in Git refname: {raw!r}"
+            )
+        if segment.endswith(".lock"):
+            raise ValueError(f"{field_name} component cannot end with '.lock': {raw!r}")
+    return cleaned
+
+
+class ReasoningEffort(StrEnum):
+    """Runner-agnostic reasoning effort level for autonomous coding and review stages."""
+
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
 class SpecKind(StrEnum):
@@ -122,6 +162,7 @@ class RunPhase(StrEnum):
     AUTO_FIXING = "auto_fixing"
     VERIFYING = "verifying"
     MERGING = "merging"
+    HANDED_OFF = "handed_off"
     NEEDS_HUMAN = "needs_human"
     MERGED = "merged"
     ABORTED = "aborted"
@@ -136,6 +177,55 @@ class RunPhase(StrEnum):
             RunPhase.VERIFYING,
             RunPhase.MERGING,
         }
+
+
+class ControlIntentKind(StrEnum):
+    """Supported CLI-to-daemon control mutation intents persisted in SQLite WAL."""
+
+    ABORT = "abort"
+    RETRY = "retry"
+    APPROVE_PR = "approve_pr"
+
+
+class ControlIntentStatus(StrEnum):
+    """Execution status of a persisted `ControlIntent`."""
+
+    PENDING = "pending"
+    APPLIED = "applied"
+    FAILED = "failed"
+
+
+class ControlIntent(BaseModel):
+    """Durable CLI-to-daemon control mutation intent persisted in SQLite WAL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    kind: ControlIntentKind
+    spec_id: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    status: ControlIntentStatus = Field(default=ControlIntentStatus.PENDING)
+    error: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    processed_at: str | None = None
+
+    @field_validator("spec_id")
+    @classmethod
+    def _normalize_spec_id(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("spec_id cannot be empty")
+        return cleaned
+
+
+class FindingDelta(StrEnum):
+    """Backend lifecycle delta classification for a review finding across rounds."""
+
+    NEW = "new"
+    OPEN = "open"
+    RECURRED = "recurred"
+    FIXED = "fixed"
+    ESCALATED = "escalated"
 
 
 class FindingSeverity(StrEnum):
@@ -159,7 +249,6 @@ class ReviewMode(StrEnum):
     DELTA_VERIFY = "delta_verify"
     SHARD = "shard"
     SKEPTIC_VERIFY = "skeptic_verify"
-    POC_GENERATION = "poc_generation"
 
 
 class ReviewScopePolicy(StrEnum):
@@ -169,29 +258,12 @@ class ReviewScopePolicy(StrEnum):
     FULL = "full"
 
 
-class PocGateMode(StrEnum):
-    """Execution mode for the ephemeral sandbox PoC verification gate."""
-
-    OFF = "off"
-    CORE_PATHS = "core_paths"
-    BLOCKING_ONLY = "blocking_only"
-
-
-class PocInconclusivePolicy(StrEnum):
-    """Policy governing blocking findings whose PoC test result is inconclusive."""
-
-    KEEP_BLOCKING = "keep_blocking"
-    DOWNGRADE = "downgrade"
-
-
 class FindingDisposition(StrEnum):
     """Control-plane disposition tracking for an independent review finding."""
 
     ACTIVE = "active"
     DOWNGRADED_OUT_OF_SCOPE = "downgraded_out_of_scope"
     REFUTED_BY_VERIFIER = "refuted_by_verifier"
-    REFUTED_BY_POC = "refuted_by_poc"
-    CONFIRMED_BY_POC = "confirmed_by_poc"
 
 
 class StepKind(StrEnum):
@@ -276,6 +348,10 @@ class SpecFrontmatter(BaseModel):
     coding_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     review_timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     max_coding_continuations: int | None = Field(default=None, ge=0, le=5)
+    coding_model: str | None = Field(default=None)
+    coding_effort: ReasoningEffort | None = Field(default=None)
+    review_model: str | None = Field(default=None)
+    review_effort: ReasoningEffort | None = Field(default=None)
 
     @property
     def is_promotion(self) -> bool:
@@ -295,8 +371,14 @@ class SpecFrontmatter(BaseModel):
                 else:
                     raw_kind = copied.get("kind", SpecKind.FEAT)
                     copied["spec_review"] = str(raw_kind) == SpecKind.FEAT.value
-            if copied.get("reviewers") is None and "reviewers" in copied:
-                copied["reviewers"] = []
+            for list_field in (
+                "depends_on",
+                "allowed_paths",
+                "authorized_protected_paths",
+                "reviewers",
+            ):
+                if list_field in copied and copied[list_field] is None:
+                    copied[list_field] = []
             if copied.get("dispatch_mode") is None and "dispatch_mode" in copied:
                 copied["dispatch_mode"] = DispatchMode.ANY
             if copied.get("wait_for_branch_specs") is None and "wait_for_branch_specs" in copied:
@@ -305,6 +387,11 @@ class SpecFrontmatter(BaseModel):
                 copied["integration_review"] = True
             if copied.get("base_sync_strategy") is None and "base_sync_strategy" in copied:
                 copied["base_sync_strategy"] = BaseSyncStrategy.TRIAL_MERGE
+            for effort_field in ("coding_effort", "review_effort"):
+                raw_eff = copied.get(effort_field)
+                if isinstance(raw_eff, str):
+                    stripped_eff = raw_eff.strip().lower()
+                    copied[effort_field] = stripped_eff or None
             return copied
         return data
 
@@ -318,6 +405,29 @@ class SpecFrontmatter(BaseModel):
                 f"(e.g. 'FEAT-001' or 'FEAT-DS-001'), got {value!r}"
             )
         return cleaned
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Spec title cannot be empty or whitespace")
+        return cleaned
+
+    @field_validator("target_branch")
+    @classmethod
+    def _validate_target_branch(cls, value: str) -> str:
+        return validate_git_branch_name(value, field_name="target_branch")
+
+    @field_validator("base_branch", "promote_from")
+    @classmethod
+    def _validate_optional_branch(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return validate_git_branch_name(cleaned, field_name="branch")
 
     @field_validator("depends_on")
     @classmethod
@@ -338,7 +448,7 @@ class SpecFrontmatter(BaseModel):
     def _validate_paths(cls, values: list[str]) -> list[str]:
         return [validate_relative_repo_path(item) for item in values]
 
-    @field_validator("verify_cmd", "owner", "base_branch", "promote_from")
+    @field_validator("verify_cmd", "owner", "coding_model", "review_model")
     @classmethod
     def _validate_optional_text(cls, value: str | None) -> str | None:
         if value is None:
@@ -417,13 +527,24 @@ class SpecContract(SpecFrontmatter):
             coding_timeout_sec=self.coding_timeout_sec,
             review_timeout_sec=self.review_timeout_sec,
             max_coding_continuations=self.max_coding_continuations,
+            coding_model=self.coding_model,
+            coding_effort=self.coding_effort,
+            review_model=self.review_model,
+            review_effort=self.review_effort,
         )
 
 
 def compute_spec_sha(spec: SpecContract) -> str:
     """Return a deterministic SHA-256 hex digest over normalized contract frontmatter + body."""
     payload = {
-        "frontmatter": spec.to_frontmatter().model_dump(mode="json"),
+        "frontmatter": spec.to_frontmatter().model_dump(
+            mode="json",
+            exclude={
+                key
+                for key in ("coding_model", "coding_effort", "review_model", "review_effort")
+                if getattr(spec, key) is None
+            },
+        ),
         "body": spec.body_markdown.replace("\r\n", "\n").strip(),
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -447,6 +568,12 @@ class HandoffEnvelope(BaseModel):
     reason: str = ""
     error_excerpt: str = ""
     branch_name: str | None = None
+
+    @field_validator("branch_name")
+    @classmethod
+    def _branch(cls, value: str | None) -> str | None:
+        return validate_git_branch_name(value) if value else None
+
     pr_number: int | None = None
     pr_url: str | None = None
     head_sha: str | None = None
@@ -526,6 +653,9 @@ class SpecView(SpecContract):
     executor_host: str | None = None
     dispatch_error_excerpt: str | None = None
     handoff: HandoffEnvelope | None = None
+    is_live: bool = Field(default_factory=lambda: False)
+    needs_you: bool = Field(default_factory=lambda: False)
+    project_default_branch: str | None = None
 
 
 class PathBoundaryCheck(BaseModel):
@@ -563,11 +693,6 @@ class CommandExecutionResult(BaseModel):
         return "\n".join(parts)
 
 
-def _omit_openapi_default(schema: dict[str, Any]) -> None:
-    """Keep additive string fields optional in generated TypeScript OpenAPI types."""
-    schema.pop("default", None)
-
-
 class ReviewFinding(BaseModel):
     """Structured finding emitted by the Independent Reviewer."""
 
@@ -575,6 +700,7 @@ class ReviewFinding(BaseModel):
 
     id: str
     run_id: str
+    project_id: str | None = None
     round_num: int = Field(ge=0)
     severity: FindingSeverity
     category: str = Field(default="correctness", min_length=1)
@@ -588,8 +714,8 @@ class ReviewFinding(BaseModel):
     original_severity: FindingSeverity | None = None
     disposition: FindingDisposition = Field(default=FindingDisposition.ACTIVE)
     disposition_reason: str = Field(default="")
-    poc_status: Literal["skipped", "confirmed", "refuted", "inconclusive"] | None = None
-    poc_test_excerpt: str = Field(default="", json_schema_extra=_omit_openapi_default)
+    delta: FindingDelta | None = None
+    previous_severity: FindingSeverity | None = None
 
 
 class TimelineStep(BaseModel):
@@ -645,9 +771,17 @@ class RunRecord(BaseModel):
     review_ms: int = Field(default=0, ge=0)
     autofix_ms: int = Field(default=0, ge=0)
     verify_ms: int = Field(default=0, ge=0)
+    had_human_intervention: bool = Field(default_factory=lambda: False)
+    lease_expires_at: str | None = None
+    lease_owner_pid: int | None = None
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+
+    @property
+    def is_live(self) -> bool:
+        """Return True when this run is in an active transient execution phase."""
+        return self.phase.is_transient
 
 
 class RunDetail(RunRecord):
@@ -682,62 +816,12 @@ class PullRequestInfo(BaseModel):
     branch_name: str
     target_branch: str
     head_sha: str
+    merge_sha: str | None = None
     state: PullRequestState = PullRequestState.OPEN
     approved: bool = False
     checks_status: CheckStatus = CheckStatus.PASSED
     checks_summary: str = ""
     mergeable: bool = True
-
-
-PR_METADATA_COMMENT_RE = re.compile(
-    r"<!--\s*forgecruise:v1\s+(\{.*?\})\s*-->",
-    re.DOTALL,
-)
-
-
-class PullRequestMetadata(BaseModel):
-    """Deterministic cross-host PR handoff metadata embedded in HTML comments."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    spec_id: str = Field(min_length=1)
-    spec_sha: str = Field(default="")
-    owner: str | None = None
-    dispatch_host: str | None = None
-    dispatch_rounds: int = Field(default=0, ge=0)
-    coding_ms: int = Field(default=0, ge=0)
-    lessons_used: list[str] = Field(default_factory=list)
-    review_profile: str | None = None
-    verify_profile: str | None = None
-
-
-def render_pr_metadata_comment(metadata: PullRequestMetadata) -> str:
-    """Render deterministic `<!-- forgecruise:v1 {...} -->` with HTML-comment-safe escaping."""
-    raw_json = json.dumps(
-        metadata.model_dump(mode="json"),
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    escaped = (
-        raw_json.replace("--", "\\u002d\\u002d").replace("<", "\\u003c").replace(">", "\\u003e")
-    )
-    return f"<!-- forgecruise:v1 {escaped} -->"
-
-
-def parse_pr_metadata_comment(text: str) -> PullRequestMetadata | None:
-    """Extract and validate the latest `<!-- forgecruise:v1 {...} -->` comment from `text`."""
-    if not text:
-        return None
-    matches = list(PR_METADATA_COMMENT_RE.finditer(text))
-    for match in reversed(matches):
-        try:
-            data = json.loads(match.group(1))
-            if isinstance(data, dict):
-                return PullRequestMetadata.model_validate(data)
-        except (json.JSONDecodeError, ValueError):
-            continue
-    return None
 
 
 class Lesson(BaseModel):
@@ -746,6 +830,7 @@ class Lesson(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^LES-\d{3,}$")
+    project_id: str | None = None
     title: str = Field(min_length=1)
     status: LessonStatus = LessonStatus.CANDIDATE
     applies_to_kinds: list[SpecKind] = Field(
@@ -781,6 +866,8 @@ class CodingRequest(BaseModel):
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     continuation_attempt: int = Field(default=0, ge=0)
     continuation_context: str = Field(default="")
+    model: str | None = Field(default=None)
+    effort: ReasoningEffort | None = Field(default=None)
 
 
 class CodingResult(BaseModel):
@@ -817,27 +904,6 @@ class FindingVerificationVerdict(BaseModel):
     rationale: str = Field(default="")
 
 
-class PocProposal(BaseModel):
-    """Structured minimal reproducer test proposed for a blocking review finding."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    finding_id: str = Field(min_length=1)
-    repro_possible: bool
-    rel_test_path: str | None = None
-    test_code: str = Field(default="")
-    test_cmd: str | None = None
-    rationale: str = Field(default="")
-
-    @field_validator("rel_test_path", "test_cmd")
-    @classmethod
-    def _strip_optional_text(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned or None
-
-
 class ReviewRequest(BaseModel):
     """Epistemically isolated input envelope for `AgentRunner.run_review` (zero lessons)."""
 
@@ -859,6 +925,8 @@ class ReviewRequest(BaseModel):
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
+    model: str | None = Field(default=None)
+    effort: ReasoningEffort | None = Field(default=None)
 
 
 class ReviewResult(BaseModel):
@@ -869,15 +937,17 @@ class ReviewResult(BaseModel):
     summary: str
     findings: list[ReviewFinding] = Field(default_factory=list)
     verdicts: list[FindingVerificationVerdict] = Field(default_factory=list)
-    poc_proposals: list[PocProposal] = Field(default_factory=list)
     output_log: str = ""
     duration_ms: int = Field(default=0, ge=0)
     session_ref: str | None = None
 
     @property
     def passed(self) -> bool:
-        """Return True when zero Blocker and zero Major findings exist."""
-        return not any(finding.severity.blocks_merge for finding in self.findings)
+        """Return True when zero active Blocker and zero active Major findings exist."""
+        return not any(
+            finding.disposition == FindingDisposition.ACTIVE and finding.severity.blocks_merge
+            for finding in self.findings
+        )
 
 
 class StageLatencyStats(BaseModel):
@@ -899,6 +969,10 @@ class TelemetryReport(BaseModel):
     active_runs: int = 0
     needs_human_runs: int = 0
     aborted_runs: int = 0
+    reviewed_runs_count: int = 0
+    human_intervened_runs_count: int = 0
+    blocking_findings_evaluated_count: int = 0
+    scope_downgraded_findings_count: int = 0
     first_pass_review_rate: float = 0.0
     avg_autofix_rounds: float = 0.0
     human_intervention_rate: float = 0.0
@@ -916,6 +990,7 @@ class FailureCluster(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cluster_key: str
+    project_id: str | None = None
     category: str
     count: int
     affected_specs: list[str] = Field(default_factory=list)
@@ -963,6 +1038,8 @@ class ProjectSummary(BaseModel):
     needs_you_count: int = 0
     active_runs_count: int = 0
     repo_url: str | None = None
+    runtime_status: str = "ok"
+    runtime_error: str | None = None
 
 
 class OverviewResponse(BaseModel):
@@ -989,3 +1066,8 @@ class OverviewResponse(BaseModel):
     active_runs_count: int
     active_lessons_count: int
     latest_event_id: int
+    event_epoch: str | None = None
+    runtime_status: str = "ok"
+    runtime_warnings: list[str] = Field(default_factory=list)
+    handoff_snapshot_at: str | None = None
+    handoff_freshness: str | None = None

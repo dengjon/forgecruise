@@ -34,7 +34,6 @@ from forgecruise.models import (
     RunStage,
     SpecKind,
     SpecStatus,
-    parse_pr_metadata_comment,
 )
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.specs import FilesystemSpecStore
@@ -150,32 +149,31 @@ def _init_hybrid_two_host_env(
     }
 
 
-class _RecordingAdeSandbox(GitWorktreeSandbox):
-    """GitWorktreeSandbox subclass recording ADE metadata, status, and PR ref hooks."""
+class _RecordingWorktreeObserver:
+    """WorktreeObserver recording status, PR references, and ADE metadata."""
 
-    def __init__(self, repo_root: Path, *, protected_paths: list[str], provider: str = "orca"):
-        super().__init__(repo_root, protected_paths=protected_paths)
+    def __init__(self, *, provider: str = "orca") -> None:
         self.provider = provider
         self.status_reports: list[tuple[Path, str, str, bool]] = []
         self.attached_refs: list[tuple[Path, str, str]] = []
 
-    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+    def worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
         return {
             "ade_provider": self.provider,
             "ade_workspace_ref": f"{self.provider}-ws-{worktree_path.name}",
         }
 
-    def report_worktree_status(
+    def on_worktree_status(
         self,
         worktree_path: Path,
         *,
         status: str,
         comment: str = "",
-        needs_attention: bool = False,
+        needs_human: bool = False,
     ) -> None:
-        self.status_reports.append((worktree_path, status, comment, needs_attention))
+        self.status_reports.append((worktree_path, status, comment, needs_human))
 
-    def attach_worktree_reference(
+    def on_worktree_reference(
         self,
         worktree_path: Path,
         *,
@@ -183,6 +181,16 @@ class _RecordingAdeSandbox(GitWorktreeSandbox):
         kind: str = "pull_request",
     ) -> None:
         self.attached_refs.append((worktree_path, url, kind))
+
+
+class _RecordingAdeSandbox(GitWorktreeSandbox):
+    """GitWorktreeSandbox paired with a recording WorktreeObserver for hybrid tests."""
+
+    def __init__(self, repo_root: Path, *, protected_paths: list[str], provider: str = "orca"):
+        super().__init__(repo_root, protected_paths=protected_paths)
+        self.observer = _RecordingWorktreeObserver(provider=provider)
+        self.status_reports = self.observer.status_reports
+        self.attached_refs = self.observer.attached_refs
 
 
 class _SessionMockRunner(MockRunner):
@@ -327,6 +335,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
             spec_store=spec_store_a,
             store=store_a,
             sandbox=sandbox_a,
+            worktree_observer=sandbox_a.observer,
             runner=runner_a,
             host=host_a,
             lesson_provider=lambda _s: [active_lesson],
@@ -366,17 +375,12 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
         assert len(sandbox_a.attached_refs) >= 1
         assert sandbox_a.attached_refs[0][1] == dispatch_run.pr_url
 
-        # Embedded PullRequestMetadata comment was written to PR body
-        pr_row = shared_pr_store._conn.execute(  # noqa: SLF001
-            "SELECT body FROM local_prs WHERE number = ?", (dispatch_run.pr_number,)
-        ).fetchone()
-        assert pr_row is not None
-        parsed_meta = parse_pr_metadata_comment(str(pr_row["body"]))
-        assert parsed_meta is not None
-        assert parsed_meta.spec_id == spec.id
-        assert parsed_meta.dispatch_host == "laptop-a"
-        assert parsed_meta.dispatch_rounds == 1
-        assert parsed_meta.lessons_used == ["LES-001"]
+        # Clean PR body without legacy HTML metadata comments (`fc/state` is single source of truth)
+        pr_body = host_a.pr_store.get_local_pr_body(pr_number=dispatch_run.pr_number)
+        assert pr_body is not None
+        assert spec.id in pr_body
+        assert "<!-- forgecruise:v1" not in pr_body
+        assert dispatch_run.phase == RunPhase.HANDED_OFF
 
         # fc/state envelope published to bare_specs
         env_after_a = channel_a.get_envelope(None, spec.id, pull_first=True)
@@ -412,6 +416,7 @@ def test_hybrid_two_host_end_to_end_dispatch_handoff_converge_approve_merge_arch
             spec_store=spec_store_b,
             store=store_b,
             sandbox=sandbox_b,
+            worktree_observer=sandbox_b.observer,
             runner=MockRunner(),
             converge_runner=converge_fix_runner,
             converge_review_runner=converge_review_runner,
@@ -546,7 +551,7 @@ def test_hybrid_dispatch_failures_push_zero_prs_and_share_failure_via_fc_state(
         assert by_spec[spec_breaker_fail.id].pr_number is None
 
         # ZERO broken PRs created and ZERO fc/* branches pushed to bare_target
-        assert shared_pr_store.list_open_local_prs() == []
+        assert engine_a.host.list_open_pull_requests() == []
         remote_heads = _git(env["bare_target"], "for-each-ref", "--format=%(refname:short)")
         assert "fc/" not in remote_heads
 
@@ -568,10 +573,12 @@ def test_hybrid_dispatch_failures_push_zero_prs_and_share_failure_via_fc_state(
         spec_store_b = FilesystemSpecStore(
             specs_root_path(env["host_b_specs"], cfg_a), repo_root=env["host_b_specs"]
         )
+        from forgecruise.projections import build_spec_views
+
         views_b = {
             v.id: v
-            for v in store_b.build_spec_views(
-                spec_store_b.list_specs(), handoff_envelopes=envelopes_b
+            for v in build_spec_views(
+                store_b, spec_store_b.list_specs(), handoff_envelopes=envelopes_b
             )
         }
         assert views_b[spec_path_fail.id].status == SpecStatus.NEEDS_HUMAN
@@ -995,14 +1002,14 @@ def test_execute_spec_converge_claim_conflict_cleans_worktree_and_slot(
         slug="race-slot-one",
         title="Spec 1 hits concurrent converge claim",
         target_branch="main",
-        allowed_paths=["app/"],
+        allowed_paths=["app/spec_one.py"],
     )
     spec_2 = spec_store_a.create_spec(
         kind=SpecKind.FIX,
         slug="race-slot-two",
         title="Spec 2 verifies concurrency slot is not leaked",
         target_branch="main",
-        allowed_paths=["app/"],
+        allowed_paths=["app/spec_two.py"],
     )
     spec_store_a.mark_ready(spec_1.id)
     spec_store_a.mark_ready(spec_2.id)
@@ -1049,16 +1056,15 @@ def test_execute_spec_converge_claim_conflict_cleans_worktree_and_slot(
             handoff_channel=channel_a,
         )
 
-        # Tick 1: Spec 1 dispatches, then concurrent worker claims converge -> ClaimConflictError
+        # Tick 1: Spec 1 hits concurrent claim conflict -> ClaimConflictError -> aborted cleanly
         runs_1 = engine_a.tick(spec_id=spec_1.id, worker_role=WorkerRole.ALL)
         assert runs_1 == []
 
         run_1 = store_a.get_latest_run_for_spec(spec_1.id)
         assert run_1 is not None
-        assert run_1.stage == RunStage.DISPATCH
+        assert run_1.phase == RunPhase.ABORTED
         assert run_1.finished_at is not None
-        assert run_1.worktree_path is not None
-        assert not Path(run_1.worktree_path).exists()
+        assert not engine_a.sandbox.worktree_path_for(spec_1.id).exists()
 
         # Pending work does NOT re-queue Spec 1 while converge-worker-b owns CONVERGING
         pending = engine_a.inspect_pending_work(worker_role=WorkerRole.ALL)
@@ -1188,13 +1194,13 @@ def test_manual_push_recovery_refreshes_mergeability_and_invalidates_approval(
         assert runs_b2[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert runs_b2[0].head_sha == resolved_sha
 
-        pr_after_resolve = shared_pr_store.get_local_pr(branch_name=branch_name)
+        pr_after_resolve = engine_b.host.get_pull_request(branch_name=branch_name)
         assert pr_after_resolve is not None
         assert pr_after_resolve.head_sha == resolved_sha
 
         # 6. Mark PR approved at resolved_sha, then engineer pushes another commit before merge
         engine_b.host.approve_pull_request(pr_number=pr_after_resolve.number, approver="reviewer")
-        approved_pr = shared_pr_store.get_local_pr(branch_name=branch_name)
+        approved_pr = engine_b.host.get_pull_request(branch_name=branch_name)
         assert approved_pr is not None and approved_pr.approved is True
 
         (eng_clone / "app" / "extra.py").write_text("X = 2\n", encoding="utf-8")
@@ -1211,7 +1217,7 @@ def test_manual_push_recovery_refreshes_mergeability_and_invalidates_approval(
         assert runs_b3[0].head_sha == followup_sha
         assert runs_b3[0].pr_approved is False
 
-        pr_after_followup = shared_pr_store.get_local_pr(branch_name=branch_name)
+        pr_after_followup = engine_b.host.get_pull_request(branch_name=branch_name)
         assert pr_after_followup is not None
         assert pr_after_followup.head_sha == followup_sha
         assert pr_after_followup.approved is False

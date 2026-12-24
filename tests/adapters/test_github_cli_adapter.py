@@ -27,13 +27,10 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
-    PullRequestMetadata,
     PullRequestState,
     SpecContract,
     SpecKind,
     SpecStatus,
-    parse_pr_metadata_comment,
-    render_pr_metadata_comment,
 )
 from forgecruise.ports import GitHostAdapter
 from forgecruise.store import RuntimeStore
@@ -70,9 +67,16 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
         recorded_cmds.append(list(argv))
 
         if argv[1:3] == ["pr", "view"]:
-            if "--json" in argv and argv[-1] == "mergeCommit":
+            if (
+                "--json" in argv
+                and "mergeCommit" in argv[-1].split(",")
+                and "isCrossRepository" in argv[-1]
+            ):
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "abc123def456"}}), stderr=""
+                    argv,
+                    0,
+                    stdout=json.dumps({"state": "MERGED", "mergeCommit": {"oid": "abc123def456"}}),
+                    stderr="",
                 )
             if not pr_exists:
                 return subprocess.CompletedProcess(
@@ -443,10 +447,27 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
         recorded_cmds.append(list(argv))
         if "rev-parse" in argv and argv[-1] == "refs/remotes/origin/feat/billing":
             return subprocess.CompletedProcess(argv, 0, stdout=f"{remote_sha}\n", stderr="")
+        if argv[1:3] == ["api", "repos/{owner}/{repo}/git/ref/heads/feat/billing"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=remote_sha, stderr="")
         if argv[1:3] == ["pr", "view"]:
-            if "--json" in argv and argv[-1] == "mergeCommit":
+            if (
+                "--json" in argv
+                and "mergeCommit" in argv[-1].split(",")
+                and "isCrossRepository" in argv[-1]
+            ):
                 return subprocess.CompletedProcess(
-                    argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "deadbeef0001"}}), stderr=""
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "state": "MERGED",
+                            "isCrossRepository": False,
+                            "headRefName": "feat/billing",
+                            "headRefOid": remote_sha,
+                            "mergeCommit": {"oid": "deadbeef0001"},
+                        }
+                    ),
+                    stderr="",
                 )
             payload = {
                 "number": 99,
@@ -490,7 +511,7 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
     assert len(push_cmds) == 1
     assert "--force-with-lease" not in push_cmds[0]
     assert "--force" not in push_cmds[0]
-    assert push_cmds[0][-2:] == ["origin", "feat/billing"]
+    assert push_cmds[0][-2:] == ["origin", "refs/heads/feat/billing:refs/heads/feat/billing"]
 
     # 3. merge_strategy flags: squash, merge, rebase (no --subject on rebase)
     recorded_cmds.clear()
@@ -524,8 +545,13 @@ def test_github_cli_adapter_non_force_push_and_merge_strategies(tmp_path: Path) 
     )
     rebase_cmd = next(cmd for cmd in recorded_cmds if cmd[1:3] == ["pr", "merge"])
     assert "--rebase" in rebase_cmd
-    assert "--delete-branch" in rebase_cmd
+    assert "--delete-branch" not in rebase_cmd
     assert "--subject" not in rebase_cmd
+    assert any(
+        cmd[1:4] == ["api", "--method", "DELETE"]
+        and "repos/{owner}/{repo}/git/refs/heads/feat/billing" in cmd
+        for cmd in recorded_cmds
+    )
 
 
 def test_parse_gh_pr_payload_latest_reviews_approval_fallback(tmp_path: Path) -> None:
@@ -738,7 +764,7 @@ def test_local_git_adapter_list_open_prs_and_commit_statuses(
         head_sha=sha_c,
         body="PR C",
     )
-    runtime_store.set_local_pr_merged(pr_number=pr_c.number, merge_sha="11112222")
+    adapter.pr_store.set_local_pr_merged(pr_number=pr_c.number, merge_sha="11112222")
 
     open_fc = adapter.list_open_pull_requests()
     assert [pr.number for pr in open_fc] == [pr_a.number]
@@ -767,56 +793,12 @@ def test_local_git_adapter_list_open_prs_and_commit_statuses(
         description="0 blockers",
     )
 
-    statuses = runtime_store.list_local_commit_statuses(sha=sha_a)
+    statuses = adapter.pr_store.list_local_commit_statuses(sha=sha_a)
     assert [item["context"] for item in statuses] == ["forgecruise/review", "forgecruise/verify"]
     verify_status = next(item for item in statuses if item["context"] == "forgecruise/verify")
     assert verify_status["state"] == "success"
     assert verify_status["description"] == "All green"
     assert verify_status["target_url"] == "local://run/run-001"
-
-
-def test_pr_metadata_comment_round_trip_and_html_comment_escaping() -> None:
-    meta = PullRequestMetadata(
-        spec_id="FEAT-004",
-        spec_sha="a" * 64,
-        owner="alice --> <!-- <script> -- \\--",
-        dispatch_host="workstation-01--gpu",
-        dispatch_rounds=2,
-        coding_ms=14500,
-        lessons_used=["LES-001", "LES-002"],
-        review_profile="strict --> v2",
-        verify_profile="pytest -q <fast>",
-    )
-    rendered = render_pr_metadata_comment(meta)
-    assert rendered.startswith("<!-- forgecruise:v1 {")
-    assert rendered.endswith("} -->")
-    # Inner payload must never contain unescaped comment-breaking tokens
-    inner = rendered[len("<!-- forgecruise:v1 ") : -len(" -->")]
-    assert "-->" not in inner
-    assert "<!--" not in inner
-    assert "--" not in inner
-    assert "<" not in inner
-    assert ">" not in inner
-
-    # Deterministic rendering
-    assert render_pr_metadata_comment(meta) == rendered
-
-    # Round-trip inside surrounding PR markdown
-    pr_body = f"## Summary\nAutomated change.\n\n{rendered}\n"
-    parsed = parse_pr_metadata_comment(pr_body)
-    assert parsed == meta
-
-    # Latest valid metadata wins if multiple comments exist and malformed blocks are ignored
-    updated = meta.model_copy(update={"dispatch_rounds": 3, "coding_ms": 22000})
-    combined = (
-        f"{rendered}\n"
-        "<!-- forgecruise:v1 {not-json} -->\n"
-        f"{render_pr_metadata_comment(updated)}\n"
-        '<!-- forgecruise:v1 {"unknown_field": 1} -->\n'
-    )
-    assert parse_pr_metadata_comment(combined) == updated
-    assert parse_pr_metadata_comment("Plain markdown without marker") is None
-    assert parse_pr_metadata_comment("") is None
 
 
 def test_github_cli_adapter_get_failed_checks_log_parses_dedups_bounds_and_redacts(
@@ -1038,7 +1020,10 @@ def test_github_cli_adapter_merge_retries_transient_errors_and_fails_fast_on_con
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[1:3] == ["pr", "view"]:
             return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"mergeCommit": {"oid": "feedface9999"}}), stderr=""
+                argv,
+                0,
+                stdout=json.dumps({"state": "MERGED", "mergeCommit": {"oid": "feedface9999"}}),
+                stderr="",
             )
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 

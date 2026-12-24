@@ -132,7 +132,10 @@ def test_bilingual_doc_separation_and_markdown_links_resolve() -> None:
             if not path_part:
                 continue
             resolved = (md_file.parent / path_part).resolve()
-            assert resolved.exists(), (
+            package_init = (
+                resolved.with_suffix("") / "__init__.py" if resolved.suffix == ".py" else None
+            )
+            assert resolved.exists() or (package_init is not None and package_init.is_file()), (
                 f"Broken relative link {raw_target!r} in {md_file.relative_to(REPO_ROOT)}"
             )
 

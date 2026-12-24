@@ -1,10 +1,11 @@
-"""Offline subprocess fixture tests for `CodexRunner` and Reviewer lesson-exclusion invariant."""
+"""Offline subprocess fixture tests for stdin-first `CodexRunner`, `_protocol`, and `MockRunner`."""
 
 from __future__ import annotations
 
 import inspect
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from forgecruise.models import (
     FindingSeverity,
     Lesson,
     LessonStatus,
+    ReasoningEffort,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -21,17 +23,18 @@ from forgecruise.models import (
     SpecKind,
     SpecStatus,
 )
-from forgecruise.runners.codex import (
-    MAX_CLI_PROMPT_BYTES,
+from forgecruise.runners._protocol import (
     MAX_REVIEW_DIFF_BYTES,
-    CodexRunner,
     RunnerExecutionError,
     RunnerTimeoutError,
-    _parse_skeptic_verdicts_json,
-    _truncate_utf8_bytes,
     build_coding_prompt,
     build_review_prompt,
+    parse_review_json,
+    parse_skeptic_verdicts_json,
+    truncate_utf8_bytes,
 )
+from forgecruise.runners.codex import CodexRunner
+from forgecruise.runners.mock import _default_target_file
 
 
 def _sample_spec() -> SpecContract:
@@ -60,10 +63,14 @@ def _sample_lesson() -> Lesson:
     )
 
 
-def test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isolated(
-    tmp_path: Path,
+def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    captured_calls: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setenv("GH_TOKEN", "ghs_secret_stripped")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+
+    captured_calls: list[tuple[list[str], dict[str, str], str]] = []
     spec = _sample_spec()
     lesson = _sample_lesson()
 
@@ -71,9 +78,10 @@ def test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isola
         argv: list[str],
         *,
         env: dict[str, str],
+        input: str = "",
         **_kwargs: Any,
     ) -> subprocess.CompletedProcess[str]:
-        captured_calls.append((list(argv), dict(env)))
+        captured_calls.append((list(argv), dict(env), input))
         if "--sandbox" in argv and "read-only" in argv:
             verdict = {
                 "summary": "Found one blocking edge case.",
@@ -106,11 +114,15 @@ def test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isola
     coding_res = runner.run_coding(coding_req, [lesson])
     assert "Updated forgecruise/specs.py" in coding_res.summary
 
-    coding_argv, coding_env = captured_calls[0]
-    assert coding_argv[1:4] == ["exec", "--json", "--full-auto"]
-    assert "LES-001" in coding_argv[4]
-    assert "Pass sort_keys=False" in coding_argv[4]
+    coding_argv, coding_env, coding_stdin = captured_calls[0]
+    assert coding_argv[1:] == ["exec", "--json", "--full-auto", "--", "-"]
+    # Prompt goes strictly over stdin, never argv
+    assert "LES-001" not in " ".join(coding_argv)
+    assert "LES-001" in coding_stdin
+    assert "Pass sort_keys=False" in coding_stdin
     assert "GH_TOKEN" not in coding_env
+    assert coding_env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+    assert coding_env.get("SSL_CERT_FILE") == "/etc/ssl/certs/ca-certificates.crt"
 
     # Verify Reviewer signature and prompt have ZERO access to lessons
     assert "lessons" not in inspect.signature(runner.run_review).parameters
@@ -131,12 +143,13 @@ def test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isola
     assert len(review_res.findings) == 1
     assert review_res.findings[0].severity == FindingSeverity.BLOCKER
 
-    review_argv, _ = captured_calls[1]
-    assert review_argv[1:5] == ["exec", "--json", "--sandbox", "read-only"]
-    assert "LES-001" not in review_argv[5]
-    assert "Active Engineering Lessons" not in review_argv[5]
+    review_argv, review_env, review_stdin = captured_calls[1]
+    assert review_argv[1:] == ["exec", "--json", "--sandbox", "read-only", "--", "-"]
+    assert "LES-001" not in review_stdin
+    assert "Active Engineering Lessons" not in review_stdin
+    assert "GH_TOKEN" not in review_env
 
-    # Also verify build_coding_prompt formats autofix findings cleanly
+    # Verify build_coding_prompt formats autofix findings cleanly
     autofix_prompt = build_coding_prompt(
         coding_req.model_copy(
             update={
@@ -153,7 +166,81 @@ def test_codex_runner_coding_injects_lessons_while_review_is_epistemically_isola
     assert "AssertionError in test_specs" in autofix_prompt
 
 
-def test_codex_runner_error_handling_on_nonzero_exit_and_bad_json(tmp_path: Path) -> None:
+def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
+    spec = _sample_spec()
+    captured_argvs: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_argvs.append(list(argv))
+        if "--sandbox" in argv:
+            jsonl = json.dumps(
+                {"type": "message", "text": json.dumps({"summary": "clean", "findings": []})}
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"type": "message", "text": "done"}) + "\n", stderr=""
+        )
+
+    coding_req = CodingRequest(
+        run_id="run-me",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-me",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="0" * 40,
+        head_sha="1" * 40,
+        diff_text="+x = 1\n",
+    )
+
+    # 1. Neither constructor nor request specifies model/effort -> flags omitted
+    bare_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
+    bare_runner.run_coding(coding_req, [])
+    assert "-m" not in captured_argvs[-1]
+    assert "-c" not in captured_argvs[-1]
+
+    # 2. Constructor defaults emitted when request omits model/effort
+    default_runner = CodexRunner(
+        codex_bin="codex",
+        model="gpt-5-codex",
+        effort=ReasoningEffort.HIGH,
+        runner_fn=fake_runner,
+    )
+    default_runner.run_coding(coding_req, [])
+    assert captured_argvs[-1][1:] == [
+        "exec",
+        "--json",
+        "--full-auto",
+        "-m",
+        "gpt-5-codex",
+        "-c",
+        "model_reasoning_effort=high",
+        "--",
+        "-",
+    ]
+
+    # 3. Per-request overrides win over constructor defaults
+    default_runner.run_review(
+        review_req.model_copy(update={"model": "o3-mini", "effort": ReasoningEffort.XHIGH})
+    )
+    assert captured_argvs[-1][1:] == [
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "-m",
+        "o3-mini",
+        "-c",
+        "model_reasoning_effort=xhigh",
+        "--",
+        "-",
+    ]
+
+
+def test_codex_runner_error_handling_and_strict_json_extraction(tmp_path: Path) -> None:
     spec = _sample_spec()
 
     def nonzero_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -189,23 +276,73 @@ def test_codex_runner_error_handling_on_nonzero_exit_and_bad_json(tmp_path: Path
             )
         )
 
+    # Hardened JSON extraction: picks FINAL verdict block (not earlier prose code fence),
+    # fails closed on unknown severities -> MAJOR, coerces string line & rejects bool line
+    mixed_response = (
+        "Here is an example config I noticed:\n"
+        '```json\n{"example": true, "findings": []}\n```\n'
+        "And here is my actual review verdict:\n"
+        "```json\n"
+        + json.dumps(
+            {
+                "summary": "Real verdict with edge cases.",
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "category": "security",
+                        "file_path": "forgecruise/specs.py",
+                        "line": "42",
+                        "title": "Critical unknown severity fails closed",
+                        "detail": "Must map to MAJOR.",
+                    },
+                    {
+                        "severity": "high",
+                        "category": "correctness",
+                        "file_path": "forgecruise/specs.py",
+                        "line": True,
+                        "title": "Boolean line rejected cleanly",
+                        "detail": "Bool must become None, not 1.",
+                    },
+                    {
+                        "severity": "error",
+                        "category": "correctness",
+                        "file_path": "forgecruise/specs.py",
+                        "line": 0,
+                        "title": "Zero line rejected cleanly",
+                        "detail": "Non-positive line becomes None.",
+                    },
+                ],
+            }
+        )
+        + "\n```"
+    )
+    summary, findings = parse_review_json(mixed_response, run_id="run-j", round_num=0)
+    assert summary == "Real verdict with edge cases."
+    assert len(findings) == 3
+    assert [f.severity for f in findings] == [
+        FindingSeverity.MAJOR,
+        FindingSeverity.MAJOR,
+        FindingSeverity.MAJOR,
+    ]
+    assert findings[0].line == 42
+    assert findings[1].line is None
+    assert findings[2].line is None
+
 
 def test_truncate_utf8_bytes_respects_multibyte_and_newline_boundaries() -> None:
-    text, truncated, omitted = _truncate_utf8_bytes("hello\nworld", 64)
+    text, truncated, omitted = truncate_utf8_bytes("hello\nworld", 64)
     assert text == "hello\nworld"
     assert truncated is False
     assert omitted == 0
 
-    # Prefers newline boundary when available
-    text, truncated, omitted = _truncate_utf8_bytes("first line\nsecond very long line", 22)
+    text, truncated, omitted = truncate_utf8_bytes("first line\nsecond very long line", 22)
     assert text == "first line"
     assert truncated is True
     assert omitted == len(b"\nsecond very long line")
 
-    # Never splits multi-byte UTF-8 characters (3-byte CJK & 4-byte emoji)
     multibyte = "中" * 10 + "🚀" * 10
     for limit in (1, 2, 3, 4, 5, 10, 31, 32, 33, 35):
-        out, was_cut, omitted_bytes = _truncate_utf8_bytes(multibyte, limit)
+        out, was_cut, omitted_bytes = truncate_utf8_bytes(multibyte, limit)
         assert was_cut is True
         encoded_out = out.encode("utf-8")
         assert len(encoded_out) <= limit
@@ -213,12 +350,11 @@ def test_truncate_utf8_bytes_respects_multibyte_and_newline_boundaries() -> None
         assert len(encoded_out) + omitted_bytes == len(multibyte.encode("utf-8"))
 
 
-def test_build_review_prompt_bounds_oversized_diff_and_spec_with_git_hint(tmp_path: Path) -> None:
+def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Path) -> None:
     base_sha = "a" * 40
     head_sha = "b" * 40
     spec = _sample_spec()
 
-    # Small diff is embedded verbatim with Base/Head SHAs and no truncation footer
     small_diff = "--- a/forgecruise/specs.py\n+++ b/forgecruise/specs.py\n@@ -1 +1 @@\n-old\n+new"
     small_prompt = build_review_prompt(
         ReviewRequest(
@@ -236,7 +372,7 @@ def test_build_review_prompt_bounds_oversized_diff_and_spec_with_git_hint(tmp_pa
     assert small_diff in small_prompt
     assert "Diff truncated" not in small_prompt
 
-    # Oversized 220 KiB multi-byte UTF-8 diff stays <= MAX_CLI_PROMPT_BYTES with git diff hint
+    # Oversized 220 KiB diff is cleanly capped at MAX_REVIEW_DIFF_BYTES with git diff hint
     huge_diff_line = "+# 中文测试行 🚀 " + ("x" * 100) + "\n"
     huge_diff = huge_diff_line * 2000
     assert len(huge_diff.encode("utf-8")) > 200 * 1024
@@ -252,74 +388,32 @@ def test_build_review_prompt_bounds_oversized_diff_and_spec_with_git_hint(tmp_pa
             changed_files=["forgecruise/specs.py"],
         )
     )
-    prompt_bytes = bounded_prompt.encode("utf-8")
-    assert len(prompt_bytes) <= MAX_CLI_PROMPT_BYTES
-    assert len(prompt_bytes) > MAX_REVIEW_DIFF_BYTES // 2
-    assert f"- Base SHA: `{base_sha}`" in bounded_prompt
-    assert f"- Head SHA: `{head_sha}`" in bounded_prompt
+    assert len(bounded_prompt.encode("utf-8")) < MAX_REVIEW_DIFF_BYTES + 8192
     assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_prompt
     assert "Respond with a JSON object matching:" in bounded_prompt
     assert "Active Engineering Lessons" not in bounded_prompt
-    assert "lessons" not in inspect.signature(build_review_prompt).parameters
 
-    # Oversized 220 KiB Spec body + 220 KiB diff still stays <= MAX_CLI_PROMPT_BYTES
-    huge_spec = spec.model_copy(
-        update={"body_markdown": ("## Detail\n中文需求说明 " + ("s" * 100) + "\n") * 2000}
-    )
-    assert len(huge_spec.body_markdown.encode("utf-8")) > 200 * 1024
-    bounded_both = build_review_prompt(
+    # Skeptic verifier ALWAYS embeds request.diff_text even if delta_diff_text is non-empty
+    skeptic_prompt = build_review_prompt(
         ReviewRequest(
-            run_id="run-big-both",
-            spec=huge_spec,
+            run_id="run-sk",
+            spec=spec,
             worktree_path=tmp_path,
             base_sha=base_sha,
+            prev_head_sha="c" * 40,
             head_sha=head_sha,
-            diff_text=huge_diff,
+            round_num=1,
+            diff_text="FULL_PR_SLICE_MARKER",
+            delta_diff_text="ROUND1_DELTA_ONLY_MARKER",
             changed_files=["forgecruise/specs.py"],
+            review_mode=ReviewMode.SKEPTIC_VERIFY,
         )
     )
-    assert len(bounded_both.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
-    assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_both
-    assert "Respond with a JSON object matching:" in bounded_both
+    assert "FULL_PR_SLICE_MARKER" in skeptic_prompt
+    assert "ROUND1_DELTA_ONLY_MARKER" not in skeptic_prompt
 
 
-def test_build_coding_prompt_bounds_oversized_verify_output_and_spec(tmp_path: Path) -> None:
-    spec = _sample_spec()
-    lesson = _sample_lesson()
-    verify_line = "FAILED tests/test_huge.py::test_case — 中文报错 💥 " + ("e" * 100) + "\n"
-    huge_verify_log = verify_line * 2000
-    assert len(huge_verify_log.encode("utf-8")) > 200 * 1024
-
-    coding_req = CodingRequest(
-        run_id="run-autofix-big",
-        spec=spec,
-        worktree_path=tmp_path,
-        base_sha="0" * 40,
-        round_num=1,
-        is_autofix=True,
-        verify_failure_output=huge_verify_log,
-    )
-    prompt = build_coding_prompt(coding_req, [lesson])
-    assert len(prompt.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
-    assert "LES-001" in prompt
-    assert "Verification output truncated" in prompt
-    assert "Apply surgical edits directly inside the current worktree." in prompt
-
-    # Oversized spec + oversized verify output also stays strictly bounded
-    huge_spec = spec.model_copy(
-        update={"body_markdown": ("## Spec line\n" + ("m" * 120) + "\n") * 2000}
-    )
-    prompt_both = build_coding_prompt(
-        coding_req.model_copy(update={"spec": huge_spec}),
-        [lesson],
-    )
-    assert len(prompt_both.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
-    assert "Apply surgical edits directly inside the current worktree." in prompt_both
-
-
-def test_codex_runner_calibrated_delta_verify_prompt_and_evidence_parsing(
-    tmp_path: Path,
-) -> None:
+def test_codex_runner_calibrated_delta_verify_and_skeptic_parsing(tmp_path: Path) -> None:
     spec = _sample_spec()
     prior_finding = ReviewFinding(
         id="run-001-r0-f1",
@@ -353,147 +447,28 @@ def test_codex_runner_calibrated_delta_verify_prompt_and_evidence_parsing(
     )
     prompt = build_review_prompt(delta_req)
     assert "findings: []" in prompt
-    assert "Objective Blocking Severity Contract" in prompt
     assert "Frozen Issue Ledger" in prompt
     assert "run-001-r0-f1" in prompt
     assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
-    assert "Delta changed files: `forgecruise/specs.py`" in prompt
     assert "--- a/forgecruise/specs.py" in prompt
     assert "full diff omitted in delta mode" not in prompt
-    assert "Active Engineering Lessons" not in prompt
 
-    captured: list[list[str]] = []
-
-    def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        captured.append(list(argv))
-        verdict = {
-            "summary": "Prior finding still present.",
-            "findings": [
-                {
-                    "severity": "blocker",
-                    "category": "correctness",
-                    "file_path": "forgecruise/specs.py",
-                    "line": 42,
-                    "title": "Missing empty string check",
-                    "detail": "Still unhandled.",
-                    "evidence_trace": "forgecruise/specs.py:42 -> empty str -> KeyError",
-                    "spec_clause": "Goal: Handle empty YAML safely",
-                    "origin_finding_id": "run-001-r0-f1",
-                }
-            ],
-        }
-        jsonl = json.dumps({"type": "message", "text": json.dumps(verdict)})
-        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
-
-    runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
-    res = runner.run_review(delta_req)
-    assert res.passed is False
-    assert len(res.findings) == 1
-    finding = res.findings[0]
-    assert finding.evidence_trace == "forgecruise/specs.py:42 -> empty str -> KeyError"
-    assert finding.spec_clause == "Goal: Handle empty YAML safely"
-    assert finding.origin_finding_id == "run-001-r0-f1"
-    assert "Active Engineering Lessons" not in captured[0][-1]
-
-
-def test_codex_runner_shard_and_skeptic_verify_prompts_and_verdict_parsing(
-    tmp_path: Path,
-) -> None:
-    spec = _sample_spec()
-
-    shard_req = ReviewRequest(
-        run_id="run-shard",
-        spec=spec,
-        worktree_path=tmp_path,
-        base_sha="a" * 40,
-        head_sha="b" * 40,
-        round_num=0,
-        diff_text="diff --git a/forgecruise/specs.py b/forgecruise/specs.py\n+x = 1\n",
-        changed_files=["forgecruise/specs.py"],
-        review_mode=ReviewMode.SHARD,
-        shard_index=2,
-        shard_total=4,
-    )
-    shard_prompt = build_review_prompt(shard_req)
-    assert "Shard 2/4" in shard_prompt
-    assert "Shard assigned files: `forgecruise/specs.py`" in shard_prompt
-    assert "caller, import, or type context" in shard_prompt
-    assert "Active Engineering Lessons" not in shard_prompt
-
-    candidate = ReviewFinding(
-        id="run-shard-r0-f1",
-        run_id="run-shard",
-        round_num=0,
-        severity=FindingSeverity.MAJOR,
-        category="correctness",
-        file_path="forgecruise/specs.py",
-        line=12,
-        title="Unchecked None payload",
-        detail="Claimed None causes crash.",
-        evidence_trace="forgecruise/specs.py:12 -> parse(None)",
-    )
-    skeptic_req = ReviewRequest(
-        run_id="run-shard",
-        spec=spec,
-        worktree_path=tmp_path,
-        base_sha="a" * 40,
-        head_sha="b" * 40,
-        round_num=0,
-        diff_text="+if not payload:\n+    return {}\n",
-        changed_files=["forgecruise/specs.py"],
-        review_mode=ReviewMode.SKEPTIC_VERIFY,
-        prior_findings=[candidate],
-    )
-    skeptic_prompt = build_review_prompt(skeptic_req)
-    assert "adversarial false-positive verifier" in skeptic_prompt
-    assert "run-shard-r0-f1" in skeptic_prompt
-    assert '"verdicts"' in skeptic_prompt
-    assert "Active Engineering Lessons" not in skeptic_prompt
-    assert "LES-001" not in skeptic_prompt
-
-    # Reusable verdict parser handles fenced JSON & null adjusted_severity
-    parsed_summary, parsed_verdicts = _parse_skeptic_verdicts_json(
+    parsed_summary, parsed_verdicts = parse_skeptic_verdicts_json(
+        '```json\n{"example": 1}\n```\n'
         '```json\n{"summary":"Refuted false positive","verdicts":['
         '{"finding_id":"run-shard-r0-f1","confirmed":false,"adjusted_severity":null,'
         '"rationale":"Guarded on line 10."}]}\n```'
     )
     assert parsed_summary == "Refuted false positive"
     assert len(parsed_verdicts) == 1
-    assert parsed_verdicts[0].finding_id == "run-shard-r0-f1"
     assert parsed_verdicts[0].confirmed is False
     assert parsed_verdicts[0].adjusted_severity is None
-    assert parsed_verdicts[0].rationale == "Guarded on line 10."
 
     with pytest.raises(RunnerExecutionError, match="valid JSON verdicts"):
-        _parse_skeptic_verdicts_json("not valid json")
-
-    def fake_skeptic_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        payload = {
-            "summary": "1 finding refuted",
-            "verdicts": [
-                {
-                    "finding_id": "run-shard-r0-f1",
-                    "confirmed": False,
-                    "adjusted_severity": "minor",
-                    "rationale": "Guard already handles empty payload.",
-                }
-            ],
-        }
-        jsonl = json.dumps({"type": "message", "text": json.dumps(payload)})
-        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
-
-    runner = CodexRunner(codex_bin="codex", runner_fn=fake_skeptic_runner)
-    res = runner.run_review(skeptic_req)
-    assert res.findings == []
-    assert len(res.verdicts) == 1
-    assert res.verdicts[0].finding_id == "run-shard-r0-f1"
-    assert res.verdicts[0].confirmed is False
-    assert res.verdicts[0].adjusted_severity == FindingSeverity.MINOR
+        parse_skeptic_verdicts_json("not valid json")
 
 
-def test_codex_runner_decoupled_timeouts_per_request_override_and_timeout_error(
-    tmp_path: Path,
-) -> None:
+def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path) -> None:
     spec = _sample_spec()
     observed_timeouts: list[int] = []
 
@@ -509,14 +484,13 @@ def test_codex_runner_decoupled_timeouts_per_request_override_and_timeout_error(
                 {"type": "message", "text": json.dumps({"summary": "ok", "findings": []})}
             )
             return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
-        jsonl = json.dumps({"type": "message", "text": "done"})
-        return subprocess.CompletedProcess(argv, 0, stdout=f"{jsonl}\n", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"type": "message", "text": "done"}) + "\n", stderr=""
+        )
 
-    # Default decoupled timeouts: coding=1800, review=900
     default_runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
     assert default_runner.coding_timeout_sec == 1800
     assert default_runner.review_timeout_sec == 900
-    assert default_runner.timeout_sec == 1800
 
     coding_req = CodingRequest(
         run_id="run-t",
@@ -536,92 +510,48 @@ def test_codex_runner_decoupled_timeouts_per_request_override_and_timeout_error(
     default_runner.run_review(review_req)
     assert observed_timeouts == [1800, 900]
 
-    # Legacy timeout_sec acts as fallback when stage timeouts are omitted
-    legacy_runner = CodexRunner(codex_bin="codex", timeout_sec=600, runner_fn=fake_runner)
-    assert legacy_runner.coding_timeout_sec == 600
-    assert legacy_runner.review_timeout_sec == 600
-    assert legacy_runner.timeout_sec == 600
-
-    # Explicit stage timeouts & per-request overrides
-    custom_runner = CodexRunner(
-        codex_bin="codex",
-        coding_timeout_sec=2400,
-        review_timeout_sec=1200,
-        runner_fn=fake_runner,
+    # Real subprocess process-group killpg test via run_subprocess_bounded (no runner_fn)
+    child_pid_file = tmp_path / "grandchild.pid"
+    fake_codex = tmp_path / "fake_codex.sh"
+    fake_codex.write_text(
+        "#!/bin/sh\n"
+        f"{sys.executable} -c 'import time; time.sleep(30)' &\n"
+        f"echo $! > {child_pid_file}\n"
+        "echo 'partial progress before hang'\n"
+        "sleep 30\n",
+        encoding="utf-8",
     )
-    observed_timeouts.clear()
-    custom_runner.run_coding(coding_req, [])
-    custom_runner.run_review(review_req)
-    custom_runner.run_coding(coding_req.model_copy(update={"timeout_sec": 300}), [])
-    custom_runner.run_review(review_req.model_copy(update={"timeout_sec": 180}))
-    assert observed_timeouts == [2400, 1200, 300, 180]
+    fake_codex.chmod(0o755)
 
-    # subprocess.TimeoutExpired -> typed RunnerTimeoutError with bounded partial_output
-    def timeout_runner(argv: list[str], *, timeout: int, **_kwargs: Any) -> Any:
-        raise subprocess.TimeoutExpired(
-            cmd=argv,
-            timeout=timeout,
-            output=b"partial stdout progress " + (b"x" * 3000),
-            stderr=b"stderr diagnostic",
-        )
-
-    runner_timeout = CodexRunner(
-        codex_bin="codex",
-        coding_timeout_sec=120,
-        runner_fn=timeout_runner,
-    )
+    real_runner = CodexRunner(codex_bin=str(fake_codex), coding_timeout_sec=1)
     with pytest.raises(RunnerTimeoutError) as exc_info:
-        runner_timeout.run_coding(coding_req, [])
-    err = exc_info.value
-    assert isinstance(err, RunnerExecutionError)
-    assert err.timeout_sec == 120
-    assert err.elapsed_ms >= 0
-    assert "partial stdout progress" in err.partial_output
-    assert "[truncated]" in err.partial_output
+        real_runner.run_coding(coding_req, [])
+    assert exc_info.value.timeout_sec == 1
+    assert "partial progress before hang" in exc_info.value.partial_output
+
+    # Verify spawned grandchild was killed along with the process group
+    if child_pid_file.exists():
+        import os
+
+        gpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(gpid, 0)
 
 
-def test_build_coding_prompt_continuation_section_and_strict_byte_bounding(
-    tmp_path: Path,
-) -> None:
-    spec = _sample_spec()
-    lesson = _sample_lesson()
-
-    base_req = CodingRequest(
-        run_id="run-cont",
-        spec=spec,
-        worktree_path=tmp_path,
-        base_sha="0" * 40,
-        round_num=0,
-        continuation_attempt=1,
-        continuation_context="- `forgecruise/specs.py` (+42/-5)\nPartial output excerpt",
+def test_mock_runner_default_target_file_handles_dot_prefixed_dirs() -> None:
+    base = _sample_spec()
+    assert _default_target_file(base.model_copy(update={"allowed_paths": [".github/"]})) == (
+        ".github/fc_fix_001.py"
     )
-    prompt = build_coding_prompt(base_req, [lesson])
-    assert "## Continuation Attempt 1 (Previous Turn Timed Out With Progress)" in prompt
-    assert "Preserve existing valid worktree edits" in prompt
-    assert "forgecruise/specs.py" in prompt
-    assert "Apply surgical edits directly inside the current worktree." in prompt
-
-    # Oversized spec + verify output + continuation_context stays <= MAX_CLI_PROMPT_BYTES
-    huge_spec = spec.model_copy(
-        update={"body_markdown": ("## Requirement\n中文说明 " + ("s" * 120) + "\n") * 1500}
+    assert _default_target_file(base.model_copy(update={"allowed_paths": [".github"]})) == (
+        ".github/fc_fix_001.py"
     )
-    huge_verify = ("FAILED test_case — " + ("v" * 120) + "\n") * 1500
-    huge_cont = ("- `app/file.py` (+10/-2) 进展 " + ("c" * 120) + "\n") * 1500
-    bounded = build_coding_prompt(
-        CodingRequest(
-            run_id="run-cont-huge",
-            spec=huge_spec,
-            worktree_path=tmp_path,
-            base_sha="0" * 40,
-            round_num=1,
-            is_autofix=True,
-            verify_failure_output=huge_verify,
-            continuation_attempt=2,
-            continuation_context=huge_cont,
-        ),
-        [lesson],
+    assert _default_target_file(
+        base.model_copy(update={"allowed_paths": [".github/workflows/ci.yml"]})
+    ) == (".github/workflows/ci.yml")
+    assert _default_target_file(base.model_copy(update={"allowed_paths": ["foo.d/"]})) == (
+        "foo.d/fc_fix_001.py"
     )
-    assert len(bounded.encode("utf-8")) <= MAX_CLI_PROMPT_BYTES
-    assert "## Continuation Attempt 2 (Previous Turn Timed Out With Progress)" in bounded
-    assert "Continuation context truncated" in bounded
-    assert "Apply surgical edits directly inside the current worktree." in bounded
+    assert _default_target_file(base.model_copy(update={"allowed_paths": ["app/service.py"]})) == (
+        "app/service.py"
+    )

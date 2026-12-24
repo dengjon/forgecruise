@@ -6,11 +6,12 @@ ForgeCruise's Harness subsystem (`forgecruise/harness/`) provides continuous obs
 
 `compute_telemetry()` aggregates runtime performance from SQLite WAL records:
 
-- **Outcome KPIs**: `total_runs`, `merged_runs`, `needs_human_runs`, `aborted_runs`.
+- **Outcome KPIs**: `total_runs`, `merged_runs`, `active_runs`, `needs_human_runs`, `aborted_runs`.
 - **Quality & Autonomy Rates**:
-  - `first_pass_review_rate`: Fraction of reviewed runs passing round-0 Independent Review with zero `Blocker` and zero `Major` findings.
+  - `first_pass_review_rate`: Fraction of reviewed runs passing round-0 Independent Review with zero `Blocker` and zero `Major` findings (tracked over `reviewed_runs_count`).
   - `avg_autofix_rounds`: Mean Auto-Fix iterations consumed per run.
-  - `human_intervention_rate`: Fraction of runs pausing at a `Needs You` gate.
+  - `human_intervention_rate`: Fraction of runs that ever paused at a `Needs You` gate (tracked over `human_intervened_runs_count`).
+  - `false_positive_filter_rate`: Fraction of blocking review findings refuted by the independent Skeptic Verifier (`findings_refuted_count / blocking_findings_evaluated_count`).
 - **Stage Latency Percentiles**: Nearest-rank `P50` and `P95` durations (in milliseconds) across `coding_ms`, `review_ms`, `autofix_ms`, and `verify_ms`.
 
 ## Failure Clustering & Advisory Suggestions (`forgecruise/harness/diagnostics.py`)
@@ -18,10 +19,10 @@ ForgeCruise's Harness subsystem (`forgecruise/harness/`) provides continuous obs
 `cluster_failures()` groups recurring friction points across runs and findings:
 
 - `gate:path_boundary_violation`: Repeated escapes outside `allowed_paths` or unauthorized `protected_paths` touches.
-- `gate:verify_exhausted` & `gate:circuit_breaker_tripped`: Runs exhausting `max_autofix_rounds`.
+- `gate:circuit_breaker:<stage>` groups pauses by the last failed step, using `unknown` when none is recorded.
 - `review:<category>`: Recurring `Blocker`/`Major` review categories (such as `security` or `correctness`).
 
-From these clusters and latency distributions, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, and an exact copyable CLI command.
+From these clusters and run history, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, resolution state (`resolved`), and an exact copyable CLI command (including `-p <project_id>` in multi-project mode).
 
 ## Git-Persisted Engineering Lessons (`specs/lessons/<LES-ID>.yaml`)
 

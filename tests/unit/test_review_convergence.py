@@ -295,7 +295,8 @@ def test_enforce_frozen_delta_scope_evidence_trace_requirement() -> None:
     by_id = {item.id: item for item in filtered}
     assert by_id["run-001-r1-f1"].severity == FindingSeverity.MINOR
     assert by_id["run-001-r1-f1"].original_severity == FindingSeverity.MAJOR
-    assert by_id["run-001-r1-f1"].disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+    assert by_id["run-001-r1-f1"].disposition == FindingDisposition.ACTIVE
+    assert "evidence" in by_id["run-001-r1-f1"].disposition_reason.lower()
     assert by_id["run-001-r1-f2"].severity == FindingSeverity.MAJOR
     assert by_id["run-001-r1-f3"].severity == FindingSeverity.BLOCKER
 

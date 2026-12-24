@@ -2,29 +2,39 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
-import tempfile
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from forgecruise.config import (
-    ENV_GITHUB_APP_PRIVATE_KEY,
-    ENV_GITHUB_APP_PRIVATE_KEY_B64,
-    ENV_GITHUB_APP_PRIVATE_KEY_PATH,
-    HostAuthConfig,
-    detect_git_origin_url,
+from forgecruise.config import HostAuthConfig, detect_git_origin_url
+from forgecruise.hosts._common import (
+    DEFAULT_GIT_TIMEOUT_SEC,
+    DEFAULT_HTTP_RETRY_ATTEMPTS,
+    DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
+    DEFAULT_HTTP_TIMEOUT_SEC,
+    SubprocessFn,
+    bound_ci_log,
+    default_http_request,
+    ensure_remote_branch,
+    execute_http_with_retry,
+    is_non_http_remote,
+    push_remote_branch,
+    run_host_git,
+    scrub_secrets,
+    truncate_utf8,
+    validate_commit_sha,
 )
-from forgecruise.hosts.github import GitHostError, _bound_ci_log, _truncate_utf8
+from forgecruise.hosts._common import GitHostError as GitHostError
+from forgecruise.hosts._common import HttpRequestFn as HttpRequestFn
+from forgecruise.hosts._common import HttpResponse as HttpResponse
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -32,27 +42,11 @@ from forgecruise.models import (
     PullRequestState,
     SpecContract,
 )
+from forgecruise.workspace import GitRepoLocks
 
-SubprocessFn = Callable[..., subprocess.CompletedProcess[str]]
-
-_GITLAB_SECRET_RE = re.compile(
-    r"(?:"
-    r"PRIVATE-TOKEN:\s*\S+"
-    r"|Bearer\s+[A-Za-z0-9._\-+/=]+"
-    r"|Basic\s+[A-Za-z0-9._\-+/=]+"
-    r"|gl(?:pat|rt|dt|cbt|oas|ft)-[A-Za-z0-9_\-]{6,}"
-    r"|https?://[^/\s:@]+:[^/\s@]+@"
-    r")",
-    re.IGNORECASE,
-)
-
-_ASKPASS_SCRIPT = (
-    "#!/bin/sh\n"
-    'case "$1" in\n'
-    "  *Username*|*username*) printf '%s\\n' \"${FC_GIT_USERNAME:-}\" ;;\n"
-    "  *) printf '%s\\n' \"${FC_GIT_PASSWORD:-}\" ;;\n"
-    "esac\n"
-)
+# Backward-compatible re-exports
+_default_http_request = default_http_request
+_scrub_secrets = scrub_secrets
 
 _GITLAB_FAILED_STATUSES = frozenset({"failed", "canceled", "cancelled"})
 _GITLAB_PENDING_STATUSES = frozenset(
@@ -62,83 +56,36 @@ _GITLAB_PASSED_STATUSES = frozenset({"success", "manual", "skipped"})
 _GITLAB_CONFLICT_MERGE_STATUSES = frozenset(
     {"cannot_be_merged", "cannot_be_merged_recheck", "conflict"}
 )
+_MAX_PAGES = 50
 
 
-@dataclass(frozen=True)
-class HttpResponse:
-    """Minimal HTTP response envelope used by pure-stdlib host adapters."""
+def _parse_gitlab_remote(
+    remote_url: str, *, base_subpath: str = ""
+) -> tuple[str | None, str | None]:
+    """Extract `(web_base_url, project_path)` from an HTTPS or SSH GitLab remote URL.
 
-    status: int
-    body: bytes
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-    @property
-    def text(self) -> str:
-        """Decode response body as UTF-8 with replacement."""
-        return self.body.decode("utf-8", errors="replace")
-
-    def json(self) -> Any:
-        """Parse response body as JSON."""
-        return json.loads(self.text)
-
-
-HttpRequestFn = Callable[[str, str, dict[str, str], bytes | None, int], HttpResponse]
-
-
-def _default_http_request(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    body: bytes | None,
-    timeout: int,
-) -> HttpResponse:
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return HttpResponse(status=int(resp.status), body=resp.read(), headers=resp_headers)
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read() if exc.fp is not None else b""
-        err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpResponse(status=int(exc.code), body=err_body, headers=err_headers)
-    except OSError as exc:
-        raise GitHostError(f"GitLab HTTP request failed ({method}): {exc}") from exc
-
-
-def _scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    cleaned = text
-    for secret in secrets:
-        if not secret:
-            continue
-        cleaned = cleaned.replace(secret, "[REDACTED]")
-        quoted = urllib.parse.quote(secret, safe="")
-        if quoted and quoted != secret:
-            cleaned = cleaned.replace(quoted, "[REDACTED]")
-    cleaned = _GITLAB_SECRET_RE.sub(
-        lambda m: (
-            "https://[REDACTED]@"
-            if m.group(0).lower().startswith(("http://", "https://"))
-            else "[REDACTED]"
-        ),
-        cleaned,
-    )
-    return cleaned
-
-
-def _parse_gitlab_remote(remote_url: str) -> tuple[str | None, str | None]:
-    """Extract `(web_base_url, project_path)` from an HTTPS or SSH GitLab remote URL."""
+    When `base_subpath` (e.g. `"gitlab"` from a reverse-proxy URL `https://host/gitlab`) is
+    supplied, preserves it in `web_base_url` and strips it from `project_path`.
+    """
     cleaned = remote_url.strip()
     if not cleaned:
         return None, None
+
+    norm_subpath = base_subpath.strip("/")
+
+    def _strip_subpath(path_part: str) -> str:
+        clean_path = path_part.strip("/").removesuffix(".git")
+        if norm_subpath and clean_path.startswith(f"{norm_subpath}/"):
+            return clean_path[len(norm_subpath) + 1 :]
+        return clean_path
 
     # SCP-like syntax: git@gitlab.example.com:group/sub/repo.git
     scp_match = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(.+)$", cleaned)
     if scp_match and "://" not in cleaned:
         host = scp_match.group(1)
-        path_part = scp_match.group(2).strip("/").removesuffix(".git")
-        if path_part:
-            return f"https://{host}", path_part
-        return f"https://{host}", None
+        web_base = f"https://{host}/{norm_subpath}" if norm_subpath else f"https://{host}"
+        path_part = _strip_subpath(scp_match.group(2))
+        return web_base, (path_part or None)
 
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme in {"http", "https", "ssh"} and parsed.hostname:
@@ -146,23 +93,11 @@ def _parse_gitlab_remote(remote_url: str) -> tuple[str | None, str | None]:
         netloc = parsed.hostname
         if parsed.scheme in {"http", "https"} and parsed.port:
             netloc = f"{parsed.hostname}:{parsed.port}"
-        path_part = parsed.path.strip("/").removesuffix(".git")
-        return f"{scheme}://{netloc}", (path_part or None)
+        web_base = f"{scheme}://{netloc}/{norm_subpath}" if norm_subpath else f"{scheme}://{netloc}"
+        path_part = _strip_subpath(parsed.path)
+        return web_base, (path_part or None)
 
     return None, None
-
-
-def _is_http_remote(remote_url: str | None) -> bool:
-    if not remote_url:
-        return False
-    lowered = remote_url.strip().lower()
-    return lowered.startswith("https://") or lowered.startswith("http://")
-
-
-def _is_non_http_remote(remote_url: str | None) -> bool:
-    if not remote_url:
-        return False
-    return not _is_http_remote(remote_url)
 
 
 def _normalize_gitlab_api_base(raw_base: str) -> str:
@@ -174,8 +109,27 @@ def _normalize_gitlab_api_base(raw_base: str) -> str:
     return f"{stripped}/api/v4"
 
 
-def _is_gitlab_mr_approved(approvals_data: Mapping[str, Any] | None) -> bool:
+def _is_gitlab_mr_approved(
+    approvals_data: Mapping[str, Any] | None,
+    mr_data: Mapping[str, Any] | None = None,
+) -> bool:
+    if isinstance(mr_data, Mapping):
+        detailed = str(mr_data.get("detailed_merge_status") or "").strip().lower()
+        if detailed == "requested_changes":
+            return False
+        reviewers = mr_data.get("reviewers")
+        if isinstance(reviewers, list):
+            for reviewer in reviewers:
+                if not isinstance(reviewer, Mapping):
+                    continue
+                for state_key in ("state", "review_state"):
+                    r_state = str(reviewer.get(state_key) or "").strip().lower()
+                    if r_state == "requested_changes":
+                        return False
+
     if not isinstance(approvals_data, Mapping):
+        return False
+    if approvals_data.get("changes_requested") is True:
         return False
     approved_by = approvals_data.get("approved_by")
     has_approver = isinstance(approved_by, list) and len(approved_by) > 0
@@ -196,10 +150,16 @@ def _is_gitlab_mr_approved(approvals_data: Mapping[str, Any] | None) -> bool:
 def _rollup_gitlab_checks(
     head_pipeline: Mapping[str, Any] | None,
     commit_statuses: list[dict[str, Any]] | None,
+    *,
+    status_error: str | None = None,
 ) -> tuple[CheckStatus, str]:
     failed_names: list[str] = []
     pending_names: list[str] = []
     total_checks = 0
+
+    if status_error:
+        total_checks += 1
+        pending_names.append(status_error)
 
     if isinstance(head_pipeline, Mapping):
         pipe_status = str(head_pipeline.get("status") or "").strip().lower()
@@ -209,7 +169,8 @@ def _rollup_gitlab_checks(
             pipe_label = f"pipeline #{pipe_id}" if pipe_id is not None else "pipeline"
             if pipe_status in _GITLAB_FAILED_STATUSES:
                 failed_names.append(f"{pipe_label} ({pipe_status})")
-            elif pipe_status in _GITLAB_PENDING_STATUSES:
+            elif pipe_status not in _GITLAB_PASSED_STATUSES:
+                # Fail-closed: known pending AND unknown statuses both block merge as PENDING
                 pending_names.append(f"{pipe_label} ({pipe_status})")
 
     # Deduplicate commit statuses by name (highest ID / latest entry wins)
@@ -235,7 +196,8 @@ def _rollup_gitlab_checks(
         total_checks += 1
         if status in _GITLAB_FAILED_STATUSES:
             failed_names.append(name)
-        elif status in _GITLAB_PENDING_STATUSES:
+        elif status not in _GITLAB_PASSED_STATUSES:
+            # Fail-closed: map unknown statuses to PENDING, never PASSED
             pending_names.append(name)
 
     if total_checks == 0:
@@ -266,6 +228,24 @@ def _map_gitlab_state(raw_state: Any) -> PullRequestState:
     return PullRequestState.OPEN
 
 
+def _shas_match(sha_a: str, sha_b: str) -> bool:
+    a = sha_a.strip().lower()
+    b = sha_b.strip().lower()
+    if not a or not b:
+        return True
+    return a.startswith(b) or b.startswith(a)
+
+
+def _extract_next_page(headers: Mapping[str, str]) -> int | None:
+    for key, val in headers.items():
+        if key.lower() == "x-next-page":
+            stripped = val.strip()
+            if stripped.isdigit() and int(stripped) >= 2:
+                return int(stripped)
+            return None
+    return None
+
+
 class GitLabAdapter:
     """Pure-stdlib `GitHostAdapter` for GitLab SaaS and Self-Managed REST API v4."""
 
@@ -280,7 +260,11 @@ class GitLabAdapter:
         http_fn: HttpRequestFn | None = None,
         runner_fn: SubprocessFn | None = None,
         env: Mapping[str, str] | None = None,
-        timeout_sec: int = 30,
+        repo_locks: GitRepoLocks | None = None,
+        timeout_sec: int = DEFAULT_HTTP_TIMEOUT_SEC,
+        git_timeout_sec: int = DEFAULT_GIT_TIMEOUT_SEC,
+        http_retry_attempts: int = DEFAULT_HTTP_RETRY_ATTEMPTS,
+        http_retry_base_delay_sec: float = DEFAULT_HTTP_RETRY_BASE_DELAY_SEC,
         rebase_poll_interval_sec: float = 1.0,
         rebase_timeout_sec: float = 60.0,
         sleep_fn: Callable[[float], None] | None = None,
@@ -290,10 +274,14 @@ class GitLabAdapter:
         self.repo_url = repo_url
         self.git_bin = shutil.which(git_bin) or git_bin
         self.push_branch = push_branch
-        self._http_fn: HttpRequestFn = http_fn or _default_http_request
+        self._http_fn: HttpRequestFn = http_fn or default_http_request
         self._runner_fn: SubprocessFn = runner_fn or subprocess.run
         self._env_override = env
+        self.repo_locks = repo_locks or GitRepoLocks()
         self.timeout_sec = timeout_sec
+        self.git_timeout_sec = git_timeout_sec
+        self.http_retry_attempts = max(1, int(http_retry_attempts))
+        self.http_retry_base_delay_sec = max(0.0, float(http_retry_base_delay_sec))
         self.rebase_poll_interval_sec = rebase_poll_interval_sec
         self.rebase_timeout_sec = rebase_timeout_sec
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
@@ -314,7 +302,7 @@ class GitLabAdapter:
         return tuple(secrets)
 
     def _scrub(self, text: str) -> str:
-        return _scrub_secrets(text, self._known_secrets())
+        return scrub_secrets(text, self._known_secrets())
 
     def _resolve_bot_token(self) -> str | None:
         if self.host_auth is None:
@@ -357,10 +345,22 @@ class GitLabAdapter:
     def _resolve_target(self) -> tuple[str, str, str]:
         """Return `(api_base_v4, web_base, project_path)` for GitLab REST API v4."""
         remote = self._effective_remote_url()
-        parsed_web_base, parsed_path = _parse_gitlab_remote(remote) if remote else (None, None)
+        configured_api_base = (
+            _normalize_gitlab_api_base(self.host_auth.api_base_url)
+            if self.host_auth and self.host_auth.api_base_url
+            else None
+        )
+        base_subpath = ""
+        if configured_api_base:
+            configured_web_base = configured_api_base.removesuffix("/api/v4")
+            base_subpath = urllib.parse.urlparse(configured_web_base).path.strip("/")
 
-        if self.host_auth and self.host_auth.api_base_url:
-            api_base = _normalize_gitlab_api_base(self.host_auth.api_base_url)
+        parsed_web_base, parsed_path = (
+            _parse_gitlab_remote(remote, base_subpath=base_subpath) if remote else (None, None)
+        )
+
+        if configured_api_base:
+            api_base = configured_api_base
         elif parsed_web_base:
             api_base = _normalize_gitlab_api_base(parsed_web_base)
         else:
@@ -412,6 +412,7 @@ class GitLabAdapter:
         payload: dict[str, Any] | None = None,
         use_human_token: bool = False,
         accept: str = "application/json",
+        max_bytes: int | None = None,
     ) -> HttpResponse:
         token = self._require_human_token() if use_human_token else self._require_bot_token()
         url = self._project_endpoint(suffix)
@@ -429,7 +430,18 @@ class GitLabAdapter:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
-            return self._http_fn(method, url, headers, body, self.timeout_sec)
+            return execute_http_with_retry(
+                self._http_fn,
+                method,
+                url,
+                headers,
+                body,
+                self.timeout_sec,
+                max_attempts=self.http_retry_attempts,
+                base_delay_sec=self.http_retry_base_delay_sec,
+                sleep_fn=self._sleep_fn,
+                max_bytes=max_bytes,
+            )
         except GitHostError as exc:
             raise GitHostError(self._scrub(str(exc))) from exc
         except Exception as exc:
@@ -473,55 +485,74 @@ class GitLabAdapter:
         *,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        env = dict(self._env())
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY, None)
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY_B64, None)
-        env.pop(ENV_GITHUB_APP_PRIVATE_KEY_PATH, None)
-        if self.host_auth and self.host_auth.human_token_env:
-            env.pop(self.host_auth.human_token_env, None)
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GCM_INTERACTIVE"] = "never"
-
-        prefix = [self.git_bin, "-c", "core.hooksPath=/dev/null"]
         bot_token = self._resolve_bot_token()
         remote_url = self._effective_remote_url()
-        use_askpass = bool(bot_token) and not _is_non_http_remote(remote_url)
+        use_askpass = bool(bot_token) and not is_non_http_remote(remote_url)
+        strip_keys: tuple[str, ...] = (
+            (self.host_auth.human_token_env,)
+            if self.host_auth and self.host_auth.human_token_env
+            else ()
+        )
+        askpass_creds = ("oauth2", bot_token) if (use_askpass and bot_token is not None) else None
+        return run_host_git(
+            self.repo_root,
+            args,
+            git_bin=self.git_bin,
+            runner_fn=self._runner_fn,
+            base_env=self._env(),
+            strip_env_keys=strip_keys,
+            askpass_creds=askpass_creds,
+            allow_ssh=not use_askpass,
+            secrets=self._known_secrets(),
+            timeout_sec=self.git_timeout_sec,
+            check=check,
+        )
 
-        if use_askpass and bot_token is not None:
-            with tempfile.TemporaryDirectory(prefix="fc-gitlab-askpass-") as tmp_dir:
-                askpass_file = Path(tmp_dir) / "askpass.sh"
-                fd = os.open(askpass_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(_ASKPASS_SCRIPT)
-                env["GIT_ASKPASS"] = str(askpass_file)
-                env["FC_GIT_USERNAME"] = "oauth2"
-                env["FC_GIT_PASSWORD"] = bot_token
-                cmd = [*prefix, "-c", "credential.helper=", *args]
-                proc = self._runner_fn(
-                    cmd,
-                    cwd=self.repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+    def _fetch_commit_statuses(
+        self, head_sha: str
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Paginate commit statuses fail-closed; return `(statuses, error_summary)`."""
+        if not head_sha:
+            return None, None
+        enc_sha = urllib.parse.quote(head_sha, safe="")
+        per_page = 100
+        collected: list[dict[str, Any]] = []
+        page = 1
+
+        for _ in range(_MAX_PAGES):
+            suffix = (
+                f"repository/commits/{enc_sha}/statuses?per_page={per_page}"
+                if page == 1
+                else f"repository/commits/{enc_sha}/statuses?per_page={per_page}&page={page}"
+            )
+            resp = self._api_request("GET", suffix)
+            if not (200 <= resp.status < 300):
+                return None, f"commit statuses unavailable (HTTP {resp.status})"
+            if not resp.body:
+                return None, "commit statuses unavailable (empty page)"
+            try:
+                parsed = resp.json()
+            except json.JSONDecodeError:
+                return None, "commit statuses unavailable (invalid JSON)"
+            if not isinstance(parsed, list):
+                return None, "commit statuses unavailable (unexpected response)"
+
+            collected.extend(item for item in parsed if isinstance(item, dict))
+            next_page = _extract_next_page(resp.headers)
+            if next_page is not None:
+                if next_page <= page:
+                    return None, "commit statuses unavailable (pagination cycle)"
+                page = next_page
+            elif any(k.lower() == "x-next-page" and v.strip() for k, v in resp.headers.items()):
+                return None, "commit statuses unavailable (invalid next page)"
+            elif len(parsed) >= per_page:
+                page += 1
+            else:
+                break
+
         else:
-            cmd = [*prefix, *args]
-            proc = self._runner_fn(
-                cmd,
-                cwd=self.repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-        if check and proc.returncode != 0:
-            detail = self._scrub(
-                proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-            )
-            raise GitHostError(f"Git operation failed ({' '.join(args[:2])}): {detail}")
-        return proc
+            return None, "commit statuses unavailable (pagination limit)"
+        return collected, None
 
     def _hydrate_mr(self, mr_data: Mapping[str, Any]) -> PullRequestInfo:
         iid = int(mr_data["iid"])
@@ -544,32 +575,30 @@ class GitLabAdapter:
                     approvals_data = parsed
             except json.JSONDecodeError:
                 approvals_data = None
-        approved = _is_gitlab_mr_approved(approvals_data)
+        approved = _is_gitlab_mr_approved(approvals_data, mr_data)
 
         head_pipeline = mr_data.get("head_pipeline")
         pipeline_map = head_pipeline if isinstance(head_pipeline, Mapping) else None
 
-        commit_statuses: list[dict[str, Any]] | None = None
-        if head_sha:
-            st_resp = self._api_request(
-                "GET",
-                f"repository/commits/{urllib.parse.quote(head_sha, safe='')}/statuses?per_page=100",
-            )
-            if 200 <= st_resp.status < 300 and st_resp.body:
-                try:
-                    parsed_st = st_resp.json()
-                    if isinstance(parsed_st, list):
-                        commit_statuses = [item for item in parsed_st if isinstance(item, dict)]
-                except json.JSONDecodeError:
-                    commit_statuses = None
+        commit_statuses, status_error = self._fetch_commit_statuses(head_sha)
+        checks_status, checks_summary = _rollup_gitlab_checks(
+            pipeline_map, commit_statuses, status_error=status_error
+        )
+        merge_sha: str | None = None
+        if state == PullRequestState.MERGED:
+            for key in ("merge_commit_sha", "squash_commit_sha"):
+                val = mr_data.get(key)
+                if isinstance(val, str) and val.strip():
+                    merge_sha = val.strip()
+                    break
 
-        checks_status, checks_summary = _rollup_gitlab_checks(pipeline_map, commit_statuses)
         return PullRequestInfo(
             number=iid,
             url=self._canonical_mr_url(mr_data, iid),
             branch_name=branch_name,
             target_branch=target_branch,
             head_sha=head_sha,
+            merge_sha=merge_sha,
             state=state,
             approved=approved,
             checks_status=checks_status,
@@ -579,60 +608,15 @@ class GitLabAdapter:
 
     def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
         """Atomically ensure remote `branch_name` exists from `base_branch` (race-safe)."""
-        existing = self._exec_git(
-            ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
-            check=False,
+        return ensure_remote_branch(
+            repo_root=self.repo_root,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            push_branch=self.push_branch,
+            repo_locks=self.repo_locks,
+            run_git=self._exec_git,
+            secrets=self._known_secrets(),
         )
-        if existing.returncode == 0 and existing.stdout.strip():
-            return existing.stdout.strip()
-
-        base_sha: str | None = None
-        for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
-            proc = self._exec_git(["rev-parse", "--verify", ref], check=False)
-            if proc.returncode == 0 and proc.stdout.strip():
-                base_sha = proc.stdout.strip()
-                break
-
-        if base_sha is None and self.push_branch:
-            self._exec_git(["fetch", "origin", base_branch], check=False)
-            proc = self._exec_git(
-                ["rev-parse", "--verify", f"refs/remotes/origin/{base_branch}"],
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                base_sha = proc.stdout.strip()
-
-        if base_sha is None:
-            raise GitHostError(f"Base branch {base_branch!r} not found in {self.repo_root}")
-
-        if not self.push_branch:
-            self._exec_git(["branch", branch_name, base_sha], check=False)
-            return base_sha
-
-        push_proc = self._exec_git(
-            ["push", "origin", f"{base_sha}:refs/heads/{branch_name}"],
-            check=False,
-        )
-        fetch_proc = self._exec_git(["fetch", "origin", branch_name], check=False)
-        ref_proc = self._exec_git(
-            ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
-            check=False,
-        )
-        if push_proc.returncode != 0:
-            if fetch_proc.returncode == 0 and ref_proc.returncode == 0 and ref_proc.stdout.strip():
-                return ref_proc.stdout.strip()
-            detail = self._scrub(
-                push_proc.stderr.strip()
-                or push_proc.stdout.strip()
-                or f"exit {push_proc.returncode}"
-            )
-            raise GitHostError(
-                f"Failed to provision remote branch {branch_name!r} from {base_branch!r}: {detail}"
-            )
-
-        if ref_proc.returncode == 0 and ref_proc.stdout.strip():
-            return ref_proc.stdout.strip()
-        return base_sha
 
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None
@@ -676,15 +660,58 @@ class GitLabAdapter:
         return self._hydrate_mr(chosen)
 
     def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
-        """List open GitLab Merge Requests whose source branch starts with `branch_prefix`."""
-        listing = self._api_json("GET", "merge_requests?state=opened&per_page=100")
-        if not isinstance(listing, list):
-            raise GitHostError("Expected JSON array from GitLab merge_requests endpoint")
+        """List all open GitLab Merge Requests whose source branch starts with `branch_prefix`."""
+        per_page = 100
+        page = 1
+        raw_items: list[Mapping[str, Any]] = []
+        seen_iids: set[int] = set()
+
+        for _ in range(_MAX_PAGES):
+            suffix = (
+                f"merge_requests?state=opened&per_page={per_page}"
+                if page == 1
+                else f"merge_requests?state=opened&per_page={per_page}&page={page}"
+            )
+            resp = self._api_request("GET", suffix)
+            if not (200 <= resp.status < 300):
+                detail = self._scrub(resp.text.strip() or f"HTTP {resp.status}")
+                raise GitHostError(
+                    f"GitLab API GET merge_requests failed (HTTP {resp.status}): {detail}"
+                )
+            try:
+                listing = resp.json() if resp.body else []
+            except json.JSONDecodeError as exc:
+                raise GitHostError(
+                    self._scrub(f"Invalid JSON from GitLab merge_requests: {exc}")
+                ) from exc
+            if not isinstance(listing, list):
+                raise GitHostError("Expected JSON array from GitLab merge_requests endpoint")
+
+            for item in listing:
+                if not isinstance(item, Mapping):
+                    continue
+                raw_iid = item.get("iid")
+                if raw_iid is not None:
+                    iid_int = int(raw_iid)
+                    if iid_int in seen_iids:
+                        continue
+                    seen_iids.add(iid_int)
+                raw_items.append(item)
+
+            next_page = _extract_next_page(resp.headers)
+            if next_page is not None:
+                if next_page <= page:
+                    raise GitHostError("Invalid GitLab MR pagination")
+                page = next_page
+            elif len(listing) >= per_page:
+                page += 1
+            else:
+                break
+        else:
+            raise GitHostError("GitLab MR pagination limit")
 
         results: list[PullRequestInfo] = []
-        for item in listing:
-            if not isinstance(item, Mapping):
-                continue
+        for item in raw_items:
             source_branch = str(item.get("source_branch") or "")
             if branch_prefix and not source_branch.startswith(branch_prefix):
                 continue
@@ -712,19 +739,17 @@ class GitLabAdapter:
         force_push: bool = True,
     ) -> PullRequestInfo:
         """Push `branch_name` (honoring `force_push`) and create or update the GitLab MR."""
-        if self.push_branch:
-            if force_push:
-                self._exec_git(["push", "--force-with-lease", "origin", branch_name])
-            else:
-                remote_proc = self._exec_git(
-                    ["rev-parse", "--verify", f"refs/remotes/origin/{branch_name}"],
-                    check=False,
-                )
-                remote_sha = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
-                if not head_sha or remote_sha != head_sha:
-                    self._exec_git(["push", "origin", branch_name])
+        push_remote_branch(
+            branch_name=branch_name,
+            head_sha=head_sha,
+            force_push=force_push,
+            push_branch=self.push_branch,
+            repo_locks=self.repo_locks,
+            run_git=self._exec_git,
+        )
 
         title = f"{spec.id}: {spec.title}"
+        remove_source_branch = not spec.is_promotion
         existing = self.get_pull_request(branch_name=branch_name)
         if existing is not None and existing.state == PullRequestState.OPEN:
             updated = self._api_json(
@@ -734,6 +759,7 @@ class GitLabAdapter:
                     "title": title,
                     "description": body,
                     "target_branch": target_branch,
+                    "remove_source_branch": remove_source_branch,
                 },
             )
             if isinstance(updated, Mapping) and "iid" in updated:
@@ -751,7 +777,7 @@ class GitLabAdapter:
                 "target_branch": target_branch,
                 "title": title,
                 "description": body,
-                "remove_source_branch": True,
+                "remove_source_branch": remove_source_branch,
             },
         )
         if create_resp.status == 409:
@@ -764,6 +790,7 @@ class GitLabAdapter:
                         "title": title,
                         "description": body,
                         "target_branch": target_branch,
+                        "remove_source_branch": remove_source_branch,
                     },
                 )
                 refreshed = self.get_pull_request(
@@ -800,12 +827,9 @@ class GitLabAdapter:
 
             mr_sha = str(mr_data.get("sha") or "").strip()
             wanted_sha = head_sha.strip()
-            if (
-                wanted_sha
-                and mr_sha
-                and not (mr_sha.startswith(wanted_sha) or wanted_sha.startswith(mr_sha))
-            ):
+            if wanted_sha and mr_sha and not _shas_match(mr_sha, wanted_sha):
                 return ""
+            effective_sha = wanted_sha or mr_sha
 
             secrets = self._known_secrets()
             sections: list[str] = []
@@ -814,12 +838,17 @@ class GitLabAdapter:
             head_pipeline = mr_data.get("head_pipeline")
             if isinstance(head_pipeline, Mapping):
                 p_status = str(head_pipeline.get("status") or "").strip().lower()
-                if p_status in _GITLAB_FAILED_STATUSES and head_pipeline.get("id") is not None:
+                p_sha = str(head_pipeline.get("sha") or "").strip()
+                if (
+                    p_status in _GITLAB_FAILED_STATUSES
+                    and head_pipeline.get("id") is not None
+                    and (not effective_sha or not p_sha or _shas_match(p_sha, effective_sha))
+                ):
                     pipeline_id = int(head_pipeline["id"])
 
             if pipeline_id is None:
                 pipes_resp = self._api_request(
-                    "GET", f"merge_requests/{pr_number}/pipelines?per_page=5"
+                    "GET", f"merge_requests/{pr_number}/pipelines?per_page=10"
                 )
                 if 200 <= pipes_resp.status < 300 and pipes_resp.body:
                     pipes = pipes_resp.json()
@@ -828,10 +857,20 @@ class GitLabAdapter:
                             if not isinstance(pipe, Mapping):
                                 continue
                             p_status = str(pipe.get("status") or "").strip().lower()
-                            if p_status in _GITLAB_FAILED_STATUSES and pipe.get("id") is not None:
+                            p_sha = str(pipe.get("sha") or "").strip()
+                            if (
+                                p_status in _GITLAB_FAILED_STATUSES
+                                and pipe.get("id") is not None
+                                and (
+                                    not effective_sha
+                                    or not p_sha
+                                    or _shas_match(p_sha, effective_sha)
+                                )
+                            ):
                                 pipeline_id = int(pipe["id"])
                                 break
 
+            trace_cap_bytes = max(max_bytes * 8, 256 * 1024)
             fetched_jobs: list[tuple[str, str]] = []
             if pipeline_id is not None:
                 jobs_resp = self._api_request(
@@ -851,7 +890,10 @@ class GitLabAdapter:
                     job_id = int(job["id"])
                     job_name = str(job.get("name") or f"job-{job_id}")
                     trace_resp = self._api_request(
-                        "GET", f"jobs/{job_id}/trace", accept="text/plain"
+                        "GET",
+                        f"jobs/{job_id}/trace",
+                        accept="text/plain",
+                        max_bytes=trace_cap_bytes,
                     )
                     if 200 <= trace_resp.status < 300 and trace_resp.text.strip():
                         fetched_jobs.append((f"{job_name} (#{job_id})", trace_resp.text))
@@ -872,54 +914,45 @@ class GitLabAdapter:
                     scrubbed_raw = self._scrub(raw_trace)
                     body_budget = per_job_budget - header_bytes
                     if body_budget <= 0:
-                        excerpt = _bound_ci_log(
+                        excerpt = bound_ci_log(
                             scrubbed_raw, max_bytes=per_job_budget, extra_secrets=secrets
                         )
                         if excerpt:
                             sections.append(excerpt)
                     else:
-                        excerpt = _bound_ci_log(
+                        excerpt = bound_ci_log(
                             scrubbed_raw, max_bytes=body_budget, extra_secrets=secrets
                         )
                         if excerpt:
                             sections.append(f"{header}{excerpt}")
 
-            if not sections and (wanted_sha or mr_sha):
-                effective_sha = wanted_sha or mr_sha
-                enc_sha = urllib.parse.quote(effective_sha, safe="")
-                st_resp = self._api_request(
-                    "GET",
-                    f"repository/commits/{enc_sha}/statuses?per_page=100",
-                )
-                if 200 <= st_resp.status < 300 and st_resp.body:
-                    parsed_st = st_resp.json()
-                    if isinstance(parsed_st, list):
-                        lines: list[str] = []
-                        for entry in parsed_st:
-                            if not isinstance(entry, Mapping):
-                                continue
-                            status = str(entry.get("status") or "").strip().lower()
-                            if status not in _GITLAB_FAILED_STATUSES:
-                                continue
-                            name = str(entry.get("name") or "status")
-                            desc = str(entry.get("description") or "").strip()
-                            target = str(entry.get("target_url") or "").strip()
-                            detail = f"[GitLab commit status] {name} ({status})"
-                            if desc:
-                                detail += f": {desc}"
-                            if target:
-                                detail += f" ({target})"
-                            lines.append(self._scrub(detail))
-                        if lines:
-                            sections.append(
-                                _bound_ci_log(
-                                    "\n".join(lines), max_bytes=max_bytes, extra_secrets=secrets
-                                )
+            if not sections and effective_sha:
+                commit_statuses, _err = self._fetch_commit_statuses(effective_sha)
+                if commit_statuses:
+                    lines: list[str] = []
+                    for entry in commit_statuses:
+                        status = str(entry.get("status") or "").strip().lower()
+                        if status not in _GITLAB_FAILED_STATUSES:
+                            continue
+                        name = str(entry.get("name") or "status")
+                        desc = str(entry.get("description") or "").strip()
+                        target = str(entry.get("target_url") or "").strip()
+                        detail = f"[GitLab commit status] {name} ({status})"
+                        if desc:
+                            detail += f": {desc}"
+                        if target:
+                            detail += f" ({target})"
+                        lines.append(self._scrub(detail))
+                    if lines:
+                        sections.append(
+                            bound_ci_log(
+                                "\n".join(lines), max_bytes=max_bytes, extra_secrets=secrets
                             )
+                        )
 
             if not sections:
                 return ""
-            return _truncate_utf8(self._scrub("\n\n".join(sections)), max_bytes)
+            return truncate_utf8(self._scrub("\n\n".join(sections)), max_bytes)
         except Exception:
             return ""
 
@@ -999,43 +1032,69 @@ class GitLabAdapter:
         target_branch: str,
         commit_title: str,
         merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
     ) -> str:
         """Merge GitLab MR `!pr_number` (`squash`/`merge`/`rebase`) and refresh target ref."""
-        if merge_strategy == MergeStrategy.REBASE:
-            rebase_resp = self._api_json("PUT", f"merge_requests/{pr_number}/rebase", payload={})
-            self._wait_for_rebase(pr_number, rebase_resp)
-            merge_payload: dict[str, Any] = {
-                "squash": False,
-                "should_remove_source_branch": True,
-            }
-        elif merge_strategy == MergeStrategy.MERGE:
-            merge_payload = {
-                "squash": False,
-                "should_remove_source_branch": True,
-                "merge_commit_message": commit_title,
-            }
-        else:
-            merge_payload = {
-                "squash": True,
-                "should_remove_source_branch": True,
-                "squash_commit_message": commit_title,
-            }
+        with self.repo_locks.merge_branch(target_branch):
+            if expected_head_sha is not None:
+                current = self._api_json("GET", f"merge_requests/{pr_number}")
+                if (
+                    not isinstance(current, Mapping)
+                    or current.get("sha") != expected_head_sha
+                    or current.get("target_branch") != target_branch
+                ):
+                    raise GitHostError(f"GitLab MR !{pr_number} target or head SHA changed")
+            if merge_strategy == MergeStrategy.REBASE:
+                rebase_resp = self._api_json(
+                    "PUT", f"merge_requests/{pr_number}/rebase", payload={}
+                )
+                self._wait_for_rebase(pr_number, rebase_resp)
+                if expected_head_sha is not None:
+                    refreshed = self._api_json("GET", f"merge_requests/{pr_number}")
+                    if (
+                        not isinstance(refreshed, Mapping)
+                        or refreshed.get("sha") != expected_head_sha
+                        or refreshed.get("target_branch") != target_branch
+                    ):
+                        raise GitHostError(
+                            "GitLab rebase changed the head, review and verify the new SHA"
+                        )
+                merge_payload: dict[str, Any] = {
+                    "squash": False,
+                    "should_remove_source_branch": delete_source_branch,
+                }
+            elif merge_strategy == MergeStrategy.MERGE:
+                merge_payload = {
+                    "squash": False,
+                    "should_remove_source_branch": delete_source_branch,
+                    "merge_commit_message": commit_title,
+                }
+            else:
+                merge_payload = {
+                    "squash": True,
+                    "should_remove_source_branch": delete_source_branch,
+                    "squash_commit_message": commit_title,
+                }
 
-        merged = self._api_json(
-            "PUT",
-            f"merge_requests/{pr_number}/merge",
-            payload=merge_payload,
-        )
+            if expected_head_sha is not None:
+                merge_payload["sha"] = expected_head_sha
+            merged = self._api_json(
+                "PUT",
+                f"merge_requests/{pr_number}/merge",
+                payload=merge_payload,
+            )
 
-        if self.push_branch and target_branch:
-            self._exec_git(["fetch", "origin", target_branch], check=False)
+            if self.push_branch and target_branch:
+                with contextlib.suppress(GitHostError), self.repo_locks.git_admin():
+                    self._exec_git(["fetch", "origin", target_branch], check=False)
 
-        if isinstance(merged, Mapping):
-            for key in ("merge_commit_sha", "squash_commit_sha", "sha"):
-                val = merged.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-        return "merged"
+            if isinstance(merged, Mapping) and merged.get("state") == "merged":
+                for key in ("merge_commit_sha", "squash_commit_sha"):
+                    val = merged.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+            raise GitHostError(f"GitLab MR !{pr_number} merge unconfirmed")
 
     def set_commit_status(
         self,
@@ -1046,10 +1105,8 @@ class GitLabAdapter:
         target_url: str | None = None,
     ) -> None:
         """Publish a GitLab commit status via `/projects/<id>/statuses/<sha>`."""
-        clean_sha = sha.strip()
+        clean_sha = validate_commit_sha(sha)
         clean_context = context.strip()
-        if not clean_sha:
-            raise GitHostError("Commit SHA cannot be empty when setting commit status")
         if not clean_context:
             raise GitHostError("Commit status context cannot be empty")
 

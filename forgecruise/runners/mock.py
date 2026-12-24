@@ -12,14 +12,13 @@ from forgecruise.models import (
     FindingSeverity,
     FindingVerificationVerdict,
     Lesson,
-    PocProposal,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
     SpecContract,
 )
-from forgecruise.runners.codex import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
+from forgecruise.runners._protocol import DEFAULT_CODING_TIMEOUT_SEC, RunnerTimeoutError
 
 
 def _norm_rel_path(path: str | None) -> str | None:
@@ -56,7 +55,6 @@ class MockScenario:
     verifier_verdicts_by_round: dict[int, list[FindingVerificationVerdict]] = field(
         default_factory=dict
     )
-    poc_proposals_by_round: dict[int, list[PocProposal]] = field(default_factory=dict)
     coding_duration_ms: int = 45
     review_duration_ms: int = 30
     coding_timeouts_before_success: int = 0
@@ -68,10 +66,14 @@ class MockScenario:
 def _default_target_file(spec: SpecContract) -> str:
     safe_tag = spec.id.lower().replace("-", "_")
     if spec.allowed_paths:
-        first = spec.allowed_paths[0].rstrip("/")
-        if first.endswith(".py") or "." in Path(first).name:
+        raw = spec.allowed_paths[0].strip()
+        if raw.endswith("/"):
+            dir_path = raw.rstrip("/")
+            return f"{dir_path}/fc_{safe_tag}.py" if dir_path else f"fc_{safe_tag}.py"
+        first = raw.rstrip("/")
+        if first and Path(first).suffix:
             return first
-        return f"{first}/fc_{safe_tag}.py"
+        return f"{first}/fc_{safe_tag}.py" if first else f"app/fc_{safe_tag}.py"
     return f"app/fc_{safe_tag}.py"
 
 
@@ -88,8 +90,15 @@ class MockRunner:
         """Register or replace a deterministic `MockScenario` for `spec_id`."""
         self.scenarios[spec_id.strip().upper()] = scenario
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
         """Write deterministic file edits into `request.worktree_path`."""
+        _ = stop_event
         with self._lock:
             self.coding_calls.append((request, list(lessons)))
         scenario = self.scenarios.get(request.spec.id)
@@ -195,8 +204,14 @@ class MockRunner:
             duration_ms=duration_ms,
         )
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Produce deterministic review findings or skeptic verdicts with zero lesson inputs."""
+        _ = stop_event
         with self._lock:
             self.review_calls.append(request)
         scenario = self.scenarios.get(request.spec.id)
@@ -222,24 +237,6 @@ class MockRunner:
                 output_log=(
                     f"MockRunner skeptic verify round {request.round_num}: "
                     f"{len(verdicts)} verdict(s)"
-                ),
-                duration_ms=duration_ms,
-            )
-
-        if request.review_mode == ReviewMode.POC_GENERATION:
-            if scenario is not None and request.round_num in scenario.poc_proposals_by_round:
-                proposals = list(scenario.poc_proposals_by_round[request.round_num])
-                duration_ms = scenario.review_duration_ms
-            else:
-                proposals = []
-                duration_ms = scenario.review_duration_ms if scenario is not None else 15
-            return ReviewResult(
-                summary=f"PoC generation produced {len(proposals)} proposal(s).",
-                findings=[],
-                poc_proposals=proposals,
-                output_log=(
-                    f"MockRunner poc generation round {request.round_num}: "
-                    f"{len(proposals)} proposal(s)"
                 ),
                 duration_ms=duration_ms,
             )

@@ -1,25 +1,22 @@
-"""Control-plane convergent review orchestration, sharding, skeptic filter, and convergence."""
+"""Control-plane convergent review orchestration, sharding, skeptic filter, and delta tracking."""
 
 from __future__ import annotations
 
+import inspect
 import re
-import shlex
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Literal
 
 from forgecruise.config import ReviewPolicyConfig
 from forgecruise.models import (
-    CommandExecutionResult,
     DiffShard,
+    FindingDelta,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
-    PocGateMode,
-    PocInconclusivePolicy,
-    PocProposal,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -29,9 +26,10 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners.mock import MockRunner
-from forgecruise.workspace import WorkspaceError, match_repo_path_rule
+from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
 
 _TITLE_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK_SPAN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
 _TITLE_STOPWORDS: frozenset[str] = frozenset(
     {
         "a",
@@ -57,30 +55,27 @@ _SEVERITY_RANK: dict[FindingSeverity, int] = {
     FindingSeverity.MINOR: 2,
     FindingSeverity.NIT: 1,
 }
-_DIFF_GIT_QUOTED_RE = re.compile(r'^diff --git "a/((?:\\.|[^"\\])*)" "b/((?:\\.|[^"\\])*)"$')
-_DIFF_GIT_UNQUOTED_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
-MAX_POC_EXCERPT_CHARS = 2400
-_POC_INCONCLUSIVE_MARKER_RE = re.compile(
-    r"(?:"
-    r"\b(?:SyntaxError|IndentationError|TabError|ModuleNotFoundError|ImportError)\b"
-    r"|ERROR\s+collecting\b"
-    r"|error(?:s)?\s+during\s+collection"
-    r"|ERROR\s+at\s+setup\s+of\b"
-    r"|fixture\s+['\"][^'\"]+['\"]\s+not\s+found"
-    r"|file\s+or\s+directory\s+not\s+found:"
-    r"|command\s+not\s+found"
-    r"|can't\s+open\s+file\b"
-    r"|no\s+tests\s+ran"
-    r"|timed?\s*out\s+after\s+\d+"
-    r"|\bTimeoutExpired\b"
-    r"|\bUsageError\b"
-    r"|unrecognized\s+arguments:"
-    r"|Cannot\s+find\s+module\b"
-    r"|\bERR_MODULE_NOT_FOUND\b"
-    r")",
-    re.IGNORECASE,
+_MISSING_EVIDENCE_REASON = (
+    "Downgraded to minor: blocking finding lacks both a non-empty evidence_trace "
+    "and explicit file_path:line citation."
 )
-_UNSAFE_POC_CMD_RE = re.compile(r"(?:[;&|`]|\$\(|[\r\n<>])")
+_FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
+    {
+        FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
+        FindingDisposition.REFUTED_BY_VERIFIER,
+    }
+)
+_GIT_SIMPLE_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    "\\": ord("\\"),
+    '"': ord('"'),
+}
 
 
 class ReadOnlyReviewViolationError(RuntimeError):
@@ -96,10 +91,40 @@ def _normalize_rel_path(path: str | None) -> str | None:
     return cleaned or None
 
 
+def _unescape_git_c_quoted(inner: str) -> str:
+    """Decode Git C-style escape sequences including octal UTF-8 byte sequences (`\\ooo`)."""
+    raw = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if (
+                i + 3 < n
+                and "0" <= nxt <= "3"
+                and "0" <= inner[i + 2] <= "7"
+                and "0" <= inner[i + 3] <= "7"
+            ):
+                raw.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            if nxt in _GIT_SIMPLE_ESCAPES:
+                raw.append(_GIT_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            raw.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        raw.extend(ch.encode("utf-8"))
+        i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
 def _unquote_diff_path(raw: str) -> str:
     cleaned = raw.strip()
     if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
-        cleaned = cleaned[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        return _unescape_git_c_quoted(cleaned[1:-1])
     return cleaned
 
 
@@ -108,6 +133,97 @@ def _strip_ab_prefix(raw: str, prefix: str) -> str:
     if unquoted.startswith(prefix):
         return unquoted[len(prefix) :]
     return unquoted
+
+
+def _consume_quoted_token(text: str, start: int) -> tuple[str, int] | None:
+    """Consume a Git C-quoted string starting at `text[start] == '\"'`."""
+    if start >= len(text) or text[start] != '"':
+        return None
+    i = start + 1
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if text[i] == '"':
+            return _unescape_git_c_quoted(text[start + 1 : i]), i + 1
+        i += 1
+    return None
+
+
+def _parse_diff_git_header(line: str) -> tuple[str | None, str | None]:
+    """Parse `diff --git <a_path> <b_path>` handling octal escapes, mixed quotes, and ` b/`."""
+    rest = line[len("diff --git ") :]
+    if not rest:
+        return None, None
+
+    # Case 1: first path is C-quoted ("a/...") — second may be quoted OR unquoted
+    if rest.startswith('"'):
+        parsed_first = _consume_quoted_token(rest, 0)
+        if parsed_first is None:
+            return None, None
+        raw_a, pos = parsed_first
+        a_path = raw_a[2:] if raw_a.startswith("a/") else raw_a
+        if pos >= len(rest) or rest[pos] != " ":
+            return a_path, None
+        second_str = rest[pos + 1 :]
+        if second_str.startswith('"'):
+            parsed_second = _consume_quoted_token(second_str, 0)
+            if parsed_second is None:
+                return a_path, None
+            raw_b = parsed_second[0]
+        else:
+            raw_b = second_str
+        b_path = raw_b[2:] if raw_b.startswith("b/") else raw_b
+        return a_path, b_path
+
+    # Case 2: first path is unquoted (a/...) and second path is C-quoted ("b/...")
+    if rest.startswith("a/") and rest.endswith('"'):
+        marker = ' "b/'
+        idx = rest.rfind(marker)
+        if idx != -1:
+            a_path = rest[2:idx]
+            parsed_second = _consume_quoted_token(rest, idx + 1)
+            if parsed_second is not None:
+                raw_b = parsed_second[0]
+                b_path = raw_b[2:] if raw_b.startswith("b/") else raw_b
+                return a_path, b_path
+
+    # Case 3: both paths are unquoted — handle paths containing literal ` b/`
+    if rest.startswith("a/"):
+        split_positions: list[int] = []
+        search_from = 2
+        while True:
+            pos = rest.find(" b/", search_from)
+            if pos == -1:
+                break
+            split_positions.append(pos)
+            search_from = pos + 1
+
+        if split_positions:
+            # Prefer exact equal-path split (`a/<P> b/<P>`), which is unambiguous even when `<P>`
+            # itself contains ` b/`.
+            for pos in split_positions:
+                left = rest[2:pos]
+                right = rest[pos + 3 :]
+                if left == right:
+                    return left, right
+            # Otherwise fall back to the last ` b/` boundary.
+            pos = split_positions[-1]
+            return rest[2:pos], rest[pos + 3 :]
+
+    return None, None
+
+
+def _strip_diff_header_timestamp(candidate: str) -> str:
+    """Strip optional tab-separated timestamp suffix on `--- `/`+++ ` lines."""
+    if candidate.startswith('"'):
+        parsed = _consume_quoted_token(candidate, 0)
+        if parsed is not None:
+            return f'"{candidate[1 : parsed[1] - 1]}"'
+    if "\t" in candidate:
+        return candidate.split("\t", 1)[0]
+    return candidate
 
 
 def _extract_path_from_diff_chunk(chunk_lines: list[str]) -> str:
@@ -122,23 +238,15 @@ def _extract_path_from_diff_chunk(chunk_lines: list[str]) -> str:
         if line.startswith("@@ "):
             break
         if line.startswith("diff --git "):
-            quoted = _DIFF_GIT_QUOTED_RE.match(line)
-            if quoted:
-                header_a = quoted.group(1).replace('\\"', '"').replace("\\\\", "\\")
-                header_b = quoted.group(2).replace('\\"', '"').replace("\\\\", "\\")
-            else:
-                unquoted = _DIFF_GIT_UNQUOTED_RE.match(line)
-                if unquoted:
-                    header_a = unquoted.group(1)
-                    header_b = unquoted.group(2)
+            header_a, header_b = _parse_diff_git_header(line)
         elif line.startswith("rename to "):
             rename_to = _unquote_diff_path(line[len("rename to ") :])
         elif line.startswith("+++ "):
-            candidate = line[4:].strip()
+            candidate = _strip_diff_header_timestamp(line[4:].strip())
             if candidate != "/dev/null":
                 plus_path = _strip_ab_prefix(candidate, "b/")
         elif line.startswith("--- "):
-            candidate = line[4:].strip()
+            candidate = _strip_diff_header_timestamp(line[4:].strip())
             if candidate != "/dev/null":
                 minus_path = _strip_ab_prefix(candidate, "a/")
 
@@ -182,6 +290,50 @@ def split_unified_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
     return result
 
 
+def extract_diff_slice_for_findings(
+    full_diff_text: str,
+    findings: Sequence[ReviewFinding],
+    *,
+    fallback_changed_files: Sequence[str] = (),
+) -> tuple[str, list[str]]:
+    """Extract the exact full-PR unified diff chunks for files referenced by `findings`."""
+    if not full_diff_text.strip() or not findings:
+        return full_diff_text, list(fallback_changed_files)
+
+    target_paths: list[str] = []
+    has_fileless = False
+    for item in findings:
+        norm = _normalize_rel_path(item.file_path)
+        if norm is None:
+            has_fileless = True
+        elif norm not in target_paths:
+            target_paths.append(norm)
+
+    if has_fileless or not target_paths:
+        return full_diff_text, list(fallback_changed_files)
+
+    target_exact = set(target_paths)
+    target_lower = {p.lower() for p in target_paths}
+    file_diffs = split_unified_diff_by_file(full_diff_text)
+    if not file_diffs:
+        return full_diff_text, list(fallback_changed_files)
+
+    matched_chunks: list[str] = []
+    matched_files: list[str] = []
+    for file_path, chunk_text in file_diffs:
+        norm = _normalize_rel_path(file_path)
+        if norm is None:
+            continue
+        if norm in target_exact or norm.lower() in target_lower:
+            matched_chunks.append(chunk_text)
+            if norm not in matched_files:
+                matched_files.append(norm)
+
+    if not matched_chunks:
+        return full_diff_text, list(fallback_changed_files)
+    return "".join(matched_chunks), matched_files
+
+
 def _module_affinity_key(file_path: str) -> str:
     norm = _normalize_rel_path(file_path) or ""
     parts = [part for part in norm.split("/") if part]
@@ -211,7 +363,6 @@ def partition_diff_shards(
     effective_max_bytes = max(1, int(max_shard_bytes))
     effective_max_shards = max(1, int(max_shards))
 
-    # Group files deterministically by module/directory affinity
     grouped: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
     for file_path, chunk_text in file_diffs:
         norm_path = _normalize_rel_path(file_path) or file_path
@@ -226,7 +377,6 @@ def partition_diff_shards(
         group_size = sum(item[2] for item in entries)
 
         if group_size <= effective_max_bytes:
-            # Prefer placing the entire module into an existing bucket that still has room
             placed = False
             for idx, cur_size in enumerate(bucket_bytes):
                 if cur_size + group_size <= effective_max_bytes:
@@ -239,12 +389,10 @@ def partition_diff_shards(
                 bucket_bytes.append(group_size)
             continue
 
-        # Module itself exceeds max_shard_bytes: pack individual files in deterministic order
         current_group_bucket_idx: int | None = None
         for entry in entries:
             _, _, entry_size = entry
             if entry_size > effective_max_bytes:
-                # Single oversized file gets its own dedicated shard gracefully
                 buckets.append([entry])
                 bucket_bytes.append(entry_size)
                 current_group_bucket_idx = None
@@ -261,7 +409,6 @@ def partition_diff_shards(
                 bucket_bytes.append(entry_size)
                 current_group_bucket_idx = len(buckets) - 1
 
-    # Enforce max_shards cap by deterministically merging smallest/related buckets
     while len(buckets) > effective_max_shards:
         best_pair: tuple[int, int] | None = None
         best_score: tuple[int, int, int, int] | None = None
@@ -300,9 +447,42 @@ def partition_diff_shards(
 
 
 def _significant_title_tokens(title: str) -> set[str]:
-    all_tokens = {tok.lower() for tok in _TITLE_TOKEN_RE.findall(title)}
-    filtered = all_tokens - _TITLE_STOPWORDS
-    return filtered or all_tokens
+    """Tokenize title with full Unicode & CJK bigram support for fuzzy similarity matching."""
+    tokens: set[str] = set()
+    for word in _TITLE_TOKEN_RE.findall(title):
+        pos = 0
+        for cjk_match in _CJK_SPAN_RE.finditer(word):
+            if cjk_match.start() > pos:
+                non_cjk = word[pos : cjk_match.start()].lower()
+                if non_cjk:
+                    tokens.add(non_cjk)
+            span = cjk_match.group(0)
+            if len(span) == 1:
+                tokens.add(span)
+            else:
+                for i in range(len(span) - 1):
+                    tokens.add(span[i : i + 2])
+            pos = cjk_match.end()
+        if pos < len(word):
+            tail = word[pos:].lower()
+            if tail:
+                tokens.add(tail)
+
+    filtered = tokens - _TITLE_STOPWORDS
+    return filtered or tokens
+
+
+def _title_overlap_metrics(title_a: str, title_b: str) -> tuple[int, float, float]:
+    tokens_a = _significant_title_tokens(title_a)
+    tokens_b = _significant_title_tokens(title_b)
+    if not tokens_a or not tokens_b:
+        return 0, 0.0, 0.0
+    shared = len(tokens_a & tokens_b)
+    if shared == 0:
+        return 0, 0.0, 0.0
+    overlap_coeff = shared / min(len(tokens_a), len(tokens_b))
+    jaccard = shared / len(tokens_a | tokens_b)
+    return shared, overlap_coeff, jaccard
 
 
 def _findings_are_duplicates(a: ReviewFinding, b: ReviewFinding) -> bool:
@@ -310,60 +490,59 @@ def _findings_are_duplicates(a: ReviewFinding, b: ReviewFinding) -> bool:
     path_b = (_normalize_rel_path(b.file_path) or "").lower()
     if path_a != path_b:
         return False
-    if a.category.strip().lower() != b.category.strip().lower():
-        return False
 
-    if normalize_finding_fingerprint(a) == normalize_finding_fingerprint(b):
+    same_category = a.category.strip().lower() == b.category.strip().lower()
+    if same_category and normalize_finding_fingerprint(a) == normalize_finding_fingerprint(b):
         return True
 
-    tokens_a = _significant_title_tokens(a.title)
-    tokens_b = _significant_title_tokens(b.title)
-    if not tokens_a or not tokens_b:
-        return False
-
-    shared = len(tokens_a & tokens_b)
+    shared, overlap_coeff, jaccard = _title_overlap_metrics(a.title, b.title)
     if shared == 0:
         return False
-    overlap_coeff = shared / min(len(tokens_a), len(tokens_b))
-    jaccard = shared / len(tokens_a | tokens_b)
 
+    if same_category:
+        if a.line is not None and b.line is not None:
+            if abs(a.line - b.line) <= 5 and (overlap_coeff >= 0.5 or jaccard >= 0.4):
+                return True
+            return abs(a.line - b.line) <= 20 and jaccard >= 0.6
+        return jaccard >= 0.6
+
+    # Cross-category deduplication when the same file & defect get different labels across shards
     if a.line is not None and b.line is not None:
-        if abs(a.line - b.line) <= 5 and (overlap_coeff >= 0.5 or jaccard >= 0.4):
+        if a.line == b.line and (overlap_coeff >= 0.6 or jaccard >= 0.5):
             return True
-        return abs(a.line - b.line) <= 20 and jaccard >= 0.6
+        return abs(a.line - b.line) <= 20 and jaccard >= 0.9
+    return jaccard >= 0.9
 
-    return jaccard >= 0.6
+
+def _finding_quality_key(finding: ReviewFinding) -> tuple[int, int, int, int, int]:
+    trace_len = len(finding.evidence_trace.strip())
+    detail_len = len(finding.detail.strip())
+    return (
+        _SEVERITY_RANK[finding.severity],
+        1 if trace_len > 0 else 0,
+        1 if finding.line is not None else 0,
+        trace_len,
+        detail_len,
+    )
 
 
 def _merge_two_findings(existing: ReviewFinding, incoming: ReviewFinding) -> ReviewFinding:
-    incoming_stronger = _SEVERITY_RANK[incoming.severity] > _SEVERITY_RANK[existing.severity]
-    severity = incoming.severity if incoming_stronger else existing.severity
-    title = incoming.title if incoming_stronger else existing.title
-    evidence_trace = (
-        incoming.evidence_trace.strip()
-        if len(incoming.evidence_trace.strip()) > len(existing.evidence_trace.strip())
-        else existing.evidence_trace.strip()
-    )
-    detail = (
-        incoming.detail.strip()
-        if len(incoming.detail.strip()) > len(existing.detail.strip())
-        else existing.detail.strip()
-    )
-    line = (
-        incoming.line
-        if (incoming_stronger and incoming.line is not None) or existing.line is None
-        else existing.line
-    )
-    spec_clause = existing.spec_clause
-    if incoming.spec_clause and (
-        spec_clause is None or len(incoming.spec_clause) > len(spec_clause)
-    ):
-        spec_clause = incoming.spec_clause
-    origin_finding_id = existing.origin_finding_id or incoming.origin_finding_id
-    return existing.model_copy(
+    """Merge duplicate findings keeping title, detail, evidence_trace, and line paired."""
+    if _finding_quality_key(incoming) > _finding_quality_key(existing):
+        winner, loser = incoming, existing
+    else:
+        winner, loser = existing, incoming
+
+    evidence_trace = winner.evidence_trace.strip() or loser.evidence_trace.strip()
+    detail = winner.detail.strip() or loser.detail.strip()
+    line = winner.line if winner.line is not None else loser.line
+    spec_clause = winner.spec_clause
+    if loser.spec_clause and (spec_clause is None or len(loser.spec_clause) > len(spec_clause)):
+        spec_clause = loser.spec_clause
+    origin_finding_id = winner.origin_finding_id or loser.origin_finding_id
+
+    return winner.model_copy(
         update={
-            "severity": severity,
-            "title": title,
             "detail": detail,
             "evidence_trace": evidence_trace,
             "line": line,
@@ -382,14 +561,16 @@ def merge_and_dedupe_shard_findings(
     """Merge and deduplicate findings across parallel shard reviews deterministically."""
     merged: list[ReviewFinding] = []
     for result in shard_results:
+        # Match each previous shard finding at most once in this shard.
+        available = dict(enumerate(merged))
         for finding in result.findings:
             matched_idx: int | None = None
-            for idx, existing in enumerate(merged):
+            for idx, existing in available.items():
                 if _findings_are_duplicates(existing, finding):
                     matched_idx = idx
                     break
             if matched_idx is not None:
-                merged[matched_idx] = _merge_two_findings(merged[matched_idx], finding)
+                merged[matched_idx] = _merge_two_findings(available.pop(matched_idx), finding)
             else:
                 merged.append(finding)
 
@@ -447,15 +628,7 @@ def apply_skeptic_verdicts(
     findings: list[ReviewFinding],
     verdicts: list[FindingVerificationVerdict],
 ) -> list[ReviewFinding]:
-    """Deterministically apply Skeptic Verifier verdicts with fail-safe preservation.
-
-    - Matching `confirmed=False` refutes the finding (`REFUTED_BY_VERIFIER`), downgrading
-      blocking findings to `MINOR` with `original_severity` preserved.
-    - Matching `confirmed=True` with strictly lower `adjusted_severity` applies the
-      downgrade with `original_severity` preserved; upward escalation is never allowed.
-    - Findings absent from `verdicts` are preserved unchanged (fail-safe).
-    - Unknown verdict `finding_id`s are ignored (never fabricate findings).
-    """
+    """Deterministically apply Skeptic Verifier verdicts with fail-safe preservation."""
     verdict_by_id: dict[str, FindingVerificationVerdict] = {}
     for entry in verdicts:
         verdict_by_id.setdefault(entry.finding_id, entry)
@@ -513,233 +686,6 @@ def apply_skeptic_verdicts(
     return processed
 
 
-def select_poc_eligible_findings(
-    findings: list[ReviewFinding],
-    policy: ReviewPolicyConfig,
-) -> list[ReviewFinding]:
-    """Select up to `poc_max_findings_per_round` blocking findings eligible for PoC verification."""
-    if policy.poc_gate_mode == PocGateMode.OFF:
-        return []
-
-    allowed_categories = {cat.strip().lower() for cat in policy.poc_categories if cat.strip()}
-    candidates: list[ReviewFinding] = []
-    for finding in findings:
-        if not finding.severity.blocks_merge:
-            continue
-        if allowed_categories and finding.category.strip().lower() not in allowed_categories:
-            continue
-        if policy.poc_gate_mode == PocGateMode.CORE_PATHS:
-            norm_path = _normalize_rel_path(finding.file_path)
-            if norm_path is None:
-                continue
-            if not any(match_repo_path_rule(norm_path, rule) for rule in policy.poc_path_globs):
-                continue
-        candidates.append(finding)
-
-    # Prefer BLOCKER over MAJOR while preserving original order within each severity tier
-    prioritized = sorted(candidates, key=lambda item: -_SEVERITY_RANK[item.severity])
-    return prioritized[: policy.poc_max_findings_per_round]
-
-
-def classify_poc_execution(
-    result: CommandExecutionResult,
-) -> Literal["confirmed", "refuted", "inconclusive"]:
-    """Deterministically classify a PoC test execution outcome."""
-    if result.exit_code == 0:
-        return "refuted"
-    if result.exit_code != 1:
-        return "inconclusive"
-    combined = result.combined_output.strip()
-    if not combined:
-        return "inconclusive"
-    if _POC_INCONCLUSIVE_MARKER_RE.search(combined):
-        return "inconclusive"
-    return "confirmed"
-
-
-def resolve_poc_test_command(
-    proposal: PocProposal,
-    policy: ReviewPolicyConfig,
-    *,
-    state_dir: Path | None = None,
-) -> str | None:
-    """Resolve the deterministic sandbox command for executing a proposed PoC test."""
-    if not proposal.rel_test_path:
-        return None
-    quoted_path = shlex.quote(proposal.rel_test_path.strip())
-    if policy.poc_test_cmd_template:
-        tpl = policy.poc_test_cmd_template.strip()
-        if "{test_path}" in tpl:
-            return tpl.replace("{test_path}", quoted_path)
-        return f"{tpl} {quoted_path}"
-
-    if proposal.rel_test_path.strip().lower().endswith(".py"):
-        if state_dir is not None and (state_dir / "venv" / "bin" / "pytest").is_file():
-            return f'"$FORGECRUISE_STATE_DIR/venv/bin/pytest" -q {quoted_path}'
-        return f"pytest -q {quoted_path}"
-
-    if proposal.test_cmd:
-        cleaned = proposal.test_cmd.strip()
-        if cleaned and not _UNSAFE_POC_CMD_RE.search(cleaned):
-            return cleaned
-    return None
-
-
-def _build_poc_test_excerpt(
-    proposal: PocProposal,
-    exec_result: CommandExecutionResult,
-    *,
-    max_chars: int = MAX_POC_EXCERPT_CHARS,
-) -> str:
-    """Format a bounded PoC test + failure output excerpt for persistence and Auto-Fix prompts."""
-    code_budget = max(400, max_chars // 2)
-    output_budget = max(400, max_chars - code_budget - 200)
-
-    raw_code = proposal.test_code.strip()
-    if len(raw_code) > code_budget:
-        raw_code = f"{raw_code[:code_budget]}\n# ... [truncated]"
-
-    raw_output = exec_result.combined_output.strip()
-    if len(raw_output) > output_budget:
-        raw_output = f"{raw_output[:output_budget]}\n... [truncated]"
-
-    parts = [
-        f"Test path: `{proposal.rel_test_path or '(unnamed)'}`",
-        f"Command: `{exec_result.command}` (exit={exec_result.exit_code})",
-    ]
-    if raw_code:
-        parts.extend(["```python", raw_code, "```"])
-    if raw_output:
-        parts.extend(["Failure output:", "```text", raw_output, "```"])
-    rendered = "\n".join(parts)
-    if len(rendered) <= max_chars:
-        return rendered
-    return f"{rendered[: max_chars - 18]}\n... [truncated]"
-
-
-def apply_poc_outcome(
-    finding: ReviewFinding,
-    *,
-    proposal: PocProposal | None,
-    exec_result: CommandExecutionResult | None,
-    inconclusive_policy: PocInconclusivePolicy,
-) -> ReviewFinding:
-    """Deterministically apply a PoC verification outcome to one `ReviewFinding`."""
-    if proposal is None:
-        reason = "PoC generator did not return a proposal for this finding."
-        if inconclusive_policy == PocInconclusivePolicy.DOWNGRADE and finding.severity.blocks_merge:
-            return finding.model_copy(
-                update={
-                    "severity": FindingSeverity.MINOR,
-                    "original_severity": finding.original_severity or finding.severity,
-                    "disposition": FindingDisposition.REFUTED_BY_POC,
-                    "disposition_reason": (
-                        f"{reason} Downgraded per poc_inconclusive_policy=downgrade."
-                    ),
-                    "poc_status": "inconclusive",
-                }
-            )
-        return finding.model_copy(
-            update={
-                "disposition_reason": (
-                    f"{reason} Kept blocking per poc_inconclusive_policy=keep_blocking."
-                ),
-                "poc_status": "inconclusive",
-            }
-        )
-
-    if not proposal.repro_possible:
-        rationale = (
-            proposal.rationale.strip() or "Declared non-reproducible by independent PoC generator."
-        )
-        updates: dict[str, object] = {
-            "disposition": FindingDisposition.REFUTED_BY_POC,
-            "disposition_reason": rationale,
-            "poc_status": "refuted",
-        }
-        if finding.severity.blocks_merge:
-            updates["severity"] = FindingSeverity.MINOR
-            updates["original_severity"] = finding.original_severity or finding.severity
-        return finding.model_copy(update=updates)
-
-    if exec_result is None:
-        reason = "PoC test could not be executed in ephemeral sandbox."
-        if inconclusive_policy == PocInconclusivePolicy.DOWNGRADE and finding.severity.blocks_merge:
-            return finding.model_copy(
-                update={
-                    "severity": FindingSeverity.MINOR,
-                    "original_severity": finding.original_severity or finding.severity,
-                    "disposition": FindingDisposition.REFUTED_BY_POC,
-                    "disposition_reason": (
-                        f"{reason} Downgraded per poc_inconclusive_policy=downgrade."
-                    ),
-                    "poc_status": "inconclusive",
-                }
-            )
-        return finding.model_copy(
-            update={
-                "disposition_reason": (
-                    f"{reason} Kept blocking per poc_inconclusive_policy=keep_blocking."
-                ),
-                "poc_status": "inconclusive",
-            }
-        )
-
-    classification = classify_poc_execution(exec_result)
-    if classification == "refuted":
-        updates = {
-            "disposition": FindingDisposition.REFUTED_BY_POC,
-            "disposition_reason": (
-                f"PoC reproducer test passed on unfixed code (exit 0) for "
-                f"'{proposal.rel_test_path or 'poc'}'; finding refuted."
-            ),
-            "poc_status": "refuted",
-        }
-        if finding.severity.blocks_merge:
-            updates["severity"] = FindingSeverity.MINOR
-            updates["original_severity"] = finding.original_severity or finding.severity
-        return finding.model_copy(update=updates)
-
-    if classification == "confirmed":
-        return finding.model_copy(
-            update={
-                "disposition": FindingDisposition.CONFIRMED_BY_POC,
-                "disposition_reason": (
-                    f"PoC reproducer test failed on unfixed code (exit {exec_result.exit_code}) "
-                    f"for '{proposal.rel_test_path or 'poc'}'; defect confirmed."
-                ),
-                "poc_status": "confirmed",
-                "poc_test_excerpt": _build_poc_test_excerpt(proposal, exec_result),
-            }
-        )
-
-    # classification == "inconclusive"
-    err_detail = exec_result.stderr.strip().splitlines()[0] if exec_result.stderr.strip() else ""
-    base_reason = f"PoC test execution was inconclusive (exit {exec_result.exit_code})" + (
-        f": {err_detail[:180]}" if err_detail else ""
-    )
-    if inconclusive_policy == PocInconclusivePolicy.DOWNGRADE and finding.severity.blocks_merge:
-        return finding.model_copy(
-            update={
-                "severity": FindingSeverity.MINOR,
-                "original_severity": finding.original_severity or finding.severity,
-                "disposition": FindingDisposition.REFUTED_BY_POC,
-                "disposition_reason": (
-                    f"{base_reason}. Downgraded per poc_inconclusive_policy=downgrade."
-                ),
-                "poc_status": "inconclusive",
-            }
-        )
-    return finding.model_copy(
-        update={
-            "disposition_reason": (
-                f"{base_reason}. Kept blocking per poc_inconclusive_policy=keep_blocking."
-            ),
-            "poc_status": "inconclusive",
-        }
-    )
-
-
 def normalize_finding_fingerprint(finding: ReviewFinding) -> str:
     """Build a canonical fingerprint over normalized `(file_path, category, title_tokens)`."""
     norm_path = (_normalize_rel_path(finding.file_path) or "").lower()
@@ -768,15 +714,13 @@ def _has_sufficient_evidence(finding: ReviewFinding) -> bool:
 
 
 def _downgrade_missing_evidence(finding: ReviewFinding) -> ReviewFinding:
+    """Downgrade an in-scope blocking finding lacking evidence without mislabeling out-of-scope."""
     return finding.model_copy(
         update={
             "severity": FindingSeverity.MINOR,
             "original_severity": finding.original_severity or finding.severity,
-            "disposition": FindingDisposition.DOWNGRADED_OUT_OF_SCOPE,
-            "disposition_reason": (
-                "Blocking finding lacks both a non-empty evidence_trace and explicit "
-                "file_path:line citation."
-            ),
+            "disposition": FindingDisposition.ACTIVE,
+            "disposition_reason": _MISSING_EVIDENCE_REASON,
         }
     )
 
@@ -792,6 +736,49 @@ def enforce_evidence_requirement(findings: list[ReviewFinding]) -> list[ReviewFi
     return processed
 
 
+def _paths_consistent(path_a: str | None, path_b: str | None) -> bool:
+    norm_a = (_normalize_rel_path(path_a) or "").lower()
+    norm_b = (_normalize_rel_path(path_b) or "").lower()
+    if not norm_a or not norm_b:
+        return True
+    return norm_a == norm_b
+
+
+def _find_fuzzy_ledger_match(
+    finding: ReviewFinding,
+    blocking_ledger: Sequence[ReviewFinding],
+) -> ReviewFinding | None:
+    """Match a reworded blocking finding to a ledger finding on the same file via token overlap."""
+    norm_path = (_normalize_rel_path(finding.file_path) or "").lower()
+    if not norm_path:
+        return None
+
+    best_item: ReviewFinding | None = None
+    best_score: tuple[float, float, int] | None = None
+    for item in blocking_ledger:
+        item_path = (_normalize_rel_path(item.file_path) or "").lower()
+        if item_path != norm_path:
+            continue
+        shared, overlap_coeff, jaccard = _title_overlap_metrics(finding.title, item.title)
+        if shared == 0:
+            continue
+        line_close = (
+            finding.line is not None
+            and item.line is not None
+            and abs(finding.line - item.line) <= 15
+        )
+        matched = (
+            overlap_coeff >= 0.5 or jaccard >= 0.35 or shared >= 2 or (line_close and shared >= 1)
+        )
+        if not matched:
+            continue
+        score = (overlap_coeff, jaccard, shared)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_item = item
+    return best_item
+
+
 def enforce_frozen_delta_scope(
     findings: list[ReviewFinding],
     *,
@@ -802,8 +789,9 @@ def enforce_frozen_delta_scope(
     """Enforce deterministic frozen-delta scope rules on Round >= 1 review findings.
 
     Keeps a blocking finding (`blocker`/`major`) blocking ONLY when:
-    1. Its `origin_finding_id` matches a ledger finding ID or its normalized fingerprint
-       matches an unresolved ledger finding (attaching `origin_finding_id` when matched); OR
+    1. Its `origin_finding_id` matches a ledger finding ID with consistent `file_path`, OR
+       its normalized fingerprint matches an unresolved ledger finding, OR it matches a ledger
+       finding on the same file via fuzzy token-overlap similarity (attaching `origin_finding_id`);
     2. Its `file_path` is in `delta_changed_files`; OR
     3. Its `file_path` is `None` and the frozen ledger contains an unresolved fileless
        blocking finding.
@@ -812,13 +800,13 @@ def enforce_frozen_delta_scope(
     with `original_severity` preserved and `disposition=FindingDisposition.DOWNGRADED_OUT_OF_SCOPE`.
     """
     blocking_ledger = [item for item in ledger if item.severity.blocks_merge]
-    ledger_ids: set[str] = set()
+    ledger_by_id: dict[str, ReviewFinding] = {}
     ledger_fp_to_id: dict[str, str] = {}
     has_fileless_ledger = False
     for item in blocking_ledger:
-        ledger_ids.add(item.id)
+        ledger_by_id[item.id] = item
         if item.origin_finding_id:
-            ledger_ids.add(item.origin_finding_id)
+            ledger_by_id.setdefault(item.origin_finding_id, item)
         fp = normalize_finding_fingerprint(item)
         ledger_fp_to_id.setdefault(fp, item.id)
         if _normalize_rel_path(item.file_path) is None:
@@ -835,16 +823,34 @@ def enforce_frozen_delta_scope(
             continue
 
         norm_path = _normalize_rel_path(finding.file_path)
-        matched_by_id = bool(finding.origin_finding_id and finding.origin_finding_id in ledger_ids)
-        matched_ledger_id = ledger_fp_to_id.get(normalize_finding_fingerprint(finding))
+        origin_target = (
+            ledger_by_id.get(finding.origin_finding_id) if finding.origin_finding_id else None
+        )
+        matched_by_verified_id = origin_target is not None and _paths_consistent(
+            origin_target.file_path, finding.file_path
+        )
+
+        matched_ledger_id: str | None = None
+        if not matched_by_verified_id:
+            matched_ledger_id = ledger_fp_to_id.get(normalize_finding_fingerprint(finding))
+            if matched_ledger_id is None:
+                fuzzy_hit = _find_fuzzy_ledger_match(finding, blocking_ledger)
+                if fuzzy_hit is not None:
+                    matched_ledger_id = fuzzy_hit.id
+
         in_delta = norm_path is not None and norm_path in delta_files
         fileless_allowed = norm_path is None and has_fileless_ledger
 
         candidate = finding
-        if not matched_by_id and matched_ledger_id is not None:
+        if not matched_by_verified_id and matched_ledger_id is not None:
             candidate = candidate.model_copy(update={"origin_finding_id": matched_ledger_id})
 
-        in_scope = matched_by_id or (matched_ledger_id is not None) or in_delta or fileless_allowed
+        in_scope = (
+            matched_by_verified_id
+            or (matched_ledger_id is not None)
+            or in_delta
+            or fileless_allowed
+        )
         if not in_scope:
             reason = (
                 f"Out-of-scope blocking finding on untouched file '{norm_path}' during "
@@ -876,21 +882,185 @@ def enforce_frozen_delta_scope(
     return processed
 
 
+def _matches_origin_id(earlier: ReviewFinding, later: ReviewFinding) -> bool:
+    later_origin = (later.origin_finding_id or "").strip()
+    if not later_origin:
+        return False
+    if not _paths_consistent(earlier.file_path, later.file_path):
+        return False
+    if later_origin == earlier.id:
+        return True
+    earlier_origin = (earlier.origin_finding_id or "").strip()
+    return bool(earlier_origin and earlier_origin == later_origin)
+
+
+def _compute_delta_similarity(earlier: ReviewFinding, later: ReviewFinding) -> float:
+    path_a = (_normalize_rel_path(earlier.file_path) or "").lower()
+    path_b = (_normalize_rel_path(later.file_path) or "").lower()
+    both_have_path = bool(path_a and path_b)
+    same_path = path_a == path_b
+    if both_have_path and not same_path:
+        return 0.0
+
+    same_category = earlier.category.strip().lower() == later.category.strip().lower()
+    title_a = " ".join(earlier.title.strip().lower().split())
+    title_b = " ".join(later.title.strip().lower().split())
+    if title_a and title_a == title_b:
+        if same_path and same_category:
+            return 0.98
+        if same_path:
+            return 0.90
+        return 0.75 if same_category else 0.0
+
+    shared, overlap_coeff, jaccard = _title_overlap_metrics(earlier.title, later.title)
+    if shared == 0:
+        return 0.0
+
+    if same_path and both_have_path:
+        if same_category:
+            if shared >= 2 or overlap_coeff >= 0.4 or jaccard >= 0.3:
+                return 0.5 + 0.4 * max(overlap_coeff, jaccard)
+            if (
+                earlier.line is not None
+                and later.line is not None
+                and abs(earlier.line - later.line) <= 15
+            ):
+                return 0.55
+            return 0.0
+        # Cross-category fallback requires stronger overlap on the same file
+        if overlap_coeff >= 0.6 or jaccard >= 0.5:
+            return 0.45 + 0.35 * max(overlap_coeff, jaccard)
+        return 0.0
+
+    # Fileless findings require same category and stronger title overlap
+    if same_category and shared >= 2 and jaccard >= 0.5:
+        return 0.45 + 0.3 * jaccard
+    return 0.0
+
+
+def annotate_finding_deltas(
+    findings_by_round: Mapping[int, Sequence[ReviewFinding]],
+) -> dict[int, list[ReviewFinding]]:
+    """Compute authoritative `FindingDelta` and `previous_severity` across review rounds.
+
+    - Filtered findings (`DOWNGRADED_OUT_OF_SCOPE`, `REFUTED_BY_VERIFIER`) remain unannotated
+      (`delta=None`, `previous_severity=None`) and are excluded from cross-round matching.
+    - Pass 1 performs monotonic 1-to-1 matching on verified `origin_finding_id` (most recent
+      earlier round first, deduplicating claimed `prev` IDs).
+    - Pass 2 performs deterministic greedy 1-to-1 fallback matching using Unicode/CJK-safe
+      title tokenization, normalized file paths, and line proximity.
+    - Severity comparison compares each finding ONLY against its immediate matched ancestor
+      (`prev_match.severity`) so 3-round downgrade-then-escalate transitions report accurate
+      per-round deltas (`OPEN` -> `RECURRED` -> `ESCALATED` with exact `previous_severity`).
+    """
+    if not findings_by_round:
+        return {}
+
+    all_rounds = sorted(findings_by_round.keys())
+    active_by_round: dict[int, list[ReviewFinding]] = {}
+    for round_num in all_rounds:
+        active_by_round[round_num] = [
+            item
+            for item in findings_by_round[round_num]
+            if item.disposition not in _FILTERED_DISPOSITIONS
+        ]
+
+    prev_match_by_id: dict[str, ReviewFinding] = {}
+    next_match_by_id: dict[str, ReviewFinding] = {}
+
+    for idx in range(1, len(all_rounds)):
+        curr_round = all_rounds[idx]
+        curr_findings = active_by_round[curr_round]
+        if not curr_findings:
+            continue
+
+        earlier_rounds = list(reversed(all_rounds[:idx]))
+        used_prev_ids: set[str] = set()
+
+        # Pass 1: monotonic 1-to-1 exact origin_finding_id matching (most recent round first)
+        for curr in curr_findings:
+            matched: ReviewFinding | None = None
+            for prev_round in earlier_rounds:
+                for prev in active_by_round[prev_round]:
+                    if prev.id in used_prev_ids or prev.id in next_match_by_id:
+                        continue
+                    if _matches_origin_id(prev, curr):
+                        matched = prev
+                        break
+                if matched is not None:
+                    break
+            if matched is not None:
+                prev_match_by_id[curr.id] = matched
+                used_prev_ids.add(matched.id)
+                next_match_by_id.setdefault(matched.id, curr)
+
+        # Pass 2: deterministic 1-to-1 Unicode-safe similarity fallback
+        candidates: list[tuple[float, int, int, int, ReviewFinding, ReviewFinding]] = []
+        for curr_idx, curr in enumerate(curr_findings):
+            if curr.id in prev_match_by_id:
+                continue
+            for r_dist, prev_round in enumerate(earlier_rounds):
+                for prev_idx, prev in enumerate(active_by_round[prev_round]):
+                    if prev.id in used_prev_ids or prev.id in next_match_by_id:
+                        continue
+                    score = _compute_delta_similarity(prev, curr)
+                    if score > 0.0:
+                        candidates.append((-score, r_dist, prev_idx, curr_idx, prev, curr))
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        for _neg_score, _r_dist, _prev_idx, _curr_idx, prev, curr in candidates:
+            if (
+                curr.id in prev_match_by_id
+                or prev.id in used_prev_ids
+                or prev.id in next_match_by_id
+            ):
+                continue
+            prev_match_by_id[curr.id] = prev
+            used_prev_ids.add(prev.id)
+            next_match_by_id.setdefault(prev.id, curr)
+
+    annotated: dict[int, list[ReviewFinding]] = {}
+    for round_num in all_rounds:
+        has_subsequent_round = any(r > round_num for r in all_rounds)
+        round_out: list[ReviewFinding] = []
+        for finding in findings_by_round[round_num]:
+            if finding.disposition in _FILTERED_DISPOSITIONS:
+                round_out.append(
+                    finding.model_copy(update={"delta": None, "previous_severity": None})
+                )
+                continue
+
+            prev_match = prev_match_by_id.get(finding.id)
+            next_match = next_match_by_id.get(finding.id)
+            prev_severity = prev_match.severity if prev_match is not None else None
+
+            if has_subsequent_round and next_match is None:
+                delta = FindingDelta.FIXED
+            elif prev_match is not None:
+                if _SEVERITY_RANK[finding.severity] > _SEVERITY_RANK[prev_match.severity]:
+                    delta = FindingDelta.ESCALATED
+                else:
+                    delta = FindingDelta.RECURRED
+            elif round_num > all_rounds[0]:
+                delta = FindingDelta.NEW
+            else:
+                delta = FindingDelta.OPEN
+
+            round_out.append(
+                finding.model_copy(update={"delta": delta, "previous_severity": prev_severity})
+            )
+        annotated[round_num] = round_out
+
+    return annotated
+
+
 def evaluate_convergence_progress(
     round_blocking_counts: list[int],
     round_fingerprints: list[set[str]],
     *,
     max_stagnant_rounds: int = 1,
 ) -> tuple[bool, str]:
-    """Evaluate monotonic convergence and oscillation across review rounds.
-
-    Returns `(is_converging, diagnostic_reason)`:
-    - `(True, "")` when convergence is healthy or complete.
-    - `(False, reason)` when blocking counts fail to decrease for `max_stagnant_rounds`
-      consecutive autofix rounds, or when ping-pong oscillation occurs (an identical
-      non-empty blocking fingerprint set repeats, or a previously resolved finding
-      absent in round `r - 1` reappears in round `r`).
-    """
+    """Evaluate monotonic convergence and oscillation across review rounds."""
     if len(round_blocking_counts) < 2:
         return True, ""
     if round_blocking_counts[-1] == 0:
@@ -961,16 +1131,41 @@ class ReviewOrchestrator:
         self.sandbox = sandbox
         self.runner = runner
         self.skeptic_verifier_runner = skeptic_verifier_runner
-        self.policy = policy or ReviewPolicyConfig()
+        # Default Skeptic Verifier to `off` (opt-in) when no explicit ReviewPolicyConfig is given
+        self.policy = policy or ReviewPolicyConfig(skeptic_verifier_mode="off")
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
-    def _invoke_review(self, runner: AgentRunner, request: ReviewRequest) -> ReviewResult:
+    def _invoke_review(
+        self,
+        runner: AgentRunner,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
         """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        sub_stop = resolve_subprocess_stop_event(stop_event)
+        accepts_stop = False
+        if sub_stop is not None:
+            try:
+                sig = inspect.signature(runner.run_review)
+                accepts_stop = "stop_event" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_stop = False
+
+        def _call() -> ReviewResult:
+            if sub_stop is not None and sub_stop.is_set():
+                raise RuntimeError("Independent review cancelled")
+            if accepts_stop:
+                return runner.run_review(request, stop_event=sub_stop)
+            return runner.run_review(request)
+
         if self.agent_call_semaphore is None:
-            return runner.run_review(request)
+            return _call()
         with self.agent_call_semaphore:
-            return runner.run_review(request)
+            return _call()
 
     def _select_skeptic_candidates(
         self,
@@ -1005,6 +1200,7 @@ class ReviewOrchestrator:
         prev_head_sha: str | None = None,
         prior_findings: list[ReviewFinding] | None = None,
         policy: ReviewPolicyConfig | None = None,
+        stop_event: threading.Event | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
         active_policy = policy or self.policy
@@ -1062,15 +1258,31 @@ class ReviewOrchestrator:
                         shard_index=shard.index,
                         shard_total=shard.total,
                         timeout_sec=effective_review_timeout,
+                        model=spec.review_model,
+                        effort=spec.review_effort,
                     )
                     for shard in shards
                 ]
                 max_workers = max(1, min(len(shard_requests), active_policy.max_parallel_shards))
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    cancel = threading.Event()
+                    shared_stop = combine_stop_events(
+                        cancel, resolve_subprocess_stop_event(stop_event)
+                    )
                     futures = [
-                        executor.submit(self._invoke_review, self.runner, req)
+                        executor.submit(
+                            self._invoke_review, self.runner, req, stop_event=shared_stop
+                        )
                         for req in shard_requests
                     ]
+                    try:
+                        for completed in as_completed(futures):
+                            completed.result()
+                    except BaseException:
+                        cancel.set()
+                        for sibling in futures:
+                            sibling.cancel()
+                        raise
                     shard_results = [fut.result() for fut in futures]
                 raw_result = merge_and_dedupe_shard_findings(
                     shard_results, run_id=run_id, round_num=round_num
@@ -1091,8 +1303,10 @@ class ReviewOrchestrator:
                     delta_changed_files=delta_changed_files,
                     prior_findings=ledger if use_delta else [],
                     timeout_sec=effective_review_timeout,
+                    model=spec.review_model,
+                    effort=spec.review_effort,
                 )
-                raw_result = self._invoke_review(self.runner, request)
+                raw_result = self._invoke_review(self.runner, request, stop_event=stop_event)
         except Exception as exc:
             review_exc = exc
 
@@ -1131,6 +1345,22 @@ class ReviewOrchestrator:
             verifier_runner=verifier_runner,
         )
         if skeptic_candidates:
+            # Supply exact full-PR diff slice for each candidate finding's file(s)
+            skeptic_diff, skeptic_files = extract_diff_slice_for_findings(
+                diff_text,
+                skeptic_candidates,
+                fallback_changed_files=changed_files,
+            )
+            skeptic_model = (
+                active_policy.skeptic_verifier_model
+                if active_policy.skeptic_verifier_model is not None
+                else (None if self.skeptic_verifier_runner is not None else spec.review_model)
+            )
+            skeptic_effort = (
+                active_policy.skeptic_verifier_effort
+                if active_policy.skeptic_verifier_effort is not None
+                else (None if self.skeptic_verifier_runner is not None else spec.review_effort)
+            )
             skeptic_request = ReviewRequest(
                 run_id=run_id,
                 spec=spec,
@@ -1138,20 +1368,24 @@ class ReviewOrchestrator:
                 base_sha=base_sha,
                 head_sha=head_sha,
                 round_num=round_num,
-                diff_text=diff_text,
-                changed_files=list(changed_files),
+                diff_text=skeptic_diff,
+                changed_files=skeptic_files,
                 review_mode=ReviewMode.SKEPTIC_VERIFY,
                 prev_head_sha=prev_head_sha if use_delta else None,
-                delta_diff_text=delta_diff_text,
-                delta_changed_files=delta_changed_files,
+                delta_diff_text="",
+                delta_changed_files=[],
                 prior_findings=skeptic_candidates,
                 timeout_sec=effective_review_timeout,
+                model=skeptic_model,
+                effort=skeptic_effort,
             )
             skeptic_before = self.sandbox.snapshot_worktree_state(worktree_path)
             skeptic_exc: Exception | None = None
             skeptic_result: ReviewResult | None = None
             try:
-                skeptic_result = self._invoke_review(verifier_runner, skeptic_request)
+                skeptic_result = self._invoke_review(
+                    verifier_runner, skeptic_request, stop_event=stop_event
+                )
             except Exception as exc:
                 skeptic_exc = exc
 
@@ -1162,6 +1396,9 @@ class ReviewOrchestrator:
                     f"(snapshot {skeptic_before[:12]} -> {skeptic_after[:12]})."
                 ) from skeptic_exc
 
+            immediate = resolve_subprocess_stop_event(stop_event)
+            if immediate is not None and immediate.is_set():
+                raise RuntimeError("Skeptic review cancelled") from skeptic_exc
             if skeptic_exc is not None:
                 log_parts.append(
                     f"[Skeptic Verifier] Fail-safe fallback preserved original findings after "
@@ -1175,175 +1412,54 @@ class ReviewOrchestrator:
                 if skeptic_body:
                     log_parts.append(f"[Skeptic Verifier] {skeptic_body}")
 
-        poc_proposals: list[PocProposal] = []
-        if active_policy.poc_gate_mode != PocGateMode.OFF:
-            poc_eligible = select_poc_eligible_findings(final_findings, active_policy)
-            eligible_ids = {item.id for item in poc_eligible}
-            if not poc_eligible:
-                final_findings = [
-                    item.model_copy(update={"poc_status": "skipped"})
-                    if item.severity.blocks_merge
-                    else item
-                    for item in final_findings
-                ]
-            else:
-                poc_request = ReviewRequest(
-                    run_id=run_id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    round_num=round_num,
-                    diff_text=diff_text,
-                    changed_files=list(changed_files),
-                    review_mode=ReviewMode.POC_GENERATION,
-                    prev_head_sha=prev_head_sha if use_delta else None,
-                    delta_diff_text=delta_diff_text,
-                    delta_changed_files=delta_changed_files,
-                    prior_findings=poc_eligible,
-                    timeout_sec=effective_review_timeout,
-                )
-                poc_before = self.sandbox.snapshot_worktree_state(worktree_path)
-                poc_exc: Exception | None = None
-                poc_result: ReviewResult | None = None
-                try:
-                    poc_result = self._invoke_review(self.runner, poc_request)
-                except Exception as exc:
-                    poc_exc = exc
-
-                poc_after = self.sandbox.snapshot_worktree_state(worktree_path)
-                if poc_after != poc_before:
-                    raise ReadOnlyReviewViolationError(
-                        f"PoC generator mutated read-only worktree during round {round_num} "
-                        f"(snapshot {poc_before[:12]} -> {poc_after[:12]})."
-                    ) from poc_exc
-
-                if poc_exc is not None:
-                    log_parts.append(
-                        f"[PoC Verification] Fail-safe fallback preserved original findings after "
-                        f"error: {poc_exc}"
-                    )
-                elif poc_result is not None:
-                    total_duration_ms += poc_result.duration_ms
-                    poc_proposals = list(poc_result.poc_proposals)
-                    proposal_by_id: dict[str, PocProposal] = {}
-                    for prop in poc_proposals:
-                        proposal_by_id.setdefault(prop.finding_id, prop)
-
-                    sandbox_state_dir = getattr(self.sandbox, "state_dir", None)
-                    resolved_state_dir = (
-                        sandbox_state_dir if isinstance(sandbox_state_dir, Path) else None
-                    )
-                    updated_findings: list[ReviewFinding] = []
-                    for finding in final_findings:
-                        if finding.id not in eligible_ids:
-                            if finding.severity.blocks_merge:
-                                updated_findings.append(
-                                    finding.model_copy(update={"poc_status": "skipped"})
-                                )
-                            else:
-                                updated_findings.append(finding)
-                            continue
-
-                        proposal = proposal_by_id.get(finding.id)
-                        if proposal is None or not proposal.repro_possible:
-                            updated_findings.append(
-                                apply_poc_outcome(
-                                    finding,
-                                    proposal=proposal,
-                                    exec_result=None,
-                                    inconclusive_policy=active_policy.poc_inconclusive_policy,
-                                )
-                            )
-                            continue
-
-                        cmd = resolve_poc_test_command(
-                            proposal,
-                            active_policy,
-                            state_dir=resolved_state_dir,
-                        )
-                        exec_result: CommandExecutionResult | None = None
-                        if proposal.rel_test_path and proposal.test_code.strip() and cmd:
-                            try:
-                                exec_result = self.sandbox.run_ephemeral_poc_test(
-                                    worktree_path,
-                                    head_sha,
-                                    rel_test_path=proposal.rel_test_path,
-                                    test_content=proposal.test_code,
-                                    test_cmd=cmd,
-                                    timeout_sec=active_policy.poc_timeout_sec,
-                                )
-                            except WorkspaceError as exc:
-                                exec_result = CommandExecutionResult(
-                                    command=cmd,
-                                    exit_code=2,
-                                    stdout="",
-                                    stderr=f"PoC sandbox rejected test: {exc}",
-                                    duration_ms=0,
-                                )
-                            total_duration_ms += exec_result.duration_ms
-
-                        updated_findings.append(
-                            apply_poc_outcome(
-                                finding,
-                                proposal=proposal,
-                                exec_result=exec_result,
-                                inconclusive_policy=active_policy.poc_inconclusive_policy,
-                            )
-                        )
-                    final_findings = updated_findings
-                    poc_confirmed = sum(
-                        1 for item in final_findings if item.poc_status == "confirmed"
-                    )
-                    poc_refuted = sum(1 for item in final_findings if item.poc_status == "refuted")
-                    poc_inconclusive = sum(
-                        1 for item in final_findings if item.poc_status == "inconclusive"
-                    )
-                    log_parts.append(
-                        f"[PoC Verification] {poc_confirmed} confirmed, {poc_refuted} refuted, "
-                        f"{poc_inconclusive} inconclusive."
-                    )
-
         final_result = raw_result.model_copy(
             update={
                 "findings": final_findings,
                 "verdicts": skeptic_verdicts,
-                "poc_proposals": poc_proposals,
                 "duration_ms": total_duration_ms,
                 "output_log": "\n\n".join(log_parts),
             }
         )
+
         downgraded_oos = sum(
             1
             for item in final_findings
             if item.disposition == FindingDisposition.DOWNGRADED_OUT_OF_SCOPE
+        )
+        downgraded_missing_evidence = sum(
+            1
+            for item in final_findings
+            if item.disposition == FindingDisposition.ACTIVE
+            and item.original_severity is not None
+            and item.disposition_reason == _MISSING_EVIDENCE_REASON
         )
         refuted_count = sum(
             1
             for item in final_findings
             if item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
         )
-        poc_refuted_count = sum(
-            1 for item in final_findings if item.disposition == FindingDisposition.REFUTED_BY_POC
+        downgraded_by_verifier = sum(
+            1
+            for item in final_findings
+            if item.disposition == FindingDisposition.ACTIVE
+            and item.original_severity is not None
+            and item.disposition_reason != _MISSING_EVIDENCE_REASON
+            and _SEVERITY_RANK[item.severity] < _SEVERITY_RANK[item.original_severity]
         )
-        poc_confirmed_count = sum(
-            1 for item in final_findings if item.disposition == FindingDisposition.CONFIRMED_BY_POC
-        )
-        if (
-            downgraded_oos > 0
-            or refuted_count > 0
-            or poc_refuted_count > 0
-            or poc_confirmed_count > 0
-        ):
-            notes: list[str] = []
-            if downgraded_oos > 0:
-                notes.append(f"{downgraded_oos} out-of-scope finding(s) downgraded")
-            if refuted_count > 0:
-                notes.append(f"{refuted_count} finding(s) refuted by Skeptic Verifier")
-            if poc_refuted_count > 0:
-                notes.append(f"{poc_refuted_count} finding(s) refuted by PoC gate")
-            if poc_confirmed_count > 0:
-                notes.append(f"{poc_confirmed_count} finding(s) confirmed by PoC gate")
+
+        notes: list[str] = []
+        if downgraded_oos > 0:
+            notes.append(f"{downgraded_oos} out-of-scope finding(s) downgraded")
+        if downgraded_missing_evidence > 0:
+            notes.append(
+                f"{downgraded_missing_evidence} finding(s) downgraded for missing evidence"
+            )
+        if refuted_count > 0:
+            notes.append(f"{refuted_count} finding(s) refuted by Skeptic Verifier")
+        if downgraded_by_verifier > 0:
+            notes.append(f"{downgraded_by_verifier} finding(s) downgraded by Skeptic Verifier")
+
+        if notes:
             note_text = "; ".join(notes)
             if final_result.passed and not raw_result.passed:
                 label = "Delta verification" if use_delta else "Independent review"

@@ -72,7 +72,7 @@ forgecruise serve --host 0.0.0.0 --port 8787
 | **共享主机模式（Shared-Host）** | 一台团队服务器统一托管 GitHub、GitLab 与 Bitbucket（Cloud / Server）多仓库，配合只读团队控制台与反向代理/内网 SSO。 | `forgecruise run daemon --all-projects` + `forgecruise serve` |
 | **混合分阶段模式（Hybrid Split-Stage）** | 工程师本机运行轻量 **Dispatch 内循环**（`--role dispatch --owner me`）完成编码、路径守卫与快速验证，通过无平台锁定的孤儿分支 `fc/state` 交接；共享主机运行 **Converge 外循环**（`--role converge --all-projects`）执行独立审查、完整 CI 校验与合入。 | 本机：`forgecruise run daemon --all-projects --role dispatch --owner me`<br>服务器：`forgecruise run daemon --all-projects --role converge` |
 
-> **跨平台 `fc/state` 交接与远端失败可见性**：开启 `handoff_mode: git_state` 后，本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台的 `Needs You` 横幅与 `/api/events` SSE 会直接展示该失败与恢复命令。
+> **跨平台 `fc/state` 交接与远端归档安全**：开启 `handoff_mode: git_state` 后，每次 `fc/state` 认领与写入均受 OS 级 `fcntl.flock` + Git CAS 保护；远端控制面归档在独立临时 detached worktree 中完成推送并无条件销毁（零 `git pull --autostash`，不触碰工程师本地工作区）。本机 Dispatch 即使在未创建 PR 前熔断失败，也会将 `executor_host`、`gate`、`reason` 与 `error_excerpt` 写入 `fc/state`，共享只读 Web 控制台（SQLite `mode=ro`）与单轮询器异步 `/api/events` SSE 会直接展示该失败与恢复命令。
 
 ### 集成分支与 Promotion Spec（多 Spec 协同交付）
 
@@ -81,27 +81,21 @@ forgecruise serve --host 0.0.0.0 --port 8787
 2. 使用 `forgecruise spec promote feat/multi-mode-collab --into main --merge-strategy merge` 生成 **Promotion Spec**（`promote_from: feat/multi-mode-collab`）；
 3. 默认 `wait_for_branch_specs: true` 会等待该集成分支下所有未关闭子 Spec 合入，按 `base_sync_strategy`（`trial_merge` / `merge_base` / `none`）验证目标分支漂移，并执行零经验注入的整体集成审查（`integration_review: true`）后统一合入 `main`。
 
-### 长任务超时与进展感知续跑（Progress-Aware Continuation）
+### 统一跨执行器 `(model, effort)` 阶段配置与超时续跑
 
-- 编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在 `workspace.yaml`、`config.yaml`、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；
-- 当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
+- **统一阶段模型与推理强度**：支持在 `workspace.yaml`、`config.yaml`、`local.yaml` 或环境变量中配置 `coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort` 以及 `review_policy.skeptic_verifier_model`/`review_policy.skeptic_verifier_effort`（推理强度取值 `none | low | medium | high | xhigh | max`），也支持在单份 `spec.md` frontmatter 中用 `coding_model`、`coding_effort`、`review_model`、`review_effort` 按需覆盖，控制面会将其统一映射至 `agy`、`codex` 与 `orca`。
+- **长任务超时与进展感知续跑**：编码阶段默认 `coding_timeout_sec: 1800`（30 分钟），独立审查默认 `review_timeout_sec: 900`（15 分钟），支持在配置、单份 `spec.md` frontmatter 或环境变量（`FORGECRUISE_CODING_TIMEOUT_SEC`、`FORGECRUISE_REVIEW_TIMEOUT_SEC`、`FORGECRUISE_MAX_CODING_CONTINUATIONS`）中覆盖；当编码超时且工作区 `git diff` 确实产生新进展时，控制面会在 `max_coding_continuations`（默认 `2` 次）上限内自动续跑并附带已改动文件上下文；若零进展则快速失败进入有界修复或熔断。
 
-### 三层收敛审查体系（Convergent Review & “无复现，不阻塞”）
+### 两层收敛审查体系（Convergent Review）
 
-ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供三层递进式收敛审查防线，杜绝审查发散与幻觉误报：
+ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（`snapshot_worktree_state`）的前提下，通过 `review_policy` 提供两层递进式收敛审查防线，杜绝审查发散与幻觉误报（已彻底移除宿主机非沙箱 PoC 执行门控，避免审查期在宿主机运行不可信代码）：
 
 1. **第一层：冻结增量范围与单调收敛守卫**
    - `scope_policy: frozen_delta`：从第 1 轮自动修复复审起，仅允许阻塞性结论针对 Round 0 冻结的 Issue Ledger 未解决项（`origin_finding_id` 或规范指纹匹配）或本轮新增改动文件 `delta_changed_files`，对未触碰文件的越界阻塞项确定性降级为 `minor`（`disposition: downgraded_out_of_scope`）；
-   - `enforce_monotonic_convergence: true`：若阻塞发现数连续 `max_stagnant_rounds` 轮未下降或出现“修好又复现”的乒乓震荡，控制面提前熔断至 `circuit_breaker_tripped`，避免无效消耗。
+   - `enforce_monotonic_convergence: true`：若阻塞发现数连续 `max_stagnant_rounds` 轮未下降或出现“修好又复现”的乒乓震荡，控制面提前熔断至 `circuit_breaker_tripped`，避免无效消耗；后端同步计算权威 `ReviewFinding.delta`（`new`/`open`/`recurred`/`fixed`/`escalated`）与 `previous_severity` 供前端直接渲染。
 2. **第二层：Round 0 大 Diff 分片审查与独立质疑验证器（Skeptic Verifier）**
    - `shard_large_diffs: true`：当 Round 0 变更超过 `shard_diff_threshold_bytes`（默认 48 KiB）时，按模块亲和性确定性切分为至多 `max_review_shards` 个分片并行审查（并发上限 `max_parallel_shards`），并自动去重合并；
-   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立 `skeptic_verifier_runner`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现。
-3. **第三层：临时沙箱 PoC 复现验证门控（“无复现，不阻塞”）**
-   - 配置 `poc_gate_mode: core_paths | blocking_only`（默认 `off`）后，针对匹配 `poc_categories`（默认 `correctness`/`boundary`/`security`）与路径规则 `poc_path_globs` 的至多 `poc_max_findings_per_round` 条阻塞发现，触发零经验的 `ReviewMode.POC_GENERATION` 生成最小复现测试；
-   - 测试严格在独立分离临时工作树（`<state_dir>/poc-scratch/<uuid>`，禁用 Git hooks、脱敏环境变量、严防路径穿越/符号链接/`.git` 越界、硬超时 `poc_timeout_sec`、`finally` 无条件销毁）中运行，主功能工作区 100% 保持原样：
-     - **退出码 `0`（未修复代码上测试通过）或生成器声明不可复现**：确定性证伪（`poc_status: refuted`、`disposition: refuted_by_poc`），降级为 `minor` 建议，直接放行合入；
-     - **退出码 `1` 且为真实断言/运行时失败**：确认缺陷（`poc_status: confirmed`、`disposition: confirmed_by_poc`），维持阻塞并将有界 `Confirmed Failing PoC Reproducer` 复现摘录注入下一轮 Auto-Fix 编码提示，让 Coding Agent 直接围绕红灯测试修复；
-     - **退出码 `2`/`3`/`4`/`5`/`124`/`127` 或语法/导入/收集/环境/超时错误**：归类为 `inconclusive`，按 `poc_inconclusive_policy`（默认 `keep_blocking` 保守拦截，或 `downgrade` 严格模式降级）确定性处理。
+   - `skeptic_verifier_mode`（`auto | off | blocking_only | all`，可选配独立无头 `skeptic_verifier_runner` 及统一 `skeptic_verifier_model` / `skeptic_verifier_effort`）：以对抗视角核验每条阻塞发现的代码事实依据，将误报降级为 `minor`（`disposition: refuted_by_verifier`），且严禁反向升级严重度或凭空新增发现。
 
 ### GitLab 与 Bitbucket 托管配置（`host_auth`）
 
@@ -111,10 +105,10 @@ ForgeCruise 在严格保持 **零经验注入** 与 **只读工作区校验**（
 
 ForgeCruise 默认零外部 ADE 依赖；在安装 Orca 等 Agentic Development Environment 的开发机上，可通过两种互补方式接入而不牺牲控制面确定性：
 
-1. **方式 A：混合 Orca 后端（推荐用于本机自动 Dispatch 内循环）**
+1. **方式 A：轻量级混合 Orca 后端（推荐用于本机自动 Dispatch 内循环）**
    在 gitignored 的 `.forgecruise/local.yaml` 中配置 `sandbox: orca`、`runner: orca` 以及独立无头审查后端 `review_runner: antigravity`（或 `codex`）：
-   - `OrcaWorktreeSandbox` 在后台创建受 Orca 追踪的 worktree（不抢占焦点，绝不调用 `orca open`，并在 Linux 端安全解析 `orca-ide` 避免误触 GNOME `/usr/bin/orca`），自动同步卡片状态（`in-progress` / `in-review` / `completed`）、通过 `orca reference add` 挂载 GitHub/GitLab/Bitbucket PR/MR 链接，并在触发 `Needs You` 时点亮 `--unread` 侧边栏提醒；
-   - `OrcaAgentRunner` 让 Coding 与 Auto-Fix 在同一个可见 Orca Chat 会话（`session_ref`）中连续执行，熔断时工程师可即时接管；独立审查则默认保持在 OS 沙箱无头子进程中（零经验注入），也可选择开启隔离的新 Orca 审查会话并受控制面只读 worktree 快照断言保护；
+   - `OrcaWorktreeSandbox` 在后台创建受 Orca 追踪的 worktree（不抢占焦点，绝不调用 `orca open`，并在 Linux 端安全解析 `orca-ide` 避免误触 GNOME `/usr/bin/orca`），并通过非阻塞的 `OrcaWorktreeObserver`（实现 `WorktreeObserver` 协议）同步卡片状态（`in-progress` / `in-review` / `completed`）、通过 `orca reference add` 挂载 GitHub/GitLab/Bitbucket PR/MR 链接，并在触发 `Needs You` 时点亮 `--unread` 侧边栏提醒；
+   - `OrcaAgentRunner` 聚焦 **Coding/Auto-Fix 专用**：让编码与自动修复在同一个可见 Orca Chat 会话（`session_ref`）中连续执行并遵循统一的 `(coding_model, coding_effort)` 配置，熔断时工程师可即时接管；独立审查始终运行在无头 OS 沙箱子进程（`review_runner: antigravity | codex`，零经验注入）中；
    - 运行 `forgecruise doctor` 时会自动检查 Orca CLI 解析结果与 `orca status --json` 运行时健康度。
 2. **方式 B：ADE 无关的原子化 `--json` CLI 原语与零 Token 定时调度**
    任意交互式 ADE 会话（Orca、Cursor、Claude Code、Codex）均可直接调用单阶段确定性治理原语：

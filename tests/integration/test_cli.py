@@ -139,9 +139,11 @@ def test_cli_json_end_to_end_contract(
     assert diag_res.exit_code == 0
     assert "telemetry" in json.loads(diag_res.stdout)
 
-    # 7. Create a second spec, abort it, and check exit code 1 on unknown spec
+    # 7. Create a second spec, mark ready, abort it, and check exit code 1 on unknown spec
     s2_res = cli_runner.invoke(app, ["spec", "new", "fix", "abort-me", *p_args, "--json"])
     s2_id = json.loads(s2_res.stdout)["id"]
+    s2_rdy = cli_runner.invoke(app, ["spec", "ready", s2_id, *p_args, "--json"])
+    assert s2_rdy.exit_code == 0
     abort_res = cli_runner.invoke(app, ["run", "abort", s2_id, *p_args, "--json"])
     assert abort_res.exit_code == 0
     assert json.loads(abort_res.stdout)["status"] == "closed"
@@ -206,11 +208,11 @@ def test_cli_bot_setup_verify_and_doctor_verify_bot(
                 repositories=["example-org/example-repo"],
             )
 
-    monkeypatch.setattr(
-        sys.modules["forgecruise.cli.main"],
-        "GitHubAppTokenProvider",
-        FakeTokenProvider,
-    )
+    import forgecruise.bot_setup as bot_setup_mod
+    import forgecruise.doctor as doctor_mod
+
+    monkeypatch.setattr(bot_setup_mod, "GitHubAppTokenProvider", FakeTokenProvider)
+    monkeypatch.setattr(doctor_mod, "GitHubAppTokenProvider", FakeTokenProvider)
 
     p_args = ["--path", str(repo)]
     pem_text = _dummy_pem_text()
@@ -359,9 +361,9 @@ def test_cli_single_repo_bot_setup_persists_without_leaking_env_overrides(
     assert "PRIVATE KEY" not in raw_yaml
     assert "MIIEFAKECLITESTKEYMATERIAL" not in raw_yaml
 
-    # 3. Calling bot setup without metadata flags keeps config_updated=False
+    # 3. Passing `--dest` persists `private_key_path` even when metadata flags are omitted
     ext_key = tmp_path / "external-single.pem"
-    plain_res = cli_runner.invoke(
+    dest_res = cli_runner.invoke(
         app,
         [
             "bot",
@@ -375,13 +377,28 @@ def test_cli_single_repo_bot_setup_persists_without_leaking_env_overrides(
         ],
         input=pem_text,
     )
+    assert dest_res.exit_code == 0, dest_res.stdout
+    assert json.loads(dest_res.stdout)["config_updated"] is True
+    reloaded_after_dest = load_config(repo, apply_overrides=False)
+    assert reloaded_after_dest.github_app is not None
+    assert reloaded_after_dest.github_app.private_key_path == str(ext_key.resolve())
+
+    # 4. Calling bot setup without `--dest` or metadata flags keeps config_updated=False
+    plain_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--force",
+            "--stdin",
+            "--no-verify",
+            *p_args,
+            "--json",
+        ],
+        input=pem_text,
+    )
     assert plain_res.exit_code == 0, plain_res.stdout
     assert json.loads(plain_res.stdout)["config_updated"] is False
-    assert load_config(repo, apply_overrides=False).github_app is not None
-    assert (
-        load_config(repo, apply_overrides=False).github_app.private_key_path
-        == "~/.config/forgecruise/bot.pem"
-    )
 
 
 def test_cli_spec_new_and_list_owner_routing_and_scoped_id(
@@ -685,13 +702,19 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],
 ) -> None:
-    from forgecruise.cli.main import (
-        _build_engine,
-        _build_host,
-        _build_runner,
-        _build_sandbox,
-    )
     from forgecruise.config import HostAuthConfig, ReviewPolicyConfig, resolve_workspace
+    from forgecruise.factory import (
+        build_engine as _build_engine,
+    )
+    from forgecruise.factory import (
+        build_host as _build_host,
+    )
+    from forgecruise.factory import (
+        build_runner as _build_runner,
+    )
+    from forgecruise.factory import (
+        build_sandbox as _build_sandbox,
+    )
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.hosts.bitbucket import BitbucketAdapter
     from forgecruise.hosts.github import GitHubCLIAdapter
@@ -728,7 +751,7 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
 
     assert isinstance(_build_runner(RunnerKind.MOCK), MockRunner)
     assert isinstance(_build_runner(RunnerKind.CODEX), CodexRunner)
-    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, antigravity_model="Gemini Neon (Medium)")
+    agy_runner = _build_runner(RunnerKind.ANTIGRAVITY, model="Gemini Neon (Medium)")
     assert isinstance(agy_runner, AntigravityRunner)
     assert agy_runner.model == "Gemini Neon (Medium)"
 
@@ -786,16 +809,16 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
         assert isinstance(engine.host, LocalGitAdapter)
         assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
 
-        # 3. Antigravity primary + skeptic_verifier_antigravity_model without explicit runner
+        # 3. Antigravity primary + skeptic_verifier_model without explicit runner
         agy_ctx = ctx.model_copy(
             update={
                 "config": ctx.config.model_copy(
                     update={
                         "runner": RunnerKind.ANTIGRAVITY,
-                        "antigravity_model": "Gemini Neon (High)",
+                        "coding_model": "Gemini Neon (High)",
                         "review_policy": ReviewPolicyConfig(
                             skeptic_verifier_runner=None,
-                            skeptic_verifier_antigravity_model="Gemini Neon (Low)",
+                            skeptic_verifier_model="Gemini Neon (Low)",
                         ),
                     }
                 )
@@ -816,7 +839,7 @@ def test_cli_modular_engine_factories_and_skeptic_verifier_wiring(
                 "config": ctx.config.model_copy(
                     update={
                         "runner": RunnerKind.ANTIGRAVITY,
-                        "antigravity_model": "Gemini Neon (Medium)",
+                        "coding_model": "Gemini Neon (Medium)",
                         "converge_runner": RunnerKind.CODEX,
                         "coding_timeout_sec": 2400,
                         "review_timeout_sec": 1200,
@@ -949,8 +972,8 @@ def test_build_engine_multi_project_handoff_uses_workspace_root(
     """Multi-project `git_state` binds GitStateChannel and ControlPlaneSyncer to workspace_root."""
     import subprocess
 
-    from forgecruise.cli.main import _build_engine
     from forgecruise.config import HandoffMode, resolve_workspace
+    from forgecruise.factory import build_engine as _build_engine
     from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.specs import FilesystemSpecStore
@@ -1219,8 +1242,8 @@ def test_cli_doctor_and_host_wiring_for_gitlab_and_bitbucket(
 
 
 def test_cli_github_token_provider_scoped_to_github_host_only() -> None:
-    from forgecruise.cli.main import _build_github_token_provider
     from forgecruise.config import GitHubAppConfig, HostAuthConfig
+    from forgecruise.factory import build_github_token_provider as _build_github_token_provider
 
     gh_app = GitHubAppConfig(
         app_id=12345,
@@ -1437,35 +1460,34 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
 
     observed_roles: list[tuple[str, WorkerRole]] = []
-    seen_tick_arg: list[Any] = []
-    orig_tick = WorkspaceDaemon.tick
+    seen_run_forever_role: list[Any] = []
+    orig_run_forever = WorkspaceDaemon.run_forever
 
-    def _spy_tick(self: WorkspaceDaemon, **kwargs: Any) -> Any:
-        seen_tick_arg.append(kwargs.get("worker_role"))
-        return orig_tick(self, **kwargs)
+    def _spy_run_forever(self: WorkspaceDaemon, **kwargs: Any) -> Any:
+        seen_run_forever_role.append(kwargs.get("worker_role"))
+        return orig_run_forever(self, **kwargs)
 
-    orig_build_engine = sys.modules["forgecruise.cli.main"]._build_engine
+    orig_build_engine = sys.modules["forgecruise.cli.main"].build_engine
 
     def _spy_build_engine(
         ctx: Any,
         spec_store: Any,
         lesson_store: Any,
         store: Any,
-        *,
-        ensure_repo: bool = False,
+        **kwargs: Any,
     ) -> Any:
-        engine = orig_build_engine(ctx, spec_store, lesson_store, store, ensure_repo=ensure_repo)
-        orig_engine_tick = engine.tick
+        engine = orig_build_engine(ctx, spec_store, lesson_store, store, **kwargs)
+        orig_select = engine.select_dispatchable_specs
 
-        def _capture_engine_tick(**kwargs: Any) -> Any:
-            observed_roles.append((ctx.project_id, kwargs["worker_role"]))
-            return orig_engine_tick(**kwargs)
+        def _capture_select(*args: Any, **select_kwargs: Any) -> Any:
+            observed_roles.append((ctx.project_id, select_kwargs["worker_role"]))
+            return orig_select(*args, **select_kwargs)
 
-        engine.tick = _capture_engine_tick
+        engine.select_dispatchable_specs = _capture_select
         return engine
 
-    monkeypatch.setattr(WorkspaceDaemon, "tick", _spy_tick)
-    monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "_build_engine", _spy_build_engine)
+    monkeypatch.setattr(WorkspaceDaemon, "run_forever", _spy_run_forever)
+    monkeypatch.setattr(sys.modules["forgecruise.cli.main"], "build_engine", _spy_build_engine)
     monkeypatch.delenv(ENV_WORKER_ROLE, raising=False)
 
     # 1. Without --role: local.yaml global (dispatch) and per-project (beta=converge) are preserved
@@ -1485,7 +1507,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
     assert res_local.exit_code == 0, res_local.stdout
     assert "role=dispatch" in res_local.stdout
-    assert seen_tick_arg == [None]
+    assert seen_run_forever_role == [None]
     assert dict(observed_roles) == {
         "alpha": WorkerRole.DISPATCH,
         "beta": WorkerRole.CONVERGE,
@@ -1493,7 +1515,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
 
     # 2. With FORGECRUISE_WORKER_ROLE env override: banner and projects reflect env override
     observed_roles.clear()
-    seen_tick_arg.clear()
+    seen_run_forever_role.clear()
     monkeypatch.setenv(ENV_WORKER_ROLE, "converge")
 
     res_env = cli_runner.invoke(
@@ -1512,7 +1534,7 @@ def test_cli_run_daemon_all_projects_preserves_local_project_and_env_worker_role
     )
     assert res_env.exit_code == 0, res_env.stdout
     assert "role=converge" in res_env.stdout
-    assert seen_tick_arg == [None]
+    assert seen_run_forever_role == [None]
     assert dict(observed_roles) == {
         "alpha": WorkerRole.CONVERGE,
         "beta": WorkerRole.CONVERGE,
@@ -1525,11 +1547,11 @@ def test_cli_hybrid_orca_engine_wiring_from_local_yaml(
 ) -> None:
     import yaml
     from forgecruise.ade.orca import OrcaAgentRunner, OrcaWorktreeSandbox
-    from forgecruise.cli.main import _build_engine
     from forgecruise.config import (
         local_overrides_path,
         resolve_workspace,
     )
+    from forgecruise.factory import build_engine as _build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.runners.antigravity import AntigravityRunner
     from forgecruise.specs import FilesystemSpecStore
@@ -1553,7 +1575,7 @@ def test_cli_hybrid_orca_engine_wiring_from_local_yaml(
                 "sandbox": "orca",
                 "runner": "orca",
                 "review_runner": "antigravity",
-                "review_antigravity_model": "Gemini Neon (High)",
+                "review_model": "Gemini Neon (High)",
                 "orca": {
                     "cli_bin": "orca-ide",
                     "coding_agent": "codex",
@@ -1958,9 +1980,9 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
         seen_calls.append([self.cli_bin, "status", "--json"])
         return {"ok": True, "result": {"app": {"running": running_flag[0]}}}
 
-    monkeypatch.setattr(
-        sys.modules["forgecruise.cli.main"].OrcaCLIClient, "status", _fake_orca_status
-    )
+    import forgecruise.doctor as doctor_mod
+
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "status", _fake_orca_status)
 
     # 1. Healthy Orca runtime -> doctor exits 0 and reports orca fields
     ok_res = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
@@ -2144,9 +2166,9 @@ def test_cli_build_engine_wires_shared_locks_and_semaphores(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],
 ) -> None:
-    """`_build_engine` shares one `GitRepoLocks` plus verify/agent semaphores across adapters."""
-    from forgecruise.cli.main import _build_engine
+    """`build_engine` shares one `GitRepoLocks` plus verify/agent semaphores across adapters."""
     from forgecruise.config import resolve_workspace
+    from forgecruise.factory import build_engine as _build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.specs import FilesystemSpecStore
     from forgecruise.store import RuntimeStore
@@ -2174,3 +2196,793 @@ def test_cli_build_engine_wires_shared_locks_and_semaphores(
         assert engine.repo_locks is engine.host.repo_locks  # type: ignore[attr-defined]
         assert engine.sandbox.verify_semaphore is not None
         assert engine.review_orchestrator.agent_call_semaphore is not None
+
+
+def test_cli_api_parity_for_specs_and_harness(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """`spec list --json` == `GET /api/specs` (incl. fc/state) & `harness diagnose` == API."""
+    from fastapi.testclient import TestClient
+    from forgecruise.api.app import create_app
+    from forgecruise.config import HandoffMode, runtime_db_path
+    from forgecruise.handoff import GitStateChannel
+    from forgecruise.models import (
+        HandoffEnvelope,
+        HandoffStage,
+        HandoffState,
+        NeedsHumanGate,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+        StepKind,
+        StepStatus,
+        TimelineStep,
+        compute_spec_sha,
+    )
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "parity-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="parity-demo",
+            default_branch="main",
+            handoff_mode=HandoffMode.GIT_STATE,
+        ),
+    )
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    s1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="alice-handoff",
+        title="Spec with remote handoff",
+        target_branch="main",
+        owner="alice",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(s1.id)
+    s2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="bob-archived",
+        title="Archived spec by bob",
+        target_branch="main",
+        owner="bob",
+        allowed_paths=["app/"],
+    )
+    spec_store.archive_spec(s2.id)
+
+    channel = GitStateChannel(repo, single_repo=True)
+    channel.publish_envelope(
+        HandoffEnvelope(
+            project_id="parity-demo",
+            spec_id=s1.id,
+            spec_sha=compute_spec_sha(spec_store.get_spec(s1.id)),
+            owner="alice",
+            executor_host="laptop-parity",
+            stage=HandoffStage.DISPATCH,
+            state=HandoffState.NEEDS_HUMAN,
+            gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            reason="Failed remote verify with token ghp_ParitySecret1234567890",
+            error_excerpt="Bearer parity-bearer-secret-999",
+        )
+    )
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=s2.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                branch_name=f"fc/{s2.id}",
+                target_branch="main",
+                autofix_round=2,
+                needs_human_gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+                status_reason="Verify failed with ghp_RunSecret1234567890",
+            )
+        )
+        store.add_step(
+            TimelineStep(
+                id="st-1",
+                run_id="run-001",
+                round_num=2,
+                kind=StepKind.VERIFY,
+                status=StepStatus.FAILED,
+                summary="pytest failed",
+            )
+        )
+
+    api_app = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    with TestClient(api_app) as client:
+        # Spec list parity with identical filters (including fc/state projection + redaction)
+        for cli_flags, api_params in (
+            ([], {}),
+            (["--owner", "alice"], {"owner": "alice"}),
+            (
+                ["--no-include-body", "--no-include-archived"],
+                {"include_body": "false", "include_archived": "false"},
+            ),
+        ):
+            cli_res = cli_runner.invoke(
+                app, ["spec", "list", "--path", str(repo), *cli_flags, "--json"]
+            )
+            assert cli_res.exit_code == 0, cli_res.stdout
+            api_res = client.get("/api/specs", params=api_params)
+            assert api_res.status_code == 200
+            assert json.loads(cli_res.stdout) == api_res.json()
+            assert "ghp_ParitySecret" not in cli_res.stdout
+            assert "parity-bearer-secret" not in cli_res.stdout
+
+        # Harness diagnose parity (including resolved_spec_ids + owner filter + redaction)
+        for cli_flags, api_params in (
+            ([], {}),
+            (["--owner", "bob"], {"owner": "bob"}),
+        ):
+            cli_h = cli_runner.invoke(
+                app, ["harness", "diagnose", "--path", str(repo), *cli_flags, "--json"]
+            )
+            assert cli_h.exit_code == 0, cli_h.stdout
+            api_h = client.get("/api/harness", params=api_params)
+            assert api_h.status_code == 200
+            assert json.loads(cli_h.stdout) == api_h.json()
+            assert "ghp_RunSecret" not in cli_h.stdout
+
+
+def test_bot_setup_hardening_atomic_verify_rollback_symlinks_permissions_and_forbidden_roots(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bot_setup atomic verify-before-replace, rollback, symlink, perms, forbidden_roots."""
+    import forgecruise.bot_setup as bot_setup_mod
+    import yaml
+    from forgecruise.config import WorkspaceConfig, save_workspace_config, workspace_config_path
+
+    ws = tmp_path / "bot-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.GITHUB))
+    proj_repo = git_repo_factory(tmp_path / "registered-proj-repo")
+    proj_dir = ws / "projects" / "svc"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.yaml").write_text(
+        yaml.safe_dump({"project_name": "svc", "repo_path": str(proj_repo)}),
+        encoding="utf-8",
+    )
+
+    pem_old = _dummy_pem_text()
+    pem_new = pem_old.replace("MIIEFAKECLITESTKEYMATERIAL", "MIIENEWCANDIDATEKEYMAT9999")
+    secure_dir = tmp_path / "brand-new-secrets" / "nested"
+    key_dest = secure_dir / "bot.pem"
+
+    verify_behavior = {"mode": "ok", "seen_paths": []}
+
+    class _VerifySpyProvider:
+        def __init__(self, config: GitHubAppConfig, **_kwargs: Any) -> None:
+            self.config = config
+
+        def verify_installation(self) -> GitHubAppVerification:
+            verify_behavior["seen_paths"].append(self.config.private_key_path)
+            if verify_behavior["mode"] == "fail":
+                raise GitHostError("HTTP 401: ghp_LeakedTokenInError99999")
+            return GitHubAppVerification(
+                app_id=self.config.app_id,
+                installation_id=self.config.installation_id,
+                bot_name=self.config.bot_name,
+                bot_email=self.config.bot_email,
+                key_source=f"file:{self.config.private_key_path}",
+                expires_at="2026-12-30T00:00:00Z",
+                permissions={"contents": "write"},
+                repository_selection="selected",
+                repositories=["org/svc"],
+            )
+
+    monkeypatch.setattr(bot_setup_mod, "GitHubAppTokenProvider", _VerifySpyProvider)
+
+    # 1. Rejects path inside ANY registered project's target_repo (and symlink alias into it)
+    inside_proj = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "101",
+            "--installation-id",
+            "202",
+            "--dest",
+            str(proj_repo / "secret.pem"),
+            "--stdin",
+            "--no-verify",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+        input=pem_old,
+    )
+    assert inside_proj.exit_code == 1
+    assert "inside repository" in json.loads(inside_proj.stdout)["error"]
+
+    # 2. Rejects symlink destination explicitly
+    real_target = tmp_path / "real-outside.pem"
+    real_target.write_text("existing", encoding="utf-8")
+    symlink_dest = tmp_path / "link-bot.pem"
+    symlink_dest.symlink_to(real_target)
+    sym_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "101",
+            "--installation-id",
+            "202",
+            "--dest",
+            str(symlink_dest),
+            "--force",
+            "--stdin",
+            "--no-verify",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+        input=pem_old,
+    )
+    assert sym_res.exit_code == 1
+    assert "symlink" in json.loads(sym_res.stdout)["error"].lower()
+
+    # 3. Initial setup creates new parent dirs with 0o700, key with 0o600, verifies staged tmp file
+    ok_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "101",
+            "--installation-id",
+            "202",
+            "--dest",
+            str(key_dest),
+            "--stdin",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+        input=pem_old,
+    )
+    assert ok_res.exit_code == 0, ok_res.stdout
+    assert stat.S_IMODE(secure_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(secure_dir.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(key_dest.stat().st_mode) == 0o600
+    assert key_dest.read_text(encoding="utf-8") == pem_old
+    # Verification ran against the staged temp file, NOT the final path yet
+    assert verify_behavior["seen_paths"][-1] != str(key_dest)
+
+    # 4. Failed verification preserves BOTH existing key AND existing workspace.yaml untouched
+    ws_yaml_before = workspace_config_path(ws).read_text(encoding="utf-8")
+    verify_behavior["mode"] = "fail"
+    fail_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "999",
+            "--installation-id",
+            "888",
+            "--dest",
+            str(key_dest),
+            "--force",
+            "--stdin",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+        input=pem_new,
+    )
+    assert fail_res.exit_code == 1
+    fail_err = json.loads(fail_res.stdout)["error"]
+    assert "ghp_LeakedTokenInError" not in fail_err
+    assert "[REDACTED]" in fail_err
+    assert key_dest.read_text(encoding="utf-8") == pem_old
+    assert workspace_config_path(ws).read_text(encoding="utf-8") == ws_yaml_before
+
+    # 5. Rollback restores previous key bytes if config commit fails after key replacement
+    verify_behavior["mode"] = "ok"
+
+    def _boom_save(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(bot_setup_mod, "save_workspace_config", _boom_save)
+    rb_res = cli_runner.invoke(
+        app,
+        [
+            "bot",
+            "setup",
+            "--app-id",
+            "333",
+            "--dest",
+            str(key_dest),
+            "--force",
+            "--stdin",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+        input=pem_new,
+    )
+    assert rb_res.exit_code == 1
+    assert "restored prior key state" in json.loads(rb_res.stdout)["error"]
+    assert key_dest.read_text(encoding="utf-8") == pem_old
+
+
+def test_cli_doctor_exit2_effective_runners_spec_model_flags_and_lock_intents(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify doctor exit code 2 & runners, spec new model flags, and lock/intent semantics."""
+    from forgecruise.config import (
+        ReviewPolicyConfig,
+        resolve_workspace,
+        runtime_db_path,
+    )
+    from forgecruise.models import ControlIntentKind, ControlIntentStatus
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.store import RuntimeStore
+
+    # 1. Invalid config exits with code 2 (both JSON and Rich table with markup escaping)
+    bad_dir = tmp_path / "invalid-cfg-[bold red]"
+    bad_dir.mkdir()
+    doc_invalid_json = cli_runner.invoke(app, ["doctor", "--path", str(bad_dir), "--json"])
+    assert doc_invalid_json.exit_code == 2
+    assert json.loads(doc_invalid_json.stdout)["config_valid"] is False
+    doc_invalid_table = cli_runner.invoke(app, ["doctor", "--path", str(bad_dir)])
+    assert doc_invalid_table.exit_code == 2
+
+    # 2. Doctor reports effective_runners across all 4 stages and checks converge/verifier bins
+    repo = git_repo_factory(tmp_path / "cli-lock-repo")
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="cli-[bold]demo[/bold]",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            coding_model="model-a",
+            review_model="model-b",
+            converge_runner=RunnerKind.MOCK,
+            review_policy=ReviewPolicyConfig(
+                skeptic_verifier_runner=RunnerKind.MOCK,
+                skeptic_verifier_model="model-v",
+            ),
+        ),
+    )
+    doc_ok = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_ok.exit_code == 0, doc_ok.stdout
+    doc_data = json.loads(doc_ok.stdout)
+    assert doc_data["effective_runners"]["coding"]["model"] == "model-a"
+    assert doc_data["effective_runners"]["review"]["model"] == "model-b"
+    assert doc_data["effective_runners"]["skeptic_verifier"]["model"] == "model-v"
+    assert doc_data["converge_runner_bin_ok"] is True
+    assert doc_data["skeptic_verifier_runner_bin_ok"] is True
+
+    # Rich table escapes `[bold]` cleanly without raising markup errors
+    assert cli_runner.invoke(app, ["doctor", "--path", str(repo)]).exit_code == 0
+
+    # 3. `spec new` forwards --coding-model/--coding-effort/--review-model/--review-effort
+    spec_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "model-opts",
+            "--coding-model",
+            "gpt-5",
+            "--coding-effort",
+            "high",
+            "--review-model",
+            "gemini-pro",
+            "--review-effort",
+            "low",
+            "--path",
+            str(repo),
+            "--json",
+        ],
+    )
+    assert spec_res.exit_code == 0, spec_res.stdout
+    spec_data = json.loads(spec_res.stdout)
+    assert spec_data["coding_model"] == "gpt-5"
+    assert spec_data["coding_effort"] == "high"
+    assert spec_data["review_model"] == "gemini-pro"
+    assert spec_data["review_effort"] == "low"
+
+    # 4. `run once --drain --spec` validation fails cleanly with exit code 2
+    bad_drain = cli_runner.invoke(
+        app, ["run", "once", "--drain", "--spec", spec_data["id"], "--path", str(repo), "--json"]
+    )
+    assert bad_drain.exit_code == 2
+
+    # 5. Lock-busy vs live-daemon ControlIntent `accepted` semantics
+    ctx = resolve_workspace(repo, explicit_path=True)
+    lock_path = ctx.state_dir / "orchestrator.lock"
+
+    # 5a. Non-daemon holder (`mode="run_once"`) -> busy error (exit 1), ZERO intents enqueued
+    with ProcessFileLock(lock_path, mode="run_once"):
+        busy_retry = cli_runner.invoke(
+            app, ["run", "retry", spec_data["id"], "--path", str(repo), "--json"]
+        )
+        assert busy_retry.exit_code == 1
+        assert "non-daemon" in json.loads(busy_retry.stdout)["error"]
+
+        busy_abort = cli_runner.invoke(
+            app, ["run", "abort", spec_data["id"], "--path", str(repo), "--json"]
+        )
+        assert busy_abort.exit_code == 1
+        assert "non-daemon" in json.loads(busy_abort.stdout)["error"]
+
+        busy_approve = cli_runner.invoke(
+            app, ["pr", "approve", spec_data["id"], "--path", str(repo), "--json"]
+        )
+        assert busy_approve.exit_code == 1
+        assert "non-daemon" in json.loads(busy_approve.stdout)["error"]
+
+        skip_once = cli_runner.invoke(
+            app, ["run", "once", "--skip-if-locked", "--path", str(repo), "--json"]
+        )
+        assert skip_once.exit_code == 0
+        assert json.loads(skip_once.stdout)["skipped_locked"] is True
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        assert store.list_pending_intents() == []
+        from forgecruise.models import NeedsHumanGate, RunPhase, RunRecord
+
+        store.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id=spec_data["id"],
+                branch_name="fc/test",
+                target_branch="main",
+                phase=RunPhase.NEEDS_HUMAN,
+                needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                pr_number=53,
+                head_sha="a" * 40,
+            )
+        )
+
+    # 5b. Live daemon holder (`mode="daemon"`) -> enqueues ControlIntent, returns accepted/pending
+    with ProcessFileLock(lock_path, mode="daemon"):
+        acc_retry = cli_runner.invoke(
+            app, ["run", "retry", spec_data["id"], "--path", str(repo), "--json"]
+        )
+        assert acc_retry.exit_code == 0, acc_retry.stdout
+        r_data = json.loads(acc_retry.stdout)
+        assert r_data["ok"] is True
+        assert r_data["accepted"] is True
+        assert r_data["status"] == ControlIntentStatus.PENDING.value
+        assert r_data["completed"] is False
+        assert isinstance(r_data["intent_id"], int)
+
+        acc_approve = cli_runner.invoke(
+            app,
+            [
+                "pr",
+                "approve",
+                spec_data["id"],
+                "--approver",
+                "dennis",
+                "--path",
+                str(repo),
+                "--json",
+            ],
+        )
+        assert acc_approve.exit_code == 0, acc_approve.stdout
+        a_data = json.loads(acc_approve.stdout)
+        assert a_data["accepted"] is True
+        assert a_data["completed"] is False
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        pending = store.list_pending_intents()
+        assert {item.kind for item in pending} == {
+            ControlIntentKind.RETRY,
+            ControlIntentKind.APPROVE_PR,
+        }
+
+    # 6. `serve --host 0.0.0.0` emits visibility warning before starting uvicorn
+    called_uvicorn: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        sys.modules["forgecruise.cli.main"].uvicorn,
+        "run",
+        lambda _app, host, port, **_kw: called_uvicorn.append((host, port)),
+    )
+    serve_res = cli_runner.invoke(app, ["serve", "--host", "0.0.0.0", "--path", str(repo)])
+    assert serve_res.exit_code == 0
+    assert called_uvicorn == [("0.0.0.0", 8787)]
+    assert "visibility warning" in serve_res.output.lower()
+
+
+def test_cli_json_error_envelopes_redaction_and_daemon_all_projects_exit_code(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify clean JSON errors on invalid config/specs, full redaction, and daemon error exit."""
+    import yaml
+    from forgecruise.config import (
+        ENV_OWNER,
+        WorkspaceConfig,
+        load_workspace_project_context,
+        save_workspace_config,
+    )
+    from forgecruise.engine import PathBoundaryViolationError
+    from forgecruise.models import (
+        FindingSeverity,
+        FindingVerificationVerdict,
+        HandoffEnvelope,
+        HandoffStage,
+        HandoffState,
+        PathBoundaryCheck,
+        ReviewFinding,
+        ReviewResult,
+        RunPhase,
+        RunRecord,
+        SpecKind,
+    )
+    from forgecruise.scheduler import SchedulerSummary
+    from forgecruise.specs import FilesystemSpecStore
+    from forgecruise.workspace_daemon import (
+        ProjectTickOutcome,
+        WorkspaceDaemon,
+        WorkspaceTickResult,
+    )
+
+    # 1. Invalid workspace.yaml -> clean JSON exit code 2 for bot verify/setup, project list,
+    #    and run precheck --all-projects --owner me
+    bad_ws = tmp_path / "bad-ws"
+    (bad_ws / ".forgecruise").mkdir(parents=True)
+    (bad_ws / ".forgecruise" / "workspace.yaml").write_text(
+        ":\n  - [invalid yaml", encoding="utf-8"
+    )
+
+    monkeypatch.delenv(ENV_OWNER, raising=False)
+    for argv in (
+        ["bot", "verify", "--path", str(bad_ws), "--json"],
+        ["bot", "setup", "--path", str(bad_ws), "--json"],
+        ["project", "list", "--path", str(bad_ws), "--json"],
+        ["run", "precheck", "--all-projects", "--owner", "me", "--path", str(bad_ws), "--json"],
+    ):
+        res = cli_runner.invoke(app, argv)
+        assert res.exit_code == 2, f"{argv}: {res.stdout}"
+        parsed = json.loads(res.stdout)
+        assert parsed["ok"] is False
+        assert parsed["error"]
+
+    # 2. Corrupt sibling spec.md -> clean JSON exit code 1 for harness report/diagnose & spec claim
+    repo = git_repo_factory(tmp_path / "corrupt-spec-repo")
+    save_config(repo, ProjectConfig(project_name="corrupt-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    good_spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="good-spec",
+        allowed_paths=["app/"],
+        spec_review=False,
+    )
+    spec_store.mark_ready(good_spec.id)
+    bad_spec_dir = repo / "specs" / "active" / "FIX-999-corrupt"
+    bad_spec_dir.mkdir(parents=True)
+    (bad_spec_dir / "spec.md").write_text("---\nid: [broken\n---\n", encoding="utf-8")
+
+    for argv in (
+        ["harness", "report", "--path", str(repo), "--json"],
+        ["harness", "diagnose", "--path", str(repo), "--json"],
+        ["spec", "claim", good_spec.id, "--path", str(repo), "--json"],
+    ):
+        res = cli_runner.invoke(app, argv)
+        assert res.exit_code == 1, f"{argv}: {res.stdout}"
+        parsed = json.loads(res.stdout)
+        assert parsed["ok"] is False
+        assert parsed["error"]
+
+    # Clean up corrupt sibling spec for subsequent tests
+    (bad_spec_dir / "spec.md").unlink()
+    bad_spec_dir.rmdir()
+
+    # 3. Secret redaction in `review --json` and Rich output (findings & verdicts)
+    secret_tok = "ghp_SecretToken1234567890abcdef"
+    wt_dir = tmp_path / "fake-wt"
+    wt_dir.mkdir()
+    cli_mod = sys.modules["forgecruise.cli.main"]
+
+    class _FakeSandbox:
+        def resolve_base_sha(self, _wt: Path, _ref: str) -> str:
+            return "a" * 40
+
+        def get_head_sha(self, _wt: Path) -> str:
+            return "b" * 40
+
+        def get_diff(self, _wt: Path, _base: str) -> str:
+            return "diff --git a/app/x.py b/app/x.py"
+
+        def check_path_boundaries(self, _wt: Path, _base: str, _spec: Any) -> PathBoundaryCheck:
+            return PathBoundaryCheck(passed=True, changed_files=["app/x.py"])
+
+    class _FakeReviewOrchestrator:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def execute_review(self, **_kwargs: Any) -> ReviewResult:
+            return ReviewResult(
+                summary=f"Blocked by {secret_tok}",
+                output_log=f"log {secret_tok}",
+                findings=[
+                    ReviewFinding(
+                        id="f-1",
+                        run_id="review-1",
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        title=f"Leak {secret_tok}",
+                        detail=f"Detail {secret_tok}",
+                        evidence_trace=f"Trace {secret_tok}",
+                        disposition_reason=f"Reason {secret_tok}",
+                    )
+                ],
+                verdicts=[
+                    FindingVerificationVerdict(
+                        finding_id="f-1",
+                        confirmed=True,
+                        rationale=f"Confirmed {secret_tok}",
+                    )
+                ],
+            )
+
+    monkeypatch.setattr(cli_mod, "build_sandbox", lambda _ctx: _FakeSandbox())
+    monkeypatch.setattr(cli_mod, "ReviewOrchestrator", _FakeReviewOrchestrator)
+
+    rev_json = cli_runner.invoke(
+        app,
+        ["review", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert rev_json.exit_code == 1
+    assert secret_tok not in rev_json.stdout
+    rev_payload = json.loads(rev_json.stdout)
+    assert "[REDACTED]" in rev_payload["findings"][0]["title"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["detail"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["evidence_trace"]
+    assert "[REDACTED]" in rev_payload["findings"][0]["disposition_reason"]
+    assert "[REDACTED]" in rev_payload["verdicts"][0]["rationale"]
+
+    rev_rich = cli_runner.invoke(
+        app,
+        ["review", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo)],
+    )
+    assert rev_rich.exit_code == 1
+    assert secret_tok not in rev_rich.output
+
+    # 4. Secret redaction in `pr handoff` (both success and PathBoundaryViolationError)
+    class _FakeHandoffEngine:
+        handoff_channel = None
+
+        def __init__(self, mode: str) -> None:
+            self._mode = mode
+
+        def handoff_worktree(self, *_args: Any, **_kwargs: Any) -> HandoffEnvelope:
+            if self._mode == "boundary":
+                raise PathBoundaryViolationError(
+                    PathBoundaryCheck(
+                        passed=False,
+                        changed_files=["secret.txt"],
+                        reason=f"Touched forbidden path with {secret_tok}",
+                    )
+                )
+            return HandoffEnvelope(
+                project_id="corrupt-demo",
+                spec_id=good_spec.id,
+                spec_sha="a" * 64,
+                executor_host="local",
+                stage=HandoffStage.HANDOFF,
+                state=HandoffState.READY_FOR_CONVERGE,
+                branch_name="fc/test",
+                head_sha="b" * 40,
+                pr_number=7,
+                pr_url=f"https://bot:{secret_tok}@github.com/org/repo/pull/7",
+                reason=f"Ready with {secret_tok}",
+                error_excerpt=f"Excerpt {secret_tok}",
+            )
+
+    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("ok"))
+    ho_ok = cli_runner.invoke(
+        app,
+        ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ho_ok.exit_code == 0, ho_ok.stdout
+    assert secret_tok not in ho_ok.stdout
+    assert "[REDACTED]" in ho_ok.stdout
+
+    monkeypatch.setattr(cli_mod, "build_engine", lambda *_a, **_kw: _FakeHandoffEngine("boundary"))
+    ho_err = cli_runner.invoke(
+        app,
+        ["pr", "handoff", good_spec.id, "--worktree", str(wt_dir), "--path", str(repo), "--json"],
+    )
+    assert ho_err.exit_code == 1
+    assert secret_tok not in ho_err.stdout
+    assert "[REDACTED]" in json.loads(ho_err.stdout)["boundary"]["reason"]
+
+    # 5. `run once --all-projects --json` redacts `projects[*]` and `run daemon --all-projects`
+    #    returns ok=false and exit code 1 when project_errors is non-empty
+    ws = tmp_path / "err-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    p_dir = ws / "projects" / "alpha"
+    p_dir.mkdir(parents=True)
+    (p_dir / "config.yaml").write_text(
+        yaml.safe_dump({"project_name": "alpha", "repo_path": str(repo), "default_branch": "main"}),
+        encoding="utf-8",
+    )
+    load_workspace_project_context(ws, "alpha")
+
+    leaked_run = RunRecord(
+        id="run-001",
+        project_id="alpha",
+        spec_id=good_spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/test",
+        target_branch="main",
+        status_reason=f"Push failed with {secret_tok}",
+        pr_url=f"https://bot:{secret_tok}@github.com/org/repo/pull/1",
+    )
+    monkeypatch.setattr(
+        WorkspaceDaemon,
+        "tick",
+        lambda self, **_kw: WorkspaceTickResult(
+            workspace_root=str(ws),
+            role="all",
+            projects=[
+                ProjectTickOutcome(
+                    project_id="alpha",
+                    recovered_runs=[leaked_run],
+                    executed_runs=[leaked_run],
+                    error=f"Project err {secret_tok}",
+                )
+            ],
+            recovered_runs=[leaked_run],
+            executed_runs=[leaked_run],
+            errors={"alpha": f"Project err {secret_tok}"},
+        ),
+    )
+    once_res = cli_runner.invoke(
+        app, ["run", "once", "--all-projects", "--path", str(ws), "--json"]
+    )
+    assert once_res.exit_code == 1
+    assert secret_tok not in once_res.stdout
+    once_payload = json.loads(once_res.stdout)
+    assert once_payload["ok"] is False
+    assert "[REDACTED]" in once_payload["projects"][0]["error"]
+    assert "[REDACTED]" in once_payload["projects"][0]["executed_runs"][0]["status_reason"]
+
+    monkeypatch.setattr(
+        WorkspaceDaemon,
+        "run_forever",
+        lambda self, **_kw: (
+            SchedulerSummary(cycles=1, project_errors={"alpha": f"Daemon err {secret_tok}"}),
+            False,
+            "",
+        ),
+    )
+    daemon_res = cli_runner.invoke(
+        app,
+        [
+            "run",
+            "daemon",
+            "--all-projects",
+            "--max-cycles",
+            "1",
+            "--path",
+            str(ws),
+            "--json",
+        ],
+    )
+    assert daemon_res.exit_code == 1
+    assert secret_tok not in daemon_res.stdout
+    daemon_payload = json.loads(daemon_res.stdout)
+    assert daemon_payload["ok"] is False
+    assert "[REDACTED]" in daemon_payload["errors"]["alpha"]

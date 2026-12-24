@@ -28,7 +28,7 @@
 | **4 High-Leverage Human Gates** | Routine feature-branch work flows zero-touch; engineers are interrupted only at four crisp `Needs You` gates (`spec_review_required`, `path_boundary_violation`, `circuit_breaker_tripped`, `awaiting_pr_approval`). |
 | **Deterministic Control-Plane Truth** | Python directly inspects `git diff` against `allowed_paths` and `protected_paths`, disables Git hooks (`-c core.hooksPath=/dev/null`), scrubs host credentials from subprocess environments, and checks real `verify_cmd` exit codes. |
 | **Single Mutation Surface** | All state mutations flow strictly through Git files, `forgecruise` CLI commands, and native Pull Requests. FastAPI exposes read-only `GET /api/*` and `/api/events` SSE exclusively. |
-| **Epistemic Reviewer Isolation & Convergent Review** | Git-tracked engineering lessons (`specs/lessons/*.yaml`) inject into Coding and Auto-Fix runs only—never into `AgentRunner.run_review(request)` by signature construction. A three-layer Convergent Review pipeline (frozen-delta scoping + monotonic convergence guard, sharded Round-0 review + independent Skeptic Verifier, and an optional ephemeral sandbox PoC verification gate) eliminates false-positive review churn while feeding verified failing reproducers into Auto-Fix. |
+| **Epistemic Reviewer Isolation & Convergent Review** | Git-tracked engineering lessons (`specs/lessons/*.yaml`) inject into Coding and Auto-Fix runs only—never into `AgentRunner.run_review(request)` by signature construction. A two-layer Convergent Review pipeline (frozen-delta scoping + monotonic convergence guard, plus sharded Round-0 review + independent Skeptic Verifier) eliminates false-positive review churn while keeping review strictly read-only. |
 
 ---
 
@@ -60,7 +60,7 @@
 
 ## Read-Only Engineering Console & Offline Showcase
 
-ForgeCruise ships with a precision **3-view read-only Web Engineering Console** (`Board`, `Runs`, `Harness`) powered by live Server-Sent Events (`/api/events`) and Light/Dark themes—complete with `Needs You` CLI copy callouts, segmented stage latency splits, vertical multi-round execution timelines, and epistemic isolation badges.
+ForgeCruise ships with a precision **3-view read-only Web Engineering Console** (`Specs`, `Runs`, `Harness`) powered by live Server-Sent Events (`/api/events`) and Light/Dark themes—complete with `Needs You` CLI copy callouts, segmented stage latency splits, vertical multi-round execution timelines, and epistemic isolation badges.
 
 <p align="center">
   <picture>
@@ -72,7 +72,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 | Surface | Mode | What You Get |
 | --- | --- | --- |
-| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Board` (5 flow lanes, `Needs You` banner with remote laptop Dispatch failure callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
+| **Live Engineering Console** (`forgecruise serve` or `--demo-workspace`) | Live SSE + SQLite WAL | Real-time `Specs` (5 flow lanes, `Needs You` banner with remote laptop Dispatch failure callouts, integration branch filter & Promotion progress), `Runs` (vertical timeline, latency split, stage & optional ADE badges, diff viewer), and `Harness` (KPI meters, advisory suggestions, lessons catalog) with **Project (`All Projects` / single)** and **Owner (`All` / `Mine` / member)** switching. |
 | **Static Interactive Showcase** ([`docs/showcase.html`](docs/showcase.html)) | 100% Air-Gapped HTML | Single-file, zero-external-URL architecture showcase featuring an interactive system panorama, SVG state machine sandbox, 4-layer cross-section map, 4-gate pipeline simulator, and live lesson routing lab. |
 
 ---
@@ -94,7 +94,7 @@ pip install -e ".[dev]"
 forgecruise serve --demo-workspace
 ```
 
-Open `http://127.0.0.1:8787` to inspect **Board**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
+Open `http://127.0.0.1:8787` to inspect **Specs**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
 
 ### Run Inside Your Own Repository (Single-Repo Mode)
 
@@ -145,7 +145,7 @@ ForgeCruise scales seamlessly across three deployment topologies without changin
 
 ForgeCruise remains 100% standalone with zero hard dependency on any IDE/ADE, and supports two complementary integration paths for Agentic Development Environments (such as **Orca**, Cursor, Claude Code, or Codex):
 
-- **Hybrid ADE Backend (Approach A)**: Set `sandbox: orca`, `runner: orca`, and a decoupled headless `review_runner: antigravity` (or `codex`) in `.forgecruise/local.yaml` so Dispatch worktrees and Coding/Auto-Fix chat sessions appear natively in Orca (with live card status, cross-platform PR/MR links, and `--unread` attention badges on `Needs You` gates) while Independent Review stays OS-sandboxed with zero lessons injected.
+- **Hybrid ADE Backend (Approach A)**: Set `sandbox: orca`, `runner: orca`, and a decoupled headless `review_runner: antigravity` (or `codex`) in `.forgecruise/local.yaml` so Dispatch worktrees and Coding/Auto-Fix chat sessions appear natively in Orca (projected via `OrcaWorktreeObserver` with live card status, cross-platform PR/MR links, and `--unread` attention badges on `Needs You` gates) while Independent Review stays OS-sandboxed in headless mode with zero lessons injected.
 - **ADE-Agnostic Atomic CLI Primitives & Zero-Token Automations (Approach B)**: Interactive ADE sessions can invoke deterministic `--json` governance primitives directly (`forgecruise spec claim`, `forgecruise check paths`, `forgecruise verify`, `forgecruise review`, `forgecruise pr handoff`), and Orca Automations can gate runs with zero LLM tokens using `forgecruise run precheck --role dispatch --owner me --all-projects` (exits `0` when actionable work exists, `1` when idle).
 
 Multi-Spec initiatives targeting a shared integration branch compose via `base_branch`, `forgecruise spec retarget`, and `forgecruise spec promote <branch> --into main` (creating a Promotion Spec with configurable `merge_strategy` and holistic integration review). See [Unified Spec Workflow](docs/workflow.md) and [CLI & Config](docs/cli-and-config.md) for full references.

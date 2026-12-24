@@ -452,13 +452,14 @@ def test_bidirectional_promotion_branch_exclusivity(
         promote_from="feat/release-x",
         wait_for_branch_specs=False,
     )
-    promo_2 = spec_store.create_spec(
-        kind=SpecKind.FEAT,
-        slug="promote-release-x-v1",
-        title="Promote release-x to release/v1",
-        target_branch="release/v1",
-        promote_from="feat/release-x",
-        wait_for_branch_specs=False,
+    promo_2 = promo_1.model_copy(
+        update={
+            "id": "PROMOTE-002",
+            "slug": "promote-release-x-v1",
+            "title": "Promote release-x to release/v1",
+            "target_branch": "release/v1",
+            "status": SpecStatus.READY,
+        }
     )
     independent = spec_store.create_spec(
         kind=SpecKind.FIX,
@@ -467,20 +468,20 @@ def test_bidirectional_promotion_branch_exclusivity(
         target_branch="feat/independent",
         allowed_paths=["app/indep.py"],
     )
-    for spec in (member, promo_1, promo_2, independent):
+    for spec in (member, promo_1, independent):
         spec_store.mark_ready(spec.id)
 
-    # Direct helper checks in both directions
+    # Direct helper checks in both directions (including two promotions sharing promote_from)
     assert engine.has_branch_promotion_conflict(promo_1, [member]) is True
     assert engine.has_branch_promotion_conflict(member, [promo_1]) is True
     assert engine.has_branch_promotion_conflict(promo_2, [promo_1]) is True
     assert engine.has_branch_promotion_conflict(independent, [promo_1]) is False
 
     # Same-wave selection: FIX-001 (member) + FIX-002 (independent) selected;
-    # PROMOTE-001 and PROMOTE-002 both deferred due to active member on feat/release-x
+    # PROMOTE-001 deferred due to active member on feat/release-x
     selected, deferred = engine.select_dispatchable_specs(max_slots=4)
     assert [spec.id for spec in selected] == [member.id, independent.id]
-    assert {spec_id for spec_id, _ in deferred} == {promo_1.id, promo_2.id}
+    assert {spec_id for spec_id, _ in deferred} == {promo_1.id}
 
     # Reverse direction: when promo_1 is in-flight, member is deferred EVEN with explicit spec_id
     sel_rev, def_rev = engine.select_dispatchable_specs(
@@ -1032,11 +1033,11 @@ def test_claim_resumes_cleared_fc_state_after_completed_dispatch_under_worker_ro
     )
     spec_store.mark_ready(spec.id)
 
-    # Simulate a completed DISPATCH run whose fc/state envelope was later cleared
+    # Simulate a completed DISPATCH run (`RunPhase.HANDED_OFF`) whose fc/state was cleared
     finished_dispatch = RunRecord(
         id=runtime_store.next_run_id(),
         spec_id=spec.id,
-        phase=RunPhase.IN_REVIEW,
+        phase=RunPhase.HANDED_OFF,
         stage=RunStage.DISPATCH,
         branch_name=f"fc/{spec.id}-{spec.slug}",
         target_branch=spec.target_branch,

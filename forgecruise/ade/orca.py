@@ -1,4 +1,4 @@
-"""Orca ADE CLI client, worktree sandbox, and visible agent runner adapter."""
+"""Lightweight Coding-only Orca ADE CLI client, worktree sandbox, observer, and agent runner."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -19,19 +20,16 @@ from forgecruise.models import (
     CodingRequest,
     CodingResult,
     Lesson,
-    ReviewMode,
+    ReasoningEffort,
     ReviewRequest,
     ReviewResult,
 )
-from forgecruise.runners.codex import (
+from forgecruise.runners._protocol import (
     DEFAULT_CODING_TIMEOUT_SEC,
     DEFAULT_REVIEW_TIMEOUT_SEC,
     RunnerExecutionError,
     RunnerTimeoutError,
-    _parse_review_json,
-    _parse_skeptic_verdicts_json,
     build_coding_prompt,
-    build_review_prompt,
 )
 from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError, build_sanitized_env
 
@@ -69,6 +67,13 @@ _ORCA_WORKSPACE_STATUS_MAP: dict[str, str] = {
 _LINUX_GNOME_ORCA_PATHS: frozenset[str] = frozenset({"/usr/bin/orca", "/bin/orca"})
 _MAX_ORCA_WAIT_CHUNK_SEC = 600
 _UNAVAILABLE_SESSION_STATUSES: frozenset[str] = frozenset({"fenced", "refused", "unproven"})
+_ACTIVE_AGENT_STATES: frozenset[str] = frozenset(
+    {"starting", "queued", "working", "running", "pending", "in_progress"}
+)
+_FAILED_AGENT_STATES: frozenset[str] = frozenset({"failed", "error"})
+_CANCELLED_AGENT_STATES: frozenset[str] = frozenset(
+    {"cancelled", "canceled", "stopped", "idle", "done", "completed"}
+)
 
 
 class OrcaCLIError(RuntimeError):
@@ -88,8 +93,14 @@ class OrcaCLIError(RuntimeError):
         self.payload = payload
 
 
+class OrcaCancellationUnconfirmedError(RunnerExecutionError):
+    """Raised when an Orca turn cancel cannot be confirmed; caller must preserve worktree."""
+
+    preserve_worktree: bool = True
+
+
 class _OrcaSessionUnavailableError(OrcaCLIError):
-    """Internal signal that an existing Orca chat session cannot be continued."""
+    """Internal signal that an existing Orca chat session rejected a turn before execution."""
 
 
 def _is_linux(platform: str | None = None) -> bool:
@@ -115,15 +126,7 @@ def resolve_orca_cli_bin(
     platform: str | None = None,
     which_fn: WhichFn | None = None,
 ) -> str:
-    """Resolve the Orca CLI binary safely without ever invoking GNOME `/usr/bin/orca` on Linux.
-
-    Precedence:
-    1. Explicit `cli_bin`
-    2. `ORCA_CLI_COMMAND` env var
-    3. `orca-dev` when `ORCA_DEV_REPO_ROOT` is set
-    4. `orca-ide` on Linux outside an Orca-managed terminal (`ORCA_TERMINAL_HANDLE` unset)
-    5. `orca` (falling back to `orca-ide` on Linux if `orca` resolves to `/usr/bin/orca`)
-    """
+    """Resolve the Orca CLI binary safely without ever invoking GNOME `/usr/bin/orca` on Linux."""
     source_env = os.environ if env is None else env
     lookup: WhichFn = which_fn or shutil.which
 
@@ -330,33 +333,81 @@ def _extract_message_text(entry: dict[str, Any]) -> str:
     return ""
 
 
-def _extract_agent_read_text(payload: dict[str, Any]) -> str:
+def _count_transcript_entries(payload: dict[str, Any]) -> int:
     result = _unwrap_result(payload)
-    for key in ("lastReply", "last_reply", "response", "text", "output"):
-        val = result.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    for list_key in ("entries", "messages", "turns", "history"):
+        raw_list = result.get(list_key)
+        if isinstance(raw_list, list):
+            return len(raw_list)
+    return 0
+
+
+def _extract_agent_read_text(
+    payload: dict[str, Any],
+    *,
+    prior_entry_count: int = 0,
+    request_id: str | None = None,
+) -> str:
+    """Extract ONLY the current turn's assistant output (never leaking a prior turn's reply)."""
+    result = _unwrap_result(payload)
 
     for list_key in ("entries", "messages", "turns", "history"):
         raw_list = result.get(list_key)
         if not isinstance(raw_list, list):
             continue
+        dict_items = [item for item in raw_list if isinstance(item, dict)]
+
+        # 1. Exact requestId match when Orca tags entries with requestId
+        if request_id:
+            req_matches = [
+                item
+                for item in dict_items
+                if str(item.get("requestId") or item.get("request_id") or "").strip() == request_id
+            ]
+            if req_matches:
+                assistant_for_req = [
+                    txt
+                    for item in req_matches
+                    if str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
+                    in {"assistant", "agent", "model", "reply"}
+                    and (txt := _extract_message_text(item))
+                ]
+                if assistant_for_req:
+                    return "\n".join(assistant_for_req)
+
+        # 2. Slice strictly to entries belonging to the current turn (after prior_entry_count
+        #    and after the most recent user message) so stale prior replies are never returned.
+        start_idx = max(0, min(prior_entry_count, len(dict_items)))
+        last_user_idx = -1
+        for idx, item in enumerate(dict_items):
+            role = str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
+            if role in {"user", "human", "prompt"}:
+                last_user_idx = idx
+        if last_user_idx >= 0:
+            start_idx = max(start_idx, last_user_idx + 1)
+
+        current_slice = dict_items[start_idx:]
         assistant_texts: list[str] = []
-        all_texts: list[str] = []
-        for item in raw_list:
-            if not isinstance(item, dict):
-                continue
+        unlabelled_texts: list[str] = []
+        for item in current_slice:
             txt = _extract_message_text(item)
             if not txt:
                 continue
-            all_texts.append(txt)
             role = str(item.get("role") or item.get("sender") or item.get("kind") or "").lower()
             if role in {"assistant", "agent", "model", "reply"}:
                 assistant_texts.append(txt)
+            elif not role:
+                unlabelled_texts.append(txt)
         if assistant_texts:
-            return assistant_texts[-1]
-        if all_texts:
-            return all_texts[-1]
+            return "\n".join(assistant_texts)
+        if unlabelled_texts:
+            return "\n".join(unlabelled_texts)
+        return ""
+
+    for key in ("lastReply", "last_reply", "response", "text", "output"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
 
     return ""
 
@@ -443,6 +494,8 @@ class OrcaCLIClient:
                     f"Orca CLI binary not found: {self.cli_bin}",
                     code="binary_not_found",
                 ) from exc
+            except OSError as exc:
+                raise OrcaCLIError(f"Orca CLI launch failed: {exc}", code="launch_failed") from exc
             except subprocess.TimeoutExpired as exc:
                 raise OrcaCLIError(
                     f"Orca CLI timed out after {effective_timeout}s ({' '.join(args[:2])})",
@@ -458,7 +511,12 @@ class OrcaCLIClient:
                 else (None, "")
             )
 
-            if is_error and code == "runtime_unavailable" and attempt < self.max_retries:
+            if (
+                is_error
+                and code == "runtime_unavailable"
+                and attempt < self.max_retries
+                and args[:2] != ["agent", "send"]
+            ):
                 if self.retry_delay_sec > 0:
                     self._sleep_fn(self.retry_delay_sec)
                 continue
@@ -638,6 +696,115 @@ class OrcaCLIClient:
         """Read conversation history / transcript for `session_ref`."""
         return self.run_json(["agent", "read", session_ref, "--json"])
 
+    def agent_cancel(self, session_ref: str, *, request_id: str | None = None) -> tuple[bool, str]:
+        """Attempt confirmed turn cancellation via `orca agent cancel`."""
+        args = ["agent", "cancel", session_ref]
+        if request_id:
+            args.extend(["--request", request_id])
+        args.append("--json")
+        try:
+            payload = self.run_json(args, timeout_sec=15)
+        except OrcaCLIError as exc:
+            return False, str(exc)
+
+        result = _unwrap_result(payload)
+        cancelled_flag = result.get("cancelled")
+        if cancelled_flag is None:
+            cancelled_flag = result.get("canceled")
+        if cancelled_flag is True:
+            return True, "cancelled"
+        if cancelled_flag is False:
+            return False, str(result.get("detail") or result.get("reason") or "cancel refused")
+
+        status = (
+            str(result.get("status") or result.get("state") or payload.get("status") or "")
+            .strip()
+            .lower()
+        )
+        if status in _CANCELLED_AGENT_STATES:
+            return True, status
+        if status in _ACTIVE_AGENT_STATES:
+            return False, f"session still {status}"
+
+        # Ambiguous cancel response: confirm via agent_read state check
+        try:
+            read_payload = self.agent_read(session_ref)
+            read_result = _unwrap_result(read_payload)
+            read_state = (
+                str(read_result.get("state") or read_payload.get("state") or "").strip().lower()
+            )
+            if read_state in _CANCELLED_AGENT_STATES:
+                return True, read_state
+            return False, f"unconfirmed state after cancel ({read_state or 'unknown'})"
+        except OrcaCLIError as exc:
+            return False, f"failed to confirm cancel via agent_read: {exc}"
+
+
+class OrcaWorktreeObserver:
+    """Non-fatal `WorktreeObserver` projecting ForgeCruise lifecycle state to Orca ADE."""
+
+    def __init__(
+        self,
+        sandbox: OrcaWorktreeSandbox | None = None,
+        *,
+        client: OrcaCLIClient | None = None,
+    ) -> None:
+        self._sandbox = sandbox
+        if client is not None:
+            self.client = client
+        elif sandbox is not None:
+            self.client = sandbox.client
+        else:
+            self.client = OrcaCLIClient()
+
+    def _selector_for(self, worktree_path: Path) -> str:
+        if self._sandbox is not None:
+            return self._sandbox._worktree_selector(worktree_path, allow_lookup=False)
+        return f"path:{worktree_path.expanduser().resolve()}"
+
+    def worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Return internal Orca metadata (`ade_provider`, `ade_workspace_ref`) for RunRecord."""
+        if self._sandbox is not None:
+            return self._sandbox._worktree_metadata(worktree_path)
+        return {"ade_provider": "orca"}
+
+    def on_worktree_status(
+        self,
+        worktree_path: Path,
+        *,
+        status: str,
+        comment: str = "",
+        needs_human: bool = False,
+    ) -> None:
+        """Project lifecycle status, comment, and unread attention flag to Orca (non-fatal)."""
+        normalized = status.strip().lower()
+        orca_status = _ORCA_WORKSPACE_STATUS_MAP.get(normalized, "in-progress")
+        unread = bool(needs_human or normalized in {"needs_human", "needs-human"})
+        selector = self._selector_for(worktree_path)
+        with contextlib.suppress(Exception):
+            self.client.worktree_set(
+                selector,
+                workspace_status=orca_status,
+                comment=comment,
+                unread=unread,
+            )
+
+    def on_worktree_reference(
+        self,
+        worktree_path: Path,
+        *,
+        url: str,
+        kind: str = "pull_request",
+    ) -> None:
+        """Attach a PR/MR reference URL to the Orca worktree (non-fatal)."""
+        _ = kind
+        cleaned_url = url.strip()
+        if not cleaned_url:
+            return
+        selector = self._selector_for(worktree_path)
+        with contextlib.suppress(Exception):
+            self.client.reference_add(selector, cleaned_url)
+
 
 class OrcaWorktreeSandbox(GitWorktreeSandbox):
     """Orca-tracked isolated worktree sandbox inheriting all deterministic Git/verify guards."""
@@ -677,12 +844,18 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             cli_bin=self.orca_config.cli_bin,
             environment=self.orca_config.environment,
         )
+        self._orca_state_lock = threading.RLock()
         self._repo_selector_cache: str | None = self.orca_config.repo_selector
         self._worktree_refs: dict[Path, str] = {}
 
+    def build_observer(self) -> OrcaWorktreeObserver:
+        """Build an `OrcaWorktreeObserver` backed by this sandbox's private selector registry."""
+        return OrcaWorktreeObserver(self, client=self.client)
+
     def _resolve_repo_selector(self) -> str:
-        if self._repo_selector_cache:
-            return self._repo_selector_cache
+        with self._orca_state_lock:
+            if self._repo_selector_cache:
+                return self._repo_selector_cache
 
         target_resolved = self.repo_root.expanduser().resolve()
         try:
@@ -701,7 +874,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     continue
                 if entry_resolved == target_resolved:
                     selector = raw_id if raw_id.startswith("id:") else f"id:{raw_id}"
-                    self._repo_selector_cache = selector
+                    with self._orca_state_lock:
+                        self._repo_selector_cache = selector
                     return selector
 
         if not self.orca_config.auto_register_repo:
@@ -725,7 +899,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 f"Orca `repo add` did not return a repository ID for {target_resolved}: {added!r}"
             )
         selector = added_id if added_id.startswith("id:") else f"id:{added_id}"
-        self._repo_selector_cache = selector
+        with self._orca_state_lock:
+            self._repo_selector_cache = selector
         return selector
 
     def _find_existing_orca_worktree(
@@ -750,6 +925,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 continue
             clean_id = raw_id[3:] if raw_id.startswith("id:") else raw_id
             candidate_path = Path(raw_path)
+            if candidate_path.expanduser().resolve() == self.repo_root.expanduser().resolve():
+                continue
             if target_path is not None:
                 try:
                     if candidate_path.expanduser().resolve() == target_path:
@@ -762,16 +939,44 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     return clean_id, candidate_path
         return None
 
+    def _find_git_worktree_for_branch(self, branch_name: str) -> Path | None:
+        """Inspect `git worktree list --porcelain` for a linked worktree holding `branch_name`."""
+        proc = self._run_git(["worktree", "list", "--porcelain"], check=False)
+        if proc.returncode != 0:
+            return None
+        target_ref = f"refs/heads/{branch_name}"
+        current_wt: Path | None = None
+        main_root = self.repo_root.expanduser().resolve()
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                current_wt = None
+                continue
+            if line.startswith("worktree "):
+                current_wt = Path(line[len("worktree ") :].strip())
+            elif (
+                line.startswith("branch ")
+                and current_wt is not None
+                and line[len("branch ") :].strip() == target_ref
+            ):
+                try:
+                    if current_wt.expanduser().resolve() != main_root:
+                        return current_wt
+                except OSError:
+                    return current_wt
+        return None
+
     def _resolve_worktree_ref(
         self, worktree_path: Path, *, allow_lookup: bool = False
     ) -> str | None:
         resolved = worktree_path.expanduser().resolve()
-        cached = self._worktree_refs.get(resolved)
+        with self._orca_state_lock:
+            cached = self._worktree_refs.get(resolved)
+            repo_selector = self._repo_selector_cache
         if cached:
             return cached
         if allow_lookup:
             try:
-                repo_selector = self._repo_selector_cache
                 found = self._find_existing_orca_worktree(
                     repo_selector=repo_selector or "",
                     worktree_path=resolved,
@@ -780,7 +985,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 found = None
             if found is not None:
                 ref, _path = found
-                self._worktree_refs[resolved] = ref
+                with self._orca_state_lock:
+                    self._worktree_refs[resolved] = ref
                 return ref
         return None
 
@@ -790,6 +996,14 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             return f"id:{ref}"
         return f"path:{worktree_path.expanduser().resolve()}"
 
+    def _worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
+        """Internal Orca ADE metadata registry helper (not exposed on `WorkspaceSandbox`)."""
+        meta = {"ade_provider": "orca"}
+        ref = self._resolve_worktree_ref(worktree_path, allow_lookup=False)
+        if ref:
+            meta["ade_workspace_ref"] = ref
+        return meta
+
     def _align_worktree_checkout(
         self,
         worktree_path: Path,
@@ -797,7 +1011,15 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         commit_sha: str,
         *,
         reset_if_on_branch: bool = True,
+        clean_untracked: bool = False,
     ) -> None:
+        if worktree_path.resolve() == self.repo_root.resolve():
+            raise WorkspaceError("Orca returned the primary checkout")
+        if (
+            not reset_if_on_branch
+            and self._run_git(["status", "--porcelain"], cwd=worktree_path).stdout
+        ):
+            raise WorkspaceError("Refusing dirty Orca worktree")
         current_proc = self._run_git(
             ["symbolic-ref", "--short", "-q", "HEAD"],
             cwd=worktree_path,
@@ -805,9 +1027,27 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         )
         current_branch = current_proc.stdout.strip() if current_proc.returncode == 0 else ""
         if current_branch == branch_name:
+            if not reset_if_on_branch and self.get_head_sha(worktree_path) != commit_sha:
+                raise WorkspaceError("Orca checkout differs from resolved branch SHA")
             if reset_if_on_branch:
                 self._run_git(["reset", "--hard", commit_sha], cwd=worktree_path, check=True)
+                if clean_untracked:
+                    self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
             return
+
+        # If another linked worktree still holds `branch_name` (Git 2.44+ exclusivity),
+        # detach or prune it cleanly before checking out `branch_name` here.
+        holder_wt = self._find_git_worktree_for_branch(branch_name)
+        if holder_wt is not None:
+            try:
+                same_dir = holder_wt.expanduser().resolve() == worktree_path.expanduser().resolve()
+            except OSError:
+                same_dir = False
+            if not same_dir:
+                if holder_wt.is_dir():
+                    self._run_git(["checkout", "--detach"], cwd=holder_wt, check=False)
+                else:
+                    self._run_git(["worktree", "prune"], check=False)
 
         local_proc = self._run_git(
             ["rev-parse", "--verify", f"refs/heads/{branch_name}"],
@@ -822,199 +1062,178 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 cwd=worktree_path,
                 check=True,
             )
+        if clean_untracked:
+            self._run_git(["clean", "-fd"], cwd=worktree_path, check=False)
 
     def prepare_worktree(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
-        """Create an Orca-tracked background worktree aligned to `branch_name` at `base_sha`."""
-        base_sha = self._resolve_target_sha(target_branch)
-        repo_selector = self._resolve_repo_selector()
-        clean_name = spec_id.strip().upper()
-        try:
-            created = self.client.worktree_create(
-                repo_selector=repo_selector,
-                name=clean_name,
-                base_branch=target_branch,
-                setup_policy=self.orca_config.setup_policy,
-            )
-        except OrcaCLIError as exc:
-            raise WorkspaceError(f"Failed to create Orca worktree for {clean_name}: {exc}") from exc
+        """Create or safely reuse an Orca-tracked worktree aligned to `branch_name`."""
+        with self.repo_locks.git_admin():
+            base_sha = self._resolve_target_sha(target_branch)
+            repo_selector = self._resolve_repo_selector()
+            clean_name = spec_id.strip().upper()
 
-        wt_ref, wt_path = _extract_worktree_ref_and_path(created)
-        self._align_worktree_checkout(wt_path, branch_name, base_sha, reset_if_on_branch=True)
-        self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
-        self.report_worktree_status(
-            wt_path,
-            status="in_progress",
-            comment=f"Prepared worktree for {clean_name} ({branch_name}).",
-        )
-        return wt_path, base_sha
+            # Reuse existing Orca worktree holding `branch_name` (e.g. retry over
+            # `keep_worktree_on_needs_human=True`) to honor Git 2.44+ branch exclusivity.
+            existing = self._find_existing_orca_worktree(
+                repo_selector=repo_selector,
+                branch_name=branch_name,
+            )
+            if existing is not None and existing[1].is_dir():
+                wt_ref, wt_path = existing
+                self._align_worktree_checkout(
+                    wt_path,
+                    branch_name,
+                    base_sha,
+                    reset_if_on_branch=True,
+                    clean_untracked=True,
+                )
+            else:
+                try:
+                    created = self.client.worktree_create(
+                        repo_selector=repo_selector,
+                        name=clean_name,
+                        base_branch=target_branch,
+                        setup_policy=self.orca_config.setup_policy,
+                    )
+                except OrcaCLIError as exc:
+                    raise WorkspaceError(
+                        f"Failed to create Orca worktree for {clean_name}: {exc}"
+                    ) from exc
+
+                wt_ref, wt_path = _extract_worktree_ref_and_path(created)
+                self._align_worktree_checkout(
+                    wt_path,
+                    branch_name,
+                    base_sha,
+                    reset_if_on_branch=True,
+                    clean_untracked=True,
+                )
+
+            with self._orca_state_lock:
+                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+            return wt_path, base_sha
 
     def checkout_existing_branch(
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Reuse or create an Orca worktree on existing `branch_name` without resetting it."""
-        self._resolve_target_sha(target_branch)
-        branch_sha = self._resolve_target_sha(branch_name)
-        repo_selector = self._resolve_repo_selector()
-        clean_name = spec_id.strip().upper()
+        with self.repo_locks.git_admin():
+            self._resolve_target_sha(target_branch)
+            branch_sha = self._resolve_target_sha(branch_name)
+            repo_selector = self._resolve_repo_selector()
+            clean_name = spec_id.strip().upper()
 
-        existing = self._find_existing_orca_worktree(
-            repo_selector=repo_selector,
-            branch_name=branch_name,
-        )
-        if existing is not None:
-            wt_ref, wt_path = existing
-            self._align_worktree_checkout(
-                wt_path, branch_name, branch_sha, reset_if_on_branch=False
+            existing = self._find_existing_orca_worktree(
+                repo_selector=repo_selector,
+                branch_name=branch_name,
             )
-        else:
-            try:
-                created = self.client.worktree_create(
-                    repo_selector=repo_selector,
-                    name=clean_name,
-                    base_branch=target_branch,
-                    setup_policy=self.orca_config.setup_policy,
+            if existing is not None:
+                wt_ref, wt_path = existing
+                self._align_worktree_checkout(
+                    wt_path, branch_name, branch_sha, reset_if_on_branch=False
                 )
-            except OrcaCLIError as exc:
-                raise WorkspaceError(
-                    f"Failed to create Orca worktree for existing branch {branch_name!r}: {exc}"
-                ) from exc
-            wt_ref, wt_path = _extract_worktree_ref_and_path(created)
-            self._align_worktree_checkout(
-                wt_path, branch_name, branch_sha, reset_if_on_branch=False
-            )
+            else:
+                try:
+                    created = self.client.worktree_create(
+                        repo_selector=repo_selector,
+                        name=clean_name,
+                        base_branch=target_branch,
+                        setup_policy=self.orca_config.setup_policy,
+                    )
+                except OrcaCLIError as exc:
+                    raise WorkspaceError(
+                        f"Failed to create Orca worktree for existing branch {branch_name!r}: {exc}"
+                    ) from exc
+                wt_ref, wt_path = _extract_worktree_ref_and_path(created)
+                self._align_worktree_checkout(
+                    wt_path, branch_name, branch_sha, reset_if_on_branch=False
+                )
 
-        self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
-        merge_base_sha = self.resolve_base_sha(wt_path, target_branch)
-        self.report_worktree_status(
-            wt_path,
-            status="in_progress",
-            comment=f"Checked out {branch_name} for {clean_name}.",
-        )
-        return wt_path, merge_base_sha
+            with self._orca_state_lock:
+                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+            merge_base_sha = self.resolve_base_sha(wt_path, target_branch)
+            return wt_path, merge_base_sha
 
     def prepare_promotion_worktree(
         self, spec_id: str, source_branch: str, target_branch: str
     ) -> tuple[Path, str, str]:
         """Reuse or create an Orca worktree on `source_branch` for Promotion verification."""
-        target_sha = self._resolve_target_sha(target_branch)
-        source_sha = self._resolve_target_sha(source_branch)
-        repo_selector = self._resolve_repo_selector()
-        clean_name = spec_id.strip().upper()
+        with self.repo_locks.git_admin():
+            target_sha = self._resolve_target_sha(target_branch)
+            source_sha = self._resolve_target_sha(source_branch)
+            repo_selector = self._resolve_repo_selector()
+            clean_name = spec_id.strip().upper()
 
-        existing = self._find_existing_orca_worktree(
-            repo_selector=repo_selector,
-            branch_name=source_branch,
-        )
-        if existing is not None:
-            wt_ref, wt_path = existing
-            self._align_worktree_checkout(
-                wt_path, source_branch, source_sha, reset_if_on_branch=False
+            existing = self._find_existing_orca_worktree(
+                repo_selector=repo_selector,
+                branch_name=source_branch,
             )
-        else:
-            try:
-                created = self.client.worktree_create(
-                    repo_selector=repo_selector,
-                    name=clean_name,
-                    base_branch=source_branch,
-                    setup_policy=self.orca_config.setup_policy,
+            if existing is not None:
+                wt_ref, wt_path = existing
+                self._align_worktree_checkout(
+                    wt_path, source_branch, source_sha, reset_if_on_branch=False
                 )
-            except OrcaCLIError as exc:
-                raise WorkspaceError(
-                    f"Failed to create Orca promotion worktree for {source_branch!r}: {exc}"
-                ) from exc
-            wt_ref, wt_path = _extract_worktree_ref_and_path(created)
-            self._align_worktree_checkout(
-                wt_path, source_branch, source_sha, reset_if_on_branch=False
-            )
+            else:
+                try:
+                    created = self.client.worktree_create(
+                        repo_selector=repo_selector,
+                        name=clean_name,
+                        base_branch=source_branch,
+                        setup_policy=self.orca_config.setup_policy,
+                    )
+                except OrcaCLIError as exc:
+                    raise WorkspaceError(
+                        f"Failed to create Orca promotion worktree for {source_branch!r}: {exc}"
+                    ) from exc
+                wt_ref, wt_path = _extract_worktree_ref_and_path(created)
+                self._align_worktree_checkout(
+                    wt_path, source_branch, source_sha, reset_if_on_branch=False
+                )
 
-        self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
-        head_sha = self.get_head_sha(wt_path)
-        merge_base_sha = self._run_git(
-            ["merge-base", target_sha, head_sha],
-            cwd=wt_path,
-            check=True,
-        ).stdout.strip()
-        self.report_worktree_status(
-            wt_path,
-            status="in_progress",
-            comment=f"Prepared promotion worktree ({source_branch} -> {target_branch}).",
-        )
-        return wt_path, merge_base_sha, head_sha
-
-    def report_worktree_status(
-        self,
-        worktree_path: Path,
-        *,
-        status: str,
-        comment: str = "",
-        needs_attention: bool = False,
-    ) -> None:
-        """Project lifecycle status, comment, and unread attention badge to Orca (non-fatal)."""
-        normalized = status.strip().lower()
-        orca_status = _ORCA_WORKSPACE_STATUS_MAP.get(normalized, "in-progress")
-        unread = bool(needs_attention or normalized in {"needs_human", "needs-human"})
-        selector = self._worktree_selector(worktree_path, allow_lookup=False)
-        try:
-            self.client.worktree_set(
-                selector,
-                workspace_status=orca_status,
-                comment=comment,
-                unread=unread,
-            )
-        except Exception:
-            return
-
-    def attach_worktree_reference(
-        self,
-        worktree_path: Path,
-        *,
-        url: str,
-        kind: str = "pull_request",
-    ) -> None:
-        """Attach a cross-platform PR/MR URL to the Orca worktree (non-fatal)."""
-        _ = kind
-        cleaned_url = url.strip()
-        if not cleaned_url:
-            return
-        selector = self._worktree_selector(worktree_path, allow_lookup=False)
-        try:
-            self.client.reference_add(selector, cleaned_url)
-        except Exception:
-            return
-
-    def get_worktree_metadata(self, worktree_path: Path) -> dict[str, str]:
-        """Return Orca ADE metadata (`ade_provider`, `ade_workspace_ref`) for `worktree_path`."""
-        meta = {"ade_provider": "orca"}
-        ref = self._resolve_worktree_ref(worktree_path, allow_lookup=False)
-        if ref:
-            meta["ade_workspace_ref"] = ref
-        return meta
+            with self._orca_state_lock:
+                self._worktree_refs[wt_path.expanduser().resolve()] = wt_ref
+            head_sha = self.get_head_sha(wt_path)
+            merge_base_sha = self._run_git(
+                ["merge-base", target_sha, head_sha],
+                cwd=wt_path,
+                check=True,
+            ).stdout.strip()
+            return wt_path, merge_base_sha, head_sha
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an Orca worktree by explicit `id:<ref>`, falling back to Git worktree cleanup."""
-        resolved = worktree_path.expanduser().resolve()
-        ref = self._resolve_worktree_ref(worktree_path, allow_lookup=True)
-        if ref and ref.strip().lower() not in {"current", "active"}:
-            with contextlib.suppress(Exception):
-                self.client.worktree_rm(f"id:{ref}", force=True)
-            self._worktree_refs.pop(resolved, None)
+        with self.repo_locks.git_admin():
+            resolved = worktree_path.expanduser().resolve()
+            if resolved == self.repo_root.resolve():
+                raise WorkspaceError("Refusing to remove primary Orca checkout")
+            ref = self._resolve_worktree_ref(worktree_path, allow_lookup=True)
+            if ref and ref.strip().lower() not in {"current", "active"}:
+                with contextlib.suppress(Exception):
+                    self.client.worktree_rm(f"id:{ref}", force=True)
+                with self._orca_state_lock:
+                    self._worktree_refs.pop(resolved, None)
 
-        if worktree_path.exists():
-            super().cleanup_worktree(worktree_path)
-        else:
-            self._run_git(["worktree", "prune"], check=False)
+            if worktree_path.exists():
+                super().cleanup_worktree(worktree_path)
+            else:
+                self._run_git(["worktree", "prune"], check=False)
 
 
 class OrcaAgentRunner:
-    """`AgentRunner` driving visible Orca chat/terminal sessions with reviewer isolation."""
+    """Coding/Auto-Fix-only `AgentRunner` driving visible Orca sessions.
+
+    Independent Review always runs headless; calling `run_review()` raises a clear error.
+    """
 
     def __init__(
         self,
         *,
         orca_config: OrcaConfig | None = None,
         client: OrcaCLIClient | None = None,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
         coding_timeout_sec: int | None = None,
         review_timeout_sec: int | None = None,
         sandbox: OrcaWorktreeSandbox | None = None,
@@ -1026,6 +1245,8 @@ class OrcaAgentRunner:
             cli_bin=self.orca_config.cli_bin,
             environment=self.orca_config.environment,
         )
+        self.model = model.strip() if isinstance(model, str) and model.strip() else None
+        self.effort = effort
         self.coding_timeout_sec = (
             coding_timeout_sec if coding_timeout_sec is not None else DEFAULT_CODING_TIMEOUT_SEC
         )
@@ -1041,21 +1262,70 @@ class OrcaAgentRunner:
 
     def _worktree_selector(self, worktree_path: Path) -> str:
         if self._sandbox is not None:
-            meta = self._sandbox.get_worktree_metadata(worktree_path)
-            ref = meta.get("ade_workspace_ref")
-            if ref:
-                return f"id:{ref}"
+            return self._sandbox._worktree_selector(worktree_path, allow_lookup=False)
         return f"path:{worktree_path.expanduser().resolve()}"
 
-    def _best_effort_partial_output(self, session_ref: str) -> str:
+    def _best_effort_partial_output(
+        self,
+        session_ref: str,
+        *,
+        prior_entry_count: int = 0,
+        request_id: str | None = None,
+    ) -> str:
         try:
             read_payload = self.client.agent_read(session_ref)
-            text = _extract_agent_read_text(read_payload)
+            text = _extract_agent_read_text(
+                read_payload,
+                prior_entry_count=prior_entry_count,
+                request_id=request_id,
+            )
         except Exception:
             return ""
         if len(text) <= 2400:
             return text
         return f"{text[:2400]}\n... [truncated]"
+
+    def _handle_stop_cancellation(self, session_ref: str, *, request_id: str | None = None) -> None:
+        confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)
+        if confirmed:
+            raise RunnerExecutionError(f"Orca agent turn cancelled cleanly ({detail})")
+        raise OrcaCancellationUnconfirmedError(
+            f"Orca agent turn cancellation could not be confirmed ({detail}); preserving worktree."
+        )
+
+    def _raise_timeout_with_cancel(
+        self,
+        *,
+        session_ref: str,
+        request_id: str | None,
+        timeout_sec: int,
+        start_monotonic: float,
+        prior_entry_count: int = 0,
+    ) -> None:
+        now = self._monotonic()
+        elapsed_ms = int((now - start_monotonic) * 1000)
+        confirmed, detail = self.client.agent_cancel(session_ref, request_id=request_id)
+        partial = self._best_effort_partial_output(
+            session_ref,
+            prior_entry_count=prior_entry_count,
+            request_id=request_id,
+        )
+        msg = (
+            f"Orca agent turn timed out after {timeout_sec}s"
+            if confirmed
+            else (
+                f"Orca agent turn timed out after {timeout_sec}s and turn cancellation "
+                f"could not be confirmed ({detail})"
+            )
+        )
+        err = RunnerTimeoutError(
+            msg,
+            timeout_sec=timeout_sec,
+            elapsed_ms=elapsed_ms,
+            partial_output=partial,
+        )
+        err.cancellation_confirmed = confirmed  # type: ignore[attr-defined]
+        raise err
 
     def _wait_for_request(
         self,
@@ -1064,22 +1334,31 @@ class OrcaAgentRunner:
         request_id: str,
         timeout_sec: int,
         start_monotonic: float,
+        prior_entry_count: int = 0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         deadline = start_monotonic + timeout_sec
         while True:
+            if stop_event is not None and stop_event.is_set():
+                self._handle_stop_cancellation(session_ref, request_id=request_id)
+
             now = self._monotonic()
             remaining = deadline - now
             if remaining <= 0:
-                elapsed_ms = int((now - start_monotonic) * 1000)
-                partial = self._best_effort_partial_output(session_ref)
-                raise RunnerTimeoutError(
-                    f"Orca agent turn timed out after {timeout_sec}s",
+                self._raise_timeout_with_cancel(
+                    session_ref=session_ref,
+                    request_id=request_id,
                     timeout_sec=timeout_sec,
-                    elapsed_ms=elapsed_ms,
-                    partial_output=partial,
+                    start_monotonic=start_monotonic,
+                    prior_entry_count=prior_entry_count,
                 )
 
-            chunk = min(_MAX_ORCA_WAIT_CHUNK_SEC, max(1, int(math.ceil(remaining))))
+            max_chunk = (
+                max(1, int(math.ceil(self.orca_config.poll_interval_sec)))
+                if stop_event is not None
+                else _MAX_ORCA_WAIT_CHUNK_SEC
+            )
+            chunk = min(_MAX_ORCA_WAIT_CHUNK_SEC, max_chunk, max(1, int(math.ceil(remaining))))
             before_call = self._monotonic()
             exit_code, payload = self.client.agent_wait(request_id, timeout_sec=chunk)
             result = _unwrap_result(payload)
@@ -1102,15 +1381,16 @@ class OrcaAgentRunner:
                 )
 
             if status == "timed_out" or exit_code == 2:
+                if stop_event is not None and stop_event.is_set():
+                    self._handle_stop_cancellation(session_ref, request_id=request_id)
                 after_call = self._monotonic()
                 if after_call >= deadline:
-                    elapsed_ms = int((after_call - start_monotonic) * 1000)
-                    partial = self._best_effort_partial_output(session_ref)
-                    raise RunnerTimeoutError(
-                        f"Orca agent turn timed out after {timeout_sec}s",
+                    self._raise_timeout_with_cancel(
+                        session_ref=session_ref,
+                        request_id=request_id,
                         timeout_sec=timeout_sec,
-                        elapsed_ms=elapsed_ms,
-                        partial_output=partial,
+                        start_monotonic=start_monotonic,
+                        prior_entry_count=prior_entry_count,
                     )
                 if after_call <= before_call:
                     delay = min(
@@ -1134,25 +1414,58 @@ class OrcaAgentRunner:
         session_ref: str,
         timeout_sec: int,
         start_monotonic: float,
+        prior_entry_count: int = 0,
+        request_id: str | None = None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         deadline = start_monotonic + timeout_sec
         while True:
+            if stop_event is not None and stop_event.is_set():
+                self._handle_stop_cancellation(session_ref, request_id=request_id)
+
             payload = self.client.agent_read(session_ref)
             result = _unwrap_result(payload)
             state = str(result.get("state") or payload.get("state") or "").strip().lower()
-            if state and state != "working":
+            if state in _FAILED_AGENT_STATES:
+                detail = str(result.get("error") or result.get("detail") or state)
+                raise RunnerExecutionError(f"Orca agent session failed ({state}): {detail}")
+            if state and state not in _ACTIVE_AGENT_STATES:
                 return payload
             now = self._monotonic()
             if now >= deadline:
-                elapsed_ms = int((now - start_monotonic) * 1000)
-                partial = _extract_agent_read_text(payload)[:2400]
-                raise RunnerTimeoutError(
-                    f"Orca agent session timed out after {timeout_sec}s",
+                self._raise_timeout_with_cancel(
+                    session_ref=session_ref,
+                    request_id=request_id,
                     timeout_sec=timeout_sec,
-                    elapsed_ms=elapsed_ms,
-                    partial_output=partial,
+                    start_monotonic=start_monotonic,
+                    prior_entry_count=prior_entry_count,
                 )
             self._sleep(min(self.orca_config.poll_interval_sec, max(0.0, deadline - now)))
+
+    def _reconcile_accepted_turn(
+        self,
+        *,
+        session_ref: str,
+        request_id: str | None,
+        timeout_sec: int,
+        start_monotonic: float,
+        prior_entry_count: int,
+        stop_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        """Reconcile an already-accepted turn by session/request lookup without double-launching."""
+        try:
+            return self._poll_until_idle(
+                session_ref=session_ref,
+                timeout_sec=timeout_sec,
+                start_monotonic=start_monotonic,
+                prior_entry_count=prior_entry_count,
+                request_id=request_id,
+                stop_event=stop_event,
+            )
+        except OrcaCLIError as exc:
+            raise RunnerExecutionError(
+                f"Failed to reconcile accepted Orca turn on session {session_ref}: {exc}"
+            ) from exc
 
     def _launch_and_collect(
         self,
@@ -1164,7 +1477,10 @@ class OrcaAgentRunner:
         effort: str | None,
         timeout_sec: int,
         start_monotonic: float,
+        stop_event: threading.Event | None = None,
     ) -> tuple[str, str, int]:
+        if stop_event is not None and stop_event.is_set():
+            raise RunnerExecutionError("Orca agent launch cancelled by stop_event")
         selector = self._worktree_selector(worktree_path)
         try:
             launch_payload = self.client.agent_launch(
@@ -1192,69 +1508,197 @@ class OrcaAgentRunner:
                     request_id=request_id,
                     timeout_sec=timeout_sec,
                     start_monotonic=start_monotonic,
+                    prior_entry_count=0,
+                    stop_event=stop_event,
                 )
             except _OrcaSessionUnavailableError as exc:
                 raise RunnerExecutionError(str(exc)) from exc
-            read_payload = self.client.agent_read(session_ref)
+            try:
+                read_payload = self.client.agent_read(session_ref)
+            except OrcaCLIError as exc:
+                raise RunnerExecutionError(
+                    f"Failed to read Orca session {session_ref} after turn completion: {exc}"
+                ) from exc
         else:
             read_payload = self._poll_until_idle(
                 session_ref=session_ref,
                 timeout_sec=timeout_sec,
                 start_monotonic=start_monotonic,
+                prior_entry_count=0,
+                stop_event=stop_event,
             )
 
-        text = _extract_agent_read_text(read_payload)
+        text = _extract_agent_read_text(read_payload, prior_entry_count=0, request_id=request_id)
         elapsed_ms = int((self._monotonic() - start_monotonic) * 1000)
         return session_ref, text, elapsed_ms
 
-    def run_coding(self, request: CodingRequest, lessons: list[Lesson]) -> CodingResult:
-        """Run Coding or Auto-Fix in a visible Orca session, continuing chat sessions when valid."""
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
+        """Run Coding or Auto-Fix in a visible Orca session, continuing chat sessions safely."""
+        if stop_event is not None and stop_event.is_set():
+            raise RunnerExecutionError("Orca coding cancelled by stop_event")
+
         effective_timeout = self._effective_timeout(
             request.timeout_sec, stage_timeout=self.coding_timeout_sec
         )
+        effective_model = (
+            request.model.strip()
+            if isinstance(request.model, str) and request.model.strip()
+            else self.model
+        )
+        effective_effort = request.effort if request.effort is not None else self.effort
+        effort_str = effective_effort.value if effective_effort is not None else None
         prompt = build_coding_prompt(request, lessons)
+        if len(prompt.encode()) >= 128 * 1024:
+            raise RunnerExecutionError(
+                "Orca prompt exceeds argv limit, reduce context or use a stdin runner"
+            )
         start = self._monotonic()
 
         if request.session_ref and self.orca_config.surface == "chat":
+            prior_entry_count = 0
+            baseline_known = False
+            with contextlib.suppress(OrcaCLIError):
+                prior = self.client.agent_read(request.session_ref)
+                prior_entry_count = _count_transcript_entries(prior)
+                baseline_known = any(
+                    isinstance(_unwrap_result(prior).get(key), list)
+                    for key in ("entries", "messages", "turns", "history")
+                )
+
+            ambiguous_send = False
+            # Phase 1: attempt `agent send`. Fall back to `agent launch` ONLY when `agent send`
+            # definitively failed before accepting/starting a turn.
+            send_payload: dict[str, Any] | None = None
             try:
                 send_payload = self.client.agent_send(request.session_ref, prompt)
+            except OrcaCLIError as exc:
+                code = (exc.code or "").strip().lower()
+                status = str(_unwrap_result(exc.payload or {}).get("status") or "").lower()
+                rejected = (code or status) in {"fenced", "refused"} or code in {
+                    "session_not_found",
+                    "session_gone",
+                    "session_closed",
+                    "session_unavailable",
+                    "session_refused",
+                    "session_fenced",
+                }
+                if not rejected or _extract_request_id(exc.payload or {}):
+                    # Treat an indeterminate send like acceptance without a request ID.
+                    # Never launch again or rely on an unavailable transcript baseline.
+                    if not baseline_known:
+                        raise OrcaCancellationUnconfirmedError(
+                            f"Cannot verify ambiguous Orca agent send: {exc}"
+                        ) from exc
+                    ambiguous_send = True
+                    send_payload = {}
+
+            if send_payload is not None:
+                send_result = _unwrap_result(send_payload)
+                send_status = (
+                    str(send_result.get("status") or send_payload.get("status") or "")
+                    .strip()
+                    .lower()
+                )
                 request_id = _extract_request_id(send_payload)
-                if not request_id:
-                    raise _OrcaSessionUnavailableError(
-                        "Orca `agent send` did not return a requestId",
-                        code="missing_request_id",
-                        payload=send_payload,
+
+                if send_status == "unproven" and not request_id:
+                    raise OrcaCancellationUnconfirmedError(
+                        "Cannot verify ambiguous Orca agent send"
                     )
-                self._wait_for_request(
-                    session_ref=request.session_ref,
-                    request_id=request_id,
-                    timeout_sec=effective_timeout,
-                    start_monotonic=start,
-                )
-                read_payload = self.client.agent_read(request.session_ref)
-                text = _extract_agent_read_text(read_payload)
-                elapsed_ms = int((self._monotonic() - start) * 1000)
-                summary_line = text.splitlines()[0][:160] if text else "Orca coding completed"
-                return CodingResult(
-                    summary=summary_line,
-                    output_log=text,
-                    duration_ms=elapsed_ms,
-                    session_ref=request.session_ref,
-                )
-            except RunnerTimeoutError:
-                raise
-            except (OrcaCLIError, _OrcaSessionUnavailableError):
-                # Existing chat session fenced/refused/unavailable: fall back to a fresh launch
-                pass
+                if send_status in {"fenced", "refused"} and not request_id:
+                    send_payload = None
+                else:
+                    # Phase 2: turn was accepted by Orca! NEVER double-launch on wait/read failure.
+                    read_payload: dict[str, Any] | None = None
+                    should_fallback_launch = False
+                    if request_id:
+                        try:
+                            self._wait_for_request(
+                                session_ref=request.session_ref,
+                                request_id=request_id,
+                                timeout_sec=effective_timeout,
+                                start_monotonic=start,
+                                prior_entry_count=prior_entry_count,
+                                stop_event=stop_event,
+                            )
+                        except _OrcaSessionUnavailableError as exc:
+                            # Explicitly fenced/refused before execution: safe to launch fresh
+                            if exc.code in {"fenced", "refused"}:
+                                should_fallback_launch = True
+                            else:
+                                raise OrcaCancellationUnconfirmedError(str(exc)) from exc
+                        except OrcaCLIError:
+                            # Transient wait error after turn accepted -> reconcile, never re-launch
+                            read_payload = self._reconcile_accepted_turn(
+                                session_ref=request.session_ref,
+                                request_id=request_id,
+                                timeout_sec=effective_timeout,
+                                start_monotonic=start,
+                                prior_entry_count=prior_entry_count,
+                                stop_event=stop_event,
+                            )
+                        if not should_fallback_launch and read_payload is None:
+                            try:
+                                read_payload = self.client.agent_read(request.session_ref)
+                            except OrcaCLIError as exc:
+                                # Turn already completed/accepted -> NEVER fall back to agent_launch
+                                raise RunnerExecutionError(
+                                    f"Orca `agent read` failed after accepted turn on "
+                                    f"{request.session_ref}: {exc}"
+                                ) from exc
+                    else:
+                        # `agent send` succeeded without requestId -> reconcile by polling idle
+                        read_payload = self._reconcile_accepted_turn(
+                            session_ref=request.session_ref,
+                            request_id=None,
+                            timeout_sec=effective_timeout,
+                            start_monotonic=start,
+                            prior_entry_count=prior_entry_count,
+                            stop_event=stop_event,
+                        )
+
+                    if not should_fallback_launch:
+                        assert read_payload is not None
+                        text = _extract_agent_read_text(
+                            read_payload,
+                            prior_entry_count=prior_entry_count,
+                            request_id=request_id,
+                        )
+                        if ambiguous_send and (
+                            not text
+                            or _count_transcript_entries(read_payload) <= prior_entry_count
+                            or str(_unwrap_result(read_payload).get("state") or "").lower()
+                            not in {"idle", "done", "completed"}
+                        ):
+                            raise OrcaCancellationUnconfirmedError(
+                                "Cannot confirm completion after ambiguous Orca agent send"
+                            )
+                        elapsed_ms = int((self._monotonic() - start) * 1000)
+                        summary_line = (
+                            text.splitlines()[0][:160] if text else "Orca coding completed"
+                        )
+                        return CodingResult(
+                            summary=summary_line,
+                            output_log=text,
+                            duration_ms=elapsed_ms,
+                            session_ref=request.session_ref,
+                        )
 
         session_ref, text, elapsed_ms = self._launch_and_collect(
             agent=self.orca_config.coding_agent,
             worktree_path=request.worktree_path,
             prompt=prompt,
-            model=self.orca_config.coding_model,
-            effort=self.orca_config.coding_effort,
+            model=effective_model,
+            effort=effort_str,
             timeout_sec=effective_timeout,
             start_monotonic=start,
+            stop_event=stop_event,
         )
         summary_line = text.splitlines()[0][:160] if text else "Orca coding completed"
         return CodingResult(
@@ -1264,45 +1708,15 @@ class OrcaAgentRunner:
             session_ref=session_ref,
         )
 
-    def run_review(self, request: ReviewRequest) -> ReviewResult:
-        """Launch a brand-new, unlinked Orca review session with zero lessons injected."""
-        effective_timeout = self._effective_timeout(
-            request.timeout_sec, stage_timeout=self.review_timeout_sec
-        )
-        prompt = build_review_prompt(request)
-        start = self._monotonic()
-
-        review_agent = self.orca_config.review_agent or self.orca_config.coding_agent
-        review_session_ref, text, elapsed_ms = self._launch_and_collect(
-            agent=review_agent,
-            worktree_path=request.worktree_path,
-            prompt=prompt,
-            model=self.orca_config.review_model,
-            effort=self.orca_config.review_effort,
-            timeout_sec=effective_timeout,
-            start_monotonic=start,
-        )
-
-        if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
-            summary, verdicts = _parse_skeptic_verdicts_json(text)
-            return ReviewResult(
-                summary=summary,
-                findings=[],
-                verdicts=verdicts,
-                output_log=text,
-                duration_ms=elapsed_ms,
-                session_ref=review_session_ref,
-            )
-
-        summary, findings = _parse_review_json(
-            text,
-            run_id=request.run_id,
-            round_num=request.round_num,
-        )
-        return ReviewResult(
-            summary=summary,
-            findings=findings,
-            output_log=text,
-            duration_ms=elapsed_ms,
-            session_ref=review_session_ref,
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
+        """Orca ADE is strictly Coding/Auto-Fix only; Independent Review always runs headless."""
+        _ = (request, stop_event)
+        raise RunnerExecutionError(
+            "OrcaAgentRunner supports visible Coding/Auto-Fix sessions only; Independent Review "
+            "always runs headless. Configure `review_runner` to `antigravity`, `codex`, or `mock`."
         )

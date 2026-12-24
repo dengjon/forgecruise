@@ -815,7 +815,7 @@ def test_multi_project_dual_loop_and_host_auth_layer_precedence(tmp_path: Path) 
             dispatch_verify_cmd="pytest tests/unit -q",
             converge_verify_cmd="pytest -q",
             converge_runner=RunnerKind.CODEX,
-            converge_antigravity_model="gemini-2.5-pro",
+            converge_model="gemini-2.5-pro",
             host_auth=HostAuthConfig(
                 provider="bitbucket",
                 flavor="server",
@@ -858,7 +858,7 @@ def test_multi_project_dual_loop_and_host_auth_layer_precedence(tmp_path: Path) 
     assert ctx_base.config.dispatch_verify_cmd == "pytest tests/unit -q"
     assert ctx_base.config.converge_verify_cmd == "pytest tests/integration -q"
     assert ctx_base.config.converge_runner == RunnerKind.CODEX
-    assert ctx_base.config.converge_antigravity_model == "gemini-2.5-pro"
+    assert ctx_base.config.converge_model == "gemini-2.5-pro"
     assert ctx_base.config.host_auth is not None
     assert ctx_base.config.host_auth.provider == "bitbucket"
     assert ctx_base.config.host_auth.flavor == "server"

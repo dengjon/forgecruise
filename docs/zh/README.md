@@ -21,7 +21,7 @@ ForgeCruise 回归软件工程的四个本质不变量：
 - **`awaiting_pr_approval`**：所有确定性校验与独立 AI 审查均已通过，针对受保护分支（`main`、`master`、`release/*`）等待最终人工 PR 审批。
 
 ### 3. 单一状态变更面 + 100% 只读精密 Web 工程控制台
-所有状态写操作统一收敛到 **Git 文件、CLI 命令（`forgecruise ...`）与原生 GitHub PR**。Web 控制台（`web/`）被严格限定为 **100% 只读实时观测台**（仅暴露 `GET /api/*` 与 `/api/events` SSE 推送）：
+所有状态写操作统一收敛到 **Git 文件、CLI 命令（`forgecruise ...`，在守护进程持锁期间通过事务性 `control_intents` 队列交由单写者 `ConcurrentScheduler` 串行消化）与原生 GitHub/GitLab/Bitbucket PR**。Web 控制台（`web/`）被严格限定为 **100% 只读实时观测台**（SQLite 严格以 `mode=ro` 打开，仅暴露 `GET /api/*` 与带游标/纪元/`reset` 契约的单轮询器异步 `/api/events` SSE 推送）：
 - 彻底消除 Web 表单与本地 Git 契约之间的双写不一致问题；
 - 无需在本地自托管控制台维护登录会话、CSRF 或乐观锁冲突弹窗；
 - 当任何任务停在 `Needs You` 时，界面直接给出可一键复制的精确 CLI 命令。
@@ -40,7 +40,8 @@ ForgeCruise 回归软件工程的四个本质不变量：
 | 多层拆解树与双层火车分支状态机 | **`1 Spec = 1 Worktree = 1 PR`**，复杂特性直接通过 `target_branch` 与 `depends_on` 组合 |
 | 运行期自动拓宽 `allowed_paths` | Spec 在运行期间严格不可变；越界立刻暂停为 `path_boundary_violation` 交由工程师裁决 |
 | 第二冷工作区补丁导出回放 | 直接在任务隔离 `git worktree` 内以禁用 Hook（`-c core.hooksPath=/dev/null`）和清洗后的环境变量执行 `git diff` 校验与 `verify_cmd` |
-| 分布式租约围栏代数 | 单写者本地编排进程 + SQLite WAL 持久化 + 启动期中断任务自动对账恢复 |
+| 分布式租约围栏代数 | 单写者 `ConcurrentScheduler` + `ProcessFileLock`（`fcntl.flock`）+ SQLite WAL（含 `control_intents`）+ `flock` 保护的 `fc/state` CAS 与临时 worktree 远端归档（零 `--autostash`） |
+| 宿主机非沙箱 PoC 执行门控 | 两层只读收敛审查（冻结增量范围 + 分片与独立 Skeptic Verifier）配合确定性 `verify_cmd`，严禁审查期在宿主机运行未受沙箱隔离的 Agent 生成测试代码 |
 | 自研 GitHub REST 协议栈 | 薄封装官方 `gh pr` CLI（`GitHubCLIAdapter`），配合零网络离线 `LocalGitAdapter` |
 
 ---

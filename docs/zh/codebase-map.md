@@ -10,39 +10,42 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 
 | 模块路径 | 核心类 / 函数 | 职责边界与关键不变量 |
 | --- | --- | --- |
-| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `OrcaConfig`, `SandboxKind`, `WorkspaceContext`, `resolve_workspace` | 统一解析单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml`（含 `sandbox`、`review_runner`、`orca` 与环境变量 `FORGECRUISE_SANDBOX` / `FORGECRUISE_REVIEW_RUNNER` 覆盖），支持 `FORGECRUISE_WORKSPACE` + `git remote origin` 自动反查。 |
+| [`forgecruise/config.py`](../../forgecruise/config.py) | `ProjectConfig`, `WorkspaceConfig`, `OrcaConfig`, `SandboxKind`, `WorkspaceContext`, `resolve_workspace` | 声明式分层配置解析：统一加载单仓 `.forgecruise/config.yaml` 与多项目控制面 `.forgecruise/workspace.yaml`、`local.yaml` 及环境变量覆盖，包含统一的跨执行器 `(model, effort)` 阶段配置（`coding_model`/`coding_effort`、`review_model`/`review_effort`、`converge_model`/`converge_effort`、`review_policy.skeptic_verifier_model`/`skeptic_verifier_effort`）及 `FORGECRUISE_WORKSPACE` 自动反查。 |
+| [`forgecruise/factory.py`](../../forgecruise/factory.py) | `EngineFactory`, `build_engine` | 统一组装 `WorkflowEngine`、`AgentRunner`、`GitHostAdapter`、`WorkspaceSandbox` 与 `WorktreeObserver`，消除 CLI、守护进程与测试之间的重复装配逻辑。 |
+| [`forgecruise/projections.py`](../../forgecruise/projections.py) | `build_spec_views`, `redact_text`, `query_project_harness_snapshot` | 纯只读投影与脱敏层：计算规范化的 `SpecView`（含 `needs_you`、`is_live`、`project_default_branch`）、统一 HTTP/SSE/CLI 密钥脱敏及 Harness 汇总。 |
 | [`forgecruise/repos.py`](../../forgecruise/repos.py) | `RepoManager`, `RepoSyncResult` | 管理多项目模式下的隔离托管克隆（`.forgecruise/state/repos/<id>`）、远端同步与语言无关的 `setup_cmd` 初始化。 |
-| [`forgecruise/workspace_daemon.py`](../../forgecruise/workspace_daemon.py) | `WorkspaceDaemon`, `WorkspaceTickResult`, `build_project_engine` | 多项目工作区守护进程：按周期单次同步控制面 `main` 与 `fc/state`，以隔离 `RuntimeStore`/worktree 驱动全工作区项目，统一执行全局与单项目并发上限、错误隔离，并暴露无副作用的 `inspect_pending_work(...)`。 |
-| [`forgecruise/handoff.py`](../../forgecruise/handoff.py) | `GitStateChannel`, `ControlPlaneSyncer` | 基于孤儿分支 `fc/state` 的跨平台交接通道与控制面同步器，通过 `git push` 乐观并发锁实现原子认领，并向共享控制台上报远端本机 Dispatch 状态与失败摘录。 |
-| [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `HandoffEnvelope`, `ProjectSummary`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源（含 Promotion Spec、超时续跑及可选只读 ADE 元数据字段），前后端通过 OpenAPI 自动共享。 |
-| [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `AgentRunner`, `GitHostAdapter` | 四大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束，并预留 `session_ref` 与 `report_worktree_status` 等面向可选外部 ADE 的扩展钩子。 |
-| [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 解析与回写 Markdown + YAML 契约，支持 `retarget_specs` 与 `create_promotion_spec`、三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
-| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env`, `validate_poc_rel_test_path` | 创建隔离工作区、强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、确定性校验路径边界与 `verify_cmd`，并提供 `run_ephemeral_poc_test` 在 `<state_dir>/poc-scratch/<uuid>` 独立临时工作树中执行 PoC 复现测试并无条件清理。 |
-| [`forgecruise/review.py`](../../forgecruise/review.py) | `ReviewOrchestrator`, `enforce_frozen_delta_scope`, `evaluate_convergence_progress`, `partition_diff_shards`, `apply_skeptic_verdicts`, `select_poc_eligible_findings`, `classify_poc_execution`, `apply_poc_outcome` | 三层零经验收敛审查编排器：冻结增量范围与单调收敛守卫、Round 0 大 Diff 分片与去重、独立 Skeptic Verifier 误报过滤，以及临时沙箱 PoC 复现验证门控（“无复现，不阻塞”）与只读工作区断言。 |
-| [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 单写者 SQLite（WAL 模式）运行时存储，维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`local_prs` 与 `local_commit_statuses` 表及异步 SSE 广播队列。 |
-| [`forgecruise/engine.py`](../../forgecruise/engine.py) | `WorkflowEngine` | Dispatch 内循环与 Converge 外循环双状态机、并行波次 `tick()` 与按目标分支串行化的 Merge Queue（`path_overlap_policy` 路径重叠避让、`merge_freshness_policy` 试合并复验、信号量限流）、进展感知超时续跑（`coding_timeout_sec`/`review_timeout_sec`/`max_coding_continuations`）、Promotion Spec 集成流转、启动期中断任务对账恢复与契约防篡改守卫。 |
-| [`forgecruise/scheduler.py`](../../forgecruise/scheduler.py) | `ConcurrentScheduler`, `ProcessFileLock`, `OrchestratorLockError`, `SchedulerSummary` | 事件驱动持久化线程池调度器（基于 `wakeup_event` 完成回调即时补位与解锁下游依赖，消除队头阻塞、事件去重 `scheduler.deferred`、工作线程崩溃自动降级至 `needs_human` 与两阶段优雅停机）及基于 `fcntl.flock(LOCK_EX \| LOCK_NB)` 的单写者进程文件锁（释放时不删除 inode）。 |
-| [`forgecruise/runners/`](../../forgecruise/runners/) | `MockRunner`, `CodexRunner`, `AntigravityRunner` | 零算力离线确定性剧本执行器（`mock.py`）、`codex exec --json` 适配器（`codex.py`）与 Antigravity CLI 适配器（`antigravity.py`）。 |
-| [`forgecruise/ade/orca.py`](../../forgecruise/ade/orca.py) | `resolve_orca_cli_bin`, `OrcaCLIClient`, `OrcaWorktreeSandbox`, `OrcaAgentRunner` | 可选 Orca ADE 集成后端：Linux 安全二进制解析（规避 `/usr/bin/orca`）、零焦点抢占后台 worktree 与 `--unread` 状态投影、跨平台 PR/MR 链接挂载，以及支持对话续跑与独立隔离审查会话的 `AgentRunner`。 |
-| [`forgecruise/hosts/`](../../forgecruise/hosts/) | `LocalGitAdapter`, `GitHubCLIAdapter`, `GitLabAdapter`, `BitbucketAdapter` | 离线本地双树合并器（`local.py`）、GitHub `gh pr` + GitHub App 适配器（`github.py`）、GitLab REST 适配器（`gitlab.py`）与 Bitbucket Cloud/Server 适配器（`bitbucket.py`）。 |
-| [`forgecruise/harness/`](../../forgecruise/harness/) | `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合、失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
-| [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_workspace_app`, `create_demo_workspace` | 严格只读的 `/api/*` REST 接口（含 `GET /api/projects` 与 `?project=`/`?owner=` 筛选）、跨项目聚合 WAL + `fc/state` 的 `/api/events` SSE 实时流、`web/dist` 静态托管与一键演示工作区工厂。 |
-| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main` | 基于 `Typer` + `Rich` 的完整命令行入口（含 `run once --drain`、基于 `ConcurrentScheduler` 与 `ProcessFileLock` 的并发单写者 `run daemon`、无锁信号处理、`run once/daemon/precheck --all-projects`、`spec retarget/promote/claim`、原子原语 `check paths`/`verify`/`review`/`pr handoff`、Orca `doctor` 健康检查与多项目 `serve`），所有子命令均支持 `--json` 输出与确定性退出码。 |
+| [`forgecruise/workspace_daemon.py`](../../forgecruise/workspace_daemon.py) | `WorkspaceDaemon`, `WorkspaceTickResult`, `build_project_engine` | 多项目工作区守护进程：按周期单次同步控制面分支与 `fc/state`，依托统一 `ConcurrentScheduler` 与 `ProcessFileLock` 驱动全工作区隔离项目，并暴露无副作用的 `inspect_pending_work(...)`。 |
+| [`forgecruise/handoff.py`](../../forgecruise/handoff.py) | `GitStateChannel`, `ControlPlaneSyncer` | 基于孤儿分支 `fc/state` 的跨平台交接通道与控制面同步器：全路径加 OS 级 `fcntl.flock`（`.forgecruise/state/handoff.lock`）+ 乐观 Git CAS 认领，并在独立临时 detached worktree 中执行远端 Spec 归档推送（零 `--autostash`），同步向控制台暴露本机 Dispatch 状态与失败摘录。 |
+| [`forgecruise/models.py`](../../forgecruise/models.py) | `SpecContract`, `HandoffEnvelope`, `ProjectSummary`, `RunRecord`, `TimelineStep`, `ReviewFinding`, `Lesson` | 全系统唯一的 Pydantic 领域模型与状态枚举定义源（含 `ReviewFinding.delta` / `previous_severity`、Promotion Spec、统一 `(model, effort)` 覆盖及只读 ADE 元数据字段），前后端通过 OpenAPI 自动共享。 |
+| [`forgecruise/ports.py`](../../forgecruise/ports.py) | `SpecStore`, `WorkspaceSandbox`, `WorktreeObserver`, `AgentRunner`, `GitHostAdapter` | 五大结构化扩展协议（`Protocol`）；从接口签名层面固化 `run_review` 零经验参数约束，并将非阻塞 ADE 状态投影解耦至 `WorktreeObserver`。 |
+| [`forgecruise/specs.py`](../../forgecruise/specs.py) | `FilesystemSpecStore` | 带锁保护的 Markdown + YAML 契约存储，支持 `retarget_specs` 与 `create_promotion_spec`、三色 DFS 依赖环检测，管理 `active/` 到 `archive/` 的归档迁移。 |
+| [`forgecruise/workspace.py`](../../forgecruise/workspace.py) | `GitWorktreeSandbox`, `evaluate_path_boundaries`, `build_sanitized_env` | 加固的隔离工作区沙箱：强制注入 `-c core.hooksPath=/dev/null`、剥离敏感环境变量凭据、封堵符号链接与路径穿越越界并确定性校验路径边界与 `verify_cmd`（已干净移除宿主机非沙箱 PoC 门控）。 |
+| [`forgecruise/review.py`](../../forgecruise/review.py) | `ReviewOrchestrator`, `enforce_frozen_delta_scope`, `evaluate_convergence_progress`, `partition_diff_shards`, `apply_skeptic_verdicts` | 两层零经验收敛审查编排器：第一层冻结增量范围与单调收敛守卫，第二层 Round 0 大 Diff 模块亲和分片与独立 Skeptic Verifier 误报过滤，全程强制只读工作区快照断言。 |
+| [`forgecruise/store.py`](../../forgecruise/store.py) | `RuntimeStore` | 事务加固的 SQLite（WAL 模式）运行时存储（支持只读 `mode=ro` 连接），维护 `specs_index`、`runs`、`timeline_steps`、`review_findings`、`events`、`control_intents`、`local_prs` 与 `local_commit_statuses` 表。 |
+| [`forgecruise/engine/`](../../forgecruise/engine/) | `workflow.py` (`WorkflowEngine`), `planner.py`, `convergence.py`, `merge_queue.py`, `promotion.py`, `reconciler.py` | 拆解为 6 个高内聚核心模块的编排内核：工作流协调、拓扑与路径重叠调度规划、有界收敛与后端 `ReviewFinding.delta` 计算、按目标分支串行化且支持试合并复验的统一 Merge Queue、Promotion Spec 集成流转以及启动期中断任务对账恢复。 |
+| [`forgecruise/scheduler.py`](../../forgecruise/scheduler.py) | `ConcurrentScheduler`, `ProcessFileLock`, `OrchestratorLockError`, `SchedulerSummary` | 统一单项目与多项目的事件驱动线程池调度器：基于 `wakeup_event` 即时补位、`fcntl.flock(LOCK_EX \| LOCK_NB)` 跨进程单写者锁（不删 inode 且 fork 安全）、按 FIFO 排空 SQLite `control_intents` 队列、信号量限流及两阶段优雅停机。 |
+| [`forgecruise/runners/`](../../forgecruise/runners/) | `_protocol.py`, `MockRunner`, `CodexRunner`, `AntigravityRunner` | 共享 stdin 提示协议与统一 `(model, effort)` 映射（`_protocol.py`），支撑零算力剧本执行器（`mock.py`）、`codex exec --json`（`codex.py`）与 Antigravity CLI（`antigravity.py`）。 |
+| [`forgecruise/ade/orca.py`](../../forgecruise/ade/orca.py) | `resolve_orca_cli_bin`, `OrcaCLIClient`, `OrcaWorktreeSandbox`, `OrcaWorktreeObserver`, `OrcaAgentRunner` | 轻量级 **Coding 专用** Orca ADE 集成后端：Linux 安全二进制解析（规避 `/usr/bin/orca`）、零焦点抢占后台 worktree、非阻塞 `WorktreeObserver` 状态与 PR/MR 链接投影，以及仅负责 Coding/Auto-Fix 的连续会话 `OrcaAgentRunner`（独立审查始终走无头 `review_runner`）。 |
+| [`forgecruise/hosts/`](../../forgecruise/hosts/) | `_common.py`, `LocalGitAdapter`, `GitHubCLIAdapter`, `GitLabAdapter`, `BitbucketAdapter` | 共享 HTTP 重试/鉴权/PR 元数据工具（`_common.py`），支撑离线双树合并器（`local.py`）、GitHub `gh pr` + GitHub App（`github.py`）、GitLab REST（`gitlab.py`）与 Bitbucket Cloud/Server（`bitbucket.py` / `bitbucket_cloud.py` / `bitbucket_server.py`）。 |
+| [`forgecruise/harness/`](../../forgecruise/harness/) | `compute_telemetry`, `build_harness_snapshot`, `FilesystemLessonStore`, `LessonInjector` | 耗时与质量遥测聚合、诚实口径失败聚类、只读改进建议生成，以及仅向编码阶段注入激活经验的筛选器。 |
+| [`forgecruise/api/app.py`](../../forgecruise/api/app.py) | `create_app`, `create_workspace_app` | 真正只读的 `/api/*` REST 接口（SQLite `mode=ro` 连接池 + `GET /api/projects` + `?project=`/`?owner=` 筛选）与单轮询器异步 `/api/events` SSE 广播器（支持 `since_id`/`epoch`/`Last-Event-ID` 游标与 `event: reset` 重置恢复）及 `web/dist` 静态托管。 |
+| [`forgecruise/cli/main.py`](../../forgecruise/cli/main.py) | `app`, `main`（委托 `bot_setup.py` / `doctor.py` / `scaffold.py` / `demo.py`） | 精简的 `Typer` + `Rich` 命令行入口（含 `run once --drain`、`run daemon`、`run precheck`、原子原语 `spec claim`/`check paths`/`verify`/`review`/`pr handoff`、`spec retarget/promote`、`bot setup/verify`、`doctor` 与 `serve`），全命令支持 `--json` 与确定性退出码。 |
 
 ### 2. 三视图只读 Web 工程控制台（`web/`）
 
 | 模块路径 | 职责说明 |
 | --- | --- |
 | [`web/scripts/export_openapi.py`](../../web/scripts/export_openapi.py) | 从 `forgecruise.api.app` 导出确定性 OpenAPI JSON，供 `openapi-typescript` 生成 [`schema.d.ts`](../../web/src/api/schema.d.ts)。 |
-| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装（含 `listProjects()`、`project`/`owner`/`include_body`/`include_archived`/`phase`/`limit` 筛选参数）及按事件作用域分发的 `EventSource("/api/events")` 实时自动刷新 Hook。 |
-| [`web/src/App.tsx`](../../web/src/App.tsx) | 顶部命令栏集成 `Specs`/`Runs`/`Harness` 三视图导航、**Project 切换器（`All Projects` 或单项目）**、**Owner 筛选器（`All` / `Mine` 持久化至 `localStorage` / 团队成员）**、全量 URL 查询参数双向同步、防抖分作用域 SSE 刷新及明暗主题切换。 |
-| [`web/src/views/SpecsView.tsx`](../../web/src/views/SpecsView.tsx) | Live-Ops 分区 Specs 工作台：顶部 Live Ops 漏斗统计与运行中任务直跳胶囊、高对比度 `Needs You` 横幅（无待处理门控时零占位）、严格三分区（`Active Pipeline` / `Draft Pool` / `Archive`）与多维组合筛选/分组栏。 |
-| [`web/src/components/SpecTable.tsx`](../../web/src/components/SpecTable.tsx) | 默认高密度单行 Specs 表格视图：区分 `Runnable`/`Blocked` 就绪态、集成分支与 Promotion 进度条、阻塞上游跳转、PR/Run 快捷跳转与可折叠分组。 |
-| [`web/src/components/StacksDagView.tsx`](../../web/src/components/StacksDagView.tsx) | `Active Pipeline` 专属集成分支栈与左至右拓扑深度 DAG 视图：展示 Promotion 栈合并进度条，悬停节点无抖动高亮上游阻塞项与下游依赖项。 |
-| [`web/src/utils/convergence.ts`](../../web/src/utils/convergence.ts) | 纯函数轮次归组与收敛差分工具：按 `round_num` 归组执行步骤与审查发现、区分主步骤与轻量校验微步骤（`path_check`/`pr_sync`）、计算跨轮收敛标签（`fixed`/`recurred`/`escalated`/`new`/`open`）与阶段延迟瀑布流分段。 |
-| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 实时执行监控与轮次收敛调试器：支持可搜索、按阶段筛选且限高独立滚动的 Run 侧边栏、运行中实时秒级计时器、跨轮阶段延迟瀑布流、可点击外链 PR 与 `Changed Files` 子标签页、可折叠 `Round N` 卡片、紧凑微步骤状态条以及内联挂载于审查步骤下方的跨轮收敛发现列表与日志/Diff 折叠面板。 |
-| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 高信噪比 Harness 诊断视图：默认聚焦未解决风险（支持切换查看已解决历史建议）、展示四态 `Total Runs` 分布与假阳性过滤率指标、人类可读四阶段 `P50`/`P95` 延迟、可折叠单行摘要失败聚类，以及支持全文检索与 `source_run_id` 直跳 `Runs` 的 `specs/lessons/` 经验目录。 |
-| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：按需懒加载 `GET /api/specs/{id}` 全量契约并提供安全 Markdown `Rendered`/`Raw` 切换，展示 Owner/Reviewers/Dispatch Mode、远端 Dispatch 错误摘录、完整 Run 历史、外链 PR、Promotion 成员互跳、上下游依赖状态导航与一键复制 CLI 命令。 |
+| [`web/src/api/client.ts`](../../web/src/api/client.ts) | 纯 `GET` 类型化请求封装及对齐后端游标/重置契约的 `useLiveEvents` Hook：以初始 `overview.latest_event_id` 与 `event_epoch` 启动一次 `/api/events` 连接（后续 `overview` 刷新绝不重连），注册全部后端 SSE 事件并在收到 `reset` 时触发全量快照重载与新水位续传。 |
+| [`web/src/App.tsx`](../../web/src/App.tsx) | 顶部命令栏集成 `Specs`/`Runs`/`Harness` 三视图、Project/Owner 切换、URL 双向同步、过滤代际 + 按资源独立请求序号（避免跨资源响应被误丢弃）、终端 `run.*`/`lesson.*` 分作用域防抖刷新，以及切项目时清理待执行定时器与重置 `discoveredOwners`。 |
+| [`web/src/views/SpecsView.tsx`](../../web/src/views/SpecsView.tsx) | Live-Ops 分区 Specs 工作台：直接消费后端权威 `spec.needs_you` 与 `spec.is_live` 字段、共享 Stage/ADE 徽章组件（[`StageBadges.tsx`](../../web/src/components/StageBadges.tsx)）、高对比度 `Needs You` 横幅与三分区筛选。 |
+| [`web/src/components/SpecTable.tsx`](../../web/src/components/SpecTable.tsx) | 高密度 Specs 表格视图：复用共享 [`CopyCommand.tsx`](../../web/src/components/CopyCommand.tsx) / [`clipboard.ts`](../../web/src/utils/clipboard.ts)（剥离控制字符、支持非 localhost HTTP 回退与诚实失败提示）及共享 Stage/ADE 徽章。 |
+| [`web/src/components/StacksDagView.tsx`](../../web/src/components/StacksDagView.tsx) | 多项目感知的集成分支栈与 DAG 视图：按每条 Spec 的 `project_default_branch` 与真实 Promotion 成员 ID 分组（不与 `"multi"` 比较），并通过 Kahn 拓扑排序显式检出并标注自环（`Self-Loop Cycle`）、多节点环（`Dependency Cycle`）与受环阻塞节点（`Blocked by Cycle`），彻底消除空 Stage 1 幽灵列。 |
+| [`web/src/utils/timeline.ts`](../../web/src/utils/timeline.ts) | 精简纯函数时间线与瀑布流展示工具：按 `round_num` 归组步骤与后端标注的 `ReviewFinding`、区分主步骤与微步骤（`path_check`/`pr_sync`），并确保并行/零耗时瀑布流分段严格有限且总宽不超过 100%（彻底删除手写启发式发现匹配器）。 |
+| [`web/src/utils/markdown.tsx`](../../web/src/utils/markdown.tsx) | 基于 `react-markdown` + `remark-gfm` 的 memo 化安全 Markdown 渲染器：禁用原始 HTML、对链接与图片分别执行严格 `http:`/`https:` 协议白名单并阻止远程图片自动拉取，完整支持 GFM 表格、嵌套列表、清单、`C#` 标题与 `snake_case` 标识符。 |
+| [`web/src/views/RunsView.tsx`](../../web/src/views/RunsView.tsx) | 实时执行监控与轮次调试器：按 `(project_id, activeRunId, detailRevision)` 精准拉取详情（无关 Run 的 SSE 绝不重复请求）、展示清晰错误与 `Retry` 恢复按钮、直接渲染后端 `ReviewFinding.delta`（对 `null` 历史发现诚实无标注），并优先展示每 Run/项目配置的 `max_autofix_rounds`。 |
+| [`web/src/views/HarnessView.tsx`](../../web/src/views/HarnessView.tsx) | 高信噪比 Harness 诊断视图：支持跨项目经验命令自动附加带安全 Shell 引用的 `-p <project_id>` 及带项目作用域的 `source_run_id` / 失败聚类跳转。 |
+| [`web/src/components/SpecDrawer.tsx`](../../web/src/components/SpecDrawer.tsx) | 侧滑契约抽屉：严格按 `(project_id, spec.id)` 隔离跨项目同名 Spec，将实时列表元数据叠加到已拉取详情上而不覆盖 `body_markdown`，并在契约修订变化时自动重拉详情。 |
 
 ---
 
@@ -50,17 +53,17 @@ ForgeCruise 采用与 FastAPI、Pydantic 一致的**顶层扁平化包结构**�
 
 ```mermaid
 flowchart TD
-    Start["WorkflowEngine.tick()"] --> Recover["reconcile_interrupted_runs() 启动对账恢复"]
-    Recover --> ResumeApproved["检查已获人工批准的 awaiting_pr_approval 任务并合入"]
-    ResumeApproved --> Claim["按 depends_on 已合入 + 并发槽位认领 ready Spec"]
-    Claim --> Prepare["GitWorktreeSandbox.prepare_worktree()"]
+    Start["ConcurrentScheduler / WorkflowEngine.tick()"] --> Recover["reconciler.py 启动对账恢复"]
+    Recover --> Intents["排空 SQLite control_intents 事务队列"]
+    Intents --> Claim["planner.py 按 depends_on 与路径重叠策略认领 ready Spec"]
+    Claim --> Prepare["GitWorktreeSandbox.prepare_worktree() (可选 OrcaWorktreeObserver 投影)"]
     Prepare --> Inject["LessonInjector.select_for_coding() (仅匹配 active 经验)"]
     Inject --> Code["AgentRunner.run_coding(request, active_lessons)"]
-    Code --> Guard["check_path_boundaries() + Spec 防篡改校验"]
+    Code --> Guard["check_path_boundaries() (符号链接封堵) + Spec 防篡改校验"]
     Guard -->|"越界"| Pause2["暂停: path_boundary_violation"]
     Guard -->|"通过"| SyncPR["commit_all(禁用 hooks) + host.ensure_pull_request()"]
-    SyncPR --> Review["ReviewOrchestrator 三层收敛审查 (零经验注入 + 只读断言 + 可选 PoC 沙箱门控)"]
-    Review -->|"确认 Blocker/Major (附 PoC 失败摘录) 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
+    SyncPR --> Review["ReviewOrchestrator 两层收敛审查 (零经验注入 + 只读断言 + Skeptic Verifier)"]
+    Review -->|"确认 Blocker/Major 且未超限"| AutoFix["run_coding(is_autofix=True, active_lessons)"]
     AutoFix --> Guard
     Review -->|"超出 max_autofix_rounds"| Pause3["暂停: circuit_breaker_tripped"]
     Review -->|"0 Blocker & 0 Major"| Verify["run_verify(清洗环境变量) + 检查托管 CI"]
@@ -68,16 +71,16 @@ flowchart TD
     Verify -->|"失败且超限"| Pause3
     Verify -->|"全部通过"| BranchGate{"目标分支受保护且未获 PR 审批?"}
     BranchGate -->|"是"| Pause4["暂停: awaiting_pr_approval"]
-    BranchGate -->|"否"| Merge["host.merge_pull_request() + archive_spec()"]
+    BranchGate -->|"否"| Merge["merge_queue.py 试合并复验 + host.merge_pull_request() + 临时 worktree 归档"]
 ```
 
 ---
 
 ## 三、两个值得重点关注的工程实现细节
 
-1. **为什么 `LocalGitAdapter.merge_pull_request` 使用 `git merge-tree --write-tree` + `commit-tree` + `read-tree -u -m`？**
-   在本地单仓开发时，工程师的主工作区通常正检出在 `main` 分支，且工作区里可能存有尚未提交的 `specs/` 草稿文件。传统 `git checkout` + `git merge --squash` 很容易受未提交文件干扰甚至误把草稿卷入合并提交。采用 Git 底层双树管道命令可在完全不污染未触碰工作区文件的前提下完成冲突检测、Squash 提交构建与安全快进更新。
-2. **为什么跨进程 CLI 操作也能实时触发浏览器 SSE 刷新？**
-   当工程师在另一个终端窗口执行 `forgecruise spec approve` 或 `forgecruise pr approve` 时，该进程直接写入 SQLite WAL 的 `events` 自增账本。`forgecruise serve` 进程中的 `/api/events` 生成器一方面监听进程内 `asyncio.Queue` 实时推送，另一方面在空闲心跳周期按游标增量轮询 `events` 表，从而零消息中间件实现跨进程毫秒级至秒级浏览器同步。
+1. **为什么 `LocalGitAdapter.merge_pull_request` 使用 `git merge-tree --write-tree` + `commit-tree` + `read-tree -u -m`，而远端控制面归档采用临时 detached worktree？**
+   在本地单仓开发时，工程师的主工作区通常正检出在 `main` 分支且可能包含未提交草稿。双树底层管道命令可在不污染工作区的前提下完成冲突检测与 Squash 合并；同样，多项目控制面归档在临时 detached worktree 中基于 `origin/<branch>` 提交并推送（零 `--autostash`），彻底避免破坏工程师本地未提交修改。
+2. **为什么跨进程 CLI 操作也能通过单轮询器异步 SSE 零风暴同步到浏览器？**
+   CLI 写操作写入 SQLite WAL 的 `events` 自增账本（或在守护进程持锁时写入 `control_intents` 由 `ConcurrentScheduler` 执行）。`forgecruise serve` 进程以严格 `mode=ro` 打开 SQLite，由单个后台轮询器聚合 WAL 事件与只读 `fc/state` 快照并按 `(event_epoch, latest_event_id)` 游标向所有客户端扇出；前端首次从 `overview` 水位订阅且不因后续刷新重连，仅在收到显式 `reset` 时执行全量快照重置并续传。
 
 想深入了解遥测诊断与经验闭环机制，请继续阅读 [Harness 自演进详解](harness-evolution.md)。

@@ -209,11 +209,9 @@ def test_full_integration_branch_and_promotion_lifecycle_with_autofix_and_merge_
     assert autofix_steps[0].lessons_injected == ["LES-001"]
 
     # Verify Promotion PR body includes Markdown rollup table of merged member Specs
-    pr_row = runtime_store._conn.execute(  # noqa: SLF001
-        "SELECT body FROM local_prs WHERE number = ?", (promo_run.pr_number,)
-    ).fetchone()
-    assert pr_row is not None
-    pr_body = str(pr_row["body"])
+    assert isinstance(engine.host, LocalGitAdapter)
+    pr_body = engine.host.pr_store.get_local_pr_body(pr_number=promo_run.pr_number)
+    assert pr_body is not None
     assert "FIX-001" in pr_body and "alice" in pr_body
     assert "FIX-002" in pr_body and "bob" in pr_body
 

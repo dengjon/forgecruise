@@ -199,6 +199,13 @@ def test_bitbucket_server_lifecycle_version_concurrency_and_human_approval(
             assert parsed["url"].startswith("https://bitbucket.corp.internal/")
             return _json_resp({}, status=204)
 
+        if url.endswith("/rest/branch-utils/1.0/projects/ENG/repos/payments/branches") and (
+            method == "DELETE"
+        ):
+            assert headers["Authorization"] == f"Bearer {bot_secret}"
+            assert parsed["name"] == "refs/heads/fc/FEAT-005-bitbucket-adapter"
+            return _json_resp({}, status=204)
+
         raise AssertionError(f"Unexpected Bitbucket Server HTTP call: {method} {url}")
 
     def fake_git(
@@ -380,7 +387,16 @@ def test_bitbucket_cloud_lifecycle_checks_approval_and_merge(tmp_path: Path) -> 
             assert parsed["close_source_branch"] is True
             return _json_resp({"state": "MERGED", "merge_commit": {"hash": "11223344aabb"}})
 
-        if url.endswith("/commit/998877665544/statuses") and method == "GET":
+        if url.endswith("/pullrequests/88/diffstat") and method == "GET":
+            return _json_resp({"values": [{"status": "modified"}]})
+
+        if url.endswith("/commit/998877665544"):
+            return _json_resp({"hash": "998877665544" + "0" * 28})
+        if (
+            url.endswith("/commit/998877665544/statuses")
+            or url.endswith("/commit/998877665544" + "0" * 28 + "/statuses")
+            and method == "GET"
+        ):
             return _json_resp({"values": state["builds"]})
 
         if url.endswith("/commit/998877665544/statuses/build") and method == "POST":

@@ -10,11 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { ReviewFinding, TimelineStep } from "./api/client";
 import {
-  annotateFindingsConvergence,
   buildWaterfallSegments,
   groupTimelineByRound,
   isUnresolvedOrRecurred,
-} from "./utils/convergence";
+} from "./utils/timeline";
 import {
   computeElapsedMs,
   formatDurationMs,
@@ -653,7 +652,7 @@ describe("Shared Frontend Utilities", () => {
     expect(screen.getByText("Bad")).toBeInTheDocument();
   });
 
-  it("groups timeline rounds, preserves multiple coding attempts, separates micro-steps, and computes cross-round finding deltas", () => {
+  it("groups timeline rounds, preserves multiple coding attempts, separates micro-steps, and renders backend finding deltas", () => {
     const baseNow = Date.parse("2026-12-21T12:05:00Z");
     const steps: TimelineStep[] = [
       {
@@ -771,6 +770,7 @@ describe("Shared Frontend Utilities", () => {
         line: 22,
         title: "Missing cursor digit check",
         detail: "Guard int() conversion.",
+        delta: "fixed",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -785,6 +785,7 @@ describe("Shared Frontend Utilities", () => {
         line: 45,
         title: "Unvalidated redirect URL target",
         detail: "Reject javascript URLs.",
+        delta: "recurred",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -799,6 +800,7 @@ describe("Shared Frontend Utilities", () => {
         line: 90,
         title: "Lock release race on WAL checkpoint",
         detail: "Ensure finally unlocks.",
+        delta: "escalated",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -814,6 +816,7 @@ describe("Shared Frontend Utilities", () => {
         title: "Unvalidated redirect target scheme",
         detail: "Still accepts unsafe protocol.",
         origin_finding_id: "f-r0-recur",
+        delta: "recurred",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -827,7 +830,10 @@ describe("Shared Frontend Utilities", () => {
         file_path: "app/store.py",
         line: 92,
         title: "WAL checkpoint lock release race causes deadlock",
-        detail: "Fallback match by file_path + category + tokens escalated to blocker.",
+        detail: "Escalated to blocker.",
+        origin_finding_id: "f-r0-escalate",
+        delta: "escalated",
+        previous_severity: "minor",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -842,6 +848,7 @@ describe("Shared Frontend Utilities", () => {
         line: 14,
         title: "Nullable field lacks default guard",
         detail: "Introduced in autofix round.",
+        delta: "new",
         disposition: "active",
         disposition_reason: "",
         evidence_trace: "",
@@ -857,6 +864,7 @@ describe("Shared Frontend Utilities", () => {
         title: "False positive missing import",
         detail: "Verifier proved import exists.",
         original_severity: "blocker",
+        delta: null,
         disposition: "refuted_by_verifier",
         disposition_reason: "Static symbol check confirmed helper is imported.",
         evidence_trace: "",
@@ -872,6 +880,7 @@ describe("Shared Frontend Utilities", () => {
         title: "Out of scope wording suggestion",
         detail: "Outside allowed paths.",
         original_severity: "major",
+        delta: null,
         disposition: "downgraded_out_of_scope",
         disposition_reason: "File outside spec allowed_paths.",
         evidence_trace: "",
@@ -912,25 +921,11 @@ describe("Shared Frontend Utilities", () => {
     expect(groups[2].status).toBe("running");
     expect(groups[2].durationMs).toBe(20_000);
 
-    // Cross-round deltas
-    const annotated = annotateFindingsConvergence(findings, steps);
-    const byId = new Map(annotated.map((item) => [item.finding.id, item]));
-
-    expect(byId.get("f-r0-fixed")?.delta).toBe("fixed");
-    expect(byId.get("f-r0-recur")?.delta).toBe("recurred");
-    expect(byId.get("f-r0-escalate")?.delta).toBe("escalated");
-
-    expect(byId.get("f-r1-recur")?.delta).toBe("recurred");
-    expect(byId.get("f-r1-escalate")?.delta).toBe("escalated");
-    expect(byId.get("f-r1-escalate")?.previousSeverity).toBe("minor");
-    expect(byId.get("f-r1-new")?.delta).toBe("new");
-
-    expect(byId.get("f-r1-refuted")?.delta).toBe("filtered");
-    expect(byId.get("f-r1-refuted")?.isFiltered).toBe(true);
-    expect(byId.get("f-r1-oos")?.delta).toBe("filtered");
-
+    // Backend-computed cross-round deltas are preserved directly without heuristics
+    const byId = new Map(findings.map((item) => [item.id, item]));
     expect(isUnresolvedOrRecurred(byId.get("f-r0-fixed")!)).toBe(false);
     expect(isUnresolvedOrRecurred(byId.get("f-r1-refuted")!)).toBe(false);
+    expect(isUnresolvedOrRecurred(byId.get("f-r1-oos")!)).toBe(false);
     expect(isUnresolvedOrRecurred(byId.get("f-r1-recur")!)).toBe(true);
     expect(isUnresolvedOrRecurred(byId.get("f-r1-escalate")!)).toBe(true);
     expect(isUnresolvedOrRecurred(byId.get("f-r1-new")!)).toBe(true);
@@ -2277,8 +2272,9 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     render(<App />);
 
-    // Flush initial load microtasks
+    // Flush initial load microtasks so overview watermark seeds SSE subscription
     await act(async () => {
+      await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -2287,7 +2283,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     expect(source).toBeDefined();
     fetchMock.mockClear();
 
-    // 1. Emit lesson.updated -> after 300ms debounce, ONLY /api/harness refreshes
+    // 1. Emit lesson.updated -> after 300ms debounce, /api/harness and /api/overview refresh
     act(() => {
       for (const fn of source.listeners.get("lesson.updated") ?? []) {
         fn(new Event("lesson.updated"));
@@ -2300,8 +2296,8 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       await Promise.resolve();
     });
 
-    const lessonUrls = fetchMock.mock.calls.map(([u]) => String(u));
-    expect(lessonUrls).toEqual(["/api/harness"]);
+    const lessonUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
+    expect(lessonUrls).toEqual(["/api/harness", "/api/overview"]);
 
     fetchMock.mockClear();
 
@@ -2328,7 +2324,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
 
     fetchMock.mockClear();
 
-    // 3. Emit spec.approved -> refreshes ONLY overview and specs summary
+    // 3. Emit spec.approved -> refreshes overview, projects, and specs summary
     act(() => {
       for (const fn of source.listeners.get("spec.approved") ?? []) {
         fn(new Event("spec.approved"));
@@ -2341,7 +2337,34 @@ describe("ForgeCruise 3-View Engineering Console", () => {
     });
 
     const specUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
-    expect(specUrls).toEqual(["/api/overview", "/api/specs?include_body=false"]);
+    expect(specUrls).toEqual([
+      "/api/overview",
+      "/api/projects",
+      "/api/specs?include_body=false",
+    ]);
+
+    fetchMock.mockClear();
+
+    // 4. Emit terminal run.merged -> refreshes harness and projects alongside overview/specs/runs
+    act(() => {
+      for (const fn of source.listeners.get("run.merged") ?? []) {
+        fn(new Event("run.merged"));
+      }
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+    });
+
+    const terminalUrls = fetchMock.mock.calls.map(([u]) => String(u)).sort();
+    expect(terminalUrls).toEqual([
+      "/api/harness",
+      "/api/overview",
+      "/api/projects",
+      "/api/runs",
+      "/api/specs?include_body=false",
+    ]);
   });
 
   it("upgrades Runs view with search/phase filters, live ticking timer, stage waterfall, clickable PR, Changed Files, and round-grouped inline findings convergence", async () => {
@@ -2364,7 +2387,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
         verify_ms: 0,
         changed_files: [
           "web/src/views/RunsView.tsx",
-          "web/src/utils/convergence.ts",
+          "web/src/utils/timeline.ts",
         ],
         started_at: startedAgoIso,
         finished_at: null,
@@ -2529,6 +2552,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             line: 40,
             title: "Missing timer cleanup on unmount",
             detail: "Clear interval inside useEffect cleanup.",
+            delta: "fixed",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2543,6 +2567,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             line: 88,
             title: "Unchecked external PR URL protocol",
             detail: "Validate http or https scheme.",
+            delta: "open",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2553,10 +2578,11 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             round_num: 0,
             severity: "minor",
             category: "state",
-            file_path: "web/src/utils/convergence.ts",
+            file_path: "web/src/utils/timeline.ts",
             line: 120,
             title: "Round collapse key leaks across runs",
             detail: "Namespace collapse map by run id.",
+            delta: "open",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2572,6 +2598,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             title: "External PR link still permits non-http protocol",
             detail: "Use isSafeHttpUrl helper.",
             origin_finding_id: "find-r0-b",
+            delta: "recurred",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2582,10 +2609,13 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             round_num: 1,
             severity: "blocker",
             category: "state",
-            file_path: "web/src/utils/convergence.ts",
+            file_path: "web/src/utils/timeline.ts",
             line: 124,
             title: "Round collapse key leaks across runs causing stale view",
             detail: "Escalated because switching runs hides active round.",
+            origin_finding_id: "find-r0-c",
+            delta: "escalated",
+            previous_severity: "minor",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2600,6 +2630,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             line: 155,
             title: "Missing aria-expanded on round toggle",
             detail: "Add aria-expanded attribute.",
+            delta: "new",
             disposition: "active",
             disposition_reason: "",
             evidence_trace: "",
@@ -2610,11 +2641,12 @@ describe("ForgeCruise 3-View Engineering Console", () => {
             round_num: 1,
             severity: "minor",
             category: "correctness",
-            file_path: "web/src/utils/convergence.ts",
+            file_path: "web/src/utils/timeline.ts",
             line: 12,
             title: "Refuted empty array crash claim",
             detail: "Verifier proved early return guards empty array.",
             original_severity: "blocker",
+            delta: null,
             disposition: "refuted_by_verifier",
             disposition_reason: "Guarded by findings.length === 0 early return.",
             evidence_trace: "",
@@ -2726,7 +2758,7 @@ describe("ForgeCruise 3-View Engineering Console", () => {
       within(filesPanel).getByText("web/src/views/RunsView.tsx"),
     ).toBeInTheDocument();
     expect(
-      within(filesPanel).getByText("web/src/utils/convergence.ts"),
+      within(filesPanel).getByText("web/src/utils/timeline.ts"),
     ).toBeInTheDocument();
 
     // 5. Run sidebar phase filtering and search across id/spec/branch/#PR

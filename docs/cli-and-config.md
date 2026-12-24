@@ -90,24 +90,24 @@ default_verify_cmd: "$FORGECRUISE_STATE_DIR/venv/bin/pytest -q"
 
 ### Optional Orca ADE Backend (`.forgecruise/local.yaml`)
 
-Keep Orca settings machine-local in gitignored `.forgecruise/local.yaml` so shared repositories stay 100% ADE-free. Recommended Hybrid Approach A pairs visible Orca Coding/Auto-Fix sessions with a decoupled headless OS-sandboxed `review_runner`:
+Keep Orca settings machine-local in gitignored `.forgecruise/local.yaml` so shared repositories stay 100% ADE-free. Orca ADE is **Coding-only** (`OrcaAgentRunner` + `OrcaWorktreeObserver`); always pair `runner: orca` with a decoupled headless OS-sandboxed `review_runner` (`antigravity` or `codex`):
 
 ```yaml
 # .forgecruise/local.yaml (gitignored)
 sandbox: orca                    # git | orca (env: FORGECRUISE_SANDBOX)
 runner: orca                     # mock | codex | antigravity | orca
 review_runner: antigravity       # headless OS-sandboxed reviewer (env: FORGECRUISE_REVIEW_RUNNER)
-review_antigravity_model: null   # optional model override for headless Antigravity review
+coding_model: null               # unified stage model (mapped to agy / codex / orca)
+coding_effort: null              # none | low | medium | high | xhigh | max
+review_model: null               # unified independent review model
+review_effort: null              # none | low | medium | high | xhigh | max
+converge_model: null             # optional model override for shared Converge stage
+converge_effort: null            # optional effort override for shared Converge stage
 orca:
   cli_bin: null                  # auto-resolves ORCA_CLI_COMMAND -> orca-dev -> orca-ide (Linux) -> orca
   repo_selector: null            # optional explicit Orca repo selector (auto-matched/registered by default)
   coding_agent: antigravity      # Orca agent id for coding/auto-fix
-  coding_model: null
-  coding_effort: null
   surface: chat                  # chat | terminal (chat preserves session_ref across Auto-Fix)
-  review_agent: null             # fallback when runner=orca is also used for review
-  review_model: null
-  review_effort: null
   setup_policy: skip             # inherit | run | skip
   environment: null              # optional paired Orca environment selector
   turn_timeout_sec: null         # optional override (precedence: request > turn_timeout_sec > stage timeout)
@@ -205,9 +205,11 @@ host: local           # local | github
 | `max_coding_continuations` | `2` | Progress-aware coding continuations allowed after timeout when worktree diff advances (`0`–`5`; env: `FORGECRUISE_MAX_CODING_CONTINUATIONS`). |
 | `spec_dir` | `"specs"` | Control-root-relative directory containing `active/`, `archive/`, and `lessons/`. |
 | `sandbox` | `"git"` | Isolated worktree backend: `git` or `orca` (env: `FORGECRUISE_SANDBOX`). |
-| `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, `antigravity`, or `orca` (env: `FORGECRUISE_RUNNER`). |
-| `review_runner` | `null` | Optional dedicated runner for Independent Review (e.g. headless `antigravity` or `codex` when `runner: orca`; env: `FORGECRUISE_REVIEW_RUNNER`). |
-| `review_antigravity_model` | `null` | Optional model override when `review_runner` is `antigravity`. |
+| `runner` | `"mock"` | Agent execution backend: `mock`, `codex`, `antigravity`, or `orca` (Coding-only; env: `FORGECRUISE_RUNNER`). |
+| `review_runner` | `null` | Optional dedicated headless runner for Independent Review (`antigravity` or `codex`, required when `runner: orca`; env: `FORGECRUISE_REVIEW_RUNNER`). |
+| `coding_model` / `coding_effort` | `null` | Unified Coding/Auto-Fix `(model, effort)` defaults (`none \| low \| medium \| high \| xhigh \| max`) mapped uniformly to `agy`, `codex`, and `orca` (env: `FORGECRUISE_CODING_MODEL`, `FORGECRUISE_CODING_EFFORT`; overridable per Spec). |
+| `review_model` / `review_effort` | `null` | Unified Independent Review `(model, effort)` defaults mapped uniformly across runners (env: `FORGECRUISE_REVIEW_MODEL`, `FORGECRUISE_REVIEW_EFFORT`; overridable per Spec). |
+| `converge_model` / `converge_effort` | `null` | Unified Shared Converge `(model, effort)` defaults (env: `FORGECRUISE_CONVERGE_MODEL`, `FORGECRUISE_CONVERGE_EFFORT`). |
 | `orca` | `null` | Optional `OrcaConfig` block (`cli_bin`, `coding_agent`, `surface`, `setup_policy`, `turn_timeout_sec`, `auto_register_repo`, etc.). |
 | `host` | `"local"` | Pull Request backend: `local`, `github`, `gitlab`, or `bitbucket`. |
 | `host_auth` | `null` | Structured auth settings for GitLab / Bitbucket (`provider`, `flavor`, `api_base_url`, `token_env`, `token_file`, `human_token_env`). |
@@ -223,7 +225,7 @@ host: local           # local | github
 | `default_promotion_merge_strategy` | `"merge"` | Default merge strategy for Promotion Specs (`promote_from`). |
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
-| `review_policy` | `ReviewPolicyConfig()` | Three-layer Convergent Review settings (frozen-delta scoping, sharding, Skeptic Verifier, and PoC verification gate; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -243,17 +245,9 @@ review_policy:
   max_review_shards: 6                    # 1..16
   max_parallel_shards: 3                  # 1..8
   skeptic_verifier_mode: auto             # auto | off | blocking_only | all
-  skeptic_verifier_runner: null           # optional runner override (mock | codex | antigravity | orca)
-  skeptic_verifier_antigravity_model: null
-
-  # Layer 3: Ephemeral sandbox PoC verification gate ("No Repro, No Block")
-  poc_gate_mode: off                      # off | core_paths | blocking_only
-  poc_path_globs: ["**"]                  # matched in core_paths mode
-  poc_categories: ["correctness", "boundary", "security"]
-  poc_inconclusive_policy: keep_blocking  # keep_blocking | downgrade
-  poc_timeout_sec: 120                    # 10..600 seconds per PoC execution
-  poc_max_findings_per_round: 5           # 1..20 findings audited per round
-  poc_test_cmd_template: null             # supports {test_path}; auto-resolves pytest for .py paths
+  skeptic_verifier_runner: null           # optional headless runner override (mock | codex | antigravity)
+  skeptic_verifier_model: null            # unified Skeptic Verifier model override
+  skeptic_verifier_effort: null           # none | low | medium | high | xhigh | max
 ```
 
 | Field | Default | Description |
@@ -266,14 +260,7 @@ review_policy:
 | `shard_diff_threshold_bytes` | `49152` | Byte threshold above which Round-0 diffs shard (`8192`–`524288`). |
 | `max_review_shards` / `max_parallel_shards` | `6` / `3` | Upper bounds on Round-0 shard count (`1`–`16`) and concurrent shard workers (`1`–`8`). |
 | `skeptic_verifier_mode` | `"auto"` | Controls adversarial false-positive filtering (`auto` skips `MockRunner`, or `off`, `blocking_only`, `all`). |
-| `skeptic_verifier_runner` / `skeptic_verifier_antigravity_model` | `null` | Optional dedicated runner and Antigravity model for independent Skeptic Verification. |
-| `poc_gate_mode` | `"off"` | Enables Layer 3 ephemeral sandbox PoC execution (`off`, `core_paths`, or `blocking_only`). |
-| `poc_path_globs` | `["**"]` | Repository globs selecting files eligible for PoC verification when `poc_gate_mode: core_paths`. |
-| `poc_categories` | `["correctness", "boundary", "security"]` | Finding categories eligible for PoC verification. |
-| `poc_inconclusive_policy` | `"keep_blocking"` | Handling for syntax/import/collection/timeout PoC errors: `keep_blocking` (safe default) or `downgrade` (strict mode). |
-| `poc_timeout_sec` | `120` | Hard per-PoC execution timeout inside the detached scratch worktree (`10`–`600` seconds). |
-| `poc_max_findings_per_round` | `5` | Maximum blocking findings verified by PoC execution per review round (`1`–`20`). |
-| `poc_test_cmd_template` | `null` | Command template with `{test_path}` placeholder; auto-resolves `$FORGECRUISE_STATE_DIR/venv/bin/pytest -q {test_path}` (or `pytest -q {test_path}`) for `.py` test paths when unset. |
+| `skeptic_verifier_runner` / `skeptic_verifier_model` / `skeptic_verifier_effort` | `null` | Optional dedicated headless runner and unified `(model, effort)` overrides for independent Skeptic Verification. |
 
 ---
 
@@ -340,7 +327,7 @@ forgecruise check paths <ID> --worktree <dir> [--base-sha <sha>] [--path .] [--p
 forgecruise verify <ID> --worktree <dir> [--stage dispatch|converge] [--cmd "..."] [--path .] [--project <id>] [--json]
 
 # Epistemically isolated 0-lessons review with read-only worktree check (exit 0 pass, 1 blocking findings)
-forgecruise review <ID> --worktree <dir> [--base-sha <sha>] [--runner mock|codex|antigravity|orca] [--round 0] [--path .] [--project <id>] [--json]
+forgecruise review <ID> --worktree <dir> [--base-sha <sha>] [--runner mock|codex|antigravity] [--round 0] [--path .] [--project <id>] [--json]
 
 # Path-guarded commit, Bot PR creation/update, and fc/state ready_for_converge handoff
 forgecruise pr handoff <ID> --worktree <dir> [--base-sha <sha>] [--message "..."] \
@@ -405,9 +392,24 @@ forgecruise serve --host 127.0.0.1 --port 8787
 forgecruise serve --path /path/to/engineering-specs -p my-service --port 8787
 
 # Serve multi-project Team Console across all projects in workspace.yaml (read-only GET + SSE)
-# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Board, Runs, Harness
+# Supports GET /api/projects and ?project=<id>&owner=<handle> filtering across Specs, Runs, Harness
 forgecruise serve --path /path/to/engineering-specs --host 0.0.0.0 --port 8787
 
 # Spin up an isolated temporary repository pre-populated across all states
 forgecruise serve --demo-workspace --port 8787
 ```
+
+
+## Upgrade from the monolithic engine
+
+Stop old workers before upgrading and back up the runtime database together with its WAL.
+Finish outstanding local simulated PRs first. Local PRs and statuses now live in
+`local_host.db` and are not imported from the old runtime tables. Open the upgraded
+writer before serving the read-only API to migrate the runtime database to schema v3.
+Retry pending approvals without verification fingerprints to review the current contract.
+
+Remove all `poc_*` settings. The host PoC gate was removed and those keys are rejected.
+Move model settings to `coding_model`, `review_model`, `converge_model` and
+`review_policy.skeptic_verifier_model`. Replace `FORGECRUISE_ANTIGRAVITY_MODEL`
+with `FORGECRUISE_CODING_MODEL`. Move Orca coding model and effort to the top
+level and remove Orca review settings. Choose a headless reviewer for Orca coding.

@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 import yaml
 from forgecruise.config import (
-    ENV_ANTIGRAVITY_MODEL,
+    ENV_CODING_EFFORT,
+    ENV_CODING_MODEL,
     ENV_CODING_TIMEOUT_SEC,
+    ENV_CONVERGE_EFFORT,
+    ENV_CONVERGE_MODEL,
     ENV_GITHUB_APP_PRIVATE_KEY,
     ENV_GITHUB_APP_PRIVATE_KEY_B64,
     ENV_GITHUB_APP_PRIVATE_KEY_PATH,
@@ -21,6 +24,8 @@ from forgecruise.config import (
     ENV_HOST_ID,
     ENV_MAX_CODING_CONTINUATIONS,
     ENV_OWNER,
+    ENV_REVIEW_EFFORT,
+    ENV_REVIEW_MODEL,
     ENV_REVIEW_TIMEOUT_SEC,
     ENV_RUNNER,
     ENV_WORKER_ROLE,
@@ -54,6 +59,7 @@ from forgecruise.models import (
     FindingSeverity,
     MergeStrategy,
     NeedsHumanGate,
+    ReasoningEffort,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -310,8 +316,10 @@ def test_sqlite_wal_store_persistence_and_sse_broker(temp_repo: Path) -> None:
         assert len(detail.findings) == 1
         assert detail.findings[0].severity == FindingSeverity.MINOR
 
+        from forgecruise.projections import build_spec_views
+
         spec_store.set_status(base_spec.id, SpecStatus.NEEDS_HUMAN)
-        views = reopened.build_spec_views(spec_store.list_specs())
+        views = build_spec_views(reopened, spec_store.list_specs())
         by_id = {view.id: view for view in views}
         assert by_id["FIX-001"].dependents == ["FEAT-001"]
         assert by_id["FIX-001"].active_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
@@ -376,12 +384,22 @@ def test_config_env_overrides_runner_host_and_model_without_mutating_yaml(
         env={
             ENV_RUNNER: "codex",
             ENV_HOST: "local",
-            ENV_ANTIGRAVITY_MODEL: "gemini-2.5-pro",
+            ENV_CODING_MODEL: "gemini-2.5-pro",
+            ENV_CODING_EFFORT: "high",
+            ENV_REVIEW_MODEL: "gpt-5",
+            ENV_REVIEW_EFFORT: "medium",
+            ENV_CONVERGE_MODEL: "claude-opus",
+            ENV_CONVERGE_EFFORT: "max",
         },
     )
     assert overridden.runner == RunnerKind.CODEX
     assert overridden.host == HostKind.LOCAL
-    assert overridden.antigravity_model == "gemini-2.5-pro"
+    assert overridden.coding_model == "gemini-2.5-pro"
+    assert overridden.coding_effort == ReasoningEffort.HIGH
+    assert overridden.review_model == "gpt-5"
+    assert overridden.review_effort == ReasoningEffort.MEDIUM
+    assert overridden.converge_model == "claude-opus"
+    assert overridden.converge_effort == ReasoningEffort.MAX
 
     # Disk YAML remains untouched and can be loaded raw via apply_overrides=False
     raw = load_config(
@@ -591,7 +609,7 @@ def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: 
         dispatch_verify_cmd="pytest tests/unit -q",
         converge_verify_cmd="pytest -q",
         converge_runner=RunnerKind.CODEX,
-        converge_antigravity_model="gemini-2.5-pro",
+        converge_model="gemini-2.5-pro",
         host_auth=HostAuthConfig(
             provider="bitbucket",
             flavor="server",
@@ -618,7 +636,7 @@ def test_host_auth_and_dual_loop_config_roundtrip_and_local_overrides(tmp_path: 
     assert reloaded.dispatch_verify_cmd == "pytest tests/unit -q"
     assert reloaded.converge_verify_cmd == "pytest -q"
     assert reloaded.converge_runner == RunnerKind.CODEX
-    assert reloaded.converge_antigravity_model == "gemini-2.5-pro"
+    assert reloaded.converge_model == "gemini-2.5-pro"
     assert reloaded.resolved_host_id()  # falls back to non-empty hostname
     assert reloaded.host_auth is not None
     assert reloaded.host_auth.provider == "bitbucket"
@@ -1135,7 +1153,6 @@ def test_review_policy_config_layers_and_review_request_isolation(
     assert "session_ref" not in ReviewRequest.model_fields
     assert ReviewMode.DELTA_VERIFY.value == "delta_verify"
     assert ReviewMode.SKEPTIC_VERIFY.value == "skeptic_verify"
-    assert ReviewMode.POC_GENERATION.value == "poc_generation"
 
     # Multi-layer inheritance: workspace.yaml -> project config.yaml -> local.yaml
     ws_root = tmp_path / "ws-review"
@@ -1187,8 +1204,8 @@ def test_review_policy_config_layers_and_review_request_isolation(
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    from forgecruise.cli.main import _build_engine
     from forgecruise.config import resolve_workspace
+    from forgecruise.factory import build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
     from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
     from forgecruise.runners.antigravity import AntigravityRunner
@@ -1197,7 +1214,8 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     default_policy = ReviewPolicyConfig()
     assert default_policy.skeptic_verifier_mode == "auto"
     assert default_policy.skeptic_verifier_runner is None
-    assert default_policy.skeptic_verifier_antigravity_model is None
+    assert default_policy.skeptic_verifier_model is None
+    assert default_policy.skeptic_verifier_effort is None
     assert default_policy.shard_large_diffs is True
     assert default_policy.shard_diff_threshold_bytes == 48 * 1024
     assert default_policy.max_review_shards == 6
@@ -1242,23 +1260,23 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
     with RuntimeStore(ctx.runtime_db) as store:
-        engine = _build_engine(ctx, spec_store, lesson_store, store)
+        engine = build_engine(ctx, spec_store, lesson_store, store)
         assert isinstance(engine.skeptic_verifier_runner, CodexRunner)
         assert isinstance(engine.review_orchestrator.skeptic_verifier_runner, CodexRunner)
 
-    # Antigravity skeptic_verifier_antigravity_model override
+    # Antigravity skeptic_verifier_model override
     cfg_agy = cfg.model_copy(
         update={
             "review_policy": ReviewPolicyConfig(
                 skeptic_verifier_runner=RunnerKind.ANTIGRAVITY,
-                skeptic_verifier_antigravity_model="Gemini Neon (Medium)",
+                skeptic_verifier_model="Gemini Neon (Medium)",
             )
         }
     )
     save_config(temp_repo, cfg_agy)
     ctx_agy = resolve_workspace(temp_repo, explicit_path=True)
     with RuntimeStore(ctx_agy.runtime_db) as store:
-        engine_agy = _build_engine(ctx_agy, spec_store, lesson_store, store)
+        engine_agy = build_engine(ctx_agy, spec_store, lesson_store, store)
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
@@ -1656,7 +1674,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert default_proj.sandbox == SandboxKind.GIT
     assert default_proj.runner == RunnerKind.MOCK
     assert default_proj.review_runner is None
-    assert default_proj.review_antigravity_model is None
+    assert default_proj.review_model is None
     assert default_proj.orca is None
 
     default_ws = WorkspaceConfig()
@@ -1674,10 +1692,18 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert orca_default.keep_worktree_on_needs_human is True
     assert orca_default.auto_register_repo is True
 
-    stripped = OrcaConfig(coding_agent="  codex  ", cli_bin="   ", coding_model="  gpt-5 ")
+    stripped = OrcaConfig(coding_agent="  codex  ", cli_bin="   ")
     assert stripped.coding_agent == "codex"
     assert stripped.cli_bin is None
-    assert stripped.coding_model == "gpt-5"
+
+    # Removed duplicate OrcaConfig.{coding_model, coding_effort} raise clear ConfigError
+    for legacy_orca in (
+        {"coding_model": "gpt-5"},
+        {"coding_effort": "high"},
+        {"coding_model": "gpt-5", "coding_effort": "high"},
+    ):
+        with pytest.raises(ConfigError, match="coding_model|coding_effort"):
+            OrcaConfig(**legacy_orca)  # type: ignore[arg-type]
 
     for bad_orca in (
         {"coding_agent": "   "},
@@ -1704,11 +1730,13 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     ws_cfg = WorkspaceConfig(
         sandbox=SandboxKind.GIT,
         runner=RunnerKind.MOCK,
-        orca=OrcaConfig(coding_agent="codex", coding_model="gpt-5", setup_policy="run"),
+        coding_model="gpt-5",
+        orca=OrcaConfig(coding_agent="codex", setup_policy="run"),
     )
     save_workspace_config(ws_root, ws_cfg)
     proj_dir = project_dir_path(ws_root, ws_cfg, "svc")
     proj_dir.mkdir(parents=True, exist_ok=True)
+    # Reject duplicate orca.coding_effort in YAML with clear ConfigError
     project_config_path(proj_dir).write_text(
         yaml.safe_dump(
             {
@@ -1719,13 +1747,26 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ConfigError, match="coding_effort"):
+        load_workspace_project_context(ws_root, "svc", apply_overrides=False)
+
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "svc",
+                "repo_path": str(temp_repo),
+                "coding_effort": "high",
+            }
+        ),
+        encoding="utf-8",
+    )
 
     ctx_base = load_workspace_project_context(ws_root, "svc", apply_overrides=False)
     assert ctx_base.config.sandbox == SandboxKind.GIT
+    assert ctx_base.config.coding_model == "gpt-5"
+    assert ctx_base.config.coding_effort == ReasoningEffort.HIGH
     assert ctx_base.config.orca is not None
     assert ctx_base.config.orca.coding_agent == "codex"
-    assert ctx_base.config.orca.coding_model == "gpt-5"
-    assert ctx_base.config.orca.coding_effort == "high"
     assert ctx_base.config.orca.setup_policy == "run"
 
     # Local overrides switch machine to Orca coding + headless Antigravity review
@@ -1735,7 +1776,7 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
                 "sandbox": "orca",
                 "runner": "orca",
                 "review_runner": "antigravity",
-                "review_antigravity_model": "Gemini Neon (High)",
+                "review_model": "Gemini Neon (High)",
                 "orca": {"cli_bin": "orca-ide", "turn_timeout_sec": 600},
                 "projects": {
                     "svc": {
@@ -1750,14 +1791,14 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
     assert ctx_local.config.sandbox == SandboxKind.ORCA
     assert ctx_local.config.runner == RunnerKind.ORCA
     assert ctx_local.config.review_runner == RunnerKind.ANTIGRAVITY
-    assert ctx_local.config.review_antigravity_model == "Gemini Neon (High)"
+    assert ctx_local.config.review_model == "Gemini Neon (High)"
     assert ctx_local.config.orca is not None
     assert ctx_local.config.orca.cli_bin == "orca-ide"
     assert ctx_local.config.orca.turn_timeout_sec == 600
     assert ctx_local.config.orca.repo_selector == "id:repo-svc"
     # Preserved from lower workspace/project layers
     assert ctx_local.config.orca.coding_agent == "codex"
-    assert ctx_local.config.orca.coding_effort == "high"
+    assert ctx_local.config.coding_effort == ReasoningEffort.HIGH
 
     # Env overrides beat local.yaml
     ctx_env = load_workspace_project_context(
@@ -1777,51 +1818,40 @@ def test_orca_ade_and_review_runner_config_defaults_layering_and_env_overrides(
             load_workspace_project_context(ws_root, "svc", env=bad_env)
 
 
-def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
+def test_removed_poc_gate_keys_raise_config_error_and_sqlite_tolerates_legacy_db(
     temp_repo: Path, tmp_path: Path
 ) -> None:
-    from forgecruise.models import PocGateMode, PocInconclusivePolicy, PocProposal, ReviewResult
-
-    default_policy = ReviewPolicyConfig()
-    assert default_policy.poc_gate_mode == PocGateMode.OFF
-    assert default_policy.poc_path_globs == ["**"]
-    assert default_policy.poc_categories == ["correctness", "boundary", "security"]
-    assert default_policy.poc_inconclusive_policy == PocInconclusivePolicy.KEEP_BLOCKING
-    assert default_policy.poc_timeout_sec == 120
-    assert default_policy.poc_max_findings_per_round == 5
-    assert default_policy.poc_test_cmd_template is None
-
-    for bad_kwargs in (
-        {"poc_timeout_sec": 9},
-        {"poc_timeout_sec": 601},
-        {"poc_max_findings_per_round": 0},
-        {"poc_max_findings_per_round": 21},
+    # 1. Direct ReviewPolicyConfig rejects any legacy poc_* key with actionable ConfigError
+    for bad_key, bad_val in (
+        ("poc_gate_mode", "blocking_only"),
+        ("poc_path_globs", ["forgecruise/**"]),
+        ("poc_categories", ["correctness"]),
+        ("poc_inconclusive_policy", "downgrade"),
+        ("poc_timeout_sec", 120),
+        ("poc_max_findings_per_round", 5),
+        ("poc_test_cmd_template", "pytest -q {test_path}"),
     ):
-        with pytest.raises(ValueError):
-            ReviewPolicyConfig(**bad_kwargs)
+        with pytest.raises(ConfigError, match="host PoC"):
+            ReviewPolicyConfig.model_validate({bad_key: bad_val})
 
-    proposal = PocProposal(
-        finding_id="run-001-r0-f1",
-        repro_possible=True,
-        rel_test_path="  tests/test_poc.py  ",
-        test_code="def test_x(): assert False\n",
-        test_cmd="   ",
-        rationale="Minimal reproducer.",
+    # 2. Single-repo config.yaml with poc_* raises ConfigError
+    single_repo = tmp_path / "single-legacy-poc"
+    (single_repo / ".forgecruise").mkdir(parents=True)
+    (single_repo / ".forgecruise" / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "legacy-single",
+                "review_policy": {"poc_gate_mode": "blocking_only"},
+            }
+        ),
+        encoding="utf-8",
     )
-    assert proposal.rel_test_path == "tests/test_poc.py"
-    assert proposal.test_cmd is None
-    res = ReviewResult(summary="ok", poc_proposals=[proposal])
-    assert res.poc_proposals[0].finding_id == "run-001-r0-f1"
+    with pytest.raises(ConfigError, match="poc_gate_mode"):
+        load_config(single_repo, apply_overrides=False)
 
-    # Multi-layer inheritance across workspace -> project -> local.yaml
-    ws_root = tmp_path / "ws-poc"
-    ws_cfg = WorkspaceConfig(
-        review_policy=ReviewPolicyConfig(
-            poc_gate_mode=PocGateMode.CORE_PATHS,
-            poc_path_globs=["forgecruise/**"],
-            poc_timeout_sec=180,
-        )
-    )
+    # 3. Multi-project workspace.yaml / project config.yaml / local.yaml reject poc_* keys
+    ws_root = tmp_path / "ws-poc-legacy"
+    ws_cfg = WorkspaceConfig()
     save_workspace_config(ws_root, ws_cfg)
     proj_dir = project_dir_path(ws_root, ws_cfg, "demo")
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -1830,12 +1860,17 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {
-                    "poc_max_findings_per_round": 8,
-                    "poc_test_cmd_template": "pytest -q {test_path}",
-                },
+                "review_policy": {"poc_timeout_sec": 180},
             }
         ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="poc_timeout_sec"):
+        load_workspace_project_context(ws_root, "demo", env={})
+
+    # Clean project config + legacy poc_* inside local.yaml -> ConfigError
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump({"project_name": "demo", "repo_path": str(temp_repo)}),
         encoding="utf-8",
     )
     local_overrides_path(ws_root).write_text(
@@ -1843,25 +1878,19 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
             {
                 "projects": {
                     "demo": {
-                        "review_policy": {
-                            "poc_inconclusive_policy": "downgrade",
-                        }
+                        "review_policy": {"poc_inconclusive_policy": "downgrade"},
                     }
                 }
             }
         ),
         encoding="utf-8",
     )
-    ctx = load_workspace_project_context(ws_root, "demo", env={})
-    assert ctx.config.review_policy.poc_gate_mode == PocGateMode.CORE_PATHS
-    assert ctx.config.review_policy.poc_path_globs == ["forgecruise/**"]
-    assert ctx.config.review_policy.poc_timeout_sec == 180
-    assert ctx.config.review_policy.poc_max_findings_per_round == 8
-    assert ctx.config.review_policy.poc_test_cmd_template == "pytest -q {test_path}"
-    assert ctx.config.review_policy.poc_inconclusive_policy == PocInconclusivePolicy.DOWNGRADE
+    with pytest.raises(ConfigError, match="poc_inconclusive_policy"):
+        load_workspace_project_context(ws_root, "demo", env={})
 
-    # SQLite migration on pre-FEAT-015 review_findings table adds poc_status & poc_test_excerpt
-    db_file = tmp_path / "pre-feat015.db"
+    # 4. Existing SQLite DB with legacy poc_status/poc_test_excerpt columns & legacy dispositions
+    #    must remain readable and writable without crashing.
+    db_file = tmp_path / "legacy-with-poc-cols.db"
     conn = sqlite3.connect(str(db_file))
     with conn:
         conn.executescript(
@@ -1890,7 +1919,9 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
                 origin_finding_id TEXT,
                 original_severity TEXT,
                 disposition TEXT NOT NULL DEFAULT 'active',
-                disposition_reason TEXT NOT NULL DEFAULT ''
+                disposition_reason TEXT NOT NULL DEFAULT '',
+                poc_status TEXT,
+                poc_test_excerpt TEXT NOT NULL DEFAULT ''
             );
             INSERT INTO runs (
                 id, spec_id, phase, branch_name, target_branch, started_at, updated_at
@@ -1899,10 +1930,12 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
             );
             INSERT INTO review_findings (
-                id, run_id, round_num, severity, category, file_path, line, title, detail
+                id, run_id, round_num, severity, category, file_path, line, title, detail,
+                disposition, poc_status, poc_test_excerpt
             ) VALUES (
-                'run-001-r0-f1', 'run-001', 0, 'major', 'correctness',
-                'app/service.py', 4, 'Legacy row', 'Preserved across migration'
+                'run-001-r0-f1', 'run-001', 0, 'minor', 'correctness',
+                'app/service.py', 4, 'Legacy PoC row', 'Preserved across upgrade',
+                'refuted_by_poc', 'refuted', 'old excerpt'
             );
             """
         )
@@ -1911,31 +1944,27 @@ def test_poc_gate_config_defaults_bounds_layered_merge_and_sqlite_migration(
     with RuntimeStore(db_file) as store:
         rows = store.list_findings("run-001")
         assert len(rows) == 1
-        assert rows[0].poc_status is None
-        assert rows[0].poc_test_excerpt == ""
+        assert rows[0].id == "run-001-r0-f1"
+        assert rows[0].disposition == FindingDisposition.ACTIVE
 
-        poc_row = ReviewFinding(
+        new_row = ReviewFinding(
             id="run-001-r0-f2",
             run_id="run-001",
             round_num=0,
-            severity=FindingSeverity.BLOCKER,
+            severity=FindingSeverity.MAJOR,
             category="correctness",
             file_path="app/calc.py",
             line=2,
-            title="Confirmed PoC bug",
-            detail="Fails repro test.",
-            disposition=FindingDisposition.CONFIRMED_BY_POC,
-            disposition_reason="Repro test exited 1.",
-            poc_status="confirmed",
-            poc_test_excerpt="Test path: `tests/test_poc.py`\nAssertionError",
+            title="New finding on legacy DB",
+            detail="Writes cleanly without poc columns.",
+            disposition=FindingDisposition.ACTIVE,
         )
-        store.add_findings([poc_row])
+        store.add_findings([new_row])
 
     with RuntimeStore(db_file) as reopened:
         saved = {row.id: row for row in reopened.list_findings("run-001")}
-        assert saved["run-001-r0-f2"].poc_status == "confirmed"
-        assert "AssertionError" in saved["run-001-r0-f2"].poc_test_excerpt
-        assert saved["run-001-r0-f2"].disposition == FindingDisposition.CONFIRMED_BY_POC
+        assert "run-001-r0-f2" in saved
+        assert saved["run-001-r0-f2"].title == "New finding on legacy DB"
 
 
 def test_concurrency_config_defaults_bounds_and_layered_override_precedence(
