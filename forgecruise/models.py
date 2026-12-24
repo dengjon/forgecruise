@@ -251,6 +251,51 @@ class ReviewMode(StrEnum):
     DELTA_ATTACK = "delta_attack"
     SHARD = "shard"
     SKEPTIC_VERIFY = "skeptic_verify"
+    FINAL_BLOCKER_AUDIT = "final_blocker_audit"
+
+
+class FinalAuditStatus(StrEnum):
+    """Durable lifecycle state of a run-scoped one-time `FINAL_BLOCKER_AUDIT`."""
+
+    NOT_REQUIRED = "not_required"
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
+
+
+class RunReviewAuditState(BaseModel):
+    """Durable run-scoped review audit state persisted in SQLite (`v4`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    final_audit_status: FinalAuditStatus = Field(default=FinalAuditStatus.NOT_REQUIRED)
+    final_audit_head_sha: str | None = None
+    final_audit_base_sha: str | None = None
+    final_audit_policy_digest: str | None = None
+    had_tier1_truncation: bool = False
+    reviewed_tree_oids: dict[str, int] = Field(default_factory=dict)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    claim_revision: int = Field(default=0, ge=0)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    def matches_certificate(
+        self,
+        *,
+        head_sha: str | None,
+        base_sha: str | None,
+        policy_digest: str | None,
+    ) -> bool:
+        """Return True iff `COMPLETED` matches the exact `(head_sha, base_sha, policy_digest)`."""
+        return (
+            self.final_audit_status == FinalAuditStatus.COMPLETED
+            and bool(head_sha)
+            and self.final_audit_head_sha == head_sha
+            and self.final_audit_base_sha == base_sha
+            and self.final_audit_policy_digest == policy_digest
+        )
 
 
 class ReviewCompletionStatus(StrEnum):
@@ -1000,6 +1045,7 @@ class ReviewRequest(BaseModel):
     delta_diff_text: str = Field(default="")
     delta_changed_files: list[str] = Field(default_factory=list)
     prior_findings: list[ReviewFinding] = Field(default_factory=list)
+    omitted_tier1_files: list[str] = Field(default_factory=list)
     shard_index: int | None = Field(default=None, ge=1)
     shard_total: int | None = Field(default=None, ge=1)
     max_inline_diff_bytes: int | None = Field(default=None, ge=1)
@@ -1027,6 +1073,7 @@ class ReviewResult(BaseModel):
     truncated_bytes: int = Field(default=0, ge=0)
     tier1_truncated_bytes: int = Field(default=0, ge=0)
     truncated_files: list[str] = Field(default_factory=list)
+    omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
     session_ref: str | None = None
 
     @property

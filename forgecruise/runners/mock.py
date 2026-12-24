@@ -127,6 +127,9 @@ class MockScenario:
         default_factory=dict
     )
     delta_attack_findings_by_round: dict[int, list[MockFindingSpec]] = field(default_factory=dict)
+    final_audit_findings: list[MockFindingSpec] = field(default_factory=list)
+    final_audit_findings_by_round: dict[int, list[MockFindingSpec]] = field(default_factory=dict)
+    final_audit_result: ReviewResult | None = None
     findings_by_shard: dict[tuple[int, int], list[MockFindingSpec]] = field(default_factory=dict)
     review_results_by_mode: dict[tuple[ReviewMode, int], ReviewResult] = field(default_factory=dict)
     review_results_by_stage: dict[tuple[str, ReviewMode, int], ReviewResult] = field(
@@ -377,6 +380,74 @@ class MockRunner:
                 output_log=(
                     f"MockRunner ledger audit round {request.round_num}: "
                     f"{len(resolutions)} resolution(s)"
+                ),
+                duration_ms=duration_ms,
+            )
+
+        if request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
+            duration_ms = scenario.review_duration_ms if scenario is not None else 25
+            if scenario is not None and scenario.final_audit_result is not None:
+                return scenario.final_audit_result.model_copy(deep=True)
+            if scenario is not None:
+                if request.round_num in scenario.final_audit_findings_by_round:
+                    audit_templates = list(
+                        scenario.final_audit_findings_by_round[request.round_num]
+                    )
+                else:
+                    audit_templates = list(scenario.final_audit_findings)
+                if request.shard_index is not None and (request.shard_total or 1) > 1:
+                    shard_files = {
+                        norm
+                        for raw in request.changed_files
+                        if (norm := _norm_rel_path(raw)) is not None
+                    }
+                    audit_templates = [
+                        tpl
+                        for tpl in audit_templates
+                        if (
+                            _norm_rel_path(tpl.file_path) in shard_files
+                            if tpl.file_path is not None
+                            else request.shard_index == 1
+                        )
+                    ]
+            else:
+                audit_templates = []
+            sub_suffix = f"-fa{request.shard_index}" if request.shard_index is not None else "-fa"
+            audit_findings = [
+                ReviewFinding(
+                    id=f"{request.run_id}-r{request.round_num}{sub_suffix}-f{idx + 1}",
+                    run_id=request.run_id,
+                    round_num=request.round_num,
+                    severity=tpl.severity,
+                    category=tpl.category,
+                    file_path=tpl.file_path,
+                    line=tpl.line,
+                    title=tpl.title,
+                    detail=tpl.detail,
+                    evidence_trace=tpl.evidence_trace,
+                    spec_clause=tpl.spec_clause,
+                    origin_finding_id=tpl.origin_finding_id,
+                    changed_anchor=tpl.changed_anchor,
+                    impact_anchor=tpl.impact_anchor,
+                )
+                for idx, tpl in enumerate(audit_templates)
+            ]
+            audit_blocking = sum(1 for item in audit_findings if item.severity.blocks_merge)
+            audit_summary = (
+                f"Final blocker audit reported {audit_blocking} blocking finding(s)."
+                if audit_blocking
+                else (
+                    f"Final blocker audit passed ({len(audit_findings)} non-blocking note(s))."
+                    if audit_findings
+                    else "Final blocker audit passed with 0 findings."
+                )
+            )
+            return ReviewResult(
+                summary=audit_summary,
+                findings=audit_findings,
+                output_log=(
+                    f"MockRunner final blocker audit round {request.round_num}: "
+                    f"{len(audit_findings)} finding(s)"
                 ),
                 duration_ms=duration_ms,
             )

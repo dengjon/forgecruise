@@ -12,6 +12,7 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.models import (
+    FinalAuditStatus,
     HandoffStage,
     Lesson,
     NeedsHumanGate,
@@ -71,6 +72,19 @@ def land_or_gate_with_drift_autofix(
                 gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
                 reason=reason,
                 suggested_cli=cli,
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+
+        audit_state = runtime.store.get_review_audit_state(run.id)
+        if audit_state.final_audit_status in {
+            FinalAuditStatus.RUNNING,
+            FinalAuditStatus.INCOMPLETE,
+        }:
+            return runtime.pause_cb(
+                spec,
+                run,
+                f"Cannot land PR #{current_pr.number}: final blocker audit state is "
+                f"{audit_state.final_audit_status.value}.",
                 handoff_stage=HandoffStage.CONVERGE,
             )
 
@@ -149,6 +163,7 @@ def land_or_gate_with_drift_autofix(
             sync_pr=True,
             check_remote_ci=True,
             commit_round0=True,
+            skip_review=bool(spec.is_promotion and not spec.integration_review),
             post_review_comments=True,
         )
         run, ok = convergence.run_autofix_round(

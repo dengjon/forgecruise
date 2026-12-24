@@ -581,6 +581,7 @@ def build_review_prompt_with_telemetry(
     is_delta_attack = request.review_mode == ReviewMode.DELTA_ATTACK
     is_shard = request.review_mode == ReviewMode.SHARD
     is_skeptic = request.review_mode == ReviewMode.SKEPTIC_VERIFY
+    is_final_audit = request.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
     shard_idx = request.shard_index or 1
     shard_tot = request.shard_total or 1
     changed_str = ", ".join(request.changed_files) or "(none)"
@@ -596,6 +597,24 @@ def build_review_prompt_with_telemetry(
             f"- Head SHA: `{request.head_sha}`",
             f"- Changed files: `{changed_str}`",
         ]
+    elif is_final_audit:
+        subcall_suffix = (
+            f" (Subcall {shard_idx}/{shard_tot}, round {request.round_num})"
+            if request.shard_index is not None and request.shard_total is not None
+            else f" (round {request.round_num})"
+        )
+        header_lines = [
+            f"# Independent Final Blocker Audit — {request.spec.id}: {request.spec.title}",
+            "You are an independent read-only cumulative final blocker auditor.",
+            f"- Review Mode: `{request.review_mode.value}`{subcall_suffix}",
+            f"- Base SHA: `{request.base_sha}`",
+            f"- Head SHA: `{request.head_sha}`",
+            f"- Audited files: `{changed_str}`",
+        ]
+        if request.omitted_tier1_files:
+            header_lines.append(
+                f"- Previously omitted Tier-1 files: `{', '.join(request.omitted_tier1_files)}`"
+            )
     elif is_ledger_audit:
         header_lines = [
             f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}",
@@ -667,6 +686,20 @@ def build_review_prompt_with_telemetry(
             "severity (`major|minor|nit`) if the real defect is non-blocking or overstated.",
             "- Never escalate severity upward, never fabricate new findings, and emit one "
             "verdict per candidate `finding_id`.",
+        ]
+    elif is_final_audit:
+        rubric_lines = [
+            "## Final Blocker Audit Mandate (Cumulative High-Risk Only)",
+            "- Scope: Perform a cumulative read-only audit across previously omitted Tier-1 "
+            "intervals and cross-module interface pairs (`base_sha..head_sha`).",
+            "- Strict Blocking Focus: Report ONLY reproducible `blocker` or high-risk `major` "
+            "defects involving security/path-boundary escapes, data loss or corruption, "
+            "concurrency/race/deadlock bugs, or broken state-machine and cross-module interface "
+            "invariants.",
+            "- Evidence Requirement: Every reported defect MUST include a concrete `file:line` "
+            "premise and `evidence_trace` showing execution path -> failure trigger.",
+            "- Suppress stylistic nits, naming preferences, and speculative refactors; return an "
+            "empty `findings` list when no reproducible high-risk blockers remain.",
         ]
     elif is_ledger_audit:
         rubric_lines = [
@@ -759,6 +792,12 @@ def build_review_prompt_with_telemetry(
         diff_heading = f"## Auto-Fix Delta Diff (`{prev_sha}..{request.head_sha}`)"
     elif is_shard:
         diff_heading = f"## Shard {shard_idx}/{shard_tot} Unified Diff"
+    elif is_final_audit:
+        diff_heading = (
+            f"## Final Blocker Audit Cumulative Diff (Subcall {shard_idx}/{shard_tot})"
+            if request.shard_index is not None and request.shard_total is not None
+            else "## Final Blocker Audit Cumulative Diff"
+        )
     elif is_skeptic:
         diff_heading = "## Candidate File Unified Diff"
     else:

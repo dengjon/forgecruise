@@ -293,6 +293,9 @@ class ReviewPolicyConfig(BaseModel):
     max_parallel_shards: int = Field(default=3, ge=1, le=8)
     max_coverage_recovery_shards: int = Field(default=6, ge=0, le=24)
     fail_closed_on_tier1_truncation: bool = Field(default=True)
+    promotion_final_audit: bool = Field(default=True)
+    final_audit_on_truncation: bool = Field(default=True)
+    final_audit_max_subcalls: int = Field(default=4, ge=1, le=12)
 
     @model_validator(mode="before")
     @classmethod

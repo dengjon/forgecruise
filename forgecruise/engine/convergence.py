@@ -18,7 +18,8 @@ from forgecruise.engine._convergence_ops import (
 )
 from forgecruise.engine._review_ops import (
     CoverageWarningTracker,
-    execute_review_step,
+    evaluate_pre_round_audit_guard,
+    execute_review_step_for_cfg,
     run_convergent_review,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -119,10 +120,8 @@ class ConvergenceLoop:
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = []
-        round_counts: list[int] = []
-        round_fps: list[set[str]] = []
-        round_prior_closed: list[bool] = []
-        seen_tree_oids: dict[str, int] = {}
+        round_counts, round_fps, round_prior_closed = [], [], []
+        seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
         last_verify_fp, skip_local = initial_last_verify_fp, cfg.skip_initial_local_checks
         last_diff, first_iter = "", True
@@ -146,17 +145,13 @@ class ConvergenceLoop:
             boundary = self.runtime.sandbox.check_path_boundaries(
                 worktree_path, base_sha, eval_spec
             )
-            self.runtime.record_step(
-                run.id,
-                round_num,
-                StepKind.PATH_CHECK,
-                StepStatus.PASSED if boundary.passed else StepStatus.FAILED,
-                (
-                    f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
-                    if boundary.passed
-                    else boundary.reason
-                ),
+            b_summary = (
+                f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
+                if boundary.passed
+                else boundary.reason
             )
+            b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
+            self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
             run = self.runtime.store.update_run(
                 run.model_copy(update={"changed_files": boundary.changed_files})
             )
@@ -176,14 +171,11 @@ class ConvergenceLoop:
 
             # 2. Commit BEFORE review & verify (NEVER after verify!)
             if (round_num > initial_round) or (first_iter and cfg.commit_round0):
-                msg = (
-                    f"{spec.kind.value}: {spec.title} ({spec.id})"
-                    if round_num == 0
-                    else (
-                        f"fix: address {cfg.commit_scope} review and verification feedback "
-                        f"(round {round_num})"
-                    )
+                fix_msg = (
+                    f"fix: address {cfg.commit_scope} review and verification feedback "
+                    f"(round {round_num})"
                 )
+                msg = f"{spec.kind.value}: {spec.title} ({spec.id})" if round_num == 0 else fix_msg
                 head_sha = self.runtime.sandbox.commit_all(worktree_path, msg)
             else:
                 head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
@@ -203,6 +195,7 @@ class ConvergenceLoop:
             )
             if paused_tree is not None:
                 return _fail(paused_tree)
+            self.runtime.store.record_reviewed_tree_oid(run.id, last_committed_tree_oid, round_num)
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
@@ -225,24 +218,31 @@ class ConvergenceLoop:
                     return _fail(run)
                 cov_warns.flush(current_pr)
             elif current_pr is not None and (
-                run.pr_number != current_pr.number
-                or run.pr_url != current_pr.url
-                or run.pr_approved != current_pr.approved
+                (run.pr_number, run.pr_url, run.pr_approved)
+                != (current_pr.number, current_pr.url, current_pr.approved)
             ):
-                run = self.runtime.store.update_run(
-                    run.model_copy(
-                        update={
-                            "pr_number": current_pr.number,
-                            "pr_url": current_pr.url,
-                            "pr_approved": current_pr.approved,
-                        }
-                    )
-                )
+                pr_upd = {
+                    "pr_number": current_pr.number,
+                    "pr_url": current_pr.url,
+                    "pr_approved": current_pr.approved,
+                }
+                run = self.runtime.store.update_run(run.model_copy(update=pr_upd))
             first_iter = False
 
-            # 4. Epistemically Isolated 0-Lessons Independent Review
+            # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)
+            paused_audit, skip_local = evaluate_pre_round_audit_guard(
+                self.runtime,
+                spec=spec,
+                run=run,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                cfg=cfg,
+                skip_local=skip_local,
+            )
+            if paused_audit is not None:
+                return _fail(paused_audit)
             if not skip_local and not cfg.skip_review:
-                rev_status, run, blocking, prior_closed = execute_review_step(
+                rev_status, run, blocking, prior_closed = execute_review_step_for_cfg(
                     self.runtime,
                     spec=spec,
                     eval_spec=eval_spec,
@@ -253,14 +253,10 @@ class ConvergenceLoop:
                     last_diff=last_diff,
                     changed_files=boundary.changed_files,
                     round_num=round_num,
-                    stage=cfg.stage,
-                    review_label=cfg.review_label,
-                    review_runner=cfg.review_runner,
+                    cfg=cfg,
                     prev_head_sha=prev_head_sha,
                     frozen_ledger=frozen_ledger,
                     current_pr=current_pr,
-                    post_review_comments=cfg.post_review_comments,
-                    handoff_stage=cfg.handoff_stage,
                     stop_event=stop_event,
                     coverage_warnings=cov_warns,
                 )
@@ -290,6 +286,10 @@ class ConvergenceLoop:
                         return _fail(paused)
                     round_num += 1
                     brief = "\n".join(f"- [{f.severity.value}] {f.title}" for f in blocking[:5])
+                    zero_msg = (
+                        f"Convergence guard tripped: Auto-Fix round {round_num} made "
+                        "zero worktree changes after review failure."
+                    )
                     run, cont = self.run_autofix_round(
                         spec,
                         eval_spec,
@@ -303,10 +303,7 @@ class ConvergenceLoop:
                         immutability_guard,
                         cfg,
                         stop_event,
-                        zero_change_msg=(
-                            f"Convergence guard tripped: Auto-Fix round {round_num} made "
-                            "zero worktree changes after review failure."
-                        ),
+                        zero_change_msg=zero_msg,
                         zero_change_excerpt=brief,
                     )
                     if not cont:
