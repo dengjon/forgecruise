@@ -1103,6 +1103,8 @@ class CodingRequest(BaseModel):
     continuation_context: str = Field(default="")
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    allowed_paths_mode: AllowedPathsMode = Field(default=AllowedPathsMode.HARD)
+    protected_paths: list[str] = Field(default_factory=list)
 
 
 class CodingResult(BaseModel):
@@ -1214,6 +1216,8 @@ class ReviewRequest(BaseModel):
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    boundary_check: PathBoundaryCheck | None = Field(default=None)
+    test_integrity_mode: TestIntegrityMode = Field(default=TestIntegrityMode.AUDIT)
 
 
 class ReviewResult(BaseModel):

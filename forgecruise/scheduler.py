@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from forgecruise import __version__
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _normalize_worker_role
+from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
     ControlIntent,
@@ -1599,11 +1600,12 @@ class ConcurrentScheduler:
                 if intent.kind == ControlIntentKind.DRAIN:
                     continue
                 try:
-                    # While draining, defer new RETRY and APPROVE_PR submissions so only
-                    # already-in-flight workers execute to completion.
+                    # While draining, defer new RETRY, APPROVE_PR, and APPROVE_BOUNDARY submissions
+                    # so only already-in-flight workers execute to completion.
                     if self._is_drain_requested() and intent.kind in {
                         ControlIntentKind.RETRY,
                         ControlIntentKind.APPROVE_PR,
+                        ControlIntentKind.APPROVE_BOUNDARY,
                     }:
                         continue
 
@@ -1689,6 +1691,16 @@ class ConcurrentScheduler:
                             or (latest is not None and latest.phase == RunPhase.MERGED)
                             or (
                                 in_flight_entry is not None and in_flight_entry.kind == "approve_pr"
+                            )
+                        ):
+                            self._apply_intent_done(proj, intent)
+                            continue
+                        if intent.kind == ControlIntentKind.APPROVE_BOUNDARY and (
+                            latest is not None
+                            and latest.id == payload.get("run_id")
+                            and (
+                                latest.boundary_approval is not None
+                                or latest.phase != RunPhase.NEEDS_HUMAN
                             )
                         ):
                             self._apply_intent_done(proj, intent)
@@ -1779,6 +1791,54 @@ class ConcurrentScheduler:
                             self._fail_intent(proj, intent, str(exc))
                         else:
                             self._apply_intent_done(proj, intent)
+                        continue
+
+                    if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+                        if (
+                            spec.archived
+                            or spec.status
+                            in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+                            or (latest is not None and latest.phase == RunPhase.MERGED)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id}: Spec is terminal/draft.",
+                            )
+                            continue
+                        if in_flight_entry is not None:
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Cannot approve boundary for {spec.id}: run is already in flight.",
+                            )
+                            continue
+                        raw_target_run = payload.get("run_id")
+                        raw_target_rev = payload.get("pause_revision")
+                        raw_target_sha = payload.get("head_sha")
+                        if (
+                            latest is None
+                            or not isinstance(raw_target_run, str)
+                            or latest.id != raw_target_run
+                            or latest.phase != RunPhase.NEEDS_HUMAN
+                            or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                            or not isinstance(raw_target_sha, str)
+                            or latest.head_sha != raw_target_sha
+                            or isinstance(raw_target_rev, bool)
+                            or not isinstance(raw_target_rev, int)
+                            or latest.pause_revision != raw_target_rev
+                            or latest.boundary_check is None
+                            or not latest.boundary_check.waivable
+                            or bool(latest.boundary_check.nonwaivable_reasons)
+                        ):
+                            self._fail_intent(
+                                proj,
+                                intent,
+                                f"Stale or non-waivable approve_boundary intent for {spec.id}.",
+                            )
+                            continue
+                        # Valid pending APPROVE_BOUNDARY intents remain PENDING until atomic
+                        # worker pickup via WorkPlanner -> claim_spec_run().
                         continue
 
                     if intent.kind == ControlIntentKind.APPROVE_PR:
@@ -2106,6 +2166,15 @@ class ConcurrentScheduler:
                             break
                         if candidate.id in in_flight_spec_ids:
                             continue
+                        cached_plan = proj.engine.planner.get_cached_plan(candidate.id)
+                        resumed_boundary_intent = (
+                            cached_plan.boundary_intent
+                            if (
+                                cached_plan is not None
+                                and cached_plan.action == RESUME_AFTER_BOUNDARY_APPROVAL
+                            )
+                            else None
+                        )
                         claim_stage = proj.engine._resolve_claim_stage(
                             candidate,
                             effective_role=effective_role,
@@ -2113,8 +2182,20 @@ class ConcurrentScheduler:
                         )
                         claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
                         if claim_result is None:
+                            if resumed_boundary_intent is not None:
+                                updated_intent = proj.engine.store.get_intent(
+                                    resumed_boundary_intent.id
+                                )
+                                if (
+                                    updated_intent is not None
+                                    and updated_intent.status == ControlIntentStatus.FAILED
+                                ):
+                                    self._intents_failed += 1
                             continue
                         run_record, active_lessons = claim_result
+                        if resumed_boundary_intent is not None:
+                            self._intents_applied += 1
+                            self._remember_dedupe(proj.project_id, resumed_boundary_intent)
                         spec_abort = threading.Event()
                         worker_stop = self._make_worker_stop_event(spec_abort)
                         fut = executor.submit(

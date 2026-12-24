@@ -15,17 +15,21 @@ from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forgecruise.config import ReviewPolicyConfig
+from forgecruise.config import BoundaryPolicyConfig, ReviewPolicyConfig
 from forgecruise.models import (
+    AllowedPathsMode,
+    ChangedFileStatus,
     CodeAnchor,
     DiffManifestEntry,
     DiffShard,
     EffectiveRunnerIdentity,
+    FileChangeKind,
     FindingDelta,
     FindingDisposition,
     FindingSeverity,
     FindingVerificationVerdict,
     LedgerResolutionVerdict,
+    PathBoundaryCheck,
     ReasoningEffort,
     ReviewCompletionStatus,
     ReviewFinding,
@@ -35,6 +39,7 @@ from forgecruise.models import (
     ReviewScopePolicy,
     SkepticExecutionSummary,
     SpecContract,
+    TestIntegrityMode,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
 from forgecruise.runners._protocol import (
@@ -43,7 +48,11 @@ from forgecruise.runners._protocol import (
     truncate_utf8_bytes,
 )
 from forgecruise.runners.mock import MockRunner
-from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
+from forgecruise.workspace import (
+    combine_stop_events,
+    match_repo_path_rule,
+    resolve_subprocess_stop_event,
+)
 
 if TYPE_CHECKING:
     from forgecruise.engine._helpers import RunnerRelation
@@ -111,7 +120,7 @@ class ReadOnlyReviewViolationError(RuntimeError):
 def _normalize_rel_path(path: str | None) -> str | None:
     if path is None:
         return None
-    cleaned = path.strip().replace("\\", "/")
+    cleaned = unicodedata.normalize("NFC", path.strip()).replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned or None
@@ -464,6 +473,171 @@ def _format_untouched_file_context(
     return "".join(out_parts)
 
 
+def _scope_boundary_check_for_shard(
+    boundary_check: PathBoundaryCheck | None,
+    *,
+    shard_files: Sequence[str] | None,
+    test_integrity_mode: TestIntegrityMode,
+    is_subset: bool,
+) -> PathBoundaryCheck | None:
+    """Propagate shard-scoped signals plus global verification-control/typo/budget signals."""
+    if boundary_check is None:
+        return None
+
+    verif_controls = (
+        []
+        if test_integrity_mode == TestIntegrityMode.OFF
+        else list(boundary_check.verification_control_files)
+    )
+    if not is_subset or not shard_files:
+        mod_del_tests = (
+            []
+            if test_integrity_mode == TestIntegrityMode.OFF
+            else list(boundary_check.modified_or_deleted_test_files)
+        )
+        return boundary_check.model_copy(
+            update={
+                "verification_control_files": verif_controls,
+                "modified_or_deleted_test_files": mod_del_tests,
+            }
+        )
+
+    shard_set = {norm for raw in shard_files if (norm := _normalize_rel_path(raw)) is not None}
+    shard_lower = {item.lower() for item in shard_set}
+
+    def _in_shard(path: str) -> bool:
+        norm = _normalize_rel_path(path)
+        return norm is not None and (norm in shard_set or norm.lower() in shard_lower)
+
+    scoped_mod_del = (
+        []
+        if test_integrity_mode == TestIntegrityMode.OFF
+        else [p for p in boundary_check.modified_or_deleted_test_files if _in_shard(p)]
+    )
+    scoped_added = [p for p in boundary_check.added_test_files if _in_shard(p)]
+    scoped_advisory = [p for p in boundary_check.advisory_outside_allowed if _in_shard(p)]
+    scoped_changed = [p for p in boundary_check.changed_files if _in_shard(p)]
+    scoped_statuses = [st for st in boundary_check.file_statuses if _in_shard(st.path)]
+
+    return boundary_check.model_copy(
+        update={
+            "changed_files": scoped_changed or list(shard_files),
+            "file_statuses": scoped_statuses,
+            "advisory_outside_allowed": scoped_advisory,
+            "added_test_files": scoped_added,
+            "modified_or_deleted_test_files": scoped_mod_del,
+            "verification_control_files": verif_controls,
+            # Keep dot_typo_roots and diff_stats global across shards.
+            "dot_typo_roots": list(boundary_check.dot_typo_roots),
+            "diff_stats": boundary_check.diff_stats,
+        }
+    )
+
+
+def _build_delta_boundary_check(
+    *,
+    spec: SpecContract,
+    delta_manifest: Sequence[DiffManifestEntry] | None,
+    delta_changed_files: Sequence[str],
+    cumulative_boundary: PathBoundaryCheck | None,
+    boundary_policy: BoundaryPolicyConfig,
+    test_integrity_mode: TestIntegrityMode,
+) -> PathBoundaryCheck | None:
+    """Build Round >= 1 boundary signals combining `--no-renames -z` delta statuses + globals.
+
+    Crucially classifies tests newly added in Round 0 and modified/deleted in Round 1+ as
+    `modified_or_deleted_test_files` for that round's `DELTA_ATTACK` audit.
+    """
+    if cumulative_boundary is None and not delta_manifest and not delta_changed_files:
+        return None
+
+    status_by_path: dict[str, FileChangeKind] = {}
+    if delta_manifest:
+        for entry in delta_manifest:
+            norm = _normalize_rel_path(entry.path)
+            if not norm:
+                continue
+            code = entry.change_kind[:1].upper()
+            if code == "A":
+                kind = FileChangeKind.ADDED
+            elif code == "D":
+                kind = FileChangeKind.DELETED
+            else:
+                kind = FileChangeKind.MODIFIED
+            status_by_path[norm] = kind
+    for raw in delta_changed_files:
+        norm = _normalize_rel_path(raw)
+        if norm and norm not in status_by_path:
+            status_by_path[norm] = FileChangeKind.MODIFIED
+
+    delta_paths = sorted(status_by_path)
+    delta_statuses = [
+        ChangedFileStatus(path=path, change_kind=status_by_path[path]) for path in delta_paths
+    ]
+
+    verif_controls: set[str] = set()
+    mod_del_tests: set[str] = set()
+    added_tests: set[str] = set()
+    advisory_outside: set[str] = set()
+
+    if test_integrity_mode != TestIntegrityMode.OFF:
+        if cumulative_boundary is not None:
+            verif_controls.update(cumulative_boundary.verification_control_files)
+            delta_set = set(delta_paths)
+            for item in cumulative_boundary.modified_or_deleted_test_files:
+                norm_item = _normalize_rel_path(item)
+                if norm_item and norm_item in delta_set:
+                    mod_del_tests.add(norm_item)
+
+        for path, kind in status_by_path.items():
+            is_verif = any(
+                match_repo_path_rule(path, rule, case_insensitive=True)
+                for rule in boundary_policy.verification_control_paths
+            )
+            if is_verif:
+                verif_controls.add(path)
+                continue
+            is_test = any(
+                match_repo_path_rule(path, rule, case_insensitive=True)
+                for rule in boundary_policy.test_paths
+            )
+            if is_test:
+                if kind == FileChangeKind.ADDED:
+                    added_tests.add(path)
+                else:
+                    mod_del_tests.add(path)
+
+    if cumulative_boundary is not None:
+        delta_set = set(delta_paths)
+        for item in cumulative_boundary.advisory_outside_allowed:
+            norm_item = _normalize_rel_path(item)
+            if norm_item and norm_item in delta_set:
+                advisory_outside.add(norm_item)
+
+    if spec.allowed_paths and boundary_policy.allowed_paths_mode == AllowedPathsMode.ADVISORY:
+        for path in delta_paths:
+            in_allowed = any(match_repo_path_rule(path, rule) for rule in spec.allowed_paths)
+            in_auth = any(
+                match_repo_path_rule(path, rule) for rule in spec.authorized_protected_paths
+            )
+            if not (in_allowed or in_auth):
+                advisory_outside.add(path)
+
+    base = cumulative_boundary or PathBoundaryCheck(passed=True)
+    return base.model_copy(
+        update={
+            "changed_files": delta_paths or list(base.changed_files),
+            "file_statuses": delta_statuses,
+            "advisory_outside_allowed": sorted(advisory_outside),
+            "added_test_files": sorted(added_tests),
+            "modified_or_deleted_test_files": sorted(mod_del_tests),
+            "verification_control_files": sorted(verif_controls),
+            "dot_typo_roots": list(base.dot_typo_roots),
+            "diff_stats": base.diff_stats,
+        }
+    )
+
+
 def _extract_skeptic_context_for_findings(
     full_diff_text: str,
     findings: Sequence[ReviewFinding],
@@ -475,6 +649,7 @@ def _extract_skeptic_context_for_findings(
     base_sha: str | None = None,
     prev_head_sha: str | None = None,
     allow_worktree_head: bool | None = None,
+    delta_diff_text: str = "",
 ) -> tuple[str, list[str], set[str]]:
     """Build exact diff + missing-caller context for `findings` and report missing-context IDs.
 
@@ -507,6 +682,30 @@ def _extract_skeptic_context_for_findings(
         else:
             diff_by_norm[norm] = (norm, chunk_text)
             diff_by_lower[norm.lower()] = (norm, chunk_text)
+
+    if delta_diff_text.strip():
+        delta_by_norm: dict[str, str] = {}
+        for file_path, chunk_text in split_unified_diff_by_file(delta_diff_text):
+            norm = _normalize_rel_path(file_path)
+            if norm is None:
+                continue
+            delta_by_norm[norm] = delta_by_norm.get(norm, "") + chunk_text
+        ref_range = (
+            f"{prev_head_sha[:8]}..{head_sha[:8]}"
+            if prev_head_sha and head_sha
+            else "prev_head_sha..head_sha"
+        )
+        for norm, delta_chunk in delta_by_norm.items():
+            labeled_delta = f"\n# Incremental Delta Diff ({ref_range}): {norm}\n{delta_chunk}"
+            if norm in diff_by_norm:
+                prev_path, prev_chunk = diff_by_norm[norm]
+                combined = (prev_path, prev_chunk + labeled_delta)
+                diff_by_norm[norm] = combined
+                diff_by_lower[norm.lower()] = combined
+            else:
+                entry = (norm, labeled_delta.lstrip("\n"))
+                diff_by_norm[norm] = entry
+                diff_by_lower[norm.lower()] = entry
 
     # Collect per-finding referenced paths and focus line numbers.
     finding_paths: dict[str, list[str]] = {}
@@ -544,6 +743,13 @@ def _extract_skeptic_context_for_findings(
 
     if has_fileless and full_diff_text.strip():
         matched_chunks.append(full_diff_text)
+        if delta_diff_text.strip():
+            ref_range = (
+                f"{prev_head_sha[:8]}..{head_sha[:8]}"
+                if prev_head_sha and head_sha
+                else "prev_head_sha..head_sha"
+            )
+            matched_chunks.append(f"\n# Incremental Delta Diff ({ref_range})\n{delta_diff_text}")
         for fb in fallback_changed_files:
             norm_fb = _normalize_rel_path(fb)
             if norm_fb and norm_fb not in seen_matched:
@@ -632,6 +838,7 @@ def extract_diff_slice_for_findings(
     head_sha: str | None = None,
     base_sha: str | None = None,
     prev_head_sha: str | None = None,
+    delta_diff_text: str = "",
 ) -> tuple[str, list[str]]:
     """Extract full-PR diff chunks + missing caller/candidate file context for `findings`."""
     sliced_diff, sliced_files, _missing = _extract_skeptic_context_for_findings(
@@ -643,6 +850,7 @@ def extract_diff_slice_for_findings(
         head_sha=head_sha,
         base_sha=base_sha,
         prev_head_sha=prev_head_sha,
+        delta_diff_text=delta_diff_text,
     )
     return sliced_diff, sliced_files
 
@@ -4127,6 +4335,12 @@ class ReviewOrchestrator:
                 )
         return result.model_copy(update=updates)
 
+    def _resolve_boundary_policy(self) -> BoundaryPolicyConfig:
+        raw = getattr(self.sandbox, "boundary_policy", None)
+        if isinstance(raw, BoundaryPolicyConfig):
+            return raw
+        return BoundaryPolicyConfig()
+
     def _execute_planned_review_pass(
         self,
         *,
@@ -4147,6 +4361,8 @@ class ReviewOrchestrator:
         effective_review_timeout: int | None,
         wall_start: float,
         stop_event: threading.Event | None,
+        boundary_check: PathBoundaryCheck | None = None,
+        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
     ) -> tuple[ReviewResult, DiffCoverageReport, int]:
         """Execute planned shards + bounded Tier-1 coverage recovery and reconcile byte union."""
         max_inline = active_policy.max_inline_diff_bytes
@@ -4195,6 +4411,12 @@ class ReviewOrchestrator:
                 else list(full_changed_files)
             )
             is_delta_mode = mode in {ReviewMode.DELTA_ATTACK, ReviewMode.DELTA_VERIFY}
+            scoped_boundary = _scope_boundary_check_for_shard(
+                boundary_check,
+                shard_files=shard_files,
+                test_integrity_mode=test_integrity_mode,
+                is_subset=bool(set_shard_meta and planned is not None),
+            )
             return ReviewRequest(
                 run_id=run_id,
                 spec=spec,
@@ -4216,6 +4438,8 @@ class ReviewOrchestrator:
                 timeout_sec=call_timeout,
                 model=spec.review_model,
                 effort=spec.review_effort,
+                boundary_check=scoped_boundary,
+                test_integrity_mode=test_integrity_mode,
             )
 
         is_multi_shard = len(plan.shards) >= 2
@@ -4391,6 +4615,7 @@ class ReviewOrchestrator:
         effective_review_timeout: int | None,
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
+        delta_diff_text: str = "",
     ) -> tuple[
         list[ReviewFinding],
         list[FindingVerificationVerdict],
@@ -4493,6 +4718,7 @@ class ReviewOrchestrator:
             base_sha=base_sha,
             prev_head_sha=prev_head_sha if use_delta else None,
             allow_worktree_head=allow_worktree_head,
+            delta_diff_text=delta_diff_text if use_delta else "",
         )
         context_logs = list(grounding_logs)
         if missing_context_ids:
@@ -4664,6 +4890,8 @@ class ReviewOrchestrator:
         active_policy: ReviewPolicyConfig,
         effective_review_timeout: int | None,
         stop_event: threading.Event | None,
+        boundary_check: PathBoundaryCheck | None = None,
+        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
     ) -> ReviewResult:
         """Execute Round >= 1 split review: anchored `LEDGER_AUDIT` + isolated `DELTA_ATTACK`."""
         wall_start = time.monotonic()
@@ -4809,6 +5037,24 @@ class ReviewOrchestrator:
             to_sha=head_sha,
             diff_text=delta_diff_text,
         )
+        effective_delta_files = sorted(
+            {
+                norm
+                for raw in (
+                    *delta_changed_files,
+                    *(entry.path for entry in (delta_manifest or ())),
+                )
+                if (norm := _normalize_rel_path(raw)) is not None
+            }
+        )
+        delta_boundary = _build_delta_boundary_check(
+            spec=spec,
+            delta_manifest=delta_manifest,
+            delta_changed_files=effective_delta_files,
+            cumulative_boundary=boundary_check,
+            boundary_policy=self._resolve_boundary_policy(),
+            test_integrity_mode=test_integrity_mode,
+        )
         delta_plan = plan_priority_diff_shards(
             delta_diff_text,
             manifest=delta_manifest,
@@ -4856,11 +5102,13 @@ class ReviewOrchestrator:
                 prev_head_sha=prev_head_sha,
                 ledger=[],
                 full_diff_text=diff_text,
-                full_changed_files=delta_changed_files,
+                full_changed_files=effective_delta_files,
                 active_policy=active_policy,
                 effective_review_timeout=effective_review_timeout,
                 wall_start=wall_start,
                 stop_event=stop_event,
+                boundary_check=delta_boundary,
+                test_integrity_mode=test_integrity_mode,
             )
         except Exception as exc:
             attack_exc = exc
@@ -4934,7 +5182,7 @@ class ReviewOrchestrator:
         scoped_new = enforce_frozen_delta_scope(
             attack_result.findings,
             ledger=[],
-            delta_changed_files=delta_changed_files,
+            delta_changed_files=effective_delta_files,
             require_evidence_trace=active_policy.require_evidence_trace,
             review_mode=ReviewMode.DELTA_ATTACK,
             sandbox=self.sandbox,
@@ -4973,6 +5221,7 @@ class ReviewOrchestrator:
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
+                delta_diff_text=delta_diff_text,
             )
         )
         total_duration_ms += skeptic_ms
@@ -5114,6 +5363,8 @@ class ReviewOrchestrator:
         active_policy: ReviewPolicyConfig,
         effective_review_timeout: int | None,
         stop_event: threading.Event | None,
+        boundary_check: PathBoundaryCheck | None = None,
+        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
     ) -> ReviewResult:
         """Execute read-only, 0-Lessons cumulative `FINAL_BLOCKER_AUDIT` bounded by subcalls."""
         wall_start = time.monotonic()
@@ -5172,6 +5423,15 @@ class ReviewOrchestrator:
                     timeout_sec=effective_review_timeout,
                     model=spec.review_model,
                     effort=spec.review_effort,
+                    boundary_check=_scope_boundary_check_for_shard(
+                        boundary_check,
+                        shard_files=(
+                            list(ps.shard.files) if ps.shard.files else list(changed_files)
+                        ),
+                        test_integrity_mode=test_integrity_mode,
+                        is_subset=use_subcall_meta,
+                    ),
+                    test_integrity_mode=test_integrity_mode,
                 )
                 for ps in plan.shards
             ]
@@ -5197,6 +5457,13 @@ class ReviewOrchestrator:
                     timeout_sec=effective_review_timeout,
                     model=spec.review_model,
                     effort=spec.review_effort,
+                    boundary_check=_scope_boundary_check_for_shard(
+                        boundary_check,
+                        shard_files=changed_files,
+                        test_integrity_mode=test_integrity_mode,
+                        is_subset=False,
+                    ),
+                    test_integrity_mode=test_integrity_mode,
                 )
             ]
 
@@ -5362,12 +5629,19 @@ class ReviewOrchestrator:
         review_mode: ReviewMode | None = None,
         omitted_tier1_files: Sequence[str] | None = None,
         omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+        boundary_check: PathBoundaryCheck | None = None,
+        test_integrity_mode: TestIntegrityMode | None = None,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
         wall_start = time.monotonic()
         active_policy = policy or self.policy
         effective_review_timeout = spec.review_timeout_sec or self.review_timeout_sec
+        effective_test_integrity_mode = (
+            test_integrity_mode
+            if test_integrity_mode is not None
+            else self._resolve_boundary_policy().test_integrity_mode
+        )
 
         if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
             return self._execute_final_blocker_audit(
@@ -5385,6 +5659,8 @@ class ReviewOrchestrator:
                 active_policy=active_policy,
                 effective_review_timeout=effective_review_timeout,
                 stop_event=stop_event,
+                boundary_check=boundary_check,
+                test_integrity_mode=effective_test_integrity_mode,
             )
 
         ledger = build_issue_ledger(prior_findings or [])
@@ -5416,6 +5692,8 @@ class ReviewOrchestrator:
                 active_policy=active_policy,
                 effective_review_timeout=effective_review_timeout,
                 stop_event=stop_event,
+                boundary_check=boundary_check,
+                test_integrity_mode=effective_test_integrity_mode,
             )
 
         effective_mode = ReviewMode.FULL
@@ -5445,6 +5723,18 @@ class ReviewOrchestrator:
             from_sha=manifest_from,
             to_sha=manifest_to,
             diff_text=target_diff,
+        )
+        effective_boundary = (
+            _build_delta_boundary_check(
+                spec=spec,
+                delta_manifest=pinned_manifest,
+                delta_changed_files=delta_changed_files,
+                cumulative_boundary=boundary_check,
+                boundary_policy=self._resolve_boundary_policy(),
+                test_integrity_mode=effective_test_integrity_mode,
+            )
+            if use_delta
+            else boundary_check
         )
         plan = plan_priority_diff_shards(
             target_diff,
@@ -5489,6 +5779,8 @@ class ReviewOrchestrator:
                 effective_review_timeout=effective_review_timeout,
                 wall_start=wall_start,
                 stop_event=stop_event,
+                boundary_check=effective_boundary,
+                test_integrity_mode=effective_test_integrity_mode,
             )
         except Exception as exc:
             review_exc = exc
@@ -5551,6 +5843,7 @@ class ReviewOrchestrator:
             effective_review_timeout=effective_review_timeout,
             active_policy=active_policy,
             stop_event=stop_event,
+            delta_diff_text=delta_diff_text,
         )
         total_duration_ms += skeptic_ms
         log_parts.extend(skeptic_logs)

@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from forgecruise import __version__
 from forgecruise.config import (
+    BoundaryPolicyConfig,
     GitHubAppConfig,
     HostKind,
     ProjectConfig,
@@ -23,8 +24,19 @@ from forgecruise.config import (
     specs_root_path,
     workspace_config_path,
 )
+from forgecruise.models import AllowedPathsMode, TestIntegrityMode
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
+
+MODERN_PROTECTED_PATHS: tuple[str, ...] = (".github/", ".forgecruise/")
+
+
+def _modern_boundary_policy() -> BoundaryPolicyConfig:
+    """Return modern semantic boundary defaults for newly scaffolded workspaces/repos."""
+    return BoundaryPolicyConfig(
+        allowed_paths_mode=AllowedPathsMode.ADVISORY,
+        test_integrity_mode=TestIntegrityMode.AUDIT,
+    )
 
 
 class ScaffoldError(ValueError):
@@ -331,6 +343,8 @@ def init_single_repo(
         cfg = ProjectConfig(
             project_name=project_name or resolved.name or "forgecruise-project",
             default_branch=default_branch,
+            protected_paths=list(MODERN_PROTECTED_PATHS),
+            boundary_policy=_modern_boundary_policy(),
         )
         save_config(resolved, cfg)
 
@@ -410,6 +424,8 @@ def init_workspace(
                 runner=runner,
                 host=host,
                 github_app=merged_gh_app,
+                protected_paths=list(MODERN_PROTECTED_PATHS),
+                boundary_policy=_modern_boundary_policy(),
             )
         except ValidationError as exc:
             raise ScaffoldError(f"Invalid workspace configuration: {exc}") from exc

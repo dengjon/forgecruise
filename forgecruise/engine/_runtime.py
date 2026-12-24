@@ -5,11 +5,19 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
+import shlex
 import subprocess
 import threading
 from pathlib import Path
+from typing import Any
 
-from forgecruise.config import HandoffMode, ProjectConfig
+from forgecruise.config import (
+    HandoffMode,
+    ProjectConfig,
+    SandboxKind,
+    compute_boundary_policy_digest,
+)
 from forgecruise.engine._git_ops import TargetGitOps
 from forgecruise.engine._helpers import (
     LessonProvider,
@@ -38,12 +46,15 @@ from forgecruise.handoff import (
     HandoffError,
 )
 from forgecruise.models import (
+    BoundaryApprovalGrant,
+    BoundaryNonWaivableReason,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
     MergeStrategy,
     NeedsHumanGate,
+    PathBoundaryCheck,
     PullRequestInfo,
     ReasoningEffort,
     RunPhase,
@@ -57,10 +68,13 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
+from forgecruise.projections import _sanitize_cli_project_flag
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import GitRepoLocks
+
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class EngineRuntime:
@@ -221,9 +235,36 @@ class EngineRuntime:
             + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
         )
 
+    def boundary_policy_digest(self) -> str:
+        """Return deterministic SHA-256 digest over effective boundary policy settings."""
+        return compute_boundary_policy_digest(
+            self.config.protected_paths, self.config.boundary_policy
+        )
+
+    def is_worktree_retained_on_needs_human(self) -> bool:
+        """Return False when Orca worktree retention on `needs_human` is explicitly disabled."""
+        return not (
+            self.config.sandbox == SandboxKind.ORCA
+            and self.config.orca is not None
+            and not self.config.orca.keep_worktree_on_needs_human
+        )
+
     def verification_fingerprint(
-        self, spec: SpecContract, head: str | None, stage: str = "converge"
+        self,
+        spec: SpecContract,
+        head: str | None,
+        stage: str = "converge",
+        *,
+        boundary_approval: BoundaryApprovalGrant | None = None,
     ) -> str:
+        grant_digest: str | None = None
+        if boundary_approval is not None:
+            grant_canonical = json.dumps(
+                boundary_approval.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            grant_digest = hashlib.sha256(grant_canonical.encode("utf-8")).hexdigest()
         fields = [
             # Callers may retain the original draft object after mark_ready().
             # Lifecycle eligibility is checked against the live Spec separately.
@@ -233,6 +274,8 @@ class EngineRuntime:
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,
+            self.boundary_policy_digest(),
+            grant_digest,
         ]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
@@ -245,7 +288,10 @@ class EngineRuntime:
         ):
             return "Spec is no longer eligible for approval"
         if not self.store.verification_matches(
-            run.id, self.verification_fingerprint(current, run.head_sha)
+            run.id,
+            self.verification_fingerprint(
+                current, run.head_sha, boundary_approval=run.boundary_approval
+            ),
         ):
             return "Missing or changed verification evidence, retry to review the current Spec"
         return None
@@ -504,18 +550,19 @@ class EngineRuntime:
         suggested_cli: str,
         handoff_stage: HandoffStage | None = None,
         error_excerpt: str = "",
+        boundary_check: PathBoundaryCheck | None = None,
+        extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
-        paused = self.store.update_run(
-            run.model_copy(
-                update={
-                    "phase": RunPhase.NEEDS_HUMAN,
-                    "needs_human_gate": gate,
-                    "status_reason": reason,
-                    "suggested_cli": suggested_cli,
-                    "had_human_intervention": True,
-                }
-            )
-        )
+        updates: dict[str, Any] = {
+            "phase": RunPhase.NEEDS_HUMAN,
+            "needs_human_gate": gate,
+            "status_reason": reason,
+            "suggested_cli": suggested_cli,
+            "had_human_intervention": True,
+        }
+        if boundary_check is not None:
+            updates["boundary_check"] = boundary_check
+        paused = self.store.update_run(run.model_copy(update=updates))
         self.safe_report_worktree_status(
             paused.worktree_path, status="needs_human", comment=reason, needs_attention=True
         )
@@ -531,12 +578,19 @@ class EngineRuntime:
                     error_excerpt=error_excerpt or reason,
                 )
         self.sync_specs()
+        event_payload: dict[str, Any] = {
+            "gate": gate.value,
+            "suggested_cli": suggested_cli,
+            "pause_revision": paused.pause_revision,
+        }
+        if extra_event_payload:
+            event_payload.update(extra_event_payload)
         self.store.append_event(
             "run.needs_human",
             reason,
             spec_id=spec.id,
             run_id=run.id,
-            payload={"gate": gate.value, "suggested_cli": suggested_cli},
+            payload=event_payload,
         )
         return paused
 
@@ -566,15 +620,70 @@ class EngineRuntime:
         reason: str,
         *,
         handoff_stage: HandoffStage | None = None,
+        boundary_check: PathBoundaryCheck | None = None,
+        spec_sha: str | None = None,
+        prev_head_sha: str | None = None,
     ) -> RunRecord:
+        eff_check = (
+            boundary_check
+            if boundary_check is not None
+            else PathBoundaryCheck(
+                passed=False,
+                changed_files=list(run.changed_files),
+                reason=reason,
+                nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            )
+        )
+        if not self.is_worktree_retained_on_needs_human():
+            merged_reasons = sorted(
+                {*eff_check.nonwaivable_reasons, BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED},
+                key=lambda item: item.value,
+            )
+            eff_check = PathBoundaryCheck.model_validate(
+                {
+                    **eff_check.model_dump(mode="python"),
+                    "passed": False,
+                    "nonwaivable_reasons": merged_reasons,
+                }
+            )
+
+        safe_project_flag = _sanitize_cli_project_flag(self.cli_flag)
+        if eff_check.waivable and run.head_sha and _FULL_HEX_SHA_RE.fullmatch(run.head_sha.strip()):
+            suggested_cli = (
+                f"forgecruise run approve-boundary {shlex.quote(spec.id)} "
+                f"--run-id {shlex.quote(run.id)} "
+                f"--sha {shlex.quote(run.head_sha.strip())}{safe_project_flag}"
+            )
+        else:
+            suggested_cli = self.build_retry_cli(spec.id)
+
+        extra_payload: dict[str, Any] = {
+            "spec_sha": spec_sha or compute_spec_sha(spec),
+            "policy_digest": self.boundary_policy_digest(),
+            "base_sha": run.base_sha,
+            "head_sha": run.head_sha,
+            "waivable": eff_check.waivable,
+            "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
+        }
+        if spec.is_promotion and spec.promote_from:
+            remote_proc = self.run_target_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{spec.promote_from}"],
+                check=False,
+            )
+            if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+                extra_payload["promote_from_remote_sha"] = remote_proc.stdout.strip().lower()
+        if prev_head_sha is not None:
+            extra_payload["prev_head_sha"] = prev_head_sha
         return self.pause_needs_human(
             spec=spec,
             run=run,
             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
             reason=reason,
-            suggested_cli=self.build_retry_cli(spec.id),
+            suggested_cli=suggested_cli,
             handoff_stage=handoff_stage,
             error_excerpt=reason,
+            boundary_check=eff_check,
+            extra_event_payload=extra_payload,
         )
 
     def get_review_orchestrator(self, runner: AgentRunner | None = None) -> ReviewOrchestrator:

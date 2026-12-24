@@ -1373,6 +1373,192 @@ class RuntimeStore:
             self._insert_run_row(run)
             return run
 
+    def _broadcast_event(
+        self,
+        subscribers_snapshot: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]],
+        event: RuntimeEvent,
+    ) -> None:
+        dead_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
+        for loop, queue in subscribers_snapshot:
+            if loop.is_closed():
+                dead_subscribers.append((loop, queue))
+                continue
+            try:
+                loop.call_soon_threadsafe(_enqueue_bounded, queue, event)
+            except RuntimeError:
+                dead_subscribers.append((loop, queue))
+
+        if dead_subscribers:
+            with self._lock:
+                for entry in dead_subscribers:
+                    self._subscribers.discard(entry)
+
+    def claim_boundary_resume(
+        self,
+        *,
+        intent_id: int,
+        spec_id: str,
+        run_id: str,
+        expected_pause_revision: int,
+        expected_head_sha: str,
+        grant: BoundaryApprovalGrant,
+        lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
+        lease_owner_pid: int | None = None,
+    ) -> tuple[RunRecord, RuntimeEvent] | None:
+        """Atomically consume an `APPROVE_BOUNDARY` intent and resume the exact paused `run_id`.
+
+        Inside ONE `BEGIN IMMEDIATE` transaction:
+        - Verifies the intent is `PENDING` for `(spec_id, approve_boundary)`.
+        - Verifies `run_id` is the latest run for `spec_id` and still paused at
+          `(NEEDS_HUMAN, PATH_BOUNDARY_VIOLATION, expected_head_sha, expected_pause_revision)`
+          with a waivable `boundary_check` and zero `nonwaivable_reasons`.
+        - Marks the intent `APPLIED`, persists `boundary_approval`, transitions `run_id` to
+          `IN_REVIEW` with a fresh lease, clears stale gate/CLI/finished fields, sets
+          `had_human_intervention = True`, and records `run.boundary_approved` exactly once.
+        """
+        normalized_spec_id = spec_id.strip().upper()
+        normalized_sha = expected_head_sha.strip()
+        now_dt = datetime.now(UTC)
+        now = _format_utc_iso(now_dt)
+        owner_pid = os.getpid() if lease_owner_pid is None else lease_owner_pid
+        lease_expires_at = _format_utc_iso(now_dt + timedelta(seconds=float(lease_ttl_sec)))
+        approved_paths = sorted(entry.path for entry in grant.approved_entries)
+        event_payload: dict[str, Any] = {
+            "intent_id": int(intent_id),
+            "run_id": run_id,
+            "pause_revision": int(expected_pause_revision),
+            "base_sha": grant.base_sha,
+            "head_sha": grant.head_sha,
+            "spec_sha": grant.spec_sha,
+            "policy_digest": grant.policy_digest,
+            "approved_paths": approved_paths,
+        }
+        event_msg = (
+            f"Boundary approval consumed for {normalized_spec_id} ({run_id}) at "
+            f"{grant.head_sha[:8]} ({len(approved_paths)} literal path(s) waived)."
+        )
+
+        with self._write_tx():
+            intent_row = self._conn.execute(
+                "SELECT id, kind, spec_id, status FROM control_intents WHERE id = ?",
+                (int(intent_id),),
+            ).fetchone()
+            if (
+                intent_row is None
+                or str(intent_row["status"]) != ControlIntentStatus.PENDING.value
+                or str(intent_row["kind"]) != ControlIntentKind.APPROVE_BOUNDARY.value
+                or str(intent_row["spec_id"]).strip().upper() != normalized_spec_id
+            ):
+                return None
+
+            latest_row = self._conn.execute(
+                "SELECT * FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",
+                (normalized_spec_id,),
+            ).fetchone()
+            if latest_row is None:
+                return None
+            latest_run = self._row_to_run(latest_row)
+            if (
+                latest_run.id != run_id
+                or latest_run.phase != RunPhase.NEEDS_HUMAN
+                or latest_run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                or latest_run.head_sha != normalized_sha
+                or latest_run.pause_revision != int(expected_pause_revision)
+                or latest_run.boundary_check is None
+                or not latest_run.boundary_check.waivable
+                or bool(latest_run.boundary_check.nonwaivable_reasons)
+            ):
+                return None
+
+            intent_cursor = self._conn.execute(
+                """
+                UPDATE control_intents
+                SET status = ?, error = NULL, processed_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    ControlIntentStatus.APPLIED.value,
+                    now,
+                    int(intent_id),
+                    ControlIntentStatus.PENDING.value,
+                ),
+            )
+            if intent_cursor.rowcount != 1:
+                return None
+
+            run_cursor = self._conn.execute(
+                """
+                UPDATE runs
+                SET phase = ?,
+                    boundary_approval_json = ?,
+                    needs_human_gate = NULL,
+                    suggested_cli = NULL,
+                    status_reason = ?,
+                    finished_at = NULL,
+                    had_human_intervention = 1,
+                    lease_expires_at = ?,
+                    lease_owner_pid = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND phase = ?
+                  AND needs_human_gate = ?
+                  AND head_sha = ?
+                  AND pause_revision = ?
+                """,
+                (
+                    RunPhase.IN_REVIEW.value,
+                    grant.model_dump_json(),
+                    f"Boundary waiver approved at {grant.head_sha[:8]}; resuming review.",
+                    lease_expires_at,
+                    owner_pid,
+                    now,
+                    run_id,
+                    RunPhase.NEEDS_HUMAN.value,
+                    NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
+                    normalized_sha,
+                    int(expected_pause_revision),
+                ),
+            )
+            if run_cursor.rowcount != 1:
+                raise sqlite3.IntegrityError(
+                    f"Concurrent modification detected during claim_boundary_resume({run_id})"
+                )
+
+            ev_cursor = self._conn.execute(
+                """
+                INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "run.boundary_approved",
+                    normalized_spec_id,
+                    run_id,
+                    event_msg,
+                    json.dumps(event_payload),
+                    now,
+                ),
+            )
+            event_id = int(ev_cursor.lastrowid or 0)
+            updated_row = self._conn.execute(
+                "SELECT * FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            assert updated_row is not None
+            resumed_run = self._row_to_run(updated_row)
+            subscribers_snapshot = list(self._subscribers)
+
+        event = RuntimeEvent(
+            id=event_id,
+            event_type="run.boundary_approved",
+            spec_id=normalized_spec_id,
+            run_id=run_id,
+            message=event_msg,
+            payload=event_payload,
+            created_at=now,
+        )
+        self._broadcast_event(subscribers_snapshot, event)
+        return resumed_run, event
+
     def renew_run_lease(
         self,
         run_id: str,
@@ -2126,22 +2312,7 @@ class RuntimeStore:
             payload=clean_payload,
             created_at=created_at,
         )
-
-        dead_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[RuntimeEvent]]] = []
-        for loop, queue in subscribers_snapshot:
-            if loop.is_closed():
-                dead_subscribers.append((loop, queue))
-                continue
-            try:
-                loop.call_soon_threadsafe(_enqueue_bounded, queue, event)
-            except RuntimeError:
-                dead_subscribers.append((loop, queue))
-
-        if dead_subscribers:
-            with self._lock:
-                for entry in dead_subscribers:
-                    self._subscribers.discard(entry)
-
+        self._broadcast_event(subscribers_snapshot, event)
         return event
 
     def list_events(self, *, since_id: int = 0, limit: int = 100) -> list[RuntimeEvent]:
