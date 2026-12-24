@@ -405,6 +405,7 @@ def evaluate_round_path_boundary(
     first_iter: bool,
     prev_head_sha: str | None,
     cfg: Any,
+    boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck, str]:
     """Run Step-1 PathGuard, committing locally on waivable pauses for exact-SHA approval."""
     boundary = runtime.sandbox.check_path_boundaries(
@@ -427,6 +428,7 @@ def evaluate_round_path_boundary(
     if boundary.passed:
         return True, run, boundary, head_sha
 
+    pause_spec_sha = effective_spec_sha
     if boundary.waivable and runtime.is_worktree_retained_on_needs_human():
         if (round_num > initial_round) or (first_iter and cfg.commit_round0):
             pause_msg = (
@@ -440,12 +442,14 @@ def evaluate_round_path_boundary(
             head_sha = runtime.sandbox.commit_all(worktree_path, pause_msg)
         else:
             head_sha = runtime.sandbox.get_head_sha(worktree_path)
+        if boundary_spec_sha_resolver is not None:
+            pause_spec_sha = boundary_spec_sha_resolver(base_sha, head_sha)
         boundary = runtime.sandbox.check_path_boundaries(
             worktree_path,
             base_sha,
             eval_spec,
             grant=run.boundary_approval,
-            spec_sha=effective_spec_sha,
+            spec_sha=pause_spec_sha,
         )
         run = runtime.store.update_run(
             run.model_copy(
@@ -462,7 +466,7 @@ def evaluate_round_path_boundary(
         boundary.reason,
         handoff_stage=cfg.handoff_stage,
         boundary_check=boundary,
-        spec_sha=effective_spec_sha,
+        spec_sha=pause_spec_sha,
         prev_head_sha=prev_head_sha,
     )
     return False, paused, boundary, head_sha
@@ -872,6 +876,7 @@ def execute_autofix_round(
     guard: Any,
     cfg: Any,
     stop_event: threading.Event | None,
+    boundary_spec_sha: str | None = None,
     zero_change_msg: str | None = None,
     zero_change_excerpt: str = "",
 ) -> tuple[RunRecord, bool]:
@@ -914,6 +919,7 @@ def execute_autofix_round(
         stage=cfg.stage,
         session_ref=run.coding_session_ref,
         handoff_stage=cfg.handoff_stage,
+        boundary_spec_sha=boundary_spec_sha,
         stop_event=stop_event,
     )
     if not ok:

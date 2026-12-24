@@ -577,10 +577,8 @@ def run_boundary_resumed_spec(
 
     # RunStage.FULL or RunStage.CONVERGE
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
-    coding_runner = runtime.converge_runner if run.stage == RunStage.CONVERGE else runtime.runner
-    review_runner = (
-        runtime.converge_review_runner if run.stage == RunStage.CONVERGE else runtime.review_runner
-    )
+    coding_runner = runtime.converge_runner
+    review_runner = runtime.converge_review_runner
     commit_scope = "converge" if run.stage == RunStage.CONVERGE else "full"
     conv_cfg = ConvergenceConfig(
         stage="converge",

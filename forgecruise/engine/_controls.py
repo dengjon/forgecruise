@@ -432,14 +432,22 @@ def _validate_boundary_resume_context(
         source_sha = runtime.resolve_target_branch_sha(spec.promote_from).strip().lower()
         target_sha = runtime.resolve_target_branch_sha(spec.target_branch).strip().lower()
         if source_sha != normalized_sha:
-            raise ValueError(
-                f"Promotion source branch {spec.promote_from!r} drifted "
-                f"(expected {normalized_sha}, live {source_sha})."
+            # Allow local unpushed merge_base/Auto-Fix commits on promote_from when remote tip
+            # is strictly an ancestor of the paused local HEAD; reject any external drift.
+            src_anc = runtime.run_target_git(
+                ["merge-base", "--is-ancestor", source_sha, normalized_sha],
+                cwd=wt_path,
+                check=False,
             )
+            if src_anc.returncode != 0:
+                raise ValueError(
+                    f"Promotion source branch {spec.promote_from!r} drifted "
+                    f"(expected {normalized_sha}, live {source_sha})."
+                )
         _unpromoted, eval_spec, effective_spec_sha = (
             promotion.compute_promotion_envelope_and_digest(
                 spec,
-                source_sha=source_sha,
+                source_sha=normalized_sha,
                 target_sha=target_sha,
                 audit_base_sha=latest.base_sha,
             )
@@ -489,7 +497,13 @@ def _validate_boundary_resume_context(
             )
         break
 
-    live_check = runtime.sandbox.check_path_boundaries(wt_path, latest.base_sha, eval_spec)
+    live_check = runtime.sandbox.check_path_boundaries(
+        wt_path,
+        latest.base_sha,
+        eval_spec,
+        grant=latest.boundary_approval,
+        spec_sha=effective_spec_sha,
+    )
     if live_check.nonwaivable_reasons:
         reasons = ", ".join(r.value for r in live_check.nonwaivable_reasons)
         raise ValueError(
@@ -511,7 +525,27 @@ def _validate_boundary_resume_context(
             f"paused={paused_offending}, live={live_offending}."
         )
 
-    return spec, latest, wt_path, eval_spec, effective_spec_sha, policy_digest, live_offending
+    prior_verified: set[str] = set()
+    if latest.boundary_approval is not None:
+        prior_verified = runtime.sandbox.verify_boundary_grant(
+            wt_path,
+            latest.base_sha,
+            normalized_sha,
+            effective_spec_sha,
+            policy_digest,
+            latest.boundary_approval,
+        )
+    required_grant_paths = sorted({*live_offending, *prior_verified})
+
+    return (
+        spec,
+        latest,
+        wt_path,
+        eval_spec,
+        effective_spec_sha,
+        policy_digest,
+        required_grant_paths,
+    )
 
 
 def run_request_boundary_approval(

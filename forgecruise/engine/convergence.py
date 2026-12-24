@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,7 @@ class ConvergenceLoop:
         immutability_guard: SpecImmutabilityGuard,
         boundary_spec: SpecContract | None = None,
         boundary_spec_sha: str | None = None,
+        boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
         initial_prev_head_sha: str | None = None,
@@ -78,8 +80,14 @@ class ConvergenceLoop:
     ) -> ConvergenceOutcome:
         """Execute bounded convergence loop cleanly without post-verify commits."""
         eval_spec, round_num = boundary_spec or spec, initial_round
-        effective_spec_sha = boundary_spec_sha or compute_spec_sha(spec)
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
+
+        def _resolve_spec_sha(cur_base: str, cur_head: str) -> str:
+            if boundary_spec_sha_resolver is not None:
+                return boundary_spec_sha_resolver(cur_base, cur_head)
+            return boundary_spec_sha or compute_spec_sha(spec)
+
+        effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
         round_counts, round_fps, round_prior_closed = [], [], []
@@ -93,6 +101,7 @@ class ConvergenceLoop:
             return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
 
         while True:
+            effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
             guard_detail = immutability_guard.check_and_restore_detail()
             if guard_detail is not None:
                 violation, nw_reason = guard_detail
@@ -104,6 +113,7 @@ class ConvergenceLoop:
                         violation,
                         cfg.handoff_stage,
                         nonwaivable_reason=nw_reason,
+                        spec_sha=effective_spec_sha,
                     )
                 )
             if not first_iter:
@@ -124,6 +134,7 @@ class ConvergenceLoop:
                 first_iter=first_iter,
                 prev_head_sha=prev_head_sha,
                 cfg=cfg,
+                boundary_spec_sha_resolver=boundary_spec_sha_resolver,
             )
             if not ok_boundary:
                 return _fail(run)
@@ -134,6 +145,7 @@ class ConvergenceLoop:
                 )
                 if not ok_hook:
                     return _fail(run)
+                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             # 2. Commit BEFORE review & verify (NEVER after verify!)
             if (round_num > initial_round) or (first_iter and cfg.commit_round0):
@@ -145,6 +157,7 @@ class ConvergenceLoop:
                 head_sha = self.runtime.sandbox.commit_all(worktree_path, msg)
             else:
                 head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
+            effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             # Tree-OID anti-stagnation guard BEFORE PR sync:
             # catches empty/tree-equivalent commits and A -> B -> A tree reverts.
@@ -274,6 +287,7 @@ class ConvergenceLoop:
                         immutability_guard,
                         cfg,
                         stop_event,
+                        boundary_spec_sha=effective_spec_sha,
                         zero_change_msg=zero_msg,
                         zero_change_excerpt=brief,
                     )
@@ -371,6 +385,7 @@ class ConvergenceLoop:
                 immutability_guard,
                 cfg,
                 stop_event,
+                boundary_spec_sha=effective_spec_sha,
                 zero_change_msg=(
                     f"Verify stagnation guard tripped: Auto-Fix round {round_num} made "
                     f"zero worktree changes after verification failure ({cfg.verify_cmd})."
@@ -399,6 +414,7 @@ class ConvergenceLoop:
         cfg: ConvergenceConfig,
         stop_event: threading.Event | None,
         *,
+        boundary_spec_sha: str | None = None,
         zero_change_msg: str | None = None,
         zero_change_excerpt: str = "",
     ) -> tuple[RunRecord, bool]:
@@ -417,6 +433,7 @@ class ConvergenceLoop:
             guard=guard,
             cfg=cfg,
             stop_event=stop_event,
+            boundary_spec_sha=boundary_spec_sha,
             zero_change_msg=zero_change_msg,
             zero_change_excerpt=zero_change_excerpt,
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,7 @@ def compute_promotion_envelope_and_digest(
     audit_base_sha: str,
 ) -> tuple[list[SpecContract], SpecContract, str]:
     """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
+    _ = source_sha  # Pinned per-grant via BoundaryApprovalGrant.head_sha + descendant lineage.
     all_specs = coordinator.runtime.spec_store.list_specs(include_archived=True)
     unpromoted = coordinator.select_unpromoted_members(spec, all_specs)
     envelope_spec = coordinator.build_promotion_envelope(spec, unpromoted)
@@ -50,7 +52,6 @@ def compute_promotion_envelope_and_digest(
         "envelope_sha": compute_spec_sha(envelope_spec),
         "source_branch": spec.promote_from,
         "target_branch": spec.target_branch,
-        "source_sha": source_sha,
         "target_sha": target_sha,
         "audit_base_sha": audit_base_sha,
     }
@@ -69,6 +70,7 @@ def build_promotion_merge_base_hook(
     envelope_spec: SpecContract,
     promo_digest: str,
     handoff_stage: HandoffStage,
+    resolve_promo_digest: Callable[[str, str], str] | None = None,
 ) -> object:
     """Return pre-commit `merge_base` synchronization hook for `PromotionCoordinator`."""
 
@@ -90,8 +92,13 @@ def build_promotion_merge_base_hook(
                 runtime.pause_cb(spec, cur_run, reason, handoff_stage=handoff_stage),
                 cur_b,
             )
-        if n_head == cur_head and n_base == cur_base:
+        if n_head == cur_head:
             return True, cur_base, cur_head, cur_run, cur_b
+        live_digest = (
+            resolve_promo_digest(n_base, n_head)
+            if resolve_promo_digest is not None
+            else promo_digest
+        )
         cur_run = runtime.store.update_run(
             cur_run.model_copy(update={"base_sha": n_base, "head_sha": n_head})
         )
@@ -100,7 +107,7 @@ def build_promotion_merge_base_hook(
             n_base,
             envelope_spec,
             grant=cur_run.boundary_approval,
-            spec_sha=promo_digest,
+            spec_sha=live_digest,
         )
         cur_run = runtime.store.update_run(
             cur_run.model_copy(update={"changed_files": re_b.changed_files, "boundary_check": re_b})
@@ -113,7 +120,7 @@ def build_promotion_merge_base_hook(
                 re_b.reason,
                 handoff_stage=handoff_stage,
                 boundary_check=re_b,
-                spec_sha=promo_digest,
+                spec_sha=live_digest,
             )
             return False, n_base, n_head, paused, re_b
         return True, n_base, n_head, cur_run, re_b
@@ -170,6 +177,17 @@ def converge_and_land_promotion(
         review_label="Holistic Promotion Review",
         commit_scope="promotion",
     )
+
+    def _resolve_live_promo_digest(cur_base: str, cur_head: str) -> str:
+        _, _, live_digest = compute_promotion_envelope_and_digest(
+            coordinator,
+            spec,
+            source_sha=cur_head,
+            target_sha=runtime.resolve_target_branch_sha(target_branch),
+            audit_base_sha=cur_base,
+        )
+        return live_digest
+
     outcome = convergence.run(
         spec=spec,
         run=run,
@@ -180,6 +198,7 @@ def converge_and_land_promotion(
         immutability_guard=guard,
         boundary_spec=envelope_spec,
         boundary_spec_sha=promo_digest,
+        boundary_spec_sha_resolver=_resolve_live_promo_digest,
         initial_pr=initial_pr,
         initial_round=initial_round,
         initial_prev_head_sha=initial_prev_head_sha,
@@ -263,10 +282,11 @@ def resume_promotion_after_boundary_approval(
     runtime.fetch_target_origin()
     if runtime.handoff_enabled():
         runtime.sync_local_target_branch_from_origin(spec.target_branch)
+    live_head = runtime.sandbox.get_head_sha(wt_path)
     unpromoted, envelope_spec, promo_digest = compute_promotion_envelope_and_digest(
         coordinator,
         spec,
-        source_sha=runtime.resolve_target_branch_sha(spec.promote_from),
+        source_sha=live_head,
         target_sha=runtime.resolve_target_branch_sha(spec.target_branch),
         audit_base_sha=run.base_sha,
     )
@@ -285,6 +305,28 @@ def resume_promotion_after_boundary_approval(
         if run.autofix_round > 0
         else []
     )
+
+    def _resolve_promo_digest(cur_base: str, cur_head: str) -> str:
+        _, _, live_digest = compute_promotion_envelope_and_digest(
+            coordinator,
+            spec,
+            source_sha=cur_head,
+            target_sha=runtime.resolve_target_branch_sha(spec.target_branch),
+            audit_base_sha=cur_base,
+        )
+        return live_digest
+
+    merge_base_hook = build_promotion_merge_base_hook(
+        runtime,
+        spec=spec,
+        wt_path=wt_path,
+        source_branch=spec.promote_from,
+        target_branch=spec.target_branch,
+        envelope_spec=envelope_spec,
+        promo_digest=promo_digest,
+        handoff_stage=HandoffStage.CONVERGE,
+        resolve_promo_digest=_resolve_promo_digest,
+    )
     return converge_and_land_promotion(
         coordinator,
         runtime=runtime,
@@ -301,6 +343,7 @@ def resume_promotion_after_boundary_approval(
         verify_cmd=runtime.resolve_verify_cmd(spec, stage="converge"),
         max_rounds=(runtime.config.max_autofix_rounds if runtime.config.promotion_autofix else 0),
         guard=SpecImmutabilityGuard(runtime.spec_store, spec),
+        pre_commit_hook=merge_base_hook,
         initial_pr=existing_pr,
         initial_round=run.autofix_round,
         initial_prev_head_sha=initial_prev_head_sha,

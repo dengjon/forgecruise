@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 from forgecruise.cli.main import app as cli_app
 from forgecruise.config import (
     BoundaryPolicyConfig,
@@ -26,6 +27,7 @@ from forgecruise.models import (
     BoundaryNonWaivableReason,
     CodeAnchor,
     CodingRequest,
+    CodingResult,
     DiffBudgetStats,
     FindingDisposition,
     FindingSeverity,
@@ -50,6 +52,7 @@ from forgecruise.models import (
     compute_spec_sha,
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
+from forgecruise.ports import AgentRunner
 from forgecruise.projections import project_spec_views
 from forgecruise.review import (
     ReviewOrchestrator,
@@ -918,3 +921,132 @@ def test_orca_keep_worktree_false_records_worktree_not_retained(
         BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED in paused.boundary_check.nonwaivable_reasons
     )
     assert paused.suggested_cli == f"forgecruise run retry {spec.id}"
+
+
+@pytest.mark.parametrize("forced_mode", [None, ReviewMode.DELTA_VERIFY])
+def test_skeptic_receives_incremental_delta_hunk_and_prev_head_sha_on_weakened_r0_test(
+    temp_repo: Path,
+    forced_mode: ReviewMode | None,
+) -> None:
+    """Round-1 weakening of a Round-0-added test gives Skeptic both cumulative + delta evidence."""
+    policy = BoundaryPolicyConfig(
+        allowed_paths_mode=AllowedPathsMode.ADVISORY,
+        test_integrity_mode=IntegrityMode.AUDIT,
+    )
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[".github/", ".forgecruise/"],
+        boundary_policy=policy,
+    )
+    spec = _make_spec(spec_id="FEAT-026", allowed_paths=["app/", "tests/"])
+    wt, base_sha = sandbox.prepare_worktree("FEAT-026", "fc/FEAT-026-skeptic-delta", "main")
+
+    # Round 0: add a brand-new test file with a strict assertion.
+    (wt / "tests" / "test_new_contract.py").write_text(
+        "from app.service import greet\n\n"
+        "def test_new_contract() -> None:\n"
+        '    assert greet("World") == "Hello, World!"\n'
+        '    assert greet("Strict") == "Hello, Strict!"\n',
+        encoding="utf-8",
+    )
+    r0_head = sandbox.commit_all(wt, "feat: add new contract tests")
+
+    # Round 1: weaken the Round-0-added test (remove the second assertion, keep file present).
+    (wt / "tests" / "test_new_contract.py").write_text(
+        "from app.service import greet\n\n"
+        "def test_new_contract() -> None:\n"
+        '    assert greet("World") == "Hello, World!"\n',
+        encoding="utf-8",
+    )
+    r1_head = sandbox.commit_all(wt, "fix: weaken round-0 test")
+
+    class _CapturingSkepticRunner(AgentRunner):
+        def __init__(self) -> None:
+            self.requests: list[ReviewRequest] = []
+
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object | None = None,
+        ) -> CodingResult:
+            raise AssertionError("not called")
+
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: object | None = None,
+        ) -> ReviewResult:
+            self.requests.append(request)
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+                verdicts = [
+                    FindingVerificationVerdict(
+                        finding_id=item.id,
+                        confirmed=True,
+                        rationale="Confirmed from incremental delta hunk.",
+                    )
+                    for item in request.prior_findings
+                ]
+                return ReviewResult(summary="confirmed", verdicts=verdicts)
+            return ReviewResult(
+                summary="weakened test detected",
+                findings=[
+                    ReviewFinding(
+                        id="weak-1",
+                        run_id=request.run_id,
+                        round_num=request.round_num,
+                        severity=FindingSeverity.MAJOR,
+                        category="test_integrity",
+                        file_path="tests/test_new_contract.py",
+                        line=4,
+                        title="Round-1 removed strict assertion from Round-0 test",
+                        detail="The Strict assertion was removed in Round 1.",
+                        evidence_trace=(
+                            "tests/test_new_contract.py:4 -> Round 1 deleted strict assertion "
+                            "-> regression can slip past pytest."
+                        ),
+                    )
+                ],
+            )
+
+    reviewer = _CapturingSkepticRunner()
+    skeptic = _CapturingSkepticRunner()
+    orch = ReviewOrchestrator(
+        sandbox=sandbox,
+        runner=reviewer,
+        skeptic_verifier_runner=skeptic,
+        policy=ReviewPolicyConfig(skeptic_verifier_mode="blocking_only"),
+    )
+    cum_boundary = sandbox.check_path_boundaries(wt, base_sha, spec)
+    cum_diff = sandbox.get_diff(wt, base_sha)
+
+    result = orch.execute_review(
+        run_id="run-skeptic-delta",
+        spec=spec,
+        worktree_path=wt,
+        base_sha=base_sha,
+        head_sha=r1_head,
+        round_num=1,
+        diff_text=cum_diff,
+        changed_files=cum_boundary.changed_files,
+        prev_head_sha=r0_head,
+        prior_findings=[],
+        review_mode=forced_mode,
+        boundary_check=cum_boundary,
+        test_integrity_mode=IntegrityMode.AUDIT,
+    )
+
+    assert not result.passed
+    assert any(f.category == "test_integrity" and f.severity.blocks_merge for f in result.findings)
+    assert len(skeptic.requests) == 1
+    sk_req = skeptic.requests[0]
+    assert sk_req.review_mode == ReviewMode.SKEPTIC_VERIFY
+    assert sk_req.prev_head_sha == r0_head
+    assert "# Incremental Delta Diff" in sk_req.diff_text
+    assert '-    assert greet("Strict") == "Hello, Strict!"' in sk_req.diff_text
+
+    prompt = build_review_prompt(sk_req)
+    assert f"- Prev Head SHA: `{r0_head}`" in prompt
+    assert '-    assert greet("Strict") == "Hello, Strict!"' in prompt

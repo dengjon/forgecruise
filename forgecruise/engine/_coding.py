@@ -153,6 +153,7 @@ class CodingExecutor:
         stage: str = "dispatch",
         session_ref: str | None = None,
         handoff_stage: HandoffStage | None = None,
+        boundary_spec_sha: str | None = None,
         stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, bool]:
         effective_runner = runner or self.runtime.runner
@@ -169,6 +170,7 @@ class CodingExecutor:
         stage_label = f"Auto-Fix round {round_num}" if is_autofix else "Coding runner"
         duration_field = "autofix_ms" if is_autofix else "coding_ms"
         target_spec = immutability_spec or spec
+        effective_boundary_spec_sha = boundary_spec_sha or compute_spec_sha(target_spec)
 
         attempt = 0
         continuation_context = ""
@@ -252,6 +254,7 @@ class CodingExecutor:
                         guard_violation,
                         handoff_stage,
                         nonwaivable_reason=guard_reason_enum,
+                        spec_sha=effective_boundary_spec_sha,
                     ), False
                 return self.runtime.pause_cb(
                     target_spec,
@@ -280,7 +283,7 @@ class CodingExecutor:
                     base_sha,
                     spec,
                     grant=run.boundary_approval,
-                    spec_sha=compute_spec_sha(target_spec),
+                    spec_sha=effective_boundary_spec_sha,
                 )
                 run = self.runtime.store.update_run(
                     run.model_copy(
@@ -318,6 +321,7 @@ class CodingExecutor:
                         "; ".join(parts),
                         handoff_stage,
                         boundary_check=merged_check,
+                        spec_sha=effective_boundary_spec_sha,
                     ), False
 
                 if not getattr(caught_exc, "cancellation_confirmed", True):
@@ -415,6 +419,7 @@ class CodingExecutor:
                         guard_violation,
                         handoff_stage,
                         nonwaivable_reason=guard_reason_enum,
+                        spec_sha=effective_boundary_spec_sha,
                     ), False
                 return self.runtime.pause_cb(
                     target_spec,
@@ -447,6 +452,7 @@ class CodingExecutor:
                     guard_violation,
                     handoff_stage,
                     nonwaivable_reason=guard_reason_enum,
+                    spec_sha=effective_boundary_spec_sha,
                 ), False
             return run, True
 
@@ -460,6 +466,7 @@ class CodingExecutor:
         *,
         boundary_check: PathBoundaryCheck | None = None,
         nonwaivable_reason: BoundaryNonWaivableReason | None = None,
+        spec_sha: str | None = None,
     ) -> RunRecord:
         if boundary_check is not None:
             if nonwaivable_reason is not None:
@@ -496,4 +503,5 @@ class CodingExecutor:
             reason,
             handoff_stage=handoff_stage,
             boundary_check=eff_check,
+            spec_sha=spec_sha,
         )

@@ -763,6 +763,7 @@ def build_review_prompt_with_telemetry(
             "You are an independent read-only adversarial false-positive verifier.",
             f"- Review Mode: `{request.review_mode.value}` (round {request.round_num})",
             f"- Base SHA: `{request.base_sha}`",
+            *([f"- Prev Head SHA: `{request.prev_head_sha}`"] if request.prev_head_sha else []),
             f"- Head SHA: `{request.head_sha}`",
             f"- Changed files: `{changed_str}`",
         ]

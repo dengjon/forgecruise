@@ -26,15 +26,26 @@ from forgecruise.handoff import ControlPlaneSyncer, GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     AllowedPathsMode,
+    BaseSyncStrategy,
     BoundaryApprovalGrant,
+    CodeAnchor,
+    CodingRequest,
+    CodingResult,
     ControlIntentStatus,
     FindingSeverity,
+    LedgerResolutionVerdict,
+    Lesson,
     NeedsHumanGate,
+    ReviewMode,
+    ReviewRequest,
+    ReviewResult,
     RunPhase,
     SpecKind,
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
+from forgecruise.ports import AgentRunner
 from forgecruise.projections import build_spec_views
+from forgecruise.runners._protocol import RunnerTimeoutError
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
 from forgecruise.scheduler import ConcurrentScheduler, ProcessFileLock, ScheduledProject
 from forgecruise.specs import FilesystemSpecStore
@@ -824,6 +835,514 @@ def test_promotion_never_inherits_member_grant_and_invalidates_on_target_drift(
         assert p_gate4.pr_number is not None
 
         # Approving Gate #4 lands Promotion cleanly!
+        landed = engine.approve_pr(
+            promo.id, expected_run_id=p_gate4.id, expected_head_sha=p_gate4.head_sha
+        )
+        assert landed.phase == RunPhase.MERGED
+
+
+def test_second_round_gate2_boundary_approval_preserves_prior_grant_union(
+    temp_repo: Path,
+) -> None:
+    """Round-1 Gate #2 pause with prior grant accepts approve-boundary and unions approved paths."""
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "protected_branches": [],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "python3 -c 'print(1)'",
+        }
+    )
+    with RuntimeStore(runtime_db_path(temp_repo)) as store:
+        runner = MockRunner(
+            {
+                "FEAT-001": MockScenario(
+                    initial_files={
+                        "app/service.py": (
+                            'def greet(name: str) -> str:\n    return f"R0, {name}!"\n'
+                        ),
+                        ".github/workflows/ci.yml": "name: CI R0\n",
+                    },
+                    findings_by_round={
+                        0: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                category="correctness",
+                                file_path="app/service.py",
+                                line=1,
+                                title="Fix greeting in Round 1",
+                                detail="Round 1 must update greeting.",
+                            )
+                        ],
+                    },
+                    autofix_files_by_round={
+                        1: {
+                            "app/service.py": (
+                                'def greet(name: str) -> str:\n    return f"R1, {name}!"\n'
+                            ),
+                            ".github/workflows/lint.yml": "name: Lint R1\n",
+                        }
+                    },
+                )
+            }
+        )
+        engine, spec_store = _build_single_engine(temp_repo, store, runner, cfg=cfg)
+        spec = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="two-round-gate2",
+            title="Two-round Gate #2 approval",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec_store.approve_spec(spec.id)
+        spec_store.mark_ready(spec.id)
+
+        # Round 0 pauses on .github/workflows/ci.yml
+        paused_r0 = engine.tick(spec_id=spec.id)[0]
+        assert paused_r0.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_r0.head_sha is not None
+        engine.request_boundary_approval(
+            spec.id, run_id=paused_r0.id, expected_sha=paused_r0.head_sha
+        )
+
+        # Resume -> Round 0 review fails -> Round 1 Auto-Fix touches .github/workflows/lint.yml
+        paused_r1 = engine.tick(spec_id=spec.id)[0]
+        assert paused_r1.id == paused_r0.id
+        assert paused_r1.phase == RunPhase.NEEDS_HUMAN
+        assert paused_r1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_r1.head_sha is not None
+        assert paused_r1.head_sha != paused_r0.head_sha
+        assert paused_r1.boundary_check is not None
+        assert paused_r1.boundary_check.unauthorized_protected == [".github/workflows/lint.yml"]
+
+        # Second-round approval must succeed (no false 'Offending paths drifted') and union grants
+        intent_r1 = engine.request_boundary_approval(
+            spec.id, run_id=paused_r1.id, expected_sha=paused_r1.head_sha
+        )
+        grant_r1 = BoundaryApprovalGrant.model_validate(intent_r1.payload["grant"])
+        assert sorted(e.path for e in grant_r1.approved_entries) == [
+            ".github/workflows/ci.yml",
+            ".github/workflows/lint.yml",
+        ]
+
+        merged = engine.tick(spec_id=spec.id)[0]
+        assert merged.id == paused_r0.id
+        assert merged.phase == RunPhase.MERGED
+        assert merged.boundary_approval is not None
+        assert sorted(e.path for e in merged.boundary_approval.approved_entries) == [
+            ".github/workflows/ci.yml",
+            ".github/workflows/lint.yml",
+        ]
+
+
+def test_full_stage_boundary_resume_uses_converge_runners_when_split(temp_repo: Path) -> None:
+    """Resuming a FULL run after Gate #2 uses converge_runner and converge_review_runner."""
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "protected_branches": [],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "python3 -c 'print(1)'",
+        }
+    )
+    save_config(temp_repo, cfg)
+    with RuntimeStore(runtime_db_path(temp_repo)) as store:
+        dispatch_runner = MockRunner(
+            {
+                "FEAT-001": MockScenario(
+                    initial_files={
+                        "app/service.py": (
+                            'def greet(name: str) -> str:\n    return f"D0, {name}!"\n'
+                        ),
+                        ".github/workflows/ci.yml": "name: Split CI\n",
+                    }
+                )
+            }
+        )
+        dispatch_reviewer = MockRunner()
+        converge_runner = MockRunner(
+            {
+                "FEAT-001": MockScenario(
+                    autofix_files_by_round={
+                        1: {
+                            "app/service.py": (
+                                'def greet(name: str) -> str:\n    return f"C1, {name}!"\n'
+                            )
+                        }
+                    }
+                )
+            }
+        )
+        converge_reviewer = MockRunner(
+            {
+                "FEAT-001": MockScenario(
+                    findings_by_round={
+                        0: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                category="correctness",
+                                file_path="app/service.py",
+                                line=1,
+                                title="Trigger converge autofix",
+                                detail="Converge coding runner should handle Round 1.",
+                            )
+                        ]
+                    }
+                )
+            }
+        )
+
+        spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+        spec_store.ensure_dirs()
+        sandbox = GitWorktreeSandbox(
+            temp_repo,
+            protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
+        )
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=dispatch_runner,
+            review_runner=dispatch_reviewer,
+            converge_runner=converge_runner,
+            converge_review_runner=converge_reviewer,
+            host=LocalGitAdapter(temp_repo, store),
+        )
+        spec = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="split-runners-resume",
+            title="Split runners boundary resume",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec_store.approve_spec(spec.id)
+        spec_store.mark_ready(spec.id)
+
+        paused = engine.tick(spec_id=spec.id)[0]
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha is not None
+        assert len(dispatch_runner.coding_calls) == 1
+        assert len(converge_runner.coding_calls) == 0
+
+        engine.request_boundary_approval(spec.id, run_id=paused.id, expected_sha=paused.head_sha)
+        merged = engine.tick(spec_id=spec.id)[0]
+        assert merged.id == paused.id
+        assert merged.phase == RunPhase.MERGED
+        # Resumed FULL stage="converge" used converge runners, never dispatch runners!
+        assert len(dispatch_runner.coding_calls) == 1
+        assert len(dispatch_reviewer.review_calls) == 0
+        assert len(converge_reviewer.review_calls) >= 2
+        assert len(converge_runner.coding_calls) == 1
+
+
+def test_promotion_merge_base_sync_and_post_merge_approve_boundary(temp_repo: Path) -> None:
+    """Promotion merge_base executes on boundary resume and records fresh post-merge digest."""
+    _git(temp_repo, "branch", "feat/merge-base-stack")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "protected_branches": ["main"],
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": (
+                "python3 -c 'import pathlib; assert pathlib.Path(\"MAIN_SYNC.txt\").exists()'"
+            ),
+        }
+    )
+    with RuntimeStore(runtime_db_path(temp_repo)) as store:
+        runner = MockRunner(
+            {
+                "FEAT-001": MockScenario(
+                    initial_files={
+                        "app/service.py": (
+                            'def greet(name: str) -> str:\n    return f"MB, {name}!"\n'
+                        ),
+                        ".github/workflows/ci.yml": "name: MergeBase CI\n",
+                    }
+                )
+            }
+        )
+        # Member uses trivial verify_cmd; Promotion requires MAIN_SYNC.txt merged from main!
+        member_cfg = cfg.model_copy(update={"default_verify_cmd": "python3 -c 'print(1)'"})
+        engine, spec_store = _build_single_engine(temp_repo, store, runner, cfg=member_cfg)
+
+        member = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="mb-member",
+            title="Merge-base member",
+            target_branch="feat/merge-base-stack",
+            allowed_paths=["app/"],
+        )
+        spec_store.approve_spec(member.id)
+        spec_store.mark_ready(member.id)
+
+        m_paused = engine.tick(spec_id=member.id)[0]
+        assert m_paused.head_sha is not None
+        engine.request_boundary_approval(
+            member.id, run_id=m_paused.id, expected_sha=m_paused.head_sha
+        )
+        assert engine.tick(spec_id=member.id)[0].phase == RunPhase.MERGED
+
+        # Advance main ahead of feat/merge-base-stack with MAIN_SYNC.txt
+        (temp_repo / "MAIN_SYNC.txt").write_text("from main\n", encoding="utf-8")
+        _git(temp_repo, "add", "MAIN_SYNC.txt")
+        _git(temp_repo, "commit", "-m", "chore: advance main with MAIN_SYNC.txt")
+
+        # Create Promotion Spec with merge_base and verify_cmd checking MAIN_SYNC.txt.
+        promo_engine, _ = _build_single_engine(temp_repo, store, runner, cfg=cfg)
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promote-mb",
+            title="Promote with merge_base",
+            target_branch="main",
+            promote_from="feat/merge-base-stack",
+            base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(promo.id)
+
+        # Round 0 pauses at Step 1 Gate #2 BEFORE merge_base_hook runs
+        p_paused_0 = promo_engine.tick(spec_id=promo.id)[0]
+        assert p_paused_0.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert p_paused_0.head_sha is not None
+
+        # Approve Round 0 -> resume runs merge_base_hook, creating merge commit M1 with MAIN_SYNC.
+        promo_engine.request_boundary_approval(
+            promo.id, run_id=p_paused_0.id, expected_sha=p_paused_0.head_sha
+        )
+        p_paused_1 = promo_engine.tick(spec_id=promo.id)[0]
+        assert p_paused_1.id == p_paused_0.id
+        assert p_paused_1.phase == RunPhase.NEEDS_HUMAN
+        assert p_paused_1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert p_paused_1.head_sha is not None
+        assert p_paused_1.head_sha != p_paused_0.head_sha
+        assert p_paused_1.worktree_path is not None
+        assert (Path(p_paused_1.worktree_path) / "MAIN_SYNC.txt").exists()
+
+        # Post-merge approve-boundary MUST succeed (fresh promo_digest for post-merge base/head).
+        promo_engine.request_boundary_approval(
+            promo.id, run_id=p_paused_1.id, expected_sha=p_paused_1.head_sha
+        )
+        p_gate4 = promo_engine.tick(spec_id=promo.id)[0]
+        assert p_gate4.id == p_paused_0.id
+        assert p_gate4.phase == RunPhase.NEEDS_HUMAN
+        assert p_gate4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+        landed = promo_engine.approve_pr(
+            promo.id, expected_run_id=p_gate4.id, expected_head_sha=p_gate4.head_sha
+        )
+        assert landed.phase == RunPhase.MERGED
+
+
+def test_promotion_autofix_timeout_continuation_and_second_gate2_under_grant(
+    temp_repo: Path,
+) -> None:
+    """Promotion Auto-Fix timeout recheck uses promo_digest and Round-1 Gate #2 approves cleanly."""
+    _git(temp_repo, "branch", "feat/autofix-promo")
+    cfg = load_config(temp_repo).model_copy(
+        update={
+            "protected_paths": [".github/", ".forgecruise/"],
+            "protected_branches": ["main"],
+            "promotion_autofix": True,
+            "max_coding_continuations": 1,
+            "boundary_policy": BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            "default_verify_cmd": "python3 -c 'print(1)'",
+        }
+    )
+
+    class _PromoTimeoutAndSecondGateRunner(AgentRunner):
+        def __init__(self) -> None:
+            self.promo_autofix_attempts = 0
+            self.promo_review_rounds: list[int] = []
+
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object | None = None,
+        ) -> CodingResult:
+            if request.spec.id == "FEAT-001":
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"Promo0, {name}!"\n',
+                    encoding="utf-8",
+                )
+                ci_file = request.worktree_path / ".github" / "workflows" / "ci.yml"
+                ci_file.parent.mkdir(parents=True, exist_ok=True)
+                ci_file.write_text("name: Promo0 CI\n", encoding="utf-8")
+                return CodingResult(summary="member coded")
+
+            # Promotion Auto-Fix Round 1: attempt 0 edits app/service.py and times out;
+            # continuation attempt 1 edits app/service.py + touches second protected file!
+            self.promo_autofix_attempts += 1
+            if request.continuation_attempt == 0:
+                (request.worktree_path / "app" / "service.py").write_text(
+                    'def greet(name: str) -> str:\n    return f"PromoPartial, {name}!"\n',
+                    encoding="utf-8",
+                )
+                raise RunnerTimeoutError(
+                    "simulated promotion autofix timeout",
+                    timeout_sec=30,
+                    elapsed_ms=100,
+                    partial_output="partial progress",
+                )
+            (request.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"PromoFixed, {name}!"\n',
+                encoding="utf-8",
+            )
+            extra = request.worktree_path / ".forgecruise" / "promo-extra.yaml"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text("extra: true\n", encoding="utf-8")
+            return CodingResult(summary="promotion autofix continuation completed")
+
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: object | None = None,
+        ) -> ReviewResult:
+            if request.spec.id == "FEAT-001":
+                return ReviewResult(summary="member clean")
+            self.promo_review_rounds.append(request.round_num)
+            if request.review_mode == ReviewMode.LEDGER_AUDIT:
+                return ReviewResult(
+                    summary="ledger resolved",
+                    ledger_resolutions=[
+                        LedgerResolutionVerdict(
+                            finding_id=item.id,
+                            status="resolved",
+                            rationale="Greeting updated to PromoFixed.",
+                            anchors=[
+                                CodeAnchor(
+                                    side="head",
+                                    file_path="app/service.py",
+                                    start_line=2,
+                                    end_line=2,
+                                    quote='    return f"PromoFixed, {name}!"',
+                                )
+                            ],
+                        )
+                        for item in request.prior_findings
+                    ],
+                )
+            if request.round_num == 0:
+                from forgecruise.models import ReviewFinding
+
+                return ReviewResult(
+                    summary="needs promo autofix",
+                    findings=[
+                        ReviewFinding(
+                            id="promo-r0-1",
+                            run_id=request.run_id,
+                            round_num=0,
+                            severity=FindingSeverity.MAJOR,
+                            category="correctness",
+                            file_path="app/service.py",
+                            line=1,
+                            title="Fix promotion greeting",
+                            detail="Greeting must be PromoFixed.",
+                            evidence_trace="app/service.py:1 -> greet -> returns Promo0",
+                        )
+                    ],
+                )
+            return ReviewResult(summary="promotion clean")
+
+    with RuntimeStore(runtime_db_path(temp_repo)) as store:
+        runner = _PromoTimeoutAndSecondGateRunner()
+        save_config(temp_repo, cfg)
+        spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+        spec_store.ensure_dirs()
+        sandbox = GitWorktreeSandbox(
+            temp_repo,
+            protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
+        )
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=LocalGitAdapter(temp_repo, store),
+        )
+
+        member = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promo-af-member",
+            title="Promotion autofix member",
+            target_branch="feat/autofix-promo",
+            allowed_paths=["app/"],
+        )
+        spec_store.approve_spec(member.id)
+        spec_store.mark_ready(member.id)
+        m_paused = engine.tick(spec_id=member.id)[0]
+        assert m_paused.head_sha is not None
+        engine.request_boundary_approval(
+            member.id, run_id=m_paused.id, expected_sha=m_paused.head_sha
+        )
+        assert engine.tick(spec_id=member.id)[0].phase == RunPhase.MERGED
+
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="promote-af",
+            title="Promote with autofix",
+            target_branch="main",
+            promote_from="feat/autofix-promo",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(promo.id)
+
+        # Round 0 Gate #2 pause on .github/workflows/ci.yml
+        p_paused_0 = engine.tick(spec_id=promo.id)[0]
+        assert p_paused_0.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert p_paused_0.head_sha is not None
+        engine.request_boundary_approval(
+            promo.id, run_id=p_paused_0.id, expected_sha=p_paused_0.head_sha
+        )
+
+        # Resume -> Round 0 review fails -> Round 1 Auto-Fix times out (continuation MUST pass
+        # boundary check with promo_digest!) -> continuation touches .forgecruise/promo-extra.yaml
+        # -> waivable Round-1 Gate #2 pause!
+        p_paused_1 = engine.tick(spec_id=promo.id)[0]
+        assert runner.promo_autofix_attempts == 2
+        assert p_paused_1.id == p_paused_0.id
+        assert p_paused_1.phase == RunPhase.NEEDS_HUMAN
+        assert p_paused_1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert p_paused_1.head_sha is not None
+        assert p_paused_1.head_sha != p_paused_0.head_sha
+        assert p_paused_1.boundary_check is not None
+        assert p_paused_1.boundary_check.waivable is True
+        assert p_paused_1.boundary_check.unauthorized_protected == [".forgecruise/promo-extra.yaml"]
+
+        # Approve Round-1 Promotion Gate #2 -> MUST succeed with union of both protected files!
+        intent_p1 = engine.request_boundary_approval(
+            promo.id, run_id=p_paused_1.id, expected_sha=p_paused_1.head_sha
+        )
+        grant_p1 = BoundaryApprovalGrant.model_validate(intent_p1.payload["grant"])
+        assert sorted(e.path for e in grant_p1.approved_entries) == [
+            ".forgecruise/promo-extra.yaml",
+            ".github/workflows/ci.yml",
+        ]
+
+        p_gate4 = engine.tick(spec_id=promo.id)[0]
+        assert p_gate4.id == p_paused_0.id
+        assert p_gate4.phase == RunPhase.NEEDS_HUMAN
+        assert p_gate4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         landed = engine.approve_pr(
             promo.id, expected_run_id=p_gate4.id, expected_head_sha=p_gate4.head_sha
         )

@@ -684,12 +684,28 @@ def _extract_skeptic_context_for_findings(
             diff_by_lower[norm.lower()] = (norm, chunk_text)
 
     if delta_diff_text.strip():
+        delta_by_norm: dict[str, str] = {}
         for file_path, chunk_text in split_unified_diff_by_file(delta_diff_text):
             norm = _normalize_rel_path(file_path)
-            if norm is None or norm in diff_by_norm:
+            if norm is None:
                 continue
-            diff_by_norm[norm] = (norm, chunk_text)
-            diff_by_lower[norm.lower()] = (norm, chunk_text)
+            delta_by_norm[norm] = delta_by_norm.get(norm, "") + chunk_text
+        ref_range = (
+            f"{prev_head_sha[:8]}..{head_sha[:8]}"
+            if prev_head_sha and head_sha
+            else "prev_head_sha..head_sha"
+        )
+        for norm, delta_chunk in delta_by_norm.items():
+            labeled_delta = f"\n# Incremental Delta Diff ({ref_range}): {norm}\n{delta_chunk}"
+            if norm in diff_by_norm:
+                prev_path, prev_chunk = diff_by_norm[norm]
+                combined = (prev_path, prev_chunk + labeled_delta)
+                diff_by_norm[norm] = combined
+                diff_by_lower[norm.lower()] = combined
+            else:
+                entry = (norm, labeled_delta.lstrip("\n"))
+                diff_by_norm[norm] = entry
+                diff_by_lower[norm.lower()] = entry
 
     # Collect per-finding referenced paths and focus line numbers.
     finding_paths: dict[str, list[str]] = {}
@@ -727,6 +743,13 @@ def _extract_skeptic_context_for_findings(
 
     if has_fileless and full_diff_text.strip():
         matched_chunks.append(full_diff_text)
+        if delta_diff_text.strip():
+            ref_range = (
+                f"{prev_head_sha[:8]}..{head_sha[:8]}"
+                if prev_head_sha and head_sha
+                else "prev_head_sha..head_sha"
+            )
+            matched_chunks.append(f"\n# Incremental Delta Diff ({ref_range})\n{delta_diff_text}")
         for fb in fallback_changed_files:
             norm_fb = _normalize_rel_path(fb)
             if norm_fb and norm_fb not in seen_matched:
@@ -815,6 +838,7 @@ def extract_diff_slice_for_findings(
     head_sha: str | None = None,
     base_sha: str | None = None,
     prev_head_sha: str | None = None,
+    delta_diff_text: str = "",
 ) -> tuple[str, list[str]]:
     """Extract full-PR diff chunks + missing caller/candidate file context for `findings`."""
     sliced_diff, sliced_files, _missing = _extract_skeptic_context_for_findings(
@@ -826,6 +850,7 @@ def extract_diff_slice_for_findings(
         head_sha=head_sha,
         base_sha=base_sha,
         prev_head_sha=prev_head_sha,
+        delta_diff_text=delta_diff_text,
     )
     return sliced_diff, sliced_files
 
@@ -5818,6 +5843,7 @@ class ReviewOrchestrator:
             effective_review_timeout=effective_review_timeout,
             active_policy=active_policy,
             stop_event=stop_event,
+            delta_diff_text=delta_diff_text,
         )
         total_duration_ms += skeptic_ms
         log_parts.extend(skeptic_logs)
