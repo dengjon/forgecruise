@@ -548,4 +548,103 @@ describe("Live SSE cursor/reset contract, request sequencing, and run detail iso
 
     expect(detailFetches).toHaveLength(2);
   });
+
+  it("refetches active run detail in single-repo mode when SSE carries project_id: null and summary fields are unchanged", async () => {
+    vi.useFakeTimers();
+
+    const singleRepoOverview = {
+      ...BASE_OVERVIEW,
+      workspace_mode: "single_repo",
+    };
+
+    const activeRun = {
+      id: "run-single-1",
+      project_id: null,
+      spec_id: "FEAT-10",
+      phase: "coding",
+      branch_name: "fc/feat-10",
+      target_branch: "main",
+      autofix_round: 0,
+      max_autofix_rounds: 3,
+      pr_approved: false,
+      coding_ms: 1000,
+      review_ms: 0,
+      autofix_ms: 0,
+      verify_ms: 0,
+      stage: "full",
+      status_reason: "",
+      updated_at: "2026-12-24T01:00:00Z",
+    };
+    const otherRun = {
+      ...activeRun,
+      id: "run-single-2",
+      spec_id: "FEAT-11",
+    };
+
+    const detailFetches: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/projects") return jsonResponse([]);
+        if (url.pathname === "/api/overview") return jsonResponse(singleRepoOverview);
+        if (url.pathname === "/api/specs") return jsonResponse([]);
+        if (url.pathname === "/api/runs") return jsonResponse([activeRun, otherRun]);
+        if (url.pathname.startsWith("/api/runs/")) {
+          detailFetches.push(url.pathname + url.search);
+          return jsonResponse({ ...activeRun, steps: [], findings: [] });
+        }
+        if (url.pathname === "/api/harness") return jsonResponse(BASE_HARNESS);
+        return jsonResponse({});
+      }),
+    );
+
+    window.history.replaceState(null, "", "/?tab=runs&run=run-single-1");
+    render(<App />);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(detailFetches).toEqual(["/api/runs/run-single-1"]);
+    const stream = ControllableEventSource.instances[0];
+
+    // Unrelated single-repo run event with project_id: null does NOT refetch active run detail
+    act(() => {
+      stream.emit("run.coding_continuation", {
+        id: 43,
+        event_type: "run.coding_continuation",
+        project_id: null,
+        run_id: "run-single-2",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(detailFetches).toHaveLength(1);
+
+    // Active single-repo run event with project_id: null DOES refetch active run detail
+    // even though activeRun summary fields remain unchanged
+    act(() => {
+      stream.emit("run.coding_continuation", {
+        id: 44,
+        event_type: "run.coding_continuation",
+        project_id: null,
+        run_id: "run-single-1",
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(320);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(detailFetches).toEqual([
+      "/api/runs/run-single-1",
+      "/api/runs/run-single-1",
+    ]);
+  });
 });

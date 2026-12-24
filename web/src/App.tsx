@@ -612,7 +612,7 @@ export function App() {
       }
 
       if (event.runId) {
-        const key = `${event.projectId ?? selectedProject ?? "default"}:${event.runId}`;
+        const key = `${event.projectId ?? (selectedProject || null) ?? "default"}:${event.runId}`;
         setRunEventRevisions((prev) => ({
           ...prev,
           [key]: (prev[key] ?? 0) + 1,
