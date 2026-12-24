@@ -98,21 +98,132 @@ describe("StacksDagView: multi-project default branches, promotion member isolat
     // Never renders "Standalone (multi)"
     expect(screen.queryByText(/Standalone \(multi\)/i)).not.toBeInTheDocument();
 
-    // Standalone section contains both ALPHA-1 (main) and BETA-1 (master)
+    // Standalone section contains both ALPHA-1 (main) and BETA-1 (master) with no branch progress meter
     const standalone = screen.getByLabelText("Stack Standalone (Default Branches)");
     expect(within(standalone).getByText("ALPHA-1")).toBeInTheDocument();
     expect(within(standalone).getByText("BETA-1")).toBeInTheDocument();
+    expect(within(standalone).queryByText(/merged$/i)).not.toBeInTheDocument();
 
-    // Promotion stack owned by PROMOTE-10 includes FEAT-10 but NOT FEAT-UNRELATED
+    // Promotion stack owned by PROMOTE-10 includes FEAT-10 (not FEAT-UNRELATED) and shows promotion arrow + progress
     const branchStacks = screen.getAllByLabelText("Stack alpha feat/stack-a");
     const promoStack = branchStacks.find(
       (section) => within(section).queryAllByText("PROMOTE-10").length > 0,
     )!;
     expect(promoStack).toBeTruthy();
-    expect(within(promoStack).getAllByText("PROMOTE-10").length).toBeGreaterThanOrEqual(1);
+    expect(within(promoStack).getByText("feat/stack-a -> main")).toBeInTheDocument();
+    expect(
+      within(promoStack).getByRole("button", { name: "PROMOTE-10" }),
+    ).toBeInTheDocument();
+    expect(within(promoStack).getByText("0/1 merged")).toBeInTheDocument();
     expect(within(promoStack).getByText("FEAT-10")).toBeInTheDocument();
     expect(
       within(promoStack).queryByText("FEAT-UNRELATED"),
+    ).not.toBeInTheDocument();
+
+    // Unpromoted lane for FEAT-UNRELATED shows plain branch name (never "-> main") while keeping merge progress
+    const unpromotedStack = branchStacks.find(
+      (section) => within(section).queryAllByText("PROMOTE-10").length === 0,
+    )!;
+    expect(unpromotedStack).toBeTruthy();
+    expect(within(unpromotedStack).getByText("FEAT-UNRELATED")).toBeInTheDocument();
+    expect(within(unpromotedStack).getByText("feat/stack-a")).toBeInTheDocument();
+    expect(
+      within(unpromotedStack).queryByText(/feat\/stack-a\s*->/i),
+    ).not.toBeInTheDocument();
+    expect(within(unpromotedStack).getByText("0/1 merged")).toBeInTheDocument();
+  });
+
+  it("renders unpromoted non-default branch lanes without a default-branch promotion arrow while keeping merge progress", () => {
+    const onSelectSpec = vi.fn();
+    const specs: SpecView[] = [
+      makeSpec({
+        id: "FIX-101",
+        project_default_branch: "master",
+        target_branch: "test/basic_func_v0.0.1",
+        status: "merged",
+        title: "Merged branch spec",
+      }),
+      makeSpec({
+        id: "FIX-102",
+        project_default_branch: "master",
+        target_branch: "test/basic_func_v0.0.1",
+        status: "ready",
+        title: "Pending branch spec",
+      }),
+      makeSpec({
+        id: "FIX-200",
+        project_default_branch: "master",
+        target_branch: "master",
+        status: "merged",
+        title: "Standalone master spec",
+      }),
+      makeSpec({
+        id: "FEAT-301",
+        project_default_branch: "master",
+        target_branch: "feat/release-line",
+        status: "merged",
+        title: "Promoted branch member",
+      }),
+      makeSpec({
+        id: "PROMOTE-301",
+        project_default_branch: "master",
+        target_branch: "master",
+        promote_from: "feat/release-line",
+        branch_member_ids: ["FEAT-301"],
+        branch_merged_count: 1,
+        branch_total_count: 1,
+        status: "ready",
+        title: "Promote release line to master",
+      }),
+    ];
+
+    render(
+      <StacksDagView
+        specs={specs}
+        defaultBranch="master"
+        onSelectSpec={onSelectSpec}
+        onOpenRun={vi.fn()}
+      />,
+    );
+
+    // Unpromoted non-default branch lane renders plain branch badge without "-> master" and retains progress meter
+    const unpromotedLane = screen.getByLabelText("Stack test/basic_func_v0.0.1");
+    const unpromotedHeader = unpromotedLane.querySelector("header") as HTMLElement;
+    expect(
+      within(unpromotedHeader).getByText("test/basic_func_v0.0.1"),
+    ).toBeInTheDocument();
+    expect(
+      within(unpromotedHeader).queryByText(/->\s*master/i),
+    ).not.toBeInTheDocument();
+    expect(
+      unpromotedHeader.querySelector(".fc-pill-accent"),
+    ).toBeNull();
+    expect(
+      unpromotedHeader.querySelector(".fc-pill-neutral"),
+    ).not.toBeNull();
+    expect(within(unpromotedHeader).getByText("1/2 merged")).toBeInTheDocument();
+
+    // Explicit Promotion stack keeps accent promotion arrow, clickable PROMOTE-* button, and progress meter
+    const promoLane = screen.getByLabelText("Stack feat/release-line");
+    const promoHeader = promoLane.querySelector("header") as HTMLElement;
+    expect(
+      within(promoHeader).getByText("feat/release-line -> master"),
+    ).toBeInTheDocument();
+    expect(promoHeader.querySelector(".fc-pill-accent")).not.toBeNull();
+    expect(within(promoHeader).getByText("1/1 merged")).toBeInTheDocument();
+    const promoBtn = within(promoHeader).getByRole("button", {
+      name: "PROMOTE-301",
+    });
+    fireEvent.click(promoBtn);
+    expect(onSelectSpec).toHaveBeenCalledWith("PROMOTE-301", undefined);
+
+    // Standalone default-branch lane stays plain with no progress meter
+    const standaloneLane = screen.getByLabelText("Stack Standalone (master)");
+    expect(
+      within(standaloneLane).getByText("Standalone (master)"),
+    ).toBeInTheDocument();
+    expect(
+      within(standaloneLane).queryByText(/merged$/i),
     ).not.toBeInTheDocument();
   });
 
