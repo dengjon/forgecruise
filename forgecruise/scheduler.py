@@ -223,7 +223,14 @@ def atomic_write_json_checked(
         raise
 
 
-def _read_json_nofollow(path: Path) -> tuple[dict[str, Any] | None, bool, str | None]:
+MAX_NOFOLLOW_JSON_BYTES = 1024 * 1024  # 1 MiB safety cap for local state JSON files
+
+
+def _read_json_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = MAX_NOFOLLOW_JSON_BYTES,
+) -> tuple[dict[str, Any] | None, bool, str | None]:
     """Read a JSON dict without following symlinks or creating files.
 
     Returns `(parsed_dict_or_none, path_exists, error_or_none)`.
@@ -242,7 +249,22 @@ def _read_json_nofollow(path: Path) -> tuple[dict[str, Any] | None, bool, str | 
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, True, f"Path is not a regular file: {path}"
-        raw = os.read(fd, 65536).decode("utf-8", errors="replace").strip()
+        limit = max(1, max_bytes)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return (
+                    None,
+                    True,
+                    f"JSON file exceeds maximum allowed size ({limit} bytes): {path}",
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
     except OSError as exc:
         return None, True, str(exc)
     finally:

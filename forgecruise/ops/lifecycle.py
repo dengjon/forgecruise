@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,6 +39,9 @@ from forgecruise.store import backup_runtime_db
 from forgecruise.workspace import build_sanitized_env, run_subprocess_bounded
 
 MAX_RESTART_HISTORY = 50
+MAX_QUARANTINED_COMMITS = 50
+MAX_DIAGNOSTIC_CHARS = 512
+MAX_STATE_JSON_BYTES = 60 * 1024  # Safely below legacy 64 KiB single-read cap
 DEFAULT_DRAIN_TIMEOUT_SEC = 600.0
 DEFAULT_HEALTH_TIMEOUT_SEC = 5.0
 DEFAULT_VERIFY_PROBES = 3
@@ -212,6 +216,128 @@ RestoreArtifactFn = Callable[[Path, Path], None]
 SleepFn = Callable[[float], None]
 
 
+def _bound_diagnostic_text(raw: str, *, max_chars: int = MAX_DIAGNOSTIC_CHARS) -> str:
+    """Redact secrets first, then bound diagnostic text to `max_chars` characters."""
+    cleaned = redact_text(raw).strip()
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+    suffix = "... [truncated]"
+    if max_chars <= len(suffix):
+        return cleaned[:max_chars]
+    return f"{cleaned[: max_chars - len(suffix)].rstrip()}{suffix}"
+
+
+def _compose_diagnostic_reason(primary: str, secondary: str) -> str:
+    """Combine two diagnostic messages so neither crowds out the other under length caps."""
+    half = max(32, (MAX_DIAGNOSTIC_CHARS - 2) // 2)
+    left = _bound_diagnostic_text(primary, max_chars=half)
+    right = _bound_diagnostic_text(secondary, max_chars=MAX_DIAGNOSTIC_CHARS - len(left) - 2)
+    if left and right:
+        return f"{left}; {right}"
+    return left or right
+
+
+def _serialized_state_size_bytes(payload: dict[str, Any]) -> int:
+    return len(
+        (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    )
+
+
+def _compact_state_for_persistence(state: SelfEvolveState) -> dict[str, Any]:
+    """Bound persisted diagnostic fields, collections, and total UTF-8 JSON byte size."""
+    bounded_history = [
+        entry.model_copy(
+            update={"detail": _bound_diagnostic_text(entry.detail, max_chars=MAX_DIAGNOSTIC_CHARS)}
+        )
+        for entry in state.restart_history[-MAX_RESTART_HISTORY:]
+    ]
+
+    q_items = list(state.quarantined_commits.items())
+    if len(q_items) > MAX_QUARANTINED_COMMITS:
+        indexed = sorted(
+            enumerate(q_items),
+            key=lambda pair: (pair[1][1].quarantined_at, pair[0]),
+        )
+        q_items = [item for _idx, item in indexed[-MAX_QUARANTINED_COMMITS:]]
+    bounded_quarantined = {
+        sha: record.model_copy(
+            update={
+                "reason": _bound_diagnostic_text(record.reason, max_chars=MAX_DIAGNOSTIC_CHARS)
+                or "Upgrade verification failed"
+            }
+        )
+        for sha, record in q_items
+    }
+
+    bounded_halt_reason = (
+        _bound_diagnostic_text(state.auto_upgrade_halt_reason, max_chars=MAX_DIAGNOSTIC_CHARS)
+        if state.auto_upgrade_halt_reason is not None
+        else None
+    )
+
+    compacted = state.model_copy(
+        update={
+            "restart_history": bounded_history,
+            "quarantined_commits": bounded_quarantined,
+            "auto_upgrade_halt_reason": bounded_halt_reason,
+        }
+    )
+    payload = compacted.model_dump(mode="json")
+    if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
+        return payload
+
+    # Stage 1: Drop oldest audit history entries first while preserving quarantine records.
+    history = list(bounded_history)
+    while history and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES:
+        history.pop(0)
+        compacted = compacted.model_copy(update={"restart_history": history})
+        payload = compacted.model_dump(mode="json")
+    if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
+        return payload
+
+    # Stage 2: Tighten diagnostic strings before ever dropping quarantine entries.
+    for tight_cap in (160, 80, 32):
+        tight_q = {
+            sha: record.model_copy(
+                update={
+                    "reason": _bound_diagnostic_text(record.reason, max_chars=tight_cap)
+                    or "quarantined"
+                }
+            )
+            for sha, record in compacted.quarantined_commits.items()
+        }
+        tight_halt = (
+            _bound_diagnostic_text(compacted.auto_upgrade_halt_reason, max_chars=tight_cap)
+            if compacted.auto_upgrade_halt_reason is not None
+            else None
+        )
+        compacted = compacted.model_copy(
+            update={
+                "quarantined_commits": tight_q,
+                "auto_upgrade_halt_reason": tight_halt,
+            }
+        )
+        payload = compacted.model_dump(mode="json")
+        if _serialized_state_size_bytes(payload) <= MAX_STATE_JSON_BYTES:
+            return payload
+
+    # Stage 3: Last-resort eviction of oldest quarantine entries, always keeping the newest.
+    if len(compacted.quarantined_commits) > 1:
+        ordered_q = sorted(
+            enumerate(compacted.quarantined_commits.items()),
+            key=lambda pair: (pair[1][1].quarantined_at, pair[0]),
+        )
+        remaining_q = [item for _idx, item in ordered_q]
+        while len(remaining_q) > 1 and _serialized_state_size_bytes(payload) > MAX_STATE_JSON_BYTES:
+            remaining_q.pop(0)
+            compacted = compacted.model_copy(update={"quarantined_commits": dict(remaining_q)})
+            payload = compacted.model_dump(mode="json")
+
+    return payload
+
+
 def load_self_evolve_state(state_path: Path) -> SelfEvolveState:
     """Load `self_evolve/state.json` safely without following symlinks."""
     data, exists, err = _read_json_nofollow(state_path)
@@ -231,8 +357,7 @@ def save_self_evolve_state(
     state_dir: Path | None = None,
 ) -> None:
     """Atomically persist `SelfEvolveState` with symlink and directory-escape checks."""
-    trimmed_history = state.restart_history[-MAX_RESTART_HISTORY:]
-    payload = state.model_copy(update={"restart_history": trimmed_history}).model_dump(mode="json")
+    payload = _compact_state_for_persistence(state)
     resolved_state_dir = state_dir if state_dir is not None else state_path.parent
     atomic_write_json_checked(state_path, payload, state_dir=resolved_state_dir)
 
@@ -714,12 +839,14 @@ class SelfHostUpgradeController:
             return DrainResult(
                 drained=False,
                 timed_out=True,
-                detail=redact_text(str(parsed.get("error") or outcome.stderr or "drain timed out")),
+                detail=_bound_diagnostic_text(
+                    str(parsed.get("error") or outcome.stderr or "drain timed out")
+                ),
             )
         if outcome.returncode != 0 or not parsed.get("ok"):
             return DrainResult(
                 drained=False,
-                detail=redact_text(
+                detail=_bound_diagnostic_text(
                     str(
                         parsed.get("error")
                         or outcome.stderr
@@ -788,7 +915,7 @@ class SelfHostUpgradeController:
                 doctor_argv.extend(["--project", project_id])
             doc_res = self._run_cmd(doctor_argv, engine_repo, 60.0)
             if doc_res.returncode != 0:
-                detail = redact_text(
+                detail = _bound_diagnostic_text(
                     doc_res.stderr.strip() or doc_res.stdout.strip() or f"exit {doc_res.returncode}"
                 )
                 label = f" ({project_id})" if project_id else ""
@@ -797,7 +924,7 @@ class SelfHostUpgradeController:
         if self.extra_smoke_cmd:
             smoke_res = self._run_cmd(self.extra_smoke_cmd, engine_repo, 120.0)
             if smoke_res.returncode != 0:
-                detail = redact_text(
+                detail = _bound_diagnostic_text(
                     smoke_res.stderr.strip()
                     or smoke_res.stdout.strip()
                     or f"exit {smoke_res.returncode}"
@@ -815,7 +942,7 @@ class SelfHostUpgradeController:
             raise RuntimeError("`npm` binary not found to build changed web/ assets")
         res = self._run_cmd([npm_bin, "run", "build"], web_dir, 300.0)
         if res.returncode != 0:
-            detail = redact_text(
+            detail = _bound_diagnostic_text(
                 res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
             )
             raise RuntimeError(f"web build failed: {detail}")
@@ -848,7 +975,7 @@ class SelfHostUpgradeController:
     def _verify_clean_and_fast_forward(self, target_sha: str) -> tuple[bool, str]:
         status_res = self._run_git("status", "--porcelain")
         if status_res.returncode != 0:
-            return False, redact_text(
+            return False, _bound_diagnostic_text(
                 f"git status failed: {status_res.stderr.strip() or status_res.stdout.strip()}"
             )
         if status_res.stdout.strip():
@@ -884,7 +1011,7 @@ class SelfHostUpgradeController:
         else:
             res = self._run_git("checkout", "--detach", target_sha)
         if res.returncode != 0:
-            detail = redact_text(
+            detail = _bound_diagnostic_text(
                 res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
             )
             raise RuntimeError(f"Fast-forward checkout to {target_sha} failed: {detail}")
@@ -896,7 +1023,7 @@ class SelfHostUpgradeController:
         else:
             res = self._run_git("checkout", "--detach", lkg_commit)
         if res.returncode != 0:
-            detail = redact_text(
+            detail = _bound_diagnostic_text(
                 res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
             )
             raise RuntimeError(f"LKG restore to {lkg_commit} failed: {detail}")
@@ -912,7 +1039,7 @@ class SelfHostUpgradeController:
                 self._sleep(0.1)
 
     def _quarantine_commit(self, state: SelfEvolveState, sha: str, reason: str) -> None:
-        clean_reason = redact_text(reason).strip() or "Upgrade verification failed"
+        clean_reason = _bound_diagnostic_text(reason) or "Upgrade verification failed"
         state.quarantined_commits[sha] = QuarantinedCommit(
             sha=sha,
             reason=clean_reason,
@@ -936,8 +1063,45 @@ class SelfHostUpgradeController:
                 from_commit=from_commit,
                 to_commit=to_commit,
                 outcome=outcome,
-                detail=redact_text(detail),
+                detail=_bound_diagnostic_text(detail),
             )
+        )
+
+    def _escalate_upgrade(
+        self,
+        state: SelfEvolveState,
+        *,
+        scope: RestartScope,
+        lkg_commit: str,
+        target_sha: str,
+        reason: str,
+        db_rewound: bool = False,
+        backups: Sequence[ProjectDbBackup] = (),
+    ) -> UpgradeResult:
+        """Fail closed: quarantine `target_sha`, halt auto-upgrades, persist state, and escalate."""
+        bounded_reason = _bound_diagnostic_text(reason) or "Upgrade rollback failed"
+        self._quarantine_commit(state, target_sha, bounded_reason)
+        state.auto_upgrade_halted = True
+        state.auto_upgrade_halt_reason = bounded_reason
+        self._record_history(
+            state,
+            scope=scope,
+            from_commit=lkg_commit,
+            to_commit=target_sha,
+            outcome="escalated",
+            detail=bounded_reason,
+        )
+        save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
+        return UpgradeResult(
+            outcome="escalated",
+            scope=scope,
+            from_commit=lkg_commit,
+            target_commit=target_sha,
+            reason=bounded_reason,
+            quarantined=True,
+            db_rewound=db_rewound,
+            escalated=True,
+            backups=list(backups),
         )
 
     def _verify_serve_health_window(self, prev_epoch: str | None) -> tuple[bool, HealthProbeResult]:
@@ -1017,6 +1181,7 @@ class SelfHostUpgradeController:
         backups: list[ProjectDbBackup] = []
         dest_root = self.backups_dir / lkg_commit
         dest_root.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         for ctx in sorted(
             self.project_contexts,
             key=lambda c: c.project_id or c.config.project_name,
@@ -1026,8 +1191,12 @@ class SelfHostUpgradeController:
             proj_id = ctx.project_id or ctx.config.project_name
             watermark = _read_db_watermark_readonly(ctx.runtime_db)
             run_count, latest_run_id = watermark if watermark is not None else (0, None)
-            backup_file = dest_root / f"{proj_id}-runtime.db"
-            backup_runtime_db(ctx.runtime_db, backup_file, overwrite=True)
+            backup_file = dest_root / f"{proj_id}-runtime-{stamp}.db"
+            suffix = 1
+            while backup_file.exists() or backup_file.is_symlink():
+                backup_file = dest_root / f"{proj_id}-runtime-{stamp}-{suffix}.db"
+                suffix += 1
+            backup_runtime_db(ctx.runtime_db, backup_file, overwrite=False)
             backups.append(
                 ProjectDbBackup(
                     project_id=proj_id,
@@ -1199,24 +1368,34 @@ class SelfHostUpgradeController:
                 reason="ok",
             )
         except Exception as exc:
-            err_msg = redact_text(str(exc))
-            if new_serve_pid is not None:
-                self._stop_serve(new_serve_pid)
-            if checked_out:
-                with suppress(Exception):
+            err_msg = _bound_diagnostic_text(str(exc))
+            try:
+                if new_serve_pid is not None:
+                    self._stop_serve(new_serve_pid)
+                if checked_out:
                     self._restore_git_commit(lkg_commit)
-            if web_build_attempted:
-                with suppress(Exception):
+                if web_build_attempted:
                     self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
 
-            if prev_serve_stopped:
-                lkg_started = self._start_serve()
-                lkg_probe = self._probe_health(self.serve_url)
-                restored_pid = lkg_started.pid
-                restored_epoch = lkg_probe.event_epoch or prev_epoch
-            else:
-                restored_pid = state.serve_release.pid
-                restored_epoch = prev_epoch
+                if prev_serve_stopped:
+                    lkg_started = self._start_serve()
+                    lkg_probe = self._probe_health(self.serve_url)
+                    restored_pid = lkg_started.pid
+                    restored_epoch = lkg_probe.event_epoch or prev_epoch
+                else:
+                    restored_pid = state.serve_release.pid
+                    restored_epoch = prev_epoch
+            except Exception as rollback_exc:
+                full_reason = _compose_diagnostic_reason(
+                    err_msg, f"Serve rollback failed: {rollback_exc}"
+                )
+                return self._escalate_upgrade(
+                    state,
+                    scope=RestartScope.SERVE_ONLY,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
+                    reason=full_reason,
+                )
 
             state.serve_release = ServeReleaseState(
                 commit=lkg_commit,
@@ -1259,7 +1438,9 @@ class SelfHostUpgradeController:
         # 1. Quiesce via FEAT-055 graceful drain.
         drain_res = self._drain_daemon(self.drain_timeout_sec)
         if not drain_res.drained:
-            reason = redact_text(drain_res.detail or "Graceful daemon drain failed or timed out")
+            reason = _bound_diagnostic_text(
+                drain_res.detail or "Graceful daemon drain failed or timed out"
+            )
             self._record_history(
                 state,
                 scope=RestartScope.FULL_RESTART,
@@ -1307,7 +1488,7 @@ class SelfHostUpgradeController:
         try:
             self._acquire_fence_with_retry(fence)
         except OrchestratorLockError as exc:
-            reason = redact_text(
+            reason = _bound_diagnostic_text(
                 f"Writer fence contended prior to staging/backup; aborting upgrade: {exc}"
             )
             lkg_daemon = self._start_daemon()
@@ -1424,66 +1605,73 @@ class SelfHostUpgradeController:
                 backups=backups,
             )
         except Exception as exc:
-            err_msg = redact_text(str(exc))
+            err_msg = _bound_diagnostic_text(str(exc))
+            db_rewound = False
 
-            # 6. Strict LKG Rollback & No-Silent-Rewind Guard.
-            if candidate_daemon_pid is not None:
-                self._stop_daemon(candidate_daemon_pid)
-            if candidate_serve_pid is not None:
-                self._stop_serve(candidate_serve_pid)
-
-            if not fence.active:
-                self._acquire_fence_with_retry(fence)
-
+            # 6. Strict LKG Rollback & No-Silent-Rewind Guard (fail closed on rollback errors).
             try:
-                if checked_out:
-                    self._restore_git_commit(lkg_commit)
-                if pyproject_changed:
-                    with suppress(Exception):
+                stop_errors: list[str] = []
+                if candidate_daemon_pid is not None:
+                    try:
+                        self._stop_daemon(candidate_daemon_pid)
+                    except Exception as stop_exc:
+                        stop_errors.append(f"stop_daemon failed: {stop_exc}")
+                if candidate_serve_pid is not None:
+                    try:
+                        self._stop_serve(candidate_serve_pid)
+                    except Exception as stop_exc:
+                        stop_errors.append(f"stop_serve failed: {stop_exc}")
+                if stop_errors:
+                    raise RuntimeError("; ".join(stop_errors))
+
+                if not fence.active:
+                    self._acquire_fence_with_retry(fence)
+
+                try:
+                    if checked_out:
+                        self._restore_git_commit(lkg_commit)
+                    if pyproject_changed:
                         self._restore_python_env(self.engine_repo, lkg_artifact_dir)
-                if web_changed:
-                    with suppress(Exception):
+                    if web_changed:
                         self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
 
-                # Check No-Silent-Rewind Guard before touching any runtime.db!
-                escalation_reason = self._detect_post_upgrade_work(backups)
-                if escalation_reason is not None:
-                    full_reason = f"{err_msg}; {escalation_reason}"
-                    self._quarantine_commit(state, target_sha, full_reason)
-                    state.auto_upgrade_halted = True
-                    state.auto_upgrade_halt_reason = redact_text(full_reason)
-                    self._record_history(
-                        state,
-                        scope=RestartScope.FULL_RESTART,
-                        from_commit=lkg_commit,
-                        to_commit=target_sha,
-                        outcome="escalated",
-                        detail=full_reason,
-                    )
-                    save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
-                    return UpgradeResult(
-                        outcome="escalated",
-                        scope=RestartScope.FULL_RESTART,
-                        from_commit=lkg_commit,
-                        target_commit=target_sha,
-                        reason=redact_text(full_reason),
-                        quarantined=True,
-                        db_rewound=False,
-                        escalated=True,
-                        backups=backups,
-                    )
+                    # Check No-Silent-Rewind Guard before touching any runtime.db!
+                    escalation_reason = self._detect_post_upgrade_work(backups)
+                    if escalation_reason is not None:
+                        full_reason = _compose_diagnostic_reason(err_msg, escalation_reason)
+                        return self._escalate_upgrade(
+                            state,
+                            scope=RestartScope.FULL_RESTART,
+                            lkg_commit=lkg_commit,
+                            target_sha=target_sha,
+                            reason=full_reason,
+                            db_rewound=False,
+                            backups=backups,
+                        )
 
-                db_rewound = False
-                for item in backups:
-                    restore_runtime_db_from_backup(Path(item.backup_path), Path(item.db_path))
-                    db_rewound = True
-            finally:
-                fence.release()
+                    for item in backups:
+                        restore_runtime_db_from_backup(Path(item.backup_path), Path(item.db_path))
+                        db_rewound = True
+                finally:
+                    fence.release()
 
-            lkg_daemon = self._start_daemon()
-            lkg_serve = self._start_serve()
-            lkg_daemon_info = self._inspect_daemon()
-            lkg_probe = self._probe_health(self.serve_url)
+                lkg_daemon = self._start_daemon()
+                lkg_serve = self._start_serve()
+                lkg_daemon_info = self._inspect_daemon()
+                lkg_probe = self._probe_health(self.serve_url)
+            except Exception as rollback_exc:
+                full_reason = _compose_diagnostic_reason(
+                    err_msg, f"Rollback failed: {rollback_exc}"
+                )
+                return self._escalate_upgrade(
+                    state,
+                    scope=RestartScope.FULL_RESTART,
+                    lkg_commit=lkg_commit,
+                    target_sha=target_sha,
+                    reason=full_reason,
+                    db_rewound=db_rewound,
+                    backups=backups,
+                )
 
             now_iso = utc_now_iso()
             state.daemon_release = DaemonReleaseState(
