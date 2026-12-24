@@ -841,3 +841,172 @@ def test_codex_output_schemas_satisfy_openai_strict_mode() -> None:
     for raw_std in (REVIEW_JSON_SCHEMA, SKEPTIC_VERIFY_JSON_SCHEMA, LEDGER_AUDIT_JSON_SCHEMA):
         parsed = json.loads(raw_std)
         assert set(parsed["required"]).issubset(set(parsed["properties"].keys()))
+
+
+def test_codex_final_only_fails_closed_on_truncated_jsonl_and_failure_events(
+    tmp_path: Path,
+) -> None:
+    """`final_only=True` must NEVER fall back to an earlier draft assistant message on failure."""
+    spec = _sample_spec()
+    draft_event = json.dumps(
+        {
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json.dumps({"summary": "Draft", "findings": []}),
+            },
+        }
+    )
+
+    truncated_line = (
+        '{"type": "item.completed", "item": {"type": "agent_message", '
+        '"text": "{\\"summary\\":\\"Bug'
+    )
+    fail_closed_streams = [
+        (
+            "turn.failed",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps(
+                        {"type": "turn.failed", "error": {"message": "context window exceeded"}}
+                    ),
+                ]
+            )
+            + "\n",
+            "turn.failed",
+        ),
+        (
+            "terminal error event",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps({"type": "error", "message": "upstream stream interrupted"}),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "error event followed by non-assistant noise",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps({"type": "error", "message": "stream aborted"}),
+                    json.dumps({"type": "item.updated", "item": {"type": "reasoning", "text": ""}}),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "terminal error item without recovery",
+            "\n".join(
+                [
+                    draft_event,
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {"type": "error", "message": "fatal item error"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            "terminated on error event",
+        ),
+        (
+            "truncated final JSONL tail",
+            "\n".join([draft_event, truncated_line]) + "\n",
+            "truncated or malformed JSONL",
+        ),
+        (
+            "truncated middle JSONL line before turn.completed",
+            "\n".join([draft_event, truncated_line, json.dumps({"type": "turn.completed"})]) + "\n",
+            "truncated or malformed JSONL",
+        ),
+        (
+            "non-object JSONL tail",
+            "\n".join([draft_event, "[1, 2, 3]"]) + "\n",
+            "non-object JSONL",
+        ),
+    ]
+
+    for label, raw_stdout, expected_match in fail_closed_streams:
+
+        def fake_runner(
+            argv: list[str], stream: str = raw_stdout, **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, stdout=stream, stderr="")
+
+        runner = CodexRunner(codex_bin="codex", runner_fn=fake_runner)
+        with pytest.raises(RunnerExecutionError, match=expected_match) as exc_info:
+            runner.run_review(
+                ReviewRequest(
+                    run_id="run-fail-closed",
+                    spec=spec,
+                    worktree_path=tmp_path,
+                    base_sha="a" * 40,
+                    head_sha="b" * 40,
+                    round_num=1,
+                    diff_text="+x = 1\n",
+                    changed_files=["forgecruise/specs.py"],
+                )
+            )
+        assert exc_info.value is not None, f"Expected failure for case: {label}"
+
+    # Transient mid-stream error followed by a subsequent assistant message + turn.completed passes
+    recovered_stream = (
+        "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t-1"}),
+                json.dumps({"type": "error", "message": "Reconnecting... 1/5"}),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "text": json.dumps(
+                                {
+                                    "summary": "Recovered final verdict.",
+                                    "findings": [
+                                        {
+                                            "severity": "major",
+                                            "category": "correctness",
+                                            "file_path": "forgecruise/specs.py",
+                                            "line": 7,
+                                            "title": "Real bug after reconnect",
+                                            "detail": "Reproduced cleanly.",
+                                        }
+                                    ],
+                                }
+                            ),
+                        },
+                    }
+                ),
+                json.dumps({"type": "turn.completed"}),
+            ]
+        )
+        + "\n"
+    )
+
+    def recovered_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout=recovered_stream, stderr="")
+
+    runner_ok = CodexRunner(codex_bin="codex", runner_fn=recovered_runner)
+    res = runner_ok.run_review(
+        ReviewRequest(
+            run_id="run-recovered",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            round_num=1,
+            diff_text="+x = 1\n",
+            changed_files=["forgecruise/specs.py"],
+        )
+    )
+    assert res.passed is False
+    assert res.summary == "Recovered final verdict."
+    assert len(res.findings) == 1
+    assert res.findings[0].title == "Real bug after reconnect"

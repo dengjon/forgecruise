@@ -110,14 +110,32 @@ def _extract_content_blocks(content: Any) -> str:
     return "\n".join(parts).strip()
 
 
+def _format_codex_event_error(event: dict[str, Any]) -> str:
+    """Extract a readable diagnostic message from a Codex JSONL failure/error event."""
+    err = event.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    msg = event.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    return json.dumps(event, ensure_ascii=False)
+
+
 def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
     """Extract assistant message text from `codex exec --json` JSONL stream.
 
     Ignores reasoning, tool execution, and non-assistant JSONL items. When `final_only=True`,
-    returns ONLY the final assistant message payload so earlier prose/examples cannot leak.
+    returns ONLY the final assistant message payload so earlier prose/examples cannot leak,
+    and fails closed on `turn.failed`, unresolved terminal `error` events, or truncated/
+    malformed JSONL lines after JSONL output has started.
     """
     assistant_messages: list[str] = []
     saw_jsonl_events = False
+    pending_error: str | None = None
 
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
@@ -125,14 +143,34 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
             continue
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            if final_only and saw_jsonl_events:
+                raise RunnerExecutionError(
+                    f"codex exec emitted truncated or malformed JSONL line: {line[:200]}"
+                ) from exc
             continue
         if not isinstance(event, dict):
+            if final_only and saw_jsonl_events:
+                raise RunnerExecutionError(
+                    f"codex exec emitted non-object JSONL line: {line[:200]}"
+                )
             continue
 
         saw_jsonl_events = True
         ev_type = str(event.get("type") or "").strip().lower()
         ev_role = str(event.get("role") or "").strip().lower()
+
+        if final_only:
+            if ev_type == "turn.failed":
+                raise RunnerExecutionError(
+                    f"codex exec emitted turn.failed event: {_format_codex_event_error(event)}"
+                )
+            if ev_type == "error":
+                pending_error = _format_codex_event_error(event)
+                continue
+            if ev_type == "turn.completed":
+                pending_error = None
+                continue
 
         if ev_type in _NON_ASSISTANT_EVENT_TYPES or ev_role in _NON_ASSISTANT_ROLES:
             continue
@@ -141,15 +179,20 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
         if isinstance(item, dict):
             item_type = str(item.get("type") or "").strip().lower()
             item_role = str(item.get("role") or "").strip().lower()
+            if final_only and item_type == "error":
+                pending_error = _format_codex_event_error(item)
+                continue
             if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
                 continue
             item_text = item.get("text")
             if isinstance(item_text, str) and item_text.strip():
                 assistant_messages.append(item_text)
+                pending_error = None
                 continue
             block_text = _extract_content_blocks(item.get("content"))
             if block_text:
                 assistant_messages.append(block_text)
+                pending_error = None
             continue
 
         if ev_type not in {"", "message", "agent_message", "assistant_message", "result"}:
@@ -157,12 +200,18 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
 
         if isinstance(event.get("text"), str) and event["text"].strip():
             assistant_messages.append(event["text"])
+            pending_error = None
         elif isinstance(event.get("message"), str) and event["message"].strip():
             assistant_messages.append(event["message"])
+            pending_error = None
         else:
             block_text = _extract_content_blocks(event.get("content"))
             if block_text:
                 assistant_messages.append(block_text)
+                pending_error = None
+
+    if final_only and pending_error is not None:
+        raise RunnerExecutionError(f"codex exec terminated on error event: {pending_error}")
 
     if assistant_messages:
         if final_only:
