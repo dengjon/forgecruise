@@ -415,10 +415,7 @@ def plan_awaiting_or_paused_phase1(
                 or (
                     pr.head_sha
                     and pr.head_sha != latest.head_sha
-                    and (
-                        live_sha == latest.head_sha
-                        or _is_strict_ancestor(runtime, pr.head_sha, latest.head_sha)
-                    )
+                    and (not live_sha or live_sha == latest.head_sha)
                 )
             )
         ):

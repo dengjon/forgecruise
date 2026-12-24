@@ -2062,3 +2062,100 @@ def test_planner_non_local_host_lagging_pr_head_and_unpushed_conflict_commit(
         assert len(plans_manual) == 1
         assert plans_manual[0].action == "converge"
         assert "manual push" in plans_manual[0].reason.lower()
+
+
+def test_planner_local_git_lagging_pr_head_still_schedules_new_human_commit(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    """Lagging LocalGitAdapter `pr.head_sha` (ancestor of `latest.head_sha`) does not block `H3`."""
+    from forgecruise.models import PullRequestState
+
+    def _git(*args: str) -> str:
+        return subprocess.run(
+            ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=temp_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    _create_branch(temp_repo, "feat/local-lag")
+    _git("checkout", "feat/local-lag")
+    (temp_repo / "app" / "ll.py").write_text("LL = 0\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "seed ll")
+    base_sha = _git("rev-parse", "HEAD")
+
+    branch = "fc/FIX-001-local-lag"
+    _git("checkout", "-b", branch)
+    (temp_repo / "app" / "ll.py").write_text("LL = 1\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h1")
+    h1 = _git("rev-parse", "HEAD")
+
+    (temp_repo / "app" / "ll.py").write_text("LL = 2\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h2")
+    h2 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    cfg = load_config(temp_repo).model_copy(
+        update={"auto_resolve_conflicts": True, "max_conflict_resolve_rounds": 2}
+    )
+    engine, spec_store, _, host = _make_engine(temp_repo, runtime_store, cfg=cfg)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="local-lag",
+        title="LocalGitAdapter lagging pr.head_sha does not suppress new human push",
+        target_branch="feat/local-lag",
+        allowed_paths=["app/ll.py"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    # Create local PR pinned at ancestor `h1`, while `latest.head_sha` and branch tip are at `h2`.
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name=branch,
+        target_branch="feat/local-lag",
+        body="initial PR at h1",
+        head_sha=h1,
+    )
+    assert pr.head_sha == h1
+    assert pr.state == PullRequestState.OPEN
+
+    runtime_store.create_run(
+        RunRecord(
+            id=runtime_store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+            branch_name=branch,
+            target_branch="feat/local-lag",
+            pr_number=pr.number,
+            head_sha=h2,
+            base_sha=base_sha,
+        )
+    )
+
+    # 1. While branch ref (`live_sha == h2`) matches `latest.head_sha` and `pr.head_sha == h1` lags,
+    #    planner MUST wait cleanly rather than merging stale PR metadata.
+    plans_waiting, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert plans_waiting == []
+
+    # 2. Human pushes `h3` onto the branch (`live_sha == h3`) while `local_prs.head_sha`
+    #    still remains `h1` -> planner MUST schedule `converge` for `h3`.
+    _git("checkout", branch)
+    (temp_repo / "app" / "ll.py").write_text("LL = 3\n", encoding="utf-8")
+    _git("add", "app/ll.py")
+    _git("commit", "-m", "h3 human push")
+    h3 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+
+    refreshed = host.get_pull_request(branch_name=branch, pr_number=pr.number)
+    assert refreshed is not None and refreshed.head_sha == h1
+    assert engine.runtime.resolve_live_pr_head_sha(branch, refreshed) == h3
+
+    plans_human, _ = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=spec.id)
+    assert len(plans_human) == 1
+    assert plans_human[0].action == "converge"
+    assert plans_human[0].head_sha == h3
