@@ -1206,6 +1206,8 @@ def test_target_git_ops_remote_fetch_push_preserve_credentials_and_bypass_offlin
 
         monkeypatch.setattr(sandbox, "_run_git", _spy_sandbox_git)
         monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/test-ssh-agent.sock")
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+        monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
 
         remote_envs: list[dict[str, str]] = []
         orig_subproc_run = subprocess.run
