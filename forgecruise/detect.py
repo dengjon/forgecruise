@@ -15,6 +15,7 @@ import configparser
 import json
 import os
 import re
+import shlex
 import shutil
 import threading
 import tomllib
@@ -540,7 +541,15 @@ def _run_git_readonly(
 ) -> _ProbeCommandResult:
     """Run a strictly read-only, hook-disabled Git command."""
     return _run_probe_command(
-        [git_bin, "--no-optional-locks", "-c", "core.hooksPath=/dev/null", *args],
+        [
+            git_bin,
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            *args,
+        ],
         cwd=cwd,
         env=build_probe_env(),
         timeout_sec=timeout_sec,
@@ -733,7 +742,7 @@ def _has_python_tests_in_dir(base_dir: Path) -> bool:
 def _wrap_subdir_cmd(rel_dir: str | None, cmd: str) -> str:
     if not rel_dir:
         return cmd
-    return f"(cd {rel_dir} && {cmd})"
+    return f"(cd {shlex.quote(rel_dir)} && {cmd})"
 
 
 def _prefix_source(rel_dir: str | None, source: str) -> str:

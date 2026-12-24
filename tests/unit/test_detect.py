@@ -533,12 +533,24 @@ def test_detect_dirty_worktree_pins_local_branch_not_origin(
     (repo / "README.md").write_text("# Dirty edit\n", encoding="utf-8")
     (repo / "scratch.txt").write_text("untracked\n", encoding="utf-8")
 
-    # Also install a poisoned core.hooksPath to ensure all Git queries run hook-disabled.
+    # Also install a poisoned core.hooksPath and core.fsmonitor to ensure all Git queries
+    # run hook-disabled and fsmonitor-disabled without executing repo config commands.
     poison_hooks = tmp_path / "poison-hooks"
     poison_hooks.mkdir()
     _git(repo, "config", "core.hooksPath", str(poison_hooks))
 
+    fsmonitor_sentinel = tmp_path / "fsmonitor_ran.txt"
+    poison_fsmonitor = _make_executable_script(
+        tmp_path / "poison-fsmonitor",
+        f"""
+        import pathlib
+        pathlib.Path({str(fsmonitor_sentinel)!r}).write_text("EXECUTED", encoding="utf-8")
+        """,
+    )
+    _git(repo, "config", "core.fsmonitor", str(poison_fsmonitor))
+
     env = detect_solo_environment(repo)
+    assert not fsmonitor_sentinel.exists(), "core.fsmonitor must be disabled during read-only git"
     assert env.precondition_error is None
     assert env.is_dirty is True
     assert env.repo_root == repo.resolve()
@@ -829,6 +841,24 @@ def test_verify_discovery_multi_language_lockfile_and_monorepo_ambiguity(
     assert {c.command for c in env_mono.ambiguous_candidates} == {
         "(cd packages/web && npm test)",
         "(cd packages/api && pytest -q)",
+    }
+
+    # 4. Monorepo subdirs with spaces and shell metacharacters are shell-quoted
+    tricky = tmp_path / "monorepo-tricky"
+    _init_git_repo(tricky)
+    (tricky / "apps" / "web app").mkdir(parents=True)
+    (tricky / "apps" / "web app" / "package.json").write_text(
+        json.dumps({"name": "web-app", "scripts": {"test": "vitest run"}}), encoding="utf-8"
+    )
+    (tricky / "packages" / "a; echo pwned #").mkdir(parents=True)
+    (tricky / "packages" / "a; echo pwned #" / "go.mod").write_text(
+        "module example.com/tricky\n", encoding="utf-8"
+    )
+    env_tricky = detect_solo_environment(tricky)
+    assert env_tricky.recommended_verify is None
+    assert {c.command for c in env_tricky.ambiguous_candidates} == {
+        "(cd 'apps/web app' && npm test)",
+        "(cd 'packages/a; echo pwned #' && go test ./...)",
     }
 
 
