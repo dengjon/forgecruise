@@ -6,7 +6,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from forgecruise.config import ProjectConfig, runtime_db_path, save_config, specs_root_path
+from forgecruise.config import (
+    BoundaryPolicyConfig,
+    ProjectConfig,
+    runtime_db_path,
+    save_config,
+    specs_root_path,
+)
 from forgecruise.engine import WorkflowEngine
 from forgecruise.harness.lessons import FilesystemLessonStore, LessonInjector
 from forgecruise.hosts.local import LocalGitAdapter
@@ -70,6 +76,8 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
         project_name="forgecruise-demo",
         default_branch="main",
         default_verify_cmd="pytest -q",
+        protected_paths=["tests/", ".github/", ".forgecruise/"],
+        boundary_policy=BoundaryPolicyConfig(),
     )
     save_config(repo, cfg)
     specs_root = specs_root_path(repo, cfg)
@@ -195,7 +203,11 @@ def create_demo_workspace(workspace_dir: Path) -> Path:
             config=cfg,
             spec_store=spec_store,
             store=store,
-            sandbox=GitWorktreeSandbox(repo, protected_paths=cfg.protected_paths),
+            sandbox=GitWorktreeSandbox(
+                repo,
+                protected_paths=cfg.protected_paths,
+                boundary_policy=cfg.boundary_policy,
+            ),
             runner=runner,
             host=LocalGitAdapter(repo, store),
             lesson_provider=injector.select_for_coding,

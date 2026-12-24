@@ -21,6 +21,7 @@ from typing import Any
 
 from forgecruise.models import (
     BaseSyncStrategy,
+    BoundaryApprovalGrant,
     ControlIntent,
     ControlIntentKind,
     ControlIntentStatus,
@@ -31,6 +32,7 @@ from forgecruise.models import (
     FindingSeverity,
     MergeStrategy,
     NeedsHumanGate,
+    PathBoundaryCheck,
     ReasoningEffort,
     ReviewFinding,
     RunDetail,
@@ -49,7 +51,7 @@ from forgecruise.models import (
 )
 from forgecruise.projections import parse_iso_utc
 
-LATEST_SCHEMA_VERSION = 4
+LATEST_SCHEMA_VERSION = 5
 DEFAULT_RUN_LEASE_TTL_SEC = 600
 SSE_QUEUE_MAXSIZE = 256
 
@@ -164,6 +166,9 @@ _V1_DDL_STATEMENTS: tuple[str, ...] = (
         autofix_ms INTEGER NOT NULL DEFAULT 0,
         verify_ms INTEGER NOT NULL DEFAULT 0,
         had_human_intervention INTEGER NOT NULL DEFAULT 0,
+        boundary_check_json TEXT,
+        boundary_approval_json TEXT,
+        pause_revision INTEGER NOT NULL DEFAULT 0,
         lease_expires_at TEXT,
         lease_owner_pid INTEGER,
         started_at TEXT NOT NULL,
@@ -273,6 +278,14 @@ _V2_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "review_findings": (
         ("delta", "TEXT"),
         ("previous_severity", "TEXT"),
+    ),
+}
+
+_V5_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "runs": (
+        ("boundary_check_json", "TEXT"),
+        ("boundary_approval_json", "TEXT"),
+        ("pause_revision", "INTEGER NOT NULL DEFAULT 0"),
     ),
 }
 
@@ -500,6 +513,12 @@ class RuntimeStore:
                     )
                     """
                 )
+                self._conn.execute("PRAGMA user_version = 4;")
+                version = 4
+
+            if version < 5:
+                for table, cols in _V5_COLUMNS.items():
+                    self._ensure_columns(table, cols)
                 self._conn.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION};")
                 version = LATEST_SCHEMA_VERSION
 
@@ -1196,11 +1215,13 @@ class RuntimeStore:
                 executor_host, ade_provider, ade_workspace_ref, coding_session_ref,
                 lessons_used_json, changed_files_json,
                 coding_ms, review_ms, autofix_ms, verify_ms,
-                had_human_intervention, lease_expires_at, lease_owner_pid,
+                had_human_intervention,
+                boundary_check_json, boundary_approval_json, pause_revision,
+                lease_expires_at, lease_owner_pid,
                 started_at, updated_at, finished_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -1233,6 +1254,13 @@ class RuntimeStore:
                 run.autofix_ms,
                 run.verify_ms,
                 int(run.had_human_intervention),
+                run.boundary_check.model_dump_json() if run.boundary_check is not None else None,
+                (
+                    run.boundary_approval.model_dump_json()
+                    if run.boundary_approval is not None
+                    else None
+                ),
+                int(run.pause_revision),
                 run.lease_expires_at,
                 run.lease_owner_pid,
                 run.started_at,
@@ -1393,18 +1421,25 @@ class RuntimeStore:
                 raise ValueError(f"Refusing stale update of reclaimed run {updated.id}")
             effective_lease_expires = updated.lease_expires_at
             effective_lease_pid = updated.lease_owner_pid
+            effective_pause_revision = int(updated.pause_revision)
             if updated.phase == RunPhase.MERGING:
                 effective_lease_expires = _format_utc_iso(
                     datetime.now(UTC) + timedelta(seconds=DEFAULT_RUN_LEASE_TTL_SEC)
                 )
                 effective_lease_pid = os.getpid()
                 preserve_newer_lease = False
-            if preserve_newer_lease:
-                existing_row = self._conn.execute(
-                    "SELECT lease_expires_at, lease_owner_pid FROM runs WHERE id = ?",
-                    (updated.id,),
-                ).fetchone()
-                if existing_row is not None:
+            existing_row = self._conn.execute(
+                "SELECT phase, pause_revision, lease_expires_at, lease_owner_pid "
+                "FROM runs WHERE id = ?",
+                (updated.id,),
+            ).fetchone()
+            if existing_row is not None:
+                prev_phase = RunPhase(existing_row["phase"])
+                db_pause_rev = int(existing_row["pause_revision"] or 0)
+                effective_pause_revision = max(effective_pause_revision, db_pause_rev)
+                if updated.phase == RunPhase.NEEDS_HUMAN and prev_phase != RunPhase.NEEDS_HUMAN:
+                    effective_pause_revision = max(effective_pause_revision, db_pause_rev + 1)
+                if preserve_newer_lease:
                     db_exp = existing_row["lease_expires_at"]
                     db_pid = existing_row["lease_owner_pid"]
                     if db_exp is not None:
@@ -1447,6 +1482,9 @@ class RuntimeStore:
                     autofix_ms=?,
                     verify_ms=?,
                     had_human_intervention=?,
+                    boundary_check_json=?,
+                    boundary_approval_json=?,
+                    pause_revision=?,
                     lease_expires_at=?,
                     lease_owner_pid=?,
                     updated_at=?,
@@ -1481,6 +1519,17 @@ class RuntimeStore:
                     updated.autofix_ms,
                     updated.verify_ms,
                     int(updated.had_human_intervention),
+                    (
+                        updated.boundary_check.model_dump_json()
+                        if updated.boundary_check is not None
+                        else None
+                    ),
+                    (
+                        updated.boundary_approval.model_dump_json()
+                        if updated.boundary_approval is not None
+                        else None
+                    ),
+                    effective_pause_revision,
                     effective_lease_expires,
                     effective_lease_pid,
                     updated.updated_at,
@@ -1492,6 +1541,7 @@ class RuntimeStore:
             update={
                 "lease_expires_at": effective_lease_expires,
                 "lease_owner_pid": effective_lease_pid,
+                "pause_revision": effective_pause_revision,
             }
         )
 
@@ -1500,6 +1550,28 @@ class RuntimeStore:
         keys = set(row.keys())
         gate_raw = row["needs_human_gate"]
         stage_raw = row["stage"]
+
+        boundary_check: PathBoundaryCheck | None = None
+        if "boundary_check_json" in keys and row["boundary_check_json"]:
+            try:
+                boundary_check = PathBoundaryCheck.model_validate_json(row["boundary_check_json"])
+            except (ValueError, TypeError):
+                boundary_check = None
+
+        boundary_approval: BoundaryApprovalGrant | None = None
+        if "boundary_approval_json" in keys and row["boundary_approval_json"]:
+            try:
+                boundary_approval = BoundaryApprovalGrant.model_validate_json(
+                    row["boundary_approval_json"]
+                )
+            except (ValueError, TypeError):
+                boundary_approval = None
+
+        pause_revision = (
+            int(row["pause_revision"])
+            if "pause_revision" in keys and row["pause_revision"] is not None
+            else 0
+        )
         return RunRecord(
             id=row["id"],
             spec_id=row["spec_id"],
@@ -1532,6 +1604,9 @@ class RuntimeStore:
             had_human_intervention=(
                 bool(row["had_human_intervention"]) if "had_human_intervention" in keys else False
             ),
+            boundary_check=boundary_check,
+            boundary_approval=boundary_approval,
+            pause_revision=pause_revision,
             lease_expires_at=row["lease_expires_at"] if "lease_expires_at" in keys else None,
             lease_owner_pid=row["lease_owner_pid"] if "lease_owner_pid" in keys else None,
             started_at=row["started_at"],

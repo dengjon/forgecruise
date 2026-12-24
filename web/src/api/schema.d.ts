@@ -162,11 +162,90 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * ApprovedPathBlob
+         * @description Content-addressed literal file snapshot binding a human boundary grant to exact Git blobs.
+         */
+        ApprovedPathBlob: {
+            /** Base Blob Oid */
+            base_blob_oid?: string | null;
+            /** Base Mode */
+            base_mode?: string | null;
+            /** Head Blob Oid */
+            head_blob_oid?: string | null;
+            /** Head Mode */
+            head_mode?: string | null;
+            /** Path */
+            path: string;
+        };
+        /**
          * BaseSyncStrategy
          * @description Strategy for keeping a Promotion branch validated against target branch drift.
          * @enum {string}
          */
         BaseSyncStrategy: "trial_merge" | "merge_base" | "none";
+        /**
+         * BoundaryApprovalGrant
+         * @description Human boundary waiver pinned to exact commits, spec/policy digests, and literal blob OIDs.
+         */
+        BoundaryApprovalGrant: {
+            /** Approved At */
+            approved_at?: string;
+            /** Approved Entries */
+            approved_entries?: components["schemas"]["ApprovedPathBlob"][];
+            /** Base Sha */
+            base_sha: string;
+            /** Head Sha */
+            head_sha: string;
+            /** Policy Digest */
+            policy_digest: string;
+            /** Run Id */
+            run_id: string;
+            /** Spec Sha */
+            spec_sha: string;
+        };
+        /**
+         * BoundaryNonWaivableReason
+         * @description Typed security/integrity boundary failures that can never be human-waived.
+         * @enum {string}
+         */
+        BoundaryNonWaivableReason: "spec_tampered" | "spec_restore_failed" | "symlink_escape" | "unsafe_path" | "unsupported_git_entry" | "uncommitted_or_incomplete_tree" | "untrusted_ignored_input" | "missing_boundary_evidence" | "worktree_not_retained";
+        /**
+         * BoundaryPauseSummary
+         * @description Bounded read-only summary of an active Gate #2 boundary pause projected on `SpecView`.
+         */
+        BoundaryPauseSummary: {
+            /** Executor Host */
+            executor_host?: string | null;
+            /**
+             * Has Active Approval
+             * @default false
+             */
+            has_active_approval: boolean;
+            /** Head Sha */
+            head_sha?: string | null;
+            /** Nonwaivable Reasons */
+            nonwaivable_reasons?: components["schemas"]["BoundaryNonWaivableReason"][];
+            /**
+             * Offending Count
+             * @default 0
+             */
+            offending_count: number;
+            /** Offending Paths */
+            offending_paths?: string[];
+            /** Run Id */
+            run_id: string;
+            /** Waivable */
+            waivable: boolean;
+        };
+        /**
+         * ChangedFileStatus
+         * @description Operation-aware status classification for one changed repository path.
+         */
+        ChangedFileStatus: {
+            change_kind: components["schemas"]["FileChangeKind"];
+            /** Path */
+            path: string;
+        };
         /**
          * CodeAnchor
          * @description Pinned code reference verified deterministically by the control plane.
@@ -185,6 +264,47 @@ export interface components {
             side: "head" | "prev";
             /** Start Line */
             start_line: number;
+        };
+        /**
+         * DiffBudgetStats
+         * @description Aggregate diff size telemetry compared against configured advisory warning thresholds.
+         */
+        DiffBudgetStats: {
+            /**
+             * Binary Files
+             * @default 0
+             */
+            binary_files: number;
+            /**
+             * Deletions
+             * @default 0
+             */
+            deletions: number;
+            /**
+             * Exceeds Budget
+             * @default false
+             */
+            exceeds_budget: boolean;
+            /**
+             * Files Changed
+             * @default 0
+             */
+            files_changed: number;
+            /**
+             * Insertions
+             * @default 0
+             */
+            insertions: number;
+            /**
+             * Max Files Warning
+             * @default 25
+             */
+            max_files_warning: number;
+            /**
+             * Max Lines Warning
+             * @default 1200
+             */
+            max_lines_warning: number;
         };
         /**
          * DispatchMode
@@ -215,6 +335,12 @@ export interface components {
              */
             sample_title: string;
         };
+        /**
+         * FileChangeKind
+         * @description Operation-aware Git change classification for a diffed file.
+         * @enum {string}
+         */
+        FileChangeKind: "added" | "modified" | "deleted";
         /**
          * FindingDelta
          * @description Backend lifecycle delta classification for a review finding across rounds.
@@ -408,6 +534,11 @@ export interface components {
             active_lessons_count: number;
             /** Active Runs Count */
             active_runs_count: number;
+            /**
+             * Allowed Paths Mode
+             * @enum {string}
+             */
+            allowed_paths_mode?: "hard" | "advisory" | "mixed";
             /** Counts By Status */
             counts_by_status: {
                 [key: string]: number;
@@ -463,6 +594,11 @@ export interface components {
             /** Runtime Warnings */
             runtime_warnings?: string[];
             /**
+             * Test Integrity Mode
+             * @enum {string}
+             */
+            test_integrity_mode?: "audit" | "hard" | "off" | "mixed";
+            /**
              * Worker Role
              * @default all
              */
@@ -472,6 +608,50 @@ export interface components {
              * @default single_repo
              */
             workspace_mode: string;
+        };
+        /**
+         * PathBoundaryCheck
+         * @description Control-plane path boundary evaluation against `allowed_paths` and `protected_paths`.
+         */
+        PathBoundaryCheck: {
+            /** Added Test Files */
+            added_test_files?: string[];
+            /** Advisory Outside Allowed */
+            advisory_outside_allowed?: string[];
+            /**
+             * Audited By Review
+             * @default false
+             */
+            audited_by_review: boolean;
+            /** Changed Files */
+            changed_files?: string[];
+            diff_stats?: components["schemas"]["DiffBudgetStats"];
+            /** Dot Typo Roots */
+            dot_typo_roots?: string[];
+            /** File Statuses */
+            file_statuses?: components["schemas"]["ChangedFileStatus"][];
+            /** Modified Or Deleted Test Files */
+            modified_or_deleted_test_files?: string[];
+            /** Nonwaivable Reasons */
+            nonwaivable_reasons?: components["schemas"]["BoundaryNonWaivableReason"][];
+            /** Outside Allowed */
+            outside_allowed?: string[];
+            /** Passed */
+            passed: boolean;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Unauthorized Protected */
+            unauthorized_protected?: string[];
+            /** Verification Control Files */
+            verification_control_files?: string[];
+            /**
+             * Waivable
+             * @default false
+             */
+            waivable: boolean;
         };
         /**
          * ProjectSummary
@@ -592,6 +772,8 @@ export interface components {
             autofix_round: number;
             /** Base Sha */
             base_sha?: string | null;
+            boundary_approval?: components["schemas"]["BoundaryApprovalGrant"] | null;
+            boundary_check?: components["schemas"]["PathBoundaryCheck"] | null;
             /** Branch Name */
             branch_name: string;
             /** Changed Files */
@@ -629,6 +811,8 @@ export interface components {
             /** Merge Sha */
             merge_sha?: string | null;
             needs_human_gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Pause Revision */
+            pause_revision?: number;
             phase: components["schemas"]["RunPhase"];
             /**
              * Pr Approved
@@ -700,6 +884,8 @@ export interface components {
             autofix_round: number;
             /** Base Sha */
             base_sha?: string | null;
+            boundary_approval?: components["schemas"]["BoundaryApprovalGrant"] | null;
+            boundary_check?: components["schemas"]["PathBoundaryCheck"] | null;
             /** Branch Name */
             branch_name: string;
             /** Changed Files */
@@ -735,6 +921,8 @@ export interface components {
             /** Merge Sha */
             merge_sha?: string | null;
             needs_human_gate?: components["schemas"]["NeedsHumanGate"] | null;
+            /** Pause Revision */
+            pause_revision?: number;
             phase: components["schemas"]["RunPhase"];
             /**
              * Pr Approved
@@ -824,6 +1012,7 @@ export interface components {
              * @default
              */
             body_markdown: string;
+            boundary_pause?: components["schemas"]["BoundaryPauseSummary"] | null;
             /** Branch Member Ids */
             branch_member_ids?: string[];
             /**

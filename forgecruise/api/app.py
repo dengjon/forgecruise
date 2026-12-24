@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -24,10 +24,12 @@ from starlette.types import Receive, Scope, Send
 
 from forgecruise import __version__
 from forgecruise.config import (
+    BoundaryPolicyConfig,
     ConfigError,
     HandoffMode,
     WorkspaceContext,
     WorkspaceMode,
+    deep_merge_config_dicts,
     find_workspace_root,
     list_workspace_projects,
     load_config,
@@ -42,6 +44,7 @@ from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
 from forgecruise.models import (
+    AllowedPathsMode,
     FailureCluster,
     HandoffEnvelope,
     HarnessSnapshot,
@@ -58,6 +61,7 @@ from forgecruise.models import (
     SpecStatus,
     SpecView,
     Suggestion,
+    TestIntegrityMode,
     TimelineStep,
 )
 from forgecruise.projections import (
@@ -115,6 +119,58 @@ def _normalize_filter(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _summarize_allowed_paths_mode(
+    modes: set[AllowedPathsMode],
+    fallback: AllowedPathsMode,
+) -> Literal["hard", "advisory", "mixed"]:
+    if not modes:
+        return "advisory" if fallback == AllowedPathsMode.ADVISORY else "hard"
+    if len(modes) > 1:
+        return "mixed"
+    only = next(iter(modes))
+    return "advisory" if only == AllowedPathsMode.ADVISORY else "hard"
+
+
+def _summarize_test_integrity_mode(
+    modes: set[TestIntegrityMode],
+    fallback: TestIntegrityMode,
+) -> Literal["audit", "hard", "off", "mixed"]:
+    if not modes:
+        if fallback == TestIntegrityMode.HARD:
+            return "hard"
+        if fallback == TestIntegrityMode.OFF:
+            return "off"
+        return "audit"
+    if len(modes) > 1:
+        return "mixed"
+    only = next(iter(modes))
+    if only == TestIntegrityMode.HARD:
+        return "hard"
+    if only == TestIntegrityMode.OFF:
+        return "off"
+    return "audit"
+
+
+def _resolve_workspace_fallback_boundary_policy(
+    ws_policy: BoundaryPolicyConfig,
+    local_overrides: Mapping[str, Any],
+) -> BoundaryPolicyConfig:
+    if "boundary_policy" not in local_overrides:
+        return ws_policy
+    raw_local = local_overrides["boundary_policy"]
+    if raw_local is None:
+        return BoundaryPolicyConfig()
+    if isinstance(raw_local, Mapping):
+        merged = deep_merge_config_dicts(
+            ws_policy.model_dump(mode="python"),
+            raw_local,
+            source="local.yaml.boundary_policy",
+        )
+        cleaned = {k: v for k, v in merged.items() if v is not None}
+        return BoundaryPolicyConfig.model_validate(cleaned)
+    return ws_policy
 
 
 def _is_active_run(run: RunRecord) -> bool:
@@ -1130,13 +1186,27 @@ def _build_unified_app(
                 runtime_warnings=runtime_warnings,
                 handoff_snapshot_at=handoff_snapshot_at,
                 handoff_freshness=overall_handoff_freshness,
+                allowed_paths_mode=_summarize_allowed_paths_mode(
+                    {cfg.boundary_policy.allowed_paths_mode},
+                    cfg.boundary_policy.allowed_paths_mode,
+                ),
+                test_integrity_mode=_summarize_test_integrity_mode(
+                    {cfg.boundary_policy.test_integrity_mode},
+                    cfg.boundary_policy.test_integrity_mode,
+                ),
             )
 
         ws_cfg = load_workspace_config(runtime.workspace_root)
         local_cfg = load_local_overrides(runtime.workspace_root)
+        fallback_bp = _resolve_workspace_fallback_boundary_policy(
+            ws_cfg.boundary_policy,
+            local_cfg.overrides,
+        )
         distinct_branches = {ctx.config.default_branch for ctx in contexts}
         distinct_hosts = {ctx.config.host.value for ctx in contexts}
         distinct_runners = {ctx.config.runner.value for ctx in contexts}
+        distinct_allowed_modes = {ctx.config.boundary_policy.allowed_paths_mode for ctx in contexts}
+        distinct_test_modes = {ctx.config.boundary_policy.test_integrity_mode for ctx in contexts}
         default_branch = next(iter(distinct_branches)) if len(distinct_branches) == 1 else "multi"
         host_label = (
             next(iter(distinct_hosts))
@@ -1179,6 +1249,14 @@ def _build_unified_app(
             runtime_warnings=runtime_warnings,
             handoff_snapshot_at=handoff_snapshot_at,
             handoff_freshness=overall_handoff_freshness,
+            allowed_paths_mode=_summarize_allowed_paths_mode(
+                distinct_allowed_modes,
+                fallback_bp.allowed_paths_mode,
+            ),
+            test_integrity_mode=_summarize_test_integrity_mode(
+                distinct_test_modes,
+                fallback_bp.test_integrity_mode,
+            ),
         )
 
     @app.get("/api/specs", response_model=list[SpecView], operation_id="listSpecs")
