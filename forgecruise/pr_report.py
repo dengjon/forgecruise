@@ -582,6 +582,14 @@ def _scrub_pr_text(text: str, *, secrets: Sequence[str] = ()) -> str:
     return cleaned
 
 
+def _strip_html_comment_markers(text: str) -> str:
+    """Remove closed HTML comments and neutralize any remaining lone `<!--` / `-->` markers."""
+    cleaned = _HTML_COMMENT_RE.sub("", text)
+    while "<!--" in cleaned or "-->" in cleaned:
+        cleaned = cleaned.replace("<!--", "").replace("-->", "")
+    return cleaned
+
+
 def _sanitize_markdown_prose(
     text: str,
     *,
@@ -596,17 +604,22 @@ def _sanitize_markdown_prose(
     cleaned = _HTML_SCRIPT_STYLE_RE.sub("", cleaned)
     cleaned = _HTML_COMMENT_RE.sub("", cleaned)
     cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = _strip_html_comment_markers(cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
 
     sanitized_lines: list[str] = []
     for raw_line in cleaned.split("\n"):
         line = raw_line.strip()
-        if not line:
-            continue
-        # Prevent Coding Agent prose from spoofing Markdown headings or fences.
-        if line.startswith(("```", "~~~")):
-            continue
-        line = re.sub(r"^#{1,6}\s+", "", line)
+        while line:
+            # Prevent Coding Agent prose from spoofing Markdown fences or headings,
+            # including nested prefixes like `# ## Heading` or `# ```markdown`.
+            if line.startswith(("```", "~~~")):
+                line = ""
+                break
+            next_line = re.sub(r"^(?:#{1,6}(?:[ \t]+|$))+", "", line).lstrip()
+            if next_line == line:
+                break
+            line = next_line
         if line:
             sanitized_lines.append(line)
 
@@ -1313,10 +1326,7 @@ def _build_review_section(
                 f"- [{'x' if review_checked else ' '}] {review_label} completed with "
                 "Epistemic Reviewer Isolation (`0 Lessons injected`)"
             ),
-            (
-                "- [x] Zero legacy `<!-- forgecruise:... -->` HTML metadata comments "
-                "(`fc/state` is single source of truth)"
-            ),
+            ("- [x] Zero legacy HTML metadata comments (`fc/state` is single source of truth)"),
         ]
     )
     return "\n".join(lines)
@@ -1386,8 +1396,12 @@ def _render_report_sections(
         meta_parts.append(f"**Run:** `{ctx.run_id}`")
 
     eli5_prose = ""
-    if notes is not None and notes.eli5 and not _is_placeholder_text(notes.eli5):
-        eli5_prose = notes.eli5
+    if (
+        notes is not None
+        and notes.eli5
+        and _validate_generic_section("Summary (ELI5)", notes.eli5) is None
+    ):
+        eli5_prose = _sanitize_markdown_prose(notes.eli5, max_chars=600, single_line=True)
     elif is_promotion:
         member_count = len(member_rows) or len(merged_members)
         eli5_prose = (
@@ -1407,17 +1421,22 @@ def _render_report_sections(
 
     # 2. Problem & Why
     problem_parts: list[str] = []
-    if (
-        notes is not None
-        and notes.problem_and_why
-        and not _is_placeholder_text(notes.problem_and_why)
-    ):
-        problem_parts.append(notes.problem_and_why)
+    if notes is not None and notes.problem_and_why:
+        sanitized_note_problem = _sanitize_markdown_prose(notes.problem_and_why, max_chars=1200)
+        if (
+            sanitized_note_problem
+            and _validate_generic_section("Problem & Why", sanitized_note_problem) is None
+        ):
+            problem_parts.append(sanitized_note_problem)
     for key in ("Problem", "Why", "Goal"):
         sec_text = spec_sections.get(key, "")
         if sec_text:
             sanitized = _sanitize_markdown_prose(sec_text, max_chars=900)
-            if sanitized and not _is_placeholder_text(sanitized) and sanitized not in problem_parts:
+            if (
+                sanitized
+                and _validate_generic_section("Problem & Why", sanitized) is None
+                and sanitized not in problem_parts
+            ):
                 problem_parts.append(sanitized)
     if not problem_parts:
         if is_promotion:
@@ -1433,7 +1452,12 @@ def _render_report_sections(
     problem_body = "\n\n".join(problem_parts[:2])
 
     # 3. What Changed (builder supports file-list trimming for byte budget)
-    def _build_what_changed(file_limit: int, member_row_limit: int | None = None) -> str:
+    def _build_what_changed(
+        file_limit: int,
+        member_row_limit: int | None = None,
+        *,
+        include_highlights: bool = True,
+    ) -> str:
         parts: list[str] = []
         if is_promotion:
             parts.append(
@@ -1445,7 +1469,7 @@ def _render_report_sections(
                 )
             )
 
-        if notes is not None and notes.what_changed:
+        if include_highlights and notes is not None and notes.what_changed:
             bullets = "\n".join(f"- {item}" for item in notes.what_changed[:8])
             parts.append(f"### Highlights (Coding Agent Notes)\n\n{bullets}")
 
@@ -1536,8 +1560,10 @@ def _render_report_sections(
         f"- **Blast radius:** {blast_joined}",
         f"- **Rollback:** {rollback_text}",
     ]
-    if notes is not None and notes.risk_notes and not _is_placeholder_text(notes.risk_notes):
-        risk_lines.append(f"- **Additional notes (coding agent):** {notes.risk_notes}")
+    if notes is not None and notes.risk_notes:
+        sanitized_risk = _sanitize_markdown_prose(notes.risk_notes, max_chars=800, single_line=True)
+        if sanitized_risk and not _is_placeholder_text(sanitized_risk):
+            risk_lines.append(f"- **Additional notes (coding agent):** {sanitized_risk}")
     risk_body = "\n".join(risk_lines)
 
     # 8. Review & Checklist
@@ -1563,10 +1589,13 @@ def _render_report_sections(
             ("Risk & Rollback", risk_s),
             ("Review & Checklist", review_s),
         ]
-        rendered = "\n\n".join(f"## {title}\n\n{content.strip()}" for title, content in blocks)
-        # Ensure zero HTML comments ever appear in autonomous PR bodies.
-        rendered = _HTML_COMMENT_RE.sub("", rendered).strip() + "\n"
-        return rendered
+        # Strip closed and lone HTML comment markers per section so no unclosed `<!--`
+        # can ever span across sections or corrupt rendered Markdown.
+        rendered = "\n\n".join(
+            f"## {title}\n\n{_strip_html_comment_markers(content).strip()}"
+            for title, content in blocks
+        )
+        return rendered.strip() + "\n"
 
     # First try full detail; if over `max_body_bytes`, trim progressively while preserving
     # all 8 section headers and valid answers in every required section.
@@ -1598,39 +1627,62 @@ def _render_report_sections(
         if _utf8_len(candidate) <= max_body_bytes:
             return candidate
 
-    # Pass 2: trim long narrative sections while keeping every required section valid.
-    compact_problem = _truncate_utf8_safe(problem_body, max(256, max_body_bytes // 6))
+    # Pass 2: trim all 8 sections (including Visual Proof) using budgets that sum strictly
+    # below `max_body_bytes` minus fixed section-header overhead (~172 bytes), so Promotion
+    # and rich single-Spec PRs stay within budget without falling through to `minimal_valid`.
+    header_overhead = 220
+    content_budget = max(512, max_body_bytes - header_overhead)
+    compact_summary = _truncate_utf8_safe(summary_body, content_budget * 10 // 100)
+    compact_problem = _truncate_utf8_safe(problem_body, content_budget * 12 // 100)
     compact_changed = _truncate_utf8_safe(
-        _build_what_changed(0, member_row_limit=3), max(256, max_body_bytes // 5)
+        _build_what_changed(0, member_row_limit=3, include_highlights=not is_promotion),
+        content_budget * 24 // 100,
     )
-    compact_verify = _truncate_utf8_safe(verify_body, max(256, max_body_bytes // 5))
-    compact_review = _truncate_utf8_safe(review_body, max(256, max_body_bytes // 5))
-    compact_summary = _truncate_utf8_safe(summary_body, max(160, max_body_bytes // 8))
-    compact_perf = _truncate_utf8_safe(perf_body, max(160, max_body_bytes // 8))
-    compact_risk = _truncate_utf8_safe(risk_body, max(200, max_body_bytes // 6))
+    compact_visual = _truncate_utf8_safe(visual_body, content_budget * 6 // 100)
+    compact_verify = _truncate_utf8_safe(verify_body, content_budget * 14 // 100)
+    compact_perf = _truncate_utf8_safe(perf_body, content_budget * 10 // 100)
+    compact_risk = _truncate_utf8_safe(risk_body, content_budget * 12 // 100)
+    compact_review = _truncate_utf8_safe(review_body, content_budget * 12 // 100)
 
     candidate = _assemble(
         compact_summary,
         compact_problem,
         compact_changed,
-        visual_body,
+        compact_visual,
         compact_verify,
         compact_perf,
         compact_risk,
         compact_review,
     )
-    if _utf8_len(candidate) <= max_body_bytes:
+    if _utf8_len(candidate) <= max_body_bytes and validate_pr_body(candidate).ok:
         return candidate
 
     # Absolute minimal fallback guaranteed to fit within `max_body_bytes` (>= 4 KiB)
-    # and still pass `validate_pr_body`.
+    # and still pass `validate_pr_body` while preserving `### Included Specs (N)` for Promotions.
+    if is_promotion:
+        compact_promo_table = _truncate_utf8_safe(
+            _render_included_specs_table(
+                merged_members,
+                member_rows,
+                promote_from=spec.promote_from,
+                max_rows=3,
+            ),
+            max(256, max_body_bytes // 3),
+        )
+        minimal_changed = (
+            f"{compact_promo_table}\n\n"
+            f"- Changed {diff_summary.total_files} file(s) "
+            f"(`+{diff_summary.total_added}/-{diff_summary.total_removed}`)."
+        )
+    else:
+        minimal_changed = (
+            f"- Changed {diff_summary.total_files} file(s) "
+            f"(`+{diff_summary.total_added}/-{diff_summary.total_removed}`)."
+        )
     minimal_valid = _assemble(
         f"Implements `{spec.id}`: {spec.title[:120]}.",
         f"Delivers `{spec.id}` targeting `{spec.target_branch}` per Spec contract.",
-        (
-            f"- Changed {diff_summary.total_files} file(s) "
-            f"(`+{diff_summary.total_added}/-{diff_summary.total_removed}`)."
-        ),
+        minimal_changed,
         "N/A — no visual changes listed in compacted body.",
         f"- Local verification: {ctx.verify_status if ctx else 'pending'}.",
         f"None, because `{spec.id}` adds no hot-path overhead.",

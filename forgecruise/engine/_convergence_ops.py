@@ -22,6 +22,7 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    FindingDelta,
     FindingDisposition,
     HandoffStage,
     PullRequestInfo,
@@ -176,10 +177,13 @@ def build_post_convergence_pr_context(
         review_rounds = 1
         review_summary = "Previously verified head_sha unchanged."
 
-    latest_round = max((f.round_num for f in findings), default=-1)
-    latest_findings = (
-        [f for f in findings if f.round_num == latest_round] if latest_round >= 0 else []
-    )
+    if not skip_review and review_steps:
+        final_round = review_steps[-1].round_num
+        latest_findings = [
+            f for f in findings if f.round_num == final_round and f.delta != FindingDelta.FIXED
+        ]
+    else:
+        latest_findings = []
     blocking_count = sum(
         1
         for f in latest_findings

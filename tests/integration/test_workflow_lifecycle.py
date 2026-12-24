@@ -1667,3 +1667,93 @@ def test_full_run_renders_honest_two_phase_structured_pr_body_and_handles_refres
     assert any(
         ev.event_type == "pr.body_refresh_failed" and ev.spec_id == spec2.id for ev in events
     )
+
+
+def test_post_convergence_pr_body_reports_zero_blocking_after_autofix_resolves_round0_findings(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.pr_report import validate_pr_body
+
+    class _RecordingHost(LocalGitAdapter):
+        def __init__(self, repo_root: Path, store: RuntimeStore) -> None:
+            super().__init__(repo_root, store)
+            self.pr_sync_calls: list[tuple[str, bool]] = []
+
+        def ensure_pull_request(
+            self,
+            *,
+            spec: SpecContract,
+            branch_name: str,
+            target_branch: str,
+            head_sha: str,
+            body: str,
+            force_push: bool = True,
+        ) -> PullRequestInfo:
+            self.pr_sync_calls.append((body, force_push))
+            return super().ensure_pull_request(
+                spec=spec,
+                branch_name=branch_name,
+                target_branch=target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=force_push,
+            )
+
+    cfg = load_config(temp_repo)
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
+    host = _RecordingHost(temp_repo, runtime_store)
+    # Round 0 emits 1 blocking finding, Auto-Fix resolves it, round 1 passes cleanly.
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="autofix-clears-blocking",
+        title="Verify post-autofix PR body reports zero blocking findings",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    runner = MockRunner(
+        {
+            spec.id: MockScenario(
+                initial_files={
+                    "app/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"
+                },
+                autofix_files_by_round={
+                    1: {"app/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"}
+                },
+                findings_by_round={
+                    0: [
+                        MockFindingSpec(
+                            severity=FindingSeverity.BLOCKER,
+                            title="Incorrect operator in add()",
+                            detail="Subtraction used instead of addition.",
+                            file_path="app/calc.py",
+                            line=2,
+                        )
+                    ],
+                    1: [],
+                },
+            )
+        }
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=host,
+    )
+
+    runs = engine.tick(spec_id=spec.id)
+    assert len(runs) == 1
+    assert runs[0].phase == RunPhase.NEEDS_HUMAN
+    assert runs[0].needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    # Last ensure_pull_request call is the post-convergence refresh (`force_push=False`).
+    final_body, final_force = host.pr_sync_calls[-1]
+    assert final_force is False
+    assert validate_pr_body(final_body).ok is True, validate_pr_body(final_body).errors
+    assert "**Independent Review:** Passed (2 round(s), 1 auto-fix round(s))" in final_body
+    assert "**Findings summary:** 0 blocking, 0 non-blocking" in final_body

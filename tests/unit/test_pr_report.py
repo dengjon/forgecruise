@@ -584,3 +584,151 @@ def test_coding_prompt_includes_optional_pr_notes_hint_while_review_prompt_exclu
     )
     review_prompt = build_review_prompt(review_req)
     assert "forgecruise-pr-notes" not in review_prompt
+
+
+def test_sanitize_blocks_nested_headings_fences_and_unclosed_html_comments() -> None:
+    payload = json.dumps(
+        {
+            "eli5": "Summary with unclosed <!-- comment marker",
+            "problem_and_why": (
+                "# ## Verification & Testing\n"
+                "# ### Deep Heading\n"
+                "# ```markdown\n"
+                "## ~~~\n"
+                "Real rationale surviving after sanitization."
+            ),
+            "risk_notes": "Closing marker --> should be stripped cleanly.",
+        }
+    )
+    notes = parse_coding_pr_notes(f"```forgecruise-pr-notes\n{payload}\n```")
+    assert notes is not None
+    assert "<!--" not in notes.eli5
+    assert "-->" not in notes.risk_notes
+    assert "## Verification & Testing" not in notes.problem_and_why
+    assert "### Deep Heading" not in notes.problem_and_why
+    assert "```" not in notes.problem_and_why
+    assert "~~~" not in notes.problem_and_why
+    assert "Real rationale surviving after sanitization." in notes.problem_and_why
+
+    # Also test directly-constructed CodingPrNotes (bypassing parse_coding_pr_notes)
+    # with unclosed `<!--` and stray `-->` to ensure `_assemble` never wipes out sections
+    # or corrupts the zero-HTML-comment checklist item.
+    direct_notes = CodingPrNotes(
+        eli5="Direct summary <!-- unclosed",
+        problem_and_why="# ## Fake Heading\n# ```\nActual explanation of the change.",
+        risk_notes="Stray closing --> marker.",
+    )
+    rendered = render_structured_pr_body(
+        _make_spec(), ctx=PrReportContext(coding_notes=direct_notes)
+    )
+    assert validate_pr_body(rendered).ok is True, validate_pr_body(rendered).errors
+    assert "<!--" not in rendered
+    assert "-->" not in rendered
+    assert "Zero legacy `` HTML" not in rendered
+    assert (
+        "- [x] Zero legacy HTML metadata comments (`fc/state` is single source of truth)"
+        in rendered
+    )
+    assert "## Problem & Why" in rendered
+    assert "## Performance" in rendered
+    assert "## Risk & Rollback" in rendered
+
+
+def test_multiline_placeholders_in_notes_and_spec_fallback_cleanly() -> None:
+    spec_with_placeholder_goal = _make_spec(
+        body_markdown="## Goal\nTODO\nN/A\n\n## Problem\n- TBD\n- None\n"
+    )
+    notes = CodingPrNotes(
+        eli5="TODO\nN/A",
+        problem_and_why="TODO\nN/A",
+        performance="None, because",
+    )
+    rendered = render_structured_pr_body(
+        spec_with_placeholder_goal,
+        ctx=PrReportContext(coding_notes=notes),
+    )
+    res = validate_pr_body(rendered)
+    assert res.ok is True, res.errors
+    assert "Delivers `FEAT-045`" in rendered
+
+
+def test_promotion_pr_tight_4kib_budget_retains_included_specs_table() -> None:
+    promo = _make_spec(
+        id="PROMOTE-009",
+        title="Promote large release integration branch with rich narrative",
+        promote_from="feat/release-train",
+        target_branch="main",
+        body_markdown=(
+            "## Goal\n"
+            + ("Detailed release train context explaining multi-spec integration. " * 20)
+            + "\n"
+        ),
+    )
+    members = [
+        _make_spec(
+            id=f"FEAT-{i:03d}",
+            title=f"Implement subsystem component {i}",
+            target_branch="feat/release-train",
+            owner="alice",
+        )
+        for i in range(1, 16)
+    ]
+    member_rows = [
+        PromotionMemberRow(
+            spec_id=m.id,
+            title=m.title,
+            owner="alice",
+            pr_number=100 + idx,
+            merge_sha=f"{idx:08x}" * 5,
+        )
+        for idx, m in enumerate(members, start=1)
+    ]
+    rich_notes = CodingPrNotes(
+        eli5="Consolidates fifteen verified subsystem changes into main. " * 6,
+        problem_and_why="Integrates the release train cleanly after holistic verification. " * 12,
+        what_changed=[f"Consolidated improvement item {i} across modules." for i in range(8)],
+        performance="None, because all changes are bounded to existing handlers and run in O(1).",
+        risk_notes="Coordinated multi-module promotion; revert via git revert -m 1 if needed. " * 5,
+        unverified=[f"Unverified external environment {i}" for i in range(5)],
+    )
+    rich_ctx = PrReportContext(
+        run_id="run-promo-tight",
+        stage="promotion",
+        branch_name="feat/release-train",
+        head_sha="deadbeef" * 5,
+        changed_files=[f"web/src/components/Panel{i}.tsx" for i in range(5)]
+        + [f"forgecruise/module_{i:03d}.py" for i in range(95)],
+        protected_target_branch=True,
+        path_boundary_passed=True,
+        verify_cmd="ruff check . && mypy forgecruise && pytest -q",
+        verify_mode="merge_base",
+        verify_status="passed",
+        verify_exit_code=0,
+        verify_duration_ms=4250,
+        remote_ci_status="passed",
+        remote_ci_summary="All 12 GitHub Actions checks green across Python 3.12 and Node 22.",
+        review_status="passed",
+        review_label="Integration Review",
+        review_rounds=2,
+        autofix_rounds=1,
+        review_summary="Holistic integration review verified cross-spec compatibility cleanly.",
+        lessons_used_in_coding=[f"LES-{i:03d}" for i in range(1, 6)],
+        merge_strategy="merge",
+        coding_notes=rich_notes,
+        is_final=True,
+    )
+    tight_cfg = PrReportConfig(max_body_bytes=4096, max_changed_files_listed=200)
+    rendered = render_promotion_pr_body_structured(
+        promo,
+        members,
+        member_rows=member_rows,
+        ctx=rich_ctx,
+        config=tight_cfg,
+    )
+    assert len(rendered.encode("utf-8")) <= 4096
+    res = validate_pr_body(rendered)
+    assert res.ok is True, res.errors
+    assert "### Included Specs (15)" in rendered
+    assert "| `FEAT-001` |" in rendered
+    assert "**Integration Review:** Passed" in rendered
+    assert "**Local verification:** Passed" in rendered
