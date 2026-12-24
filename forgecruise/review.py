@@ -2885,6 +2885,39 @@ def _downgrade_missing_evidence(finding: ReviewFinding) -> ReviewFinding:
     )
 
 
+def _verify_anchor_against_lines(
+    anchor: CodeAnchor,
+    *,
+    norm_path: str,
+    side_label: str,
+    pinned_lines: Sequence[str],
+) -> tuple[bool, str]:
+    """Validate `anchor` line bounds, span width, and quote against `pinned_lines`."""
+    if anchor.start_line < 1 or anchor.end_line < anchor.start_line:
+        return False, f"invalid line range {anchor.start_line}-{anchor.end_line}"
+    if anchor.end_line > len(pinned_lines):
+        return (
+            False,
+            f"line range {anchor.start_line}-{anchor.end_line} out of bounds for "
+            f"{norm_path} ({len(pinned_lines)} lines)",
+        )
+    span = anchor.end_line - anchor.start_line + 1
+    quote_line_count = max(1, len(anchor.quote.splitlines()))
+    if span > max(quote_line_count + 4, 25):
+        return (
+            False,
+            f"anchor span {anchor.start_line}-{anchor.end_line} ({span} lines) is too broad "
+            f"for {quote_line_count}-line quote",
+        )
+    pinned_slice = pinned_lines[anchor.start_line - 1 : anchor.end_line]
+    if not _quote_matches_pinned_lines(anchor.quote, pinned_slice):
+        return (
+            False,
+            f"quote mismatch at {norm_path}:{anchor.start_line}-{anchor.end_line} ({side_label})",
+        )
+    return True, ""
+
+
 def _verify_anchor_with_fallback(
     anchor: CodeAnchor,
     *,
@@ -2893,25 +2926,36 @@ def _verify_anchor_with_fallback(
     head_sha: str,
     prev_head_sha: str | None,
 ) -> tuple[bool, str]:
-    """Verify `CodeAnchor` via pinned `sandbox` when available, else worktree fallback."""
+    """Verify `CodeAnchor` via pinned `sandbox` (single read) when available, else worktree."""
+    norm_path = _normalize_rel_path(anchor.file_path)
+    if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
+        return False, f"invalid anchor path {anchor.file_path!r}"
+
+    if anchor.side == "head":
+        ref: str | None = head_sha
+    elif anchor.side == "prev":
+        ref = prev_head_sha
+    else:
+        return False, f"unsupported anchor side {anchor.side!r}"
+
     if (
         sandbox is not None
         and worktree_path is not None
         and callable(getattr(sandbox, "read_pinned_file_lines", None))
     ):
-        probe = sandbox.read_pinned_file_lines(worktree_path, head_sha, anchor.file_path)
-        if probe is None or (isinstance(probe, list) and all(isinstance(x, str) for x in probe)):
-            return verify_code_anchor(
+        if not ref:
+            return False, "prev_head_sha unavailable for 'prev' anchor"
+        pinned = sandbox.read_pinned_file_lines(worktree_path, ref, norm_path)
+        if pinned is None:
+            return False, f"file {norm_path!r} does not exist at {anchor.side} ({ref[:8]})"
+        if isinstance(pinned, list) and all(isinstance(x, str) for x in pinned):
+            return _verify_anchor_against_lines(
                 anchor,
-                sandbox=sandbox,
-                worktree_path=worktree_path,
-                head_sha=head_sha,
-                prev_head_sha=prev_head_sha,
+                norm_path=norm_path,
+                side_label=anchor.side,
+                pinned_lines=pinned,
             )
 
-    norm_path = _normalize_rel_path(anchor.file_path)
-    if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
-        return False, f"invalid anchor path {anchor.file_path!r}"
     if anchor.side != "head":
         return True, ""
     lines, verifiable = _read_candidate_file_lines(sandbox, worktree_path, head_sha, norm_path)
@@ -2919,16 +2963,12 @@ def _verify_anchor_with_fallback(
         return True, ""
     if lines is None:
         return False, f"file {norm_path!r} does not exist in worktree"
-    if anchor.end_line > len(lines):
-        return (
-            False,
-            f"line range {anchor.start_line}-{anchor.end_line} out of bounds for "
-            f"{norm_path} ({len(lines)} lines)",
-        )
-    pinned_slice = lines[anchor.start_line - 1 : anchor.end_line]
-    if not _quote_matches_pinned_lines(anchor.quote, pinned_slice):
-        return False, f"quote mismatch at {norm_path}:{anchor.start_line}-{anchor.end_line} (head)"
-    return True, ""
+    return _verify_anchor_against_lines(
+        anchor,
+        norm_path=norm_path,
+        side_label="head",
+        pinned_lines=lines,
+    )
 
 
 def ground_candidate_blocking_findings(
@@ -4435,6 +4475,35 @@ class ReviewOrchestrator:
             return grounded_findings, [], 0, context_logs, failed_summary
         if skeptic_result is None:
             return grounded_findings, [], 0, context_logs, None
+        if skeptic_result.completion_status != ReviewCompletionStatus.COMPLETE:
+            reason = (
+                skeptic_result.incomplete_reason
+                or skeptic_result.summary
+                or f"status={skeptic_result.completion_status.value}"
+            )
+            context_logs.append(
+                "[Skeptic Verifier] Fail-safe fallback preserved original findings after "
+                f"non-complete status ({skeptic_result.completion_status.value}): {reason}"
+            )
+            incomplete_summary = SkepticExecutionSummary(
+                mode=mode,
+                invoked=True,
+                completed=False,
+                candidate_count=len(eligible_candidates),
+                confirmed_count=0,
+                refuted_count=0,
+                skip_reason=None,
+                relation=relation,
+                reviewer_identity=reviewer_id,
+                verifier_identity=verifier_id,
+            )
+            return (
+                grounded_findings,
+                [],
+                skeptic_result.duration_ms,
+                context_logs,
+                incomplete_summary,
+            )
 
         verdicts = list(skeptic_result.verdicts)
         updated = apply_skeptic_verdicts(
@@ -4443,8 +4512,11 @@ class ReviewOrchestrator:
             protected_finding_ids=missing_context_ids,
         )
         eligible_ids = {item.id for item in eligible_candidates}
-        matched_verdicts = [v for v in verdicts if v.finding_id in eligible_ids]
-        confirmed_count = sum(1 for v in matched_verdicts if v.confirmed)
+        first_verdict_by_id: dict[str, FindingVerificationVerdict] = {}
+        for verdict in verdicts:
+            if verdict.finding_id in eligible_ids:
+                first_verdict_by_id.setdefault(verdict.finding_id, verdict)
+        confirmed_count = sum(1 for v in first_verdict_by_id.values() if v.confirmed)
         refuted_count = sum(
             1
             for item in updated

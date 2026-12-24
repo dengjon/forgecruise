@@ -196,9 +196,11 @@ def compute_telemetry(
                     invoked_n = _safe_nonneg_int(raw_candidates)
                 else:
                     invoked_n = max(verdicts_total, confirmed + refuted)
+                is_completed = payload.get("completed", True) is not False
                 skeptic_invoked_findings += invoked_n
-                skeptic_confirmed += confirmed
-                skeptic_refuted += refuted
+                if is_completed:
+                    skeptic_confirmed += confirmed
+                    skeptic_refuted += refuted
             elif ev.event_type == "review.skeptic_skipped":
                 has_skeptic_events = True
                 skip_reason = str(payload.get("skip_reason") or "").strip().lower()

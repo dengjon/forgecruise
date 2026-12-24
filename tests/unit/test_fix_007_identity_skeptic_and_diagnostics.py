@@ -1124,3 +1124,203 @@ def test_doctor_strictly_readonly_never_creates_missing_db(
     assert result.exit_code == 0
     assert not db_file.exists(), "doctor must never create or write runtime.db"
     assert any(a["code"] == "same_model_coding_review" for a in result.report["advisories"])
+
+
+def test_skeptic_incomplete_status_duplicate_verdicts_and_single_pinned_anchor_read(
+    tmp_path: Path,
+) -> None:
+    """Non-complete Skeptic fails safe, duplicate verdicts dedupe, and anchor reads once."""
+    from forgecruise.harness.telemetry import compute_telemetry
+    from forgecruise.models import ReviewCompletionStatus, RuntimeEvent
+    from forgecruise.review import ground_candidate_blocking_findings
+
+    repo = tmp_path / "grounding-read-repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["/usr/bin/git", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init", "-b", "main")
+    _git("config", "user.email", "dev@example.com")
+    _git("config", "user.name", "Dev")
+    _git("add", ".")
+    _git("commit", "-m", "init")
+    base_sha = _git("rev-parse", "HEAD")
+
+    (repo / "src" / "app.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "update")
+    head_sha = _git("rev-parse", "HEAD")
+
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[])
+    diff_text = sandbox.get_diff(repo, base_sha)
+    spec = _sample_spec(spec_id="FIX-707")
+
+    # 1. Single pinned read per anchor (`prev` side reads `prev_head_sha` directly once)
+    read_calls: list[tuple[str, str]] = []
+    orig_read = sandbox.read_pinned_file_lines
+
+    def _counting_read(worktree: Path, ref: str, rel_path: str) -> list[str] | None:
+        read_calls.append((ref, rel_path))
+        return orig_read(worktree, ref, rel_path)
+
+    sandbox.read_pinned_file_lines = _counting_read  # type: ignore[method-assign]
+    anchored_finding = _make_finding(
+        fid="f-anchor",
+        file_path="src/app.py",
+        line=2,
+        changed_anchor=CodeAnchor(
+            file_path="src/app.py",
+            side="prev",
+            start_line=2,
+            end_line=2,
+            quote="return 1",
+        ),
+    )
+    grounded, _logs = ground_candidate_blocking_findings(
+        [anchored_finding],
+        sandbox=sandbox,
+        worktree_path=repo,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        prev_head_sha=base_sha,
+        diff_text=diff_text,
+    )
+    assert grounded[0].severity == FindingSeverity.MAJOR
+    assert read_calls.count((base_sha, "src/app.py")) == 1
+
+    # Restore unmodified sandbox for orchestrator checks
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[])
+
+    # 2. Non-complete Skeptic result fails safe and records invoked=True, completed=False
+    reviewer = _ScriptedLLMRunner(
+        runner_kind="codex",
+        model="gpt-5.4",
+        findings=[_make_finding(fid="f-inc", file_path="src/app.py", line=2)],
+    )
+
+    class _IncompleteSkeptic(_ScriptedLLMRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            self.calls.append(request)
+            return ReviewResult(
+                summary="truncated skeptic response",
+                findings=[],
+                verdicts=[
+                    FindingVerificationVerdict(
+                        finding_id=request.prior_findings[0].id,
+                        confirmed=False,
+                        rationale="should not be applied when incomplete",
+                    )
+                ],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason="skeptic stdout truncated",
+                duration_ms=25,
+            )
+
+    inc_verifier = _IncompleteSkeptic(runner_kind="antigravity", model="gemini-3.1-pro")
+    orch_inc = ReviewOrchestrator(
+        sandbox=sandbox,
+        runner=reviewer,
+        skeptic_verifier_runner=inc_verifier,
+        policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+    )
+    res_inc = orch_inc.execute_review(
+        run_id="run-inc",
+        spec=spec,
+        worktree_path=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        round_num=0,
+        diff_text=diff_text,
+        changed_files=["src/app.py"],
+    )
+    assert len(inc_verifier.calls) == 1
+    assert res_inc.passed is False
+    assert res_inc.findings[0].disposition == FindingDisposition.ACTIVE
+    assert res_inc.skeptic_summary is not None
+    assert res_inc.skeptic_summary.invoked is True
+    assert res_inc.skeptic_summary.completed is False
+    assert res_inc.skeptic_summary.candidate_count == 1
+    assert res_inc.skeptic_summary.confirmed_count == 0
+    assert res_inc.skeptic_summary.refuted_count == 0
+
+    # Telemetry ignores confirmed/refuted on events explicitly flagged completed=False
+    run_rec = RunRecord(
+        id="run-inc",
+        spec_id=spec.id,
+        branch_name="fc/fix-707",
+        target_branch="main",
+        phase=RunPhase.NEEDS_HUMAN,
+        review_ms=100,
+    )
+    tel = compute_telemetry(
+        [run_rec],
+        [],
+        events=[
+            RuntimeEvent(
+                id=1,
+                event_type="review.skeptic_verified",
+                spec_id=spec.id,
+                run_id="run-inc",
+                message="incomplete skeptic",
+                payload={
+                    "completed": False,
+                    "candidates": 2,
+                    "confirmed": 1,
+                    "refuted": 1,
+                },
+            )
+        ],
+    )
+    assert tel.skeptic_invoked_findings == 2
+    assert tel.skeptic_confirmed == 0
+    assert tel.skeptic_refuted == 0
+    assert tel.false_positive_filter_rate == 0.0
+
+    # 3. Duplicate verdicts for the same finding_id are counted once
+    class _DupVerdictSkeptic(_ScriptedLLMRunner):
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            self.calls.append(request)
+            fid = request.prior_findings[0].id
+            return ReviewResult(
+                summary="duplicate verdicts",
+                findings=[],
+                verdicts=[
+                    FindingVerificationVerdict(finding_id=fid, confirmed=True, rationale="first"),
+                    FindingVerificationVerdict(finding_id=fid, confirmed=True, rationale="dup"),
+                ],
+                duration_ms=15,
+            )
+
+    dup_verifier = _DupVerdictSkeptic(runner_kind="antigravity", model="gemini-3.1-pro")
+    orch_dup = ReviewOrchestrator(
+        sandbox=sandbox,
+        runner=reviewer,
+        skeptic_verifier_runner=dup_verifier,
+        policy=ReviewPolicyConfig(skeptic_verifier_mode="auto"),
+    )
+    res_dup = orch_dup.execute_review(
+        run_id="run-dup",
+        spec=spec,
+        worktree_path=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        round_num=0,
+        diff_text=diff_text,
+        changed_files=["src/app.py"],
+    )
+    assert res_dup.skeptic_summary is not None
+    assert res_dup.skeptic_summary.invoked is True
+    assert res_dup.skeptic_summary.completed is True
+    assert res_dup.skeptic_summary.candidate_count == 1
+    assert res_dup.skeptic_summary.confirmed_count == 1
+    assert res_dup.skeptic_summary.refuted_count == 0
