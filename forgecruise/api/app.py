@@ -37,6 +37,7 @@ from forgecruise.config import (
     resolve_workspace,
 )
 from forgecruise.demo import create_demo_workspace  # noqa: F401 (re-export compatibility)
+from forgecruise.engine._helpers import resolve_effective_runner_identity
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.harness.telemetry import compute_telemetry
@@ -60,6 +61,7 @@ from forgecruise.models import (
     TimelineStep,
 )
 from forgecruise.projections import (
+    _HARNESS_EVENT_TYPES,
     HandoffSnapshotResult,
     ReadOnlyStoreResult,
     load_handoff_envelopes_readonly,
@@ -1360,6 +1362,7 @@ def _build_unified_app(
 
         all_runs: list[RunRecord] = []
         all_findings: list[ReviewFinding] = []
+        all_events: list[RuntimeEvent] = []
         merged_clusters: dict[str, dict[str, Any]] = {}
         merged_suggestions: list[Suggestion] = []
         all_lessons: list[Lesson] = []
@@ -1376,6 +1379,7 @@ def _build_unified_app(
             runs: list[RunRecord] = []
             findings: list[ReviewFinding] = []
             steps: list[TimelineStep] = []
+            events: list[RuntimeEvent] = []
             if store_res.store is not None:
                 try:
                     raw_runs = store_res.store.list_runs()
@@ -1392,6 +1396,13 @@ def _build_unified_app(
                         if f.run_id in run_ids
                     ]
                     steps = [s for s in store_res.store.list_all_steps() if s.run_id in run_ids]
+                    events = [
+                        ev.model_copy(update={"project_id": proj_id})
+                        for ev in store_res.store.list_events_by_types(
+                            _HARNESS_EVENT_TYPES,
+                            run_ids=sorted(run_ids),
+                        )
+                    ]
                 except Exception as exc:
                     logger.warning(
                         "Isolated runtime DB read error for %s in get_harness: %s",
@@ -1406,12 +1417,19 @@ def _build_unified_app(
             all_lessons.extend(lessons)
             all_runs.extend(runs)
             all_findings.extend(findings)
+            all_events.extend(events)
+
+            coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
+            review_identity = resolve_effective_runner_identity(ctx.config, "review")
 
             snap = build_harness_snapshot(
                 runs=runs,
                 findings=findings,
                 lessons=lessons,
                 steps=steps,
+                events=events,
+                coding_identity=coding_identity,
+                review_identity=review_identity,
                 cli_project_flag=ctx.cli_project_flag,
                 resolved_spec_ids=resolved_spec_ids,
                 project_id=proj_id,
@@ -1443,7 +1461,7 @@ def _build_unified_app(
                     )
                 )
 
-        telemetry = compute_telemetry(all_runs, all_findings)
+        telemetry = compute_telemetry(all_runs, all_findings, events=all_events)
         clusters = sorted(
             [
                 FailureCluster(

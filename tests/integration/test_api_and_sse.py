@@ -1608,3 +1608,83 @@ def test_sse_nonblocking_startup_barrier_and_single_repo_project_filter(tmp_path
             app_startup.state.runtime.close()
 
     asyncio.run(_verify_nonblocking_sse_startup())
+
+
+def test_harness_api_and_cli_diagnose_parity_with_skeptic_denominators_and_openapi(
+    tmp_path: Path,
+) -> None:
+    """Verify GET /api/harness == `harness diagnose --json` and optional OpenAPI Skeptic fields."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from forgecruise.cli.main import app as cli_app
+    from forgecruise.config import ProjectConfig, RunnerKind, save_config
+    from typer.testing import CliRunner
+
+    repo = tmp_path / "harness-parity-repo"
+    repo.mkdir()
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="parity-demo",
+            runner=RunnerKind.CODEX,
+            coding_model="gpt-5.4",
+            default_branch="main",
+        ),
+    )
+    FilesystemSpecStore(repo / "specs", repo_root=repo).ensure_dirs()
+    with RuntimeStore(runtime_db_path(repo)) as writer:
+        writer.create_run(
+            RunRecord(
+                id="run-001",
+                spec_id="FIX-001",
+                phase=RunPhase.MERGED,
+                branch_name="fc/FIX-001",
+                target_branch="main",
+                autofix_round=0,
+                review_ms=100,
+            )
+        )
+        writer.append_event(
+            "review.skeptic_verified",
+            "Verified 2 findings",
+            spec_id="FIX-001",
+            run_id="run-001",
+            payload={"candidates": 2, "confirmed": 1, "refuted": 1, "verdicts_total": 2},
+        )
+        writer.append_event(
+            "review.skeptic_skipped",
+            "Skipped 3 findings",
+            spec_id="FIX-001",
+            run_id="run-001",
+            payload={"skip_reason": "same_model", "candidates": 3},
+        )
+
+    api_app = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    schema = api_app.openapi()
+    tel_schema = schema["components"]["schemas"]["TelemetryReport"]
+    required_tel = set(tel_schema.get("required", []))
+    for field_name in (
+        "skeptic_invoked_findings",
+        "skeptic_confirmed",
+        "skeptic_refuted",
+        "skeptic_skipped_same_model",
+        "skeptic_skipped_unknown_model",
+    ):
+        assert field_name in tel_schema["properties"]
+        assert field_name not in required_tel
+
+    with TestClient(api_app) as client:
+        api_payload = client.get("/api/harness").json()
+
+    cli_res = CliRunner().invoke(cli_app, ["harness", "diagnose", "--path", str(repo), "--json"])
+    assert cli_res.exit_code == 0, cli_res.stdout
+    cli_payload = json.loads(cli_res.stdout)
+
+    assert api_payload == cli_payload
+    assert api_payload["telemetry"]["skeptic_invoked_findings"] == 2
+    assert api_payload["telemetry"]["skeptic_confirmed"] == 1
+    assert api_payload["telemetry"]["skeptic_refuted"] == 1
+    assert api_payload["telemetry"]["skeptic_skipped_same_model"] == 3
+    assert api_payload["telemetry"]["false_positive_filter_rate"] == 0.5
+    assert any("heterogeneous review_runner" in s["title"] for s in api_payload["suggestions"])

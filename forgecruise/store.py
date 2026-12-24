@@ -2104,6 +2104,73 @@ class RuntimeStore:
                 )
         return events
 
+    def list_events_by_types(
+        self,
+        event_types: Sequence[str],
+        *,
+        run_ids: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[RuntimeEvent]:
+        """List events matching `event_types` (optionally scoped to `run_ids`), ascending."""
+        clean_types = [t.strip() for t in event_types if t and t.strip()]
+        if not clean_types:
+            return []
+        if limit is not None and limit <= 0:
+            return []
+        clean_runs: list[str] | None = None
+        if run_ids is not None:
+            clean_runs = [r.strip() for r in run_ids if r and r.strip()]
+            if not clean_runs:
+                return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        type_placeholders = ",".join("?" for _ in clean_types)
+        clauses.append(f"event_type IN ({type_placeholders})")
+        params.extend(clean_types)
+
+        filter_runs_in_python = clean_runs is not None and len(clean_runs) > 500
+        if clean_runs is not None and not filter_runs_in_python:
+            run_placeholders = ",".join("?" for _ in clean_runs)
+            clauses.append(f"run_id IN ({run_placeholders})")
+            params.extend(clean_runs)
+
+        where = f"WHERE {' AND '.join(clauses)}"
+        limit_clause = ""
+        if limit is not None and not filter_runs_in_python:
+            limit_clause = " LIMIT ?"
+            params.append(int(limit))
+
+        sql = f"SELECT * FROM events {where} ORDER BY id ASC{limit_clause}"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+
+        run_id_set = set(clean_runs) if filter_runs_in_python and clean_runs is not None else None
+        events: list[RuntimeEvent] = []
+        for row in rows:
+            if run_id_set is not None and row["run_id"] not in run_id_set:
+                continue
+            try:
+                parsed_payload = json.loads(row["payload_json"])
+                if not isinstance(parsed_payload, dict):
+                    parsed_payload = {}
+                events.append(
+                    RuntimeEvent(
+                        id=int(row["id"]),
+                        event_type=row["event_type"],
+                        spec_id=row["spec_id"],
+                        run_id=row["run_id"],
+                        message=row["message"],
+                        payload=parsed_payload,
+                        created_at=row["created_at"],
+                    )
+                )
+            except (ValueError, TypeError):
+                continue
+            if limit is not None and len(events) >= limit:
+                break
+        return events
+
     def latest_event_id(self) -> int:
         """Return the highest event ID currently persisted, or 0 if empty."""
         with self._lock:

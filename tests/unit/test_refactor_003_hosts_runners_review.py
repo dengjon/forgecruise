@@ -914,8 +914,9 @@ def test_cross_category_shard_dedup_coherent_pairing_and_skeptic_slice(temp_repo
     assert winner.detail == "Detailed security trace B."
     assert "app/auth.py:42" in winner.evidence_trace
 
-    # 2. Orchestrator defaults skeptic_verifier_mode to "off", propagates (model, effort),
-    # supplies exact per-finding full-PR diff slice, and rewrites stale summary on downgrade!
+    # 2. Orchestrator reconciles policy=None with skeptic_verifier_mode="auto" (skips same-model
+    # self-audits), propagates (model, effort), supplies exact per-finding full-PR diff slice,
+    # and rewrites stale summary on downgrade!
     cfg = load_config(temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     spec = _sample_spec(review_model="review-pro", review_effort=ReasoningEffort.HIGH)
@@ -970,9 +971,10 @@ def test_cross_category_shard_dedup_coherent_pairing_and_skeptic_slice(temp_repo
                     ],
                 )
 
-        # Default policy=None -> skeptic_verifier_mode is "off" (opt-in!)
+        # Default policy=None -> skeptic_verifier_mode is "auto" and skips same-model self-audit!
         rec_default = RecordingLLMRunner()
         orch_default = ReviewOrchestrator(sandbox=sandbox, runner=rec_default)
+        assert orch_default.policy.skeptic_verifier_mode == "auto"
         res_default = orch_default.execute_review(
             run_id="run-def",
             spec=spec,

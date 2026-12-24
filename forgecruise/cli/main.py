@@ -61,10 +61,8 @@ from forgecruise.config import (
 from forgecruise.demo import create_demo_workspace
 from forgecruise.doctor import render_doctor_table, run_doctor
 from forgecruise.engine import PathBoundaryViolationError
-from forgecruise.engine._helpers import resolve_review_model_effort, resolve_verify_cmd
+from forgecruise.engine._helpers import resolve_stage_runner_config, resolve_verify_cmd
 from forgecruise.factory import (
-    _build_stage_runner,
-    _default_headless_review_kind,
     build_engine,
     build_github_token_provider,
     build_runner,
@@ -84,6 +82,7 @@ from forgecruise.models import (
     ControlIntentKind,
     ControlIntentStatus,
     DispatchMode,
+    FindingDisposition,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
@@ -91,6 +90,7 @@ from forgecruise.models import (
     MergeStrategy,
     NeedsHumanGate,
     ReasoningEffort,
+    ReviewCompletionStatus,
     RunPhase,
     RunRecord,
     SpecKind,
@@ -103,8 +103,11 @@ from forgecruise.projections import (
     query_project_harness_snapshot,
     query_project_spec_views,
     redact_handoff_envelope,
+    redact_ledger_resolution,
     redact_lesson,
+    redact_optional_text,
     redact_repo_url,
+    redact_review_finding,
     redact_run_record,
     redact_text,
 )
@@ -1791,12 +1794,13 @@ def cmd_review(
         diff_text = sandbox.get_diff(wt_path, resolved_base)
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
 
-        eff_review_kind = (
-            runner
-            or cfg.review_runner
-            or (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
+        eff_review_kind, eff_model, eff_effort, _ = resolve_stage_runner_config(
+            cfg,
+            "review",
+            spec=spec,
+            execution_stage="dispatch",
+            runner_override=runner,
         )
-        eff_model, eff_effort = resolve_review_model_effort(cfg, spec, stage="dispatch")
         review_runner: AgentRunner = build_runner(
             eff_review_kind,
             model=eff_model,
@@ -1807,17 +1811,29 @@ def cmd_review(
             sandbox=sandbox,
         )
         rp = cfg.review_policy
-        skeptic_runner = _build_stage_runner(
-            stage_kind=rp.skeptic_verifier_runner,
-            base_kind=eff_review_kind,
-            stage_model=rp.skeptic_verifier_model,
-            stage_effort=rp.skeptic_verifier_effort,
-            base_model=eff_model,
-            base_effort=eff_effort,
-            cfg=cfg,
-            sandbox=sandbox,
-            allow_orca_fallback=False,
+        ver_kind, ver_model, ver_effort, _ = resolve_stage_runner_config(
+            cfg,
+            "skeptic_verifier",
+            spec=spec,
+            execution_stage="dispatch",
+            runner_override=runner,
         )
+        skeptic_runner: AgentRunner | None = None
+        if (
+            rp.skeptic_verifier_runner is not None
+            or ver_kind != eff_review_kind
+            or ver_model != eff_model
+            or ver_effort != eff_effort
+        ):
+            skeptic_runner = build_runner(
+                ver_kind,
+                model=ver_model,
+                effort=ver_effort,
+                coding_timeout_sec=cfg.coding_timeout_sec,
+                review_timeout_sec=cfg.review_timeout_sec,
+                orca_config=cfg.orca,
+                sandbox=sandbox,
+            )
         orchestrator = ReviewOrchestrator(
             sandbox=sandbox,
             runner=review_runner,
@@ -1847,27 +1863,20 @@ def cmd_review(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    redacted_findings = [
-        finding.model_copy(
-            update={
-                "title": redact_text(finding.title),
-                "detail": redact_text(finding.detail),
-                "evidence_trace": redact_text(finding.evidence_trace),
-                "disposition_reason": redact_text(finding.disposition_reason),
-            }
-        )
-        for finding in review_res.findings
-    ]
+    redacted_findings = [redact_review_finding(finding) for finding in review_res.findings]
     redacted_verdicts = [
         verdict.model_copy(update={"rationale": redact_text(verdict.rationale)})
         for verdict in review_res.verdicts
     ]
+    redacted_resolutions = [redact_ledger_resolution(res) for res in review_res.ledger_resolutions]
     redacted_res = review_res.model_copy(
         update={
             "summary": redact_text(review_res.summary),
+            "incomplete_reason": redact_optional_text(review_res.incomplete_reason),
             "output_log": redact_text(review_res.output_log),
             "findings": redacted_findings,
             "verdicts": redacted_verdicts,
+            "ledger_resolutions": redacted_resolutions,
         }
     )
     payload = {
@@ -1887,12 +1896,26 @@ def cmd_review(
             f"{rich_escape(redacted_res.summary)}"
         )
     else:
-        blocking = [f for f in redacted_res.findings if f.severity.blocks_merge]
-        err_console.print(
-            f"[bold red]Independent review blocked[/bold red] for "
-            f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
-            f"{rich_escape(redacted_res.summary)}"
-        )
+        blocking = [
+            f
+            for f in redacted_res.findings
+            if f.disposition == FindingDisposition.ACTIVE and f.severity.blocks_merge
+        ]
+        if redacted_res.completion_status != ReviewCompletionStatus.COMPLETE:
+            status_label = redacted_res.completion_status.value
+            detail_msg = redacted_res.incomplete_reason or redacted_res.summary
+            err_console.print(
+                f"[bold red]Independent review {rich_escape(status_label)}[/bold red] for "
+                f"[bold]{rich_escape(spec.id)}[/bold] "
+                f"({len(blocking)} active blocking finding(s)): "
+                f"{rich_escape(detail_msg)}"
+            )
+        else:
+            err_console.print(
+                f"[bold red]Independent review blocked[/bold red] for "
+                f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
+                f"{rich_escape(redacted_res.summary)}"
+            )
         for item in blocking:
             loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
             err_console.print(

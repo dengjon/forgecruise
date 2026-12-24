@@ -12,12 +12,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forgecruise.models import (
+    CodeAnchor,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
     HarnessSnapshot,
+    LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
+    ReviewFinding,
     RunDetail,
     RunPhase,
     RunRecord,
@@ -568,6 +571,44 @@ def redact_run_record(run: RunRecord) -> RunRecord:
     )
 
 
+def redact_code_anchor(anchor: CodeAnchor) -> CodeAnchor:
+    """Return a copy of `anchor` with secrets redacted from its quoted snippet."""
+    return anchor.model_copy(update={"quote": redact_text(anchor.quote)})
+
+
+def redact_review_finding(finding: ReviewFinding) -> ReviewFinding:
+    """Return a copy of `finding` with secrets redacted across text and anchor quotes."""
+    return finding.model_copy(
+        update={
+            "title": redact_text(finding.title),
+            "detail": redact_text(finding.detail),
+            "evidence_trace": redact_text(finding.evidence_trace),
+            "disposition_reason": redact_text(finding.disposition_reason),
+            "changed_anchor": (
+                redact_code_anchor(finding.changed_anchor)
+                if finding.changed_anchor is not None
+                else None
+            ),
+            "impact_anchor": (
+                redact_code_anchor(finding.impact_anchor)
+                if finding.impact_anchor is not None
+                else None
+            ),
+        }
+    )
+
+
+def redact_ledger_resolution(resolution: LedgerResolutionVerdict) -> LedgerResolutionVerdict:
+    """Return a copy of `resolution` with secrets redacted across rationale, details & anchors."""
+    return resolution.model_copy(
+        update={
+            "rationale": redact_text(resolution.rationale),
+            "still_blocking_detail": redact_optional_text(resolution.still_blocking_detail),
+            "anchors": [redact_code_anchor(anchor) for anchor in resolution.anchors],
+        }
+    )
+
+
 def redact_run_detail(detail: RunDetail) -> RunDetail:
     """Return a copy of `detail` with secrets redacted from steps, findings, and reasons."""
     steps = [
@@ -580,17 +621,7 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         )
         for step in detail.steps
     ]
-    findings = [
-        finding.model_copy(
-            update={
-                "title": redact_text(finding.title),
-                "detail": redact_text(finding.detail),
-                "evidence_trace": redact_text(finding.evidence_trace),
-                "disposition_reason": redact_text(finding.disposition_reason),
-            }
-        )
-        for finding in detail.findings
-    ]
+    findings = [redact_review_finding(finding) for finding in detail.findings]
     return detail.model_copy(
         update={
             "status_reason": redact_text(detail.status_reason),
@@ -830,6 +861,13 @@ def query_project_spec_views(
     return views
 
 
+_HARNESS_EVENT_TYPES: tuple[str, ...] = (
+    "review.skeptic_verified",
+    "review.skeptic_skipped",
+    "review.coverage_truncated",
+)
+
+
 def query_project_harness_snapshot(
     ctx: WorkspaceContext,
     *,
@@ -839,6 +877,7 @@ def query_project_harness_snapshot(
     redact: bool = True,
 ) -> HarnessSnapshot:
     """Unified strictly read-only HarnessSnapshot query shared by CLI and HTTP API."""
+    from forgecruise.engine._helpers import resolve_effective_runner_identity
     from forgecruise.harness.diagnostics import build_harness_snapshot
     from forgecruise.harness.lessons import FilesystemLessonStore
 
@@ -852,6 +891,7 @@ def query_project_harness_snapshot(
     runs = []
     findings = []
     steps = []
+    events: list[RuntimeEvent] = []
     if store is not None:
         try:
             runs = store.list_runs()
@@ -873,20 +913,39 @@ def query_project_harness_snapshot(
                 if f.run_id in run_ids
             ]
             steps = [step for step in store.list_all_steps() if step.run_id in run_ids]
+            raw_events = store.list_events_by_types(
+                _HARNESS_EVENT_TYPES,
+                run_ids=sorted(run_ids),
+            )
+            events = [
+                (
+                    ev.model_copy(update={"project_id": ctx.project_id})
+                    if ctx.project_id is not None
+                    else ev
+                )
+                for ev in raw_events
+            ]
         except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
             runs = []
             findings = []
             steps = []
+            events = []
 
     lessons = lesson_store.list_lessons(strict=False)
     if ctx.project_id is not None:
         lessons = [lesson.model_copy(update={"project_id": ctx.project_id}) for lesson in lessons]
+
+    coding_identity = resolve_effective_runner_identity(ctx.config, "coding")
+    review_identity = resolve_effective_runner_identity(ctx.config, "review")
 
     snapshot = build_harness_snapshot(
         runs=runs,
         findings=findings,
         lessons=lessons,
         steps=steps,
+        events=events,
+        coding_identity=coding_identity,
+        review_identity=review_identity,
         cli_project_flag=ctx.cli_project_flag,
         resolved_spec_ids=resolved_spec_ids,
         project_id=ctx.project_id,

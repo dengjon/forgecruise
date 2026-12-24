@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -27,9 +29,21 @@ from forgecruise.config import (
     is_engine_version_compatible,
     resolve_workspace,
 )
+from forgecruise.engine._helpers import (
+    RunnerStage,
+    classify_runner_identity_relation,
+    resolve_effective_runner_identity,
+    resolve_stage_runner_config,
+)
 from forgecruise.factory import _default_headless_review_kind
+from forgecruise.harness.diagnostics import collect_review_and_coverage_advisories
 from forgecruise.hosts.github import GitHostError, GitHubAppTokenProvider, GitHubAppVerification
-from forgecruise.projections import redact_text
+from forgecruise.models import ReviewFinding, RunRecord, RuntimeEvent
+from forgecruise.projections import (
+    _HARNESS_EVENT_TYPES,
+    open_readonly_runtime_store,
+    redact_text,
+)
 
 
 @dataclass(frozen=True)
@@ -57,61 +71,28 @@ def _runner_binary_ok(
 
 
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
-    """Compute effective `(runner, model, effort)` across all 4 autonomous execution stages."""
-    effective_review_kind = (
-        cfg.review_runner
-        if cfg.review_runner is not None
-        else (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
+    """Compute effective `(runner, model, effort, identity_certainty, source)` across 4 stages."""
+    summary: dict[str, dict[str, str | None]] = {}
+    stages: tuple[tuple[RunnerStage, str], ...] = (
+        ("coding", "dispatch"),
+        ("review", "dispatch"),
+        ("converge", "converge"),
+        ("skeptic_verifier", "dispatch"),
     )
-    inherit_review_defaults = effective_review_kind == cfg.runner or (
-        cfg.runner == RunnerKind.ORCA and cfg.review_runner is None
-    )
-    effective_review_model = cfg.review_model or (
-        cfg.coding_model if inherit_review_defaults else None
-    )
-    effective_review_effort = cfg.review_effort or (
-        cfg.coding_effort if inherit_review_defaults else None
-    )
-
-    effective_converge_kind = cfg.converge_runner or cfg.runner
-    effective_converge_model = cfg.converge_model or (
-        cfg.coding_model if effective_converge_kind == cfg.runner else None
-    )
-    effective_converge_effort = cfg.converge_effort or (
-        cfg.coding_effort if effective_converge_kind == cfg.runner else None
-    )
-
-    rp = cfg.review_policy
-    effective_verifier_kind = rp.skeptic_verifier_runner or effective_review_kind
-    effective_verifier_model = rp.skeptic_verifier_model or (
-        effective_review_model if effective_verifier_kind == effective_review_kind else None
-    )
-    effective_verifier_effort = rp.skeptic_verifier_effort or (
-        effective_review_effort if effective_verifier_kind == effective_review_kind else None
-    )
-
-    return {
-        "coding": {
-            "runner": cfg.runner.value,
-            "model": cfg.coding_model,
-            "effort": cfg.coding_effort.value if cfg.coding_effort else None,
-        },
-        "review": {
-            "runner": effective_review_kind.value,
-            "model": effective_review_model,
-            "effort": effective_review_effort.value if effective_review_effort else None,
-        },
-        "converge": {
-            "runner": effective_converge_kind.value,
-            "model": effective_converge_model,
-            "effort": effective_converge_effort.value if effective_converge_effort else None,
-        },
-        "skeptic_verifier": {
-            "runner": effective_verifier_kind.value,
-            "model": effective_verifier_model,
-            "effort": effective_verifier_effort.value if effective_verifier_effort else None,
-        },
-    }
+    for stage, exec_stage in stages:
+        kind, model, effort, source = resolve_stage_runner_config(
+            cfg,
+            stage,
+            execution_stage=exec_stage,
+        )
+        summary[stage] = {
+            "runner": kind.value,
+            "model": model,
+            "effort": effort.value if effort else None,
+            "identity_certainty": "known" if model is not None else "unknown",
+            "source": source,
+        }
+    return summary
 
 
 def run_doctor(
@@ -201,16 +182,68 @@ def run_doctor(
     openssl_ok = (openssl_bin is not None) if github_app_configured else True
 
     effective_runners = _effective_runners_summary(cfg) if cfg is not None else None
+    coding_review_relation: str | None = None
+    review_skeptic_relation: str | None = None
+    advisories: list[dict[str, Any]] = []
+    historical_tier1_coverage: float | None = None
+
+    if cfg is not None:
+        coding_id = resolve_effective_runner_identity(cfg, "coding")
+        review_id = resolve_effective_runner_identity(cfg, "review")
+        skeptic_id = resolve_effective_runner_identity(cfg, "skeptic_verifier")
+        coding_review_relation = classify_runner_identity_relation(coding_id, review_id)
+        review_skeptic_relation = classify_runner_identity_relation(review_id, skeptic_id)
+
+        ro_runs: list[RunRecord] = []
+        ro_findings: list[ReviewFinding] = []
+        ro_events: list[RuntimeEvent] = []
+        if ctx is not None:
+            store_res = open_readonly_runtime_store(ctx.runtime_db)
+            if store_res.store is not None:
+                try:
+                    ro_runs = store_res.store.list_runs()
+                    ro_findings = store_res.store.list_all_findings()
+                    ro_events = store_res.store.list_events_by_types(_HARNESS_EVENT_TYPES)
+                except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError):
+                    ro_runs, ro_findings, ro_events = [], [], []
+                finally:
+                    with contextlib.suppress(Exception):
+                        store_res.store.close()
+
+        raw_advisories, historical_tier1_coverage = collect_review_and_coverage_advisories(
+            runs=ro_runs,
+            findings=ro_findings,
+            events=ro_events,
+            coding_identity=coding_id,
+            review_identity=review_id,
+            cli_project_flag=ctx.cli_project_flag if ctx is not None else "",
+        )
+        advisories = [
+            {
+                "code": adv.code,
+                "category": adv.category,
+                "severity": adv.severity.value,
+                "title": redact_text(adv.title),
+                "evidence": redact_text(adv.evidence),
+                "action_hint": redact_text(adv.action_hint),
+                "cli_command": adv.cli_command,
+            }
+            for adv in raw_advisories
+        ]
+
     runner_bin_ok = _runner_binary_ok(
         cfg.runner if cfg else None, agy_bin=agy_bin, codex_bin=codex_bin
     )
-    review_runner_bin_ok = _runner_binary_ok(
+    resolved_review_kind = (
         (
             cfg.review_runner
             or (_default_headless_review_kind(cfg) if cfg.runner == RunnerKind.ORCA else cfg.runner)
         )
         if cfg
-        else None,
+        else None
+    )
+    review_runner_bin_ok = _runner_binary_ok(
+        resolved_review_kind,
         agy_bin=agy_bin,
         codex_bin=codex_bin,
     )
@@ -413,6 +446,10 @@ def run_doctor(
         "converge_runner_bin_ok": converge_runner_bin_ok,
         "skeptic_verifier_runner_bin_ok": skeptic_verifier_runner_bin_ok,
         "effective_runners": effective_runners,
+        "coding_review_relation": coding_review_relation,
+        "review_skeptic_relation": review_skeptic_relation,
+        "historical_tier1_coverage": historical_tier1_coverage,
+        "advisories": advisories,
         "host": cfg.host.value if cfg else None,
     }
 
@@ -500,9 +537,22 @@ def render_doctor_table(
             stage_info = effective_runners.get(stage_key, {})
             runner_name = stage_info.get("runner") or "-"
             model_name = stage_info.get("model") or "default"
+            certainty = stage_info.get("identity_certainty") or "unknown"
             effort_name = stage_info.get("effort") or "default"
-            detail = f"{runner_name} (model={model_name}, effort={effort_name})"
+            model_display = f"{model_name} ({certainty})" if certainty == "unknown" else model_name
+            detail = f"{runner_name} (model={model_display}, effort={effort_name})"
             table.add_row(stage_label, rich_escape(detail))
+
+    advisories = rep.get("advisories")
+    if isinstance(advisories, list) and advisories:
+        for adv in advisories:
+            if isinstance(adv, dict):
+                title = str(adv.get("title") or adv.get("code") or "Advisory")
+                evidence = str(adv.get("evidence") or "")
+                table.add_row(
+                    "Advisory (non-fatal)",
+                    rich_escape(f"{title}: {evidence}" if evidence else title),
+                )
 
     if rep["orca_required"]:
         table.add_row(

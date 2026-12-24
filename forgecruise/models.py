@@ -1015,6 +1015,42 @@ class DiffShard(BaseModel):
     byte_size: int = Field(default=0, ge=0)
 
 
+class EffectiveRunnerIdentity(BaseModel):
+    """Canonical resolved `(runner_kind, requested_model, identity_certainty, source)`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runner_kind: str = Field(min_length=1)
+    requested_model: str | None = None
+    identity_certainty: Literal["known", "unknown"] = "unknown"
+    source: str = Field(default="default", min_length=1)
+
+
+class SkepticExecutionSummary(BaseModel):
+    """Structured telemetry capturing whether Skeptic verification ran or was skipped."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["auto", "off", "blocking_only", "all"]
+    invoked: bool = False
+    completed: bool = False
+    candidate_count: int = Field(default=0, ge=0)
+    confirmed_count: int = Field(default=0, ge=0)
+    refuted_count: int = Field(default=0, ge=0)
+    skip_reason: str | None = None
+    relation: (
+        Literal[
+            "same_model",
+            "heterogeneous_model",
+            "heterogeneous_runner",
+            "unknown_default",
+        ]
+        | None
+    ) = None
+    reviewer_identity: EffectiveRunnerIdentity | None = None
+    verifier_identity: EffectiveRunnerIdentity | None = None
+
+
 class FindingVerificationVerdict(BaseModel):
     """Structured verdict emitted by the independent Skeptic Verifier for one finding."""
 
@@ -1074,6 +1110,7 @@ class ReviewResult(BaseModel):
     tier1_truncated_bytes: int = Field(default=0, ge=0)
     truncated_files: list[str] = Field(default_factory=list)
     omitted_tier1_intervals: dict[str, list[tuple[int, int]]] = Field(default_factory=dict)
+    skeptic_summary: SkepticExecutionSummary | None = None
     session_ref: str | None = None
 
     @property
@@ -1115,6 +1152,11 @@ class TelemetryReport(BaseModel):
     human_intervention_rate: float = 0.0
     findings_refuted_count: int = 0
     false_positive_filter_rate: float = 0.0
+    skeptic_invoked_findings: int = Field(default_factory=lambda: 0)
+    skeptic_confirmed: int = Field(default_factory=lambda: 0)
+    skeptic_refuted: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_same_model: int = Field(default_factory=lambda: 0)
+    skeptic_skipped_unknown_model: int = Field(default_factory=lambda: 0)
     coding_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     review_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
     autofix_latency: StageLatencyStats = Field(default_factory=StageLatencyStats)
