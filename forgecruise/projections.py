@@ -181,7 +181,12 @@ def _build_boundary_pause_summary(
         if (
             latest_run is not None
             and latest_run.boundary_check is not None
-            and (envelope.head_sha is None or latest_run.head_sha == envelope.head_sha)
+            and envelope.head_sha is not None
+            and latest_run.head_sha == envelope.head_sha
+            and latest_run.phase == RunPhase.NEEDS_HUMAN
+            and latest_run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            and not latest_run.boundary_check.passed
+            and latest_run.executor_host == envelope.executor_host
         ):
             bc = latest_run.boundary_check
             all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
@@ -191,8 +196,8 @@ def _build_boundary_pause_summary(
             )
             return BoundaryPauseSummary(
                 run_id=latest_run.id,
-                head_sha=envelope.head_sha or latest_run.head_sha,
-                executor_host=envelope.executor_host or latest_run.executor_host,
+                head_sha=envelope.head_sha,
+                executor_host=envelope.executor_host,
                 waivable=bc.waivable,
                 nonwaivable_reasons=list(bc.nonwaivable_reasons),
                 offending_paths=all_offending[:_MAX_BOUNDARY_PAUSE_PATHS],
@@ -200,7 +205,7 @@ def _build_boundary_pause_summary(
                 has_active_approval=has_approval,
             )
         return BoundaryPauseSummary(
-            run_id=latest_run.id if latest_run is not None else "",
+            run_id="",
             head_sha=envelope.head_sha,
             executor_host=envelope.executor_host,
             waivable=False,
@@ -214,7 +219,7 @@ def _build_boundary_pause_summary(
         return None
 
     local_bc = latest_run.boundary_check
-    if local_bc is None:
+    if local_bc is None or local_bc.passed:
         return BoundaryPauseSummary(
             run_id=latest_run.id,
             head_sha=latest_run.head_sha,

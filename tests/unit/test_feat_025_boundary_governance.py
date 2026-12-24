@@ -35,6 +35,9 @@ from forgecruise.models import (
     ChangedFileStatus,
     ControlIntentKind,
     FileChangeKind,
+    HandoffEnvelope,
+    HandoffStage,
+    HandoffState,
     NeedsHumanGate,
     PathBoundaryCheck,
     RunDetail,
@@ -44,6 +47,7 @@ from forgecruise.models import (
     SpecContract,
     SpecKind,
     SpecStatus,
+    SpecView,
     compute_spec_sha,
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
@@ -986,3 +990,192 @@ def test_overview_api_single_multi_project_mixed_and_empty_contexts(tmp_path: Pa
         assert res.status_code == 200
         assert res.json()["allowed_paths_mode"] == "hard"
         assert res.json()["test_integrity_mode"] == "audit"
+
+
+def test_handoff_boundary_pause_projection_fails_closed_on_stale_or_foreign_run() -> None:
+    spec = SpecContract(
+        id="FEAT-254",
+        slug="handoff-boundary",
+        title="Handoff boundary pause projection",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        spec_review=False,
+    )
+    head_sha = "a" * 40
+    base_sha = "b" * 40
+    spec_sha = compute_spec_sha(spec)
+    waivable_check = PathBoundaryCheck(
+        passed=False,
+        changed_files=["protected/secret.py"],
+        unauthorized_protected=["protected/secret.py"],
+        reason="Touched protected path",
+    )
+    assert waivable_check.waivable is True
+    passing_check = PathBoundaryCheck(passed=True, changed_files=["app/ok.py"])
+
+    def _project(run: RunRecord, env: HandoffEnvelope) -> SpecView:
+        views = project_spec_views(
+            [spec],
+            latest_runs_by_spec={"FEAT-254": run},
+            run_counts_by_spec={"FEAT-254": 1},
+            spec_updated_by_id={},
+            handoff_envelopes={"FEAT-254": env},
+        )
+        assert len(views) == 1
+        return views[0]
+
+    # 1. Remote Gate #2 pause with envelope.head_sha=None must NEVER match an older local run
+    stale_aborted = RunRecord(
+        id="run-local-aborted",
+        spec_id="FEAT-254",
+        phase=RunPhase.ABORTED,
+        branch_name="fc/FEAT-254",
+        target_branch="main",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        executor_host="host-local",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        boundary_check=waivable_check,
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    remote_null_head = HandoffEnvelope(
+        project_id="demo",
+        spec_id="FEAT-254",
+        spec_sha=spec_sha,
+        executor_host="host-remote",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        reason="Pre-commit boundary violation on remote host",
+        head_sha=None,
+        updated_at="2026-01-01T00:05:00Z",
+    )
+    v1 = _project(stale_aborted, remote_null_head)
+    assert v1.boundary_pause is not None
+    assert v1.boundary_pause.run_id == ""
+    assert v1.boundary_pause.head_sha is None
+    assert v1.boundary_pause.executor_host == "host-remote"
+    assert v1.boundary_pause.waivable is False
+    assert v1.boundary_pause.nonwaivable_reasons == [
+        BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+    ]
+    assert v1.boundary_pause.offending_paths == []
+    assert v1.boundary_pause.offending_count == 0
+
+    # 2. Matching head_sha on a local HANDED_OFF run from another host with passed=True fails closed
+    handed_off_passed = RunRecord(
+        id="run-local-handed-off",
+        spec_id="FEAT-254",
+        phase=RunPhase.HANDED_OFF,
+        branch_name="fc/FEAT-254",
+        target_branch="main",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        executor_host="host-local",
+        boundary_check=passing_check,
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    remote_with_head = HandoffEnvelope(
+        project_id="demo",
+        spec_id="FEAT-254",
+        spec_sha=spec_sha,
+        executor_host="host-remote",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        reason="Remote boundary pause",
+        head_sha=head_sha,
+        updated_at="2026-01-01T00:05:00Z",
+    )
+    v2 = _project(handed_off_passed, remote_with_head)
+    assert v2.boundary_pause is not None
+    assert v2.boundary_pause.run_id == ""
+    assert v2.boundary_pause.head_sha == head_sha
+    assert v2.boundary_pause.executor_host == "host-remote"
+    assert v2.boundary_pause.waivable is False
+    assert v2.boundary_pause.nonwaivable_reasons == [
+        BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+    ]
+
+    # 3. Matching head_sha + NEEDS_HUMAN + PATH_BOUNDARY_VIOLATION from another host fails closed
+    foreign_host_paused = RunRecord(
+        id="run-foreign-host",
+        spec_id="FEAT-254",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FEAT-254",
+        target_branch="main",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        executor_host="host-local",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        boundary_check=waivable_check,
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    v3 = _project(foreign_host_paused, remote_with_head)
+    assert v3.boundary_pause is not None
+    assert v3.boundary_pause.run_id == ""
+    assert v3.boundary_pause.waivable is False
+    assert v3.boundary_pause.nonwaivable_reasons == [
+        BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+    ]
+
+    # 4. Same host + same head_sha, but wrong phase / wrong gate / passed=True all fail closed
+    for bad_run in (
+        foreign_host_paused.model_copy(
+            update={"executor_host": "host-remote", "phase": RunPhase.HANDED_OFF}
+        ),
+        foreign_host_paused.model_copy(
+            update={
+                "executor_host": "host-remote",
+                "needs_human_gate": NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+            }
+        ),
+        foreign_host_paused.model_copy(
+            update={"executor_host": "host-remote", "boundary_check": passing_check}
+        ),
+    ):
+        vx = _project(bad_run, remote_with_head)
+        assert vx.boundary_pause is not None
+        assert vx.boundary_pause.run_id == ""
+        assert vx.boundary_pause.waivable is False
+        assert vx.boundary_pause.nonwaivable_reasons == [
+            BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+        ]
+
+    # 5. Exact same-host match (non-null head_sha, NEEDS_HUMAN, Gate #2, not passed) reuses evidence
+    same_host_paused = foreign_host_paused.model_copy(update={"executor_host": "host-remote"})
+    v5 = _project(same_host_paused, remote_with_head)
+    assert v5.boundary_pause is not None
+    assert v5.boundary_pause.run_id == "run-foreign-host"
+    assert v5.boundary_pause.head_sha == head_sha
+    assert v5.boundary_pause.executor_host == "host-remote"
+    assert v5.boundary_pause.waivable is True
+    assert v5.boundary_pause.nonwaivable_reasons == []
+    assert v5.boundary_pause.offending_paths == ["protected/secret.py"]
+    assert v5.boundary_pause.offending_count == 1
+
+    # 6. Local (non-handoff) Gate #2 pause with stale passing boundary_check fails closed
+    local_stale_passed = RunRecord(
+        id="run-local-stale-passed",
+        spec_id="FEAT-254",
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FEAT-254",
+        target_branch="main",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        executor_host="host-local",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        boundary_check=passing_check,
+        updated_at="2026-01-01T00:05:00Z",
+    )
+    local_views = project_spec_views(
+        [spec],
+        latest_runs_by_spec={"FEAT-254": local_stale_passed},
+        run_counts_by_spec={"FEAT-254": 1},
+        spec_updated_by_id={},
+    )
+    assert local_views[0].boundary_pause is not None
+    assert local_views[0].boundary_pause.waivable is False
+    assert local_views[0].boundary_pause.nonwaivable_reasons == [
+        BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+    ]
