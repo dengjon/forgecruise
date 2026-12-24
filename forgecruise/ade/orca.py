@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from forgecruise.config import OrcaConfig
+from forgecruise.config import BoundaryPolicyConfig, OrcaConfig
 from forgecruise.models import (
     CodingRequest,
     CodingResult,
@@ -814,6 +814,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         repo_root: Path,
         *,
         protected_paths: list[str],
+        boundary_policy: BoundaryPolicyConfig | None = None,
         orca_config: OrcaConfig | None = None,
         client: OrcaCLIClient | None = None,
         worktrees_root: Path | None = None,
@@ -829,6 +830,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         super().__init__(
             repo_root,
             protected_paths=protected_paths,
+            boundary_policy=boundary_policy,
             worktrees_root=worktrees_root,
             state_dir=state_dir,
             project_id=project_id,

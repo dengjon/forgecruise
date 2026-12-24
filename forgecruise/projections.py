@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
+    BoundaryPauseSummary,
     CodeAnchor,
     HandoffEnvelope,
     HandoffStage,
@@ -20,6 +22,7 @@ from forgecruise.models import (
     LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
+    PathBoundaryCheck,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -162,6 +165,86 @@ def _project_review_gate_status(spec: SpecContract) -> SpecContract:
     ):
         return spec.model_copy(update={"status": SpecStatus.REVIEW_REQUIRED})
     return spec
+
+
+_MAX_BOUNDARY_PAUSE_PATHS = 20
+
+
+def _build_boundary_pause_summary(
+    *,
+    latest_run: RunRecord | None,
+    use_handoff: bool,
+    envelope: HandoffEnvelope | None,
+) -> BoundaryPauseSummary | None:
+    """Build bounded read-only Gate #2 summary without ever inferring waivable=True from NULL."""
+    if use_handoff and envelope is not None:
+        if (
+            latest_run is not None
+            and latest_run.boundary_check is not None
+            and envelope.head_sha is not None
+            and latest_run.head_sha == envelope.head_sha
+            and latest_run.phase == RunPhase.NEEDS_HUMAN
+            and latest_run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            and not latest_run.boundary_check.passed
+            and latest_run.executor_host == envelope.executor_host
+        ):
+            bc = latest_run.boundary_check
+            all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
+            has_approval = latest_run.boundary_approval is not None and (
+                latest_run.base_sha is None
+                or latest_run.boundary_approval.base_sha == latest_run.base_sha
+            )
+            return BoundaryPauseSummary(
+                run_id=latest_run.id,
+                head_sha=envelope.head_sha,
+                executor_host=envelope.executor_host,
+                waivable=bc.waivable,
+                nonwaivable_reasons=list(bc.nonwaivable_reasons),
+                offending_paths=all_offending[:_MAX_BOUNDARY_PAUSE_PATHS],
+                offending_count=len(all_offending),
+                has_active_approval=has_approval,
+            )
+        return BoundaryPauseSummary(
+            run_id="",
+            head_sha=envelope.head_sha,
+            executor_host=envelope.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    if latest_run is None:
+        return None
+
+    local_bc = latest_run.boundary_check
+    if local_bc is None or local_bc.passed:
+        return BoundaryPauseSummary(
+            run_id=latest_run.id,
+            head_sha=latest_run.head_sha,
+            executor_host=latest_run.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
+    has_approval = latest_run.boundary_approval is not None and (
+        latest_run.base_sha is None or latest_run.boundary_approval.base_sha == latest_run.base_sha
+    )
+    return BoundaryPauseSummary(
+        run_id=latest_run.id,
+        head_sha=latest_run.head_sha,
+        executor_host=latest_run.executor_host,
+        waivable=local_bc.waivable,
+        nonwaivable_reasons=list(local_bc.nonwaivable_reasons),
+        offending_paths=all_offending[:_MAX_BOUNDARY_PAUSE_PATHS],
+        offending_count=len(all_offending),
+        has_active_approval=has_approval,
+    )
 
 
 def project_spec_views(
@@ -404,6 +487,16 @@ def project_spec_views(
         if use_handoff and envelope is not None:
             effective_updated_at = pick_newer_iso(effective_updated_at, envelope.updated_at)
 
+        boundary_pause = (
+            _build_boundary_pause_summary(
+                latest_run=latest_run,
+                use_handoff=use_handoff,
+                envelope=envelope,
+            )
+            if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            else None
+        )
+
         base_payload = spec.model_dump()
         base_payload["status"] = effective_status
         if not include_body:
@@ -439,6 +532,7 @@ def project_spec_views(
                 is_live=is_live,
                 needs_you=needs_you,
                 project_default_branch=default_branch,
+                boundary_pause=boundary_pause,
             )
         )
     return views
@@ -546,6 +640,40 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     )
 
 
+def redact_path_boundary_check(check: PathBoundaryCheck) -> PathBoundaryCheck:
+    """Return a copy of `check` with secrets redacted across reason and path diagnostics."""
+    return check.model_copy(
+        update={
+            "reason": redact_text(check.reason),
+            "changed_files": [redact_text(p) for p in check.changed_files],
+            "unauthorized_protected": [redact_text(p) for p in check.unauthorized_protected],
+            "outside_allowed": [redact_text(p) for p in check.outside_allowed],
+            "advisory_outside_allowed": [redact_text(p) for p in check.advisory_outside_allowed],
+            "added_test_files": [redact_text(p) for p in check.added_test_files],
+            "modified_or_deleted_test_files": [
+                redact_text(p) for p in check.modified_or_deleted_test_files
+            ],
+            "verification_control_files": [
+                redact_text(p) for p in check.verification_control_files
+            ],
+            "dot_typo_roots": [redact_text(p) for p in check.dot_typo_roots],
+            "file_statuses": [
+                st.model_copy(update={"path": redact_text(st.path)}) for st in check.file_statuses
+            ],
+        }
+    )
+
+
+def redact_boundary_pause_summary(pause: BoundaryPauseSummary) -> BoundaryPauseSummary:
+    """Return a copy of `pause` with secrets redacted across host and offending paths."""
+    return pause.model_copy(
+        update={
+            "executor_host": redact_optional_text(pause.executor_host),
+            "offending_paths": [redact_text(p) for p in pause.offending_paths],
+        }
+    )
+
+
 def redact_spec_view(view: SpecView) -> SpecView:
     """Return a copy of `view` with secrets redacted from gate/handoff diagnostic fields."""
     return view.model_copy(
@@ -557,16 +685,26 @@ def redact_spec_view(view: SpecView) -> SpecView:
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
             "pr_url": redact_optional_text(view.pr_url),
             "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
+            "boundary_pause": (
+                redact_boundary_pause_summary(view.boundary_pause)
+                if view.boundary_pause is not None
+                else None
+            ),
         }
     )
 
 
 def redact_run_record(run: RunRecord) -> RunRecord:
-    """Return a copy of `run` with secrets redacted from reason and URL fields."""
+    """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
     return run.model_copy(
         update={
             "status_reason": redact_text(run.status_reason),
             "pr_url": redact_optional_text(run.pr_url),
+            "boundary_check": (
+                redact_path_boundary_check(run.boundary_check)
+                if run.boundary_check is not None
+                else None
+            ),
         }
     )
 
@@ -626,6 +764,11 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         update={
             "status_reason": redact_text(detail.status_reason),
             "pr_url": redact_optional_text(detail.pr_url),
+            "boundary_check": (
+                redact_path_boundary_check(detail.boundary_check)
+                if detail.boundary_check is not None
+                else None
+            ),
             "steps": steps,
             "findings": findings,
         }

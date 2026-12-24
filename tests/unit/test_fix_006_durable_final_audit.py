@@ -142,7 +142,7 @@ def _seed_run(store: RuntimeStore, run_id: str = "run-001", spec_id: str = "FIX-
 def test_sqlite_v3_to_v4_migration_preserves_verified_runs_and_ro_pre_migration_safety(
     tmp_path: Path,
 ) -> None:
-    assert LATEST_SCHEMA_VERSION == 4
+    assert LATEST_SCHEMA_VERSION >= 4
     db_path = tmp_path / "v3_runtime.db"
 
     # Bootstrap a real DB, then downgrade to a genuine v3 database (drop v4 table + set v3)
@@ -181,15 +181,19 @@ def test_sqlite_v3_to_v4_migration_preserves_verified_runs_and_ro_pre_migration_
     ro_res = open_readonly_runtime_store(db_path)
     assert ro_res.status == "migration_required"
     assert ro_res.store is None
-    assert ro_res.error is not None and "v3" in ro_res.error and "v4" in ro_res.error
+    assert (
+        ro_res.error is not None
+        and "v3" in ro_res.error
+        and f"v{LATEST_SCHEMA_VERSION}" in ro_res.error
+    )
 
-    # 1c. Read-write open migrates v3 -> v4 idempotently while preserving v3 `verified_runs`
+    # 1c. Read-write open migrates v3 -> latest idempotently while preserving v3 `verified_runs`
     with RuntimeStore(db_path) as migrated:
-        assert migrated.schema_version() == 4
+        assert migrated.schema_version() == LATEST_SCHEMA_VERSION
         assert migrated.verification_matches("run-001", "fp-v3-preserved") is True
         # Re-running migration is idempotent
         migrated._migrate_schema()  # noqa: SLF001
-        assert migrated.schema_version() == 4
+        assert migrated.schema_version() == LATEST_SCHEMA_VERSION
 
     # 1d. After migration, open_readonly_runtime_store() succeeds
     ro_ok = open_readonly_runtime_store(db_path)

@@ -71,6 +71,7 @@ def build_sandbox(
         orca_sandbox = OrcaWorktreeSandbox(
             ctx.target_repo,
             protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
             orca_config=cfg.orca,
             worktrees_root=ctx.worktrees_dir,
             state_dir=ctx.state_dir,
@@ -89,6 +90,7 @@ def build_sandbox(
     return GitWorktreeSandbox(
         ctx.target_repo,
         protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
         worktrees_root=ctx.worktrees_dir,
         state_dir=ctx.state_dir,
         project_id=ctx.project_id,
