@@ -45,6 +45,7 @@ from forgecruise.ops.harness_brief import (  # noqa: E402
 )
 from forgecruise.ops.lifecycle import (  # noqa: E402
     DEFAULT_DRAIN_TIMEOUT_SEC,
+    ProjectEvaluationState,
     SelfHostUpgradeController,
     UpgradeResult,
     clear_quarantine,
@@ -299,11 +300,13 @@ def run_single_cycle(
 
     briefs: list[HarnessEvaluationBrief] = []
     eval_results: list[EvaluationRunResult] = []
-    total_merged_runs = 0
-    latest_run_id: str | None = state.last_evaluated_run_id
     state_mutated = False
+    allow_legacy_fallback = len(contexts) == 1 and not state.project_evaluations
+    legacy_last_evaluated_at = state.last_evaluated_at
+    legacy_last_merged_count = state.last_merged_count
 
     for ctx in contexts:
+        proj_key = ctx.project_id or ctx.config.project_name
         brief = build_harness_evaluation_brief(
             ctx,
             engine_repo=args.engine_repo,
@@ -312,17 +315,25 @@ def run_single_cycle(
             self_evolve_state_path=state_path,
         )
         briefs.append(brief)
-        total_merged_runs += brief.merged_runs_count
-        if brief.latest_run_id is not None:
-            latest_run_id = brief.latest_run_id
+
+        proj_eval = state.project_evaluations.get(proj_key)
+        if proj_eval is not None:
+            prev_evaluated_at = proj_eval.last_evaluated_at
+            prev_merged_count = proj_eval.last_merged_count
+        elif allow_legacy_fallback:
+            prev_evaluated_at = legacy_last_evaluated_at
+            prev_merged_count = legacy_last_merged_count
+        else:
+            prev_evaluated_at = None
+            prev_merged_count = 0
 
         eval_res = evaluate_and_materialize_proposals(
             ctx,
             brief,
             active_evaluator,
             watch_branch=args.watch_branch,
-            last_evaluated_at=state.last_evaluated_at,
-            last_merged_count=state.last_merged_count,
+            last_evaluated_at=prev_evaluated_at,
+            last_merged_count=prev_merged_count,
             eval_interval_sec=float(args.eval_interval),
             min_merges_for_eval=int(args.min_merges_for_eval),
             max_pending_proposals=int(args.max_pending_proposals),
@@ -332,9 +343,17 @@ def run_single_cycle(
         )
         eval_results.append(eval_res)
         if eval_res.evaluated and not args.dry_run:
+            state.project_evaluations[proj_key] = ProjectEvaluationState(
+                last_evaluated_run_id=brief.latest_run_id,
+                last_evaluated_at=eval_res.evaluated_at,
+                last_merged_count=brief.merged_runs_count,
+            )
             state.last_evaluated_at = eval_res.evaluated_at
-            state.last_evaluated_run_id = latest_run_id
-            state.last_merged_count = total_merged_runs
+            if brief.latest_run_id is not None:
+                state.last_evaluated_run_id = brief.latest_run_id
+            state.last_merged_count = sum(
+                entry.last_merged_count for entry in state.project_evaluations.values()
+            )
             state_mutated = True
 
     if state_mutated and not args.dry_run:

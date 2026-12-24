@@ -16,9 +16,13 @@ from typing import Any
 import pytest
 from forgecruise.config import (
     ProjectConfig,
+    WorkspaceConfig,
     WorkspaceContext,
     WorkspaceMode,
+    load_workspace_project_context,
     save_config,
+    save_project_config,
+    save_workspace_config,
     state_dir_path,
 )
 from forgecruise.harness.lessons import FilesystemLessonStore
@@ -54,6 +58,7 @@ from forgecruise.ops.harness_brief import (
     compute_engine_drift,
 )
 from forgecruise.ops.lifecycle import (
+    CommandOutcome,
     DaemonReleaseState,
     DrainResult,
     HealthProbeResult,
@@ -634,6 +639,17 @@ def test_strict_json_schema_and_subprocess_evaluator_isolation(
     assert "$defs" not in schema
     assert set(schema["required"]) == set(schema["properties"].keys())
 
+    # Explicitly verify `title` property is preserved on nested LessonProposal & SpecProposal
+    lesson_item_schema = schema["properties"]["lesson_proposals"]["items"]
+    assert "title" in lesson_item_schema["properties"]
+    assert "title" in lesson_item_schema["required"]
+    assert set(lesson_item_schema["properties"].keys()) == set(LessonProposal.model_fields.keys())
+
+    spec_item_schema = schema["properties"]["spec_proposals"]["items"]
+    assert "title" in spec_item_schema["properties"]
+    assert "title" in spec_item_schema["required"]
+    assert set(spec_item_schema["properties"].keys()) == set(SpecProposal.model_fields.keys())
+
     # Recursively assert every object node enforces additionalProperties=False and full required
     def _assert_strict_object_nodes(node: Any) -> None:
         if isinstance(node, list):
@@ -696,8 +712,34 @@ def test_strict_json_schema_and_subprocess_evaluator_isolation(
             "summary": "Harness healthy",
             "keep_items": ["Fast convergence"],
             "stale_lesson_notes": [],
-            "lesson_proposals": [],
-            "spec_proposals": [],
+            "lesson_proposals": [
+                {
+                    "title": "Keep schema titles intact",
+                    "applies_to_kinds": ["fix"],
+                    "path_globs": ["forgecruise/**"],
+                    "cue": "Normalizing wire schemas",
+                    "guidance": "Preserve properties keys verbatim",
+                    "counterexample": "",
+                    "source_run_id": None,
+                    "replaces_stale_lesson_id": None,
+                }
+            ],
+            "spec_proposals": [
+                {
+                    "kind": "fix",
+                    "slug": "verify-wire-schema",
+                    "title": "Verify wire schema title preservation",
+                    "target_branch": None,
+                    "base_branch": None,
+                    "depends_on": [],
+                    "allowed_paths": ["forgecruise/ops/evaluator.py"],
+                    "goal": "Ensure wire schema keeps title field",
+                    "in_scope": ["Schema normalizer"],
+                    "out_of_scope": [],
+                    "acceptance_criteria": ["title present in properties and required"],
+                    "rationale": "",
+                }
+            ],
         }
         return subprocess.CompletedProcess(
             args=argv,
@@ -709,6 +751,9 @@ def test_strict_json_schema_and_subprocess_evaluator_isolation(
     evaluator = SubprocessHarnessEvaluator(runner_kind="codex", runner_fn=_fake_codex_runner)
     decision = evaluator.evaluate(brief)
     assert decision.summary == "Harness healthy"
+    assert decision.lesson_proposals[0].title == "Keep schema titles intact"
+    assert decision.spec_proposals[0].title == "Verify wire schema title preservation"
+    assert "--skip-git-repo-check" in captured["argv"]
     assert captured["schema_exists"] is True
     assert captured["cwd"] != engine_repo
     assert captured["cwd"] != ctx.workspace_root
@@ -1728,3 +1773,446 @@ def test_subprocess_cli_help_executes_cleanly() -> None:
         "--json",
     ):
         assert flag in proc.stdout
+
+
+# ======================================================================
+# 5. Auto-Fix Round 1 Regression Tests
+# ======================================================================
+
+
+def _make_multi_project_workspace(
+    tmp_path: Path,
+    *,
+    target_repo: Path,
+    project_ids: tuple[str, ...] = ("proj-a", "proj-b"),
+) -> tuple[Path, list[WorkspaceContext]]:
+    ws_root = tmp_path / "multi-ws"
+    ws_root.mkdir(parents=True, exist_ok=True)
+    ws_cfg = WorkspaceConfig()
+    save_workspace_config(ws_root, ws_cfg)
+    contexts: list[WorkspaceContext] = []
+    for pid in project_ids:
+        proj_dir = ws_root / ws_cfg.projects_dir / pid
+        save_project_config(
+            proj_dir,
+            ProjectConfig(
+                project_name=pid,
+                repo_path=str(target_repo),
+                default_branch="main",
+            ),
+        )
+        ctx = load_workspace_project_context(ws_root, pid)
+        ctx.state_dir.mkdir(parents=True, exist_ok=True)
+        with RuntimeStore(ctx.runtime_db):
+            pass
+        contexts.append(ctx)
+    return ws_root, contexts
+
+
+def test_compute_engine_drift_unknown_daemon_commit_never_downgrades_full_restart(
+    tmp_path: Path,
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    state_path = tmp_path / "self_evolve" / "state.json"
+
+    # 1. Simulate a serve_only upgrade that persisted serve_release.commit (daemon_commit=None)
+    serve_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/api/app.py": "API_VER = 2\n"},
+        message="serve update",
+    )
+    _git(engine_repo, "merge", "--ff-only", serve_sha)
+    save_self_evolve_state(
+        state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=None),
+            serve_release=ServeReleaseState(commit=serve_sha, lkg_commit=base_sha),
+        ),
+        state_dir=state_path.parent,
+    )
+
+    # 2. Push a core runtime change (must classify as FULL_RESTART, never SERVE_ONLY!)
+    core_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 99\n"},
+        message="core runtime change",
+    )
+    drift = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": False, "state": "stopped", "engine_commit": None},
+        self_evolve_state_path=state_path,
+    )
+    assert drift.remote_head_sha == core_sha
+    assert drift.daemon_commit == serve_sha
+    assert drift.restart_scope == RestartScope.FULL_RESTART
+    assert "forgecruise/core.py" in drift.changed_files
+
+    # 3. Even if HEAD was already fast-forwarded to core_sha while daemon_commit is unknown
+    #    and serve_commit is still at serve_sha, serve_scope==FULL_RESTART must not downgrade.
+    _git(engine_repo, "merge", "--ff-only", core_sha)
+    drift_head_advanced = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": False, "state": "stopped", "engine_commit": None},
+        self_evolve_state_path=state_path,
+    )
+    assert drift_head_advanced.serve_restart_scope == RestartScope.FULL_RESTART
+    assert drift_head_advanced.restart_scope == RestartScope.FULL_RESTART
+
+
+def test_lifecycle_multi_project_daemon_paths_smoke_and_serve_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, _base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ws_root, contexts = _make_multi_project_workspace(tmp_path, target_repo=engine_repo)
+    ctx_a, ctx_b = contexts
+
+    # 1. Single-project mode in a multi-project workspace uses project orchestrator.lock
+    single_ctrl = SelfHostUpgradeController(
+        workspace_root=ws_root,
+        project_contexts=[ctx_a],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_url="http://127.0.0.1:9000",
+        all_projects=False,
+    )
+    lock_p, state_p, receipt_p = single_ctrl._daemon_lock_and_state_paths()
+    assert lock_p == ctx_a.state_dir / "orchestrator.lock"
+    assert state_p == ctx_a.state_dir / "daemon_state.json"
+    assert receipt_p == ctx_a.state_dir / "daemon_receipt.json"
+
+    # 2. --all-projects mode uses workspace scheduler.lock
+    recorded_cmds: list[list[str]] = []
+
+    def _recording_cmd(
+        argv: list[str], _cwd: Path | None, _timeout: float | None
+    ) -> CommandOutcome:
+        recorded_cmds.append(list(argv))
+        return CommandOutcome(returncode=0, stdout="{}", stderr="")
+
+    all_ctrl = SelfHostUpgradeController(
+        workspace_root=ws_root,
+        project_contexts=[ctx_a, ctx_b],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_url="http://127.0.0.1:9000",
+        all_projects=True,
+        run_cmd=_recording_cmd,
+    )
+    ws_lock, ws_state_f, ws_receipt = all_ctrl._daemon_lock_and_state_paths()
+    ws_state_dir = state_dir_path(ws_root)
+    assert ws_lock == ws_state_dir / "scheduler.lock"
+    assert ws_state_f == ws_state_dir / "daemon_state.json"
+    assert ws_receipt == ws_state_dir / "daemon_receipt.json"
+
+    # 3. _default_smoke_check runs doctor with --project for every managed project
+    smoke = all_ctrl._default_smoke_check(engine_repo)
+    assert smoke.passed is True
+    assert len(recorded_cmds) == 2
+    assert "--project" in recorded_cmds[0]
+    assert recorded_cmds[0][recorded_cmds[0].index("--project") + 1] == "proj-a"
+    assert "--project" in recorded_cmds[1]
+    assert recorded_cmds[1][recorded_cmds[1].index("--project") + 1] == "proj-b"
+
+    # 4. _default_start_serve forwards --host and --port parsed from serve_url
+    spawned_argvs: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, argv: list[str], **_kwargs: Any) -> None:
+            spawned_argvs.append(list(argv))
+            self.pid = 42424
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    started = all_ctrl._default_start_serve()
+    assert started.pid == 42424
+    assert len(spawned_argvs) == 1
+    serve_argv = spawned_argvs[0]
+    assert serve_argv[serve_argv.index("--host") + 1] == "127.0.0.1"
+    assert serve_argv[serve_argv.index("--port") + 1] == "9000"
+
+
+def test_lifecycle_invalid_sha_handled_cleanly_in_upgrade_and_clear_quarantine(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    controller = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+    )
+    bad_drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"origin/{branch}",
+        remote_head_sha="not-a-valid-sha!!!",
+        daemon_commit=base_sha,
+        changed_files=["forgecruise/core.py"],
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+    res = controller.apply_upgrade(bad_drift)
+    assert res.outcome == "aborted"
+    assert "Invalid commit SHA" in res.reason
+
+    with pytest.raises(ValueError, match="Invalid commit SHA"):
+        clear_quarantine(
+            controller.state_path, "not-a-valid-sha!!!", state_dir=controller.state_dir
+        )
+
+    loop_mod = _load_loop_script_module()
+    rc = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--clear-quarantine",
+            "not-a-valid-sha!!!",
+            "--json",
+        ]
+    )
+    assert rc == loop_mod.EXIT_ERROR
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False
+    assert "Invalid commit SHA" in err_payload["error"]
+
+
+def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplicate(
+    tmp_path: Path,
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    bad_web_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"web/dist/index.html": "<html>broken-build</html>\n"},
+        message="broken web build",
+    )
+
+    stop_calls: list[int | None] = []
+    start_calls: list[str] = []
+    restored_web = False
+
+    def _failing_web_build(_repo: Path, _lkg_dir: Path) -> None:
+        raise RuntimeError("npm run build exited 1")
+
+    def _restore_web(_repo: Path, _lkg_dir: Path) -> None:
+        nonlocal restored_web
+        restored_web = True
+
+    controller = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        start_serve=lambda: (start_calls.append("start"), StartedProcess(pid=9999))[1],
+        stop_serve=lambda pid: stop_calls.append(pid),
+        build_web_assets=_failing_web_build,
+        restore_web_assets=_restore_web,
+        sleep_fn=lambda _s: None,
+    )
+    save_self_evolve_state(
+        controller.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=4000),
+            serve_release=ServeReleaseState(
+                commit=base_sha, lkg_commit=base_sha, pid=5000, event_epoch="epoch-live-1"
+            ),
+        ),
+        state_dir=controller.state_dir,
+    )
+
+    drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"origin/{branch}",
+        remote_head_sha=bad_web_sha,
+        daemon_commit=base_sha,
+        serve_commit=base_sha,
+        changed_files=["web/dist/index.html"],
+        restart_scope=RestartScope.SERVE_ONLY,
+    )
+    res = controller.apply_upgrade(drift)
+    assert res.outcome == "rolled_back"
+    assert res.quarantined is True
+    assert stop_calls == []
+    assert start_calls == []
+    assert restored_web is True
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+
+    st = load_self_evolve_state(controller.state_path)
+    assert st.serve_release.pid == 5000
+    assert st.serve_release.event_epoch == "epoch-live-1"
+    assert bad_web_sha in st.quarantined_commits
+
+
+def test_lifecycle_full_restart_contended_fence_aborts_without_quarantine(
+    tmp_path: Path,
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    target_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 2\n"},
+        message="valid core update",
+    )
+
+    events: list[str] = []
+    controller = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        drain_daemon=lambda _t: (events.append("drain"), DrainResult(drained=True))[1],
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "engine_commit": base_sha,
+            "pid": 7001,
+            "daemon_nonce": "nonce-lkg",
+            "error": None,
+        },
+        start_daemon=lambda: (events.append("start_daemon"), StartedProcess(pid=7001))[1],
+        stop_daemon=lambda _pid: events.append("stop_daemon"),
+        start_serve=lambda: (events.append("start_serve"), StartedProcess(pid=7002))[1],
+        stop_serve=lambda _pid: events.append("stop_serve"),
+        probe_health=lambda _url: HealthProbeResult(
+            healthy=True, status="ok", event_epoch="epoch-lkg", projects_ok=True
+        ),
+        sleep_fn=lambda _s: None,
+    )
+
+    drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"origin/{branch}",
+        remote_head_sha=target_sha,
+        daemon_commit=base_sha,
+        changed_files=["forgecruise/core.py"],
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+
+    # Simulate a concurrent CLI command holding specs.lock across the retry window
+    with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_spec_edit"):
+        res = controller.apply_upgrade(drift)
+
+    assert res.outcome == "aborted"
+    assert res.quarantined is False
+    assert "Writer fence contended" in res.reason
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    assert events == ["drain", "stop_serve", "start_daemon", "start_serve"]
+
+    st = load_self_evolve_state(controller.state_path)
+    assert target_sha not in st.quarantined_commits
+
+
+def test_self_evolve_loop_all_projects_per_project_cooldown_and_merges(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loop_mod = _load_loop_script_module()
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, _base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ws_root, contexts = _make_multi_project_workspace(tmp_path, target_repo=engine_repo)
+    ctx_a, ctx_b = contexts
+
+    # Each project starts with 1 merged run
+    with RuntimeStore(ctx_a.runtime_db) as store_a:
+        _insert_run(store_a, run_id="a-1", spec_id="FEAT-001", phase=RunPhase.MERGED)
+    with RuntimeStore(ctx_b.runtime_db) as store_b:
+        _insert_run(store_b, run_id="b-1", spec_id="FEAT-001", phase=RunPhase.MERGED)
+
+    evaluator = _StaticEvaluator(EvaluationDecision(summary="Multi-project ok"))
+
+    # Cycle 1: BOTH proj-a and proj-b must be evaluated in the same --all-projects cycle!
+    rc1 = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--eval-interval",
+            "3600",
+            "--min-merges-for-eval",
+            "1",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=evaluator,
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    evals1 = out1["cycles"][0]["evaluations"]
+    assert [e["evaluated"] for e in evals1] == [True, True]
+    assert [b.project_id for b in evaluator.calls] == ["proj-a", "proj-b"]
+
+    se_dir = state_dir_path(ws_root) / "self_evolve"
+    state_path = se_dir / "state.json"
+    st = load_self_evolve_state(state_path)
+    assert st.project_evaluations["proj-a"].last_merged_count == 1
+    assert st.project_evaluations["proj-b"].last_merged_count == 1
+
+    # Simulate eval_interval elapsed and ONLY proj-a merging 1 more run
+    # (total 2 == cross-project sum 2 from cycle 1, which previously starved proj-a).
+    old_ts = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    st.project_evaluations["proj-a"].last_evaluated_at = old_ts
+    st.project_evaluations["proj-b"].last_evaluated_at = old_ts
+    st.last_evaluated_at = old_ts
+    save_self_evolve_state(state_path, st, state_dir=se_dir)
+
+    with RuntimeStore(ctx_a.runtime_db) as store_a:
+        _insert_run(
+            store_a,
+            run_id="a-2",
+            spec_id="FEAT-002",
+            phase=RunPhase.MERGED,
+            started_at="2026-12-24T11:00:00Z",
+        )
+
+    # Cycle 2: proj-a must evaluate (2 - 1 == 1 >= 1), while proj-b skips (1 - 1 == 0 < 1)
+    rc2 = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--eval-interval",
+            "3600",
+            "--min-merges-for-eval",
+            "1",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=evaluator,
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    evals2 = out2["cycles"][0]["evaluations"]
+    assert evals2[0]["evaluated"] is True
+    assert evals2[1]["evaluated"] is False
+    assert evals2[1]["skipped"] is True
+    assert "min_merges_not_reached" in (evals2[1]["skip_reason"] or "")
+    assert [b.project_id for b in evaluator.calls] == ["proj-a", "proj-b", "proj-a"]

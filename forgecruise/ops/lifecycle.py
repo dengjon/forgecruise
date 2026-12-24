@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -22,7 +23,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from forgecruise.config import WorkspaceContext, WorkspaceMode, state_dir_path
-from forgecruise.hosts._common import validate_commit_sha
+from forgecruise.hosts._common import GitHostError, validate_commit_sha
 from forgecruise.models import utc_now_iso, validate_git_branch_name
 from forgecruise.ops.harness_brief import EngineDriftStatus, RestartScope
 from forgecruise.projections import redact_text
@@ -90,6 +91,16 @@ class RestartHistoryEntry(BaseModel):
     detail: str = ""
 
 
+class ProjectEvaluationState(BaseModel):
+    """Per-project Harness evaluation cooldown and merged-run watermark state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    last_evaluated_run_id: str | None = None
+    last_evaluated_at: str | None = None
+    last_merged_count: int = Field(default=0, ge=0)
+
+
 class SelfEvolveState(BaseModel):
     """Symlink-safe controller state under `.forgecruise/state/self_evolve/state.json`."""
 
@@ -104,6 +115,7 @@ class SelfEvolveState(BaseModel):
     last_evaluated_run_id: str | None = None
     last_evaluated_at: str | None = None
     last_merged_count: int = Field(default=0, ge=0)
+    project_evaluations: dict[str, ProjectEvaluationState] = Field(default_factory=dict)
     restart_history: list[RestartHistoryEntry] = Field(default_factory=list)
 
 
@@ -232,7 +244,10 @@ def clear_quarantine(
     state_dir: Path | None = None,
 ) -> bool:
     """Remove `sha` from `quarantined_commits` (and clear halt flag if appropriate)."""
-    clean_sha = validate_commit_sha(sha)
+    try:
+        clean_sha = validate_commit_sha(sha)
+    except GitHostError as exc:
+        raise ValueError(str(exc)) from exc
     state = load_self_evolve_state(state_path)
     removed = False
     matching_keys = [
@@ -650,9 +665,7 @@ class SelfHostUpgradeController:
         return [sys.executable, "-m", "forgecruise.cli.main", *args]
 
     def _daemon_lock_and_state_paths(self) -> tuple[Path, Path, Path]:
-        if self.all_projects or (
-            self.project_contexts and self.project_contexts[0].mode == WorkspaceMode.MULTI_PROJECT
-        ):
+        if self.all_projects:
             ws_state = state_dir_path(self.workspace_root)
             return (
                 ws_state / "scheduler.lock",
@@ -738,8 +751,17 @@ class SelfHostUpgradeController:
         )
         return StartedProcess(pid=proc.pid, detail="spawned daemon")
 
-    def _default_start_serve(self) -> StartedProcess:
+    def _build_serve_argv(self) -> list[str]:
         argv = self._forgecruise_argv("serve", "--path", str(self.workspace_root))
+        parsed = urllib.parse.urlparse(self.serve_url)
+        if parsed.hostname:
+            argv.extend(["--host", parsed.hostname])
+        if parsed.port is not None:
+            argv.extend(["--port", str(parsed.port)])
+        return argv
+
+    def _default_start_serve(self) -> StartedProcess:
+        argv = self._build_serve_argv()
         proc = subprocess.Popen(
             argv,
             cwd=self.workspace_root,
@@ -752,15 +774,25 @@ class SelfHostUpgradeController:
         return StartedProcess(pid=proc.pid, detail="spawned serve")
 
     def _default_smoke_check(self, engine_repo: Path) -> SmokeCheckResult:
-        doctor_argv = self._forgecruise_argv("doctor", "--path", str(self.workspace_root), "--json")
-        if not self.all_projects and self.project_contexts and self.project_contexts[0].project_id:
-            doctor_argv.extend(["--project", self.project_contexts[0].project_id])
-        doc_res = self._run_cmd(doctor_argv, engine_repo, 60.0)
-        if doc_res.returncode != 0:
-            detail = redact_text(
-                doc_res.stderr.strip() or doc_res.stdout.strip() or f"exit {doc_res.returncode}"
+        targets: list[str | None]
+        if self.project_contexts:
+            targets = list(dict.fromkeys(ctx.project_id for ctx in self.project_contexts))
+        else:
+            targets = [None]
+
+        for project_id in targets:
+            doctor_argv = self._forgecruise_argv(
+                "doctor", "--path", str(self.workspace_root), "--json"
             )
-            return SmokeCheckResult(passed=False, detail=f"doctor failed: {detail}")
+            if project_id:
+                doctor_argv.extend(["--project", project_id])
+            doc_res = self._run_cmd(doctor_argv, engine_repo, 60.0)
+            if doc_res.returncode != 0:
+                detail = redact_text(
+                    doc_res.stderr.strip() or doc_res.stdout.strip() or f"exit {doc_res.returncode}"
+                )
+                label = f" ({project_id})" if project_id else ""
+                return SmokeCheckResult(passed=False, detail=f"doctor failed{label}: {detail}")
 
         if self.extra_smoke_cmd:
             smoke_res = self._run_cmd(self.extra_smoke_cmd, engine_repo, 120.0)
@@ -1065,7 +1097,7 @@ class SelfHostUpgradeController:
 
         try:
             target_sha = validate_commit_sha(target_sha)
-        except ValueError as exc:
+        except (ValueError, GitHostError) as exc:
             return UpgradeResult(
                 outcome="aborted",
                 scope=scope,
@@ -1124,14 +1156,18 @@ class SelfHostUpgradeController:
         lkg_artifact_dir = self.artifacts_dir / lkg_commit
         new_serve_pid: int | None = None
         checked_out = False
+        web_build_attempted = False
+        prev_serve_stopped = False
 
         try:
             self._checkout_fast_forward(target_sha)
             checked_out = True
             if web_changed:
+                web_build_attempted = True
                 self._build_web_assets(self.engine_repo, lkg_artifact_dir)
 
             self._stop_serve(state.serve_release.pid)
+            prev_serve_stopped = True
             started = self._start_serve()
             new_serve_pid = started.pid
 
@@ -1169,17 +1205,24 @@ class SelfHostUpgradeController:
             if checked_out:
                 with suppress(Exception):
                     self._restore_git_commit(lkg_commit)
-            if web_changed:
+            if web_build_attempted:
                 with suppress(Exception):
                     self._restore_web_assets(self.engine_repo, lkg_artifact_dir)
 
-            lkg_started = self._start_serve()
-            lkg_probe = self._probe_health(self.serve_url)
+            if prev_serve_stopped:
+                lkg_started = self._start_serve()
+                lkg_probe = self._probe_health(self.serve_url)
+                restored_pid = lkg_started.pid
+                restored_epoch = lkg_probe.event_epoch or prev_epoch
+            else:
+                restored_pid = state.serve_release.pid
+                restored_epoch = prev_epoch
+
             state.serve_release = ServeReleaseState(
                 commit=lkg_commit,
                 lkg_commit=state.serve_release.lkg_commit or lkg_commit,
-                pid=lkg_started.pid,
-                event_epoch=lkg_probe.event_epoch or prev_epoch,
+                pid=restored_pid,
+                event_epoch=restored_epoch,
                 updated_at=utc_now_iso(),
             )
             self._quarantine_commit(state, target_sha, err_msg)
@@ -1254,13 +1297,55 @@ class SelfHostUpgradeController:
                 reason=reason,
             )
 
-        # 2. Stop owned serve & acquire writer fence across all locks.
+        # 2. Stop owned serve & acquire writer fence across all locks (with retry).
         self._stop_serve(state.serve_release.pid)
         fence = WriterFence(
             workspace_root=self.workspace_root,
             project_contexts=self.project_contexts,
             all_projects=self.all_projects,
         )
+        try:
+            self._acquire_fence_with_retry(fence)
+        except OrchestratorLockError as exc:
+            reason = redact_text(
+                f"Writer fence contended prior to staging/backup; aborting upgrade: {exc}"
+            )
+            lkg_daemon = self._start_daemon()
+            lkg_serve = self._start_serve()
+            lkg_daemon_info = self._inspect_daemon()
+            lkg_probe = self._probe_health(self.serve_url)
+            now_iso = utc_now_iso()
+            state.daemon_release = DaemonReleaseState(
+                commit=lkg_commit,
+                lkg_commit=state.daemon_release.lkg_commit or lkg_commit,
+                pid=lkg_daemon_info.get("pid") or lkg_daemon.pid,
+                daemon_nonce=lkg_daemon_info.get("daemon_nonce"),
+                updated_at=now_iso,
+            )
+            state.serve_release = ServeReleaseState(
+                commit=state.serve_release.commit or lkg_commit,
+                lkg_commit=state.serve_release.lkg_commit or lkg_commit,
+                pid=lkg_serve.pid,
+                event_epoch=lkg_probe.event_epoch or prev_serve_epoch,
+                updated_at=now_iso,
+            )
+            self._record_history(
+                state,
+                scope=RestartScope.FULL_RESTART,
+                from_commit=lkg_commit,
+                to_commit=target_sha,
+                outcome="aborted",
+                detail=reason,
+            )
+            save_self_evolve_state(self.state_path, state, state_dir=self.state_dir)
+            return UpgradeResult(
+                outcome="aborted",
+                scope=RestartScope.FULL_RESTART,
+                from_commit=lkg_commit,
+                target_commit=target_sha,
+                reason=reason,
+                quarantined=False,
+            )
 
         web_changed = any(f.startswith("web/") for f in drift.changed_files)
         pyproject_changed = any(f == "pyproject.toml" for f in drift.changed_files)
@@ -1271,8 +1356,6 @@ class SelfHostUpgradeController:
         candidate_serve_pid: int | None = None
 
         try:
-            fence.acquire()
-
             # 3. Backup all managed project DBs under writer fence.
             backups = self._backup_all_project_dbs(lkg_commit)
 
@@ -1437,3 +1520,6 @@ class SelfHostUpgradeController:
                 db_rewound=db_rewound,
                 backups=backups,
             )
+        finally:
+            if fence.active:
+                fence.release()

@@ -553,9 +553,10 @@ def compute_engine_drift(
             live_daemon_commit = raw_dc.strip()
 
     daemon_commit = live_daemon_commit or state_daemon_commit
+    daemon_commit_known = daemon_commit is not None
     serve_commit = state_serve_commit
 
-    if daemon_commit is None and serve_commit is None:
+    if daemon_commit is None:
         head_proc = runner(["rev-parse", "--verify", "HEAD^{commit}"], engine_repo, timeout_sec)
         if head_proc.returncode != 0:
             detail = redact_text(
@@ -564,8 +565,7 @@ def compute_engine_drift(
                 or f"exit {head_proc.returncode}"
             )
             raise BriefInputError(f"Cannot resolve HEAD in {engine_repo}: {detail}")
-        fallback_head = head_proc.stdout.strip() or None
-        daemon_commit = fallback_head
+        daemon_commit = head_proc.stdout.strip() or None
 
     daemon_behind = 0
     daemon_changed: list[str] = []
@@ -596,6 +596,9 @@ def compute_engine_drift(
     if daemon_scope == RestartScope.FULL_RESTART:
         overall_scope = RestartScope.FULL_RESTART
         effective_changed = daemon_changed
+    elif not daemon_commit_known and serve_scope == RestartScope.FULL_RESTART:
+        overall_scope = RestartScope.FULL_RESTART
+        effective_changed = serve_changed
     elif serve_commit is not None:
         if serve_scope != RestartScope.NONE:
             overall_scope = RestartScope.SERVE_ONLY

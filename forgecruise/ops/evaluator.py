@@ -204,17 +204,19 @@ def _normalize_schema_node(
     for key, value in node.items():
         if key in {"$defs", "title", "default"}:
             continue
+        if key == "properties" and isinstance(value, dict):
+            cleaned["properties"] = {
+                prop_name: _normalize_schema_node(prop_schema, defs, seen_refs=seen_refs)
+                for prop_name, prop_schema in value.items()
+            }
+            continue
         cleaned[key] = _normalize_schema_node(value, defs, seen_refs=seen_refs)
 
     if cleaned.get("type") == "object" or "properties" in cleaned:
         cleaned["type"] = "object"
         props = cleaned.get("properties")
         if isinstance(props, dict):
-            cleaned["properties"] = {
-                prop_name: _normalize_schema_node(prop_schema, defs, seen_refs=seen_refs)
-                for prop_name, prop_schema in props.items()
-            }
-            cleaned["required"] = list(cleaned["properties"].keys())
+            cleaned["required"] = list(props.keys())
         else:
             cleaned["properties"] = {}
             cleaned["required"] = []
@@ -377,6 +379,7 @@ class SubprocessHarnessEvaluator:
                         self.binary,
                         "exec",
                         "--json",
+                        "--skip-git-repo-check",
                         "--sandbox",
                         "read-only",
                         "--output-schema",
