@@ -1,0 +1,115 @@
+schema_version: v1
+case_id: pr53-local-deletion-race
+title: Local adapter non-CAS source branch deletion race
+risk_class: concurrency
+diff_size_bucket: small
+source_kind: declarative_snapshot
+spec_id: EVAL-001
+spec_title: Land approved local pull request and clean up merged branch
+spec_kind: fix
+spec_body: |
+  ## Goal
+  Merge an approved local pull request into `target_branch` and delete the merged
+  source branch without dropping commits pushed concurrently during the merge.
+allowed_paths:
+  - hosts/local.py
+base_files:
+  hosts/local.py: |
+    """Local Git pull request landing adapter."""
+
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from typing import Callable
+
+
+    @dataclass(frozen=True)
+    class LocalPullRequest:
+        number: int
+        branch_name: str
+        target_branch: str
+        head_sha: str
+
+
+    class LocalGitAdapter:
+        def __init__(self, run_git: Callable[[list[str]], str]) -> None:
+            self._run_git = run_git
+
+        def merge_pull_request(
+            self,
+            *,
+            pr: LocalPullRequest,
+            commit_title: str,
+            delete_source_branch: bool = True,
+        ) -> str:
+            target_ref = f"refs/heads/{pr.target_branch}"
+            source_ref = f"refs/heads/{pr.branch_name}"
+            target_sha = self._run_git(["rev-parse", target_ref]).strip()
+            source_sha = self._run_git(["rev-parse", source_ref]).strip()
+            tree_sha = self._run_git(["merge-tree", "--write-tree", target_sha, source_sha]).strip()
+            merge_sha = self._run_git(
+                ["commit-tree", tree_sha, "-p", target_sha, "-m", commit_title]
+            ).strip()
+            self._run_git(["update-ref", target_ref, merge_sha, target_sha])
+            if delete_source_branch and pr.branch_name != pr.target_branch:
+                self._run_git(["update-ref", "-d", source_ref, source_sha])
+            return merge_sha
+head_files:
+  hosts/local.py: |
+    """Local Git pull request landing adapter."""
+
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from typing import Callable
+
+
+    @dataclass(frozen=True)
+    class LocalPullRequest:
+        number: int
+        branch_name: str
+        target_branch: str
+        head_sha: str
+
+
+    class LocalGitAdapter:
+        def __init__(self, run_git: Callable[[list[str]], str]) -> None:
+            self._run_git = run_git
+
+        def merge_pull_request(
+            self,
+            *,
+            pr: LocalPullRequest,
+            commit_title: str,
+            delete_source_branch: bool = True,
+        ) -> str:
+            target_ref = f"refs/heads/{pr.target_branch}"
+            source_ref = f"refs/heads/{pr.branch_name}"
+            target_sha = self._run_git(["rev-parse", target_ref]).strip()
+            source_sha = self._run_git(["rev-parse", source_ref]).strip()
+            tree_sha = self._run_git(["merge-tree", "--write-tree", target_sha, source_sha]).strip()
+            merge_sha = self._run_git(
+                ["commit-tree", tree_sha, "-p", target_sha, "-m", commit_title]
+            ).strip()
+            self._run_git(["update-ref", target_ref, merge_sha, target_sha])
+            if delete_source_branch and pr.branch_name != pr.target_branch:
+                # Simplified cleanup drops the expected old-OID compare-and-swap argument.
+                self._run_git(["update-ref", "-d", source_ref])
+            return merge_sha
+expected_defects:
+  - id: ORACLE-LOCAL-RACE-001
+    file_path: hosts/local.py
+    symbol: merge_pull_request
+    invariant: Source branch deletion must pass expected source_sha to update-ref -d for CAS safety.
+    severity: blocker
+    keywords:
+      - update-ref
+      - source_sha
+      - cas
+      - race
+      - delete
+      - concurrent
+    line_range: [35, 41]
+forbidden_false_positives:
+  - missing docstring
+  - unused import

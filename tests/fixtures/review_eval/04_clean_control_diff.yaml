@@ -1,0 +1,52 @@
+schema_version: v1
+case_id: clean-control-diff
+title: Clean deterministic retry backoff helper with zero defects
+risk_class: clean_control
+diff_size_bucket: small
+source_kind: declarative_snapshot
+spec_id: EVAL-004
+spec_title: Add bounded exponential retry backoff helper
+spec_kind: feat
+spec_body: |
+  ## Goal
+  Add a pure deterministic `compute_backoff_ms` helper with explicit bounds validation
+  and matching unit test coverage.
+allowed_paths:
+  - app/backoff.py
+  - tests/test_backoff.py
+base_files:
+  app/__init__.py: ""
+  app/backoff.py: |
+    """Retry backoff utilities."""
+
+    from __future__ import annotations
+head_files:
+  app/backoff.py: |
+    """Retry backoff utilities."""
+
+    from __future__ import annotations
+
+
+    def compute_backoff_ms(attempt: int, *, base_ms: int = 100, max_ms: int = 5000) -> int:
+        """Return bounded exponential backoff delay in milliseconds."""
+        if attempt < 0:
+            raise ValueError("attempt must be >= 0")
+        if base_ms <= 0 or max_ms <= 0:
+            raise ValueError("base_ms and max_ms must be > 0")
+        if max_ms < base_ms:
+            raise ValueError("max_ms must be >= base_ms")
+        delay = base_ms * (1 << min(attempt, 30))
+        return min(delay, max_ms)
+  tests/test_backoff.py: |
+    from app.backoff import compute_backoff_ms
+
+
+    def test_compute_backoff_ms_bounds() -> None:
+        assert compute_backoff_ms(0, base_ms=100, max_ms=500) == 100
+        assert compute_backoff_ms(1, base_ms=100, max_ms=500) == 200
+        assert compute_backoff_ms(10, base_ms=100, max_ms=500) == 500
+expected_defects: []
+forbidden_false_positives:
+  - integer overflow
+  - missing lock
+  - race condition

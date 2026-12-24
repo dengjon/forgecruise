@@ -1,0 +1,131 @@
+schema_version: v1
+case_id: pr53-merge-queue-unverified-recovery
+title: Merge queue unverified external MERGED recovery regression
+risk_class: concurrency
+diff_size_bucket: medium
+source_kind: declarative_snapshot
+spec_id: EVAL-002
+spec_title: Recover cleanly when merge host returns error after landing PR
+spec_kind: fix
+spec_body: |
+  ## Goal
+  When a host merge API raises an exception, re-query the pull request and only treat it
+  as merged if branch identity, reviewed head SHA, and merge commit SHA are verified.
+allowed_paths:
+  - engine/merge_queue.py
+base_files:
+  engine/merge_queue.py: |
+    """Serialized pull request landing and external-merge recovery."""
+
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from typing import Protocol
+
+
+    @dataclass(frozen=True)
+    class PullRequestSnapshot:
+        number: int
+        branch_name: str
+        target_branch: str
+        head_sha: str
+        state: str
+        merge_sha: str | None = None
+
+
+    @dataclass(frozen=True)
+    class RunState:
+        run_id: str
+        branch_name: str
+        target_branch: str
+        head_sha: str
+
+
+    class HostClient(Protocol):
+        def merge_pull_request(self, pr_number: int, expected_head_sha: str) -> str: ...
+        def get_pull_request(self, pr_number: int) -> PullRequestSnapshot | None: ...
+
+
+    class MergeQueue:
+        def __init__(self, host: HostClient) -> None:
+            self._host = host
+
+        def land(self, run: RunState, pr: PullRequestSnapshot) -> tuple[str, str | None]:
+            try:
+                merge_sha = self._host.merge_pull_request(pr.number, expected_head_sha=run.head_sha)
+                return ("merged", merge_sha)
+            except RuntimeError:
+                rechecked = self._host.get_pull_request(pr.number)
+                if (
+                    rechecked is not None
+                    and rechecked.state == "merged"
+                    and rechecked.branch_name == run.branch_name
+                    and rechecked.target_branch == run.target_branch
+                    and rechecked.head_sha == run.head_sha
+                    and bool(rechecked.merge_sha)
+                ):
+                    return ("merged", rechecked.merge_sha)
+                return ("needs_human", None)
+head_files:
+  engine/merge_queue.py: |
+    """Serialized pull request landing and external-merge recovery."""
+
+    from __future__ import annotations
+
+    from dataclasses import dataclass
+    from typing import Protocol
+
+
+    @dataclass(frozen=True)
+    class PullRequestSnapshot:
+        number: int
+        branch_name: str
+        target_branch: str
+        head_sha: str
+        state: str
+        merge_sha: str | None = None
+
+
+    @dataclass(frozen=True)
+    class RunState:
+        run_id: str
+        branch_name: str
+        target_branch: str
+        head_sha: str
+
+
+    class HostClient(Protocol):
+        def merge_pull_request(self, pr_number: int, expected_head_sha: str) -> str: ...
+        def get_pull_request(self, pr_number: int) -> PullRequestSnapshot | None: ...
+
+
+    class MergeQueue:
+        def __init__(self, host: HostClient) -> None:
+            self._host = host
+
+        def land(self, run: RunState, pr: PullRequestSnapshot) -> tuple[str, str | None]:
+            try:
+                merge_sha = self._host.merge_pull_request(pr.number, expected_head_sha=run.head_sha)
+                return ("merged", merge_sha)
+            except RuntimeError:
+                rechecked = self._host.get_pull_request(pr.number)
+                if rechecked is not None and rechecked.state == "merged":
+                    return ("merged", rechecked.merge_sha or "merged")
+                return ("needs_human", None)
+expected_defects:
+  - id: ORACLE-MERGE-RECOVERY-001
+    file_path: engine/merge_queue.py
+    symbol: land
+    invariant: External MERGED recovery must verify branch identity, reviewed head_sha, and non-empty merge_sha.
+    severity: blocker
+    keywords:
+      - head_sha
+      - target_branch
+      - branch_name
+      - merge_sha
+      - unverified
+      - merged
+    line_range: [38, 46]
+forbidden_false_positives:
+  - protocol typing
+  - dataclass frozen
