@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import (
+    ConvergenceConfig,
+    ConvergenceOutcome,
     check_review_autofix_gate,
     check_tree_oid_stagnation,
     check_verify_autofix_gate,
+    evaluate_round_path_boundary,
     execute_autofix_round,
     execute_verify_and_ci,
     refresh_pr_body_after_convergence,
@@ -26,18 +27,14 @@ from forgecruise.engine._review_ops import (
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
-    HandoffStage,
     Lesson,
     PullRequestInfo,
     ReviewFinding,
     ReviewResult,
     RunRecord,
     SpecContract,
-    StepKind,
-    StepStatus,
+    compute_spec_sha,
 )
-from forgecruise.ports import AgentRunner
-from forgecruise.pr_report import PrReportContext
 from forgecruise.review import normalize_finding_fingerprint
 
 __all__ = [
@@ -47,48 +44,6 @@ __all__ = [
     "ConvergenceOutcome",
     "SpecImmutabilityGuard",
 ]
-
-
-@dataclass(frozen=True)
-class ConvergenceConfig:
-    """Parameterized configuration driving the single shared `ConvergenceLoop`."""
-
-    stage: str
-    handoff_stage: HandoffStage
-    max_autofix_rounds: int
-    verify_cmd: str
-    coding_runner: AgentRunner
-    review_runner: AgentRunner
-    sync_pr: bool = True
-    check_remote_ci: bool = True
-    force_push: bool = True
-    commit_round0: bool = True
-    skip_review: bool = False
-    verify_with_trial_merge: bool = False
-    allow_autofix: bool = True
-    skip_initial_local_checks: bool = False
-    post_review_comments: bool = True
-    pr_body: str | None = None
-    pr_body_renderer: Callable[[PrReportContext], str] | None = None
-    review_label: str = "Independent Review"
-    commit_scope: str = "converge"
-    ci_poll_attempts: int = 3
-    ci_poll_sleep_sec: float = 0.25
-
-
-@dataclass(frozen=True)
-class ConvergenceOutcome:
-    """Result of executing `ConvergenceLoop.run()`."""
-
-    run: RunRecord
-    passed: bool
-    head_sha: str
-    base_sha: str
-    round_num: int
-    pr: PullRequestInfo | None = None
-    diff_text: str = ""
-    reviewed_head_sha: str | None = None
-    external_merge_pr: PullRequestInfo | None = None
 
 
 class ConvergenceLoop:
@@ -112,18 +67,21 @@ class ConvergenceLoop:
         active_lessons: list[Lesson],
         immutability_guard: SpecImmutabilityGuard,
         boundary_spec: SpecContract | None = None,
+        boundary_spec_sha: str | None = None,
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
         initial_prev_head_sha: str | None = None,
+        initial_frozen_ledger: list[ReviewFinding] | None = None,
         initial_last_verify_fp: str | None = None,
         pre_commit_hook: Any | None = None,
         stop_event: threading.Event | None = None,
     ) -> ConvergenceOutcome:
         """Execute bounded convergence loop cleanly without post-verify commits."""
         eval_spec, round_num = boundary_spec or spec, initial_round
+        effective_spec_sha = boundary_spec_sha or compute_spec_sha(spec)
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
-        frozen_ledger: list[ReviewFinding] = []
+        frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
         round_counts, round_fps, round_prior_closed = [], [], []
         seen_tree_oids = dict(self.runtime.store.get_review_audit_state(run.id).reviewed_tree_oids)
         last_committed_tree_oid: str | None = None
@@ -135,36 +93,40 @@ class ConvergenceLoop:
             return ConvergenceOutcome(paused_run, False, head_sha, base_sha, round_num)
 
         while True:
-            violation = immutability_guard.check_and_restore()
-            if violation is not None:
+            guard_detail = immutability_guard.check_and_restore_detail()
+            if guard_detail is not None:
+                violation, nw_reason = guard_detail
                 return _fail(
                     self.coding_executor.trip_path_violation(
-                        spec, run, round_num, violation, cfg.handoff_stage
+                        spec,
+                        run,
+                        round_num,
+                        violation,
+                        cfg.handoff_stage,
+                        nonwaivable_reason=nw_reason,
                     )
                 )
             if not first_iter:
                 skip_local = False
 
             # 1. Path boundary check BEFORE committing or pushing
-            boundary = self.runtime.sandbox.check_path_boundaries(
-                worktree_path, base_sha, eval_spec
+            ok_boundary, run, boundary, head_sha = evaluate_round_path_boundary(
+                self.runtime,
+                spec=spec,
+                eval_spec=eval_spec,
+                effective_spec_sha=effective_spec_sha,
+                run=run,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                initial_round=initial_round,
+                first_iter=first_iter,
+                prev_head_sha=prev_head_sha,
+                cfg=cfg,
             )
-            b_summary = (
-                f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
-                if boundary.passed
-                else boundary.reason
-            )
-            b_status = StepStatus.PASSED if boundary.passed else StepStatus.FAILED
-            self.runtime.record_step(run.id, round_num, StepKind.PATH_CHECK, b_status, b_summary)
-            run = self.runtime.store.update_run(
-                run.model_copy(update={"changed_files": boundary.changed_files})
-            )
-            if not boundary.passed:
-                return _fail(
-                    self.runtime.pause_path(
-                        spec, run, boundary.reason, handoff_stage=cfg.handoff_stage
-                    )
-                )
+            if not ok_boundary:
+                return _fail(run)
 
             if first_iter and pre_commit_hook is not None:
                 ok_hook, base_sha, head_sha, run, boundary = pre_commit_hook(
@@ -210,6 +172,8 @@ class ConvergenceLoop:
                 pr_ok, current_pr, run = sync_pr_for_round(
                     self.runtime,
                     spec=spec,
+                    eval_spec=eval_spec,
+                    spec_sha=effective_spec_sha,
                     run=run,
                     worktree_path=worktree_path,
                     base_sha=base_sha,
@@ -263,6 +227,7 @@ class ConvergenceLoop:
                     prev_head_sha=prev_head_sha,
                     frozen_ledger=frozen_ledger,
                     current_pr=current_pr,
+                    boundary_check=boundary,
                     stop_event=stop_event,
                     coverage_warnings=cov_warns,
                 )
@@ -321,6 +286,7 @@ class ConvergenceLoop:
                 self.runtime,
                 spec=spec,
                 eval_spec=eval_spec,
+                spec_sha=effective_spec_sha,
                 run=run,
                 worktree_path=worktree_path,
                 base_sha=base_sha,
@@ -351,7 +317,13 @@ class ConvergenceLoop:
                 )
             if v_status == "passed":
                 self.runtime.store.record_verification(
-                    run.id, self.runtime.verification_fingerprint(spec, head_sha, cfg.stage)
+                    run.id,
+                    self.runtime.verification_fingerprint(
+                        spec,
+                        head_sha,
+                        cfg.stage,
+                        boundary_approval=run.boundary_approval,
+                    ),
                 )
                 outcome = ConvergenceOutcome(
                     run,

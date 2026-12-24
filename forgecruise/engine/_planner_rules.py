@@ -11,6 +11,7 @@ from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
 from forgecruise.models import (
+    ControlIntent,
     DispatchMode,
     HandoffEnvelope,
     HandoffState,
@@ -62,13 +63,23 @@ def has_branch_promotion_conflict(
 def find_path_overlap_conflict(
     runtime: EngineRuntime, candidate: SpecContract, running_specs: Sequence[SpecContract]
 ) -> str | None:
+    """Best-effort coarse-scope overlap check under `path_overlap_policy: defer`.
+
+    Includes `authorized_protected_paths` alongside `allowed_paths`. Under
+    `allowed_paths_mode: advisory`, this acts as best-effort coarse-scope partitioning while
+    `MergeQueue.land()` branch-locked `trial_merge_verify` catches and serializes any rare
+    cross-module overlap safely.
+    """
     if runtime.config.path_overlap_policy != PathOverlapPolicy.DEFER or candidate.is_promotion:
         return None
     for active in running_specs:
         if active.id == candidate.id or active.is_promotion:
             continue
         if active.target_branch == candidate.target_branch and paths_may_overlap(
-            candidate.allowed_paths, active.allowed_paths
+            candidate.allowed_paths,
+            active.allowed_paths,
+            authorized_protected_a=candidate.authorized_protected_paths,
+            authorized_protected_b=active.authorized_protected_paths,
         ):
             return active.id
     return None
@@ -162,6 +173,7 @@ def has_verified_open_pr_for_resume(
         or latest is None
         or latest.phase != RunPhase.ABORTED
         or latest.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or latest.boundary_approval is not None
         or latest.pr_number is None
         or not latest.head_sha
         or not runtime.sandbox.branch_exists(latest.branch_name)
@@ -444,6 +456,75 @@ def plan_awaiting_or_paused_phase1(
                         allow_resumable_needs_human=True,
                     )
     return spec.is_promotion, None
+
+
+def plan_boundary_resume(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    intent: ControlIntent,
+    latest: RunRecord | None,
+    envelope: HandoffEnvelope | None,
+    deps_merged: bool,
+    effective_role: WorkerRole,
+    action_name: str,
+    make_plan: Callable[..., Any],
+) -> Any | None:
+    """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
+    if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
+        return None
+    if (spec.spec_review and not spec.spec_approved) or not deps_merged:
+        return None
+    if (
+        latest is None
+        or latest.phase != RunPhase.NEEDS_HUMAN
+        or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or latest.boundary_check is None
+        or not latest.boundary_check.waivable
+        or bool(latest.boundary_check.nonwaivable_reasons)
+        or not latest.head_sha
+    ):
+        return None
+
+    payload = intent.payload
+    raw_rev = payload.get("pause_revision")
+    if (
+        payload.get("run_id") != latest.id
+        or payload.get("head_sha") != latest.head_sha
+        or isinstance(raw_rev, bool)
+        or not isinstance(raw_rev, int)
+        or raw_rev != latest.pause_revision
+    ):
+        return None
+
+    if runtime.handoff_enabled() and latest.executor_host != runtime.config.resolved_host_id():
+        return None
+    if effective_role == WorkerRole.DISPATCH and (
+        spec.is_promotion or latest.stage != RunStage.DISPATCH
+    ):
+        return None
+    if (
+        effective_role == WorkerRole.CONVERGE
+        and not spec.is_promotion
+        and latest.stage != RunStage.CONVERGE
+    ):
+        return None
+
+    return make_plan(
+        spec=spec,
+        action=action_name,
+        stage=latest.stage,
+        reason=(
+            f"Boundary approval queued (intent #{intent.id}) for "
+            f"{latest.id} at {latest.head_sha[:8]}."
+        ),
+        latest_run=latest,
+        handoff=envelope,
+        head_sha=latest.head_sha,
+        allow_resumable_needs_human=True,
+        intent_id=intent.id,
+        boundary_intent=intent,
+    )
 
 
 def format_pending_work_item(plan: Any) -> dict[str, Any]:

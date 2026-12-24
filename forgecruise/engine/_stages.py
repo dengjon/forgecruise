@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from forgecruise.engine._coding import CodingExecutor
+from forgecruise.config import WorkerRole
+from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._converge_stage import run_converge_stage
 from forgecruise.engine._convergence_ops import build_post_convergence_pr_context
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
-from forgecruise.engine._helpers import _excerpt
+from forgecruise.engine._helpers import _excerpt, _normalize_worker_role
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
 from forgecruise.engine._runtime import EngineRuntime
-from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
+from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop, ConvergenceOutcome
 from forgecruise.engine.merge_queue import MergeQueue
+from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
 from forgecruise.models import (
     HandoffStage,
     Lesson,
@@ -22,67 +26,114 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
+    compute_spec_sha,
     utc_now_iso,
 )
+from forgecruise.review import build_issue_ledger
 
-__all__ = ["run_converge_stage", "run_dispatch_stage", "run_full_stage"]
+if TYPE_CHECKING:
+    from forgecruise.engine.promotion import PromotionCoordinator
+    from forgecruise.engine.workflow import WorkflowEngine
+
+__all__ = [
+    "dispatch_claimed_spec",
+    "run_boundary_resumed_spec",
+    "run_converge_stage",
+    "run_dispatch_stage",
+    "run_full_stage",
+]
 
 
-def run_dispatch_stage(
-    runtime: EngineRuntime,
-    coding_executor: CodingExecutor,
-    convergence: ConvergenceLoop,
-    *,
+def dispatch_claimed_spec(
+    engine: WorkflowEngine,
     spec: SpecContract,
-    claimed_run: RunRecord | None = None,
+    run: RunRecord,
+    *,
     active_lessons: list[Lesson] | None = None,
     stop_event: threading.Event | None = None,
+    worker_role: WorkerRole | str | None = None,
+    plan: WorkPlan | None = None,
 ) -> RunRecord:
-    """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
-    run, lessons, wt, base_sha, guard = prepare_coding_execution(
-        runtime,
-        coding_executor,
-        spec=spec,
-        run_stage=RunStage.DISPATCH,
-        handoff_stage=HandoffStage.DISPATCH,
-        claimed_run=claimed_run,
+    """Route a claimed run to boundary-resume, promotion, dispatch, converge, or full."""
+    role = _normalize_worker_role(worker_role, engine.config.worker_role)
+    p = plan if plan is not None else engine.planner.consume_claimed_plan(run.id)
+    if p is not None and p.action == RESUME_AFTER_BOUNDARY_APPROVAL:
+        return run_boundary_resumed_spec(
+            engine.runtime,
+            engine.coding_executor,
+            engine.convergence,
+            engine.merge_queue,
+            engine.promotion,
+            spec=spec,
+            run=run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
+        )
+    if spec.is_promotion:
+        return engine.execute_promotion(spec, claimed_run=run, stop_event=stop_event)
+    if run.stage == RunStage.DISPATCH:
+        return engine.dispatch_spec(
+            spec, claimed_run=run, active_lessons=active_lessons, stop_event=stop_event
+        )
+    if run.stage == RunStage.CONVERGE:
+        return engine.converge_spec(
+            spec,
+            handoff=p.handoff if p else None,
+            pr=p.pr if p else None,
+            worker_role=role,
+            claimed_run=run,
+            active_lessons=active_lessons,
+            stop_event=stop_event,
+            resume_verified_head_sha=(
+                p.resume_verified_head_sha if p and p.stage == run.stage else None
+            ),
+        )
+    return engine.execute_spec(
+        spec,
+        worker_role=role,
+        claimed_run=run,
         active_lessons=active_lessons,
         stop_event=stop_event,
     )
-    if wt is None or base_sha is None or guard is None:
-        return run
 
-    d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
-    skip_review = bool(spec.is_promotion and not spec.integration_review)
-    conv_cfg = ConvergenceConfig(
-        stage="dispatch",
-        handoff_stage=HandoffStage.DISPATCH,
-        max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
-        verify_cmd=d_cmd,
-        coding_runner=runtime.runner,
-        review_runner=runtime.review_runner,
-        sync_pr=False,
-        check_remote_ci=False,
-        commit_round0=True,
-        skip_review=skip_review,
-        post_review_comments=False,
-        commit_scope="dispatch",
-    )
-    out = convergence.run(
-        spec=spec,
-        run=run,
-        worktree_path=wt,
-        base_sha=base_sha,
-        cfg=conv_cfg,
-        active_lessons=lessons,
-        immutability_guard=guard,
-        stop_event=stop_event,
-    )
-    if not out.passed:
-        return out.run
 
+def _finalize_dispatch_handoff(
+    runtime: EngineRuntime,
+    coding_executor: CodingExecutor,
+    *,
+    spec: SpecContract,
+    wt: Path,
+    out: ConvergenceOutcome,
+    d_cmd: str,
+) -> RunRecord:
+    """Recheck path boundaries with grant, open PR, verify mergeability, and publish handoff."""
     run = out.run
     head_sha = out.head_sha
+    spec_sha = compute_spec_sha(spec)
+    recheck = runtime.sandbox.check_path_boundaries(
+        wt,
+        out.base_sha,
+        spec,
+        grant=run.boundary_approval,
+        spec_sha=spec_sha,
+    )
+    if not recheck.passed:
+        runtime.record_step(
+            run.id,
+            out.round_num,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            recheck.reason,
+        )
+        return runtime.pause_path(
+            spec,
+            run,
+            recheck.reason,
+            handoff_stage=HandoffStage.DISPATCH,
+            boundary_check=recheck,
+            spec_sha=spec_sha,
+        )
+
     dispatch_pr_ctx = build_post_convergence_pr_context(
         runtime,
         spec=spec,
@@ -211,6 +262,69 @@ def run_dispatch_stage(
     return run
 
 
+def run_dispatch_stage(
+    runtime: EngineRuntime,
+    coding_executor: CodingExecutor,
+    convergence: ConvergenceLoop,
+    *,
+    spec: SpecContract,
+    claimed_run: RunRecord | None = None,
+    active_lessons: list[Lesson] | None = None,
+    stop_event: threading.Event | None = None,
+) -> RunRecord:
+    """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    run, lessons, wt, base_sha, guard = prepare_coding_execution(
+        runtime,
+        coding_executor,
+        spec=spec,
+        run_stage=RunStage.DISPATCH,
+        handoff_stage=HandoffStage.DISPATCH,
+        claimed_run=claimed_run,
+        active_lessons=active_lessons,
+        stop_event=stop_event,
+    )
+    if wt is None or base_sha is None or guard is None:
+        return run
+
+    d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+    skip_review = bool(spec.is_promotion and not spec.integration_review)
+    conv_cfg = ConvergenceConfig(
+        stage="dispatch",
+        handoff_stage=HandoffStage.DISPATCH,
+        max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
+        verify_cmd=d_cmd,
+        coding_runner=runtime.runner,
+        review_runner=runtime.review_runner,
+        sync_pr=False,
+        check_remote_ci=False,
+        commit_round0=True,
+        skip_review=skip_review,
+        post_review_comments=False,
+        commit_scope="dispatch",
+    )
+    out = convergence.run(
+        spec=spec,
+        run=run,
+        worktree_path=wt,
+        base_sha=base_sha,
+        cfg=conv_cfg,
+        active_lessons=lessons,
+        immutability_guard=guard,
+        stop_event=stop_event,
+    )
+    if not out.passed:
+        return out.run
+
+    return _finalize_dispatch_handoff(
+        runtime,
+        coding_executor,
+        spec=spec,
+        wt=wt,
+        out=out,
+        d_cmd=d_cmd,
+    )
+
+
 def run_full_stage(
     runtime: EngineRuntime,
     coding_executor: CodingExecutor,
@@ -328,6 +442,174 @@ def run_full_stage(
             initial_round=d_out.round_num,
             stop_event=stop_event,
         )
+    if not out.passed:
+        return out.run
+    if out.external_merge_pr is not None:
+        return merge_queue.record_external_merge(spec, out.run, out.external_merge_pr)
+
+    assert out.pr is not None
+    return land_or_gate_with_drift_autofix(
+        runtime,
+        convergence,
+        merge_queue,
+        spec=spec,
+        run=out.run,
+        pr=out.pr,
+        worktree_path=wt,
+        base_sha=out.base_sha,
+        round_num=out.round_num,
+        verify_cmd=c_cmd,
+        active_lessons=lessons,
+        immutability_guard=guard,
+        stop_event=stop_event,
+    )
+
+
+def _lookup_paused_prev_head_sha(runtime: EngineRuntime, run: RunRecord) -> str | None:
+    events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    for ev in reversed(events):
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if payload.get("pause_revision") == run.pause_revision:
+            raw_prev = payload.get("prev_head_sha")
+            if isinstance(raw_prev, str) and raw_prev.strip():
+                return raw_prev.strip()
+            break
+    if run.autofix_round > 0 and run.worktree_path:
+        proc = runtime.run_target_git(
+            ["rev-parse", "--verify", "HEAD~1"], cwd=Path(run.worktree_path), check=False
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return None
+
+
+def run_boundary_resumed_spec(
+    runtime: EngineRuntime,
+    coding_executor: CodingExecutor,
+    convergence: ConvergenceLoop,
+    merge_queue: MergeQueue,
+    promotion: PromotionCoordinator,
+    *,
+    spec: SpecContract,
+    run: RunRecord,
+    active_lessons: list[Lesson] | None = None,
+    stop_event: threading.Event | None = None,
+) -> RunRecord:
+    """Resume a Gate #2 boundary-approved run directly into `ConvergenceLoop` (no re-coding)."""
+    prev_head_sha = _lookup_paused_prev_head_sha(runtime, run)
+    if spec.is_promotion:
+        return promotion.resume_promotion_after_boundary_approval(
+            spec,
+            run,
+            initial_prev_head_sha=prev_head_sha,
+            stop_event=stop_event,
+        )
+
+    if not run.worktree_path or not run.base_sha:
+        h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+        return runtime.pause_cb(
+            spec,
+            run,
+            f"Cannot resume {spec.id} ({run.id}): missing retained worktree or base_sha.",
+            handoff_stage=h_stage,
+        )
+
+    wt = Path(run.worktree_path)
+    base_sha = run.base_sha
+    guard = SpecImmutabilityGuard(runtime.spec_store, spec)
+    lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
+    frozen_ledger = (
+        build_issue_ledger(runtime.store.list_findings(run.id, round_num=run.autofix_round - 1))
+        if run.autofix_round > 0
+        else []
+    )
+    existing_pr = (
+        runtime.safe_get_pull_request(
+            branch_name=run.branch_name,
+            pr_number=run.pr_number,
+            spec_id=spec.id,
+            run_id=run.id,
+        )
+        if run.pr_number is not None
+        else None
+    )
+
+    if run.stage == RunStage.DISPATCH:
+        d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
+        conv_cfg = ConvergenceConfig(
+            stage="dispatch",
+            handoff_stage=HandoffStage.DISPATCH,
+            max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
+            verify_cmd=d_cmd,
+            coding_runner=runtime.runner,
+            review_runner=runtime.review_runner,
+            sync_pr=False,
+            check_remote_ci=False,
+            commit_round0=False,
+            skip_review=False,
+            post_review_comments=False,
+            commit_scope="dispatch",
+        )
+        out = convergence.run(
+            spec=spec,
+            run=run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            cfg=conv_cfg,
+            active_lessons=lessons,
+            immutability_guard=guard,
+            initial_pr=existing_pr,
+            initial_round=run.autofix_round,
+            initial_prev_head_sha=prev_head_sha,
+            initial_frozen_ledger=frozen_ledger,
+            stop_event=stop_event,
+        )
+        if not out.passed:
+            return out.run
+        return _finalize_dispatch_handoff(
+            runtime,
+            coding_executor,
+            spec=spec,
+            wt=wt,
+            out=out,
+            d_cmd=d_cmd,
+        )
+
+    # RunStage.FULL or RunStage.CONVERGE
+    c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
+    coding_runner = runtime.converge_runner if run.stage == RunStage.CONVERGE else runtime.runner
+    review_runner = (
+        runtime.converge_review_runner if run.stage == RunStage.CONVERGE else runtime.review_runner
+    )
+    commit_scope = "converge" if run.stage == RunStage.CONVERGE else "full"
+    conv_cfg = ConvergenceConfig(
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        max_autofix_rounds=runtime.config.max_autofix_rounds,
+        verify_cmd=c_cmd,
+        coding_runner=coding_runner,
+        review_runner=review_runner,
+        sync_pr=True,
+        check_remote_ci=True,
+        commit_round0=False,
+        skip_review=False,
+        post_review_comments=True,
+        commit_scope=commit_scope,
+    )
+    out = convergence.run(
+        spec=spec,
+        run=run,
+        worktree_path=wt,
+        base_sha=base_sha,
+        cfg=conv_cfg,
+        active_lessons=lessons,
+        immutability_guard=guard,
+        initial_pr=existing_pr,
+        initial_round=run.autofix_round,
+        initial_prev_head_sha=prev_head_sha,
+        initial_frozen_ledger=frozen_ledger,
+        stop_event=stop_event,
+    )
     if not out.passed:
         return out.run
     if out.external_merge_pr is not None:
