@@ -20,6 +20,7 @@ from forgecruise.config import ProjectConfig, RunnerKind
 from forgecruise.models import (
     FindingDisposition,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -619,7 +620,7 @@ def detect_promotion_pr(
                     source=PromotionMatchSource.TRUSTED_SPEC,
                     matched_spec_id=active_matches[0].id,
                 )
-            if archived_matches:
+            if archived_matches and not explicit_promotion:
                 archived_ids = ", ".join(sorted(item.id for item in archived_matches))
                 return PromotionMatchResult(
                     is_promotion=False,
@@ -973,6 +974,23 @@ def execute_council_seats(
                     review_result=None,
                     error="Reviewer returned None ReviewResult",
                 )
+            if result.completion_status != ReviewCompletionStatus.COMPLETE:
+                reason = (
+                    (result.incomplete_reason or "").strip()
+                    or result.summary.strip()
+                    or f"Reviewer returned non-complete status ({result.completion_status.value})"
+                )
+                return CouncilSeatResult(
+                    seat_index=seat_index,
+                    charter=charter,
+                    runner_name=member.runner_kind,
+                    requested_model=member.model,
+                    requested_effort=member.effort,
+                    status="error",
+                    duration_ms=elapsed_ms,
+                    review_result=None,
+                    error=redact_text(reason),
+                )
             return CouncilSeatResult(
                 seat_index=seat_index,
                 charter=charter,
@@ -1041,7 +1059,11 @@ def execute_council_seats(
     expected_indices = list(range(1, plan.seats + 1))
     actual_indices = [item.seat_index for item in seat_results]
     valid_seats = [
-        item for item in seat_results if item.status == "ok" and item.review_result is not None
+        item
+        for item in seat_results
+        if item.status == "ok"
+        and item.review_result is not None
+        and item.review_result.completion_status == ReviewCompletionStatus.COMPLETE
     ]
     complete = (
         len(seat_results) == plan.seats
@@ -1086,7 +1108,9 @@ def execute_council_seats(
             f"seat {s.seat_index} ({s.charter.seat_id}/{s.runner_name}): "
             f"{redact_text(s.error or 'missing result')}"
             for s in seat_results
-            if s.status != "ok" or s.review_result is None
+            if s.status != "ok"
+            or s.review_result is None
+            or s.review_result.completion_status != ReviewCompletionStatus.COMPLETE
         ]
         if len(seat_results) != plan.seats or actual_indices != expected_indices:
             failed_parts.append(f"expected seats {expected_indices}, received {actual_indices}")
@@ -1095,7 +1119,12 @@ def execute_council_seats(
             + "; ".join(failed_parts)
         )
         merged = merged.model_copy(
-            update={"summary": error_summary, "duration_ms": total_duration_ms}
+            update={
+                "summary": error_summary,
+                "duration_ms": total_duration_ms,
+                "completion_status": ReviewCompletionStatus.INCOMPLETE,
+                "incomplete_reason": error_summary,
+            }
         )
 
     verdict = compute_engine_council_verdict(complete=complete, findings=merged.findings)

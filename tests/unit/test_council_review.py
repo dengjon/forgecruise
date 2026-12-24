@@ -25,9 +25,16 @@ from forgecruise.config import (
 )
 from forgecruise.council import (
     SEAT_CATALOG,
+    CouncilExecutionPlan,
     CouncilTriggerReason,
     CouncilVerdict,
+    PromotionMatchSource,
+    ResolvedCouncilMember,
+    build_engine_seat_spec,
+    detect_promotion_pr,
+    execute_council_seats,
     resolve_council_execution_plan,
+    resolve_pr_council_trigger,
     resolve_spec_council_trigger,
 )
 from forgecruise.engine import WorkflowEngine
@@ -51,6 +58,7 @@ from forgecruise.models import (
     PullRequestInfo,
     PullRequestState,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -1884,3 +1892,191 @@ def test_seat_catalog_canonical_five_charters() -> None:
         "api_compatibility",
         "maintainability_scope",
     ]
+
+
+@pytest.mark.parametrize(
+    ("bad_status", "incomplete_reason", "summary", "expected_snippet"),
+    [
+        (
+            ReviewCompletionStatus.INCOMPLETE,
+            "Tier-1 diff truncated with leaked ghp_aaaaaaaaaaaaaaaaaaaaaaaa",
+            "ignored summary",
+            "Tier-1 diff truncated",
+        ),
+        (
+            ReviewCompletionStatus.FAILED,
+            None,
+            "Reviewer crashed internally with ghp_bbbbbbbbbbbbbbbbbbbbbbbb",
+            "Reviewer crashed internally",
+        ),
+    ],
+)
+def test_non_complete_seat_review_result_fails_closed_in_unit_and_engine(
+    tmp_path: Path,
+    bad_status: ReviewCompletionStatus,
+    incomplete_reason: str | None,
+    summary: str,
+    expected_snippet: str,
+) -> None:
+    repo = _init_repo(tmp_path)
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=2,
+        members=(ResolvedCouncilMember(runner_kind="mock", source="primary"),),
+    )
+
+    def _on_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if "security_invariants" in req.run_id:
+            return ReviewResult(
+                summary=summary,
+                findings=[],
+                completion_status=bad_status,
+                incomplete_reason=incomplete_reason,
+                duration_ms=15,
+            )
+        return ReviewResult(summary="seat ok", findings=[], duration_ms=10)
+
+    rec = _RecordingReviewRunner(on_review=_on_review)
+    spec = SpecContract(
+        id="FEAT-180",
+        title="Non-complete seat check",
+        kind=SpecKind.FEAT,
+        target_branch="main",
+        body_markdown="## Goal\nCheck fail-closed completion status.\n",
+    )
+    exec_res = execute_council_seats(
+        plan=plan,
+        run_id="run-non-complete",
+        round_num=0,
+        worktree_path=repo,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="diff",
+        changed_files=["app/x.py"],
+        timeout_sec=60,
+        build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
+            spec,
+            charter,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=member.model,
+            member_effort=member.effort,
+        ),
+        runner_for_member_fn=lambda _idx, _member: rec,
+    )
+    assert exec_res.complete is False
+    assert exec_res.verdict == CouncilVerdict.INCOMPLETE
+    assert exec_res.merged_result.completion_status == ReviewCompletionStatus.INCOMPLETE
+    assert exec_res.merged_result.incomplete_reason == exec_res.error_summary
+    assert exec_res.merged_result.passed is False
+    assert expected_snippet in exec_res.error_summary
+    assert "ghp_" not in exec_res.error_summary
+    failed_seat = next(
+        s for s in exec_res.seat_results if s.charter.seat_id == "security_invariants"
+    )
+    assert failed_seat.status == "error"
+    assert failed_seat.review_result is None
+    assert failed_seat.error is not None and expected_snippet in failed_seat.error
+    assert "ghp_" not in failed_seat.error
+
+    # Full Blocking Council engine run must fail closed and trip circuit breaker (no autofix)
+    rec_eng = _RecordingReviewRunner(on_review=_on_review)
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    engine, spec_store, store, _sandbox, _host = _make_engine(
+        repo, config=cfg, runner=rec_eng, review_runner=rec_eng
+    )
+    spec_eng = _ready_spec(
+        spec_store,
+        spec_id=f"FEAT-18{'1' if bad_status == ReviewCompletionStatus.INCOMPLETE else '2'}",
+        slug=f"non-complete-{bad_status.value}",
+        target_branch="main",
+    )
+    run = engine.execute_spec(spec_eng)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert len(rec_eng.coding_calls) == 1
+    assert "ghp_" not in (run.status_reason or "")
+    council_evs = [
+        ev for ev in _run_events(store, run.id) if ev.event_type == "review.council_completed"
+    ]
+    assert len(council_evs) == 1
+    assert council_evs[0].payload["verdict"] == CouncilVerdict.INCOMPLETE.value
+    assert council_evs[0].payload["succeeded_seats"] == 1
+    assert council_evs[0].payload["failed_seats"] == 1
+
+
+def test_archived_promotion_spec_allows_explicit_cli_flag_on_recurring_branch_pair(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemSpecStore(tmp_path / "specs", repo_root=tmp_path)
+    for target, sid in (("test/basic_func_v0.0.1", "PROMOTE-001"), ("main", "PROMOTE-002")):
+        saved = store.save_spec(
+            SpecContract(
+                id=sid,
+                slug=f"{sid.lower()}-wave",
+                title=f"Promote wave ({sid})",
+                kind=SpecKind.FEAT,
+                status=SpecStatus.READY,
+                promote_from="dev",
+                target_branch=target,
+                wait_for_branch_specs=False,
+                spec_review=False,
+                body_markdown="## Goal\nPromote dev wave.\n",
+            )
+        )
+        store.archive_spec(saved.id)
+
+    cfg = ProjectConfig(protected_branches=["main"])
+
+    # Without --promotion, archived history still fails closed on non-protected branch
+    no_flag = detect_promotion_pr(
+        title="Second dev wave",
+        body="## Summary (ELI5)\nRoutine wave.\n",
+        head_ref_name="dev",
+        base_ref_name="test/basic_func_v0.0.1",
+        spec_store=store,
+        explicit_promotion=False,
+    )
+    assert no_flag.is_promotion is False
+    assert no_flag.conflict_error is not None and "archived" in no_flag.conflict_error.lower()
+
+    # With --promotion and no title PROMOTE-* ID, non-protected branch resolves EXPLICIT_CLI cleanly
+    with_flag = resolve_pr_council_trigger(
+        cfg,
+        title="Second dev wave",
+        body="## Summary (ELI5)\nRoutine wave.\n",
+        head_ref_name="dev",
+        base_ref_name="test/basic_func_v0.0.1",
+        spec_store=store,
+        explicit_promotion=True,
+    )
+    assert with_flag.error is None
+    assert with_flag.trigger == CouncilTriggerReason.PROMOTION
+    assert with_flag.promotion.is_promotion is True
+    assert with_flag.promotion.source == PromotionMatchSource.EXPLICIT_CLI
+    assert with_flag.promotion.matched_spec_id is None
+
+    # Protected target branch with archived wave + --promotion resolves PROTECTED_PROMOTION
+    with_flag_prot = resolve_pr_council_trigger(
+        cfg,
+        title="Second dev wave to main",
+        body="## Summary (ELI5)\nRoutine wave.\n",
+        head_ref_name="dev",
+        base_ref_name="main",
+        spec_store=store,
+        explicit_promotion=True,
+    )
+    assert with_flag_prot.error is None
+    assert with_flag_prot.trigger == CouncilTriggerReason.PROTECTED_PROMOTION
+    assert with_flag_prot.promotion.is_promotion is True
+    assert with_flag_prot.promotion.source == PromotionMatchSource.EXPLICIT_CLI
+    assert with_flag_prot.promotion.matched_spec_id is None

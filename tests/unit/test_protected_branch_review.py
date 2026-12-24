@@ -22,6 +22,7 @@ from forgecruise.config import (
 from forgecruise.models import (
     FindingSeverity,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewRequest,
     ReviewResult,
@@ -1569,3 +1570,97 @@ def test_load_trusted_workspace_reports_corrupt_local_yaml_honestly(tmp_path: Pa
         pbr.load_trusted_workspace(tmp_path)
     assert exc_info.value.exit_code == pbr.EXIT_USAGE_OR_GATE
     assert "Corrupt ForgeCruise configuration" in str(exc_info.value)
+
+
+def test_explicit_promotion_flag_succeeds_after_archived_wave_on_recurring_branch_pair(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemSpecStore(tmp_path / "arch_cli" / "specs", repo_root=tmp_path / "arch_cli")
+    archived = store.save_spec(
+        SpecContract(
+            id="PROMOTE-001",
+            slug="promote-001-wave1",
+            title="Promote wave1",
+            kind=SpecKind.FEAT,
+            status=SpecStatus.READY,
+            promote_from="dev",
+            target_branch="test/basic_func_v0.0.1",
+            wait_for_branch_specs=False,
+            spec_review=False,
+            body_markdown="## Goal\nPromote wave1.\n",
+        )
+    )
+    store.archive_spec(archived.id)
+
+    router = FakeSubprocessRouter(
+        repo_root=tmp_path,
+        pr_payload=_make_pr_payload(
+            number=97,
+            title="Promote wave2 without spec id",
+            body=VALID_PR_BODY,
+            head_ref="dev",
+            base_ref="test/basic_func_v0.0.1",
+        ),
+    )
+    code, report = pbr.run_protected_branch_review(
+        pr_number=97,
+        seats=2,
+        dry_run=True,
+        promotion=True,
+        cwd=tmp_path,
+        project_config=ProjectConfig(),
+        spec_store=store,
+        run_fn=router,
+        which_fn=_fake_which({"git", "gh", "codex"}),
+        runner_factory=_clean_runner_factory(),
+    )
+    assert code == 0
+    assert "`promotion`" in report
+    assert "`explicit_cli`" in report
+    assert "(Spec `" not in report
+
+
+@pytest.mark.parametrize(
+    "bad_status",
+    [ReviewCompletionStatus.INCOMPLETE, ReviewCompletionStatus.FAILED],
+)
+def test_non_complete_seat_status_yields_incomplete_verdict(
+    tmp_path: Path, bad_status: ReviewCompletionStatus
+) -> None:
+    class _PartialStatusRunner:
+        def __init__(self, fail_incomplete: bool) -> None:
+            self._fail_incomplete = fail_incomplete
+
+        def run_review(self, request: ReviewRequest) -> ReviewResult:
+            if self._fail_incomplete:
+                return ReviewResult(
+                    summary="partial seat output",
+                    findings=[],
+                    completion_status=bad_status,
+                    incomplete_reason="seat truncated before finishing",
+                    duration_ms=10,
+                )
+            return ReviewResult(summary="clean", findings=[], duration_ms=10)
+
+    call_idx = 0
+
+    def _factory(_runner_name: str, _bin: str, _timeout: int) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        return _PartialStatusRunner(fail_incomplete=(call_idx == 2))
+
+    router = FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=98))
+    code, report = pbr.run_protected_branch_review(
+        pr_number=98,
+        seats=2,
+        dry_run=True,
+        cwd=tmp_path,
+        project_config=ProjectConfig(),
+        run_fn=router,
+        which_fn=_fake_which({"git", "gh", "codex"}),
+        runner_factory=_factory,
+    )
+    assert code == 0
+    assert "`INCOMPLETE`" in report
+    assert "1/2 succeeded" in report
+    assert "seat truncated before finishing" in report
