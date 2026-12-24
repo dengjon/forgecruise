@@ -22,6 +22,7 @@ from forgecruise.hosts._common import (
     DEFAULT_HTTP_TIMEOUT_SEC,
     SubprocessFn,
     bound_ci_log,
+    check_refresh_target,
     default_http_request,
     ensure_remote_branch,
     execute_http_with_retry,
@@ -737,13 +738,14 @@ class GitLabAdapter:
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Push `branch_name` (honoring `force_push`) and create or update the GitLab MR."""
         push_remote_branch(
             branch_name=branch_name,
             head_sha=head_sha,
             force_push=force_push,
-            push_branch=self.push_branch,
+            push_branch=self.push_branch and refresh_number is None,
             repo_locks=self.repo_locks,
             run_git=self._exec_git,
         )
@@ -751,6 +753,8 @@ class GitLabAdapter:
         title = f"{spec.id}: {spec.title}"
         remove_source_branch = not spec.is_promotion
         existing = self.get_pull_request(branch_name=branch_name)
+        if refresh_number is not None:
+            check_refresh_target(existing, refresh_number, branch_name, target_branch, head_sha)
         if existing is not None and existing.state == PullRequestState.OPEN:
             updated = self._api_json(
                 "PUT",

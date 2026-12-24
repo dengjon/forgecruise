@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from forgecruise.config import ProjectConfig, RunnerKind, WorkerRole
+from forgecruise.config import ProjectConfig, PrReportConfig, RunnerKind, WorkerRole
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
@@ -30,6 +30,7 @@ from forgecruise.models import (
     compute_spec_sha,
 )
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox, WorktreeObserver
+from forgecruise.pr_report import PrReportContext, render_structured_pr_body
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
@@ -141,12 +142,14 @@ def _matches_owner(spec: SpecContract, owner_filter: str | None) -> bool:
     return spec.owner.strip().lower() == owner_filter.strip().lower()
 
 
-def render_pr_body(spec: SpecContract) -> str:
+def render_pr_body(
+    spec: SpecContract,
+    *,
+    ctx: PrReportContext | None = None,
+    config: PrReportConfig | None = None,
+) -> str:
     """Render clean Pull Request markdown body (`fc/state` carries cross-host state)."""
-    return (
-        f"Autonomous Pull Request for **{spec.id}** (`{spec.kind.value}`).\n\n"
-        f"Target branch: `{spec.target_branch}`\n"
-    )
+    return render_structured_pr_body(spec, ctx=ctx, config=config)
 
 
 def resolve_coding_model_effort(

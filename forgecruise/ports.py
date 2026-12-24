@@ -171,8 +171,9 @@ class GitHostAdapter(Protocol):
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
-        """Open a Pull Request for `branch_name` or update the existing open PR."""
+        """Open or update a PR. With `refresh_number`, only edit the matching PR without pushing."""
 
     def get_pull_request(
         self, *, branch_name: str, pr_number: int | None = None

@@ -226,6 +226,7 @@ host: local           # local | github
 | `owner_filter` | `null` | Default owner handle filter (env: `FORGECRUISE_OWNER`). |
 | `host_id` | `null` | Explicit machine identifier recorded in `fc/state` envelopes and runs (env: `FORGECRUISE_HOST_ID`). |
 | `review_policy` | `ReviewPolicyConfig()` | Two-layer Convergent Review settings (frozen-delta scoping, sharding, and independent Skeptic Verifier; layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
+| `pr_report` | `PrReportConfig()` | Structured autonomous PR report rendering, diff summary limits, post-convergence body refresh, and optional coding-notes enrichment (layered across `workspace.yaml` -> project `config.yaml` -> `local.yaml`). |
 
 ### Convergent Review Policy (`review_policy`)
 
@@ -262,6 +263,29 @@ review_policy:
 | `skeptic_verifier_mode` | `"auto"` | Controls adversarial false-positive filtering (`auto` skips `MockRunner`, or `off`, `blocking_only`, `all`). |
 | `skeptic_verifier_runner` / `skeptic_verifier_model` / `skeptic_verifier_effort` | `null` | Optional dedicated headless runner and unified `(model, effort)` overrides for independent Skeptic Verification. |
 
+### Structured PR Report Configuration (`pr_report`)
+
+Configure `pr_report` in `.forgecruise/workspace.yaml`, `projects/<id>/config.yaml`, single-repo `.forgecruise/config.yaml`, or `.forgecruise/local.yaml`:
+
+```yaml
+pr_report:
+  format: structured               # structured | minimal
+  include_diff_summary: true       # embed control-plane per-file (+added/-removed) diff summary
+  max_changed_files_listed: 30     # 5..200 files listed before truncation notice
+  max_body_bytes: 49152            # 4096..61440 UTF-8 byte ceiling preserving required headings
+  refresh_after_convergence: true  # update PR body with final passed Review/Verify evidence (no push)
+  enable_coding_notes: true        # parse optional stdout ```forgecruise-pr-notes JSON for prose only
+```
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `format` | `"structured"` | `structured` (8-section report passing `.github/workflows/pr-description.yml`) or `minimal` (legacy concise PR body). |
+| `include_diff_summary` | `true` | Include deterministic control-plane changed-file statistics in `## What Changed`. |
+| `max_changed_files_listed` | `30` | Maximum individual files listed before summarizing remaining files (`5`–`200`). |
+| `max_body_bytes` | `49152` | Maximum UTF-8 byte size for rendered PR bodies (`4096`–`61440`) while keeping all required sections valid. |
+| `refresh_after_convergence` | `true` | Refresh the open PR description right after Review + Verify pass using `force_push=False` (never pauses a passed run on transient refresh failure). |
+| `enable_coding_notes` | `true` | Allow optional stdout `forgecruise-pr-notes` JSON blocks to enrich narrative prose (strictly scrubbed and never passed to Independent Review). |
+
 ---
 
 ## CLI Command Reference
@@ -269,7 +293,7 @@ review_policy:
 ### Workspace Setup, Multi-Repo Onboarding & Health
 
 ```bash
-forgecruise init [--path .] [--name my-service] [--default-branch main] [--json]
+forgecruise init [--path .] [--name my-service] [--default-branch main] [--pr-template] [--json]
 forgecruise workspace init [--path .] [--projects-dir projects] \
   [--runner mock|codex|antigravity] [--host local|github] [--docs/--no-docs] \
   [--app-id <id> --installation-id <id>] [--bot-name "forgecruise-bot[bot]"] \

@@ -144,6 +144,30 @@ def test_github_cli_adapter_create_edit_checks_approve_and_merge(tmp_path: Path)
     assert updated.checks_status == CheckStatus.FAILED
     assert any(cmd[:3] == [adapter.gh_bin, "pr", "edit"] for cmd in recorded_cmds)
 
+    # A refresh must never push, create, or publish evidence for a different head.
+    recorded_cmds.clear()
+
+    def refresh(sha: str) -> None:
+        adapter.ensure_pull_request(
+            spec=spec,
+            branch_name=pr.branch_name,
+            target_branch="main",
+            head_sha=sha,
+            body="Final evidence",
+            force_push=False,
+            refresh_number=pr.number,
+        )
+
+    refresh(pr.head_sha)
+    with pytest.raises(GitHostError):
+        refresh("different")
+    pr_exists = False
+    with pytest.raises(GitHostError):
+        refresh(pr.head_sha)
+    pr_exists = True
+    assert all(cmd[0] != adapter.git_bin and "create" not in cmd for cmd in recorded_cmds)
+    assert sum(cmd[1:3] == ["pr", "edit"] for cmd in recorded_cmds) == 1
+
     # Comment, approve, and squash-merge
     adapter.post_comment(pr_number=42, body="Independent review clean")
     approved_pr = adapter.approve_pull_request(pr_number=42)

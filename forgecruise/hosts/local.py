@@ -12,7 +12,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from forgecruise.hosts._common import DEFAULT_GIT_TIMEOUT_SEC, GitHostError, check_branch_arg
+from forgecruise.hosts._common import (
+    DEFAULT_GIT_TIMEOUT_SEC,
+    GitHostError,
+    check_branch_arg,
+    check_refresh_target,
+)
 from forgecruise.models import (
     CheckStatus,
     MergeStrategy,
@@ -186,6 +191,7 @@ class LocalPrStore:
         title: str,
         body: str,
         head_sha: str,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Create or update an offline simulated Pull Request record under `BEGIN IMMEDIATE`."""
         now = utc_now_iso()
@@ -194,6 +200,14 @@ class LocalPrStore:
                 "SELECT * FROM local_prs WHERE branch_name = ?",
                 (branch_name,),
             ).fetchone()
+            if refresh_number is not None:
+                check_refresh_target(
+                    self._row_to_pr(existing) if existing is not None else None,
+                    refresh_number,
+                    branch_name,
+                    target_branch,
+                    head_sha,
+                )
             if existing is None:
                 self._conn.execute(
                     """
@@ -647,6 +661,7 @@ class LocalGitAdapter:
         head_sha: str,
         body: str,
         force_push: bool = True,
+        refresh_number: int | None = None,
     ) -> PullRequestInfo:
         """Create or update a local Pull Request record and verify Git mergeability."""
         _ = force_push
@@ -658,6 +673,7 @@ class LocalGitAdapter:
             title=title,
             body=body,
             head_sha=head_sha,
+            refresh_number=refresh_number,
         )
         mergeable = self._is_mergeable(target_branch, branch_name)
         return pr.model_copy(update={"mergeable": mergeable})

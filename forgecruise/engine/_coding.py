@@ -22,6 +22,7 @@ from forgecruise.models import (
     StepStatus,
 )
 from forgecruise.ports import AgentRunner
+from forgecruise.pr_report import CodingPrNotes, parse_coding_pr_notes
 from forgecruise.review import split_unified_diff_by_file
 from forgecruise.runners._protocol import RunnerTimeoutError
 from forgecruise.specs import FilesystemSpecStore
@@ -62,6 +63,23 @@ class CodingExecutor:
 
     def __init__(self, runtime: EngineRuntime) -> None:
         self.runtime = runtime
+        self._notes_lock = threading.Lock()
+        self._coding_notes_by_run: dict[str, CodingPrNotes] = {}
+
+    def get_coding_notes(self, run_id: str) -> CodingPrNotes | None:
+        """Return latest in-memory `CodingPrNotes` captured for `run_id`, if enabled."""
+        if not self.runtime.config.pr_report.enable_coding_notes:
+            return None
+        with self._notes_lock:
+            return self._coding_notes_by_run.get(run_id)
+
+    def _capture_coding_notes(self, run_id: str, raw_output: str) -> None:
+        if not self.runtime.config.pr_report.enable_coding_notes:
+            return
+        parsed = parse_coding_pr_notes(raw_output)
+        if parsed is not None:
+            with self._notes_lock:
+                self._coding_notes_by_run[run_id] = parsed
 
     @staticmethod
     def build_continuation_context(
@@ -344,6 +362,7 @@ class CodingExecutor:
                 ), False
 
             assert coding_res is not None
+            self._capture_coding_notes(run.id, coding_res.output_log)
             self.runtime.finish_step(
                 attempt_step,
                 StepStatus.PASSED,
