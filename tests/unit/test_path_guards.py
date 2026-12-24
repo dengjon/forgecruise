@@ -37,6 +37,7 @@ from forgecruise.repos import SETUP_OK_MARKER, RepoManager
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
+    SAFE_ENV_WHITELIST,
     GitRepoLocks,
     GitWorktreeSandbox,
     WorkspaceError,
@@ -1168,3 +1169,210 @@ def test_repo_manager_hardening_redaction_env_creds_lock_and_setup_marker(
     assert setup_pid_file.is_file()
     spid = int(setup_pid_file.read_text(encoding="utf-8").strip())
     _assert_pid_terminated(spid)
+
+
+def test_build_sanitized_env_verify_allowlist_strict_validation_and_isolation(
+    tmp_path: Path,
+) -> None:
+    """Strict 8-key verify allowlist forwarding with isolated HOME and fail-closed guards."""
+    cache_dir = str(tmp_path / "npm-cache")
+    isolated_home = tmp_path / "isolated-home"
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp/host-user",
+        "XDG_CONFIG_HOME": "/tmp/host-user/.config",
+        "HTTP_PROXY": "http://127.0.0.1:10808",
+        "HTTPS_PROXY": "https://proxy.corp.local:3128",
+        "NO_PROXY": "localhost,127.0.0.1,.corp.local",
+        "http_proxy": "http://127.0.0.1:10808",
+        "https_proxy": "https://proxy.corp.local:3128",
+        "no_proxy": "localhost,127.0.0.1,.corp.local",
+        "npm_config_cache": cache_dir,
+        "npm_config_prefer_offline": "true",
+        "GH_TOKEN": "ghp_secret_must_stay_stripped",
+        "NPM_TOKEN": "npm_secret_must_stay_stripped",
+        "NODE_OPTIONS": "--require=/tmp/evil.js",
+        "LD_PRELOAD": "/tmp/evil.so",
+    }
+
+    # Non-verify default SAFE_ENV_WHITELIST remains unchanged (no proxy/cache vars)
+    default_clean = build_sanitized_env(base_env, isolated_home=isolated_home)
+    assert "HTTP_PROXY" not in SAFE_ENV_WHITELIST
+    assert "npm_config_cache" not in SAFE_ENV_WHITELIST
+    assert "HTTP_PROXY" not in default_clean
+    assert "npm_config_cache" not in default_clean
+
+    # All 8 allowlisted verify keys forward cleanly while preserving isolated HOME / XDG_*
+    all_eight = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "npm_config_cache",
+        "npm_config_prefer_offline",
+    ]
+    verify_clean = build_sanitized_env(
+        base_env,
+        isolated_home=isolated_home,
+        verify_env_allowlist=all_eight,
+        extra_env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    assert verify_clean["HTTP_PROXY"] == "http://127.0.0.1:10808"
+    assert verify_clean["HTTPS_PROXY"] == "https://proxy.corp.local:3128"
+    assert verify_clean["NO_PROXY"] == "localhost,127.0.0.1,.corp.local"
+    assert verify_clean["http_proxy"] == "http://127.0.0.1:10808"
+    assert verify_clean["https_proxy"] == "https://proxy.corp.local:3128"
+    assert verify_clean["no_proxy"] == "localhost,127.0.0.1,.corp.local"
+    assert verify_clean["npm_config_cache"] == cache_dir
+    assert verify_clean["npm_config_prefer_offline"] == "true"
+    assert verify_clean["HOME"] == str(isolated_home)
+    assert verify_clean["XDG_CONFIG_HOME"] == str(isolated_home / ".config")
+    assert verify_clean["XDG_CACHE_HOME"] == str(isolated_home / ".cache")
+    assert verify_clean["XDG_DATA_HOME"] == str(isolated_home / ".local" / "share")
+    assert verify_clean["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert verify_clean["GIT_CONFIG_NOSYSTEM"] == "1"
+    for stripped in ("GH_TOKEN", "NPM_TOKEN", "NODE_OPTIONS", "LD_PRELOAD"):
+        assert stripped not in verify_clean
+
+    # Local-only overrides populate proxy and cache even with empty allowlist
+    override_cache = str(tmp_path / "local-npm-cache")
+    overridden = build_sanitized_env(
+        {"PATH": "/usr/bin:/bin", "HOME": "/tmp/host-user"},
+        isolated_home=isolated_home,
+        verify_proxy_url="http://127.0.0.1:10808",
+        verify_cache_dir=override_cache,
+    )
+    assert overridden["HTTP_PROXY"] == "http://127.0.0.1:10808"
+    assert overridden["HTTPS_PROXY"] == "http://127.0.0.1:10808"
+    assert overridden["http_proxy"] == "http://127.0.0.1:10808"
+    assert overridden["https_proxy"] == "http://127.0.0.1:10808"
+    assert overridden["npm_config_cache"] == override_cache
+    assert overridden["HOME"] == str(isolated_home)
+
+    # Reject every sensitive/hijack key fail-closed in verify_env_allowlist
+    forbidden_keys = [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "NODE_OPTIONS",
+        "NPM_TOKEN",
+        "GIT_DIR",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "GH_TOKEN",
+        "OPENAI_API_KEY",
+    ]
+    for bad_key in forbidden_keys:
+        with pytest.raises(WorkspaceError, match=bad_key):
+            build_sanitized_env(base_env, verify_env_allowlist=[bad_key])
+
+    # Reject credential-bearing, query-bearing, non-http(s), malformed bracketed, or portless
+    # proxy URLs (key-only error, never leaking raw value or uncaught ValueError)
+    bad_proxies = [
+        "http://alice:supersecret_pw@127.0.0.1:10808",
+        "https://tok_secret@proxy.corp.local:3128",
+        "http://127.0.0.1:10808?api_key=secret_q",
+        "socks5://127.0.0.1:1080",
+        "http://127.0.0.1",
+        "http://127.0.0.1:10808/secret_path",
+        "http://[super_secret_token]:8080",
+        "http://super_secret_token[bad:8080",
+        "http://host\u2100super_secret_token:8080",
+    ]
+    for bad_proxy in bad_proxies:
+        with pytest.raises(WorkspaceError) as exc_info:
+            build_sanitized_env(
+                {**base_env, "HTTP_PROXY": bad_proxy},
+                verify_env_allowlist=["HTTP_PROXY"],
+            )
+        err_msg = str(exc_info.value)
+        assert "HTTP_PROXY" in err_msg
+        assert "supersecret_pw" not in err_msg
+        assert "tok_secret" not in err_msg
+        assert "secret_q" not in err_msg
+        assert "secret_path" not in err_msg
+        assert "super_secret_token" not in err_msg
+        assert bad_proxy not in err_msg
+
+    # Local-only verify_proxy_url override also raises WorkspaceError (never uncaught ValueError)
+    for bad_override in ("http://[super_secret_token]:8080", "http://super_secret_token[bad:8080"):
+        with pytest.raises(WorkspaceError) as ov_exc:
+            build_sanitized_env(base_env, verify_proxy_url=bad_override)
+        ov_msg = str(ov_exc.value)
+        assert "verify_proxy_url" in ov_msg
+        assert "super_secret_token" not in ov_msg
+        assert bad_override not in ov_msg
+
+        with pytest.raises(WorkspaceError) as sb_exc:
+            GitWorktreeSandbox(tmp_path, protected_paths=[], verify_proxy_url=bad_override)
+        sb_msg = str(sb_exc.value)
+        assert "verify_proxy_url" in sb_msg
+        assert "super_secret_token" not in sb_msg
+        assert bad_override not in sb_msg
+
+    # Reject non-absolute, traversal, UNC, root, or control-char cache dirs (key-only error)
+    bad_caches = [
+        "relative/npm-cache",
+        "../escape-cache",
+        "~/home-cache",
+        "/tmp/../etc/secret_dir",
+        "/tmp/bad\nsecret_dir",
+        "//unc-host/share",
+        "/",
+        "/tmp",
+    ]
+    for bad_cache in bad_caches:
+        with pytest.raises(WorkspaceError) as exc_info:
+            build_sanitized_env(
+                {**base_env, "npm_config_cache": bad_cache},
+                verify_env_allowlist=["npm_config_cache"],
+            )
+        err_msg = str(exc_info.value)
+        assert "npm_config_cache" in err_msg
+        assert "secret_dir" not in err_msg
+        assert bad_cache not in err_msg
+
+    # Reject conflicting case-variant values (reporting key names only)
+    for upper_k, lower_k, val_a, val_b in (
+        ("HTTP_PROXY", "http_proxy", "http://127.0.0.1:10808", "http://127.0.0.1:10999"),
+        ("HTTPS_PROXY", "https_proxy", "https://proxy-a.local:3128", "https://proxy-b.local:3128"),
+        ("NO_PROXY", "no_proxy", "localhost,127.0.0.1", "localhost,10.0.0.1"),
+    ):
+        with pytest.raises(WorkspaceError) as exc_info:
+            build_sanitized_env(
+                {upper_k: val_a, lower_k: val_b},
+                verify_env_allowlist=[upper_k, lower_k],
+            )
+        err_msg = str(exc_info.value)
+        assert upper_k in err_msg and lower_k in err_msg
+        assert val_a not in err_msg and val_b not in err_msg
+
+
+def test_github_host_auth_path_unaffected_by_verify_env_hardening() -> None:
+    """`hosts/github.py` dedicated auth/network subprocess env remains unchanged."""
+    from forgecruise.hosts._common import build_host_subprocess_env
+
+    host_env = build_host_subprocess_env(
+        base_env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/gh-home",
+            "GH_TOKEN": "ghs_dedicated_bot_token",
+            "HTTPS_PROXY": "http://127.0.0.1:10808",
+            "FORGECRUISE_GITHUB_APP_PRIVATE_KEY": "pem_must_strip",
+        },
+        extra_allow={"GH_TOKEN"},
+    )
+    assert host_env["GH_TOKEN"] == "ghs_dedicated_bot_token"
+    assert host_env["HTTPS_PROXY"] == "http://127.0.0.1:10808"
+    assert host_env["GCM_INTERACTIVE"] == "never"
+    assert "FORGECRUISE_GITHUB_APP_PRIVATE_KEY" not in host_env

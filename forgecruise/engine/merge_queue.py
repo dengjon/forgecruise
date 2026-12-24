@@ -12,6 +12,7 @@ from typing import Any
 from forgecruise.config import MergeFreshnessPolicy
 from forgecruise.engine._merge_trial import (
     check_freshness_mergeability,
+    format_trial_merge_pause_reason,
     is_target_unchanged,
     run_trial_merge_verify,
 )
@@ -35,7 +36,11 @@ from forgecruise.models import (
     StepStatus,
     utc_now_iso,
 )
-from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
+from forgecruise.workspace import (
+    TransientVerifyFailure,
+    WorkspaceError,
+    resolve_subprocess_stop_event,
+)
 
 
 @dataclass(frozen=True)
@@ -201,6 +206,7 @@ class MergeQueue:
         active_wt = worktree_path or (Path(run.worktree_path) if run.worktree_path else None)
         drift_conflict: str | None = None
         drift_failure: str | None = None
+        drift_transient: TransientVerifyFailure | None = None
         merge_err: str | None = None
         merged_run: RunRecord | None = None
         merged_summary = ""
@@ -241,7 +247,7 @@ class MergeQueue:
                     self.runtime.config.merge_freshness_policy
                     == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY
                 ):
-                    run, passed, trial_fail = run_trial_merge_verify(
+                    run, passed, trial_fail, trial_transient = run_trial_merge_verify(
                         self.runtime,
                         spec,
                         run,
@@ -254,6 +260,7 @@ class MergeQueue:
                     )
                     if not passed:
                         drift_failure = trial_fail
+                        drift_transient = trial_transient
 
             if drift_conflict is None and drift_failure is None:
                 final_pr = self.runtime.safe_get_pull_request(
@@ -413,12 +420,9 @@ class MergeQueue:
         if drift_conflict is not None:
             return pause(drift_conflict)
         assert drift_failure is not None
-        if allow_drift_autofix:
+        if drift_transient is None and allow_drift_autofix:
             return MergeOutcome(run=run, drift_verify_failure=drift_failure)
-        reason = (
-            f"Trial-merge verification failed against updated {spec.target_branch!r} "
-            f"({resolved_cmd})."
-        )
+        reason = format_trial_merge_pause_reason(spec.target_branch, resolved_cmd, drift_transient)
         return MergeOutcome(
             run=self.runtime.pause_cb(
                 spec, run, reason, handoff_stage=handoff_stage, error_excerpt=drift_failure

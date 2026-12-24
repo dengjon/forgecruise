@@ -8,7 +8,8 @@ import re
 import shutil
 import socket
 import subprocess
-from collections.abc import Mapping
+import urllib.parse
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -68,6 +69,54 @@ _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
         "default_verify_cmd",
         "prepend_worktree_pythonpath",
         "spec_dir",
+    }
+)
+
+_LOCAL_ONLY_FIELDS: frozenset[str] = frozenset({"verify_proxy_url", "verify_cache_dir"})
+
+VERIFY_ENV_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "npm_config_cache",
+        "npm_config_prefer_offline",
+    }
+)
+
+VERIFY_PROXY_ENV_KEYS: frozenset[str] = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"}
+)
+VERIFY_NO_PROXY_ENV_KEYS: frozenset[str] = frozenset({"NO_PROXY", "no_proxy"})
+VERIFY_ENV_CASE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("HTTP_PROXY", "http_proxy"),
+    ("HTTPS_PROXY", "https_proxy"),
+    ("NO_PROXY", "no_proxy"),
+)
+_NO_PROXY_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:*\[\]/-]+$")
+_NON_DEDICATED_CACHE_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/srv",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
     }
 )
 
@@ -233,6 +282,199 @@ def _reject_orca_review_runner(value: Any, *, source: str = "config") -> None:
         raise ConfigError(
             f"Invalid `review_runner: orca` in {source}: Independent Review always runs "
             "headless. Set `review_runner` to `antigravity`, `codex`, or `mock`."
+        )
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _safe_key_label(raw: Any, fallback: str) -> str:
+    if (
+        isinstance(raw, str)
+        and raw
+        and len(raw) <= 64
+        and "=" not in raw
+        and "://" not in raw
+        and "@" not in raw
+        and not _has_control_chars(raw)
+        and not any(ch.isspace() for ch in raw)
+    ):
+        return raw
+    return fallback
+
+
+def validate_verify_env_allowlist(
+    values: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+) -> list[str]:
+    """Validate `verify_env_allowlist` strictly against the exact 8 non-sensitive keys."""
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise err_cls("Invalid verify_env_allowlist: expected a list of allowed key names.")
+    seen: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or item not in VERIFY_ENV_ALLOWED_KEYS:
+            label = _safe_key_label(item, "<invalid>")
+            raise err_cls(f"Unsupported key in verify_env_allowlist: {label}")
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+def validate_verify_proxy_url(
+    value: Any,
+    *,
+    key_name: str = "verify_proxy_url",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a verify proxy URL as http(s)://host:port without credentials or query strings."""
+    invalid_msg = (
+        f"Invalid proxy URL for {key_name!r}: must be http(s)://host:port without "
+        "credentials or query strings."
+    )
+    if not isinstance(value, str) or not value:
+        raise err_cls(invalid_msg)
+    if (
+        _has_control_chars(value)
+        or any(ch.isspace() for ch in value)
+        or "@" in value
+        or "?" in value
+        or "#" in value
+    ):
+        raise err_cls(invalid_msg)
+    if not value.lower().startswith(("http://", "https://")):
+        raise err_cls(invalid_msg)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise err_cls(invalid_msg) from None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise err_cls(invalid_msg)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise err_cls(invalid_msg)
+    hostname = parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if (
+        not hostname
+        or port is None
+        or not (1 <= port <= 65535)
+        or any(ch in hostname for ch in ("\\", "/", ",", ";", "'", '"'))
+    ):
+        raise err_cls(invalid_msg)
+    return value
+
+
+def validate_verify_cache_dir(
+    value: Any,
+    *,
+    key_name: str = "verify_cache_dir",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a local dedicated absolute directory path without traversal or control chars."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(
+            f"Invalid cache directory for {key_name!r}: must be an absolute local dedicated "
+            "directory path without relative traversal or control characters."
+        )
+    if _has_control_chars(value) or value != value.strip() or "\\" in value:
+        raise err_cls(
+            f"Invalid cache directory for {key_name!r}: must be an absolute local dedicated "
+            "directory path without relative traversal or control characters."
+        )
+    if not value.startswith("/") or value.startswith("//"):
+        raise err_cls(
+            f"Invalid cache directory for {key_name!r}: must be an absolute local dedicated "
+            "directory path without relative traversal or control characters."
+        )
+    raw_segments = value.split("/")
+    if any(seg in {".", ".."} for seg in raw_segments):
+        raise err_cls(
+            f"Invalid cache directory for {key_name!r}: must be an absolute local dedicated "
+            "directory path without relative traversal or control characters."
+        )
+    normalized = "/" + "/".join(seg for seg in raw_segments if seg)
+    if normalized in _NON_DEDICATED_CACHE_ROOTS:
+        raise err_cls(
+            f"Invalid cache directory for {key_name!r}: must be an absolute local dedicated "
+            "directory path without relative traversal or control characters."
+        )
+    return value
+
+
+def validate_verify_no_proxy(
+    value: Any,
+    *,
+    key_name: str = "NO_PROXY",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a NO_PROXY/no_proxy host/domain/CIDR exclusion list without control chars."""
+    if not isinstance(value, str) or not value:
+        raise err_cls(f"Invalid value for {key_name!r}.")
+    if _has_control_chars(value) or "@" in value or "?" in value or "#" in value or "://" in value:
+        raise err_cls(f"Invalid value for {key_name!r}.")
+    tokens = [part.strip() for part in value.split(",")]
+    if not tokens or any(not tok or not _NO_PROXY_TOKEN_RE.match(tok) for tok in tokens):
+        raise err_cls(f"Invalid value for {key_name!r}.")
+    return value
+
+
+def validate_verify_prefer_offline(
+    value: Any,
+    *,
+    key_name: str = "npm_config_prefer_offline",
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate `npm_config_prefer_offline` boolean string."""
+    if not isinstance(value, str) or _has_control_chars(value) or value != value.strip():
+        raise err_cls(f"Invalid value for {key_name!r}.")
+    if value.lower() not in {"true", "false", "1", "0"}:
+        raise err_cls(f"Invalid value for {key_name!r}.")
+    return value
+
+
+def validate_verify_env_value(
+    key: str,
+    value: Any,
+    *,
+    err_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate an allowlisted verify environment variable value, reporting only key name."""
+    if key in VERIFY_PROXY_ENV_KEYS:
+        return validate_verify_proxy_url(value, key_name=key, err_cls=err_cls)
+    if key in VERIFY_NO_PROXY_ENV_KEYS:
+        return validate_verify_no_proxy(value, key_name=key, err_cls=err_cls)
+    if key == "npm_config_cache":
+        return validate_verify_cache_dir(value, key_name=key, err_cls=err_cls)
+    if key == "npm_config_prefer_offline":
+        return validate_verify_prefer_offline(value, key_name=key, err_cls=err_cls)
+    label = _safe_key_label(key, "<invalid>")
+    raise err_cls(f"Unsupported verify environment key: {label}")
+
+
+def _reject_local_only_keys(data: Any, *, source: str) -> None:
+    """Reject machine-specific local-only verify keys from shared config files."""
+    if not isinstance(data, Mapping):
+        return
+    bad = sorted(_LOCAL_ONLY_FIELDS.intersection(str(k) for k in data))
+    if bad:
+        joined = ", ".join(bad)
+        raise ConfigError(
+            f"Local-only configuration key(s) not allowed in {source}: {joined}. "
+            "Configure machine-specific proxy/cache overrides in gitignored "
+            "`.forgecruise/local.yaml` instead."
         )
 
 
@@ -790,6 +1032,11 @@ class ProjectConfig(BaseModel):
     setup_cmd: str | None = None
     default_verify_cmd: str = Field(default="pytest -q", min_length=1)
     prepend_worktree_pythonpath: bool = Field(default=False)
+    verify_env_allowlist: list[str] = Field(default_factory=list)
+    verify_transient_retries: int = Field(default=0, ge=0, le=3)
+    verify_total_budget_sec: int | None = Field(default=None, ge=1, le=7200)
+    verify_proxy_url: str | None = None
+    verify_cache_dir: str | None = None
     max_concurrent_runs: int = Field(default=2, ge=1, le=32)
     max_concurrent_verify: int | None = Field(default=None, ge=1, le=32)
     max_concurrent_agent_calls: int | None = Field(default=None, ge=1, le=64)
@@ -846,10 +1093,45 @@ class ProjectConfig(BaseModel):
             copied.pop("review_policy")
         if "pr_report" in copied and copied["pr_report"] is None:
             copied.pop("pr_report")
+        if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
+            copied.pop("verify_env_allowlist")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
             if effort_key in copied:
                 copied[effort_key] = _normalize_optional_effort(copied[effort_key])
         return copied
+
+    @field_validator("verify_env_allowlist", mode="before")
+    @classmethod
+    def _validate_verify_env_allowlist(cls, value: Any) -> list[str]:
+        return validate_verify_env_allowlist(value, err_cls=ConfigError)
+
+    @field_validator("verify_proxy_url", mode="before")
+    @classmethod
+    def _validate_verify_proxy_url(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return validate_verify_proxy_url(value, key_name="verify_proxy_url", err_cls=ConfigError)
+
+    @field_validator("verify_cache_dir", mode="before")
+    @classmethod
+    def _validate_verify_cache_dir(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return validate_verify_cache_dir(value, key_name="verify_cache_dir", err_cls=ConfigError)
+
+    @field_validator("verify_transient_retries", mode="before")
+    @classmethod
+    def _reject_bool_verify_retries(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("verify_transient_retries must be an integer between 0 and 3")
+        return value
+
+    @field_validator("verify_total_budget_sec", mode="before")
+    @classmethod
+    def _reject_bool_verify_budget(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("verify_total_budget_sec must be a positive integer")
+        return value
 
     @field_validator("review_runner")
     @classmethod
@@ -904,7 +1186,9 @@ class ProjectConfig(BaseModel):
 
 
 _ALL_PROJECT_FIELDS: frozenset[str] = frozenset(ProjectConfig.model_fields)
-_WORKSPACE_DEFAULT_FIELDS: frozenset[str] = _ALL_PROJECT_FIELDS - _PROJECT_ONLY_FIELDS
+_WORKSPACE_DEFAULT_FIELDS: frozenset[str] = (
+    _ALL_PROJECT_FIELDS - _PROJECT_ONLY_FIELDS - _LOCAL_ONLY_FIELDS
+)
 _LOCAL_OVERRIDE_ALLOWED_FIELDS: frozenset[str] = _ALL_PROJECT_FIELDS - {"project_name"}
 
 
@@ -999,6 +1283,7 @@ class WorkspaceConfig(BaseModel):
         if not isinstance(data, Mapping):
             return data
         _validate_layer_constraints(data, source="workspace.yaml")
+        _reject_local_only_keys(data, source="workspace.yaml")
         wrapper: dict[str, Any] = {}
         raw_defaults: dict[str, Any] = {}
 
@@ -1006,8 +1291,13 @@ class WorkspaceConfig(BaseModel):
             raw_block = data["defaults"]
             if isinstance(raw_block, ProjectConfig):
                 raw_defaults = raw_block.model_dump(mode="python")
+                _reject_local_only_keys(
+                    {k: v for k, v in raw_defaults.items() if v is not None},
+                    source="workspace.yaml (defaults)",
+                )
             elif isinstance(raw_block, Mapping):
                 _validate_layer_constraints(raw_block, source="workspace.yaml (defaults)")
+                _reject_local_only_keys(raw_block, source="workspace.yaml (defaults)")
                 unknown_in_defaults = sorted(set(raw_block.keys()) - _WORKSPACE_DEFAULT_FIELDS)
                 if unknown_in_defaults:
                     raise ConfigError(
@@ -1692,6 +1982,7 @@ def load_config(
             f"Configuration file not found at {cfg_path}. Run `forgecruise init` first."
         )
     merged = _read_yaml_mapping(cfg_path, required=True)
+    _reject_local_only_keys(merged, source=str(cfg_path))
     if apply_overrides:
         local_cfg = load_local_overrides(repo_root)
         if local_cfg.overrides:
@@ -1728,6 +2019,9 @@ def load_workspace_config(workspace_root: Path) -> WorkspaceConfig:
             "Run `forgecruise workspace init` first."
         )
     raw_data = _read_yaml_mapping(ws_path, required=True)
+    _reject_local_only_keys(raw_data, source=str(ws_path))
+    if isinstance(raw_data.get("defaults"), Mapping):
+        _reject_local_only_keys(raw_data["defaults"], source=f"{ws_path} (defaults)")
     try:
         return WorkspaceConfig.model_validate(raw_data)
     except ValidationError as exc:
@@ -1921,6 +2215,9 @@ def load_workspace_project_context(
     ws_root = workspace_root.resolve()
     ws_path = workspace_config_path(ws_root)
     raw_ws = _read_yaml_mapping(ws_path, required=True)
+    _reject_local_only_keys(raw_ws, source=str(ws_path))
+    if isinstance(raw_ws.get("defaults"), Mapping):
+        _reject_local_only_keys(raw_ws["defaults"], source=f"{ws_path} (defaults)")
     try:
         ws_cfg = WorkspaceConfig.model_validate(raw_ws)
     except ValidationError as exc:
@@ -1940,6 +2237,7 @@ def load_workspace_project_context(
 
     # Layer 2: per-project config.yaml
     proj_raw = _read_yaml_mapping(proj_cfg_file, required=True)
+    _reject_local_only_keys(proj_raw, source=str(proj_cfg_file))
     merged = deep_merge_config_dicts(merged, proj_raw, source=str(proj_cfg_file))
     repo_path_anchor = proj_dir
 
