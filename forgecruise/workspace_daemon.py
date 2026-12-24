@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import logging
 import os
+import secrets
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -171,6 +172,7 @@ class WorkspaceDaemon:
         *,
         mode: str,
         skip_if_locked: bool = False,
+        daemon_nonce: str | None = None,
     ) -> ProcessFileLockSet:
         ws_lock_path = state_dir_path(self.workspace_root) / "scheduler.lock"
         project_locks = [
@@ -185,6 +187,7 @@ class WorkspaceDaemon:
             project_lock_paths=project_locks,
             mode=mode,
             skip_if_locked=skip_if_locked,
+            daemon_nonce=daemon_nonce,
         )
 
     def sync_control_plane(
@@ -571,8 +574,13 @@ class WorkspaceDaemon:
         contexts, errors = self._discover_project_contexts()
         global_cap = self._effective_global_cap(ws_cfg, local_cfg)
 
+        daemon_nonce = secrets.token_hex(16)
+        ws_state_dir = state_dir_path(self.workspace_root)
         lock_set = self._build_lock_set(
-            contexts, mode="workspace_daemon", skip_if_locked=skip_if_locked
+            contexts,
+            mode="workspace_daemon",
+            skip_if_locked=skip_if_locked,
+            daemon_nonce=daemon_nonce,
         )
         lock_set.acquire()
         if lock_set.skipped:
@@ -682,6 +690,11 @@ class WorkspaceDaemon:
                 force_stop_event=force_stop_event,
                 managed_stores=opened_stores,
                 managed_lock=lock_set,
+                daemon_nonce=daemon_nonce,
+                daemon_mode="workspace_daemon",
+                state_path=ws_state_dir / "daemon_state.json",
+                receipt_path=ws_state_dir / "daemon_receipt.json",
+                state_dir=ws_state_dir,
             )
             if on_scheduler_ready is not None:
                 on_scheduler_ready(scheduler)

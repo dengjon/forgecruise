@@ -185,6 +185,7 @@ class ControlIntentKind(StrEnum):
     ABORT = "abort"
     RETRY = "retry"
     APPROVE_PR = "approve_pr"
+    DRAIN = "drain"
 
 
 class ControlIntentStatus(StrEnum):

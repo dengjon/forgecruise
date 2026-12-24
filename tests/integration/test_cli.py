@@ -3021,3 +3021,176 @@ def test_cli_init_pr_template_is_opt_in_and_non_destructive(
     preserve_payload = json.loads(res_preserve.stdout)
     assert preserve_payload["pr_template_created"] is False
     assert tpl_path.read_text(encoding="utf-8") == custom_text
+
+
+def test_cli_run_drain_daemon_status_and_db_backup_end_to_end(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """End-to-end CLI tests for `run drain`, `run daemon-status --json`, and `db backup --json`."""
+    import os
+    import sqlite3
+    import subprocess
+    import time
+
+    from forgecruise.config import runtime_db_path, state_dir_path
+    from forgecruise.scheduler import ProcessFileLock
+    from forgecruise.store import RuntimeStore
+
+    repo = git_repo_factory(tmp_path / "cli-drain-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    state_dir = state_dir_path(repo)
+    lock_path = state_dir / "orchestrator.lock"
+    state_path = state_dir / "daemon_state.json"
+
+    # 1. `run daemon-status --json` on stopped repo is strictly read-only (creates no lock/state)
+    st_stopped = cli_runner.invoke(app, ["run", "daemon-status", *p_args, "--json"])
+    assert st_stopped.exit_code == 0, st_stopped.stdout
+    st_data = json.loads(st_stopped.stdout)
+    assert st_data["ok"] is True
+    assert st_data["alive"] is False
+    assert st_data["state"] == "stopped"
+    assert st_data["active_runs_count"] == 0
+    assert not lock_path.exists()
+    assert not state_path.exists()
+
+    # 2. `run drain` when already stopped -> exit 0 and enqueues ZERO orphan intents
+    drain_stopped = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+    assert drain_stopped.exit_code == 0, drain_stopped.stdout
+    drain_stopped_data = json.loads(drain_stopped.stdout)
+    assert drain_stopped_data["ok"] is True
+    assert drain_stopped_data["already_stopped"] is True
+    assert drain_stopped_data["drained"] is True
+    with RuntimeStore(runtime_db_path(repo), read_only=True) as ro_store:
+        assert ro_store.list_pending_intents() == []
+
+    # 3. `run drain` rejects non-daemon holder (`tick`) and workspace_daemon holder on project lock
+    with ProcessFileLock(lock_path, mode="tick", scope="project:cli-drain-repo"):
+        tick_drain = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+        assert tick_drain.exit_code == 1
+        assert "tick" in json.loads(tick_drain.stdout)["error"]
+
+    with ProcessFileLock(lock_path, mode="workspace_daemon", scope="project:cli-drain-repo"):
+        ws_holder_drain = cli_runner.invoke(app, ["run", "drain", *p_args, "--json"])
+        assert ws_holder_drain.exit_code == 1
+        assert "--all-projects" in json.loads(ws_holder_drain.stdout)["error"]
+
+    # 4. Live subprocess daemon -> `run daemon-status --json` sees running -> `run drain --wait`
+    #    drains cleanly with receipt verification and exit 0.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    daemon_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "forgecruise.cli.main",
+            "run",
+            "daemon",
+            "--path",
+            str(repo),
+            "--interval",
+            "0.2",
+            "--json",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        live_status: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            res = cli_runner.invoke(app, ["run", "daemon-status", *p_args, "--json"])
+            assert res.exit_code == 0, res.stdout
+            live_status = json.loads(res.stdout)
+            if live_status.get("alive") and live_status.get("heartbeat") is not None:
+                break
+            time.sleep(0.05)
+        assert live_status.get("alive") is True
+        assert live_status.get("state") == "running"
+        assert live_status.get("pid") == daemon_proc.pid
+        assert live_status.get("stale_state_file") is False
+
+        drain_wait = cli_runner.invoke(
+            app,
+            [
+                "run",
+                "drain",
+                "--wait",
+                "--timeout-sec",
+                "15",
+                "--poll-interval",
+                "0.05",
+                *p_args,
+                "--json",
+            ],
+        )
+        assert drain_wait.exit_code == 0, drain_wait.stdout
+        drain_data = json.loads(drain_wait.stdout)
+        assert drain_data["ok"] is True
+        assert drain_data["already_stopped"] is False
+        assert drain_data["drained"] is True
+        assert drain_data["receipt"]["exit_reason"] == "drained"
+        assert drain_data["receipt"]["interrupted_in_flight"] == 0
+
+        d_stdout, d_stderr = daemon_proc.communicate(timeout=10.0)
+        assert daemon_proc.returncode == 0, f"stderr={d_stderr}\nstdout={d_stdout}"
+        assert json.loads(d_stdout)["drained"] is True
+    finally:
+        if daemon_proc.poll() is None:
+            daemon_proc.kill()
+            daemon_proc.wait(timeout=5.0)
+
+    # 5. `db backup --json` produces integrity-checked default backup & enforces overwrite/guards
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        store.append_event("cli.backup.test", "persisted for backup")
+
+    default_bak = cli_runner.invoke(app, ["db", "backup", *p_args, "--json"])
+    assert default_bak.exit_code == 0, default_bak.stdout
+    default_bak_data = json.loads(default_bak.stdout)
+    assert default_bak_data["ok"] is True
+    assert default_bak_data["integrity_ok"] is True
+    assert default_bak_data["size_bytes"] > 0
+    default_bak_path = Path(default_bak_data["backup_path"])
+    assert default_bak_path.is_file()
+    assert default_bak_path.parent == (state_dir / "backups").resolve()
+    assert default_bak_path.name.startswith("runtime-") and default_bak_path.name.endswith(".db")
+
+    conn = sqlite3.connect(str(default_bak_path))
+    try:
+        assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
+        msgs = [r[0] for r in conn.execute("SELECT message FROM events").fetchall()]
+        assert "persisted for backup" in msgs
+    finally:
+        conn.close()
+
+    explicit_out = tmp_path / "custom-backup.db"
+    first_custom = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), *p_args, "--json"]
+    )
+    assert first_custom.exit_code == 0, first_custom.stdout
+    assert explicit_out.is_file()
+
+    # Refuses occupied destination without --overwrite, succeeds with --overwrite
+    occupied = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), *p_args, "--json"]
+    )
+    assert occupied.exit_code == 1
+    assert "already exists" in json.loads(occupied.stdout)["error"]
+
+    overwritten = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(explicit_out), "--overwrite", *p_args, "--json"]
+    )
+    assert overwritten.exit_code == 0, overwritten.stdout
+    assert json.loads(overwritten.stdout)["integrity_ok"] is True
+
+    # Rejects -wal sidecar target
+    bad_sidecar = cli_runner.invoke(
+        app, ["db", "backup", "--output", str(tmp_path / "bad.db-wal"), *p_args, "--json"]
+    )
+    assert bad_sidecar.exit_code == 1
+    assert "sidecar" in json.loads(bad_sidecar.stdout)["error"]

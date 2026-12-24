@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -13,7 +14,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
@@ -113,13 +115,15 @@ from forgecruise.review import ReadOnlyReviewViolationError, ReviewOrchestrator
 from forgecruise.runners.codex import RunnerExecutionError
 from forgecruise.scaffold import ScaffoldError, init_single_repo, init_workspace
 from forgecruise.scheduler import (
+    DAEMON_CONTROL_SPEC_ID,
     ConcurrentScheduler,
     OrchestratorLockError,
     ProcessFileLock,
     SchedulerSummary,
+    inspect_daemon_status,
 )
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError, SpecValidationError
-from forgecruise.store import RuntimeStore
+from forgecruise.store import RuntimeStore, backup_runtime_db
 from forgecruise.workspace import WorkspaceError
 from forgecruise.workspace_daemon import WorkspaceDaemon
 
@@ -156,6 +160,10 @@ bot_app = typer.Typer(
     help="Configure and verify GitHub App Bot credentials on local or remote machines.",
     no_args_is_help=True,
 )
+db_app = typer.Typer(
+    help="Back up and inspect ForgeCruise SQLite runtime databases.",
+    no_args_is_help=True,
+)
 
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(project_app, name="project")
@@ -166,6 +174,7 @@ app.add_typer(pr_app, name="pr")
 app.add_typer(harness_app, name="harness")
 app.add_typer(lesson_app, name="lesson")
 app.add_typer(bot_app, name="bot")
+app.add_typer(db_app, name="db")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -2456,6 +2465,7 @@ def cmd_run_daemon(
         console_lock = threading.Lock()
         ws_stop_requested = False
         ws_force_requested = False
+        ws_drain_requested = False
         ws_scheduler_ref: list[ConcurrentScheduler] = []
 
         def _handle_ws_stop(_signum: int, _frame: Any) -> None:
@@ -2468,6 +2478,12 @@ def cmd_run_daemon(
                 ws_force_requested = True
                 if ws_scheduler_ref:
                     ws_scheduler_ref[0].request_stop(force=True)
+
+        def _handle_ws_drain(_signum: int, _frame: Any) -> None:
+            nonlocal ws_drain_requested
+            ws_drain_requested = True
+            if ws_scheduler_ref:
+                ws_scheduler_ref[0].request_drain()
 
         def _on_ws_run_complete(run: RunRecord) -> None:
             if not json_mode:
@@ -2497,12 +2513,18 @@ def cmd_run_daemon(
 
         def _on_ws_scheduler_ready(sched: ConcurrentScheduler) -> None:
             ws_scheduler_ref.append(sched)
+            if ws_drain_requested:
+                sched.request_drain()
             if ws_stop_requested:
                 sched.request_stop(force=ws_force_requested)
 
         is_main = threading.current_thread() is threading.main_thread()
+        sigusr1 = getattr(signal, "SIGUSR1", None)
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_ws_stop) if is_main else None
         prev_sigint = signal.signal(signal.SIGINT, _handle_ws_stop) if is_main else None
+        prev_sigusr1 = (
+            signal.signal(sigusr1, _handle_ws_drain) if (is_main and sigusr1 is not None) else None
+        )
 
         try:
             if not json_mode:
@@ -2535,6 +2557,8 @@ def cmd_run_daemon(
             if is_main:
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 signal.signal(signal.SIGINT, prev_sigint)
+                if sigusr1 is not None:
+                    signal.signal(sigusr1, prev_sigusr1)
 
         has_errors = len(ws_summary.project_errors) > 0
         if json_mode:
@@ -2548,11 +2572,18 @@ def cmd_run_daemon(
                     "cycles": ws_summary.cycles,
                     "executed_runs": ws_summary.executed_runs,
                     "interrupted_in_flight": ws_summary.interrupted_in_flight,
+                    "drained": ws_summary.drained,
+                    "daemon_nonce": ws_summary.daemon_nonce,
                     "errors": {k: redact_text(v) for k, v in ws_summary.project_errors.items()},
                 }
             )
         elif ws_skipped:
             console.print(f"[dim]{rich_escape(ws_skip_reason)}[/dim]")
+        elif ws_summary.drained:
+            console.print(
+                f"[green]Workspace daemon drained cleanly[/green] "
+                f"after {ws_summary.cycles} cycle(s)."
+            )
         else:
             console.print(
                 f"[green]Workspace daemon stopped[/green] after {ws_summary.cycles} cycle(s)."
@@ -2568,10 +2599,12 @@ def cmd_run_daemon(
     resolved_role = role if role is not None else cfg.worker_role
     resolved_owner = _resolve_owner_option(ctx, owner, json_mode=json_mode)
     lock_path = ctx.state_dir / "orchestrator.lock"
+    daemon_nonce = secrets.token_hex(16)
 
     console_lock = threading.Lock()
     stop_requested = False
     force_stop_requested = False
+    drain_requested = False
     scheduler_ref: list[ConcurrentScheduler] = []
 
     def _handle_stop(_signum: int, _frame: Any) -> None:
@@ -2585,8 +2618,22 @@ def cmd_run_daemon(
             if scheduler_ref:
                 scheduler_ref[0].request_stop(force=True)
 
+    def _handle_drain(_signum: int, _frame: Any) -> None:
+        nonlocal drain_requested
+        drain_requested = True
+        if scheduler_ref:
+            scheduler_ref[0].request_drain()
+
     token_provider = build_github_token_provider(cfg)
     summary = SchedulerSummary()
+
+    is_main = threading.current_thread() is threading.main_thread()
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
+    prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
+    prev_sigusr1 = (
+        signal.signal(sigusr1, _handle_drain) if (is_main and sigusr1 is not None) else None
+    )
 
     try:
         with ProcessFileLock(
@@ -2594,6 +2641,7 @@ def cmd_run_daemon(
             mode="daemon",
             skip_if_locked=skip_if_locked,
             scope=f"project:{ctx.project_id or cfg.project_name}",
+            daemon_nonce=daemon_nonce,
         ) as lock:
             if lock.skipped:
                 skip_msg = f"Skipped daemon because {lock.scope} is locked" + (
@@ -2612,116 +2660,120 @@ def cmd_run_daemon(
                             "cycles": 0,
                             "executed_runs": 0,
                             "interrupted_in_flight": 0,
+                            "drained": False,
                         }
                     )
                 else:
                     console.print(f"[dim]{rich_escape(skip_msg)}[/dim]")
                 return
-            is_main = threading.current_thread() is threading.main_thread()
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop) if is_main else None
-            prev_sigint = signal.signal(signal.SIGINT, _handle_stop) if is_main else None
-            try:
-                with RuntimeStore(ctx.runtime_db) as store:
-                    engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
-                    repo_manager = RepoManager(
-                        token_provider=token_provider,
-                        host_auth=cfg.host_auth,
-                        repo_locks=engine.repo_locks,
-                    )
+            with RuntimeStore(ctx.runtime_db) as store:
+                engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                repo_manager = RepoManager(
+                    token_provider=token_provider,
+                    host_auth=cfg.host_auth,
+                    repo_locks=engine.repo_locks,
+                )
 
-                    def _on_run_complete(run: RunRecord) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"Run [bold]{rich_escape(run.id)}[/bold] "
-                                    f"({rich_escape(run.spec_id)}) -> "
-                                    f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
-                                )
-                                sys.stdout.flush()
-
-                    def _on_error(err_msg: str) -> None:
-                        if not json_mode:
-                            with console_lock:
-                                err_console.print(
-                                    f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]"
-                                )
-                                sys.stderr.flush()
-
-                    def _on_draining(in_flight_count: int, grace_sec: float) -> None:
-                        if not json_mode and stop_requested:
-                            with console_lock:
-                                console.print(
-                                    f"[yellow]Graceful shutdown:[/yellow] waiting up to "
-                                    f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
-                                    "(send SIGINT/SIGTERM again to force stop)."
-                                )
-                                sys.stdout.flush()
-
+                def _on_run_complete(run: RunRecord) -> None:
                     if not json_mode:
-                        owner_note = (
-                            f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
-                        )
                         with console_lock:
                             console.print(
-                                f"[green]Daemon started[/green] "
-                                f"(project={rich_escape(cfg.project_name)}, "
-                                f"role={resolved_role.value}{owner_note}, "
-                                f"concurrency={cfg.max_concurrent_runs}, "
-                                f"runner={cfg.runner.value}, host={cfg.host.value}, "
-                                f"interval={interval}s)"
+                                f"Run [bold]{rich_escape(run.id)}[/bold] "
+                                f"({rich_escape(run.spec_id)}) -> "
+                                f"[cyan]{rich_escape(run.phase.value)}[/cyan]"
                             )
                             sys.stdout.flush()
 
-                    try:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                        recovered = engine.reconcile_interrupted_runs()
-                        if recovered and not json_mode:
-                            with console_lock:
-                                console.print(
-                                    f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
-                                )
-                                sys.stdout.flush()
-                    except Exception as exc:
-                        err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
-                        _on_error(err_msg)
-                        store.append_event("daemon.error", err_msg)
+                def _on_error(err_msg: str) -> None:
+                    if not json_mode:
+                        with console_lock:
+                            err_console.print(
+                                f"[yellow]{rich_escape(redact_text(err_msg))}[/yellow]"
+                            )
+                            sys.stderr.flush()
 
-                    def _fetch_remotes() -> None:
-                        if ctx.is_managed_checkout:
-                            repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
-                        if cfg.handoff_mode == HandoffMode.GIT_STATE:
-                            engine.sync_control_plane()
-                            engine._fetch_target_origin()
+                def _on_draining(in_flight_count: int, grace_sec: float) -> None:
+                    if not json_mode and stop_requested:
+                        with console_lock:
+                            console.print(
+                                f"[yellow]Graceful shutdown:[/yellow] waiting up to "
+                                f"{grace_sec:g}s for {in_flight_count} in-flight run(s) "
+                                "(send SIGINT/SIGTERM again to force stop)."
+                            )
+                            sys.stdout.flush()
 
-                    fetch_cb = (
-                        _fetch_remotes
-                        if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
-                        else None
-                    )
-                    scheduler = ConcurrentScheduler(
-                        engine,
-                        interval=interval,
-                        fetch_fn=fetch_cb,
-                        worker_role=resolved_role,
-                        owner_filter=resolved_owner,
-                        on_run_complete=_on_run_complete,
-                        on_error=_on_error,
-                        on_draining=_on_draining,
-                    )
-                    scheduler_ref.append(scheduler)
-                    if stop_requested:
-                        scheduler.request_stop(force=force_stop_requested)
-                    summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
-            finally:
-                if is_main:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-                    signal.signal(signal.SIGINT, prev_sigint)
+                if not json_mode:
+                    owner_note = f", owner={rich_escape(resolved_owner)}" if resolved_owner else ""
+                    with console_lock:
+                        console.print(
+                            f"[green]Daemon started[/green] "
+                            f"(project={rich_escape(cfg.project_name)}, "
+                            f"role={resolved_role.value}{owner_note}, "
+                            f"concurrency={cfg.max_concurrent_runs}, "
+                            f"runner={cfg.runner.value}, host={cfg.host.value}, "
+                            f"interval={interval}s)"
+                        )
+                        sys.stdout.flush()
+
+                try:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                    recovered = engine.reconcile_interrupted_runs()
+                    if recovered and not json_mode:
+                        with console_lock:
+                            console.print(
+                                f"[cyan]Recovered {len(recovered)} interrupted run(s).[/cyan]"
+                            )
+                            sys.stdout.flush()
+                except Exception as exc:
+                    err_msg = f"Startup reconciliation error: {redact_text(str(exc))}"
+                    _on_error(err_msg)
+                    store.append_event("daemon.error", err_msg)
+
+                def _fetch_remotes() -> None:
+                    if ctx.is_managed_checkout:
+                        repo_manager.ensure_ready(ctx, fetch=True, run_setup=False)
+                    if cfg.handoff_mode == HandoffMode.GIT_STATE:
+                        engine.sync_control_plane()
+                        engine._fetch_target_origin()
+
+                fetch_cb = (
+                    _fetch_remotes
+                    if (ctx.is_managed_checkout or cfg.handoff_mode == HandoffMode.GIT_STATE)
+                    else None
+                )
+                scheduler = ConcurrentScheduler(
+                    engine,
+                    interval=interval,
+                    fetch_fn=fetch_cb,
+                    worker_role=resolved_role,
+                    owner_filter=resolved_owner,
+                    on_run_complete=_on_run_complete,
+                    on_error=_on_error,
+                    on_draining=_on_draining,
+                    daemon_nonce=daemon_nonce,
+                    daemon_mode="daemon",
+                    state_path=ctx.state_dir / "daemon_state.json",
+                    receipt_path=ctx.state_dir / "daemon_receipt.json",
+                    state_dir=ctx.state_dir,
+                )
+                scheduler_ref.append(scheduler)
+                if drain_requested:
+                    scheduler.request_drain()
+                if stop_requested:
+                    scheduler.request_stop(force=force_stop_requested)
+                summary = scheduler.run_forever(max_cycles=max_cycles, drain=False)
     except OrchestratorLockError as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            if sigusr1 is not None:
+                signal.signal(sigusr1, prev_sigusr1)
 
     if json_mode:
         _emit_json(
@@ -2732,8 +2784,12 @@ def cmd_run_daemon(
                 "cycles": summary.cycles,
                 "executed_runs": summary.executed_runs,
                 "interrupted_in_flight": summary.interrupted_in_flight,
+                "drained": summary.drained,
+                "daemon_nonce": summary.daemon_nonce,
             }
         )
+    elif summary.drained:
+        console.print(f"[green]Daemon drained cleanly[/green] after {summary.cycles} cycle(s).")
     else:
         interrupted_note = (
             f" ({summary.interrupted_in_flight} in-flight interrupted)"
@@ -2742,6 +2798,416 @@ def cmd_run_daemon(
         )
         console.print(
             f"[green]Daemon stopped[/green] after {summary.cycles} cycle(s){interrupted_note}."
+        )
+
+
+def _count_active_runs_readonly(db_path: Path) -> int:
+    store_res = open_readonly_runtime_store(db_path)
+    if store_res.store is None:
+        return 0
+    try:
+        return sum(1 for run in store_res.store.list_runs() if run.phase.is_transient)
+    finally:
+        store_res.store.close()
+
+
+@run_app.command("daemon-status")
+def cmd_run_daemon_status(
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Inspect the multi-project workspace daemon bound to `scheduler.lock`.",
+        ),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Inspect live daemon liveness, heartbeat metadata, and active run counts (read-only)."""
+    if all_projects:
+        if project is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--project`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if repo is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        ws_state_dir = state_dir_path(ws_root)
+        status = inspect_daemon_status(
+            ws_state_dir / "scheduler.lock",
+            ws_state_dir / "daemon_state.json",
+            ws_state_dir / "daemon_receipt.json",
+        )
+        active_by_project: dict[str, int] = {}
+        try:
+            proj_ids = list_workspace_projects(ws_root)
+        except ConfigError as exc:
+            _fail(str(exc), json_mode=json_mode, exit_code=2)
+            return
+        for proj_id in proj_ids:
+            try:
+                proj_ctx = load_workspace_project_context(ws_root, proj_id)
+                active_by_project[proj_id] = _count_active_runs_readonly(proj_ctx.runtime_db)
+            except (ConfigError, OSError, sqlite3.Error):
+                active_by_project[proj_id] = 0
+
+        payload: dict[str, Any] = {
+            "ok": status.get("error") is None,
+            "all_projects": True,
+            "workspace_root": str(ws_root),
+            **status,
+            "active_runs_count": sum(active_by_project.values()),
+            "active_runs_by_project": active_by_project,
+        }
+    else:
+        ctx, _spec_store, _lesson_store = _load_workspace(
+            path, project=project, repo_override=repo, json_mode=json_mode
+        )
+        status = inspect_daemon_status(
+            ctx.state_dir / "orchestrator.lock",
+            ctx.state_dir / "daemon_state.json",
+            ctx.state_dir / "daemon_receipt.json",
+        )
+        active_count = _count_active_runs_readonly(ctx.runtime_db)
+        payload = {
+            "ok": status.get("error") is None,
+            "all_projects": False,
+            "project_id": ctx.project_id or ctx.config.project_name,
+            **status,
+            "active_runs_count": active_count,
+        }
+
+    if json_mode:
+        _emit_json(payload)
+        return
+
+    state_str = str(payload["state"])
+    mode_str = str(payload["holder_mode"] or "-")
+    pid_str = str(payload["pid"]) if payload["pid"] is not None else "-"
+    console.print(
+        f"[bold]Daemon Status[/bold]: state=[cyan]{rich_escape(state_str)}[/cyan] | "
+        f"alive={payload['alive']} | holder_mode={rich_escape(mode_str)} | "
+        f"pid={rich_escape(pid_str)} | in_flight={payload['in_flight_count']} | "
+        f"active_runs={payload['active_runs_count']} | "
+        f"stale_state_file={payload['stale_state_file']}"
+    )
+    if payload.get("in_flight_specs"):
+        console.print(
+            f"In-flight specs: {rich_escape(', '.join(str(s) for s in payload['in_flight_specs']))}"
+        )
+    if payload.get("error"):
+        err_console.print(f"[yellow]Warning:[/yellow] {rich_escape(str(payload['error']))}")
+
+
+@run_app.command("drain")
+def cmd_run_drain(
+    all_projects: Annotated[
+        bool,
+        typer.Option(
+            "--all-projects",
+            help="Gracefully drain the multi-project workspace daemon.",
+        ),
+    ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option(
+            "--wait",
+            help="Wait for the daemon to finish in-flight work, write a clean receipt, and exit.",
+        ),
+    ] = False,
+    timeout_sec: Annotated[
+        float,
+        typer.Option("--timeout-sec", min=0.1, help="Maximum seconds to wait with `--wait`."),
+    ] = 1800.0,
+    poll_interval: Annotated[
+        float,
+        typer.Option("--poll-interval", min=0.05, help="Poll interval in seconds with `--wait`."),
+    ] = 1.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Gracefully drain a live daemon without cancelling already-in-flight workers."""
+    ws_root: Path | None = None
+    ctx: WorkspaceContext | None = None
+    if all_projects:
+        if project is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--project`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        if repo is not None:
+            _fail(
+                "Cannot combine `--all-projects` with `--repo`.",
+                json_mode=json_mode,
+                exit_code=2,
+            )
+            return
+        ws_root = _resolve_workspace_root_for_hub(path, json_mode=json_mode)
+        ws_state_dir = state_dir_path(ws_root)
+        lock_path = ws_state_dir / "scheduler.lock"
+        state_path = ws_state_dir / "daemon_state.json"
+        receipt_path = ws_state_dir / "daemon_receipt.json"
+        expected_mode = "workspace_daemon"
+    else:
+        ctx, _spec_store, _lesson_store = _load_workspace(
+            path, project=project, repo_override=repo, json_mode=json_mode
+        )
+        lock_path = ctx.state_dir / "orchestrator.lock"
+        state_path = ctx.state_dir / "daemon_state.json"
+        receipt_path = ctx.state_dir / "daemon_receipt.json"
+        expected_mode = "daemon"
+
+    status = inspect_daemon_status(lock_path, state_path, receipt_path)
+    if status.get("error"):
+        _fail(str(status["error"]), json_mode=json_mode, exit_code=1)
+        return
+
+    if not status["lock_held"]:
+        stopped_payload: dict[str, Any] = {
+            "ok": True,
+            "already_stopped": True,
+            "drained": True,
+            "all_projects": all_projects,
+            "mode": expected_mode,
+        }
+        if json_mode:
+            _emit_json(stopped_payload)
+        else:
+            console.print("[dim]Daemon is already stopped (no lock held).[/dim]")
+        return
+
+    holder_mode = status.get("holder_mode")
+    if not all_projects and holder_mode == "workspace_daemon":
+        _fail(
+            "Refusing implicit workspace shutdown: project lock is held by a `workspace_daemon`. "
+            "Run `forgecruise run drain --all-projects` instead.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    if not status["alive"] or holder_mode != expected_mode:
+        _fail(
+            f"Cannot drain: lock {lock_path} is held by a non-daemon or ambiguous holder "
+            f"(mode={holder_mode!r}).",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    lock_holder = status["lock_holder"]
+    assert isinstance(lock_holder, dict)
+    target_pid = int(lock_holder["pid"])
+    daemon_nonce = str(lock_holder["daemon_nonce"])
+    target_mode = str(holder_mode)
+
+    target_db: Path | None = None
+    target_project_id: str | None = None
+    if all_projects:
+        assert ws_root is not None
+        admitted_projects = list(status.get("projects") or [])
+        if not admitted_projects:
+            # Brief retry in case heartbeat file is still transitioning from startup.
+            retry_deadline = time.monotonic() + 0.5
+            while time.monotonic() < retry_deadline and not admitted_projects:
+                time.sleep(0.05)
+                refreshed = inspect_daemon_status(lock_path, state_path, receipt_path)
+                admitted_projects = list(refreshed.get("projects") or [])
+        if not admitted_projects:
+            with suppress(ConfigError):
+                admitted_projects = list_workspace_projects(ws_root)
+        if admitted_projects:
+            first_proj_id = admitted_projects[0]
+            try:
+                first_ctx = load_workspace_project_context(ws_root, first_proj_id)
+                target_db = first_ctx.runtime_db
+                target_project_id = first_ctx.project_id or first_ctx.config.project_name
+            except ConfigError as exc:
+                _fail(
+                    f"Failed resolving admitted project {first_proj_id!r} for drain intent: {exc}",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+    else:
+        assert ctx is not None
+        target_db = ctx.runtime_db
+        target_project_id = ctx.project_id or ctx.config.project_name
+
+    intent_id: int | None = None
+    if target_db is not None:
+        with RuntimeStore(target_db) as store:
+            intent = store.enqueue_intent(
+                kind=ControlIntentKind.DRAIN,
+                spec_id=DAEMON_CONTROL_SPEC_ID,
+                project_id=target_project_id,
+                payload={
+                    "target_pid": target_pid,
+                    "daemon_nonce": daemon_nonce,
+                    "target_mode": target_mode,
+                },
+            )
+            intent_id = intent.id
+
+    # Optionally send SIGUSR1 ONLY after re-verifying the lock is still held by (pid, nonce).
+    signaled = False
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        recheck = inspect_daemon_status(lock_path, state_path, receipt_path)
+        recheck_holder = recheck.get("lock_holder") or {}
+        if (
+            recheck.get("alive")
+            and recheck_holder.get("pid") == target_pid
+            and recheck_holder.get("daemon_nonce") == daemon_nonce
+            and recheck.get("holder_mode") == target_mode
+        ):
+            try:
+                os.kill(target_pid, sigusr1)
+                signaled = True
+            except (ProcessLookupError, PermissionError):
+                signaled = False
+
+    if target_db is None and not signaled:
+        _fail(
+            "Unable to deliver drain request: no admitted project runtime.db found and SIGUSR1 "
+            "could not be delivered.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    if not wait:
+        accepted_payload: dict[str, Any] = {
+            "ok": True,
+            "already_stopped": False,
+            "drained": False,
+            "draining": True,
+            "all_projects": all_projects,
+            "mode": target_mode,
+            "pid": target_pid,
+            "daemon_nonce": daemon_nonce,
+            "intent_id": intent_id,
+            "signaled": signaled,
+        }
+        if json_mode:
+            _emit_json(accepted_payload)
+        else:
+            console.print(
+                f"[cyan]Requested graceful drain[/cyan] for {rich_escape(target_mode)} "
+                f"(pid={target_pid}, intent_id={intent_id}, signaled={signaled})."
+            )
+        return
+
+    deadline = time.monotonic() + timeout_sec
+    current = inspect_daemon_status(lock_path, state_path, receipt_path)
+    while True:
+        cur_holder = current.get("lock_holder") or {}
+        same_daemon_holding = (
+            bool(current.get("lock_held"))
+            and cur_holder.get("pid") == target_pid
+            and cur_holder.get("daemon_nonce") == daemon_nonce
+        )
+        if not same_daemon_holding:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_msg = (
+                f"Timed out after {timeout_sec:g}s waiting for {target_mode} (pid={target_pid}) "
+                "to drain; daemon was left running."
+            )
+            if json_mode:
+                _emit_json(
+                    {
+                        "ok": False,
+                        "already_stopped": False,
+                        "drained": False,
+                        "timed_out": True,
+                        "all_projects": all_projects,
+                        "mode": target_mode,
+                        "pid": target_pid,
+                        "daemon_nonce": daemon_nonce,
+                        "intent_id": intent_id,
+                        "signaled": signaled,
+                        "in_flight_count": current.get("in_flight_count", 0),
+                        "in_flight_specs": current.get("in_flight_specs", []),
+                        "error": timeout_msg,
+                        "exit_code": 124,
+                    }
+                )
+            else:
+                err_console.print(f"[bold yellow]Timeout:[/bold yellow] {rich_escape(timeout_msg)}")
+            raise typer.Exit(code=124)
+        time.sleep(min(poll_interval, remaining))
+        current = inspect_daemon_status(lock_path, state_path, receipt_path)
+
+    receipt = current.get("last_receipt")
+    receipt_ok = (
+        isinstance(receipt, dict)
+        and receipt.get("daemon_nonce") == daemon_nonce
+        and receipt.get("pid") == target_pid
+        and str(receipt.get("mode") or "").strip().lower() == target_mode
+        and receipt.get("exit_reason") == "drained"
+        and receipt.get("interrupted_in_flight") == 0
+    )
+    if not receipt_ok:
+        err_msg = (
+            f"Daemon {target_mode} (pid={target_pid}) exited without a matching clean drain "
+            "receipt (it may have crashed or been terminated via SIGTERM)."
+        )
+        if json_mode:
+            _emit_json(
+                {
+                    "ok": False,
+                    "already_stopped": False,
+                    "drained": False,
+                    "all_projects": all_projects,
+                    "mode": target_mode,
+                    "pid": target_pid,
+                    "daemon_nonce": daemon_nonce,
+                    "intent_id": intent_id,
+                    "signaled": signaled,
+                    "receipt": receipt,
+                    "error": err_msg,
+                    "exit_code": 1,
+                }
+            )
+        else:
+            err_console.print(f"[bold red]Error:[/bold red] {rich_escape(err_msg)}")
+        raise typer.Exit(code=1)
+
+    done_payload: dict[str, Any] = {
+        "ok": True,
+        "already_stopped": False,
+        "drained": True,
+        "all_projects": all_projects,
+        "mode": target_mode,
+        "pid": target_pid,
+        "daemon_nonce": daemon_nonce,
+        "intent_id": intent_id,
+        "signaled": signaled,
+        "receipt": receipt,
+    }
+    if json_mode:
+        _emit_json(done_payload)
+    else:
+        console.print(
+            f"[green]Drained {rich_escape(target_mode)} cleanly[/green] "
+            f"(pid={target_pid}, interrupted_in_flight=0)."
         )
 
 
@@ -3726,6 +4192,64 @@ def cmd_bot_setup(
         )
         if verification is not None:
             render_bot_verification(verification, console)
+
+
+# ----------------------------------------------------------------------
+# `db` subcommands (WAL-Safe Online SQLite Backup)
+# ----------------------------------------------------------------------
+
+
+@db_app.command("backup")
+def cmd_db_backup(
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination path for the standalone SQLite backup file.",
+        ),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite",
+            help="Overwrite an existing regular file at `--output`.",
+        ),
+    ] = False,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Create a crash-consistent, integrity-checked WAL-safe backup of `runtime.db`."""
+    ctx, _spec_store, _lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    if output is not None:
+        dest_path = output
+    else:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        dest_path = ctx.state_dir / "backups" / f"runtime-{stamp}.db"
+
+    try:
+        meta = backup_runtime_db(ctx.runtime_db, dest_path, overwrite=overwrite)
+    except (FileNotFoundError, FileExistsError, ValueError, OSError, sqlite3.Error) as exc:
+        _fail(str(exc), json_mode=json_mode, exit_code=1)
+        return
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "project_id": ctx.project_id or ctx.config.project_name,
+        **meta,
+    }
+    if json_mode:
+        _emit_json(payload)
+    else:
+        console.print(
+            f"[green]Backed up runtime.db[/green] -> "
+            f"[bold]{rich_escape(str(meta['backup_path']))}[/bold] "
+            f"({meta['size_bytes']} bytes, integrity_ok={meta['integrity_ok']})"
+        )
 
 
 def main() -> None:
