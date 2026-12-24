@@ -5,7 +5,7 @@ ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engin
 ## Core Architectural Invariants
 
 1. **Flat Package Layout & Pure Tool Repository**:
-   - Python code lives at `forgecruise/` at the repository root (`import forgecruise.*`). Do not re-introduce a `src/` wrapper directory.
+   - Python code lives at `forgecruise/` at the repository root (`import forgecruise.*`), with the decomposed engine package at `forgecruise/engine/` (`workflow.py`, `planner.py`, `convergence.py`, `merge_queue.py`, `promotion.py`, `reconciler.py`), shared composition in `forgecruise/factory.py`, read-only projections in `forgecruise/projections.py`, shared host helpers in `forgecruise/hosts/_common.py`, and shared stdin runner protocol in `forgecruise/runners/_protocol.py`. Do not re-introduce a `src/` wrapper directory.
    - Keep this repository a clean, reusable open-source engine: never commit instance-specific `.forgecruise/config.yaml`, bot installation IDs, or operational `specs/` into the tool repository root (host operational specs in an external control-plane workspace).
 2. **1 Spec = 1 Isolated Git Worktree & 1 Pull Request**:
    - Engineers author Markdown + YAML contracts in `specs/active/<ID>-<slug>/spec.md` (either inside a single target repository or inside an external multi-project control-plane workspace).
@@ -17,16 +17,16 @@ ForgeCruise is a self-hosted, GitHub-first autonomous software engineering engin
    - `circuit_breaker_tripped`: Review or verification failed after `max_autofix_rounds` (default `2`), or Git conflict occurred.
    - `awaiting_pr_approval`: Protected target branch (`main`, `master`, `release/*`) awaiting human PR approval after clean verification.
 4. **Control-Plane Truth & Sandbox Hygiene**:
-   - All `git` subprocesses inside `WorkspaceSandbox` must disable hooks (`-c core.hooksPath=/dev/null`).
-   - Agent and verification subprocesses run with a minimal sanitized environment whitelist.
-   - Path boundaries and `verify_cmd` exit status are verified deterministically by the Python control plane.
+   - All `git` subprocesses inside `WorkspaceSandbox` must disable hooks (`-c core.hooksPath=/dev/null`) and harden symlink/path-boundary checks.
+   - Agent and verification subprocesses run with a minimal sanitized environment whitelist; `fc/state` handoff CAS and ephemeral remote Spec archival are `flock`-guarded with zero `--autostash`.
+   - Path boundaries and `verify_cmd` exit status are verified deterministically by the Python control plane (no unsandboxed host PoC execution gate).
 5. **Single Mutation Surface & Read-Only Web Console**:
-   - All mutations flow through Git, `forgecruise` CLI commands, and native Pull Requests.
-   - FastAPI `/api/*` exposes strictly read-only `GET` and SSE (`/api/events`) endpoints.
-   - Keep `web/` focused on three precision views (`Board`, `Runs`, `Harness`).
+   - All mutations flow through Git, `forgecruise` CLI commands (or queued `control_intents` drained by the single-writer `ConcurrentScheduler` under `ProcessFileLock`), and native Pull Requests.
+   - FastAPI `/api/*` opens SQLite in `mode=ro` and exposes strictly read-only `GET` and single-poller async SSE (`/api/events` with cursor/epoch/`reset` contract) endpoints.
+   - Keep `web/` focused on three precision views (`Specs`, `Runs`, `Harness`), rendering backend-computed `ReviewFinding.delta` with `react-markdown` + `remark-gfm` (raw HTML disabled).
 6. **Epistemic Reviewer Isolation**:
    - Harness diagnostics and Improvement Suggestions are strictly read-only advisories.
-   - Active Git-persisted `Lessons` (`specs/lessons/*.yaml`) are injected into Coding and Auto-Fix runs only, and must never be passed to the Independent Reviewer (`AgentRunner.run_review`).
+   - Active Git-persisted `Lessons` (`specs/lessons/*.yaml`) are injected into Coding and Auto-Fix runs only, and must never be passed to the Independent Reviewer (`AgentRunner.run_review`). Orca ADE is Coding-only (`OrcaAgentRunner` + `OrcaWorktreeObserver`); Independent Review always runs via a decoupled headless runner (`antigravity` or `codex`).
 
 ## Verification Workflow
 

@@ -1,18 +1,15 @@
 import {
   AlertTriangle,
   Archive,
-  Cpu,
   FileEdit,
   FolderGit2,
   GitBranch,
   GitMerge,
   Layers,
-  Laptop,
   Network,
   Play,
   RotateCcw,
   Search,
-  Server,
   Table2,
   User,
 } from "lucide-react";
@@ -21,6 +18,7 @@ import type { RunRecord, SpecView } from "../api/client";
 import { CopyCommand } from "../components/CopyCommand";
 import { SpecTable } from "../components/SpecTable";
 import { StacksDagView } from "../components/StacksDagView";
+import { AdeContextBadges, SpecStageBadge } from "../components/StageBadges";
 import { StatusBadge } from "../components/StatusBadge";
 import { formatElapsed } from "../utils/format";
 import {
@@ -29,6 +27,7 @@ import {
   isBlockedReady,
   isDraftSpec,
   isLiveRun,
+  isLiveSpec,
   isNeedsYouSpec,
   isPendingPromotion,
   isRunnableReady,
@@ -43,6 +42,7 @@ export interface SpecsViewProps {
   specs: SpecView[];
   runs: RunRecord[];
   defaultBranch?: string;
+  defaultMaxAutofixRounds?: number | null;
   partition: SpecPartition;
   viewMode: SpecsViewMode;
   statusFilter: string;
@@ -65,69 +65,11 @@ export interface SpecsViewProps {
 
 const KIND_OPTIONS = ["all", "feat", "fix", "refactor", "perf", "promote"] as const;
 
-function renderStageBadge(spec: SpecView) {
-  const stage = spec.handoff_stage ?? spec.handoff?.stage ?? null;
-  const host = spec.executor_host ?? spec.handoff?.executor_host ?? null;
-
-  if (stage === "dispatch" || stage === "handoff") {
-    const label = host ? `Local Dispatch · ${host}` : "Local Dispatch";
-    const isFailed =
-      spec.handoff_state === "needs_human" || spec.active_gate != null;
-    return (
-      <span
-        className={`fc-pill fc-mono ${isFailed ? "fc-pill-rose" : "fc-pill-blue"}`}
-      >
-        <Laptop className="h-3 w-3" />
-        {label}
-      </span>
-    );
-  }
-  if (stage === "converge") {
-    const label = host ? `Shared Converge · ${host}` : "Shared Converge";
-    return (
-      <span className="fc-pill fc-pill-accent fc-mono">
-        <Server className="h-3 w-3" />
-        {label}
-      </span>
-    );
-  }
-  return null;
-}
-
-function renderAdeBadges(spec: SpecView) {
-  const handoff = spec.handoff;
-  if (!handoff) return null;
-  const provider = handoff.ade_provider;
-  const workspaceRef = handoff.ade_workspace_ref;
-  const sessionRef = handoff.ade_session_ref;
-  if (!provider && !workspaceRef && !sessionRef) return null;
-
-  return (
-    <div className="flex flex-wrap items-center gap-1">
-      {provider ? (
-        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-          <Cpu className="h-2.5 w-2.5" />
-          ADE: {provider}
-        </span>
-      ) : null}
-      {workspaceRef ? (
-        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-          ws: {workspaceRef}
-        </span>
-      ) : null}
-      {sessionRef ? (
-        <span className="fc-pill fc-pill-neutral fc-mono !text-[10px]">
-          session: {sessionRef}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
 export function SpecsView({
   specs,
   runs,
   defaultBranch = "main",
+  defaultMaxAutofixRounds = null,
   partition,
   viewMode,
   statusFilter,
@@ -168,7 +110,7 @@ export function SpecsView({
     const extra: RunRecord[] = [];
     for (const spec of activePipelineSpecs) {
       if (
-        spec.status === "active" &&
+        isLiveSpec(spec) &&
         spec.latest_run_id &&
         spec.latest_run_phase &&
         !seen.has(`${spec.project_id ?? "default"}:${spec.latest_run_id}`)
@@ -181,7 +123,7 @@ export function SpecsView({
           branch_name: "",
           target_branch: spec.target_branch,
           autofix_round: spec.autofix_round ?? 0,
-          max_autofix_rounds: 2,
+          max_autofix_rounds: defaultMaxAutofixRounds ?? 0,
           pr_approved: false,
           pr_number: spec.pr_number,
           pr_url: spec.pr_url,
@@ -196,7 +138,7 @@ export function SpecsView({
       }
     }
     return [...matched, ...extra];
-  }, [runs, activePipelineSpecs]);
+  }, [runs, activePipelineSpecs, defaultMaxAutofixRounds]);
 
   useEffect(() => {
     if (liveRuns.length === 0) return;
@@ -216,7 +158,7 @@ export function SpecsView({
 
     for (const spec of activePipelineSpecs) {
       if (isNeedsYouSpec(spec)) needsYou += 1;
-      if (spec.status === "active") active += 1;
+      if (isLiveSpec(spec)) active += 1;
       if (isRunnableReady(spec)) runnable += 1;
       if (isBlockedReady(spec)) blocked += 1;
       if (isPendingPromotion(spec)) pendingPromotion += 1;
@@ -523,7 +465,7 @@ export function SpecsView({
                         {item.active_gate ? (
                           <StatusBadge value={item.active_gate} variant="gate" />
                         ) : null}
-                        {renderStageBadge(item)}
+                        <SpecStageBadge spec={item} />
                         {item.owner ? (
                           <span className="fc-pill fc-pill-neutral fc-mono">
                             <User className="h-3 w-3 opacity-70" />@{item.owner}
@@ -553,7 +495,19 @@ export function SpecsView({
                         {errorExcerpt}
                       </pre>
                     ) : null}
-                    {renderAdeBadges(item)}
+                    {item.handoff &&
+                    (item.handoff.ade_provider ||
+                      item.handoff.ade_workspace_ref ||
+                      item.handoff.ade_session_ref) ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <AdeContextBadges
+                          provider={item.handoff.ade_provider}
+                          workspaceRef={item.handoff.ade_workspace_ref}
+                          sessionRef={item.handoff.ade_session_ref}
+                          compact
+                        />
+                      </div>
+                    ) : null}
                   </div>
 
                   {item.suggested_cli ? (

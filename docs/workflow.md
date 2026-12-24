@@ -27,6 +27,10 @@ verify_cmd: null            # optional override for ProjectConfig.default_verify
 owner: null                 # optional engineer handle for team filtering / --owner me
 reviewers: []               # optional reviewer handles requested on PRs
 dispatch_mode: any          # local | shared | any
+coding_model: null          # optional per-Spec coding model override
+coding_effort: null         # none | low | medium | high | xhigh | max
+review_model: null          # optional per-Spec independent review model override
+review_effort: null         # none | low | medium | high | xhigh | max
 coding_timeout_sec: null    # optional override (default 1800s)
 review_timeout_sec: null    # optional override (default 900s)
 max_coding_continuations: null  # optional override (default 2)
@@ -50,6 +54,7 @@ Describe the problem and intended engineering outcome concisely.
 - **`target_branch`, `base_branch`, & `depends_on`**: Multi-part work chains cleanly by pointing `depends_on` at upstream Spec IDs and targeting either `main` or a shared integration branch (setting `base_branch` auto-provisions a missing integration branch on the remote). Use `forgecruise spec retarget <ID...> --target-branch <branch> [--base-branch main]` to move mutable pre-execution Specs onto a shared integration branch atomically.
 - **Integration Branches & Promotion Specs (`promote_from`)**: Create a Promotion Spec with `forgecruise spec promote <integration-branch> --into main [--merge-strategy merge]`. While `wait_for_branch_specs: true`, the Promotion Spec automatically drains all non-closed member Specs targeting `promote_from`, validates target-branch drift (`base_sync_strategy: trial_merge | merge_base | none`), runs an optional holistic zero-lessons `integration_review`, verifies the consolidated branch, and lands via `merge_strategy` (default `merge` for Promotion Specs, `squash` for normal Specs).
 - **Team Routing (`owner`, `reviewers`, `dispatch_mode`)**: Assign `owner` (auto-populated from `FORGECRUISE_OWNER` or `git config user.name`), requested `reviewers`, and `dispatch_mode` (`local`, `shared`, or `any`) so engineer laptops (`--role dispatch --owner me`) and shared servers (`--role converge`) claim the exact Specs they own.
+- **Unified Stage `(model, effort)` Overrides**: Specs can optionally declare `coding_model`, `coding_effort`, `review_model`, and `review_effort` (`none | low | medium | high | xhigh | max`) in frontmatter to override project/workspace stage defaults. ForgeCruise maps these uniformly across `agy`, `codex`, and `orca`.
 - **Timeouts & Progress-Aware Coding Continuation**: Coding defaults to `coding_timeout_sec: 1800` (30 min), Independent Review to `review_timeout_sec: 900` (15 min), and `max_coding_continuations: 2`. When a coding step hits its timeout after making real worktree diff progress, the control plane automatically invokes a bounded continuation prompt referencing the modified files (up to `max_coding_continuations`); zero-progress timeouts fail fast into bounded Auto-Fix or `circuit_breaker_tripped`.
 - **`allowed_paths` & `authorized_protected_paths`**:
   - Project-wide `protected_paths` (default: `tests/`, `.github/`, `.forgecruise/`) are blocked from autonomous modification unless a specific file or prefix is listed in `authorized_protected_paths`.
@@ -73,11 +78,10 @@ Describe the problem and intended engineering outcome concisely.
    - In **Solo / Shared-Host** (`worker_role: all`), `WorkflowEngine` creates `.forgecruise/state/worktrees/<ID>` on branch `fc/<ID>-<slug>`, injects matching `active` lessons from `specs/lessons/`, and invokes `AgentRunner.run_coding` (with progress-aware coding continuation when long runs make incremental diff progress).
    - In **Hybrid Split-Stage**, an engineer's laptop (`--role dispatch --owner me`) runs the fast inner **Dispatch** loop (coding, path guards, fast local verify/review, branch push, and `fc/state` handoff `ready_for_converge`), while the shared host (`--role converge --all-projects`) runs the **Converge** outer loop (independent review, full `converge_verify_cmd`, CI checks, and merge).
 4. **Pre-PR Path Verification**: `GitWorktreeSandbox.check_path_boundaries` inspects committed, staged, unstaged, and untracked files before committing or pushing.
-5. **Three-Layer Convergent Review & Bounded Auto-Fix**: `ReviewOrchestrator` executes `AgentRunner.run_review` in read-only mode with zero lessons injected (verified via `snapshot_worktree_state`):
+5. **Two-Layer Convergent Review & Bounded Auto-Fix**: `ReviewOrchestrator` executes `AgentRunner.run_review` in read-only mode with zero lessons injected (verified via `snapshot_worktree_state`):
    - **Layer 1 (Frozen-Delta & Convergence Guard)**: Auto-Fix re-reviews (`round >= 1`) audit only the frozen Round-0 Issue Ledger plus `delta_changed_files`, downgrading out-of-scope blocking claims to `minor` and halting stagnant or oscillating loops early.
    - **Layer 2 (Sharded Round-0 & Skeptic Verifier)**: Large Round-0 diffs partition deterministically into module-affinity shards reviewed in parallel; an independent Skeptic Verifier adversarially challenges blocking claims and refutes false positives (`refuted_by_verifier`) before Auto-Fix runs.
-   - **Layer 3 (Ephemeral Sandbox PoC Gate — "No Repro, No Block")**: When `review_policy.poc_gate_mode` is `core_paths` or `blocking_only`, remaining eligible blocking findings require a minimal reproducer test executed inside an isolated detached scratch worktree (`<state_dir>/poc-scratch/<uuid>`). Tests that pass on unfixed code (or non-reproducible claims) are refuted (`refuted_by_poc`, downgraded to `minor`); genuine failing tests stay blocking (`confirmed_by_poc`) and inject their bounded failing PoC reproducer block into the next Auto-Fix prompt; syntax/import/collection/timeout errors are classified `inconclusive` and governed by `poc_inconclusive_policy` (`keep_blocking` by default).
-   - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles.
+   - Any confirmed blocking (`Blocker` or `Major`) finding triggers up to `max_autofix_rounds` repair cycles (unsandboxed host PoC execution is intentionally excluded so review never runs untrusted agent-authored code on the host).
 6. **Control-Plane Verification & Merge**: `GitWorktreeSandbox.run_verify` executes `verify_cmd` and checks `GitHostAdapter` CI status across GitHub, GitLab, or Bitbucket. Non-protected branches land immediately via the configured `merge_strategy`; protected branches pause at `awaiting_pr_approval` until approved, then merge and archive the Spec to `specs/archive/`.
 
 ## Integrating with Orca & Interactive ADEs
@@ -88,9 +92,9 @@ ForgeCruise supports two complementary ADE workflows while keeping the Python co
 
 Configure `.forgecruise/local.yaml` on an engineer workstation with `sandbox: orca`, `runner: orca`, and a decoupled headless `review_runner: antigravity` (or `codex`):
 
-- ForgeCruise creates background Orca-tracked worktrees and drives Coding plus Auto-Fix rounds inside one continuous visible Orca chat session (`session_ref`), so engineers can inspect live progress or take over immediately if `circuit_breaker_tripped` fires.
-- Status transitions (`in-progress`, `in-review`, `completed`), cross-platform PR/MR links (GitHub, GitLab, Bitbucket via `orca reference add`), and `--unread` sidebar attention badges on `Needs You` gates project automatically to Orca without ever stealing window focus (`orca open` is never invoked).
-- Independent Review runs in headless OS-sandboxed mode with zero lessons injected (or, when `review_runner` is omitted with `runner: orca`, in an isolated fresh Orca session guarded by read-only worktree snapshot assertions).
+- ForgeCruise creates background Orca-tracked worktrees and drives **Coding and Auto-Fix rounds** inside one continuous visible Orca chat session (`session_ref`), so engineers can inspect live progress or take over immediately if `circuit_breaker_tripped` fires.
+- Status transitions (`in-progress`, `in-review`, `completed`), cross-platform PR/MR links (GitHub, GitLab, Bitbucket via `orca reference add`), and `--unread` sidebar attention badges on `Needs You` gates project automatically through `OrcaWorktreeObserver` without ever stealing window focus (`orca open` is never invoked).
+- Independent Review is strictly decoupled from Orca: `OrcaAgentRunner` is Coding-only, and Independent Review always runs via a headless OS-sandboxed `review_runner` (`antigravity` or `codex`) with zero lessons injected.
 
 ### Approach B: ADE-Agnostic Atomic CLI Primitives & Zero-Token Automations
 

@@ -32,6 +32,25 @@ export interface ListRunsFilters extends ScopeFilters {
   limit?: number;
 }
 
+export interface LiveSseEvent {
+  eventType: string;
+  projectId: string | null;
+  runId: string | null;
+  specId: string | null;
+  cursor: string | null;
+  eventId: number | null;
+  eventEpoch: string | null;
+  latestEventId: number | null;
+  reason: string | null;
+}
+
+export interface LiveEventsOptions extends ScopeFilters {
+  enabled?: boolean;
+  sinceId?: number | null;
+  eventEpoch?: string | null;
+  streamGeneration?: number;
+}
+
 type QueryValue = string | number | boolean | undefined;
 
 function withQuery(basePath: string, params: Record<string, QueryValue>): string {
@@ -112,7 +131,8 @@ export const apiClient = {
 
 export type SseConnectionState = "connecting" | "live" | "offline";
 
-const SSE_EVENT_NAMES = [
+export const SSE_EVENT_NAMES = [
+  "reset",
   "spec.created",
   "spec.updated",
   "spec.approved",
@@ -120,28 +140,118 @@ const SSE_EVENT_NAMES = [
   "spec.retried",
   "run.started",
   "run.phase_changed",
+  "run.coding_continuation",
+  "run.handed_off",
   "run.merge_queued",
   "run.merge_reverified",
+  "run.merge_blocked",
   "run.needs_human",
   "run.merged",
   "run.aborted",
   "run.recovered",
+  "review.skeptic_verified",
+  "branch.provisioned",
   "scheduler.deferred",
+  "daemon.error",
+  "host.warning",
+  "archive.pending_compensation",
   "pr.approved",
   "lesson.updated",
   "handoff.updated",
 ] as const;
 
+function parseSseMessage(fallbackType: string, evt: Event): LiveSseEvent {
+  const msg = evt as MessageEvent;
+  const rawData = typeof msg.data === "string" ? msg.data.trim() : "";
+  const lastEventId =
+    typeof msg.lastEventId === "string" && msg.lastEventId.trim()
+      ? msg.lastEventId.trim()
+      : null;
+
+  let resolvedType = fallbackType;
+  let projectId: string | null = null;
+  let runId: string | null = null;
+  let specId: string | null = null;
+  let eventId: number | null = null;
+  let eventEpoch: string | null = null;
+  let latestEventId: number | null = null;
+  let reason: string | null = null;
+
+  if (rawData) {
+    try {
+      const parsed = JSON.parse(rawData) as Record<string, unknown>;
+      if (typeof parsed.event_type === "string" && parsed.event_type.trim()) {
+        resolvedType = parsed.event_type.trim();
+      }
+      if (typeof parsed.project_id === "string" && parsed.project_id.trim()) {
+        projectId = parsed.project_id.trim();
+      }
+      if (typeof parsed.run_id === "string" && parsed.run_id.trim()) {
+        runId = parsed.run_id.trim();
+      }
+      if (typeof parsed.spec_id === "string" && parsed.spec_id.trim()) {
+        specId = parsed.spec_id.trim();
+      }
+      if (typeof parsed.id === "number" && Number.isFinite(parsed.id)) {
+        eventId = parsed.id;
+      }
+      if (typeof parsed.event_epoch === "string" && parsed.event_epoch.trim()) {
+        eventEpoch = parsed.event_epoch.trim();
+      }
+      if (
+        typeof parsed.latest_event_id === "number" &&
+        Number.isFinite(parsed.latest_event_id)
+      ) {
+        latestEventId = parsed.latest_event_id;
+      }
+      if (typeof parsed.reason === "string" && parsed.reason.trim()) {
+        reason = parsed.reason.trim();
+      }
+    } catch {
+      // Non-JSON payload; fall back to named event type
+    }
+  }
+
+  let cursor = lastEventId;
+  if (!cursor) {
+    const seq = eventId ?? latestEventId;
+    if (seq != null) {
+      cursor = eventEpoch ? `${eventEpoch}:${seq}` : String(seq);
+    }
+  }
+
+  return {
+    eventType: resolvedType,
+    projectId,
+    runId,
+    specId,
+    cursor,
+    eventId,
+    eventEpoch,
+    latestEventId,
+    reason,
+  };
+}
+
 export function useLiveEvents(
-  onEvent: (eventType: string) => void,
-  filters?: ScopeFilters,
+  onEvent: (event: LiveSseEvent) => void,
+  options?: LiveEventsOptions,
 ): SseConnectionState {
   const [state, setState] = useState<SseConnectionState>("connecting");
   const callbackRef = useRef(onEvent);
   callbackRef.current = onEvent;
 
-  const project = filters?.project?.trim() || "";
-  const owner = filters?.owner?.trim() || "";
+  const enabled = options?.enabled ?? true;
+  const project = options?.project?.trim() || "";
+  const owner = options?.owner?.trim() || "";
+  const sinceId =
+    typeof options?.sinceId === "number" &&
+    Number.isFinite(options.sinceId) &&
+    options.sinceId >= 0
+      ? Math.floor(options.sinceId)
+      : undefined;
+  const eventEpoch = options?.eventEpoch?.trim() || "";
+  const streamGeneration = options?.streamGeneration ?? 0;
 
   useEffect(() => {
     if (typeof EventSource === "undefined") {
@@ -149,7 +259,16 @@ export function useLiveEvents(
       return;
     }
 
+    if (!enabled) {
+      setState("connecting");
+      return;
+    }
+
+    setState("connecting");
+
     const eventsUrl = withQuery("/api/events", {
+      since_id: sinceId,
+      epoch: eventEpoch || undefined,
       project: project || undefined,
       owner: owner || undefined,
     });
@@ -163,29 +282,18 @@ export function useLiveEvents(
       setState("offline");
     };
 
-    const emit = (eventType: string) => {
+    const emit = (fallbackType: string, evt: Event) => {
       setState("live");
-      callbackRef.current(eventType);
+      callbackRef.current(parseSseMessage(fallbackType, evt));
     };
 
     source.onmessage = (evt) => {
-      let resolvedType = "message";
-      if (typeof evt.data === "string" && evt.data.trim()) {
-        try {
-          const parsed = JSON.parse(evt.data) as { event_type?: unknown };
-          if (typeof parsed.event_type === "string" && parsed.event_type.trim()) {
-            resolvedType = parsed.event_type.trim();
-          }
-        } catch {
-          // Non-JSON payload; fall back to generic message scope
-        }
-      }
-      emit(resolvedType);
+      emit("message", evt);
     };
 
     const listeners: Array<[string, EventListener]> = [];
     for (const evtName of SSE_EVENT_NAMES) {
-      const listener: EventListener = () => emit(evtName);
+      const listener: EventListener = (evt) => emit(evtName, evt);
       source.addEventListener(evtName, listener);
       listeners.push([evtName, listener]);
     }
@@ -196,7 +304,7 @@ export function useLiveEvents(
       }
       source.close();
     };
-  }, [project, owner]);
+  }, [enabled, project, owner, sinceId, eventEpoch, streamGeneration]);
 
   return state;
 }

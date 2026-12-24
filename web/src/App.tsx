@@ -14,6 +14,7 @@ import {
   apiClient,
   useLiveEvents,
   type HarnessSnapshot,
+  type LiveSseEvent,
   type OverviewResponse,
   type ProjectSummary,
   type RunRecord,
@@ -33,6 +34,7 @@ import { RunsView } from "./views/RunsView";
 import { SpecsView } from "./views/SpecsView";
 
 type ThemeMode = "light" | "dark";
+type ResourceKey = "projects" | "overview" | "specs" | "runs" | "harness";
 
 const OWNER_STORAGE_KEY = "fc-owner-handle";
 const OWNER_ALL = "__all__";
@@ -50,11 +52,35 @@ interface RunSelection {
 }
 
 interface RefreshScope {
+  projects: boolean;
   overview: boolean;
   specs: boolean;
   runs: boolean;
   harness: boolean;
 }
+
+interface SseWatermark {
+  scopeKey: string;
+  sinceId: number;
+  eventEpoch: string | null;
+  generation: number;
+}
+
+const EMPTY_REFRESH_SCOPE: RefreshScope = {
+  projects: false,
+  overview: false,
+  specs: false,
+  runs: false,
+  harness: false,
+};
+
+const TERMINAL_RUN_EVENTS = new Set<string>([
+  "run.merged",
+  "run.aborted",
+  "run.needs_human",
+  "run.recovered",
+  "run.handed_off",
+]);
 
 function readInitialTheme(): ThemeMode {
   if (typeof window === "undefined") return "light";
@@ -84,21 +110,66 @@ function resolveInitialOwnerMode(rawOwner: string): string {
   return rawOwner;
 }
 
-function scopeForEventType(eventType: string): RefreshScope {
+export function scopeForEventType(eventType: string): RefreshScope {
   const normalized = eventType.trim().toLowerCase();
+  if (TERMINAL_RUN_EVENTS.has(normalized)) {
+    return {
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: true,
+    };
+  }
   if (normalized.startsWith("run.")) {
-    return { overview: true, specs: true, runs: true, harness: false };
+    return {
+      projects: false,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: false,
+    };
   }
   if (normalized === "lesson.updated" || normalized.startsWith("lesson.")) {
-    return { overview: false, specs: false, runs: false, harness: true };
+    return {
+      projects: false,
+      overview: true,
+      specs: false,
+      runs: false,
+      harness: true,
+    };
   }
   if (normalized.startsWith("spec.")) {
-    return { overview: true, specs: true, runs: false, harness: false };
+    return {
+      projects: true,
+      overview: true,
+      specs: true,
+      runs: false,
+      harness: false,
+    };
   }
-  if (normalized.startsWith("pr.") || normalized.startsWith("handoff.")) {
-    return { overview: true, specs: true, runs: true, harness: false };
+  if (
+    normalized.startsWith("pr.") ||
+    normalized.startsWith("handoff.") ||
+    normalized.startsWith("branch.") ||
+    normalized.startsWith("review.") ||
+    normalized.startsWith("scheduler.")
+  ) {
+    return {
+      projects: false,
+      overview: true,
+      specs: true,
+      runs: true,
+      harness: false,
+    };
   }
-  return { overview: true, specs: true, runs: true, harness: true };
+  return {
+    projects: true,
+    overview: true,
+    specs: true,
+    runs: true,
+    harness: true,
+  };
 }
 
 function BrandMark() {
@@ -158,6 +229,11 @@ export function App() {
   const [specs, setSpecs] = useState<SpecView[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [harness, setHarness] = useState<HarnessSnapshot | null>(null);
+  const [sseWatermark, setSseWatermark] = useState<SseWatermark | null>(null);
+  const [runEventRevisions, setRunEventRevisions] = useState<
+    Record<string, number>
+  >({});
+  const [resetRevision, setResetRevision] = useState(0);
   const [drawerSpec, setDrawerSpec] = useState<SpecSelection | null>(() =>
     initialUrl.spec
       ? { id: initialUrl.spec, projectId: initialUrl.project || null }
@@ -183,6 +259,8 @@ export function App() {
     }),
     [selectedProject, effectiveOwner],
   );
+
+  const scopeKey = `${selectedProject}\0${effectiveOwner}`;
 
   const isMultiProject =
     projects.length > 1 || overview?.workspace_mode === "multi_project";
@@ -238,142 +316,312 @@ export function App() {
     selectedRun,
   ]);
 
-  const scopeEpochRef = useRef(0);
+  // Filter-generation epoch + per-resource request sequence numbers prevent
+  // cross-resource cancellation while dropping out-of-order same-resource or
+  // stale-filter responses.
+  const filterEpochRef = useRef(0);
+  const resourceSeqRef = useRef<Record<ResourceKey, number>>({
+    projects: 0,
+    overview: 0,
+    specs: 0,
+    runs: 0,
+    harness: 0,
+  });
 
-  const mergeDiscoveredOwners = useCallback((loadedSpecs: SpecView[]) => {
-    setDiscoveredOwners((prev) => {
-      const merged = new Set(prev);
-      for (const item of loadedSpecs) {
-        if (item.owner && item.owner.trim()) {
-          merged.add(item.owner.trim());
-        }
-      }
-      return Array.from(merged).sort((a, b) => a.localeCompare(b));
-    });
+  const pendingScopeRef = useRef<RefreshScope>({ ...EMPTY_REFRESH_SCOPE });
+  const debounceTimerRef = useRef<number | null>(null);
+  const prevProjectRef = useRef<string>(selectedProject);
+  const ownersByProjectRef = useRef<Map<string, string[]>>(new Map());
+
+  const clearPendingDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    pendingScopeRef.current = { ...EMPTY_REFRESH_SCOPE };
   }, []);
 
-  const refreshAll = useCallback(async () => {
-    const epoch = ++scopeEpochRef.current;
-    try {
-      const [projList, ov, sp, rn, hs] = await Promise.all([
-        apiClient.listProjects().catch(() => [] as ProjectSummary[]),
-        apiClient.getOverview(activeFilters),
-        apiClient.listSpecs({ ...activeFilters, includeBody: false }),
-        apiClient.listRuns(activeFilters),
-        apiClient.getHarness(activeFilters),
+  const updateDiscoveredOwners = useCallback(
+    (loadedSpecs: SpecView[], projectKey: string, isOwnerFiltered: boolean) => {
+      const extracted = new Set<string>();
+      for (const item of loadedSpecs) {
+        if (item.owner && item.owner.trim()) {
+          extracted.add(item.owner.trim());
+        }
+      }
+      if (!isOwnerFiltered) {
+        const sorted = Array.from(extracted).sort((a, b) => a.localeCompare(b));
+        ownersByProjectRef.current.set(projectKey, sorted);
+        setDiscoveredOwners(sorted);
+        return;
+      }
+      setDiscoveredOwners((prev) => {
+        const merged = new Set(prev);
+        for (const owner of extracted) {
+          merged.add(owner);
+        }
+        const sorted = Array.from(merged).sort((a, b) => a.localeCompare(b));
+        if (sorted.length > 0) {
+          ownersByProjectRef.current.set(projectKey, sorted);
+        }
+        return sorted;
+      });
+    },
+    [],
+  );
+
+  const fetchResource = useCallback(
+    async <T,>(
+      key: ResourceKey,
+      filterEpoch: number,
+      fetcher: () => Promise<T>,
+      onApply: (data: T) => void,
+    ): Promise<{ applied: boolean; data?: T }> => {
+      const seq = ++resourceSeqRef.current[key];
+      const data = await fetcher();
+      if (
+        filterEpoch !== filterEpochRef.current ||
+        seq !== resourceSeqRef.current[key]
+      ) {
+        return { applied: false };
+      }
+      onApply(data);
+      return { applied: true, data };
+    },
+    [],
+  );
+
+  const refreshAll = useCallback(
+    async (options?: { reseedStream?: boolean }) => {
+      const fEpoch = filterEpochRef.current;
+      const currentScopeKey = scopeKey;
+      const reseedStream = Boolean(options?.reseedStream);
+
+      const results = await Promise.allSettled([
+        fetchResource(
+          "projects",
+          fEpoch,
+          () => apiClient.listProjects().catch(() => [] as ProjectSummary[]),
+          (projList) => {
+            setProjects(Array.isArray(projList) ? projList : []);
+          },
+        ),
+        fetchResource(
+          "overview",
+          fEpoch,
+          () => apiClient.getOverview(activeFilters),
+          (ov) => {
+            setOverview(ov);
+            setSseWatermark((prev) => {
+              if (!reseedStream && prev && prev.scopeKey === currentScopeKey) {
+                return prev;
+              }
+              return {
+                scopeKey: currentScopeKey,
+                sinceId: Math.max(0, ov.latest_event_id ?? 0),
+                eventEpoch: ov.event_epoch ?? null,
+                generation: (prev?.generation ?? 0) + 1,
+              };
+            });
+          },
+        ),
+        fetchResource(
+          "specs",
+          fEpoch,
+          () => apiClient.listSpecs({ ...activeFilters, includeBody: false }),
+          (sp) => {
+            setSpecs(sp);
+            updateDiscoveredOwners(
+              sp,
+              selectedProject,
+              Boolean(effectiveOwner),
+            );
+          },
+        ),
+        fetchResource(
+          "runs",
+          fEpoch,
+          () => apiClient.listRuns(activeFilters),
+          (rn) => {
+            setRuns(rn);
+          },
+        ),
+        fetchResource(
+          "harness",
+          fEpoch,
+          () => apiClient.getHarness(activeFilters),
+          (hs) => {
+            setHarness(hs);
+          },
+        ),
       ]);
-      if (epoch !== scopeEpochRef.current) {
+
+      if (fEpoch !== filterEpochRef.current) {
         return;
       }
-      const normalizedProjects = Array.isArray(projList) ? projList : [];
-      setProjects(normalizedProjects);
-      setOverview(ov);
-      setSpecs(sp);
-      setRuns(rn);
-      setHarness(hs);
-      mergeDiscoveredOwners(sp);
-      setError(null);
-    } catch (err) {
-      if (epoch !== scopeEpochRef.current) {
-        return;
+
+      const firstError = results.find(
+        (res): res is PromiseRejectedResult => res.status === "rejected",
+      );
+      if (firstError) {
+        setError(
+          firstError.reason instanceof Error
+            ? firstError.reason.message
+            : "Failed to load console data",
+        );
+      } else {
+        setError(null);
       }
-      setError(err instanceof Error ? err.message : "Failed to load console data");
-    }
-  }, [activeFilters, mergeDiscoveredOwners]);
+    },
+    [
+      activeFilters,
+      effectiveOwner,
+      fetchResource,
+      scopeKey,
+      selectedProject,
+      updateDiscoveredOwners,
+    ],
+  );
 
   const refreshScoped = useCallback(
     async (scope: RefreshScope) => {
-      const epoch = scopeEpochRef.current;
-      try {
-        const tasks: Array<Promise<void>> = [];
+      const fEpoch = filterEpochRef.current;
+      const tasks: Array<Promise<unknown>> = [];
 
-        if (scope.overview) {
-          tasks.push(
-            apiClient.getOverview(activeFilters).then((ov) => {
-              if (epoch === scopeEpochRef.current) {
-                setOverview(ov);
-              }
-            }),
-          );
-        }
-        if (scope.specs) {
-          tasks.push(
-            apiClient
-              .listSpecs({ ...activeFilters, includeBody: false })
-              .then((sp) => {
-                if (epoch === scopeEpochRef.current) {
-                  setSpecs(sp);
-                  mergeDiscoveredOwners(sp);
-                }
-              }),
-          );
-        }
-        if (scope.runs) {
-          tasks.push(
-            apiClient.listRuns(activeFilters).then((rn) => {
-              if (epoch === scopeEpochRef.current) {
-                setRuns(rn);
-              }
-            }),
-          );
-        }
-        if (scope.harness) {
-          tasks.push(
-            apiClient.getHarness(activeFilters).then((hs) => {
-              if (epoch === scopeEpochRef.current) {
-                setHarness(hs);
-              }
-            }),
-          );
-        }
+      if (scope.projects) {
+        tasks.push(
+          fetchResource(
+            "projects",
+            fEpoch,
+            () => apiClient.listProjects().catch(() => [] as ProjectSummary[]),
+            (projList) => {
+              setProjects(Array.isArray(projList) ? projList : []);
+            },
+          ),
+        );
+      }
+      if (scope.overview) {
+        tasks.push(
+          fetchResource(
+            "overview",
+            fEpoch,
+            () => apiClient.getOverview(activeFilters),
+            (ov) => {
+              setOverview(ov);
+            },
+          ),
+        );
+      }
+      if (scope.specs) {
+        tasks.push(
+          fetchResource(
+            "specs",
+            fEpoch,
+            () => apiClient.listSpecs({ ...activeFilters, includeBody: false }),
+            (sp) => {
+              setSpecs(sp);
+              updateDiscoveredOwners(
+                sp,
+                selectedProject,
+                Boolean(effectiveOwner),
+              );
+            },
+          ),
+        );
+      }
+      if (scope.runs) {
+        tasks.push(
+          fetchResource(
+            "runs",
+            fEpoch,
+            () => apiClient.listRuns(activeFilters),
+            (rn) => {
+              setRuns(rn);
+            },
+          ),
+        );
+      }
+      if (scope.harness) {
+        tasks.push(
+          fetchResource(
+            "harness",
+            fEpoch,
+            () => apiClient.getHarness(activeFilters),
+            (hs) => {
+              setHarness(hs);
+            },
+          ),
+        );
+      }
 
-        await Promise.all(tasks);
-        if (epoch === scopeEpochRef.current) {
-          setError(null);
-        }
-      } catch (err) {
-        if (epoch === scopeEpochRef.current) {
-          setError(
-            err instanceof Error ? err.message : "Failed to refresh console data",
-          );
-        }
+      if (tasks.length === 0) return;
+
+      const results = await Promise.allSettled(tasks);
+      if (fEpoch !== filterEpochRef.current) {
+        return;
+      }
+      const firstError = results.find(
+        (res): res is PromiseRejectedResult => res.status === "rejected",
+      );
+      if (firstError) {
+        setError(
+          firstError.reason instanceof Error
+            ? firstError.reason.message
+            : "Failed to refresh console data",
+        );
+      } else {
+        setError(null);
       }
     },
-    [activeFilters, mergeDiscoveredOwners],
+    [
+      activeFilters,
+      effectiveOwner,
+      fetchResource,
+      selectedProject,
+      updateDiscoveredOwners,
+    ],
   );
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    filterEpochRef.current += 1;
+    clearPendingDebounce();
 
-  // Debounced (~300ms) & event-scoped SSE refresh
-  const pendingScopeRef = useRef<RefreshScope>({
-    overview: false,
-    specs: false,
-    runs: false,
-    harness: false,
-  });
-  const debounceTimerRef = useRef<number | null>(null);
+    if (prevProjectRef.current !== selectedProject) {
+      prevProjectRef.current = selectedProject;
+      setDiscoveredOwners(
+        ownersByProjectRef.current.get(selectedProject) ?? [],
+      );
+    }
 
-  useEffect(() => {
+    void refreshAll({ reseedStream: true });
+
     return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      pendingScopeRef.current = {
-        overview: false,
-        specs: false,
-        runs: false,
-        harness: false,
-      };
+      filterEpochRef.current += 1;
+      clearPendingDebounce();
     };
-  }, [activeFilters]);
+  }, [clearPendingDebounce, refreshAll, selectedProject]);
 
   const handleSseEvent = useCallback(
-    (eventType: string) => {
-      const next = scopeForEventType(eventType);
+    (event: LiveSseEvent) => {
+      const normalized = event.eventType.trim().toLowerCase();
+      if (normalized === "reset") {
+        clearPendingDebounce();
+        setResetRevision((rev) => rev + 1);
+        void refreshAll({ reseedStream: true });
+        return;
+      }
+
+      if (event.runId) {
+        const key = `${event.projectId ?? selectedProject ?? "default"}:${event.runId}`;
+        setRunEventRevisions((prev) => ({
+          ...prev,
+          [key]: (prev[key] ?? 0) + 1,
+        }));
+      }
+
+      const next = scopeForEventType(event.eventType);
       const pending = pendingScopeRef.current;
+      pending.projects = pending.projects || next.projects;
       pending.overview = pending.overview || next.overview;
       pending.specs = pending.specs || next.specs;
       pending.runs = pending.runs || next.runs;
@@ -384,31 +632,42 @@ export function App() {
       }
       debounceTimerRef.current = window.setTimeout(() => {
         const toRun = { ...pendingScopeRef.current };
-        pendingScopeRef.current = {
-          overview: false,
-          specs: false,
-          runs: false,
-          harness: false,
-        };
+        pendingScopeRef.current = { ...EMPTY_REFRESH_SCOPE };
         debounceTimerRef.current = null;
         void refreshScoped(toRun);
       }, SSE_DEBOUNCE_MS);
     },
-    [refreshScoped],
+    [clearPendingDebounce, refreshAll, refreshScoped, selectedProject],
   );
 
-  const sseState = useLiveEvents(handleSseEvent, activeFilters);
+  const activeWatermark =
+    sseWatermark && sseWatermark.scopeKey === scopeKey ? sseWatermark : null;
+
+  const sseState = useLiveEvents(handleSseEvent, {
+    ...activeFilters,
+    enabled: activeWatermark !== null,
+    sinceId: activeWatermark?.sinceId ?? null,
+    eventEpoch: activeWatermark?.eventEpoch ?? null,
+    streamGeneration: activeWatermark?.generation ?? 0,
+  });
 
   const activeSpec = useMemo(() => {
     if (!drawerSpec) return null;
     if (drawerSpec.projectId) {
-      const exact = specs.find(
-        (item) =>
-          item.id === drawerSpec.id && item.project_id === drawerSpec.projectId,
+      return (
+        specs.find(
+          (item) =>
+            item.id === drawerSpec.id &&
+            item.project_id === drawerSpec.projectId,
+        ) ?? null
       );
-      if (exact) return exact;
     }
-    return specs.find((item) => item.id === drawerSpec.id) ?? null;
+    const unscoped = specs.find(
+      (item) => item.id === drawerSpec.id && !item.project_id,
+    );
+    if (unscoped) return unscoped;
+    const matches = specs.filter((item) => item.id === drawerSpec.id);
+    return matches.length === 1 ? matches[0] : null;
   }, [specs, drawerSpec]);
 
   const activePipelineCount = useMemo(
@@ -432,12 +691,18 @@ export function App() {
   };
 
   const handleSelectSpec = (specId: string, projectId?: string | null) => {
-    setDrawerSpec({ id: specId, projectId: projectId ?? selectedProject ?? null });
+    setDrawerSpec({
+      id: specId,
+      projectId: projectId ?? (selectedProject || null),
+    });
   };
 
   const handleOpenRun = (runId: string, projectId?: string | null) => {
     setDrawerSpec(null);
-    setSelectedRun({ id: runId, projectId: projectId ?? selectedProject ?? null });
+    setSelectedRun({
+      id: runId,
+      projectId: projectId ?? (selectedProject || null),
+    });
     setTab("runs");
   };
 
@@ -476,6 +741,7 @@ export function App() {
 
   const activeRunsCount = overview?.active_runs_count ?? 0;
   const needsYouCount = overview?.needs_you_count ?? 0;
+  const defaultMaxAutofixRounds = overview?.max_autofix_rounds ?? null;
 
   return (
     <div className="min-h-screen text-[var(--fc-text)]">
@@ -703,6 +969,7 @@ export function App() {
             specs={specs}
             runs={runs}
             defaultBranch={overview?.default_branch ?? "main"}
+            defaultMaxAutofixRounds={defaultMaxAutofixRounds}
             partition={partition}
             viewMode={viewMode}
             statusFilter={statusFilter}
@@ -732,10 +999,13 @@ export function App() {
               selectedRun?.projectId ?? (selectedProject || null)
             }
             showProjectBadge={showProjectBadges}
+            defaultMaxAutofixRounds={defaultMaxAutofixRounds}
+            runEventRevisions={runEventRevisions}
+            resetRevision={resetRevision}
             onSelectRun={(id, projectId) =>
               setSelectedRun({
                 id,
-                projectId: projectId ?? selectedProject ?? null,
+                projectId: projectId ?? (selectedProject || null),
               })
             }
             onSelectSpec={handleSelectSpec}
@@ -747,9 +1017,12 @@ export function App() {
             harness={harness}
             activeProject={selectedProject || null}
             activeOwner={effectiveOwner || null}
-            onSelectSpec={(id) => handleSelectSpec(id, selectedProject || null)}
+            defaultMaxAutofixRounds={defaultMaxAutofixRounds}
+            onSelectSpec={(id, projectId) =>
+              handleSelectSpec(id, projectId ?? (selectedProject || null))
+            }
             onOpenRun={(runId, projectId) =>
-              handleOpenRun(runId, projectId ?? selectedProject ?? null)
+              handleOpenRun(runId, projectId ?? (selectedProject || null))
             }
           />
         )}
@@ -763,10 +1036,16 @@ export function App() {
         showProjectBadge={showProjectBadges}
         onClose={() => setDrawerSpec(null)}
         onSelectSpec={(id, projectId) =>
-          handleSelectSpec(id, projectId ?? activeSpec?.project_id ?? selectedProject ?? null)
+          handleSelectSpec(
+            id,
+            projectId ?? activeSpec?.project_id ?? (selectedProject || null),
+          )
         }
         onOpenRun={(runId, projectId) =>
-          handleOpenRun(runId, projectId ?? activeSpec?.project_id ?? selectedProject ?? null)
+          handleOpenRun(
+            runId,
+            projectId ?? activeSpec?.project_id ?? (selectedProject || null),
+          )
         }
       />
     </div>

@@ -73,10 +73,26 @@ export function formatRelativeTime(
 
 export function isSafeHttpUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return false;
+  }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(trimmed);
     return parsed.protocol === "http:" || parsed.protocol === "https:";
   } catch {
     return false;
   }
+}
+
+export function sanitizeControlChars(raw: string): string {
+  return raw.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").trim();
+}
+
+export function quoteShellArg(arg: string): string {
+  const cleaned = sanitizeControlChars(arg);
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(cleaned)) {
+    return cleaned;
+  }
+  return `'${cleaned.replace(/'/g, "'\"'\"'")}'`;
 }
