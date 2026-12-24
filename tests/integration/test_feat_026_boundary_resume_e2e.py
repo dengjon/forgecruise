@@ -1640,3 +1640,150 @@ def test_promotion_resume_invalidates_grant_on_remote_promote_from_drift(
         assert gate4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert len(runner.review_calls) >= 1
         assert host.pr_calls >= 1
+
+
+def test_promotion_resume_rejects_pre_pause_fetched_remote_drift_under_local_adapter(
+    tmp_path: Path,
+) -> None:
+    """Pinned `promote_from_remote_sha` still enforces remote ancestry under `LocalGitAdapter`."""
+    from forgecruise.engine._promotion_ops import lookup_paused_promote_from_remote_sha
+
+    origin_bare = tmp_path / "origin.git"
+    origin_bare.mkdir(parents=True)
+    _git(origin_bare, "init", "--bare")
+
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(origin_bare))
+    _git(repo, "push", "-u", "origin", "main")
+
+    # Create remote integration branch feat/local-remote-stack at S0 with a protected-path edit.
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(origin_bare), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+    _git(ext_clone, "checkout", "-b", "feat/local-remote-stack", "origin/main")
+    (ext_clone / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"LocalRemote0, {name}!"\n', encoding="utf-8"
+    )
+    (ext_clone / ".github" / "workflows" / "ci.yml").write_text(
+        "name: LocalRemote0 CI\n", encoding="utf-8"
+    )
+    _git(ext_clone, "add", "-A")
+    _git(ext_clone, "commit", "-m", "feat: S0 commit on feat/local-remote-stack")
+    s0_sha = _git(ext_clone, "rev-parse", "HEAD")
+    _git(ext_clone, "push", "-u", "origin", "feat/local-remote-stack")
+
+    # Advance origin/main so merge_base would mutate the worktree if resume were wrongly allowed.
+    _git(ext_clone, "checkout", "main")
+    (ext_clone / "MAIN_SYNC.txt").write_text("from remote main\n", encoding="utf-8")
+    _git(ext_clone, "add", "MAIN_SYNC.txt")
+    _git(ext_clone, "commit", "-m", "chore: advance origin/main")
+    _git(ext_clone, "push", "origin", "main")
+    _git(repo, "fetch", "origin", "--prune")
+    _git(repo, "branch", "feat/local-remote-stack", "origin/feat/local-remote-stack")
+
+    cfg = ProjectConfig(
+        handoff_mode=HandoffMode.NONE,
+        protected_paths=[".github/", ".forgecruise/"],
+        protected_branches=["main"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    save_config(repo, cfg)
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        runner = MockRunner()
+        spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+        spec_store.ensure_dirs()
+        sandbox = GitWorktreeSandbox(
+            repo,
+            protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
+        )
+        host = LocalGitAdapter(repo, store)
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+        )
+
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="local-remote-pre-pause-drift",
+            title="Promote with pre-pause fetched drift",
+            target_branch="main",
+            promote_from="feat/local-remote-stack",
+            base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(promo.id)
+
+        # Simulate concurrent fetch updating origin/feat/local-remote-stack to S1 AFTER
+        # prepare_promotion_worktree() checks out S0 and BEFORE pause_path() snapshots the ref.
+        s1_holder: list[str] = []
+        orig_prepare = sandbox.prepare_promotion_worktree
+
+        def _prepare_then_fetch_s1(*args: object, **kwargs: object) -> object:
+            wt = orig_prepare(*args, **kwargs)  # type: ignore[arg-type]
+            if not s1_holder:
+                _git(ext_clone, "checkout", "feat/local-remote-stack")
+                (ext_clone / "app" / "concurrent.py").write_text(
+                    "CONCURRENT = 1\n", encoding="utf-8"
+                )
+                _git(ext_clone, "add", "app/concurrent.py")
+                _git(ext_clone, "commit", "-m", "feat: S1 external push before pause")
+                s1_holder.append(_git(ext_clone, "rev-parse", "HEAD"))
+                _git(ext_clone, "push", "origin", "feat/local-remote-stack")
+                _git(repo, "fetch", "origin", "--prune")
+            return wt
+
+        sandbox.prepare_promotion_worktree = _prepare_then_fetch_s1  # type: ignore[method-assign]
+
+        paused = engine.tick(spec_id=promo.id)[0]
+        assert len(s1_holder) == 1
+        s1_sha = s1_holder[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha == s0_sha
+        assert paused.worktree_path is not None
+        wt_path = Path(paused.worktree_path)
+        assert not (wt_path / "MAIN_SYNC.txt").exists()
+        # Confirm pause_path() pinned S1 while worktree HEAD and local branch remain at S0.
+        assert lookup_paused_promote_from_remote_sha(engine.runtime, paused) == s1_sha
+        assert engine.runtime.resolve_target_branch_sha("feat/local-remote-stack") == s0_sha
+
+        # 1. request_boundary_approval() MUST reject stale S0 even though pinned == live == S1.
+        with pytest.raises(ValueError, match="drifted"):
+            engine.request_boundary_approval(promo.id, run_id=paused.id, expected_sha=s0_sha)
+
+        # 2. Direct resume_promotion_after_boundary_approval() MUST also invalidate any grant
+        # and refuse to run _merge_base_hook, review, verify, or PR creation on stale S0.
+        stale_grant = BoundaryApprovalGrant(
+            run_id=paused.id,
+            base_sha=paused.base_sha or "",
+            head_sha=s0_sha,
+            spec_sha="stale-promo-digest",
+            policy_digest=engine.runtime.boundary_policy_digest(),
+            approved_entries=[],
+        )
+        resuming = store.update_run(
+            paused.model_copy(
+                update={"phase": RunPhase.IN_REVIEW, "boundary_approval": stale_grant}
+            )
+        )
+        resumed = engine.promotion.resume_promotion_after_boundary_approval(promo, resuming)
+        assert resumed.id == paused.id
+        assert resumed.phase == RunPhase.NEEDS_HUMAN
+        assert resumed.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert resumed.boundary_approval is None
+        assert "drifted" in (resumed.status_reason or "").lower()
+        assert _git(wt_path, "rev-parse", "HEAD") == s0_sha
+        assert not (wt_path / "MAIN_SYNC.txt").exists()
+        assert len(runner.review_calls) == 0
+        assert host.get_pull_request(branch_name=paused.branch_name) is None

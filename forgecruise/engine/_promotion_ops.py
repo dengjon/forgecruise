@@ -101,7 +101,7 @@ def check_promotion_source_drift(
                 f"Promotion remote source ref 'origin/{spec.promote_from}' drifted since "
                 f"Gate #2 pause (pinned {pinned_remote}, live {live_remote_sha})."
             )
-    elif live_remote_sha is not None and live_remote_sha != normalized_head:
+    if live_remote_sha is not None and live_remote_sha != normalized_head:
         rem_anc = runtime.run_target_git(
             ["merge-base", "--is-ancestor", live_remote_sha, normalized_head],
             cwd=wt_path,
