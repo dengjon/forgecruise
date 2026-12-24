@@ -2650,7 +2650,9 @@ class GitWorktreeSandbox:
 
             if not allow_dirty:
                 status_out = self._run_git(
-                    ["status", "--porcelain"], cwd=resolved_wt, check=True
+                    ["status", "--porcelain", "--untracked-files=all"],
+                    cwd=resolved_wt,
+                    check=True,
                 ).stdout
                 if status_out != "":
                     raise WorkspaceError(
@@ -2664,10 +2666,18 @@ class GitWorktreeSandbox:
                         f"does not match expected {cleaned_head}"
                     )
 
-            rm_args = ["worktree", "remove"]
-            if allow_dirty:
-                rm_args.append("--force")
-            rm_args.extend(["--", str(resolved_wt)])
+            rm_args = (
+                ["worktree", "remove", "--force", "--", str(resolved_wt)]
+                if allow_dirty
+                else [
+                    "-c",
+                    "status.showUntrackedFiles=all",
+                    "worktree",
+                    "remove",
+                    "--",
+                    str(resolved_wt),
+                ]
+            )
             self._run_git(rm_args, check=True)
             self._run_git(["worktree", "prune"], check=True)
 

@@ -1312,6 +1312,52 @@ def test_create_new_worktree_safe_cleanup_and_delete_local_branch(
         )
     assert wt.is_dir()
 
+    # Dirty worktree with untracked file STILL refused even if repo sets
+    # status.showUntrackedFiles=no in .git/config, and worktree remove enforces
+    # -c status.showUntrackedFiles=all when allow_dirty=False.
+    _git_no_hooks(temp_repo, "config", "status.showUntrackedFiles", "no")
+    try:
+        with pytest.raises(WorkspaceError, match="dirty worktree"):
+            sandbox.safe_cleanup_worktree(
+                wt,
+                expected_root=wt_root,
+                expected_branch="fc/solo-001",
+                expected_head_sha=base_sha,
+            )
+        assert dirty_file.read_text(encoding="utf-8") == "DIRTY = 1\n"
+
+        # Simulate a TOCTOU untracked file appearing right before `git worktree remove`
+        # to verify `-c status.showUntrackedFiles=all` blocks deletion in Git itself.
+        orig_run_git = sandbox._run_git
+        seen_rm_args: list[list[str]] = []
+
+        def _inject_race_untracked(
+            args: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if "worktree" in args and "remove" in args:
+                seen_rm_args.append(list(args))
+                (wt / "app" / "race_untracked.py").write_text("RACE = 1\n", encoding="utf-8")
+            return orig_run_git(args, **kwargs)
+
+        dirty_file.unlink()
+        sandbox._run_git = _inject_race_untracked  # type: ignore[method-assign]
+        try:
+            with pytest.raises(WorkspaceError):
+                sandbox.safe_cleanup_worktree(
+                    wt,
+                    expected_root=wt_root,
+                    expected_branch="fc/solo-001",
+                    expected_head_sha=base_sha,
+                )
+        finally:
+            sandbox._run_git = orig_run_git  # type: ignore[method-assign]
+        assert seen_rm_args and seen_rm_args[0][:2] == ["-c", "status.showUntrackedFiles=all"]
+        assert (wt / "app" / "race_untracked.py").read_text(encoding="utf-8") == "RACE = 1\n"
+        (wt / "app" / "race_untracked.py").unlink()
+        dirty_file.write_text("DIRTY = 1\n", encoding="utf-8")
+    finally:
+        _git_no_hooks(temp_repo, "config", "--unset", "status.showUntrackedFiles")
+
     # New commit refused when HEAD != expected_head_sha
     new_head = sandbox.commit_all(wt, "feat: new commit on solo-001")
     with pytest.raises(WorkspaceError, match="does not match expected"):
