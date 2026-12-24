@@ -23,6 +23,10 @@ from forgecruise.engine._helpers import (
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff
 from forgecruise.engine._planner_rules import plan_matches_latest_run
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
+from forgecruise.engine._promotion_ops import (
+    check_promotion_source_drift,
+    lookup_paused_promote_from_remote_sha,
+)
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
@@ -429,21 +433,16 @@ def _validate_boundary_resume_context(
     if spec.is_promotion:
         if not spec.promote_from:
             raise ValueError(f"Promotion Spec {spec.id} is missing promote_from.")
-        source_sha = runtime.resolve_target_branch_sha(spec.promote_from).strip().lower()
+        paused_remote_source_sha = lookup_paused_promote_from_remote_sha(runtime, latest)
+        if drift_reason := check_promotion_source_drift(
+            runtime,
+            spec,
+            wt_path=wt_path,
+            worktree_head_sha=normalized_sha,
+            paused_remote_source_sha=paused_remote_source_sha,
+        ):
+            raise ValueError(drift_reason)
         target_sha = runtime.resolve_target_branch_sha(spec.target_branch).strip().lower()
-        if source_sha != normalized_sha:
-            # Allow local unpushed merge_base/Auto-Fix commits on promote_from when remote tip
-            # is strictly an ancestor of the paused local HEAD; reject any external drift.
-            src_anc = runtime.run_target_git(
-                ["merge-base", "--is-ancestor", source_sha, normalized_sha],
-                cwd=wt_path,
-                check=False,
-            )
-            if src_anc.returncode != 0:
-                raise ValueError(
-                    f"Promotion source branch {spec.promote_from!r} drifted "
-                    f"(expected {normalized_sha}, live {source_sha})."
-                )
         _unpromoted, eval_spec, effective_spec_sha = (
             promotion.compute_promotion_envelope_and_digest(
                 spec,
@@ -652,6 +651,10 @@ def _claim_boundary_resume_plan(
         return None
 
     try:
+        if spec.is_promotion:
+            runtime.fetch_target_origin()
+            if runtime.handoff_enabled():
+                runtime.sync_local_target_branch_from_origin(spec.target_branch)
         (
             live_spec,
             latest,

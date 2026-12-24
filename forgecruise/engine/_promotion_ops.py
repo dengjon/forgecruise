@@ -34,6 +34,87 @@ if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator
 
 
+def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:
+    """Return lowercase SHA of `refs/remotes/origin/<branch>` if present, else `None`."""
+    proc = runtime.run_target_git(
+        ["rev-parse", "--verify", f"refs/remotes/origin/{branch}"],
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().lower()
+    return None
+
+
+def lookup_paused_promote_from_remote_sha(runtime: EngineRuntime, run: RunRecord) -> str | None:
+    """Return pinned `origin/<promote_from>` SHA from the matching Gate #2 pause event."""
+    events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    for ev in reversed(events):
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if payload.get("pause_revision") != run.pause_revision:
+            continue
+        if payload.get("gate") != NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value:
+            continue
+        raw_remote = payload.get("promote_from_remote_sha")
+        if isinstance(raw_remote, str) and raw_remote.strip():
+            return raw_remote.strip().lower()
+        break
+    return None
+
+
+def check_promotion_source_drift(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    wt_path: Path,
+    worktree_head_sha: str,
+    paused_remote_source_sha: str | None = None,
+) -> str | None:
+    """Detect external `promote_from` or `origin/<promote_from>` ref drift vs paused worktree."""
+    if not spec.promote_from:
+        return f"Promotion Spec {spec.id} is missing promote_from."
+    normalized_head = worktree_head_sha.strip().lower()
+    live_source_sha = runtime.resolve_target_branch_sha(spec.promote_from).strip().lower()
+    if live_source_sha != normalized_head:
+        # Allow local unpushed merge_base/Auto-Fix commits on promote_from when the live source
+        # tip is strictly an ancestor of the paused local HEAD; reject any external drift.
+        src_anc = runtime.run_target_git(
+            ["merge-base", "--is-ancestor", live_source_sha, normalized_head],
+            cwd=wt_path,
+            check=False,
+        )
+        if src_anc.returncode != 0:
+            return (
+                f"Promotion source branch {spec.promote_from!r} drifted "
+                f"(expected {normalized_head}, live {live_source_sha})."
+            )
+
+    live_remote_sha = resolve_remote_branch_sha(runtime, spec.promote_from)
+    if paused_remote_source_sha is not None:
+        pinned_remote = paused_remote_source_sha.strip().lower()
+        if live_remote_sha is None:
+            return (
+                f"Promotion remote source ref 'origin/{spec.promote_from}' disappeared since "
+                f"Gate #2 pause (pinned {pinned_remote})."
+            )
+        if live_remote_sha != pinned_remote:
+            return (
+                f"Promotion remote source ref 'origin/{spec.promote_from}' drifted since "
+                f"Gate #2 pause (pinned {pinned_remote}, live {live_remote_sha})."
+            )
+    elif live_remote_sha is not None and live_remote_sha != normalized_head:
+        rem_anc = runtime.run_target_git(
+            ["merge-base", "--is-ancestor", live_remote_sha, normalized_head],
+            cwd=wt_path,
+            check=False,
+        )
+        if rem_anc.returncode != 0:
+            return (
+                f"Promotion remote source ref 'origin/{spec.promote_from}' drifted "
+                f"(expected {normalized_head}, live {live_remote_sha})."
+            )
+    return None
+
+
 def compute_promotion_envelope_and_digest(
     coordinator: PromotionCoordinator,
     spec: SpecContract,
@@ -283,6 +364,31 @@ def resume_promotion_after_boundary_approval(
     if runtime.handoff_enabled():
         runtime.sync_local_target_branch_from_origin(spec.target_branch)
     live_head = runtime.sandbox.get_head_sha(wt_path)
+    paused_remote_source_sha = lookup_paused_promote_from_remote_sha(runtime, run)
+    if drift_reason := check_promotion_source_drift(
+        runtime,
+        spec,
+        wt_path=wt_path,
+        worktree_head_sha=live_head,
+        paused_remote_source_sha=paused_remote_source_sha,
+    ):
+        invalidated = runtime.store.update_run(run.model_copy(update={"boundary_approval": None}))
+        runtime.record_step(
+            invalidated.id,
+            invalidated.autofix_round,
+            StepKind.PATH_CHECK,
+            StepStatus.FAILED,
+            drift_reason,
+        )
+        return runtime.pause_cb(
+            spec,
+            invalidated,
+            (
+                f"Promotion boundary grant invalidated: {drift_reason} "
+                "Retry to audit the updated branch."
+            ),
+            handoff_stage=HandoffStage.CONVERGE,
+        )
     unpromoted, envelope_spec, promo_digest = compute_promotion_envelope_and_digest(
         coordinator,
         spec,

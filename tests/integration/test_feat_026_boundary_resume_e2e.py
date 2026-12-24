@@ -35,11 +35,14 @@ from forgecruise.models import (
     FindingSeverity,
     LedgerResolutionVerdict,
     Lesson,
+    MergeStrategy,
     NeedsHumanGate,
+    PullRequestInfo,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
     RunPhase,
+    SpecContract,
     SpecKind,
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
@@ -1347,3 +1350,293 @@ def test_promotion_autofix_timeout_continuation_and_second_gate2_under_grant(
             promo.id, expected_run_id=p_gate4.id, expected_head_sha=p_gate4.head_sha
         )
         assert landed.phase == RunPhase.MERGED
+
+
+class _RemoteBackedHostProxy:
+    """Non-LocalGitAdapter host proxy so `resolve_target_branch_sha` prefers `origin/*`."""
+
+    def __init__(self, inner: LocalGitAdapter) -> None:
+        self._inner = inner
+        self.pr_calls: int = 0
+
+    def ensure_branch(self, *, branch_name: str, base_branch: str) -> str:
+        return self._inner.ensure_branch(branch_name=branch_name, base_branch=base_branch)
+
+    def ensure_pull_request(
+        self,
+        *,
+        spec: SpecContract,
+        branch_name: str,
+        target_branch: str,
+        head_sha: str,
+        body: str,
+        force_push: bool = True,
+        refresh_number: int | None = None,
+    ) -> PullRequestInfo:
+        self.pr_calls += 1
+        return self._inner.ensure_pull_request(
+            spec=spec,
+            branch_name=branch_name,
+            target_branch=target_branch,
+            head_sha=head_sha,
+            body=body,
+            force_push=force_push,
+            refresh_number=refresh_number,
+        )
+
+    def get_pull_request(
+        self, *, branch_name: str, pr_number: int | None = None
+    ) -> PullRequestInfo | None:
+        return self._inner.get_pull_request(branch_name=branch_name, pr_number=pr_number)
+
+    def list_open_pull_requests(self, branch_prefix: str = "fc/") -> list[PullRequestInfo]:
+        return self._inner.list_open_pull_requests(branch_prefix=branch_prefix)
+
+    def set_commit_status(
+        self,
+        sha: str,
+        state: str,
+        context: str,
+        description: str = "",
+        target_url: str | None = None,
+    ) -> None:
+        self._inner.set_commit_status(
+            sha, state, context, description=description, target_url=target_url
+        )
+
+    def get_failed_checks_log(
+        self, *, pr_number: int, head_sha: str, max_bytes: int = 12288
+    ) -> str:
+        return self._inner.get_failed_checks_log(
+            pr_number=pr_number, head_sha=head_sha, max_bytes=max_bytes
+        )
+
+    def post_comment(self, *, pr_number: int, body: str) -> None:
+        self._inner.post_comment(pr_number=pr_number, body=body)
+
+    def approve_pull_request(
+        self, *, pr_number: int, approver: str = "engineer"
+    ) -> PullRequestInfo:
+        return self._inner.approve_pull_request(pr_number=pr_number, approver=approver)
+
+    def merge_pull_request(
+        self,
+        *,
+        pr_number: int,
+        target_branch: str,
+        commit_title: str,
+        merge_strategy: MergeStrategy = MergeStrategy.SQUASH,
+        delete_source_branch: bool = True,
+        expected_head_sha: str | None = None,
+    ) -> str:
+        return self._inner.merge_pull_request(
+            pr_number=pr_number,
+            target_branch=target_branch,
+            commit_title=commit_title,
+            merge_strategy=merge_strategy,
+            delete_source_branch=delete_source_branch,
+            expected_head_sha=expected_head_sha,
+        )
+
+
+def test_promotion_resume_invalidates_grant_on_remote_promote_from_drift(
+    tmp_path: Path,
+) -> None:
+    """Single-host remote-backed Promotion rejects `origin/<promote_from>` drift on resume."""
+    origin_bare = tmp_path / "origin.git"
+    origin_bare.mkdir(parents=True)
+    _git(origin_bare, "init", "--bare")
+
+    repo = _init_repo(tmp_path / "repo")
+    _git(repo, "remote", "add", "origin", str(origin_bare))
+    _git(repo, "push", "-u", "origin", "main")
+
+    # Create remote integration branch feat/remote-stack with a protected-path edit (S0).
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(origin_bare), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+    _git(ext_clone, "checkout", "-b", "feat/remote-stack", "origin/main")
+    (ext_clone / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"Remote0, {name}!"\n', encoding="utf-8"
+    )
+    (ext_clone / ".github" / "workflows" / "ci.yml").write_text(
+        "name: Remote0 CI\n", encoding="utf-8"
+    )
+    _git(ext_clone, "add", "-A")
+    _git(ext_clone, "commit", "-m", "feat: S0 commit on feat/remote-stack")
+    s0_sha = _git(ext_clone, "rev-parse", "HEAD")
+    _git(ext_clone, "push", "-u", "origin", "feat/remote-stack")
+
+    # Advance origin/main with MAIN_SYNC.txt so merge_base would mutate worktree if allowed!
+    _git(ext_clone, "checkout", "main")
+    (ext_clone / "MAIN_SYNC.txt").write_text("from remote main\n", encoding="utf-8")
+    _git(ext_clone, "add", "MAIN_SYNC.txt")
+    _git(ext_clone, "commit", "-m", "chore: advance origin/main")
+    _git(ext_clone, "push", "origin", "main")
+    _git(repo, "fetch", "origin", "--prune")
+
+    cfg = ProjectConfig(
+        handoff_mode=HandoffMode.NONE,
+        protected_paths=[".github/", ".forgecruise/"],
+        protected_branches=["main"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+        default_verify_cmd=(
+            "python3 -c 'import pathlib; assert pathlib.Path(\"MAIN_SYNC.txt\").exists()'"
+        ),
+    )
+    save_config(repo, cfg)
+
+    with RuntimeStore(runtime_db_path(repo)) as store:
+        runner = MockRunner()
+        spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+        spec_store.ensure_dirs()
+        sandbox = GitWorktreeSandbox(
+            repo,
+            protected_paths=cfg.protected_paths,
+            boundary_policy=cfg.boundary_policy,
+        )
+        host = _RemoteBackedHostProxy(LocalGitAdapter(repo, store))
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+        )
+
+        promo = spec_store.create_spec(
+            kind=SpecKind.FEAT,
+            slug="remote-promo-drift",
+            title="Promote remote stack",
+            target_branch="main",
+            promote_from="feat/remote-stack",
+            base_sync_strategy=BaseSyncStrategy.MERGE_BASE,
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(promo.id)
+
+        # 1. Round-0 pauses at Gate #2 on S0 BEFORE merge_base runs.
+        paused_0 = engine.tick(spec_id=promo.id)[0]
+        assert paused_0.phase == RunPhase.NEEDS_HUMAN
+        assert paused_0.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_0.head_sha == s0_sha
+        assert paused_0.worktree_path is not None
+        wt_path = Path(paused_0.worktree_path)
+        assert not (wt_path / "MAIN_SYNC.txt").exists()
+
+        # 2. Queue approve-boundary on S0, then push external commit S1 to origin/feat/remote-stack!
+        intent_drift = engine.request_boundary_approval(
+            promo.id, run_id=paused_0.id, expected_sha=s0_sha
+        )
+        _git(ext_clone, "checkout", "feat/remote-stack")
+        (ext_clone / "app" / "extra.py").write_text("EXTRA = 1\n", encoding="utf-8")
+        _git(ext_clone, "add", "app/extra.py")
+        _git(ext_clone, "commit", "-m", "feat: S1 external push on feat/remote-stack")
+        s1_sha = _git(ext_clone, "rev-parse", "HEAD")
+        _git(ext_clone, "push", "origin", "feat/remote-stack")
+
+        # Worker pickup MUST fetch origin, reject S1 drift, fail intent, and keep worktree intact!
+        engine.tick(spec_id=promo.id)
+        failed_intent = store.get_intent(intent_drift.id)
+        assert failed_intent is not None
+        assert failed_intent.status == ControlIntentStatus.FAILED
+        assert "drifted" in (failed_intent.error or "").lower()
+        still_paused = store.get_run(paused_0.id)
+        assert still_paused is not None
+        assert still_paused.phase == RunPhase.NEEDS_HUMAN
+        assert still_paused.boundary_approval is None
+        assert _git(wt_path, "rev-parse", "HEAD") == s0_sha
+        assert not (wt_path / "MAIN_SYNC.txt").exists()
+        assert host.pr_calls == 0
+
+        # 3. Retry against S1 -> pauses at Gate #2 on S1. Now test TOCTOU window where S2 is
+        # pushed AFTER claim succeeds and BEFORE resume_promotion_after_boundary_approval fetches!
+        engine.retry_spec(promo.id)
+        paused_1 = engine.tick(spec_id=promo.id)[0]
+        assert paused_1.phase == RunPhase.NEEDS_HUMAN
+        assert paused_1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_1.head_sha == s1_sha
+        assert paused_1.worktree_path is not None
+        wt_path_1 = Path(paused_1.worktree_path)
+
+        intent_toctou = engine.request_boundary_approval(
+            promo.id, run_id=paused_1.id, expected_sha=s1_sha
+        )
+        # Claim while origin/feat/remote-stack is still at S1 (simulating clean claim before drift).
+        plans, _deferred = engine.planner.select_dispatchable_plans(max_slots=1, spec_id=promo.id)
+        assert len(plans) == 1
+        claimed = engine.claim_spec_run(promo, plan=plans[0])
+        assert claimed is not None
+        claimed_run, _ = claimed
+        assert claimed_run.id == paused_1.id
+        assert claimed_run.boundary_approval is not None
+        assert store.get_intent(intent_toctou.id).status == ControlIntentStatus.APPLIED  # type: ignore[union-attr]
+
+        # Push S2 to origin/feat/remote-stack during the TOCTOU window!
+        (ext_clone / "app" / "extra2.py").write_text("EXTRA2 = 2\n", encoding="utf-8")
+        _git(ext_clone, "add", "app/extra2.py")
+        _git(ext_clone, "commit", "-m", "feat: S2 TOCTOU push on feat/remote-stack")
+        s2_sha = _git(ext_clone, "rev-parse", "HEAD")
+        _git(ext_clone, "push", "origin", "feat/remote-stack")
+
+        resumed_after_drift = engine.promotion.resume_promotion_after_boundary_approval(
+            promo, claimed_run
+        )
+        assert resumed_after_drift.id == paused_1.id
+        assert resumed_after_drift.phase == RunPhase.NEEDS_HUMAN
+        assert resumed_after_drift.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert resumed_after_drift.boundary_approval is None
+        assert "drifted" in (resumed_after_drift.status_reason or "").lower()
+        # Worktree was NOT mutated by _merge_base_hook and no PR/review ran!
+        assert _git(wt_path_1, "rev-parse", "HEAD") == s1_sha
+        assert not (wt_path_1 / "MAIN_SYNC.txt").exists()
+        assert len(runner.review_calls) == 0
+        assert host.pr_calls == 0
+
+        # 4. Retry on S2 -> approve S2 -> merge_base creates unpushed local M1 (origin still S2)
+        # -> verify rewind force-push on origin/feat/remote-stack is ALSO caught, while steady S2
+        # allows post-merge approve-boundary to pass cleanly!
+        engine.retry_spec(promo.id)
+        paused_2 = engine.tick(spec_id=promo.id)[0]
+        assert paused_2.head_sha == s2_sha
+        engine.request_boundary_approval(promo.id, run_id=paused_2.id, expected_sha=s2_sha)
+
+        # Resume runs merge_base -> creates local unpushed M1 containing MAIN_SYNC.txt -> pauses!
+        paused_m1 = engine.tick(spec_id=promo.id)[0]
+        assert paused_m1.id == paused_2.id
+        assert paused_m1.phase == RunPhase.NEEDS_HUMAN
+        assert paused_m1.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_m1.head_sha is not None
+        assert paused_m1.head_sha != s2_sha
+        assert paused_m1.worktree_path is not None
+        assert (Path(paused_m1.worktree_path) / "MAIN_SYNC.txt").exists()
+
+        # Verify rewind force-push (origin/feat/remote-stack -> ancestor S1) is ALSO rejected!
+        intent_rewind = engine.request_boundary_approval(
+            promo.id, run_id=paused_m1.id, expected_sha=paused_m1.head_sha
+        )
+        _git(ext_clone, "push", "--force", "origin", f"{s1_sha}:refs/heads/feat/remote-stack")
+        engine.tick(spec_id=promo.id)
+        failed_rewind = store.get_intent(intent_rewind.id)
+        assert failed_rewind is not None
+        assert failed_rewind.status == ControlIntentStatus.FAILED
+        assert "drifted" in (failed_rewind.error or "").lower()
+
+        # Restore origin/feat/remote-stack to pinned S2 -> post-merge approval resumes cleanly!
+        _git(ext_clone, "push", "--force", "origin", f"{s2_sha}:refs/heads/feat/remote-stack")
+        _git(repo, "fetch", "origin", "--prune")
+        engine.request_boundary_approval(
+            promo.id, run_id=paused_m1.id, expected_sha=paused_m1.head_sha
+        )
+        gate4 = engine.tick(spec_id=promo.id)[0]
+        assert gate4.id == paused_2.id
+        assert gate4.phase == RunPhase.NEEDS_HUMAN
+        assert gate4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert len(runner.review_calls) >= 1
+        assert host.pr_calls >= 1

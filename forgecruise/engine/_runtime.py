@@ -665,6 +665,13 @@ class EngineRuntime:
             "waivable": eff_check.waivable,
             "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
         }
+        if spec.is_promotion and spec.promote_from:
+            remote_proc = self.run_target_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{spec.promote_from}"],
+                check=False,
+            )
+            if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+                extra_payload["promote_from_remote_sha"] = remote_proc.stdout.strip().lower()
         if prev_head_sha is not None:
             extra_payload["prev_head_sha"] = prev_head_sha
         return self.pause_needs_human(
