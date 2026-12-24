@@ -1557,3 +1557,15 @@ def test_member_json_and_config_precedence_with_real_runner_argv_capture(tmp_pat
     for argv in codex_argvs:
         assert argv[argv.index("-m") + 1] == "astra-6.3"
         assert "model_reasoning_effort=medium" in argv
+
+
+def test_load_trusted_workspace_reports_corrupt_local_yaml_honestly(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / ".forgecruise"
+    cfg_dir.mkdir(parents=True)
+    # Malformed YAML error message does not contain the word "invalid"
+    (cfg_dir / "config.yaml").write_text("review_policy: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(pbr.ReviewToolError) as exc_info:
+        pbr.load_trusted_workspace(tmp_path)
+    assert exc_info.value.exit_code == pbr.EXIT_USAGE_OR_GATE
+    assert "Corrupt ForgeCruise configuration" in str(exc_info.value)

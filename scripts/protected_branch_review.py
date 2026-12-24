@@ -288,7 +288,7 @@ def load_trusted_workspace(
             find_single_repo_root(resolved_root) == resolved_root
             or find_workspace_root(resolved_root) == resolved_root
         )
-        if has_local_cfg and "invalid" in str(exc).lower():
+        if has_local_cfg and "no project was selected" not in str(exc).lower():
             raise ReviewToolError(
                 f"Corrupt ForgeCruise configuration at {resolved_root}: {exc}",
                 exit_code=EXIT_USAGE_OR_GATE,
