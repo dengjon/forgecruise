@@ -331,17 +331,82 @@ def split_unified_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
     return result
 
 
+def _head_matches_worktree(
+    sandbox: WorkspaceSandbox | None,
+    worktree_path: Path | None,
+    head_sha: str | None,
+) -> bool:
+    """Return True when `head_sha` matches `worktree_path`'s checked-out `HEAD`."""
+    if not head_sha or worktree_path is None or not worktree_path.is_dir():
+        return False
+    if sandbox is None:
+        return True
+    get_head = getattr(sandbox, "get_head_sha", None)
+    if not callable(get_head):
+        return False
+    try:
+        current_head = get_head(worktree_path)
+    except Exception:
+        return False
+    return isinstance(current_head, str) and current_head.strip() == head_sha.strip()
+
+
+def _read_worktree_file_lines(
+    worktree_path: Path | None,
+    norm_path: str,
+) -> tuple[list[str] | None, bool]:
+    """Read UTF-8 lines of `norm_path` from live `worktree_path` with symlink containment."""
+    if worktree_path is None or not worktree_path.is_dir():
+        return None, False
+    if (
+        not norm_path
+        or norm_path == "."
+        or "\x00" in norm_path
+        or norm_path.startswith("/")
+        or norm_path.endswith("/")
+        or ".." in Path(norm_path).parts
+    ):
+        return None, True
+    try:
+        root_resolved = worktree_path.resolve()
+        candidate = (worktree_path / norm_path).resolve()
+        if not candidate.is_relative_to(root_resolved):
+            return None, True
+        rel_parts = candidate.relative_to(root_resolved).parts
+        if not rel_parts or rel_parts[0].casefold() == ".git":
+            return None, True
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8", errors="replace").splitlines(), True
+        if (worktree_path / ".git").exists():
+            return None, True
+    except (OSError, RuntimeError):
+        return None, False
+    return None, False
+
+
 def _read_candidate_file_lines(
     sandbox: WorkspaceSandbox | None,
     worktree_path: Path | None,
     ref: str | None,
     norm_path: str,
+    *,
+    prefer_worktree: bool = False,
 ) -> tuple[list[str] | None, bool]:
     """Read pinned or worktree lines for `norm_path`.
+
+    When `prefer_worktree=True` (working-tree review at checked-out `HEAD`), consults
+    `worktree_path / norm_path` before pinned Git blobs so newly staged files and
+    uncommitted working-tree edits are grounded accurately.
 
     Returns `(lines, verifiable)` where `verifiable=False` signals that neither a pinned Git
     reader nor a populated worktree is available (e.g., synthetic unit-test mocks).
     """
+    wt_verifiable = False
+    if prefer_worktree and worktree_path is not None:
+        wt_lines, wt_verifiable = _read_worktree_file_lines(worktree_path, norm_path)
+        if wt_lines is not None:
+            return wt_lines, True
+
     if sandbox is not None and worktree_path is not None and ref:
         reader = getattr(sandbox, "read_pinned_file_lines", None)
         if callable(reader):
@@ -350,21 +415,11 @@ def _read_candidate_file_lines(
                 return None, True
             if isinstance(raw, list) and all(isinstance(line, str) for line in raw):
                 return raw, True
-            return None, False
+            return None, wt_verifiable
 
-    if worktree_path is not None and worktree_path.is_dir():
-        try:
-            root_resolved = worktree_path.resolve()
-            candidate = (worktree_path / norm_path).resolve()
-            if not candidate.is_relative_to(root_resolved):
-                return None, True
-            if candidate.is_file():
-                return candidate.read_text(encoding="utf-8", errors="replace").splitlines(), True
-            if (worktree_path / ".git").exists():
-                return None, True
-        except OSError:
-            return None, False
-    return None, False
+    if prefer_worktree:
+        return None, wt_verifiable
+    return _read_worktree_file_lines(worktree_path, norm_path)
 
 
 def _format_untouched_file_context(
@@ -419,6 +474,7 @@ def _extract_skeptic_context_for_findings(
     head_sha: str | None = None,
     base_sha: str | None = None,
     prev_head_sha: str | None = None,
+    allow_worktree_head: bool | None = None,
 ) -> tuple[str, list[str], set[str]]:
     """Build exact diff + missing-caller context for `findings` and report missing-context IDs.
 
@@ -429,6 +485,12 @@ def _extract_skeptic_context_for_findings(
     """
     if not findings:
         return full_diff_text, list(fallback_changed_files), set()
+
+    use_worktree_head = (
+        allow_worktree_head
+        if allow_worktree_head is not None
+        else _head_matches_worktree(sandbox, worktree_path, head_sha)
+    )
 
     file_diffs = split_unified_diff_by_file(full_diff_text) if full_diff_text.strip() else []
     diff_by_norm: dict[str, tuple[str, str]] = {}
@@ -508,15 +570,21 @@ def _extract_skeptic_context_for_findings(
         # Target path not in full_diff_text: fetch pinned/worktree context explicitly.
         fetched_lines: list[str] | None = None
         ref_used = "head"
-        for cand_ref, label in (
-            (head_sha, f"head:{head_sha[:8]}" if head_sha else "head"),
-            (prev_head_sha, f"prev:{prev_head_sha[:8]}" if prev_head_sha else "prev"),
-            (base_sha, f"base:{base_sha[:8]}" if base_sha else "base"),
+        for idx, (cand_ref, label) in enumerate(
+            (
+                (head_sha, f"head:{head_sha[:8]}" if head_sha else "head"),
+                (prev_head_sha, f"prev:{prev_head_sha[:8]}" if prev_head_sha else "prev"),
+                (base_sha, f"base:{base_sha[:8]}" if base_sha else "base"),
+            )
         ):
             if cand_ref is None and label != "head":
                 continue
             lines, _verifiable = _read_candidate_file_lines(
-                sandbox, worktree_path, cand_ref, target
+                sandbox,
+                worktree_path,
+                cand_ref,
+                target,
+                prefer_worktree=use_worktree_head and idx == 0,
             )
             if lines is not None:
                 fetched_lines = lines
@@ -2925,8 +2993,9 @@ def _verify_anchor_with_fallback(
     worktree_path: Path | None,
     head_sha: str,
     prev_head_sha: str | None,
+    allow_worktree_head: bool = False,
 ) -> tuple[bool, str]:
-    """Verify `CodeAnchor` via pinned `sandbox` (single read) when available, else worktree."""
+    """Verify `CodeAnchor` via live worktree (`head` when matching `HEAD`) or pinned `sandbox`."""
     norm_path = _normalize_rel_path(anchor.file_path)
     if not norm_path or norm_path.startswith("/") or ".." in Path(norm_path).parts:
         return False, f"invalid anchor path {anchor.file_path!r}"
@@ -2937,6 +3006,18 @@ def _verify_anchor_with_fallback(
         ref = prev_head_sha
     else:
         return False, f"unsupported anchor side {anchor.side!r}"
+
+    if anchor.side == "head" and allow_worktree_head and worktree_path is not None:
+        wt_lines, wt_verifiable = _read_worktree_file_lines(worktree_path, norm_path)
+        if wt_lines is not None:
+            return _verify_anchor_against_lines(
+                anchor,
+                norm_path=norm_path,
+                side_label="head",
+                pinned_lines=wt_lines,
+            )
+        if wt_verifiable:
+            return False, f"file {norm_path!r} does not exist in worktree (head {head_sha[:8]})"
 
     if (
         sandbox is not None
@@ -2958,7 +3039,13 @@ def _verify_anchor_with_fallback(
 
     if anchor.side != "head":
         return True, ""
-    lines, verifiable = _read_candidate_file_lines(sandbox, worktree_path, head_sha, norm_path)
+    lines, verifiable = _read_candidate_file_lines(
+        sandbox,
+        worktree_path,
+        head_sha,
+        norm_path,
+        prefer_worktree=allow_worktree_head,
+    )
     if not verifiable:
         return True, ""
     if lines is None:
@@ -2980,6 +3067,7 @@ def ground_candidate_blocking_findings(
     base_sha: str,
     prev_head_sha: str | None = None,
     diff_text: str = "",
+    allow_worktree_head: bool | None = None,
 ) -> tuple[list[ReviewFinding], list[str]]:
     """Run zero-LLM deterministic anchor grounding on candidate blocking findings unconditionally.
 
@@ -2992,6 +3080,11 @@ def ground_candidate_blocking_findings(
     downgraded = 0
     warned = 0
     effective_prev = prev_head_sha or base_sha
+    use_worktree_head = (
+        allow_worktree_head
+        if allow_worktree_head is not None
+        else _head_matches_worktree(sandbox, worktree_path, head_sha)
+    )
     synthetic_diff_paths: set[str] = set()
     if base_sha == head_sha and diff_text.strip():
         for diff_path, _chunk in split_unified_diff_by_file(diff_text):
@@ -3019,6 +3112,7 @@ def ground_candidate_blocking_findings(
                 worktree_path=worktree_path,
                 head_sha=head_sha,
                 prev_head_sha=effective_prev,
+                allow_worktree_head=use_worktree_head,
             )
             if not ok:
                 anchor_error = f"{label} invalid ({err})"
@@ -3047,11 +3141,17 @@ def ground_candidate_blocking_findings(
 
         lines: list[str] | None = None
         verifiable = False
-        for ref in (head_sha, prev_head_sha, base_sha):
-            if not ref:
+        seen_refs: set[str] = set()
+        for idx, ref in enumerate((head_sha, prev_head_sha, base_sha)):
+            if not ref or ref in seen_refs:
                 continue
+            seen_refs.add(ref)
             cand_lines, cand_verifiable = _read_candidate_file_lines(
-                sandbox, worktree_path, ref, norm_path
+                sandbox,
+                worktree_path,
+                ref,
+                norm_path,
+                prefer_worktree=use_worktree_head and idx == 0,
             )
             verifiable = verifiable or cand_verifiable
             if cand_lines is not None:
@@ -4299,6 +4399,9 @@ class ReviewOrchestrator:
         SkepticExecutionSummary | None,
     ]:
         """Run always-on deterministic grounding followed by eligible Skeptic verification."""
+        allow_worktree_head = (not use_delta) and _head_matches_worktree(
+            self.sandbox, worktree_path, head_sha
+        )
         grounded_findings, grounding_logs = ground_candidate_blocking_findings(
             findings,
             sandbox=self.sandbox,
@@ -4307,6 +4410,7 @@ class ReviewOrchestrator:
             base_sha=base_sha,
             prev_head_sha=prev_head_sha if use_delta else None,
             diff_text=diff_text,
+            allow_worktree_head=allow_worktree_head,
         )
 
         verifier_runner = self.skeptic_verifier_runner or self.runner
@@ -4388,6 +4492,7 @@ class ReviewOrchestrator:
             head_sha=head_sha,
             base_sha=base_sha,
             prev_head_sha=prev_head_sha if use_delta else None,
+            allow_worktree_head=allow_worktree_head,
         )
         context_logs = list(grounding_logs)
         if missing_context_ids:
