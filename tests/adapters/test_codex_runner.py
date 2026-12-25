@@ -32,11 +32,14 @@ from forgecruise.runners._protocol import (
     MAX_REVIEW_DIFF_BYTES,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
+    ModelUnavailableError,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
     TransientRunnerError,
     build_coding_prompt,
     build_review_prompt,
+    invocation_error,
     is_transient_runner_error,
     parse_ledger_audit_json,
     parse_review_json,
@@ -1222,7 +1225,7 @@ def test_deterministic_runner_errors(detail: str) -> None:
             "There was a network issue connecting to the server, please try again.",
             TransientRunnerError,
         ),
-        ("401 bad credentials", RunnerExecutionError),
+        ("401 bad credentials", RunnerUnavailableError),
         ("invalid JSON", RunnerExecutionError),
     ],
 )
@@ -1422,3 +1425,173 @@ def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_dif
     assert "control plane supplies the complete/sharded diff" in prompt
     assert "shell/Bash commands disabled" in prompt
     assert "git diff" not in prompt
+
+
+def test_codex_structured_jsonl_failure_classification_and_stderr_masking(tmp_path: Path) -> None:
+    """Codex JSONL failures classify cleanly on exit-0/non-zero even when stderr has warnings."""
+    spec = _sample_spec()
+    req = ReviewRequest(
+        run_id="run-cls",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    # 1. Harmless stderr output-schema warning must NOT mask structured stdout model_not_found
+    stdout_model_code = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {"code": "model_not_found", "message": "Request failed"},
+                }
+            ),
+        ]
+    )
+    run_masked = Mock(
+        return_value=subprocess.CompletedProcess(
+            ["codex"], 1, stdout=stdout_model_code, stderr="WARNING: --output-schema is beta\n"
+        )
+    )
+    with pytest.raises(ModelUnavailableError) as err1:
+        CodexRunner(runner_fn=run_masked).run_review(req)
+    assert err1.value.reason_code == "model_unavailable"
+    assert "model_not_found" in str(err1.value)
+
+    # 2. Observed PROMOTE-009/006 Codex metadata + ChatGPT account rejection on exit-0 & non-zero
+    stdout_chatgpt_reject = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t2"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "message": (
+                            "The 'gpt-6.3-astra' model is not supported when using Codex "
+                            "with a ChatGPT account."
+                        )
+                    },
+                }
+            ),
+        ]
+    )
+    stderr_meta = "WARN codex: Model metadata for 'gpt-6.3-astra' not found\n"
+    for exit_code in (0, 1):
+        run_reject = Mock(
+            return_value=subprocess.CompletedProcess(
+                ["codex"], exit_code, stdout=stdout_chatgpt_reject, stderr=stderr_meta
+            )
+        )
+        with pytest.raises(ModelUnavailableError) as err_rej:
+            CodexRunner(runner_fn=run_reject).run_review(req)
+        assert err_rej.value.reason_code == "model_unavailable"
+
+    # 3. Recovered non-terminal error event before turn.completed + assistant text succeeds
+    stdout_recovered = "\n".join(
+        [
+            json.dumps({"type": "error", "code": "rate_limit_exceeded", "message": "retrying"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json.dumps({"summary": "Recovered clean.", "findings": []}),
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed"}),
+        ]
+    )
+    run_rec = Mock(return_value=subprocess.CompletedProcess(["codex"], 0, stdout_recovered, ""))
+    res_rec = CodexRunner(runner_fn=run_rec).run_review(req)
+    assert res_rec.passed is True
+    assert res_rec.summary == "Recovered clean."
+
+
+def test_invocation_error_precedence_and_false_positive_guards(tmp_path: Path) -> None:
+    """Contextual error markers avoid false positives and keep quota/protocol precedence."""
+    # Quota + 429 -> RunnerUnavailableError (quota_exceeded), NOT transient retry
+    err_quota = invocation_error("HTTP 429: insufficient_quota for account")
+    assert type(err_quota) is RunnerUnavailableError
+    assert err_quota.reason_code == "quota_exceeded"
+    assert not is_transient_runner_error("HTTP 429: insufficient_quota")
+
+    # Rate limit / 429 / overload -> TransientRunnerError
+    for transient_msg in (
+        "HTTP 429 Too Many Requests",
+        "status code: 429",
+        "server overloaded_error",
+        "rate_limit_exceeded",
+    ):
+        assert type(invocation_error(transient_msg)) is TransientRunnerError
+        assert is_transient_runner_error(transient_msg)
+
+    # Contextual negatives MUST remain plain RunnerExecutionError (never retry, never failover)
+    for neg_msg in (
+        "syntax error at line 429 in app.py",
+        "file foo.py does not exist",
+        "output-schema warning: invalid field",
+        "invalid JSON: HTTP 503",
+        "invalid_request_error: bad parameter",
+    ):
+        err_neg = invocation_error(neg_msg)
+        assert type(err_neg) is RunnerExecutionError, (
+            f"Misclassified {neg_msg!r} as {type(err_neg)}"
+        )
+        assert not is_transient_runner_error(neg_msg)
+
+    # Structured code with generic message
+    err_code = invocation_error("upstream failed", code="model_not_found")
+    assert type(err_code) is ModelUnavailableError
+    assert err_code.reason_code == "model_unavailable"
+
+
+def test_codex_binary_disappearance_and_missing_readonly_capability(tmp_path: Path) -> None:
+    """Narrow binary spawn classification avoids misclassifying missing cwd or other files."""
+    # 1. Missing executable with valid cwd -> RunnerUnavailableError(binary_missing)
+    missing_bin = str(tmp_path / "deleted-codex")
+    run_missing = Mock(side_effect=FileNotFoundError(2, "No such file or directory", missing_bin))
+    with pytest.raises(RunnerUnavailableError) as err_bin:
+        CodexRunner(codex_bin=missing_bin, runner_fn=run_missing)._invoke(
+            [missing_bin], prompt="hi", cwd=tmp_path, timeout_sec=10
+        )
+    assert err_bin.value.reason_code == "binary_missing"
+
+    # 2. Existing executable + missing cwd -> plain RunnerExecutionError (NOT binary_missing)
+    existing_bin = tmp_path / "real-codex"
+    existing_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    existing_bin.chmod(0o755)
+    missing_cwd = tmp_path / "no-such-dir"
+    run_bad_cwd = Mock(
+        side_effect=FileNotFoundError(2, "No such file or directory", str(missing_cwd))
+    )
+    with pytest.raises(RunnerExecutionError) as err_cwd:
+        CodexRunner(codex_bin=str(existing_bin), runner_fn=run_bad_cwd)._invoke(
+            [str(existing_bin)], prompt="hi", cwd=missing_cwd, timeout_sec=10
+        )
+    assert type(err_cwd.value) is RunnerExecutionError
+
+    # 3. Missing read-only review capability raises RunnerUnavailableError
+    no_ro_cli = _write_fake_codex_cli(
+        tmp_path / "codex_no_ro_avail.py",
+        version="codex-cli 0.105.0",
+        help_text="Options:\n  --full-auto\n  --json\n",
+        argv_log=tmp_path / "no_ro_avail.json",
+    )
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-no-ro",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+a=1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+    with pytest.raises(RunnerUnavailableError) as err_ro:
+        CodexRunner(codex_bin=str(no_ro_cli)).run_review(review_req)
+    assert err_ro.value.reason_code == "runner_unavailable"

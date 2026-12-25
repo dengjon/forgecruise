@@ -2630,3 +2630,66 @@ def test_safe_load_yaml_loader_resolution_fallback_and_wrappers(
 
     if len(parsed_by_mode) == 2:
         assert parsed_by_mode["csafe"] == parsed_by_mode["fallback_safe"]
+
+
+def test_council_unavailable_seat_policy_config_validation_and_no_fallback_models(
+    tmp_path: Path,
+) -> None:
+    """CouncilPolicyConfig validates unavailable_seat_policy and forbids model fallback keys."""
+    from forgecruise.config import (
+        CouncilMemberConfig,
+        CouncilPolicyConfig,
+        ReviewPolicyConfig,
+        deep_merge_config_dicts,
+    )
+    from pydantic import ValidationError
+
+    # 1. Default is peer_runner; whitespace/case normalization works
+    default_cfg = CouncilPolicyConfig()
+    assert default_cfg.unavailable_seat_policy == "peer_runner"
+
+    normalized = CouncilPolicyConfig.model_validate(
+        {"mode": " BLOCKING ", "unavailable_seat_policy": " FAIL_CLOSED "}
+    )
+    assert normalized.mode == "blocking"
+    assert normalized.unavailable_seat_policy == "fail_closed"
+
+    with pytest.raises(ValidationError):
+        CouncilPolicyConfig.model_validate({"unavailable_seat_policy": "downgrade_model"})
+
+    # 2. Strict no-model-downgrade invariant: fallback_models / model_candidates forbidden
+    for forbidden_key in ("fallback_models", "model_candidates"):
+        with pytest.raises(ValidationError):
+            CouncilMemberConfig.model_validate(
+                {"runner": "codex", "model": "gpt-6.3-astra", forbidden_key: ["gpt-6-luna"]}
+            )
+        with pytest.raises(ValidationError):
+            CouncilPolicyConfig.model_validate({forbidden_key: ["gpt-6-luna"]})
+
+    # 3. Layered deep_merge_config_dicts override & council: null / members: [] preservation
+    base = {
+        "review_policy": {
+            "council": {
+                "mode": "blocking",
+                "unavailable_seat_policy": "peer_runner",
+                "members": [{"runner": "codex", "model": "gpt-6.3-astra"}],
+            }
+        }
+    }
+    override = {
+        "review_policy": {
+            "council": {
+                "unavailable_seat_policy": "fail_closed",
+                "members": [],
+            }
+        }
+    }
+    merged = deep_merge_config_dicts(base, override)
+    rp = ReviewPolicyConfig.model_validate(merged["review_policy"])
+    assert rp.council.mode == "blocking"
+    assert rp.council.unavailable_seat_policy == "fail_closed"
+    assert rp.council.members == []
+
+    null_council = ReviewPolicyConfig.model_validate({"council": None})
+    assert null_council.council.unavailable_seat_policy == "peer_runner"
+    assert null_council.council.members == []

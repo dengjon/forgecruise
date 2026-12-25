@@ -47,6 +47,7 @@ from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_e
 
 if TYPE_CHECKING:
     from forgecruise.council import (
+        BoundCouncilTarget,
         CouncilExecutionPlan,
         CouncilExecutionResult,
         ResolvedCouncilMember,
@@ -3814,15 +3815,17 @@ class ReviewOrchestrator:
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
-    def _invoke_review(
+    def _invoke_review_once(
         self,
         runner: AgentRunner,
         request: ReviewRequest,
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
-        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        """Invoke `runner.run_review` exactly once (single-attempt, no retry/semaphore loop)."""
         sub_stop = resolve_subprocess_stop_event(stop_event)
+        if sub_stop is not None and sub_stop.is_set():
+            raise RuntimeError("Independent review cancelled")
         accepts_stop = False
         if sub_stop is not None:
             try:
@@ -3832,13 +3835,19 @@ class ReviewOrchestrator:
                 )
             except (TypeError, ValueError):
                 accepts_stop = False
+        if accepts_stop and sub_stop is not None:
+            return runner.run_review(request, stop_event=sub_stop)
+        return runner.run_review(request)
 
-        def _call() -> ReviewResult:
-            if sub_stop is not None and sub_stop.is_set():
-                raise RuntimeError("Independent review cancelled")
-            if accepts_stop:
-                return runner.run_review(request, stop_event=sub_stop)
-            return runner.run_review(request)
+    def _invoke_review(
+        self,
+        runner: AgentRunner,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
+        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        sub_stop = resolve_subprocess_stop_event(stop_event)
 
         # Release the shared agent slot while this individual call backs off.
         wait_event = sub_stop if sub_stop is not None else threading.Event()
@@ -3846,10 +3855,10 @@ class ReviewOrchestrator:
         while True:
             try:
                 if self.agent_call_semaphore is None:
-                    return _call()
+                    return self._invoke_review_once(runner, request, stop_event=sub_stop)
                 _acquire_semaphore_cancellable(self.agent_call_semaphore, sub_stop)
                 try:
-                    return _call()
+                    return self._invoke_review_once(runner, request, stop_event=sub_stop)
                 finally:
                     self.agent_call_semaphore.release()
             except TransientRunnerError:
@@ -4417,6 +4426,7 @@ class ReviewOrchestrator:
         effective_review_timeout: int | None,
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
+        council_result: CouncilExecutionResult | None = None,
     ) -> tuple[
         list[ReviewFinding],
         list[FindingVerificationVerdict],
@@ -4458,6 +4468,39 @@ class ReviewOrchestrator:
                 if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
             ]
         )
+
+        # In auto mode after Council peer reassignment, require proven independence from ALL
+        # executed contributing seat reviewers before allowing automatic refutation.
+        if (
+            mode == "auto"
+            and raw_candidates
+            and council_result is not None
+            and council_result.reassigned_seats
+        ):
+            from forgecruise.engine._helpers import classify_runner_identity_relation
+
+            contributors = (
+                council_result.contributors_for_findings(raw_candidates)
+                or council_result.executed_reviewer_identities
+            )
+            blocking_rel: RunnerRelation | None = None
+            blocking_identity: EffectiveRunnerIdentity | None = None
+            for contrib_kind, contrib_model in contributors:
+                contrib_id = EffectiveRunnerIdentity(
+                    runner_kind=contrib_kind,
+                    requested_model=contrib_model,
+                    identity_certainty="known" if contrib_model is not None else "unknown",
+                    source="council_seat_executed",
+                )
+                contrib_rel = classify_runner_identity_relation(contrib_id, verifier_id)
+                if contrib_rel not in {"heterogeneous_runner", "heterogeneous_model"} and (
+                    blocking_rel is None or contrib_rel == "same_model"
+                ):
+                    blocking_rel = contrib_rel
+                    blocking_identity = contrib_id
+            if blocking_rel is not None and blocking_identity is not None:
+                relation = blocking_rel
+                reviewer_id = blocking_identity
 
         skeptic_candidates = self._select_skeptic_candidates(
             grounded_findings,
@@ -5391,6 +5434,8 @@ class ReviewOrchestrator:
         stop_event: threading.Event | None = None,
         council_plan: CouncilExecutionPlan | None = None,
         council_runner_resolver: Callable[[int, ResolvedCouncilMember], AgentRunner] | None = None,
+        council_member_targets: Sequence[BoundCouncilTarget] | None = None,
+        council_primary_target: BoundCouncilTarget | None = None,
         on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
@@ -5524,7 +5569,21 @@ class ReviewOrchestrator:
             if use_blocking_council:
                 assert council_plan is not None and council_plan.trigger is not None
                 trigger_reason = council_plan.trigger
-                seat_runner_fn = council_runner_resolver or (lambda _idx, _member: self.runner)
+                seat_runner_fn = (
+                    None
+                    if council_member_targets is not None
+                    else (council_runner_resolver or (lambda _idx, _member: self.runner))
+                )
+
+                def _check_worktree_integrity() -> str | None:
+                    current = self.sandbox.snapshot_worktree_state(worktree_path)
+                    if current != before_snapshot:
+                        return (
+                            f"Independent reviewer mutated read-only worktree during round "
+                            f"{round_num} (snapshot {before_snapshot[:12]} -> {current[:12]})."
+                        )
+                    return None
+
                 council_result = execute_council_seats(
                     plan=council_plan,
                     run_id=run_id,
@@ -5543,8 +5602,13 @@ class ReviewOrchestrator:
                         member_effort=member.effort,
                     ),
                     runner_for_member_fn=seat_runner_fn,
-                    invoke_fn=self._invoke_review,
+                    member_targets=council_member_targets,
+                    primary_target=council_primary_target,
+                    invoke_fn=self._invoke_review_once,
                     stop_event=stop_event,
+                    agent_call_semaphore=self.agent_call_semaphore,
+                    worktree_integrity_check=_check_worktree_integrity,
+                    transient_retry_delays=_REVIEW_RETRY_DELAYS,
                 )
                 raw_result = council_result.merged_result
             else:
@@ -5637,6 +5701,7 @@ class ReviewOrchestrator:
             effective_review_timeout=effective_review_timeout,
             active_policy=active_policy,
             stop_event=stop_event,
+            council_result=council_result,
         )
         total_duration_ms += skeptic_ms
         log_parts.extend(skeptic_logs)

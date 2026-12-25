@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -60,51 +63,290 @@ class RunnerExecutionError(RuntimeError):
     """Raised when an LLM runner invocation fails or emits an unparseable response."""
 
 
+class RunnerAvailabilityError(RunnerExecutionError):
+    """Runner or preset-model unavailability eligible for peer-runner failover."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "runner_unavailable",
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+class ModelUnavailableError(RunnerAvailabilityError):
+    """Configured preset model is unavailable, unsupported for account, or missing metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "model_unavailable",
+    ) -> None:
+        super().__init__(message, reason_code=reason_code)
+
+
+class RunnerUnavailableError(RunnerAvailabilityError):
+    """Runner CLI binary, read-only capability, auth, or account quota is unavailable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "runner_unavailable",
+    ) -> None:
+        super().__init__(message, reason_code=reason_code)
+
+
 class TransientRunnerError(RunnerExecutionError):
     """Network or service failure eligible for retry during read-only review."""
 
 
+_DETERMINISTIC_PROTOCOL_RE = re.compile(
+    r"\b(?:validation|schema|invalid json|json parse|jsondecodeerror|malformed json|"
+    r"cancelled|canceled|merge conflict)\b",
+    re.IGNORECASE,
+)
+_DETERMINISTIC_PROTOCOL_CODES: frozenset[str] = frozenset(
+    {
+        "invalid_json",
+        "json_parse_error",
+        "schema_validation_error",
+        "validation_error",
+        "cancelled",
+        "canceled",
+    }
+)
+_MODEL_UNAVAILABLE_CODES: frozenset[str] = frozenset(
+    {
+        "model_not_found",
+        "unsupported_model",
+        "model_unavailable",
+        "unknown_model",
+        "invalid_model",
+    }
+)
+_MODEL_UNAVAILABLE_RE = re.compile(
+    r"(?:"
+    r"\bmodel_not_found\b"
+    r"|\bunsupported_model\b"
+    r"|\bmodel_unavailable\b"
+    r"|\bunknown_model\b"
+    r"|\bmodel\s+metadata\s+for\b[^\n]{0,120}\bnot\s+found\b"
+    r"|\b(?:the\s+)?['\"`]?[\w.:/@ ()-]{1,80}['\"`]?\s+model\s+"
+    r"(?:is\s+not\s+supported|does\s+not\s+exist|was\s+not\s+found|is\s+unavailable|not\s+found)\b"
+    r"|\bmodel\s+['\"`]?[\w.:/@ ()-]{1,80}['\"`]?\s+"
+    r"(?:is\s+not\s+supported|does\s+not\s+exist|was\s+not\s+found|is\s+unavailable|"
+    r"not\s+found|not\s+available)\b"
+    r"|\bnot\s+available\s+for\s+your\s+account\b"
+    r"|\bno\s+access\s+to\s+(?:the\s+)?model\b"
+    r"|\bunknown\s+model\b"
+    r"|\bunsupported\s+model\b"
+    r")",
+    re.IGNORECASE,
+)
+_QUOTA_EXCEEDED_CODES: frozenset[str] = frozenset(
+    {
+        "insufficient_quota",
+        "quota_exceeded",
+        "usage_limit_reached",
+        "billing_hard_limit_reached",
+    }
+)
+_QUOTA_EXCEEDED_RE = re.compile(
+    r"\b(?:insufficient_quota|quota[ _-]?exceeded|"
+    r"usage[ _-]?limit(?:s)?(?:\s+(?:reached|exceeded))?|"
+    r"billing[ _-]?hard[ _-]?limit|out\s+of\s+credits|credit\s+balance\s+is\s+too\s+low)\b",
+    re.IGNORECASE,
+)
+_AUTH_FAILED_CODES: frozenset[str] = frozenset(
+    {
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "authentication_error",
+        "auth_failed",
+        "not_logged_in",
+    }
+)
+_AUTH_FAILED_RE = re.compile(
+    r"(?:"
+    r"\b(?:http(?:/[0-9.]+)?|status(?: code)?)[ :]+40[13]\b"
+    r"|(?:^|[\s(:])40[13](?:\s*:\s*|\s+(?:unauthorized|forbidden|bad credentials|"
+    r"authentication|invalid api key)\b)"
+    r"|\b(?:unauthorized|forbidden|bad credentials|invalid[_ ]api[_ ]key|authentication|"
+    r"not logged in|login required|please log in|re-authenticate)\b"
+    r")",
+    re.IGNORECASE,
+)
+_TRANSIENT_CODES: frozenset[str] = frozenset(
+    {
+        "rate_limit_exceeded",
+        "rate_limited",
+        "too_many_requests",
+        "overloaded",
+        "overloaded_error",
+        "server_error",
+        "service_unavailable",
+        "bad_gateway",
+        "gateway_timeout",
+        "temporarily_unavailable",
+    }
+)
+_TRANSIENT_HTTP_RE = re.compile(
+    r"\b(?:http(?:/[0-9.]+)?|status(?: code)?|error(?: code)?)[ :]+(?:50[234]|429)\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_KEYWORD_RE = re.compile(
+    r"\b(?:rate[ _-]?limit(?:ed|ing|[ _-]+exceeded)?|too\s+many\s+requests|"
+    r"overloaded(?:_error)?|temporarily\s+unavailable)\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_TRANSPORT_MARKERS: tuple[str, ...] = (
+    "network issue connecting",
+    "there was a network issue",
+    "tls handshake timeout",
+    "connection reset",
+    "connection refused",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "no such host",
+    "i/o timeout",
+    "client.timeout",
+    "network unreachable",
+    "network is unreachable",
+    "remote end closed connection",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+)
+
+
+def is_deterministic_protocol_error(detail: str, *, code: str | None = None) -> bool:
+    """Return True when `detail`/`code` indicates a deterministic parse/schema/cancel failure."""
+    norm_code = (code or "").strip().lower()
+    if norm_code in _DETERMINISTIC_PROTOCOL_CODES:
+        return True
+    return bool(_DETERMINISTIC_PROTOCOL_RE.search(detail))
+
+
+def _is_model_unavailable(detail: str, *, norm_code: str) -> bool:
+    if norm_code in _MODEL_UNAVAILABLE_CODES:
+        return True
+    return bool(_MODEL_UNAVAILABLE_RE.search(detail))
+
+
+def _classify_auth_or_quota(detail: str, *, norm_code: str) -> str | None:
+    if norm_code in _QUOTA_EXCEEDED_CODES or _QUOTA_EXCEEDED_RE.search(detail):
+        return "quota_exceeded"
+    if norm_code in _AUTH_FAILED_CODES or _AUTH_FAILED_RE.search(detail):
+        return "auth_failed"
+    return None
+
+
+def _is_transient_signal(detail: str, *, norm_code: str) -> bool:
+    lowered = detail.lower()
+    if norm_code in _TRANSIENT_CODES:
+        return True
+    if _TRANSIENT_HTTP_RE.search(lowered):
+        return True
+    if _TRANSIENT_KEYWORD_RE.search(lowered):
+        return True
+    if "please try again" in lowered and re.search(r"\b(?:network|server|connection)\b", lowered):
+        return True
+    return any(marker in lowered for marker in _TRANSIENT_TRANSPORT_MARKERS)
+
+
 def is_transient_runner_error(detail: str) -> bool:
-    """Prefer deterministic failures over incidental network diagnostics."""
-    detail = detail.lower()
-    if re.search(
-        r"\b(?:401|403|unauthorized|forbidden|bad credentials|permission denied|"
-        r"authentication|invalid api key|validation|schema|invalid json|json parse|"
-        r"jsondecodeerror|malformed json|cancelled|canceled|merge conflict)\b",
-        detail,
+    """Prefer deterministic and availability failures over incidental network diagnostics."""
+    lowered = detail.lower()
+    if (
+        is_deterministic_protocol_error(lowered)
+        or re.search(r"\bpermission denied\b", lowered)
+        or _is_model_unavailable(lowered, norm_code="")
+        or _classify_auth_or_quota(lowered, norm_code="") is not None
+        or "invalid_request_error" in lowered
     ):
         return False
-    if re.search(r"\b(?:http|status(?: code)?)[ :]+50[234]\b", detail):
-        return True
-    if "please try again" in detail and re.search(r"\b(?:network|server|connection)\b", detail):
-        return True
-    return any(
-        marker in detail
-        for marker in (
-            "network issue connecting",
-            "there was a network issue",
-            "tls handshake timeout",
-            "connection reset",
-            "connection refused",
-            "temporary failure in name resolution",
-            "name or service not known",
-            "no such host",
-            "i/o timeout",
-            "client.timeout",
-            "network unreachable",
-            "network is unreachable",
-            "remote end closed connection",
-            "bad gateway",
-            "service unavailable",
-            "gateway timeout",
-        )
-    )
+    return _is_transient_signal(lowered, norm_code="")
 
 
-def invocation_error(message: str) -> RunnerExecutionError:
-    if is_transient_runner_error(message):
+def invocation_error(message: str, *, code: str | None = None) -> RunnerExecutionError:
+    """Classify a runner failure message/code by strict precedence without false positives."""
+    norm_code = (code or "").strip().lower()
+    lowered = message.lower()
+
+    if is_deterministic_protocol_error(lowered, code=norm_code):
+        return RunnerExecutionError(message)
+
+    if _is_model_unavailable(lowered, norm_code=norm_code):
+        return ModelUnavailableError(message, reason_code="model_unavailable")
+
+    if norm_code == "invalid_request_error" or "invalid_request_error" in lowered:
+        return RunnerExecutionError(message)
+
+    auth_or_quota = _classify_auth_or_quota(lowered, norm_code=norm_code)
+    if auth_or_quota is not None:
+        return RunnerUnavailableError(message, reason_code=auth_or_quota)
+
+    if re.search(r"\bpermission denied\b", lowered):
+        return RunnerExecutionError(message)
+
+    if _is_transient_signal(lowered, norm_code=norm_code):
         return TransientRunnerError(message)
+
     return RunnerExecutionError(message)
+
+
+def is_executable_missing_or_unexecutable(executable: str) -> bool:
+    """Return True strictly when `executable` itself is missing or not executable."""
+    cleaned = executable.strip()
+    if not cleaned:
+        return True
+    if os.sep in cleaned or (os.altsep is not None and os.altsep in cleaned):
+        candidate = Path(cleaned).expanduser()
+        try:
+            return not (candidate.is_file() and os.access(candidate, os.X_OK))
+        except OSError:
+            return True
+    return shutil.which(cleaned) is None
+
+
+def _cwd_is_valid_directory(cwd: Any) -> bool:
+    if cwd is None:
+        return True
+    try:
+        path = Path(cwd)
+        return path.is_dir() and os.access(path, os.X_OK)
+    except (TypeError, OSError):
+        return False
+
+
+def classify_spawn_os_error(
+    exc: OSError,
+    *,
+    executable: str,
+    cwd: Any,
+    label: str,
+) -> RunnerExecutionError:
+    """Classify subprocess spawn `FileNotFoundError`/`PermissionError` narrowly.
+
+    Returns `RunnerUnavailableError(reason_code="binary_missing")` ONLY when `cwd` is valid
+    and the runner executable itself is missing or non-executable.
+    """
+    if isinstance(exc, (FileNotFoundError, PermissionError)) and _cwd_is_valid_directory(cwd):
+        exc_filename = str(exc.filename) if getattr(exc, "filename", None) is not None else None
+        cwd_str = str(cwd) if cwd is not None else None
+        if (exc_filename is None or exc_filename != cwd_str) and (
+            is_executable_missing_or_unexecutable(executable)
+        ):
+            return RunnerUnavailableError(
+                f"{label} binary unavailable ({executable!r}): {exc}",
+                reason_code="binary_missing",
+            )
+    return RunnerExecutionError(f"{label} failed to spawn: {exc}")
 
 
 class RunnerTimeoutError(RunnerExecutionError):
