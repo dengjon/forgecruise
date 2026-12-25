@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from forgecruise.ade.orca import (
     OrcaAgentRunner,
+    OrcaCancellationUnconfirmedError,
     OrcaCLIClient,
     OrcaCLIError,
     OrcaWorktreeObserver,
@@ -423,13 +424,13 @@ def test_orca_worktree_sandbox_lifecycle_status_references_and_cleanup(
     assert promo_base == base_sha
     assert promo_head == feature_sha
 
-    # 5. cleanup_worktree uses explicit id:<ref> and never passes current/active
+    # 5. cleanup_worktree uses explicit id:<ref>, non-forced rm, and never current/active
     sandbox.cleanup_worktree(wt_path)
     assert not wt_path.exists()
     rm_cmds = [cmd for cmd in recorded_cmds if cmd[1:3] == ["worktree", "rm"]]
     assert len(rm_cmds) == 1
     assert f"id:repo-1::{wt_path}" in rm_cmds[0]
-    assert "--force" in rm_cmds[0]
+    assert "--force" not in rm_cmds[0]
     assert "current" not in rm_cmds[0] and "active" not in rm_cmds[0]
 
     # 6. Transient UI failure in report_worktree_status / attach_worktree_reference is non-fatal
@@ -457,7 +458,7 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
     spec = _sample_spec()
     lesson = _sample_lesson()
     calls: list[list[str]] = []
-    send_should_fence = False
+    send_wait_status: str | None = None
     wait_should_timeout = False
     fake_now = [0.0]
 
@@ -512,8 +513,12 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
                     ),
                     stderr="",
                 )
-            sess_id = "orca_session_id:code-2" if send_should_fence else "orca_session_id:code-1"
-            req_id = "req-code-2" if send_should_fence else "req-code-1"
+            sess_id = (
+                "orca_session_id:code-2"
+                if send_wait_status == "refused"
+                else "orca_session_id:code-1"
+            )
+            req_id = "req-code-2" if send_wait_status == "refused" else "req-code-1"
             return subprocess.CompletedProcess(
                 argv,
                 0,
@@ -531,7 +536,14 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
                 stderr="",
             )
         if sub == ["agent", "send"]:
-            if send_should_fence:
+            if send_wait_status == "refused":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"requestId": "req-refused"}}),
+                    stderr="",
+                )
+            if send_wait_status == "fenced":
                 return subprocess.CompletedProcess(
                     argv,
                     0,
@@ -552,6 +564,13 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
                     argv,
                     2,
                     stdout=json.dumps({"ok": False, "result": {"status": "timed_out"}}),
+                    stderr="",
+                )
+            if req_id == "req-refused":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps({"ok": False, "result": {"status": "refused"}}),
                     stderr="",
                 )
             if req_id == "req-fenced":
@@ -710,9 +729,10 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
     assert calls[2][1:3] == ["agent", "wait"]
     assert calls[3][1:3] == ["agent", "read"]
 
-    # 3. Fenced session falls back cleanly to a fresh `agent launch`
+    # 3. Refused session falls back cleanly to a fresh `agent launch`;
+    #    post-acceptance `fenced` fails closed without fallback launch
     calls.clear()
-    send_should_fence = True
+    send_wait_status = "refused"
     res_fallback = runner.run_coding(
         CodingRequest(
             run_id="run-1",
@@ -734,7 +754,29 @@ def test_orca_agent_runner_chat_continuity_fallback_timeout_and_isolated_review(
         ["agent", "wait"],
         ["agent", "read"],
     ]
-    send_should_fence = False
+
+    calls.clear()
+    send_wait_status = "fenced"
+    with pytest.raises(OrcaCancellationUnconfirmedError) as fenced_exc:
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-1",
+                spec=spec,
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                round_num=2,
+                is_autofix=True,
+                session_ref="orca_session_id:code-1",
+            ),
+            [lesson],
+        )
+    assert fenced_exc.value.preserve_worktree is True
+    assert [c[1:3] for c in calls] == [
+        ["agent", "read"],
+        ["agent", "send"],
+        ["agent", "wait"],
+    ]
+    send_wait_status = None
 
     # 4. Orca ADE is strictly Coding/Auto-Fix only: run_review raises clear error without CLI calls
     calls.clear()
@@ -978,6 +1020,18 @@ def test_workflow_engine_hybrid_orca_coding_with_headless_review_runner(
                     {"ok": True, "result": {"worktree": {"id": wt_id, "path": str(wt_dir)}}}
                 ),
                 stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            items = [
+                {
+                    "id": wt_id,
+                    "path": str(wt_dir),
+                    "branch": f"refs/heads/{_git(wt_dir, 'symbolic-ref', '--short', '-q', 'HEAD')}",
+                }
+                for wt_id, wt_dir in created_paths.items()
+            ]
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"worktrees": items}}), stderr=""
             )
         if sub in (["worktree", "set"], ["reference", "add"]):
             return subprocess.CompletedProcess(
@@ -1418,3 +1472,642 @@ def test_factory_passes_identical_verify_env_and_retry_settings_to_git_and_orca_
     # Protocol signature of WorkspaceSandbox.run_verify remains unchanged
     sig = inspect.signature(WorkspaceSandbox.run_verify)
     assert list(sig.parameters) == ["self", "worktree_path", "verify_cmd", "stop_event"]
+
+
+def test_orca_worktree_branch_normalization_ownership_and_ambiguity_guards(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Verify refs/heads/ normalization, repo/host/path/ownership checks, and ambiguity guards."""
+    orca_wt_root = tmp_path / "orca-wt"
+    orca_wt_root.mkdir()
+    owned_wt = orca_wt_root / "calm-otter"
+    _git(temp_repo, "worktree", "add", "-b", "fc/FIX-010-hardening", str(owned_wt), "main")
+
+    # 1. Nested git.branch with refs/heads/ prefix reuses verified ForgeCruise-owned worktree
+    #    on a fresh sandbox instance (empty _worktree_refs), ignoring worktrees from other repos.
+    list_items: list[dict[str, Any]] = [
+        {
+            "id": f"repo-other::{tmp_path / 'other'}",
+            "repoId": "repo-other",
+            "path": str(tmp_path / "other"),
+            "branch": "refs/heads/fc/FIX-010-hardening",
+            "hostId": "local",
+            "name": "other-repo-wt",
+        },
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "path": str(owned_wt),
+            "name": "FIX-010",
+            "hostId": "local",
+            "git": {"branch": "refs/heads/fc/FIX-010-hardening"},
+        },
+    ]
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"repos": [{"id": "repo-1", "path": str(temp_repo.resolve())}]},
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"worktrees": list_items}}),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    wt_path, _base_sha = sandbox.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
+    assert wt_path.resolve() == owned_wt.resolve()
+
+    # 2. Non-local hostId rejected on fresh sandbox
+    sandbox_remote = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    list_items = [
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "path": str(owned_wt),
+            "name": "FIX-010",
+            "hostId": "paired-remote-host",
+            "branch": "refs/heads/fc/FIX-010-hardening",
+        }
+    ]
+    with pytest.raises(WorkspaceError, match="local execution host"):
+        sandbox_remote.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
+
+    # 3. Non-linked directory rejected (not in `git worktree list --porcelain`)
+    fake_dir = tmp_path / "not-a-git-worktree"
+    fake_dir.mkdir()
+    sandbox_unlinked = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    list_items = [
+        {
+            "id": f"repo-1::{fake_dir}",
+            "repoId": "repo-1",
+            "path": str(fake_dir),
+            "name": "FIX-010",
+            "hostId": "local",
+            "branch": "refs/heads/fc/FIX-010-hardening",
+        }
+    ]
+    with pytest.raises(WorkspaceError, match="linked Git worktree"):
+        sandbox_unlinked.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
+
+    # 4. Unverified developer worktree holding the branch is rejected without resetting/detaching
+    dev_wt = tmp_path / "dev-manual"
+    _git(temp_repo, "worktree", "add", "-b", "fc/FIX-011-dev", str(dev_wt), "main")
+    (dev_wt / "app" / "wip.py").write_text("KEEP_ME = True\n", encoding="utf-8")
+    sandbox_dev = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    list_items = [
+        {
+            "id": f"repo-1::{dev_wt}",
+            "repoId": "repo-1",
+            "path": str(dev_wt),
+            "name": "dev-manual",
+            "hostId": "local",
+            "branch": "refs/heads/fc/FIX-011-dev",
+        }
+    ]
+    with pytest.raises(WorkspaceError, match="not verified as ForgeCruise-owned"):
+        sandbox_dev.prepare_worktree("FIX-011", "fc/FIX-011-dev", "main")
+    assert _git(dev_wt, "symbolic-ref", "--short", "HEAD") == "fc/FIX-011-dev"
+    assert (dev_wt / "app" / "wip.py").read_text(encoding="utf-8") == "KEEP_ME = True\n"
+
+    # 5. Unverified non-Orca Git worktree holding the branch fails closed BEFORE worktree_create
+    list_items = []
+    with pytest.raises(WorkspaceError, match="unverified worktree"):
+        sandbox_dev.prepare_worktree("FIX-011", "fc/FIX-011-dev", "main")
+    assert _git(dev_wt, "symbolic-ref", "--short", "HEAD") == "fc/FIX-011-dev"
+
+    # 6. Ambiguous/multiple Orca worktree matches fail closed
+    owned_wt2 = orca_wt_root / "FIX-010-extra"
+    _git(temp_repo, "worktree", "add", "--detach", str(owned_wt2), "main")
+    sandbox_ambig = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    list_items = [
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "path": str(owned_wt),
+            "name": "FIX-010",
+            "branch": "refs/heads/fc/FIX-010-hardening",
+        },
+        {
+            "id": f"repo-1::{owned_wt2}",
+            "repoId": "repo-1",
+            "path": str(owned_wt2),
+            "name": "FIX-010-2",
+            "branch": "refs/heads/fc/FIX-010-hardening",
+        },
+    ]
+    with pytest.raises(WorkspaceError, match="Ambiguous Orca worktree match"):
+        sandbox_ambig.prepare_worktree("FIX-010", "fc/FIX-010-hardening", "main")
+
+
+def test_orca_worktree_list_truncated_and_host_scope_fail_closed(temp_repo: Path) -> None:
+    """Truncated or host-incomplete `worktree list` fails closed instead of assuming absence."""
+    seen_list_cmds: list[list[str]] = []
+    list_response: dict[str, Any] = {}
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"repos": [{"id": "repo-1", "path": str(temp_repo.resolve())}]},
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            seen_list_cmds.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(list_response), stderr="")
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+
+    list_response = {"ok": True, "result": {"worktrees": [], "truncated": True}}
+    with pytest.raises(WorkspaceError, match="truncated=true"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-trunc", "main")
+    assert "--limit" in seen_list_cmds[-1]
+
+    list_response = {"ok": True, "result": {"worktrees": [], "hostScope": "remote"}}
+    with pytest.raises(WorkspaceError, match="hostScope"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-scope", "main")
+
+    list_response = {
+        "ok": True,
+        "result": {"worktrees": [], "hostScope": {"includesLocal": False, "hosts": ["remote-1"]}},
+    }
+    with pytest.raises(WorkspaceError, match="hostScope"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-scope2", "main")
+
+
+def test_orca_worktree_create_branch_flag_and_older_cli_fallback(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """`prepare_worktree` passes `--branch` only for new refs, falling back if CLI rejects it."""
+    orca_wt_root = tmp_path / "orca-wt"
+    orca_wt_root.mkdir()
+    create_cmds: list[list[str]] = []
+    reject_branch_flag = False
+    counter = [0]
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"repos": [{"id": "repo-1", "path": str(temp_repo.resolve())}]},
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"worktrees": []}}), stderr=""
+            )
+        if sub == ["worktree", "create"]:
+            create_cmds.append(list(argv))
+            if reject_branch_flag and "--branch" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    2,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "unknown_option",
+                                "message": "Unknown option: --branch",
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            counter[0] += 1
+            wt_dir = orca_wt_root / f"wt-{counter[0]}"
+            if "--branch" in argv:
+                br = argv[argv.index("--branch") + 1]
+                _git(temp_repo, "worktree", "add", "-b", br, str(wt_dir), "main")
+            else:
+                _git(temp_repo, "worktree", "add", "--detach", str(wt_dir), "main")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"worktree": {"id": f"repo-1::{wt_dir}", "path": str(wt_dir)}},
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+
+    # 1. Brand-new branch passes --branch <branch_name>
+    wt1, _ = sandbox.prepare_worktree("FIX-020", "fc/FIX-020-new", "main")
+    assert wt1.is_dir()
+    assert "--branch" in create_cmds[-1]
+    assert create_cmds[-1][create_cmds[-1].index("--branch") + 1] == "fc/FIX-020-new"
+
+    # 2. Pre-existing local branch does NOT pass --branch
+    _git(temp_repo, "branch", "fc/FIX-021-existing", "main")
+    wt2, _ = sandbox.prepare_worktree("FIX-021", "fc/FIX-021-existing", "main")
+    assert wt2.is_dir()
+    assert "--branch" not in create_cmds[-1]
+    assert _git(wt2, "symbolic-ref", "--short", "HEAD") == "fc/FIX-021-existing"
+
+    # 3. Older CLI rejecting --branch falls back cleanly without --branch
+    reject_branch_flag = True
+    create_cmds.clear()
+    wt3, _ = sandbox.prepare_worktree("FIX-022", "fc/FIX-022-legacy", "main")
+    assert wt3.is_dir()
+    assert len(create_cmds) == 2
+    assert "--branch" in create_cmds[0]
+    assert "--branch" not in create_cmds[1]
+    assert _git(wt3, "symbolic-ref", "--short", "HEAD") == "fc/FIX-022-legacy"
+
+
+def test_orca_cleanup_worktree_show_and_fail_closed_preservation(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """`cleanup_worktree` uses `worktree show`, fails closed on errors, and avoids `rmtree`."""
+    wt_dir = tmp_path / "orca-wt" / "FIX-030"
+    wt_dir.parent.mkdir()
+    _git(temp_repo, "worktree", "add", "-b", "fc/FIX-030-cleanup", str(wt_dir), "main")
+
+    show_mode = "runtime_error"
+    rm_mode = "refused"
+    seen_cmds: list[list[str]] = []
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["worktree", "show"]:
+            if show_mode == "runtime_error":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {"ok": False, "error": {"code": "runtime_unavailable", "message": "down"}}
+                    ),
+                    stderr="",
+                )
+            if show_mode == "found":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "worktree": {"id": f"repo-1::{wt_dir}", "path": str(wt_dir)}
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if show_mode == "not_found":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {"code": "selector_not_found", "message": "not found"},
+                        }
+                    ),
+                    stderr="",
+                )
+            if show_mode == "unsupported":
+                return subprocess.CompletedProcess(
+                    argv,
+                    2,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "unknown_command",
+                                "message": "Unknown command: worktree show",
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"repos": [{"id": "repo-1", "path": str(temp_repo.resolve())}]},
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"worktrees": [], "truncated": True}}),
+                stderr="",
+            )
+        if sub == ["worktree", "rm"]:
+            assert "--force" not in argv
+            if rm_mode == "refused":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {"code": "session_active", "message": "active agent session"},
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "result": {"removed": True}}), stderr=""
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+
+    # 1. Lookup runtime error -> raises WorkspaceError and preserves worktree on disk
+    with pytest.raises(WorkspaceError, match="Failed to look up Orca worktree"):
+        sandbox.cleanup_worktree(wt_dir)
+    assert wt_dir.is_dir()
+
+    # 2. Older CLI without `worktree show` falls back to `worktree list`; truncated fails closed
+    show_mode = "unsupported"
+    with pytest.raises(WorkspaceError, match="truncated=true"):
+        sandbox.cleanup_worktree(wt_dir)
+    assert wt_dir.is_dir()
+
+    # 3. `worktree show` finds worktree, then non-forced `worktree rm` refuses -> preserves worktree
+    show_mode = "found"
+    rm_mode = "refused"
+    with pytest.raises(WorkspaceError, match="preserving worktree safely"):
+        sandbox.cleanup_worktree(wt_dir)
+    assert wt_dir.is_dir()
+
+    # 4. Confirmed unregistered (`selector_not_found`) safely invokes Git cleanup
+    sandbox_fresh = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    show_mode = "not_found"
+    sandbox_fresh.cleanup_worktree(wt_dir)
+    assert not wt_dir.exists()
+
+
+def test_orca_cli_readonly_only_retry_discipline() -> None:
+    """Automatic `runtime_unavailable` retry applies strictly to read-only Orca subcommands."""
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def always_unavailable(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=json.dumps(
+                {"ok": False, "error": {"code": "runtime_unavailable", "message": "busy"}}
+            ),
+            stderr="",
+        )
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=always_unavailable,
+        sleep_fn=sleeps.append,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=2,
+        retry_delay_sec=0.1,
+    )
+
+    readonly_invocations = [
+        lambda: client.status(),
+        lambda: client.repo_list(),
+        lambda: client.worktree_list(repo_selector="id:repo-1"),
+        lambda: client.worktree_show("path:/tmp/wt"),
+        lambda: client.agent_read("orca_session_id:s1"),
+        lambda: client.agent_show("orca_session_id:s1"),
+        lambda: client.agent_installed(),
+    ]
+    for fn in readonly_invocations:
+        calls.clear()
+        sleeps.clear()
+        with pytest.raises(OrcaCLIError):
+            fn()
+        assert len(calls) == 3, f"Expected 3 attempts for read-only command, got {calls}"
+        assert sleeps == [0.1, 0.1]
+
+    # `agent wait` is also read-only and retries on `runtime_unavailable` (exit 1 is in ok_codes)
+    calls.clear()
+    sleeps.clear()
+    wait_code, _wait_payload = client.agent_wait("req-1", timeout_sec=5)
+    assert wait_code == 1
+    assert len(calls) == 3
+    assert sleeps == [0.1, 0.1]
+
+    mutating_invocations = [
+        lambda: client.repo_add(Path("/tmp/repo")),
+        lambda: client.worktree_create(repo_selector="id:repo-1", name="FIX-1", base_branch="main"),
+        lambda: client.worktree_rm("id:repo-1::/tmp/wt"),
+        lambda: client.worktree_set("id:repo-1::/tmp/wt", workspace_status="in-progress"),
+        lambda: client.reference_add("id:repo-1::/tmp/wt", "https://example.com/pr/1"),
+        lambda: client.agent_launch(
+            agent="codex", worktree_selector="id:repo-1::/tmp/wt", prompt="hi"
+        ),
+        lambda: client.agent_send("orca_session_id:s1", "follow-up"),
+    ]
+    for fn in mutating_invocations:
+        calls.clear()
+        sleeps.clear()
+        with pytest.raises(OrcaCLIError):
+            fn()
+        assert len(calls) == 1, f"Mutating command MUST NOT retry: {calls}"
+        assert sleeps == []
+
+
+def test_orca_session_identity_launch_prompt_and_effort_model_guards(tmp_path: Path) -> None:
+    """Reject term handles, chat->terminal fallback, prompt errors, and effort without model."""
+    calls: list[list[str]] = []
+    launch_payload: dict[str, Any] = {}
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["agent", "launch"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps(launch_payload), stderr=""
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+
+    # 1. Terminal handles are rejected immediately before invoking CLI
+    for fn in (
+        lambda: client.agent_read("term_abc123"),
+        lambda: client.agent_send("term_abc123", "hello"),
+        lambda: client.agent_show("term_abc123"),
+    ):
+        with pytest.raises(OrcaCLIError, match="terminal handle"):
+            fn()
+    assert calls == []
+
+    # 2. `--effort` without `--model` fails closed on both client and runner without CLI calls
+    with pytest.raises(RunnerExecutionError, match="coding_effort: null"):
+        client.agent_launch(
+            agent="codex",
+            worktree_selector="id:repo-1::/tmp/wt",
+            prompt="hello",
+            model=None,
+            effort="high",
+        )
+    runner_bad_effort = OrcaAgentRunner(
+        orca_config=OrcaConfig(coding_agent="codex"),
+        model=None,
+        effort=ReasoningEffort.HIGH,
+        client=client,
+    )
+    with pytest.raises(RunnerExecutionError, match="coding_model"):
+        runner_bad_effort.run_coding(
+            CodingRequest(
+                run_id="run-effort",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+            ),
+            [],
+        )
+    assert calls == []
+
+    # 3. Runner refuses resuming a `term_...` session_ref
+    runner = OrcaAgentRunner(orca_config=OrcaConfig(surface="chat"), client=client)
+    with pytest.raises(RunnerExecutionError, match="terminal handle"):
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-term",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+                session_ref="term_999",
+            ),
+            [],
+        )
+    assert calls == []
+
+    # 4. `surface: chat` rejects `launch.outcome.kind == "terminal"` fallback
+    launch_payload = {
+        "ok": True,
+        "result": {
+            "launch": {
+                "outcome": {"kind": "terminal", "handle": "term_fallback_1"},
+                "prompt": {"requestId": "req-term"},
+            }
+        },
+    }
+    with pytest.raises(RunnerExecutionError, match="outcome.kind == 'terminal'"):
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-term-fb",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+            ),
+            [],
+        )
+
+    # 5. Terminal-only handle without `outcome.kind == "terminal"` is still rejected as session_ref
+    launch_payload = {
+        "ok": True,
+        "result": {
+            "agentTerminalHandle": "term_only_handle",
+            "launch": {"outcome": {"kind": "structured", "handle": "term_only_handle"}},
+        },
+    }
+    with pytest.raises(RunnerExecutionError, match="valid Orca session ID"):
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-term-only",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+            ),
+            [],
+        )
+
+    # 6. `launch.prompt` delivery error / refusal fails closed
+    launch_payload = {
+        "ok": True,
+        "result": {
+            "launch": {
+                "outcome": {"kind": "structured", "handle": "orca_session_id:ok-1"},
+                "prompt": {"status": "refused", "error": "session busy"},
+            }
+        },
+    }
+    with pytest.raises(RunnerExecutionError, match="prompt"):
+        runner.run_coding(
+            CodingRequest(
+                run_id="run-prompt-err",
+                spec=_sample_spec(),
+                worktree_path=tmp_path,
+                base_sha="a" * 40,
+            ),
+            [],
+        )

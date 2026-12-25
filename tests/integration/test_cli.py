@@ -2009,6 +2009,161 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     assert all("open" not in cmd for cmd in seen_calls)
 
 
+def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import forgecruise.doctor as doctor_mod
+    from forgecruise.config import OrcaConfig, SandboxKind
+    from forgecruise.models import ReasoningEffort
+
+    repo = git_repo_factory(tmp_path / "orca-doctor-hardened")
+    fake_orca_bin = tmp_path / "orca-ide-mock"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+
+    status_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {
+            "app": {"running": True},
+            "runtime": {"reachable": True, "state": "ready"},
+        },
+    }
+    installed_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {"agents": [{"id": "codex", "installed": True}, {"id": "claude"}]},
+    }
+
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "status", lambda self: status_payload)
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "agent_installed", lambda self: installed_payload)
+
+    def _save(
+        *,
+        runner: RunnerKind = RunnerKind.ORCA,
+        converge_runner: RunnerKind | None = None,
+        coding_model: str | None = None,
+        coding_effort: ReasoningEffort | None = None,
+        converge_model: str | None = None,
+        converge_effort: ReasoningEffort | None = None,
+        coding_agent: str = "codex",
+        cli_bin: str | None = str(fake_orca_bin),
+    ) -> None:
+        save_config(
+            repo,
+            ProjectConfig(
+                project_name="orca-doc-hardened",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=runner,
+                review_runner=RunnerKind.MOCK,
+                converge_runner=converge_runner,
+                coding_model=coding_model,
+                coding_effort=coding_effort,
+                converge_model=converge_model,
+                converge_effort=converge_effort,
+                host=HostKind.LOCAL,
+                orca=OrcaConfig(cli_bin=cli_bin, coding_agent=coding_agent),
+            ),
+        )
+
+    # 1. Runtime reachable=True & state=ready + installed coding_agent -> healthy
+    _save(coding_agent="codex", coding_model="gpt-5", coding_effort=ReasoningEffort.HIGH)
+    res_ok = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_ok.exit_code == 0, res_ok.stdout
+    assert json.loads(res_ok.stdout)["ok"] is True
+
+    # 2. runtime.reachable=false fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": False, "state": "ready"}},
+    }
+    res_unreach = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_unreach.exit_code == 1
+    data_unreach = json.loads(res_unreach.stdout)
+    assert data_unreach["ok"] is False
+    assert data_unreach["orca_status_ok"] is False
+    assert "runtime.reachable=false" in str(data_unreach["orca_error"])
+
+    # 3. runtime.state not in {"ready", "connected"} fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "starting"}},
+    }
+    res_state = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_state.exit_code == 1
+    data_state = json.loads(res_state.stdout)
+    assert data_state["ok"] is False
+    assert "runtime.state='starting'" in str(data_state["orca_error"])
+
+    # 4. Missing configured coding_agent in `agent installed` fails with installed IDs
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "connected"}},
+    }
+    _save(coding_agent="antigravity")
+    res_agent = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_agent.exit_code == 1
+    data_agent = json.loads(res_agent.stdout)
+    assert data_agent["ok"] is False
+    assert "antigravity" in str(data_agent["orca_error"])
+    assert "codex" in str(data_agent["orca_error"])
+
+    # 5. Best-effort degradation when `agent installed` returns no `agents` list
+    installed_payload = {"ok": True, "result": {}}
+    res_degrade = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_degrade.exit_code == 0, res_degrade.stdout
+    assert json.loads(res_degrade.stdout)["ok"] is True
+
+    # 6. Stage-aware (model, effort): sandbox=orca + headless runner + coding_effort=high PASSES
+    _save(runner=RunnerKind.MOCK, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_headless = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_headless.exit_code == 0, res_headless.stdout
+    assert json.loads(res_headless.stdout)["ok"] is True
+
+    # 7. Stage-aware (model, effort): runner=orca + coding_effort=high without coding_model FAILS
+    _save(runner=RunnerKind.ORCA, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_no_model = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_no_model.exit_code == 1
+    data_no_model = json.loads(res_no_model.stdout)
+    assert data_no_model["ok"] is False
+    assert "coding_model" in str(data_no_model["orca_error"])
+    assert "coding_effort: null" in str(data_no_model["orca_error"])
+
+    # 8. Stage-aware: converge_runner=orca + converge_effort=high without model FAILS
+    _save(
+        runner=RunnerKind.MOCK,
+        converge_runner=RunnerKind.ORCA,
+        coding_effort=ReasoningEffort.HIGH,
+        converge_model=None,
+        converge_effort=ReasoningEffort.HIGH,
+    )
+    res_conv = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_conv.exit_code == 1
+    data_conv = json.loads(res_conv.stdout)
+    assert data_conv["ok"] is False
+    assert "converge" in str(data_conv["orca_error"])
+    assert "converge_model" in str(data_conv["orca_error"])
+
+    # 9. Linux missing `orca-ide` surfaces shim & local.yaml hint
+    _save(runner=RunnerKind.MOCK, cli_bin=None)
+    monkeypatch.setattr(doctor_mod.sys, "platform", "linux")
+    monkeypatch.setattr(doctor_mod, "resolve_orca_cli_bin", lambda _bin: "orca-ide")
+    real_which = doctor_mod.shutil.which
+    monkeypatch.setattr(
+        doctor_mod.shutil,
+        "which",
+        lambda name: None if name == "orca-ide" else real_which(name),
+    )
+    res_hint = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_hint.exit_code == 1
+    data_hint = json.loads(res_hint.stdout)
+    assert data_hint["ok"] is False
+    assert "~/.config/orca/linux-orca-cli-shim/orca-ide" in str(data_hint["orca_error"])
+    assert "orca.cli_bin" in str(data_hint["orca_error"])
+    assert "local.yaml" in str(data_hint["orca_error"])
+
+
 def test_cli_run_once_drain_executes_multi_wave_parallel_and_dependent_dag(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],

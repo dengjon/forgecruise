@@ -252,6 +252,7 @@ def test_orca_poll_states_current_turn_extraction_and_zero_double_launch(tmp_pat
     assert res.session_ref == "orca_session_id:s1"
     read_calls = [c for c in calls if c[1:3] == ["agent", "read"]]
     assert len(read_calls) == 4
+    assert all("--limit" in c and "100" in c for c in read_calls)
 
     # 2. Follow-up turn extracts ONLY the new turn's assistant output (excluding OLD-TURN-REPLY)
     calls.clear()
@@ -590,3 +591,344 @@ def test_factory_pairs_orca_coding_with_headless_reviewer_in_single_and_multi_pr
         assert isinstance(m_engine.runner, OrcaAgentRunner)
         assert not isinstance(m_engine.review_runner, OrcaAgentRunner)
         assert isinstance(m_engine.review_runner, AntigravityRunner)
+
+
+def test_orca_wait_outcomes_receipt_preservation_and_limited_transcript(tmp_path: Path) -> None:
+    """Verify wait outcomes, receipt preservation, limited transcripts, and ambiguous send."""
+    calls: list[list[str]] = []
+    mode = "missing_outcome"
+    read_count = 0
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal read_count
+        calls.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["agent", "read"]:
+            read_count += 1
+            if mode == "limit_fallback" and "--limit" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    2,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "unknown_option",
+                                "message": "Unknown option: --limit",
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "limited_confirmed":
+                # Simulate Orca's capped 20-entry sliding window (both before and after turn)
+                if read_count == 1:
+                    prior_entries = [
+                        {
+                            "kind": "message",
+                            "role": "user" if i % 2 == 0 else "assistant",
+                            "text": f"old-{i}",
+                        }
+                        for i in range(20)
+                    ]
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "ok": True,
+                                "result": {
+                                    "state": "idle",
+                                    "limited": True,
+                                    "entries": prior_entries,
+                                },
+                            }
+                        ),
+                        stderr="",
+                    )
+                post_entries = [
+                    {
+                        "kind": "message",
+                        "role": "user" if i % 2 == 0 else "assistant",
+                        "text": f"old-{i}",
+                    }
+                    for i in range(18)
+                ] + [
+                    {"kind": "message", "role": "user", "text": "current prompt"},
+                    {"kind": "message", "role": "assistant", "text": "CONFIRMED-LIMITED-REPLY"},
+                ]
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "ok": True,
+                            "result": {
+                                "state": "idle",
+                                "limited": True,
+                                "entries": post_entries,
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "ambiguous_tail_changed":
+                # Transcript changed and state is idle, but send was ambiguous -> fail closed!
+                entries = [
+                    {"kind": "message", "role": "user", "text": "old"},
+                    {"kind": "message", "role": "assistant", "text": "OLD"},
+                ]
+                if read_count > 1:
+                    entries.extend(
+                        [
+                            {"kind": "message", "role": "user", "text": "new"},
+                            {"kind": "message", "role": "assistant", "text": "UNCONFIRMED-TAIL"},
+                        ]
+                    )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {"ok": True, "result": {"state": "idle", "entries": entries}}
+                    ),
+                    stderr="",
+                )
+            default_entries = [
+                {"kind": "message", "role": "user", "text": "old turn"},
+                {"kind": "message", "role": "assistant", "text": "OLD-REPLY"},
+            ]
+            if read_count > (2 if mode == "limit_fallback" else 1):
+                default_entries.extend(
+                    [
+                        {"kind": "message", "role": "user", "text": "new turn"},
+                        {"kind": "message", "role": "assistant", "text": "RECEIPT-OK"},
+                    ]
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "state": "idle",
+                            "entries": default_entries,
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["agent", "send"]:
+            if mode == "receipt_in_error":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "runtime_warning",
+                                "message": "partial ack",
+                                "details": {"requestId": "req-from-err"},
+                            },
+                        }
+                    ),
+                    stderr="",
+                )
+            if mode == "ambiguous_tail_changed":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"status": "queued"}}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"requestId": f"req-{mode}"}}),
+                stderr="",
+            )
+        if sub == ["agent", "wait"]:
+            if mode == "missing_outcome":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"ok": True, "result": {"status": "done"}}),
+                    stderr="",
+                )
+            if mode == "shared":
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout=json.dumps({"ok": False, "result": {"status": "shared"}}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"status": "done", "outcome": "success"}}),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+    runner = OrcaAgentRunner(orca_config=OrcaConfig(), client=client)
+
+    req = CodingRequest(
+        run_id="run-wait",
+        spec=_sample_spec(),
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        round_num=1,
+        is_autofix=True,
+        session_ref="orca_session_id:s1",
+    )
+
+    # 1. `status == "done"` with missing `outcome` is rejected
+    mode = "missing_outcome"
+    with pytest.raises(RunnerExecutionError, match="outcome='success'"):
+        runner.run_coding(req, [])
+
+    # 2. `status == "shared"` fails closed with OrcaCancellationUnconfirmedError & zero launch
+    calls.clear()
+    mode = "shared"
+    with pytest.raises(OrcaCancellationUnconfirmedError) as shared_exc:
+        runner.run_coding(req, [])
+    assert shared_exc.value.preserve_worktree is True
+    assert not any(c[1:3] == ["agent", "launch"] for c in calls)
+
+    # 3. `agent send` error payload with `requestId` receipt preserves receipt and waits on it
+    calls.clear()
+    read_count = 0
+    mode = "receipt_in_error"
+    res_receipt = runner.run_coding(req, [])
+    assert res_receipt.output_log == "RECEIPT-OK"
+    assert any(c[1:3] == ["agent", "wait"] and c[3] == "req-from-err" for c in calls)
+    assert not any(c[1:3] == ["agent", "launch"] for c in calls)
+
+    # 4. `limited: true` capped transcript extracts confirmed turn output cleanly (not [])
+    calls.clear()
+    read_count = 0
+    mode = "limited_confirmed"
+    res_limited = runner.run_coding(req, [])
+    assert res_limited.output_log == "CONFIRMED-LIMITED-REPLY"
+    assert "old-17" not in res_limited.output_log
+
+    # 5. Ambiguous send without requestId fails closed even when transcript tail changed & idle
+    calls.clear()
+    read_count = 0
+    mode = "ambiguous_tail_changed"
+    with pytest.raises(OrcaCancellationUnconfirmedError) as ambig_exc:
+        runner.run_coding(req, [])
+    assert ambig_exc.value.preserve_worktree is True
+    assert not any(c[1:3] == ["agent", "launch"] for c in calls)
+
+    # 6. Older CLI rejecting `--limit` falls back once without `--limit` and remembers it
+    calls.clear()
+    read_count = 0
+    mode = "limit_fallback"
+    res_fb = runner.run_coding(req, [])
+    assert res_fb.output_log == "RECEIPT-OK"
+    read_cmds = [c for c in calls if c[1:3] == ["agent", "read"]]
+    # First read tried --limit 100 and fell back; post-wait read skipped --limit immediately
+    assert len(read_cmds) == 3
+    assert "--limit" in read_cmds[0]
+    assert "--limit" not in read_cmds[1]
+    assert "--limit" not in read_cmds[2]
+
+
+def test_orca_cancel_unknown_command_and_stale_done_remain_fail_closed(tmp_path: Path) -> None:
+    """`agent cancel` never fabricates confirmation from `done` states or `terminal close`."""
+    calls: list[list[str]] = []
+    cancel_response: subprocess.CompletedProcess[str]
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        sub = argv[1:3]
+        if sub == ["agent", "cancel"]:
+            return cancel_response
+        if sub == ["agent", "read"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"ok": True, "result": {"state": "done", "entries": []}}),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+
+    # 1. Orca 1.4.320 `Unknown command: agent cancel` -> fail-closed without agent_read/close
+    cancel_response = subprocess.CompletedProcess(
+        ["orca-ide", "agent", "cancel"],
+        1,
+        stdout="",
+        stderr="Unknown command: agent cancel",
+    )
+    confirmed, detail = client.agent_cancel("orca_session_id:s1", request_id="req-1")
+    assert confirmed is False
+    assert "does not support cancelling" in detail
+    assert [c[1:3] for c in calls] == [["agent", "cancel"]]
+
+    # 2. Stale `status: "done"` without explicit `cancelled: true` -> still fail-closed!
+    calls.clear()
+    cancel_response = subprocess.CompletedProcess(
+        ["orca-ide", "agent", "cancel"],
+        0,
+        stdout=json.dumps({"ok": True, "result": {"status": "done"}}),
+        stderr="",
+    )
+    confirmed_done, _detail_done = client.agent_cancel("orca_session_id:s1", request_id="req-1")
+    assert confirmed_done is False
+    assert [c[1:3] for c in calls] == [["agent", "cancel"]]
+
+    # 3. Explicit `cancelled: true` confirms cancellation
+    calls.clear()
+    cancel_response = subprocess.CompletedProcess(
+        ["orca-ide", "agent", "cancel"],
+        0,
+        stdout=json.dumps({"ok": True, "result": {"cancelled": True}}),
+        stderr="",
+    )
+    confirmed_ok, detail_ok = client.agent_cancel("orca_session_id:s1", request_id="req-1")
+    assert confirmed_ok is True
+    assert detail_ok == "cancelled"
+
+    # 4. Timeout with unsupported cancel sets cancellation_confirmed=False on RunnerTimeoutError
+    now = [0.0]
+    runner = OrcaAgentRunner(
+        orca_config=OrcaConfig(turn_timeout_sec=30),
+        client=client,
+        monotonic_fn=lambda: now[0],
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    cancel_response = subprocess.CompletedProcess(
+        ["orca-ide", "agent", "cancel"],
+        1,
+        stdout="",
+        stderr="Unknown command: agent cancel",
+    )
+    now[0] = 15.0
+    from forgecruise.runners._protocol import RunnerTimeoutError
+
+    with pytest.raises(RunnerTimeoutError) as timeout_exc:
+        runner._raise_timeout_with_cancel(
+            session_ref="orca_session_id:s1",
+            request_id="req-1",
+            timeout_sec=10,
+            start_monotonic=0.0,
+        )
+    assert getattr(timeout_exc.value, "cancellation_confirmed", None) is False
+    assert not any(c[1:3] == ["terminal", "close"] for c in calls)
