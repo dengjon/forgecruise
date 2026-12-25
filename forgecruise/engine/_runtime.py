@@ -503,17 +503,18 @@ class EngineRuntime:
         return wt
 
     def _evaluate_promotion_envelope_without_worktree(
-        self, run: RunRecord, envelope: SpecContract
+        self, run: RunRecord, envelope: SpecContract, *, audit_base_sha: str | None = None
     ) -> PathBoundaryCheck:
-        """Evaluate committed `base_sha..head_sha` diff against live Promotion envelope."""
-        assert run.base_sha and run.head_sha
+        """Evaluate committed `audit_base_sha..head_sha` diff against live Promotion envelope."""
+        effective_base = audit_base_sha or run.base_sha
+        assert effective_base and run.head_sha
         from forgecruise.workspace import GitWorktreeSandbox
 
         if isinstance(self.sandbox, GitWorktreeSandbox):
             try:
                 with self.sandbox._verification_checkout(run.head_sha) as checkout:
                     return self.sandbox.check_path_boundaries(
-                        checkout, run.base_sha, envelope, expected_head_sha=run.head_sha
+                        checkout, effective_base, envelope, expected_head_sha=run.head_sha
                     )
             except (WorkspaceError, OSError, ValueError):
                 pass
@@ -522,6 +523,32 @@ class EngineRuntime:
             reason="Cannot verify pinned Promotion tree",
             nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
         )
+
+    def _is_prior_squash_base_intact(
+        self, spec: SpecContract, audit_base_sha: str, target_sha: str
+    ) -> bool:
+        """Return True iff `audit_base_sha` is a prior promoted head still landed on target."""
+        if not spec.promote_from:
+            return False
+        for other in self.spec_store.list_specs(include_archived=True):
+            if (
+                not other.is_promotion
+                or other.promote_from != spec.promote_from
+                or other.target_branch != spec.target_branch
+                or other.status != SpecStatus.MERGED
+            ):
+                continue
+            for prior_run in self.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
+                if prior_run.head_sha != audit_base_sha:
+                    continue
+                if prior_run.merge_sha and prior_run.merge_sha != "merged":
+                    anc = self.run_target_git(
+                        ["merge-base", "--is-ancestor", prior_run.merge_sha, target_sha],
+                        check=False,
+                    )
+                    if anc.returncode == 0:
+                        return True
+        return False
 
     def regate_promotion(
         self, spec: SpecContract, run: RunRecord, target_sha: str
@@ -534,12 +561,43 @@ class EngineRuntime:
         current = self.spec_store.get_spec(spec.id)
         if not run.head_sha or not run.base_sha or not current.is_promotion:
             return self.pause_cb(spec, run, "Missing Promotion authorization inputs")
+
+        # Detect target branch rollbacks or non-linear history divergence from `run.base_sha`.
+        effective_base = run.base_sha
+        target_rolled_back = False
+        if target_sha and target_sha != run.base_sha:
+            anc = self.run_target_git(
+                ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
+            )
+            if anc.returncode != 0 and not self._is_prior_squash_base_intact(
+                current, run.base_sha, target_sha
+            ):
+                target_rolled_back = True
+                mb = self.run_target_git(["merge-base", target_sha, run.head_sha], check=False)
+                if mb.returncode != 0 or not mb.stdout.strip():
+                    return self.pause_cb(
+                        current,
+                        run.model_copy(
+                            update={
+                                "boundary_approval": None,
+                                "pr_approved": False,
+                                "pause_revision": run.pause_revision + 1,
+                            }
+                        ),
+                        "Promotion target history diverged incompatibly from audited base_sha.",
+                        handoff_stage=HandoffStage.CONVERGE,
+                    )
+                effective_base = mb.stdout.strip()
+
         _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
-            current, source_sha=run.head_sha, target_sha=target_sha, audit_base_sha=run.base_sha
+            current,
+            source_sha=run.head_sha,
+            target_sha=target_sha,
+            audit_base_sha=effective_base,
         )
         grant = run.boundary_approval
         if grant is not None:
-            if digest == grant.spec_sha:
+            if not target_rolled_back and digest == grant.spec_sha:
                 return None
             reason = (
                 "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
@@ -557,7 +615,7 @@ class EngineRuntime:
                     wt = self.validate_retained_worktree(run)
                     candidate = self.sandbox.check_path_boundaries(
                         wt,
-                        run.base_sha,
+                        effective_base,
                         envelope,
                         spec_sha=digest,
                         expected_head_sha=run.head_sha,
@@ -584,7 +642,7 @@ class EngineRuntime:
                 wt = self.validate_retained_worktree(run)
                 live_boundary = self.sandbox.check_path_boundaries(
                     wt,
-                    run.base_sha,
+                    effective_base,
                     envelope,
                     spec_sha=digest,
                     expected_head_sha=run.head_sha,
@@ -593,13 +651,11 @@ class EngineRuntime:
             except (ValueError, WorkspaceError, OSError):
                 worktree_checked = False
         if not worktree_checked:
-            live_boundary = self._evaluate_promotion_envelope_without_worktree(run, envelope)
-        if live_boundary is not None and live_boundary.passed:
+            live_boundary = self._evaluate_promotion_envelope_without_worktree(
+                run, envelope, audit_base_sha=effective_base
+            )
+        if live_boundary is not None and live_boundary.passed and not target_rolled_back:
             return None
-        reason = (
-            "Promotion target or member envelope changed and no longer authorizes the candidate "
-            "diff. Fresh Gate #2 authorization required."
-        )
         invalidated = run.model_copy(
             update={
                 "boundary_approval": None,
@@ -607,13 +663,25 @@ class EngineRuntime:
                 "pause_revision": run.pause_revision + 1,
             }
         )
-        return self.pause_path(
+        if live_boundary is None or not live_boundary.passed:
+            reason = (
+                "Promotion target or member envelope changed and no longer authorizes the "
+                "candidate diff. Fresh Gate #2 authorization required."
+            )
+            return self.pause_path(
+                current,
+                invalidated,
+                reason,
+                handoff_stage=HandoffStage.CONVERGE,
+                boundary_check=live_boundary if worktree_checked else None,
+                spec_sha=digest,
+            )
+        return self.pause_cb(
             current,
             invalidated,
-            reason,
+            "Promotion target branch history moved backward or diverged from audited base_sha; "
+            "retry to re-audit.",
             handoff_stage=HandoffStage.CONVERGE,
-            boundary_check=live_boundary if worktree_checked else None,
-            spec_sha=digest,
         )
 
     def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:

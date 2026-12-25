@@ -830,7 +830,7 @@ def test_sqlite_v4_to_v5_migration_ro_resilience_pause_revision_and_projections(
             policy_digest="e" * 64,
             approved_entries=[
                 ApprovedPathBlob(
-                    path="tests/test_00.py",
+                    path="tests/approved_prior.py",
                     base_blob_oid=None,
                     base_mode=None,
                     head_blob_oid="f" * 40,

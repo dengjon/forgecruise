@@ -3686,9 +3686,9 @@ class GitWorktreeSandbox:
         return True, False
 
     def _collect_ignored_porcelain_paths(self, worktree_path: Path) -> list[str]:
-        """Collect raw ignored paths via `git status --ignored --porcelain -z`."""
+        """Collect raw ignored paths via `git status --ignored=matching --untracked-files=all`."""
         proc = self._run_git(
-            ["status", "--ignored", "--porcelain", "-z"],
+            ["status", "--ignored=matching", "--untracked-files=all", "--porcelain", "-z"],
             cwd=worktree_path,
         )
         tokens = proc.stdout.split("\x00")
@@ -4340,6 +4340,7 @@ class GitWorktreeSandbox:
 
     def get_diff(self, worktree_path: Path, base_sha: str) -> str:
         """Return unified diff between `base_sha` and current worktree state."""
+        base_sha = self._validate_pinned_rev(base_sha, label="base_sha")
         return self._run_git(
             [
                 "diff",
@@ -4362,6 +4363,8 @@ class GitWorktreeSandbox:
         self, worktree_path: Path, from_sha: str, to_sha: str
     ) -> tuple[str, list[str]]:
         """Return exact incremental `(delta_diff_text, delta_changed_files)` between two SHAs."""
+        from_sha = self._validate_pinned_rev(from_sha, label="from_sha")
+        to_sha = self._validate_pinned_rev(to_sha, label="to_sha")
         diff_text = self._run_git(
             [
                 "diff",
@@ -5179,7 +5182,11 @@ class GitWorktreeSandbox:
     ) -> CommandExecutionResult:
         """Check the actual tested tree before the disposable checkout is removed."""
         result = self._run_verify_command(
-            checkout, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+            checkout,
+            verify_cmd,
+            stop_event=stop_event,
+            cache_dir=cache_dir,
+            reset_checkout_sha=head_sha,
         )
         if not result.succeeded:
             return result
@@ -5210,6 +5217,7 @@ class GitWorktreeSandbox:
         *,
         stop_event: threading.Event | None,
         cache_dir: Path | None,
+        reset_checkout_sha: str | None = None,
     ) -> CommandExecutionResult:
         from forgecruise.detect import strip_host_toolchain_env
 
@@ -5263,6 +5271,30 @@ class GitWorktreeSandbox:
         last_transient: tuple[BoundedSubprocessResult, str, int] | None = None
 
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1 and (worktree_path / ".git").exists():
+                if reset_checkout_sha is not None:
+                    self._run_git(
+                        ["checkout", "--detach", "--force", reset_checkout_sha],
+                        cwd=worktree_path,
+                        check=True,
+                    )
+                    self._run_git(["clean", "-ffdx"], cwd=worktree_path, check=True)
+                    self._assert_checkout_symlinks_contained(worktree_path)
+                else:
+                    if self._collect_ignored_porcelain_paths(worktree_path):
+                        return _VerifyExecutionResult.create(
+                            command=verify_cmd,
+                            exit_code=1,
+                            stdout=last_transient[0].stdout if last_transient is not None else "",
+                            stderr=(
+                                "Refusing to retry verify_cmd after failed attempt left ignored "
+                                "inputs in dirty worktree."
+                            ),
+                            duration_ms=total_duration_ms,
+                            attempts=attempt - 1,
+                            max_attempts=max_attempts,
+                        )
+                    self._assert_checkout_symlinks_contained(worktree_path)
             acquire_state = _acquire_semaphore_cancellable(
                 self.verify_semaphore,
                 stop_event=stop_event,

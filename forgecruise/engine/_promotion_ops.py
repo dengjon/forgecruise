@@ -259,15 +259,15 @@ def converge_and_land_promotion(
         commit_scope="promotion",
     )
 
-    def _resolve_live_promo_digest(cur_base: str, cur_head: str) -> str:
-        _, _, live_digest = compute_promotion_envelope_and_digest(
+    def _resolve_live_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
+        _, live_envelope, live_digest = compute_promotion_envelope_and_digest(
             coordinator,
             spec,
             source_sha=cur_head,
             target_sha=runtime.resolve_target_branch_sha(target_branch),
             audit_base_sha=cur_base,
         )
-        return live_digest
+        return live_envelope, live_digest
 
     outcome = convergence.run(
         spec=spec,
@@ -279,7 +279,10 @@ def converge_and_land_promotion(
         immutability_guard=guard,
         boundary_spec=envelope_spec,
         boundary_spec_sha=promo_digest,
-        boundary_spec_sha_resolver=_resolve_live_promo_digest,
+        boundary_spec_resolver=_resolve_live_promo_envelope,
+        boundary_spec_sha_resolver=lambda cur_base, cur_head: _resolve_live_promo_envelope(
+            cur_base, cur_head
+        )[1],
         initial_pr=initial_pr,
         initial_round=initial_round,
         initial_prev_head_sha=initial_prev_head_sha,

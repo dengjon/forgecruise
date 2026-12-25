@@ -359,6 +359,7 @@ class BranchFreshnessResult:
     already_merged_pr: PullRequestInfo | None = None
     in_lock_pr: PullRequestInfo | None = None
     in_lock_pr_error: str | None = None
+    regated_run: RunRecord | None = None
     trial_verify_ran: bool = False
     conflict_info: MergeConflictInfo | None = None
     conflict_err: str | None = None
@@ -415,6 +416,13 @@ def evaluate_branch_freshness_in_lock(
     assert in_lock_pr is not None
 
     cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
+    if regated := runtime.regate_promotion(spec, run, cur_target_sha):
+        return BranchFreshnessResult(
+            run=regated,
+            cur_target_sha=cur_target_sha,
+            in_lock_pr=in_lock_pr,
+            regated_run=regated,
+        )
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
     )

@@ -1241,3 +1241,156 @@ def test_round3_review_cli_orca_redaction_cas_gate_and_resume_guards(
         assert reloaded_p.pr_approved is False
     finally:
         engine.store.close()
+
+
+def test_round4_target_rollback_retry_clean_ignored_nested_and_projection_badge(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    commit_a = _init_repo(repo)
+    (repo / ".gitignore").write_text("*.log\nignored_dir/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "chore: gitignore")
+    commit_a = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Option-shaped prev_head_sha / from_sha is rejected before git diff runs.
+    sandbox = GitWorktreeSandbox(
+        repo_root=repo,
+        worktrees_root=tmp_path / "state" / "worktrees",
+        state_dir=tmp_path / "state",
+        protected_paths=["secrets/**"],
+        verify_transient_retries=1,
+    )
+    injected = tmp_path / "diff_between_injected.txt"
+    with pytest.raises(WorkspaceError):
+        sandbox.get_diff_between(repo, f"--output={injected}", commit_a)
+    assert not injected.exists()
+
+    # 2. _collect_ignored_porcelain_paths finds ignored file inside a new untracked directory.
+    wt, _ = sandbox.prepare_worktree("FIX-112", "fc/FIX-112-nested", "main")
+    (wt / "app" / "newpkg").mkdir(parents=True)
+    (wt / "app" / "newpkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (wt / "app" / "newpkg" / "debug.log").write_text("ignored\n", encoding="utf-8")
+    ignored = sandbox._collect_ignored_porcelain_paths(wt)
+    assert any("debug.log" in p for p in ignored)
+    dirty_verify = sandbox.run_verify(wt, "python3 -c 'print(1)'")
+    assert dirty_verify.exit_code == 1
+    assert "dirty worktree containing ignored inputs" in dirty_verify.stderr
+    (wt / "app" / "newpkg" / "debug.log").unlink()
+    sandbox.commit_all(wt, "feat: add newpkg")
+
+    # 3. Transient verify retry resets disposable checkout so attempt-1 ignored files don't persist.
+    retry_cmd = (
+        "python3 -c '"
+        "import pathlib, sys; "
+        'p = pathlib.Path("poison.log"); '
+        "if p.exists(): sys.exit(0); "
+        'p.write_text("poison"); '
+        'sys.stderr.write("EAI_AGAIN temporary failure\\n"); '
+        "sys.exit(1)'"
+    )
+    retry_res = sandbox.run_verify(wt, retry_cmd)
+    assert not retry_res.succeeded
+
+    # 4. Target rollback A <- B <- H where B added a protected file must fail regate_promotion.
+    (repo / "secrets").mkdir(exist_ok=True)
+    (repo / "secrets" / "workflow.yml").write_text("on: push\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "chore: commit B adds protected file")
+    commit_b = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feat/rollback-src")
+    (repo / "app" / "service.py").write_text("def greet(n: str) -> str:\n    return n\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "feat: commit H changes app only")
+    commit_h = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "main")
+
+    engine, spec_store = _build_engine(repo, tmp_path / "state-rollback")
+    try:
+        promo = spec_store.create_spec(
+            spec_id="PROMOTE-112",
+            slug="rollback-check",
+            title="Rollback check",
+            kind=SpecKind.FEAT,
+            target_branch="main",
+            promote_from="feat/rollback-src",
+            allowed_paths=["app/"],
+            spec_review=False,
+            body_markdown="## Goal\nRollback.\n",
+        )
+        spec_store.set_status(promo.id, SpecStatus.READY)
+        run = engine.store.create_run(
+            RunRecord(
+                id="run-rollback",
+                spec_id=promo.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                branch_name="feat/rollback-src",
+                target_branch="main",
+                base_sha=commit_b,
+                head_sha=commit_h,
+                changed_files=["app/service.py"],
+                pr_approved=True,
+                pause_revision=0,
+            )
+        )
+        # With target at B, diff B..H touches only app/service.py -> passes.
+        assert engine.runtime.regate_promotion(promo, run, commit_b) is None
+        # Move target backward to A -> A..H introduces secrets/workflow.yml -> MUST pause Gate #2!
+        paused = engine.runtime.regate_promotion(promo, run, commit_a)
+        assert paused is not None
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.pr_approved is False
+    finally:
+        engine.store.close()
+
+    # 5. Rejected same-path edit must NOT display has_active_approval=True.
+    spec_badge = SpecContract(
+        id="FIX-113",
+        title="Badge check",
+        kind=SpecKind.FIX,
+        status=SpecStatus.NEEDS_HUMAN,
+        target_branch="main",
+    )
+    stale_grant = BoundaryApprovalGrant(
+        run_id="run-badge",
+        base_sha=commit_a,
+        head_sha=commit_b,
+        spec_sha=compute_spec_sha(spec_badge),
+        policy_digest="abc",
+        approved_entries=[
+            ApprovedPathBlob(
+                path="secrets/workflow.yml",
+                base_blob_oid=None,
+                base_mode=None,
+                head_blob_oid="1" * 40,
+                head_mode="100644",
+            )
+        ],
+    )
+    regating_run = RunRecord(
+        id="run-badge",
+        spec_id=spec_badge.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        branch_name="fc/FIX-113-badge",
+        target_branch="main",
+        base_sha=commit_a,
+        head_sha=commit_h,
+        boundary_approval=stale_grant,
+        boundary_check=PathBoundaryCheck(
+            passed=False,
+            unauthorized_protected=["secrets/workflow.yml"],
+            waivable=True,
+        ),
+    )
+    views = project_spec_views(
+        [spec_badge],
+        latest_runs_by_spec={spec_badge.id: regating_run},
+        run_counts_by_spec={spec_badge.id: 1},
+        spec_updated_by_id={},
+    )
+    assert views[0].boundary_pause is not None
+    assert views[0].boundary_pause.has_active_approval is False

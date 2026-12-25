@@ -75,6 +75,7 @@ class ConvergenceLoop:
         immutability_guard: SpecImmutabilityGuard,
         boundary_spec: SpecContract | None = None,
         boundary_spec_sha: str | None = None,
+        boundary_spec_resolver: Callable[[str, str], tuple[SpecContract, str]] | None = None,
         boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
@@ -190,7 +191,10 @@ class ConvergenceLoop:
             return True
 
         while True:
-            effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            if boundary_spec_resolver is not None:
+                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+            else:
+                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
             review_baseline = (
                 reentry_state.delta_baseline_head_sha
                 if reentry_state and reentry_state.pending_delta

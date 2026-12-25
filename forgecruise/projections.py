@@ -171,6 +171,19 @@ _MAX_BOUNDARY_PAUSE_PATHS = 20
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
+def _has_active_grant_for_pause(latest_run: RunRecord, all_offending: list[str]) -> bool:
+    """Return True iff the stored grant still has at least one non-offending approved entry."""
+    grant = latest_run.boundary_approval
+    if grant is None:
+        return False
+    if latest_run.base_sha is not None and grant.base_sha != latest_run.base_sha:
+        return False
+    if not grant.approved_entries:
+        return False
+    offending_set = set(all_offending)
+    return any(entry.path not in offending_set for entry in grant.approved_entries)
+
+
 def _build_boundary_pause_summary(
     *,
     latest_run: RunRecord | None,
@@ -191,10 +204,7 @@ def _build_boundary_pause_summary(
         ):
             bc = latest_run.boundary_check
             all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
-            has_approval = latest_run.boundary_approval is not None and (
-                latest_run.base_sha is None
-                or latest_run.boundary_approval.base_sha == latest_run.base_sha
-            )
+            has_approval = _has_active_grant_for_pause(latest_run, all_offending)
             return BoundaryPauseSummary(
                 run_id=latest_run.id,
                 head_sha=envelope.head_sha,
@@ -233,9 +243,7 @@ def _build_boundary_pause_summary(
         )
 
     all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
-    has_approval = latest_run.boundary_approval is not None and (
-        latest_run.base_sha is None or latest_run.boundary_approval.base_sha == latest_run.base_sha
-    )
+    has_approval = _has_active_grant_for_pause(latest_run, all_offending)
     return BoundaryPauseSummary(
         run_id=latest_run.id,
         head_sha=latest_run.head_sha,

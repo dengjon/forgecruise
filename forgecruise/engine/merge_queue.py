@@ -234,9 +234,9 @@ class MergeQueue:
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
+            if fresh.regated_run is not None:
+                return MergeOutcome(run=fresh.regated_run)
             cur_target_sha = fresh.cur_target_sha
-            if regated := self.runtime.regate_promotion(spec, run, cur_target_sha):
-                return MergeOutcome(run=regated)
             drift_conflict_err = fresh.conflict_err
             drift_conflict_info = fresh.conflict_info
             drift_failure = fresh.verify_failure

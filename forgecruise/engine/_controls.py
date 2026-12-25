@@ -36,6 +36,7 @@ from forgecruise.engine.planner import (
     WorkPlanner,
 )
 from forgecruise.handoff import HandoffError
+from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryApprovalGrant,
     CheckStatus,
@@ -236,6 +237,27 @@ def run_handoff_worktree(
         autofix_rounds=dispatch_rounds,
         lessons_used_in_coding=lessons_used or [],
     )
+    if (
+        grant is not None
+        and runtime.should_check_remote_publication()
+        and runtime.has_target_origin()
+    ):
+        ls_ok, remote_sha = runtime.ls_remote_branch_sha(resolved_branch)
+        if not ls_ok:
+            raise ValueError(
+                f"Cannot verify remote branch {resolved_branch!r} before grant-backed handoff."
+            )
+        if remote_sha:
+            anc = runtime.run_target_git(
+                ["merge-base", "--is-ancestor", remote_sha, head],
+                cwd=worktree_path,
+                check=False,
+            )
+            if anc.returncode != 0:
+                raise ValueError(
+                    f"Remote branch {resolved_branch!r} ({remote_sha[:8]}) drifted ahead of "
+                    f"approved handoff {head[:8]}."
+                )
     env, _pr = open_pr_and_build_handoff(
         runtime,
         spec=spec,
@@ -252,6 +274,7 @@ def run_handoff_worktree(
         reviewed_head_sha=reviewed_head_sha,
         review_profile=review_profile,
         verify_profile=verify_profile,
+        force_push=(grant is None),
         publish_state=True,
         pr_report_ctx=handoff_pr_ctx,
     )
@@ -1021,8 +1044,10 @@ def run_approve_pr(
     if immediate is not None and immediate.is_set():
         raise ValueError("Approval cancelled")
     if spec.is_promotion:
-        if runtime.has_target_origin():
+        if runtime.should_check_remote_publication() and runtime.has_target_origin():
             runtime.fetch_target_origin()
+        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+            runtime.sync_local_target_branch_from_origin(spec.target_branch)
         with runtime.repo_locks.merge_branch(spec.target_branch):
             if paused := runtime.regate_promotion(
                 spec, run, runtime.resolve_target_branch_sha(spec.target_branch)
