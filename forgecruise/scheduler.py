@@ -1548,7 +1548,7 @@ class ConcurrentScheduler:
         pending_by_project: list[tuple[ScheduledProject, list[ControlIntent]]] = []
         for proj in self._projects:
             try:
-                pending = proj.engine.store.list_pending_intents()
+                pending = proj.engine.store.list_pending_intents(limit=None)
             except Exception as exc:
                 self._report_error(
                     f"Failed reading control_intents for {proj.project_id}: {exc}",
@@ -1819,13 +1819,6 @@ class ConcurrentScheduler:
                                 f"Cannot approve boundary for {spec.id}: Spec is terminal/draft.",
                             )
                             continue
-                        if in_flight_entry is not None:
-                            self._fail_intent(
-                                proj,
-                                intent,
-                                f"Cannot approve boundary for {spec.id}: run is already in flight.",
-                            )
-                            continue
                         raw_target_run = payload.get("run_id")
                         raw_target_rev = payload.get("pause_revision")
                         raw_target_sha = payload.get("head_sha")
@@ -1849,6 +1842,10 @@ class ConcurrentScheduler:
                                 intent,
                                 f"Stale or non-waivable approve_boundary intent for {spec.id}.",
                             )
+                            continue
+                        # SQLite can already show the pause while the worker is finishing.
+                        # Revalidate on the first cycle after it has been reaped.
+                        if in_flight_entry is not None:
                             continue
                         # Valid pending APPROVE_BOUNDARY intents remain PENDING until atomic
                         # worker pickup via WorkPlanner -> claim_spec_run().

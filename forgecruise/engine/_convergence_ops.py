@@ -852,7 +852,7 @@ def execute_verify_and_ci(
         )
         if trial is not None:
             try:
-                cmd_res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+                cmd_res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
             except (WorkspaceError, OSError, ValueError) as exc:
                 cmd_res = CommandExecutionResult(
                     command=verify_cmd,

@@ -6,6 +6,7 @@ import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
 
+from forgecruise.engine._helpers import build_handoff_envelope
 from forgecruise.engine._pr_guard import external_merge_error, validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import HandoffError
@@ -22,6 +23,7 @@ from forgecruise.models import (
     SpecStatus,
     StepKind,
     StepStatus,
+    compute_spec_sha,
     utc_now_iso,
 )
 from forgecruise.projections import parse_iso_utc
@@ -47,7 +49,9 @@ class RunReconciler:
 
     def reconcile_interrupted_runs(self) -> list[RunRecord]:
         """Reconcile expired/unleased transient runs left behind by an interrupted process."""
-        self.runtime.sync_specs()
+        specs = self.runtime.sync_specs()
+        if self.runtime.handoff_enabled():
+            self._recover_boundary_handoffs({spec.id: spec for spec in specs})
         now_dt = datetime.now(UTC)
         interrupted = [
             run
@@ -99,6 +103,53 @@ class RunReconciler:
         if recovered:
             self.runtime.sync_specs()
         return recovered
+
+    def _recover_boundary_handoffs(self, specs: dict[str, SpecContract]) -> None:
+        """Replay a committed pause only over its exact pre-publication fc/state blob."""
+        channel = self.runtime.handoff_channel
+        assert channel is not None
+        host = self.runtime.config.resolved_host_id()
+        store = self.runtime.store
+        for run in store.list_runs(phases=[RunPhase.NEEDS_HUMAN]):
+            spec = specs.get(run.spec_id)
+            if (
+                run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                or run.executor_host != host
+                or spec is None
+                or spec.archived
+                or spec.status != SpecStatus.READY
+                or not run.boundary_check
+                or not run.boundary_check.waivable
+                or store.get_latest_run_for_spec(run.spec_id) != run
+            ):
+                continue
+            events = store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+            if not events:
+                continue
+            payload = events[-1].payload
+            if (
+                "handoff_predecessor" not in payload
+                or payload.get("pause_revision") != run.pause_revision
+                or payload.get("gate") != run.needs_human_gate.value
+                or payload.get("head_sha") != run.head_sha
+                or payload.get("contract_sha") != compute_spec_sha(spec)
+            ):
+                continue
+            with contextlib.suppress(HandoffError, OSError, ValueError):
+                env = build_handoff_envelope(
+                    project_id=self.runtime.project_id,
+                    spec=spec,
+                    run=run,
+                    executor_host=host,
+                    stage=HandoffStage(payload.get("handoff_stage", "")),
+                    state=HandoffState.NEEDS_HUMAN,
+                    gate=run.needs_human_gate,
+                    reason=run.status_reason or "",
+                    error_excerpt=run.status_reason or "",
+                )
+                channel.publish_envelope(
+                    env, execution_id=run.id, expected_blob_oid=payload["handoff_predecessor"]
+                )
 
     def _recover_external_merge(
         self, run: RunRecord, existing_spec: SpecContract | None, pr: PullRequestInfo

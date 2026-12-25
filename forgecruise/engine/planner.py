@@ -187,7 +187,7 @@ class WorkPlanner:
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
 
         pending_boundary_by_spec: dict[str, list[ControlIntent]] = {}
-        for pending_intent in self.runtime.store.list_pending_intents():
+        for pending_intent in self.runtime.store.list_pending_intents(limit=None):
             if pending_intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
                 pending_boundary_by_spec.setdefault(pending_intent.spec_id, []).append(
                     pending_intent

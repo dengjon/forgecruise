@@ -95,12 +95,13 @@ _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 @dataclass(frozen=True)
-class PromotionTrial:
+class MergeTrial:
     """The exact commit audited for a target/source pair, independent of mutable refs."""
 
     target_sha: str
     head_sha: str
     checkout_sha: str
+    envelope_digest: str
 
 
 class EngineRuntime:
@@ -545,30 +546,19 @@ class EngineRuntime:
         self, spec: SpecContract, audit_base_sha: str, target_sha: str
     ) -> bool:
         """Return True iff `audit_base_sha` is a prior promoted head still landed on target."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
         if not spec.promote_from:
             return False
-        for other in self.spec_store.list_specs(include_archived=True):
-            if (
-                not other.is_promotion
-                or other.promote_from != spec.promote_from
-                or other.target_branch != spec.target_branch
-                or other.status != SpecStatus.MERGED
-            ):
-                continue
-            for prior_run in self.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
-                if prior_run.head_sha != audit_base_sha:
-                    continue
-                if prior_run.merge_sha and prior_run.merge_sha != "merged":
-                    anc = self.run_target_git(
-                        ["merge-base", "--is-ancestor", prior_run.merge_sha, target_sha],
-                        check=False,
-                    )
-                    if anc.returncode == 0:
-                        return True
-        return False
+        return audit_base_sha in PromotionEnvelope(self)._prior_promoted_source_heads(
+            spec.promote_from,
+            spec.target_branch,
+            self.spec_store.list_specs(include_archived=True),
+            target_sha=target_sha,
+        )
 
-    def verify_promotion_trial(
-        self, trial: PromotionTrial, verify_cmd: str, *, stop_event: threading.Event | None
+    def verify_merge_trial(
+        self, trial: MergeTrial, verify_cmd: str, *, stop_event: threading.Event | None
     ) -> CommandExecutionResult:
         """Use a fresh checkout of the audited tree, never a second branch-based merge."""
         from forgecruise.workspace import GitWorktreeSandbox
@@ -584,22 +574,16 @@ class EngineRuntime:
         self, checkout: Path, ref: str, paths: Sequence[str]
     ) -> dict[str, tuple[str, str]]:
         """Snapshot exact `(mode, oid)` tree entries for regular files and validated symlinks."""
-        if not paths:
-            return {}
-        proc = self.run_target_git(
-            ["ls-tree", "-z", "--full-tree", ref, "--", *paths],
-            cwd=checkout,
-            check=True,
+        from forgecruise.workspace import _lookup_pinned_blobs_batch
+
+        entries = _lookup_pinned_blobs_batch(
+            checkout, ref, paths, git_bin=self.git_ops._git_bin, allow_symlinks=True
         )
-        entries: dict[str, tuple[str, str]] = {}
-        for record in proc.stdout.split("\0"):
-            if not record or "\t" not in record:
-                continue
-            meta, rel = record.split("\t", 1)
-            parts = meta.split()
-            if len(parts) >= 3:
-                entries[rel] = (parts[0], parts[2])
-        return entries
+        return {
+            path: (mode, oid)
+            for path, (oid, mode) in entries.items()
+            if mode is not None and oid is not None
+        }
 
     def _verify_promotion_rebase_replay_tree(
         self, target_sha: str, head_sha: str, expected_tree_oid: str
@@ -703,7 +687,7 @@ class EngineRuntime:
         run: RunRecord,
         envelope: SpecContract,
         checkout: Path,
-        trial: PromotionTrial,
+        trial: MergeTrial,
         source: PathBoundaryCheck,
         merged: PathBoundaryCheck,
     ) -> None:
@@ -726,32 +710,29 @@ class EngineRuntime:
         new_warning = bool(set(merged.dot_typo_roots) - set(source.dot_typo_roots)) or (
             merged.diff_stats.exceeds_budget and not source.diff_stats.exceeds_budget
         )
-        if not new_warning and (
-            not paths
-            or (
-                self._snapshot_tree_entries(checkout, run.base_sha, paths),
-                self._snapshot_tree_entries(checkout, trial.head_sha, paths),
-            )
-            == (
-                self._snapshot_tree_entries(checkout, trial.target_sha, paths),
-                self._snapshot_tree_entries(checkout, trial.checkout_sha, paths),
-            )
-        ):
-            return
+        if not new_warning:
+            before = self._snapshot_tree_entries(checkout, trial.target_sha, paths)
+            after = self._snapshot_tree_entries(checkout, trial.checkout_sha, paths)
+            if (
+                set(paths) == before.keys() | after.keys()
+                and before == self._snapshot_tree_entries(checkout, run.base_sha, paths)
+                and after == self._snapshot_tree_entries(checkout, trial.head_sha, paths)
+            ):
+                return
 
         raise WorkspaceError(
             "Target-relative merge changed review-sensitive test, control, or advisory files; "
             "retry to re-audit against the updated target branch."
         )
 
-    def _check_promotion_merge_tree(
+    def _check_merge_tree(
         self,
         run: RunRecord,
         envelope: SpecContract,
         target_sha: str,
         digest: str,
         source: PathBoundaryCheck,
-    ) -> tuple[PathBoundaryCheck, PromotionTrial]:
+    ) -> tuple[PathBoundaryCheck, MergeTrial]:
         """Audit Git's target-first merge result, including edits relocated by renames."""
         from forgecruise.workspace import GitWorktreeSandbox
 
@@ -778,7 +759,7 @@ class EngineRuntime:
                 "-p",
                 run.head_sha,
                 "-m",
-                "Audit pinned Promotion merge",
+                "Audit pinned merge",
             ],
             check=True,
         ).stdout.strip()
@@ -812,10 +793,92 @@ class EngineRuntime:
                 grant=grant,
             )
 
-            trial = PromotionTrial(target_sha, run.head_sha, merged_sha)
+            trial = MergeTrial(target_sha, run.head_sha, merged_sha, digest)
             if merged.passed:
                 self._review_merge_signals(run, envelope, checkout, trial, source, merged)
             return merged, trial
+
+    def audit_merge_tree(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        target_sha: str,
+        digest: str,
+        live_boundary: PathBoundaryCheck,
+        *,
+        envelope: SpecContract | None = None,
+    ) -> RunRecord | MergeTrial:
+        """Check the exact target-relative tree before verification or landing."""
+        if not run.head_sha:
+            return self.pause_cb(spec, run, "Missing merge authorization inputs")
+        merge_strategy = self.resolve_merge_strategy(spec)
+        try:
+            audit_run = run
+            if not run.base_sha:
+                # Legacy ordinary runs may lack a recorded base. Never infer a grant base.
+                if spec.is_promotion or run.boundary_approval is not None:
+                    raise WorkspaceError("Missing authorized source base")
+                bases = self.run_target_git(
+                    ["merge-base", "--all", target_sha, run.head_sha], check=True
+                ).stdout.splitlines()
+                if len(bases) != 1 or not _FULL_HEX_SHA_RE.fullmatch(bases[0]):
+                    raise WorkspaceError("Missing unique source merge base")
+                audit_run = run.model_copy(update={"base_sha": bases[0]})
+            merged, trial = self._check_merge_tree(
+                audit_run, envelope or spec, target_sha, digest, live_boundary
+            )
+            if merged.passed and merge_strategy == MergeStrategy.REBASE:
+                expected_tree = self.run_target_git(
+                    ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
+                ).stdout.strip()
+                self._verify_promotion_rebase_replay_tree(target_sha, run.head_sha, expected_tree)
+        except (
+            WorkspaceError,
+            OSError,
+            ValueError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            return self.pause_cb(
+                spec,
+                run,
+                f"Cannot audit merge tree: {exc}",
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+        if merged.passed:
+            return trial
+        # The scratch tree is not the retained source. Never offer a source waiver
+        # for paths introduced by Git's automatic conflict/rename resolution.
+        reason = f"Merge violates target-relative boundaries: {merged.reason}"
+        merged = merged.model_copy(
+            update={
+                "waivable": False,
+                "nonwaivable_reasons": merged.nonwaivable_reasons
+                or [BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED],
+            }
+        )
+        return self.pause_path(
+            spec,
+            run.model_copy(update={"boundary_approval": None, "pr_approved": False}),
+            reason,
+            handoff_stage=HandoffStage.CONVERGE,
+            boundary_check=merged,
+            spec_sha=digest,
+        )
+
+    def promotion_envelope_matches(self, run: RunRecord, trial: MergeTrial) -> bool:
+        """Rebuild effective permissions against the same refs immediately before landing."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        current = self.spec_store.get_spec(run.spec_id)
+        if not current.is_promotion or not run.base_sha or run.head_sha != trial.head_sha:
+            return False
+        _, _, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+            current,
+            source_sha=trial.head_sha,
+            target_sha=trial.target_sha,
+            audit_base_sha=run.base_sha,
+        )
+        return digest == trial.envelope_digest
 
     def regate_promotion(
         self,
@@ -837,7 +900,7 @@ class EngineRuntime:
         target_sha: str,
         *,
         stop_event: threading.Event | None,
-    ) -> RunRecord | PromotionTrial:
+    ) -> RunRecord | MergeTrial:
         """Return a paused run or the exact candidate authorized by the live member envelope."""
         from forgecruise.engine.promotion import PromotionEnvelope
 
@@ -961,49 +1024,9 @@ class EngineRuntime:
                             f"Cannot audit Promotion rebase replay: {exc}",
                             handoff_stage=HandoffStage.CONVERGE,
                         )
-                return PromotionTrial(target_sha, run.head_sha, run.head_sha)
-            try:
-                merged, trial = self._check_promotion_merge_tree(
-                    run, envelope, target_sha, digest, live_boundary
-                )
-                if merged.passed and merge_strategy == MergeStrategy.REBASE:
-                    expected_tree = self.run_target_git(
-                        ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
-                    ).stdout.strip()
-                    self._verify_promotion_rebase_replay_tree(
-                        target_sha, run.head_sha, expected_tree
-                    )
-            except (
-                WorkspaceError,
-                OSError,
-                ValueError,
-                subprocess.CalledProcessError,
-            ) as exc:
-                return self.pause_cb(
-                    current,
-                    run,
-                    f"Cannot audit Promotion merge tree: {exc}",
-                    handoff_stage=HandoffStage.CONVERGE,
-                )
-            if merged.passed:
-                return trial
-            # The scratch tree is not the retained source. Never offer a source waiver
-            # for paths introduced by Git's automatic conflict/rename resolution.
-            reason = f"Promotion merge violates target-relative boundaries: {merged.reason}"
-            merged = merged.model_copy(
-                update={
-                    "waivable": False,
-                    "nonwaivable_reasons": merged.nonwaivable_reasons
-                    or [BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED],
-                }
-            )
-            return self.pause_path(
-                current,
-                run.model_copy(update={"boundary_approval": None, "pr_approved": False}),
-                reason,
-                handoff_stage=HandoffStage.CONVERGE,
-                boundary_check=merged,
-                spec_sha=digest,
+                return MergeTrial(target_sha, run.head_sha, run.head_sha, digest)
+            return self.audit_merge_tree(
+                current, run, target_sha, digest, live_boundary, envelope=envelope
             )
         invalidated = run.model_copy(
             update={
@@ -1308,7 +1331,17 @@ class EngineRuntime:
         }
         if boundary_check is not None:
             updates["boundary_check"] = boundary_check
-        paused = self.store.update_run(run.model_copy(update=updates))
+        payload = dict(extra_event_payload or {})
+        if handoff_stage is not None and self.handoff_enabled() and boundary_check is not None:
+            payload["handoff_stage"] = handoff_stage.value
+            payload["contract_sha"] = compute_spec_sha(spec)
+            # Pin the predecessor so startup can replay only this interrupted publication.
+            assert self.handoff_channel is not None
+            with contextlib.suppress(HandoffError, OSError):
+                _, payload["handoff_predecessor"] = self.handoff_channel.get_envelope_with_oid(
+                    self.channel_project_id(), spec.id
+                )
+        paused = self.store.pause_run(run.model_copy(update=updates), payload)
         self.safe_report_worktree_status(
             paused.worktree_path,
             status="needs_human",
@@ -1327,20 +1360,6 @@ class EngineRuntime:
                     error_excerpt=error_excerpt or reason,
                 )
         self.sync_specs()
-        event_payload: dict[str, Any] = {
-            "gate": gate.value,
-            "suggested_cli": suggested_cli,
-            "pause_revision": paused.pause_revision,
-        }
-        if extra_event_payload:
-            event_payload.update(extra_event_payload)
-        self.store.append_event(
-            "run.needs_human",
-            reason,
-            spec_id=spec.id,
-            run_id=run.id,
-            payload=event_payload,
-        )
         return paused
 
     def pause_cb(

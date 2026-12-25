@@ -1376,6 +1376,7 @@ def _lookup_pinned_blobs_batch(
     *,
     git_bin: str = "git",
     timeout_sec: float = 120.0,
+    allow_symlinks: bool = False,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Batch-lookup `(blob_oid, mode)` for exact literal paths at `ref`."""
     cleaned_ref = ref.strip()
@@ -1427,7 +1428,7 @@ def _lookup_pinned_blobs_batch(
             if (mode, obj_type) == ("040000", "tree"):
                 # No file here. Descendants are independent diff/grant entries.
                 continue
-            if obj_type != "blob" or mode in {"120000", "160000"}:
+            if obj_type != "blob" or mode == "160000" or (mode == "120000" and not allow_symlinks):
                 raise WorkspaceError(
                     f"Unsupported Git entry for boundary grant at {returned_path!r} "
                     f"(type={obj_type!r}, mode={mode!r})"
@@ -3333,6 +3334,13 @@ class GitWorktreeSandbox:
     def _is_gitignore_rel_path(raw_rel: str) -> bool:
         return raw_rel == ".gitignore" or raw_rel.endswith("/.gitignore")
 
+    def _allowed_cache_file(self, worktree_path: Path, file: Path) -> bool:
+        # Enforce bytecode-only contents even when Git reports just an outer cache.
+        suffix = file.suffix.casefold()
+        if "__pycache__" in file.relative_to(worktree_path).parts:
+            return suffix in self._PYCACHE_ALLOWED_SUFFIXES
+        return suffix not in self._DISALLOWED_CACHE_SUFFIXES
+
     def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
         """Return True only for untouched standard pytest/ruff/mypy cache `.gitignore` dirs."""
         if "/" not in raw_gi_rel:
@@ -3379,7 +3387,7 @@ class GitWorktreeSandbox:
                         return False
                     if fname == ".gitignore" and fpath != gi_path:
                         return False
-                    if fpath.suffix.casefold() in self._DISALLOWED_CACHE_SUFFIXES:
+                    if not self._allowed_cache_file(worktree_path, fpath):
                         return False
         except OSError:
             return False
@@ -3612,12 +3620,7 @@ class GitWorktreeSandbox:
         if stat.S_ISREG(st.st_mode):
             if target.name == ".gitignore":
                 return self._is_clean_tool_cache_gitignore(worktree_path, rel), False
-            suffix = target.suffix.casefold()
-            if cache_kind == "__pycache__":
-                return suffix in self._PYCACHE_ALLOWED_SUFFIXES, False
-            if suffix in self._DISALLOWED_CACHE_SUFFIXES:
-                return False, False
-            return True, False
+            return self._allowed_cache_file(worktree_path, target), False
 
         if not stat.S_ISDIR(st.st_mode):
             return False, False
@@ -3667,11 +3670,7 @@ class GitWorktreeSandbox:
                             for rule in self.protected_paths
                         ):
                             return False, False
-                    suffix = fpath.suffix.casefold()
-                    if cache_kind == "__pycache__":
-                        if suffix not in self._PYCACHE_ALLOWED_SUFFIXES:
-                            return False, False
-                    elif suffix in self._DISALLOWED_CACHE_SUFFIXES:
+                    if not self._allowed_cache_file(worktree_path, fpath):
                         return False, False
         except OSError:
             return False, found_symlink

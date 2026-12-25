@@ -8,7 +8,7 @@ from copy import copy
 from pathlib import Path
 
 from forgecruise.handoff import _git_subprocess_env
-from forgecruise.hosts import BitbucketAdapter, GitHubCLIAdapter, GitLabAdapter
+from forgecruise.hosts import BitbucketAdapter, GitHostError, GitHubCLIAdapter, GitLabAdapter
 from forgecruise.hosts._common import check_branch_arg
 from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter
 from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
@@ -88,7 +88,10 @@ class TargetGitOps:
     def ls_remote_branch_sha(self, branch_name: str) -> tuple[bool, str | None]:
         """Query `origin` for `refs/heads/<branch_name>` using authenticated host transport."""
         ref = f"refs/heads/{branch_name}"
-        proc = self._remote_git(["ls-remote", "--refs", "origin", ref], check=False)
+        try:
+            proc = self._remote_git(["ls-remote", "--refs", "origin", ref], check=False)
+        except (GitHostError, WorkspaceError, OSError):
+            return False, None
         if proc.returncode != 0:
             return False, None
         for line in proc.stdout.splitlines():

@@ -15,17 +15,19 @@ from forgecruise.engine._helpers import (
     call_with_optional_stop_event,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._runtime import EngineRuntime, PromotionTrial
+from forgecruise.engine._runtime import EngineRuntime, MergeTrial
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
     RunRecord,
     SpecContract,
     StepKind,
     StepStatus,
+    compute_spec_sha,
 )
 from forgecruise.projections import redact_text
 from forgecruise.workspace import (
@@ -272,7 +274,7 @@ def run_trial_merge_verify(
     verify_cmd: str,
     round_num: int,
     *,
-    trial: PromotionTrial | None = None,
+    trial: MergeTrial | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
     step = runtime.record_step(
@@ -286,27 +288,27 @@ def run_trial_merge_verify(
         ),
         finished=False,
     )
-    if trial is not None:
-        try:
-            res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
-        except (WorkspaceError, OSError, ValueError) as exc:
-            res = CommandExecutionResult(
-                command=verify_cmd,
-                exit_code=1,
-                stdout="",
-                stderr=redact_text(str(exc)),
-                duration_ms=0,
+    try:
+        if trial is not None:
+            res = runtime.verify_merge_trial(trial, verify_cmd, stop_event=stop_event)
+        else:
+            res = _execute_scratch_trial_merge(
+                runtime,
+                spec,
+                run,
+                worktree_path,
+                cur_target_sha,
+                head_sha,
+                verify_cmd,
+                stop_event=stop_event,
             )
-    else:
-        res = _execute_scratch_trial_merge(
-            runtime,
-            spec,
-            run,
-            worktree_path,
-            cur_target_sha,
-            head_sha,
-            verify_cmd,
-            stop_event=stop_event,
+    except (WorkspaceError, OSError, ValueError) as exc:
+        res = CommandExecutionResult(
+            command=verify_cmd,
+            exit_code=1,
+            stdout="",
+            stderr=redact_text(str(exc)),
+            duration_ms=0,
         )
     transient = extract_transient_verify_failure(res)
     if res.succeeded:
@@ -374,6 +376,7 @@ class BranchFreshnessResult:
     in_lock_pr: PullRequestInfo | None = None
     in_lock_pr_error: str | None = None
     regated_run: RunRecord | None = None
+    trial: MergeTrial | None = None
     trial_verify_ran: bool = False
     conflict_info: MergeConflictInfo | None = None
     conflict_err: str | None = None
@@ -445,9 +448,14 @@ def evaluate_branch_freshness_in_lock(
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
     )
-    if target_unchanged and in_lock_pr.mergeable:
+    if (
+        target_unchanged
+        and in_lock_pr.mergeable
+        and (spec.is_promotion or cur_target_sha == run.base_sha)
+    ):
         return BranchFreshnessResult(
             run=run,
+            trial=trial,
             cur_target_sha=cur_target_sha,
             in_lock_pr=in_lock_pr,
         )
@@ -482,6 +490,22 @@ def evaluate_branch_freshness_in_lock(
                 ),
             ),
         )
+    if not spec.is_promotion and in_lock_pr.mergeable and cur_target_sha != run.base_sha:
+        current = runtime.spec_store.get_spec(spec.id)
+        trial = runtime.audit_merge_tree(
+            current,
+            run,
+            cur_target_sha,
+            compute_spec_sha(current),
+            run.boundary_check or PathBoundaryCheck(passed=True),
+        )
+        if isinstance(trial, RunRecord):
+            return BranchFreshnessResult(
+                run=trial,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                regated_run=trial,
+            )
     if target_unchanged or not in_lock_pr.mergeable:
         # Local merge-tree is clean; skip trial-merge verify and let pre_merge_error
         # enforce the host mergeability gate.
@@ -489,6 +513,7 @@ def evaluate_branch_freshness_in_lock(
             run=run,
             cur_target_sha=cur_target_sha,
             in_lock_pr=in_lock_pr,
+            trial=trial,
         )
     if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
         if reason := runtime.approval_error(spec, run):
@@ -496,6 +521,7 @@ def evaluate_branch_freshness_in_lock(
                 run=run,
                 cur_target_sha=cur_target_sha,
                 in_lock_pr=in_lock_pr,
+                trial=trial,
                 in_lock_pr_error=reason,
             )
         run, passed, trial_fail, trial_transient = run_trial_merge_verify(
@@ -515,6 +541,7 @@ def evaluate_branch_freshness_in_lock(
                 run=run,
                 cur_target_sha=cur_target_sha,
                 in_lock_pr=in_lock_pr,
+                trial=trial,
                 trial_verify_ran=True,
                 verify_failure=trial_fail,
                 verify_transient=trial_transient,
@@ -523,12 +550,14 @@ def evaluate_branch_freshness_in_lock(
             run=run,
             cur_target_sha=cur_target_sha,
             in_lock_pr=in_lock_pr,
+            trial=trial,
             trial_verify_ran=True,
         )
     return BranchFreshnessResult(
         run=run,
         cur_target_sha=cur_target_sha,
         in_lock_pr=in_lock_pr,
+        trial=trial,
     )
 
 

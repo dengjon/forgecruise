@@ -2169,9 +2169,9 @@ class RuntimeStore:
             ).fetchone()
         return self._row_to_intent(row) if row else None
 
-    def list_pending_intents(self, *, limit: int = 100) -> list[ControlIntent]:
-        """List pending control intents in FIFO insertion order."""
-        if limit <= 0:
+    def list_pending_intents(self, *, limit: int | None = 100) -> list[ControlIntent]:
+        """List pending control intents in FIFO insertion order, optionally across all pages."""
+        if limit is not None and limit <= 0:
             return []
         with self._lock:
             if (
@@ -2181,29 +2181,30 @@ class RuntimeStore:
                 ).fetchone()
             ):
                 return []  # Pre-v2 inspection must not migrate the database.
-            rows = self._conn.execute(
+            cursor = self._conn.execute(
                 "SELECT * FROM control_intents WHERE status = ? ORDER BY id ASC LIMIT ?",
-                (ControlIntentStatus.PENDING.value, int(limit)),
-            ).fetchall()
-        pending = []
-        for row in rows:
-            try:
-                pending.append(self._row_to_intent(row))
-            except (ValueError, TypeError) as exc:
-                if not self.read_only:
-                    # Never deserialize the malformed payload again during completion.
-                    with self._write_tx():
-                        self._conn.execute(
-                            "UPDATE control_intents SET status=?, error=?, processed_at=? "
-                            "WHERE id=? AND status=?",
-                            (
-                                ControlIntentStatus.FAILED.value,
-                                f"Malformed control intent ({type(exc).__name__})",
-                                utc_now_iso(),
-                                row["id"],
-                                ControlIntentStatus.PENDING.value,
-                            ),
-                        )
+                (ControlIntentStatus.PENDING.value, -1 if limit is None else int(limit)),
+            )
+            pending = []
+            while rows := cursor.fetchmany(100):
+                for row in rows:
+                    try:
+                        pending.append(self._row_to_intent(row))
+                    except (ValueError, TypeError) as exc:
+                        if not self.read_only:
+                            # Never deserialize the malformed payload again during completion.
+                            with self._write_tx():
+                                self._conn.execute(
+                                    "UPDATE control_intents SET status=?, error=?, processed_at=? "
+                                    "WHERE id=? AND status=?",
+                                    (
+                                        ControlIntentStatus.FAILED.value,
+                                        f"Malformed control intent ({type(exc).__name__})",
+                                        utc_now_iso(),
+                                        row["id"],
+                                        ControlIntentStatus.PENDING.value,
+                                    ),
+                                )
         return pending
 
     def complete_intent(
@@ -2297,37 +2298,68 @@ class RuntimeStore:
         payload: dict[str, Any] | None = None,
     ) -> RuntimeEvent:
         """Persist an event to SQLite and broadcast it to all live bounded SSE subscribers."""
-        created_at = utc_now_iso()
-        clean_payload = payload or {}
         with self._write_tx():
-            cursor = self._conn.execute(
-                """
-                INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_type,
-                    spec_id,
-                    run_id,
-                    message,
-                    json.dumps(clean_payload),
-                    created_at,
-                ),
-            )
-            event_id = int(cursor.lastrowid or 0)
-            subscribers_snapshot = list(self._subscribers)
+            event = self._insert_event(event_type, message, spec_id, run_id, payload or {})
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+        return event
 
-        event = RuntimeEvent(
+    def pause_run(self, run: RunRecord, payload: dict[str, Any]) -> RunRecord:
+        """Commit the pause and its evidence together, then notify SSE readers."""
+        if run.phase != RunPhase.NEEDS_HUMAN or not run.needs_human_gate:
+            raise ValueError("Expected a gated pause")
+        with self._write_tx():
+            paused = self.update_run(run)
+            event = self._insert_event(
+                "run.needs_human",
+                paused.status_reason or "",
+                paused.spec_id,
+                paused.id,
+                {
+                    **payload,
+                    "gate": run.needs_human_gate.value,
+                    "suggested_cli": paused.suggested_cli,
+                    "pause_revision": paused.pause_revision,
+                },
+            )
+            subscribers = list(self._subscribers)
+        self._broadcast_event(subscribers, event)
+        return paused
+
+    def _insert_event(
+        self,
+        event_type: str,
+        message: str,
+        spec_id: str | None,
+        run_id: str | None,
+        payload: dict[str, Any],
+    ) -> RuntimeEvent:
+        """Insert inside the caller's transaction without exposing uncommitted events."""
+        created_at = utc_now_iso()
+        cursor = self._conn.execute(
+            """
+            INSERT INTO events (event_type, spec_id, run_id, message, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_type,
+                spec_id,
+                run_id,
+                message,
+                json.dumps(payload),
+                created_at,
+            ),
+        )
+        event_id = int(cursor.lastrowid or 0)
+        return RuntimeEvent(
             id=event_id,
             event_type=event_type,
             spec_id=spec_id,
             run_id=run_id,
             message=message,
-            payload=clean_payload,
+            payload=payload,
             created_at=created_at,
         )
-        self._broadcast_event(subscribers_snapshot, event)
-        return event
 
     def list_events(self, *, since_id: int = 0, limit: int = 100) -> list[RuntimeEvent]:
         """List events strictly newer than `since_id` in ascending ID order."""

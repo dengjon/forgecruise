@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
@@ -42,7 +43,12 @@ class PromotionEnvelope:
         self.runtime = runtime
 
     def _prior_promoted_source_heads(
-        self, source_branch: str, target_branch: str, all_specs: list[SpecContract]
+        self,
+        source_branch: str,
+        target_branch: str,
+        all_specs: list[SpecContract],
+        *,
+        target_sha: str,
     ) -> list[str]:
         heads: list[str] = []
         for other in all_specs:
@@ -54,7 +60,14 @@ class PromotionEnvelope:
             ):
                 continue
             for run in self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
-                if run.head_sha and run.head_sha not in heads:
+                # A rolled-back or unidentifiable squash cannot exclude source history.
+                if (
+                    run.head_sha
+                    and run.head_sha not in heads
+                    and run.merge_sha
+                    and re.fullmatch(r"[0-9a-fA-F]{40}", run.merge_sha)
+                    and self._is_commit_ancestor(run.merge_sha, target_sha)
+                ):
                     heads.append(run.head_sha)
         return heads
 
@@ -97,7 +110,10 @@ class PromotionEnvelope:
             return False
         source_sha = self.runtime.resolve_target_branch_sha(source_branch)
         prior_heads = self._prior_promoted_source_heads(
-            source_branch, spec.target_branch, all_specs
+            source_branch,
+            spec.target_branch,
+            all_specs,
+            target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
         )
         return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
 
@@ -117,7 +133,9 @@ class PromotionEnvelope:
             target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         if source_sha is None:
             source_sha = self.runtime.resolve_target_branch_sha(source_branch)
-        prior_heads = self._prior_promoted_source_heads(source_branch, target_branch, all_specs)
+        prior_heads = self._prior_promoted_source_heads(
+            source_branch, target_branch, all_specs, target_sha=target_sha
+        )
         log_args = [
             "log",
             "--format=%s",
@@ -333,15 +351,17 @@ class PromotionCoordinator(PromotionEnvelope):
         )
 
         all_specs = self.runtime.spec_store.list_specs(include_archived=True)
+        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         audit_base_sha = merge_base_sha
-        for p_head in self._prior_promoted_source_heads(source_branch, target_branch, all_specs):
+        for p_head in self._prior_promoted_source_heads(
+            source_branch, target_branch, all_specs, target_sha=target_sha
+        ):
             if (
                 p_head != head_sha
                 and self._is_commit_ancestor(audit_base_sha, p_head)
                 and self._is_commit_ancestor(p_head, head_sha)
             ):
                 audit_base_sha = p_head
-        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
             spec,
             source_sha=head_sha,

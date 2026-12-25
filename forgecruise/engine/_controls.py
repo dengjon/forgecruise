@@ -930,6 +930,10 @@ def _claim_boundary_resume_plan(
         )
         return None
 
+    # Finish fallible preparation while the pause and intent are still retryable.
+    runtime.sync_specs()
+    lessons = [] if live_spec.is_promotion else runtime.lesson_provider(live_spec)
+
     # Acquire fc/state ownership CAS BEFORE mutating local SQLite state.
     local_host = runtime.config.resolved_host_id()
     raw_contract_spec_sha = compute_spec_sha(live_spec)
@@ -994,8 +998,6 @@ def _claim_boundary_resume_plan(
 
     resumed_run, _event = claimed
     planner.bind_claimed_plan(resumed_run.id, plan)
-    runtime.sync_specs()
-    lessons = [] if live_spec.is_promotion else runtime.lesson_provider(live_spec)
     return resumed_run, lessons
 
 

@@ -278,6 +278,13 @@ class MergeQueue:
                     return pause("Target changed during merge verification, retry required")
                 if stop_event is not None and stop_event.is_set():
                     return pause("Landing cancelled")
+                if spec.is_promotion and (
+                    fresh.trial is None
+                    or not self.runtime.promotion_envelope_matches(run, fresh.trial)
+                ):
+                    return pause(
+                        "Promotion member envelope changed during verification. Retry to re-audit."
+                    )
                 run = self.runtime.set_run_phase(run, RunPhase.MERGING)
                 strategy = self.runtime.resolve_merge_strategy(spec)
                 merge_step = self.runtime.record_step(
