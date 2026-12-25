@@ -258,7 +258,10 @@ class ConvergenceLoop:
             skip_next_commit = False
             if paused_tree is not None:
                 return _fail(paused_tree)
-            effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            if boundary_spec_resolver is not None:
+                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+            else:
+                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))

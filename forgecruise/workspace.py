@@ -5144,6 +5144,24 @@ class GitWorktreeSandbox:
                         f"{target_rel!r}."
                     )
 
+    def _has_non_benign_dirty_ignored_paths(
+        self, worktree_path: Path, ignored_paths: Sequence[str] | None = None
+    ) -> bool:
+        """Return True if any ignored path is outside benign Python tool caches."""
+        benign_caches = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+        paths = (
+            self._collect_ignored_porcelain_paths(worktree_path)
+            if ignored_paths is None
+            else ignored_paths
+        )
+        return any(
+            not (
+                self._is_clean_controlled_cache(worktree_path, p)[0]
+                and any(part in benign_caches for part in p.rstrip("/").split("/"))
+            )
+            for p in paths
+        )
+
     def run_verify(
         self,
         worktree_path: Path,
@@ -5168,18 +5186,7 @@ class GitWorktreeSandbox:
             ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
             has_ignored = bool(ignored_paths)
             if is_dirty:
-                benign_caches = frozenset(
-                    {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
-                )
-                non_cache_ignored = [
-                    p
-                    for p in ignored_paths
-                    if not (
-                        self._is_clean_controlled_cache(worktree_path, p)[0]
-                        and any(part in benign_caches for part in p.rstrip("/").split("/"))
-                    )
-                ]
-                if non_cache_ignored:
+                if self._has_non_benign_dirty_ignored_paths(worktree_path, ignored_paths):
                     return CommandExecutionResult(
                         command=verify_cmd,
                         exit_code=1,
@@ -5318,7 +5325,7 @@ class GitWorktreeSandbox:
                     self._run_git(["clean", "-ffdx"], cwd=worktree_path, check=True)
                     self._assert_checkout_symlinks_contained(worktree_path)
                 else:
-                    if self._collect_ignored_porcelain_paths(worktree_path):
+                    if self._has_non_benign_dirty_ignored_paths(worktree_path):
                         return _VerifyExecutionResult.create(
                             command=verify_cmd,
                             exit_code=1,

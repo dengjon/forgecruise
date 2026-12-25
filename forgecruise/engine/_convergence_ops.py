@@ -52,8 +52,9 @@ from forgecruise.pr_report import (
     PromotionMemberRow,
     PrReportContext,
 )
+from forgecruise.projections import redact_text
 from forgecruise.review import evaluate_convergence_progress
-from forgecruise.workspace import extract_transient_verify_failure
+from forgecruise.workspace import WorkspaceError, extract_transient_verify_failure
 
 
 @dataclass(frozen=True)
@@ -850,7 +851,16 @@ def execute_verify_and_ci(
             finished=False,
         )
         if trial is not None:
-            cmd_res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+            try:
+                cmd_res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+            except (WorkspaceError, OSError, ValueError) as exc:
+                cmd_res = CommandExecutionResult(
+                    command=verify_cmd,
+                    exit_code=1,
+                    stdout="",
+                    stderr=redact_text(str(exc)),
+                    duration_ms=0,
+                )
         elif cfg.verify_with_trial_merge:
             cmd_res = call_with_optional_stop_event(
                 runtime.sandbox.run_verify_with_trial_merge,
