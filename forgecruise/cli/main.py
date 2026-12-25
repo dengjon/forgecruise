@@ -1872,10 +1872,28 @@ def cmd_review(
     cfg = ctx.config
     try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
+        if base_sha:
+            resolve_oid = getattr(sandbox, "resolve_commit_oid", None)
+            resolved_base = resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+        else:
+            resolved_base = sandbox.resolve_base_sha(wt_path, spec.target_branch)
         head_sha = sandbox.get_head_sha(wt_path)
-        diff_text = sandbox.get_diff(wt_path, resolved_base)
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
+        if not boundary.passed:
+            _fail(
+                redact_text(
+                    boundary.reason
+                    or "Path boundary or unsafe symlink check failed; refusing to dispatch review."
+                ),
+                json_mode=json_mode,
+                exit_code=1,
+            )
+            return
+        diff_text = sandbox.get_diff(wt_path, resolved_base)
+        inspect_wt = getattr(sandbox, "inspect_working_tree_changes", None)
+        is_dirty_tree, _untracked_files = (
+            inspect_wt(wt_path) if callable(inspect_wt) else (False, [])
+        )
 
         eff_review_kind, eff_model, eff_effort, _ = resolve_stage_runner_config(
             cfg,
@@ -1936,6 +1954,7 @@ def cmd_review(
             round_num=round_num,
             diff_text=diff_text,
             changed_files=boundary.changed_files,
+            include_working_tree=is_dirty_tree,
         )
     except (
         WorkspaceError,
@@ -1968,43 +1987,51 @@ def cmd_review(
         "spec_id": spec.id,
         "round": round_num,
         "worktree": str(wt_path),
+        "review_scope": "working_tree" if is_dirty_tree else "committed",
+        "include_working_tree": is_dirty_tree,
         **redacted_res.model_dump(mode="json"),
     }
     if json_mode:
         _emit_json(payload)
-    elif redacted_res.passed:
-        console.print(
-            f"[green]Independent review passed[/green] for [bold]{rich_escape(spec.id)}[/bold] "
-            f"(round {round_num}, {len(redacted_res.findings)} finding(s)): "
-            f"{rich_escape(redacted_res.summary)}"
-        )
     else:
-        blocking = [
-            f
-            for f in redacted_res.findings
-            if f.disposition == FindingDisposition.ACTIVE and f.severity.blocks_merge
-        ]
-        if redacted_res.completion_status != ReviewCompletionStatus.COMPLETE:
-            status_label = redacted_res.completion_status.value
-            detail_msg = redacted_res.incomplete_reason or redacted_res.summary
-            err_console.print(
-                f"[bold red]Independent review {rich_escape(status_label)}[/bold red] for "
-                f"[bold]{rich_escape(spec.id)}[/bold] "
-                f"({len(blocking)} active blocking finding(s)): "
-                f"{rich_escape(detail_msg)}"
+        if is_dirty_tree:
+            console.print(
+                "[yellow]Scope:[/yellow] dirty working-tree review "
+                "(includes uncommitted/untracked edits; not a committed approval candidate)."
             )
-        else:
-            err_console.print(
-                f"[bold red]Independent review blocked[/bold red] for "
-                f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
+        if redacted_res.passed:
+            console.print(
+                f"[green]Independent review passed[/green] for [bold]{rich_escape(spec.id)}[/bold] "
+                f"(round {round_num}, {len(redacted_res.findings)} finding(s)): "
                 f"{rich_escape(redacted_res.summary)}"
             )
-        for item in blocking:
-            loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
-            err_console.print(
-                f"- [{item.severity.value.upper()}] {rich_escape(item.title)}"
-                f"{rich_escape(loc)}: {rich_escape(redact_text(item.detail))}"
-            )
+        else:
+            blocking = [
+                f
+                for f in redacted_res.findings
+                if f.disposition == FindingDisposition.ACTIVE and f.severity.blocks_merge
+            ]
+            if redacted_res.completion_status != ReviewCompletionStatus.COMPLETE:
+                status_label = redacted_res.completion_status.value
+                detail_msg = redacted_res.incomplete_reason or redacted_res.summary
+                err_console.print(
+                    f"[bold red]Independent review {rich_escape(status_label)}[/bold red] for "
+                    f"[bold]{rich_escape(spec.id)}[/bold] "
+                    f"({len(blocking)} active blocking finding(s)): "
+                    f"{rich_escape(detail_msg)}"
+                )
+            else:
+                err_console.print(
+                    f"[bold red]Independent review blocked[/bold red] for "
+                    f"[bold]{rich_escape(spec.id)}[/bold] ({len(blocking)} blocking finding(s)): "
+                    f"{rich_escape(redacted_res.summary)}"
+                )
+            for item in blocking:
+                loc = f" ({item.file_path}:{item.line})" if item.file_path else ""
+                err_console.print(
+                    f"- [{item.severity.value.upper()}] {rich_escape(item.title)}"
+                    f"{rich_escape(loc)}: {rich_escape(redact_text(item.detail))}"
+                )
 
     if not redacted_res.passed:
         raise typer.Exit(code=1)

@@ -21,8 +21,11 @@ from forgecruise.config import (
     compute_boundary_policy_digest,
 )
 from forgecruise.council import (
+    BoundCouncilTarget,
     CouncilExecutionPlan,
     ResolvedCouncilMember,
+    _extract_runner_executable,
+    infer_runner_kind,
     resolve_council_execution_plan,
 )
 from forgecruise.engine._git_ops import TargetGitOps
@@ -39,6 +42,7 @@ from forgecruise.engine._helpers import (
     resolve_merge_strategy,
     resolve_review_model_effort,
     resolve_review_profile,
+    resolve_stage_runner_config,
     resolve_verify_cmd,
     safe_attach_worktree_reference,
     safe_get_pull_request,
@@ -283,19 +287,53 @@ class EngineRuntime:
             skip_review=skip_review,
         )
 
-    def build_council_runner_resolver(
+    def build_council_bound_targets(
         self,
         plan: CouncilExecutionPlan,
         *,
         primary_runner: AgentRunner,
-    ) -> Callable[[int, ResolvedCouncilMember], AgentRunner]:
-        """Return a thread-safe per-seat runner resolver honoring zero cross-CLI leakage."""
+        spec: SpecContract | None = None,
+        stage: str = "converge",
+    ) -> tuple[tuple[BoundCouncilTarget, ...], BoundCouncilTarget | None]:
+        """Bind each `plan.members` slot and the stage primary runner with zero leakage."""
         from forgecruise.ade.orca import OrcaAgentRunner
         from forgecruise.runners.antigravity import AntigravityRunner
         from forgecruise.runners.codex import CodexRunner
 
         if isinstance(primary_runner, OrcaAgentRunner):
             raise ValueError("Orca cannot participate in Council review")
+
+        actual_primary_kind = infer_runner_kind(primary_runner)
+        runner_override = (
+            RunnerKind(actual_primary_kind)
+            if actual_primary_kind in {kind.value for kind in RunnerKind}
+            else None
+        )
+        _resolved_kind, stage_model, stage_effort, _source = resolve_stage_runner_config(
+            self.config,
+            "review",
+            spec=spec,
+            execution_stage=stage,
+            runner_override=runner_override,
+        )
+        eff_primary_model = (
+            stage_model if stage_model is not None else getattr(primary_runner, "model", None)
+        )
+        eff_primary_effort = (
+            stage_effort if stage_effort is not None else getattr(primary_runner, "effort", None)
+        )
+        primary_target = BoundCouncilTarget(
+            source="primary",
+            member_index=None,
+            member=ResolvedCouncilMember(
+                runner_kind=actual_primary_kind,
+                model=eff_primary_model,
+                effort=eff_primary_effort,
+                source="primary",
+            ),
+            runner=primary_runner,
+            executable=_extract_runner_executable(primary_runner),
+        )
 
         configured_runners: list[AgentRunner] | None = None
         if self.config.review_policy.council.members:
@@ -306,37 +344,58 @@ class EngineRuntime:
 
                 configured_runners = build_council_member_runners(self.config) or []
 
-        peer_lock = threading.Lock()
         peer_cache: dict[str, AgentRunner] = {}
-
-        def _resolve(idx: int, member: ResolvedCouncilMember) -> AgentRunner:
+        targets: list[BoundCouncilTarget] = []
+        for idx, member in enumerate(plan.members):
             if configured_runners is not None:
-                runner = configured_runners[idx % len(configured_runners)]
+                runner = configured_runners[idx]
                 if isinstance(runner, OrcaAgentRunner):
                     raise ValueError("Orca cannot participate in Council review")
-                return runner
-            if member.source == "primary":
-                return primary_runner
-            with peer_lock:
+            elif member.source == "primary":
+                runner = primary_runner
+            else:
                 cached = peer_cache.get(member.runner_kind)
                 if cached is not None:
-                    return cached
-                if member.runner_kind == RunnerKind.CODEX.value:
-                    peer: AgentRunner = CodexRunner(
+                    runner = cached
+                elif member.runner_kind == RunnerKind.CODEX.value:
+                    runner = CodexRunner(
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
                     )
+                    peer_cache[member.runner_kind] = runner
                 elif member.runner_kind == RunnerKind.ANTIGRAVITY.value:
-                    peer = AntigravityRunner(
+                    runner = AntigravityRunner(
                         model=None,
                         effort=None,
                         review_timeout_sec=self.config.review_timeout_sec,
                     )
+                    peer_cache[member.runner_kind] = runner
                 else:
                     raise ValueError(f"Unsupported auto-peer Council runner: {member.runner_kind}")
-                peer_cache[member.runner_kind] = peer
-                return peer
+            targets.append(
+                BoundCouncilTarget(
+                    source=member.source,
+                    member_index=idx,
+                    member=member,
+                    runner=runner,
+                    executable=_extract_runner_executable(runner),
+                )
+            )
+        return tuple(targets), primary_target
+
+    def build_council_runner_resolver(
+        self,
+        plan: CouncilExecutionPlan,
+        *,
+        primary_runner: AgentRunner,
+    ) -> Callable[[int, ResolvedCouncilMember], AgentRunner]:
+        """Return a thread-safe per-member runner resolver honoring zero cross-CLI leakage."""
+        targets, _primary = self.build_council_bound_targets(plan, primary_runner=primary_runner)
+
+        def _resolve(idx: int, _member: ResolvedCouncilMember) -> AgentRunner:
+            target = targets[idx % len(targets)]
+            return target.runner  # type: ignore[no-any-return]
 
         return _resolve
 

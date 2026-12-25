@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -14,6 +15,7 @@ from forgecruise.council import (
     CouncilExecutionResult,
     CouncilIncompleteError,
     build_engine_seat_spec,
+    compute_council_provenance,
     compute_engine_council_verdict,
     execute_council_seats,
     format_engine_council_comment,
@@ -81,11 +83,19 @@ def _emit_council_completed_event(
         for item in result.findings
         if item.disposition == FindingDisposition.ACTIVE and not item.severity.blocks_merge
     )
+    reassigned_n, degraded_homogeneity = compute_council_provenance(
+        result.plan, result.seat_results
+    )
+    reassigned_note = (
+        f", {reassigned_n} reassigned" + (", degraded homogeneity" if degraded_homogeneity else "")
+        if reassigned_n > 0
+        else ""
+    )
     message = redact_text(
         f"Council review ({result.plan.effective_mode}, trigger={trigger_val}) "
         f"finished round {round_num} for {spec.id} at {head_sha[:8]}: "
-        f"verdict={result.verdict.value} ({succeeded_n}/{result.plan.seats} seat(s) ok, "
-        f"{blocking_n} blocking, {non_blocking_n} non-blocking)."
+        f"verdict={result.verdict.value} ({succeeded_n}/{result.plan.seats} seat(s) ok"
+        f"{reassigned_note}, {blocking_n} blocking, {non_blocking_n} non-blocking)."
     )
     runtime.store.append_event(
         "review.council_completed",
@@ -102,6 +112,9 @@ def _emit_council_completed_event(
             "expected_seats": result.plan.seats,
             "succeeded_seats": succeeded_n,
             "failed_seats": failed_n,
+            "reassigned_seats": reassigned_n,
+            "degraded_homogeneity": degraded_homogeneity,
+            "unavailable_seat_policy": result.plan.unavailable_seat_policy,
             "blocking_findings": blocking_n,
             "non_blocking_findings": non_blocking_n,
             "plan_digest": result.plan.plan_digest(),
@@ -113,6 +126,16 @@ def _emit_council_completed_event(
                     "runner": seat.runner_name,
                     "model": seat.requested_model,
                     "effort": seat.requested_effort.value if seat.requested_effort else None,
+                    "executed_runner": seat.executed_runner_name,
+                    "executed_model": seat.executed_model,
+                    "executed_effort": (
+                        seat.executed_effort.value if seat.executed_effort else None
+                    ),
+                    "reassigned_from": seat.reassigned_from,
+                    "reassign_reason_code": seat.reassign_reason_code,
+                    "reassign_reason": (
+                        redact_text(seat.reassign_reason) if seat.reassign_reason else None
+                    ),
                     "status": seat.status,
                     "duration_ms": seat.duration_ms,
                     "findings": (
@@ -133,9 +156,12 @@ def _resolve_coverage_event_mode(
     prev_head_sha: str | None,
     review_mode: ReviewMode | None,
     scope_policy: ReviewScopePolicy,
+    blocking_council: bool = False,
 ) -> str:
     if review_mode is not None:
         return review_mode.value
+    if blocking_council:
+        return ReviewMode.FULL.value
     if (
         round_num >= 1
         and prev_head_sha is not None
@@ -229,18 +255,24 @@ def run_convergent_review(
     orchestrator = runtime.get_review_orchestrator(runner)
     if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
         eff_plan: CouncilExecutionPlan | None = None
-        council_runner_resolver = None
+        council_member_targets = None
+        council_primary_target = None
     else:
         eff_plan = (
             council_plan
             if council_plan is not None
             else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
         )
-        council_runner_resolver = (
-            runtime.build_council_runner_resolver(eff_plan, primary_runner=orchestrator.runner)
-            if eff_plan.is_active and eff_plan.effective_mode == "blocking"
-            else None
-        )
+        if eff_plan.is_active and eff_plan.effective_mode == "blocking":
+            council_member_targets, council_primary_target = runtime.build_council_bound_targets(
+                eff_plan,
+                primary_runner=orchestrator.runner,
+                spec=spec,
+                stage=stage,
+            )
+        else:
+            council_member_targets = None
+            council_primary_target = None
 
     def _handle_council_completed(council_res: CouncilExecutionResult) -> None:
         _emit_council_completed_event(
@@ -254,6 +286,34 @@ def run_convergent_review(
         )
         if on_council_completed is not None:
             on_council_completed(council_res)
+
+    get_head = getattr(runtime.sandbox, "get_head_sha", None)
+    inspect_wt = getattr(runtime.sandbox, "inspect_working_tree_changes", None)
+    if callable(get_head) and callable(inspect_wt):
+        checked_out_head = str(get_head(worktree_path) or "").strip()
+        if checked_out_head and checked_out_head != head_sha:
+            reason = (
+                f"Committed review aborted: worktree HEAD `{checked_out_head}` does not match "
+                f"pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
+        wt_state = inspect_wt(worktree_path)
+        if isinstance(wt_state, tuple) and len(wt_state) == 2 and bool(wt_state[0]):
+            reason = (
+                f"Committed review aborted: worktree has uncommitted or untracked changes "
+                f"on top of pinned candidate `{head_sha}`."
+            )
+            return ReviewResult(
+                summary=reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=reason,
+            )
 
     result = orchestrator.execute_review(
         run_id=run_id,
@@ -269,13 +329,15 @@ def run_convergent_review(
         prior_findings=prior_findings,
         policy=policy,
         review_mode=review_mode,
+        include_working_tree=False,
         omitted_tier1_files=omitted_tier1_files,
         omitted_tier1_intervals=omitted_tier1_intervals,
         boundary_check=boundary_check,
         test_integrity_mode=runtime.config.boundary_policy.test_integrity_mode,
         stop_event=stop_event,
         council_plan=eff_plan,
-        council_runner_resolver=council_runner_resolver,
+        council_member_targets=council_member_targets,
+        council_primary_target=council_primary_target,
         on_council_completed=_handle_council_completed,
     )
     skeptic_summary = result.skeptic_summary
@@ -371,12 +433,19 @@ def run_convergent_review(
         )
     if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
         effective_policy = policy or runtime.config.review_policy
+        is_blocking_council = (
+            stage == "converge"
+            and review_mode in (None, ReviewMode.FULL)
+            and eff_plan is not None
+            and eff_plan.is_blocking
+        )
         effective_mode = _resolve_coverage_event_mode(
             result,
             round_num=round_num,
             prev_head_sha=prev_head_sha,
             review_mode=review_mode,
             scope_policy=effective_policy.scope_policy,
+            blocking_council=is_blocking_council,
         )
         bounded_files = [
             redact_text(path) for path in result.truncated_files[:_MAX_COVERAGE_EVENT_FILES]
@@ -437,8 +506,6 @@ def compute_final_audit_policy_digest(
         "promotion_final_audit": rp.promotion_final_audit,
         "final_audit_on_truncation": rp.final_audit_on_truncation,
         "final_audit_max_subcalls": rp.final_audit_max_subcalls,
-        "max_inline_diff_bytes": rp.max_inline_diff_bytes,
-        "fail_closed_on_tier1_truncation": rp.fail_closed_on_tier1_truncation,
         "require_evidence_trace": rp.require_evidence_trace,
         "is_promotion": spec.is_promotion,
         "integration_review": spec.integration_review,
@@ -452,9 +519,23 @@ def is_final_audit_eligible(
     *,
     spec: SpecContract,
     audit_state: RunReviewAuditState,
+    stage: str = "converge",
+    council_plan: CouncilExecutionPlan | None = None,
+    review_runner: AgentRunner | None = None,
 ) -> bool:
     """Return True when one-time `FINAL_BLOCKER_AUDIT` is triggered for `(spec, audit_state)`."""
     if spec.is_promotion and not spec.integration_review:
+        return False
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (
+            runtime.resolve_council_plan(spec, stage=stage, review_runner=review_runner)
+            if stage == "converge"
+            else None
+        )
+    )
+    if stage == "converge" and eff_plan is not None and eff_plan.is_blocking:
         return False
     rp = runtime.config.review_policy
     return (spec.is_promotion and rp.promotion_final_audit) or (
@@ -471,21 +552,45 @@ def can_skip_initial_local_checks(
     base_sha: str,
     stage: str,
     skip_review: bool,
+    council_plan: CouncilExecutionPlan | None = None,
+    has_verified_unified_evidence: bool = False,
 ) -> bool:
     """Return True only when durable audit state permits skipping initial local review/verify."""
     if skip_review:
         return True
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (runtime.resolve_council_plan(spec, stage=stage) if stage == "converge" else None)
+    )
     audit_state = runtime.store.get_review_audit_state(run_id)
-    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+    if audit_state.final_audit_status in {
+        FinalAuditStatus.RUNNING,
+        FinalAuditStatus.INCOMPLETE,
+        FinalAuditStatus.PENDING,
+    }:
         return False
     policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
     if audit_state.final_audit_status == FinalAuditStatus.COMPLETED:
-        return audit_state.matches_certificate(
+        if audit_state.matches_certificate(
             head_sha=head_sha,
             base_sha=base_sha,
             policy_digest=policy_digest,
+        ):
+            return True
+        return bool(
+            stage == "converge"
+            and eff_plan is not None
+            and eff_plan.is_blocking
+            and has_verified_unified_evidence
         )
-    return not is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state)
+    return not is_final_audit_eligible(
+        runtime,
+        spec=spec,
+        audit_state=audit_state,
+        stage=stage,
+        council_plan=eff_plan,
+    )
 
 
 def evaluate_pre_round_audit_guard(
@@ -497,6 +602,8 @@ def evaluate_pre_round_audit_guard(
     base_sha: str,
     cfg: Any,
     skip_local: bool,
+    council_plan: CouncilExecutionPlan | None = None,
+    has_verified_unified_evidence: bool = False,
 ) -> tuple[RunRecord | None, bool]:
     """Fail closed on ambiguous/incomplete audit claims and block stale-head check skipping."""
     if cfg.skip_review:
@@ -512,16 +619,40 @@ def evaluate_pre_round_audit_guard(
         msg = "Final blocker audit previously ended INCOMPLETE for this run; refusing to auto-pass."
         return runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage), False
 
-    if skip_local and not can_skip_initial_local_checks(
-        runtime,
-        spec=spec,
-        run_id=run.id,
-        head_sha=head_sha,
-        base_sha=base_sha,
-        stage=cfg.stage,
-        skip_review=cfg.skip_review,
-    ):
-        return None, False
+    if skip_local:
+        eff_plan = (
+            council_plan
+            if council_plan is not None
+            else (
+                runtime.resolve_council_plan(spec, stage=cfg.stage, review_runner=cfg.review_runner)
+                if cfg.stage == "converge"
+                else None
+            )
+        )
+        eff_unified = has_verified_unified_evidence
+        if (
+            not eff_unified
+            and cfg.stage == "converge"
+            and eff_plan is not None
+            and eff_plan.is_blocking
+            and audit_state.final_audit_status == FinalAuditStatus.COMPLETED
+        ):
+            expected_fp = runtime.verification_fingerprint(
+                spec, head_sha, stage=cfg.stage, council_plan=eff_plan
+            )
+            eff_unified = runtime.store.verification_matches(run.id, expected_fp)
+        if not can_skip_initial_local_checks(
+            runtime,
+            spec=spec,
+            run_id=run.id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            stage=cfg.stage,
+            skip_review=cfg.skip_review,
+            council_plan=eff_plan,
+            has_verified_unified_evidence=eff_unified,
+        ):
+            return None, False
     return None, skip_local
 
 
@@ -569,10 +700,15 @@ def persist_annotated_findings(
             f.model_copy(update={"id": f"{id_prefix}f{idx}", "round_num": round_num})
             for idx, f in enumerate(raw_findings, start=1)
         ]
+    stage_re = re.compile(rf"^{re.escape(run_id)}-(.+)-r\d+-")
     by_round: dict[int, list[ReviewFinding]] = {}
     for item in runtime.store.list_findings(run_id):
-        if item.round_num != round_num or not item.id.startswith(id_prefix):
-            by_round.setdefault(item.round_num, []).append(item)
+        stage_match = stage_re.match(item.id)
+        if stage_match is not None and stage_match.group(1) != stage:
+            continue
+        if item.round_num == round_num and item.id.startswith(id_prefix):
+            continue
+        by_round.setdefault(item.round_num, []).append(item)
     by_round.setdefault(round_num, []).extend(scoped)
     annotated = annotate_finding_deltas(by_round)
     scoped_ids = {f.id for f in scoped}
@@ -641,6 +777,18 @@ def execute_review_step(
         f"Dispatching Independent Reviewer (round {round_num})",
         finished=False,
     )
+    pr_head_synced = current_pr is not None and (
+        not current_pr.head_sha or current_pr.head_sha == head_sha
+    )
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (
+            runtime.resolve_council_plan(spec, stage=stage, review_runner=review_runner)
+            if stage == "converge"
+            else None
+        )
+    )
     council_results: list[CouncilExecutionResult] = []
     try:
         rev_res = run_convergent_review(
@@ -659,7 +807,7 @@ def execute_review_step(
             runner=review_runner,
             boundary_check=boundary_check,
             stop_event=stop_event,
-            council_plan=council_plan,
+            council_plan=eff_plan,
             on_council_completed=council_results.append,
         )
     except Exception as exc:
@@ -668,6 +816,7 @@ def execute_review_step(
             isinstance(exc, CouncilIncompleteError)
             and exc.execution_result is not None
             and post_review_comments
+            and pr_head_synced
             and current_pr is not None
         ):
             runtime.safe_post_comment(
@@ -701,7 +850,7 @@ def execute_review_step(
                 rev_res, round_num=round_num, review_label=review_label
             )
             coverage_warnings.record(
-                warning_note, posted_now=bool(post_review_comments and current_pr is not None)
+                warning_note, posted_now=bool(post_review_comments and pr_head_synced)
             )
 
     combined_findings = list(rev_res.findings)
@@ -716,7 +865,14 @@ def execute_review_step(
         and len(build_issue_ledger(rev_res.findings)) == 0
     )
     audit_state = runtime.store.get_review_audit_state(run.id)
-    if regular_clean and is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state):
+    if regular_clean and is_final_audit_eligible(
+        runtime,
+        spec=spec,
+        audit_state=audit_state,
+        stage=stage,
+        council_plan=eff_plan,
+        review_runner=review_runner,
+    ):
         policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
         claim = runtime.store.claim_final_audit(
             run.id,
@@ -840,7 +996,7 @@ def execute_review_step(
                     audit_res, round_num=round_num, review_label=f"{review_label} / Final Audit"
                 )
                 coverage_warnings.record(
-                    audit_warn, posted_now=bool(post_review_comments and current_pr is not None)
+                    audit_warn, posted_now=bool(post_review_comments and pr_head_synced)
                 )
 
             if completed_state is None:
@@ -904,7 +1060,7 @@ def execute_review_step(
     is_complete = combined_completion_status == ReviewCompletionStatus.COMPLETE
     review_passed = is_complete and len(blocking) == 0
 
-    if post_review_comments and current_pr is not None:
+    if post_review_comments and pr_head_synced and current_pr is not None:
         if council_results:
             comment_body = format_engine_council_comment(
                 council_results[-1],
@@ -1053,16 +1209,36 @@ def execute_advisory_council(
         )
 
     orchestrator = runtime.get_review_orchestrator(review_runner)
-    seat_runner_fn = runtime.build_council_runner_resolver(
-        council_plan, primary_runner=orchestrator.runner
+    member_targets, primary_target = runtime.build_council_bound_targets(
+        council_plan,
+        primary_runner=orchestrator.runner,
+        spec=spec,
+        stage=stage,
     )
     effective_timeout = eval_spec.review_timeout_sec or runtime.config.review_timeout_sec
     trigger_reason = council_plan.trigger
 
     before_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
+
+    def _check_advisory_integrity() -> str | None:
+        current = runtime.sandbox.snapshot_worktree_state(worktree_path)
+        if current != before_snapshot:
+            return (
+                f"Advisory Council mutated read-only worktree during round {round_num} "
+                f"(snapshot {before_snapshot[:12]} -> {current[:12]})."
+            )
+        return None
+
+    import forgecruise.review as _review_mod
+
+    advisory_manifest = []
+    manifest_getter = getattr(runtime.sandbox, "get_diff_manifest", None)
+
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
     try:
+        if callable(manifest_getter):
+            advisory_manifest = list(manifest_getter(worktree_path, base_sha, head_sha))
         council_res = execute_council_seats(
             plan=council_plan,
             run_id=f"{run.id}-advisory",
@@ -1072,6 +1248,9 @@ def execute_advisory_council(
             head_sha=head_sha,
             diff_text=last_diff,
             changed_files=changed_files,
+            diff_manifest=advisory_manifest,
+            target_branch=eval_spec.target_branch,
+            include_working_tree=False,
             timeout_sec=effective_timeout,
             build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
                 eval_spec,
@@ -1080,18 +1259,26 @@ def execute_advisory_council(
                 member_model=member.model,
                 member_effort=member.effort,
             ),
-            runner_for_member_fn=seat_runner_fn,
-            invoke_fn=orchestrator._invoke_review,
+            member_targets=member_targets,
+            primary_target=primary_target,
+            invoke_fn=orchestrator._invoke_review_once,
             stop_event=stop_event,
+            agent_call_semaphore=runtime.agent_call_semaphore,
+            worktree_integrity_check=_check_advisory_integrity,
+            transient_retry_delays=_review_mod._REVIEW_RETRY_DELAYS,
         )
     except Exception as exc:
         council_exc = exc
 
     after_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
-    if after_snapshot != before_snapshot:
-        violation = ReadOnlyReviewViolationError(
-            f"Advisory Council mutated read-only worktree during round {round_num} "
-            f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+    if after_snapshot != before_snapshot or isinstance(council_exc, ReadOnlyReviewViolationError):
+        violation = (
+            council_exc
+            if isinstance(council_exc, ReadOnlyReviewViolationError)
+            else ReadOnlyReviewViolationError(
+                f"Advisory Council mutated read-only worktree during round {round_num} "
+                f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+            )
         )
         safe_msg = redact_text(str(violation))
         return (

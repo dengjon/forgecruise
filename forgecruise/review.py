@@ -1,4 +1,4 @@
-"""Control-plane convergent review orchestration, sharding, skeptic filter, and delta tracking."""
+"""Control-plane convergent review orchestration, skeptic filter, and delta tracking."""
 
 from __future__ import annotations
 
@@ -9,9 +9,6 @@ import time
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,7 +18,6 @@ from forgecruise.models import (
     ChangedFileStatus,
     CodeAnchor,
     DiffManifestEntry,
-    DiffShard,
     EffectiveRunnerIdentity,
     FileChangeKind,
     FindingDelta,
@@ -42,20 +38,26 @@ from forgecruise.models import (
     TestIntegrityMode,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
+from forgecruise.projections import redact_text
+from forgecruise.review_context import (
+    _parse_diff_git_header,
+    _strip_ab_prefix,
+    _strip_diff_header_timestamp,
+    _unquote_diff_path,
+)
 from forgecruise.runners._protocol import (
     RunnerExecutionError,
     TransientRunnerError,
-    truncate_utf8_bytes,
 )
 from forgecruise.runners.mock import MockRunner
 from forgecruise.workspace import (
-    combine_stop_events,
     match_repo_path_rule,
     resolve_subprocess_stop_event,
 )
 
 if TYPE_CHECKING:
     from forgecruise.council import (
+        BoundCouncilTarget,
         CouncilExecutionPlan,
         CouncilExecutionResult,
         ResolvedCouncilMember,
@@ -106,17 +108,6 @@ _FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
         FindingDisposition.REFUTED_BY_VERIFIER,
     }
 )
-_GIT_SIMPLE_ESCAPES: dict[str, int] = {
-    "a": 0x07,
-    "b": 0x08,
-    "f": 0x0C,
-    "n": 0x0A,
-    "r": 0x0D,
-    "t": 0x09,
-    "v": 0x0B,
-    "\\": ord("\\"),
-    '"': ord('"'),
-}
 
 
 class ReadOnlyReviewViolationError(RuntimeError):
@@ -130,141 +121,6 @@ def _normalize_rel_path(path: str | None) -> str | None:
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned or None
-
-
-def _unescape_git_c_quoted(inner: str) -> str:
-    """Decode Git C-style escape sequences including octal UTF-8 byte sequences (`\\ooo`)."""
-    raw = bytearray()
-    i = 0
-    n = len(inner)
-    while i < n:
-        ch = inner[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = inner[i + 1]
-            if (
-                i + 3 < n
-                and "0" <= nxt <= "3"
-                and "0" <= inner[i + 2] <= "7"
-                and "0" <= inner[i + 3] <= "7"
-            ):
-                raw.append(int(inner[i + 1 : i + 4], 8))
-                i += 4
-                continue
-            if nxt in _GIT_SIMPLE_ESCAPES:
-                raw.append(_GIT_SIMPLE_ESCAPES[nxt])
-                i += 2
-                continue
-            raw.extend(nxt.encode("utf-8"))
-            i += 2
-            continue
-        raw.extend(ch.encode("utf-8"))
-        i += 1
-    return raw.decode("utf-8", errors="replace")
-
-
-def _unquote_diff_path(raw: str) -> str:
-    cleaned = raw.strip()
-    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):
-        return _unescape_git_c_quoted(cleaned[1:-1])
-    return cleaned
-
-
-def _strip_ab_prefix(raw: str, prefix: str) -> str:
-    unquoted = _unquote_diff_path(raw)
-    if unquoted.startswith(prefix):
-        return unquoted[len(prefix) :]
-    return unquoted
-
-
-def _consume_quoted_token(text: str, start: int) -> tuple[str, int] | None:
-    """Consume a Git C-quoted string starting at `text[start] == '\"'`."""
-    if start >= len(text) or text[start] != '"':
-        return None
-    i = start + 1
-    n = len(text)
-    while i < n:
-        if text[i] == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if text[i] == '"':
-            return _unescape_git_c_quoted(text[start + 1 : i]), i + 1
-        i += 1
-    return None
-
-
-def _parse_diff_git_header(line: str) -> tuple[str | None, str | None]:
-    """Parse `diff --git <a_path> <b_path>` handling octal escapes, mixed quotes, and ` b/`."""
-    rest = line[len("diff --git ") :]
-    if not rest:
-        return None, None
-
-    # Case 1: first path is C-quoted ("a/...") — second may be quoted OR unquoted
-    if rest.startswith('"'):
-        parsed_first = _consume_quoted_token(rest, 0)
-        if parsed_first is None:
-            return None, None
-        raw_a, pos = parsed_first
-        a_path = raw_a[2:] if raw_a.startswith("a/") else raw_a
-        if pos >= len(rest) or rest[pos] != " ":
-            return a_path, None
-        second_str = rest[pos + 1 :]
-        if second_str.startswith('"'):
-            parsed_second = _consume_quoted_token(second_str, 0)
-            if parsed_second is None:
-                return a_path, None
-            raw_b = parsed_second[0]
-        else:
-            raw_b = second_str
-        b_path = raw_b[2:] if raw_b.startswith("b/") else raw_b
-        return a_path, b_path
-
-    # Case 2: first path is unquoted (a/...) and second path is C-quoted ("b/...")
-    if rest.startswith("a/") and rest.endswith('"'):
-        marker = ' "b/'
-        idx = rest.rfind(marker)
-        if idx != -1:
-            a_path = rest[2:idx]
-            parsed_second = _consume_quoted_token(rest, idx + 1)
-            if parsed_second is not None:
-                raw_b = parsed_second[0]
-                b_path = raw_b[2:] if raw_b.startswith("b/") else raw_b
-                return a_path, b_path
-
-    # Case 3: both paths are unquoted — handle paths containing literal ` b/`
-    if rest.startswith("a/"):
-        split_positions: list[int] = []
-        search_from = 2
-        while True:
-            pos = rest.find(" b/", search_from)
-            if pos == -1:
-                break
-            split_positions.append(pos)
-            search_from = pos + 1
-
-        if split_positions:
-            # Prefer exact equal-path split (`a/<P> b/<P>`), which is unambiguous even when `<P>`
-            # itself contains ` b/`.
-            for pos in split_positions:
-                left = rest[2:pos]
-                right = rest[pos + 3 :]
-                if left == right:
-                    return left, right
-            # Otherwise fall back to the last ` b/` boundary.
-            pos = split_positions[-1]
-            return rest[2:pos], rest[pos + 3 :]
-
-    return None, None
-
-
-def _strip_diff_header_timestamp(candidate: str) -> str:
-    """Strip optional tab-separated timestamp suffix on `--- `/`+++ ` lines."""
-    if candidate.startswith('"'):
-        parsed = _consume_quoted_token(candidate, 0)
-        if parsed is not None:
-            return f'"{candidate[1 : parsed[1] - 1]}"'
-    if "\t" in candidate:
-        return candidate.split("\t", 1)[0]
-    return candidate
 
 
 def _extract_path_from_diff_chunk(chunk_lines: list[str]) -> str:
@@ -452,9 +308,14 @@ def _format_untouched_file_context(
 
     valid_focus = sorted({ln for ln in focus_lines if 1 <= ln <= total})
     if valid_focus:
-        windows = merge_byte_intervals(
-            [(max(1, ln - 30), min(total, ln + 30) + 1) for ln in valid_focus]
-        )
+        windows: list[tuple[int, int]] = []
+        for ln in valid_focus:
+            s_ln = max(1, ln - 30)
+            e_ln = min(total, ln + 30) + 1
+            if windows and s_ln <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], e_ln))
+            else:
+                windows.append((s_ln, e_ln))
     else:
         windows = [(1, min(total, 120) + 1)]
 
@@ -859,1733 +720,6 @@ def extract_diff_slice_for_findings(
         delta_diff_text=delta_diff_text,
     )
     return sliced_diff, sliced_files
-
-
-def _module_affinity_key(file_path: str) -> str:
-    norm = _normalize_rel_path(file_path) or ""
-    parts = [part for part in norm.split("/") if part]
-    if len(parts) <= 1:
-        return ""
-    return "/".join(parts[:-1][:2])
-
-
-def _top_level_dir(files: list[str]) -> str:
-    if not files:
-        return ""
-    norm = _normalize_rel_path(files[0]) or ""
-    parts = [part for part in norm.split("/") if part]
-    return parts[0] if len(parts) > 1 else ""
-
-
-def partition_diff_shards(
-    file_diffs: list[tuple[str, str]],
-    *,
-    max_shard_bytes: int,
-    max_shards: int,
-) -> list[DiffShard]:
-    """Deterministically partition file diffs by module affinity into bounded `DiffShard`s."""
-    if not file_diffs:
-        return []
-
-    effective_max_bytes = max(1, int(max_shard_bytes))
-    effective_max_shards = max(1, int(max_shards))
-
-    grouped: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
-    for file_path, chunk_text in file_diffs:
-        norm_path = _normalize_rel_path(file_path) or file_path
-        chunk_bytes = len(chunk_text.encode("utf-8"))
-        grouped[_module_affinity_key(norm_path)].append((norm_path, chunk_text, chunk_bytes))
-
-    buckets: list[list[tuple[str, str, int]]] = []
-    bucket_bytes: list[int] = []
-
-    for group_key in sorted(grouped):
-        entries = sorted(grouped[group_key], key=lambda item: item[0])
-        group_size = sum(item[2] for item in entries)
-
-        if group_size <= effective_max_bytes:
-            placed = False
-            for idx, cur_size in enumerate(bucket_bytes):
-                if cur_size + group_size <= effective_max_bytes:
-                    buckets[idx].extend(entries)
-                    bucket_bytes[idx] += group_size
-                    placed = True
-                    break
-            if not placed:
-                buckets.append(list(entries))
-                bucket_bytes.append(group_size)
-            continue
-
-        current_group_bucket_idx: int | None = None
-        for entry in entries:
-            _, _, entry_size = entry
-            if entry_size > effective_max_bytes:
-                buckets.append([entry])
-                bucket_bytes.append(entry_size)
-                current_group_bucket_idx = None
-                continue
-
-            if (
-                current_group_bucket_idx is not None
-                and bucket_bytes[current_group_bucket_idx] + entry_size <= effective_max_bytes
-            ):
-                buckets[current_group_bucket_idx].append(entry)
-                bucket_bytes[current_group_bucket_idx] += entry_size
-            else:
-                buckets.append([entry])
-                bucket_bytes.append(entry_size)
-                current_group_bucket_idx = len(buckets) - 1
-
-    while len(buckets) > effective_max_shards:
-        best_pair: tuple[int, int] | None = None
-        best_score: tuple[int, int, int, int] | None = None
-        for i in range(len(buckets)):
-            top_i = _top_level_dir([item[0] for item in buckets[i]])
-            for j in range(i + 1, len(buckets)):
-                top_j = _top_level_dir([item[0] for item in buckets[j]])
-                combined_size = bucket_bytes[i] + bucket_bytes[j]
-                dir_mismatch = 0 if top_i == top_j else 1
-                score = (combined_size, dir_mismatch, i, j)
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_pair = (i, j)
-        assert best_pair is not None
-        i, j = best_pair
-        buckets[i].extend(buckets[j])
-        bucket_bytes[i] += bucket_bytes[j]
-        del buckets[j]
-        del bucket_bytes[j]
-
-    total = len(buckets)
-    shards: list[DiffShard] = []
-    for idx, bucket in enumerate(buckets, start=1):
-        diff_parts = [chunk for _, chunk, _ in bucket]
-        combined_diff = "".join(diff_parts)
-        shards.append(
-            DiffShard(
-                index=idx,
-                total=total,
-                files=[file_path for file_path, _, _ in bucket],
-                diff_text=combined_diff,
-                byte_size=len(combined_diff.encode("utf-8")),
-            )
-        )
-    return shards
-
-
-class DiffRiskTier(IntEnum):
-    """Risk-prioritized review tiers (Tier 1 mandatory -> Tier 4 summarized noise)."""
-
-    TIER1_MANDATORY = 1
-    TIER2_TESTS = 2
-    TIER3_DOCS = 3
-    TIER4_NOISE = 4
-
-
-_TIER4_LOCKFILE_BASENAMES: frozenset[str] = frozenset(
-    {
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "poetry.lock",
-        "uv.lock",
-        "cargo.lock",
-        "npm-shrinkwrap.json",
-        "pipfile.lock",
-        "gemfile.lock",
-        "composer.lock",
-    }
-)
-_TIER1_CONTROL_BASENAMES: frozenset[str] = frozenset(
-    {
-        "conftest.py",
-        "pytest.ini",
-        ".pytest.ini",
-        "tox.ini",
-        "noxfile.py",
-        "setup.cfg",
-        "setup.py",
-        "pyproject.toml",
-        "package.json",
-        "cargo.toml",
-        "go.mod",
-        "makefile",
-        "gnumakefile",
-        "justfile",
-        "taskfile.yml",
-        "taskfile.yaml",
-        "cmakelists.txt",
-        "dockerfile",
-        "ruff.toml",
-        ".ruff.toml",
-        "mypy.ini",
-        ".mypy.ini",
-        "schema.d.ts",
-        ".gitlab-ci.yml",
-    }
-)
-_TIER1_CONTROL_DIRS: frozenset[str] = frozenset(
-    {
-        ".github",
-        ".circleci",
-        ".buildkite",
-        ".forgecruise",
-        "migrations",
-        "alembic",
-        "helm",
-        "k8s",
-        "deploy",
-        "infra",
-        "terraform",
-        "scripts",
-        "bin",
-    }
-)
-_TIER1_CONTROL_SUFFIXES: frozenset[str] = frozenset(
-    {
-        ".sql",
-        ".proto",
-        ".graphql",
-        ".gql",
-        ".avsc",
-        ".thrift",
-        ".tf",
-        ".tfvars",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".ps1",
-        ".bat",
-        ".cmd",
-        ".dockerfile",
-    }
-)
-_TIER3_DOC_BASENAMES: frozenset[str] = frozenset(
-    {
-        "agents.md",
-        "claude.md",
-        "security.md",
-        "code_of_conduct.md",
-    }
-)
-_TIER3_DOC_PREFIXES: tuple[str, ...] = ("readme", "changelog", "contributing", "license")
-_TIER3_DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".adoc", ".txt"})
-_TIER2_TEST_DIRS: frozenset[str] = frozenset({"tests", "test", "__tests__"})
-
-
-def _canonical_case_path(path: str) -> str:
-    """Normalize repo-relative path to NFC forward-slash form while preserving exact case."""
-    cleaned = unicodedata.normalize("NFC", path.strip()).replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
-    return "/".join(parts)
-
-
-def _diff_chunk_is_binary(diff_chunk: str) -> bool:
-    if not diff_chunk:
-        return False
-    has_binary_marker = False
-    for raw_line in _split_lf_lines(diff_chunk):
-        line = raw_line.rstrip("\r\n")
-        if line.startswith("@@ "):
-            return False
-        if (line.startswith("Binary files ") and line.endswith(" differ")) or (
-            line == "GIT binary patch"
-        ):
-            has_binary_marker = True
-    return has_binary_marker
-
-
-def classify_diff_tier(
-    path: str,
-    *,
-    is_binary: bool = False,
-    old_mode: str = "",
-    new_mode: str = "",
-    diff_chunk: str = "",
-) -> DiffRiskTier:
-    """Deterministically classify a diff path into Risk Tier 1..4."""
-    norm = _canonical_case_path(path)
-    lower_path = norm.lower()
-    parts = [part for part in lower_path.split("/") if part]
-    basename = parts[-1] if parts else lower_path
-    suffix = Path(basename).suffix.lower()
-
-    # Tier 4: Verified lockfiles, minified bundles, and binary diff summaries.
-    if (
-        is_binary
-        or _diff_chunk_is_binary(diff_chunk)
-        or basename in _TIER4_LOCKFILE_BASENAMES
-        or basename.endswith(".min.js")
-        or basename.endswith(".min.css")
-    ):
-        return DiffRiskTier.TIER4_NOISE
-
-    # Tier 1 Control-Surface Overrides (must precede Tier 2/3 so `tests/conftest.py`,
-    # `vitest.config.*`, `docs/openapi.yaml`, `requirements.txt`, etc. remain mandatory Tier 1).
-    is_github_markdown_doc = (
-        bool(parts)
-        and parts[0] == ".github"
-        and suffix in {".md", ".mdx"}
-        and old_mode != "100755"
-        and new_mode != "100755"
-    )
-    if not is_github_markdown_doc and (
-        basename in _TIER1_CONTROL_BASENAMES
-        or basename.startswith(
-            (
-                "vitest.config.",
-                "vite.config.",
-                "jest.config.",
-                "playwright.config.",
-                "eslint.config.",
-                ".eslintrc",
-                "tsconfig",
-                "dockerfile.",
-                "docker-compose",
-                "compose.",
-                "jenkinsfile",
-                "requirements",
-                "constraints",
-            )
-        )
-        or basename.endswith(".schema.json")
-        or (
-            ("openapi" in basename or "swagger" in basename)
-            and suffix in {".yaml", ".yml", ".json"}
-        )
-        or suffix in _TIER1_CONTROL_SUFFIXES
-        or old_mode == "100755"
-        or new_mode == "100755"
-        or any(seg in _TIER1_CONTROL_DIRS for seg in parts[:-1])
-    ):
-        return DiffRiskTier.TIER1_MANDATORY
-
-    # Tier 3: Docs & prose.
-    if (
-        (parts and parts[0] == "docs")
-        or basename in _TIER3_DOC_BASENAMES
-        or any(
-            basename == prefix
-            or basename.startswith(f"{prefix}.")
-            or basename.startswith(f"{prefix}_")
-            for prefix in _TIER3_DOC_PREFIXES
-        )
-        or suffix in _TIER3_DOC_SUFFIXES
-    ):
-        return DiffRiskTier.TIER3_DOCS
-
-    # Tier 2: Ordinary tests.
-    if (
-        any(seg in _TIER2_TEST_DIRS for seg in parts[:-1])
-        or ".test." in basename
-        or ".spec." in basename
-        or basename.startswith("test_")
-        or basename.endswith(("_test.py", "_test.go", "_test.rs"))
-    ):
-        return DiffRiskTier.TIER2_TESTS
-
-    # Default fail-safe: all production/library code and unknown configs stay mandatory Tier 1.
-    return DiffRiskTier.TIER1_MANDATORY
-
-
-@dataclass(frozen=True)
-class _RelativeSpan:
-    """Maps emitted UTF-8 bytes in a chunk slice back to canonical source file diff bytes."""
-
-    emitted_start: int
-    emitted_end: int
-    source_start: int
-    source_end: int
-
-
-@dataclass(frozen=True)
-class _SourceSpan:
-    """Maps emitted UTF-8 bytes in a shard payload back to a specific source file byte range."""
-
-    file_path: str
-    tier: DiffRiskTier
-    emitted_start: int
-    emitted_end: int
-    source_start: int
-    source_end: int
-
-
-@dataclass(frozen=True)
-class DiffChunkSlice:
-    """Bounded UTF-8 slice of a single file diff carrying exact source byte-interval mappings."""
-
-    file_path: str
-    tier: DiffRiskTier
-    text: str
-    byte_size: int
-    spans: tuple[_RelativeSpan, ...]
-
-
-@dataclass(frozen=True)
-class _ParsedDiffChunk:
-    primary_path: str
-    old_path: str | None
-    new_path: str | None
-    is_rename: bool
-    chunk_text: str
-    chunk_count: int = 1
-
-
-@dataclass(frozen=True)
-class PlannedReviewShard:
-    """Planned review shard pairing `DiffShard` payload with exact `_SourceSpan` metadata."""
-
-    shard: DiffShard
-    spans: tuple[_SourceSpan, ...]
-    tiers: tuple[DiffRiskTier, ...]
-
-
-@dataclass(frozen=True)
-class DiffCoverageReport:
-    """Exact unique byte-union coverage report computed over canonical UTF-8 byte intervals."""
-
-    diff_coverage_ratio: float | None
-    tier1_coverage_ratio: float | None
-    truncated_bytes: int
-    tier1_truncated_bytes: int
-    truncated_files: tuple[str, ...]
-    total_eligible_bytes: int
-    delivered_eligible_bytes: int
-    total_tier1_bytes: int
-    delivered_tier1_bytes: int
-    omitted_tier1_intervals: tuple[tuple[str, tuple[tuple[int, int], ...]], ...] = ()
-
-
-@dataclass(frozen=True)
-class DiffShardPlan:
-    """Complete manifest-reconciled, tier-prioritized sharding plan for one review pass."""
-
-    shards: tuple[PlannedReviewShard, ...]
-    eligible_files: Mapping[str, tuple[DiffRiskTier, str, int]]
-    tier4_entries: tuple[DiffManifestEntry, ...]
-    tier4_header: str
-    sharded: bool
-    inventory_mismatch_reason: str | None = None
-
-
-def merge_byte_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Merge overlapping or adjacent half-open `[start, end)` UTF-8 byte intervals."""
-    valid = sorted((s, e) for s, e in intervals if e > s)
-    if not valid:
-        return []
-    merged: list[tuple[int, int]] = [valid[0]]
-    for start, end in valid[1:]:
-        prev_s, prev_e = merged[-1]
-        if start <= prev_e:
-            merged[-1] = (prev_s, max(prev_e, end))
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def uncovered_byte_intervals(
-    total_bytes: int, covered: Sequence[tuple[int, int]]
-) -> list[tuple[int, int]]:
-    """Return sorted half-open `[start, end)` gaps in `[0, total_bytes)` not yet covered."""
-    if total_bytes <= 0:
-        return []
-    clamped = [(max(0, s), min(total_bytes, e)) for s, e in covered]
-    merged = merge_byte_intervals(clamped)
-    gaps: list[tuple[int, int]] = []
-    cursor = 0
-    for start, end in merged:
-        if start > cursor:
-            gaps.append((cursor, start))
-        cursor = max(cursor, end)
-    if cursor < total_bytes:
-        gaps.append((cursor, total_bytes))
-    return gaps
-
-
-def _split_utf8_safe_segments(
-    text: str, max_bytes: int, base_offset: int
-) -> list[tuple[str, int, int]]:
-    """Split `text` into valid UTF-8 chunks of at most `max_bytes` bytes with exact byte spans."""
-    raw = text.encode("utf-8")
-    n = len(raw)
-    if n == 0:
-        return []
-    budget = max(1, int(max_bytes))
-    segments: list[tuple[str, int, int]] = []
-    pos = 0
-    while pos < n:
-        end = min(n, pos + budget)
-        if end < n:
-            while end > pos and (raw[end] & 0xC0) == 0x80:
-                end -= 1
-            if end == pos:
-                # Single multi-byte char wider than budget: advance across that whole char.
-                end = pos + 1
-                while end < n and (raw[end] & 0xC0) == 0x80:
-                    end += 1
-        seg = raw[pos:end].decode("utf-8")
-        segments.append((seg, base_offset + pos, base_offset + end))
-        pos = end
-    return segments
-
-
-def _build_chunk_slice_from_parts(
-    file_path: str,
-    tier: DiffRiskTier,
-    parts: Sequence[tuple[str, int, int]],
-) -> DiffChunkSlice:
-    emitted_parts: list[str] = []
-    spans: list[_RelativeSpan] = []
-    cursor = 0
-    for piece_text, src_start, src_end in parts:
-        piece_len = len(piece_text.encode("utf-8"))
-        emitted_parts.append(piece_text)
-        if piece_len > 0 and src_end > src_start:
-            spans.append(
-                _RelativeSpan(
-                    emitted_start=cursor,
-                    emitted_end=cursor + piece_len,
-                    source_start=src_start,
-                    source_end=src_end,
-                )
-            )
-        cursor += piece_len
-    combined = "".join(emitted_parts)
-    return DiffChunkSlice(
-        file_path=file_path,
-        tier=tier,
-        text=combined,
-        byte_size=cursor,
-        spans=tuple(spans),
-    )
-
-
-def split_file_diff_into_bounded_chunks(
-    file_path: str,
-    chunk_text: str,
-    *,
-    max_chunk_bytes: int,
-    tier: DiffRiskTier = DiffRiskTier.TIER1_MANDATORY,
-) -> list[DiffChunkSlice]:
-    """Split an oversized file diff at hunk/line-window boundaries (UTF-8-safe fallback).
-
-    Repeats file and hunk headers for readable standalone chunks while recording exact
-    canonical source byte intervals so overlapping headers are counted once in coverage union.
-    """
-    budget = max(1, int(max_chunk_bytes))
-    total_bytes = len(chunk_text.encode("utf-8"))
-    if total_bytes == 0:
-        return []
-    if total_bytes <= budget:
-        return [
-            DiffChunkSlice(
-                file_path=file_path,
-                tier=tier,
-                text=chunk_text,
-                byte_size=total_bytes,
-                spans=(_RelativeSpan(0, total_bytes, 0, total_bytes),),
-            )
-        ]
-
-    # Walk lines once to build exact canonical UTF-8 byte spans.
-    line_records: list[tuple[str, int, int]] = []
-    cursor = 0
-    for line in _split_lf_lines(chunk_text):
-        blen = len(line.encode("utf-8"))
-        line_records.append((line, cursor, cursor + blen))
-        cursor += blen
-
-    # Separate file header from hunks (`@@ ` boundaries).
-    header_lines: list[tuple[str, int, int]] = []
-    hunks: list[tuple[tuple[str, int, int], list[tuple[str, int, int]]]] = []
-    current_hunk_hdr: tuple[str, int, int] | None = None
-    current_hunk_body: list[tuple[str, int, int]] = []
-
-    for rec in line_records:
-        line_text = rec[0]
-        if line_text.startswith("@@ "):
-            if current_hunk_hdr is not None:
-                hunks.append((current_hunk_hdr, current_hunk_body))
-            current_hunk_hdr = rec
-            current_hunk_body = []
-        elif current_hunk_hdr is None:
-            header_lines.append(rec)
-        else:
-            current_hunk_body.append(rec)
-
-    if current_hunk_hdr is not None:
-        hunks.append((current_hunk_hdr, current_hunk_body))
-
-    file_hdr_text = "".join(item[0] for item in header_lines)
-    file_hdr_bytes = len(file_hdr_text.encode("utf-8"))
-    file_hdr_end = header_lines[-1][2] if header_lines else 0
-    file_hdr_part: list[tuple[str, int, int]] = (
-        [(file_hdr_text, 0, file_hdr_end)] if file_hdr_bytes > 0 else []
-    )
-
-    slices: list[DiffChunkSlice] = []
-
-    # Case A: Header-only or hunkless oversized diff -> line windows with UTF-8 fallback.
-    if not hunks:
-        window: list[tuple[str, int, int]] = []
-        window_bytes = 0
-        for line_text, s_start, s_end in line_records:
-            line_bytes = s_end - s_start
-            if line_bytes > budget:
-                if window:
-                    slices.append(_build_chunk_slice_from_parts(file_path, tier, window))
-                    window = []
-                    window_bytes = 0
-                for seg_text, seg_s, seg_e in _split_utf8_safe_segments(line_text, budget, s_start):
-                    slices.append(
-                        _build_chunk_slice_from_parts(file_path, tier, [(seg_text, seg_s, seg_e)])
-                    )
-                continue
-            if window and window_bytes + line_bytes > budget:
-                slices.append(_build_chunk_slice_from_parts(file_path, tier, window))
-                window = []
-                window_bytes = 0
-            window.append((line_text, s_start, s_end))
-            window_bytes += line_bytes
-        if window:
-            slices.append(_build_chunk_slice_from_parts(file_path, tier, window))
-        return slices
-
-    # Case B: File header itself exceeds or equals budget -> raw UTF-8-safe ranges.
-    if file_hdr_bytes >= budget:
-        for seg_text, seg_s, seg_e in _split_utf8_safe_segments(chunk_text, budget, 0):
-            slices.append(
-                _build_chunk_slice_from_parts(file_path, tier, [(seg_text, seg_s, seg_e)])
-            )
-        return slices
-
-    # Case C: Pack whole hunks with repeated file header; split oversized hunks into line windows.
-    cur_parts: list[tuple[str, int, int]] = []
-    cur_bytes = 0
-
-    def _flush_current() -> None:
-        nonlocal cur_parts, cur_bytes
-        if cur_parts:
-            slices.append(_build_chunk_slice_from_parts(file_path, tier, cur_parts))
-            cur_parts = []
-            cur_bytes = 0
-
-    for hunk_hdr, body_lines in hunks:
-        hunk_records = [hunk_hdr, *body_lines]
-        hunk_text = "".join(item[0] for item in hunk_records)
-        hunk_start = hunk_records[0][1]
-        hunk_end = hunk_records[-1][2]
-        hunk_bytes = hunk_end - hunk_start
-
-        if file_hdr_bytes + hunk_bytes <= budget:
-            if not cur_parts:
-                cur_parts = [*file_hdr_part, (hunk_text, hunk_start, hunk_end)]
-                cur_bytes = file_hdr_bytes + hunk_bytes
-            elif cur_bytes + hunk_bytes <= budget:
-                cur_parts.append((hunk_text, hunk_start, hunk_end))
-                cur_bytes += hunk_bytes
-            else:
-                _flush_current()
-                cur_parts = [*file_hdr_part, (hunk_text, hunk_start, hunk_end)]
-                cur_bytes = file_hdr_bytes + hunk_bytes
-            continue
-
-        # Oversized single hunk: flush any accumulated hunks, then emit bounded line windows.
-        _flush_current()
-        hunk_hdr_bytes = hunk_hdr[2] - hunk_hdr[1]
-        prefix_bytes = file_hdr_bytes + hunk_hdr_bytes
-        if prefix_bytes >= budget:
-            # Extreme tiny budget or giant hunk header: split raw hunk UTF-8-safely.
-            if not slices and file_hdr_part:
-                slices.append(_build_chunk_slice_from_parts(file_path, tier, file_hdr_part))
-            for seg_text, seg_s, seg_e in _split_utf8_safe_segments(hunk_text, budget, hunk_start):
-                slices.append(
-                    _build_chunk_slice_from_parts(file_path, tier, [(seg_text, seg_s, seg_e)])
-                )
-            continue
-
-        body_budget = budget - prefix_bytes
-        window_parts: list[tuple[str, int, int]] = []
-        window_bytes = 0
-
-        def _flush_window(
-            active_hdr: tuple[str, int, int] = hunk_hdr,
-        ) -> None:
-            nonlocal window_parts, window_bytes
-            if window_parts:
-                slices.append(
-                    _build_chunk_slice_from_parts(
-                        file_path, tier, [*file_hdr_part, active_hdr, *window_parts]
-                    )
-                )
-                window_parts = []
-                window_bytes = 0
-
-        if not body_lines:
-            slices.append(
-                _build_chunk_slice_from_parts(file_path, tier, [*file_hdr_part, hunk_hdr])
-            )
-            continue
-
-        for line_text, s_start, s_end in body_lines:
-            line_bytes = s_end - s_start
-            if line_bytes > body_budget:
-                _flush_window()
-                for seg_text, seg_s, seg_e in _split_utf8_safe_segments(
-                    line_text, body_budget, s_start
-                ):
-                    slices.append(
-                        _build_chunk_slice_from_parts(
-                            file_path,
-                            tier,
-                            [*file_hdr_part, hunk_hdr, (seg_text, seg_s, seg_e)],
-                        )
-                    )
-                continue
-            if window_parts and window_bytes + line_bytes > body_budget:
-                _flush_window()
-            window_parts.append((line_text, s_start, s_end))
-            window_bytes += line_bytes
-        _flush_window()
-
-    _flush_current()
-    return slices
-
-
-def _parse_diff_chunks_detailed(diff_text: str) -> list[_ParsedDiffChunk]:
-    """Parse unified diff preserving exact case, old/new rename paths, and concatenated bytes."""
-    if not diff_text or not diff_text.strip():
-        return []
-
-    raw_chunks: list[list[str]] = []
-    current: list[str] = []
-    for line in _split_lf_lines(diff_text):
-        if line.startswith("diff --git "):
-            if current:
-                raw_chunks.append(current)
-            current = [line]
-        elif current:
-            current.append(line)
-        elif line.strip():
-            current = [line]
-    if current:
-        raw_chunks.append(current)
-
-    parsed_by_primary: dict[str, _ParsedDiffChunk] = {}
-    ordered_keys: list[str] = []
-    for chunk_lines in raw_chunks:
-        chunk_text = "".join(chunk_lines)
-        if not chunk_text.strip():
-            continue
-        rename_from: str | None = None
-        rename_to: str | None = None
-        plus_path: str | None = None
-        minus_path: str | None = None
-        header_a: str | None = None
-        header_b: str | None = None
-
-        for raw_line in chunk_lines:
-            line = raw_line.rstrip("\r\n")
-            if line.startswith("@@ "):
-                break
-            if line.startswith("diff --git "):
-                header_a, header_b = _parse_diff_git_header(line)
-            elif line.startswith("rename from "):
-                rename_from = _unquote_diff_path(line[len("rename from ") :])
-            elif line.startswith("rename to "):
-                rename_to = _unquote_diff_path(line[len("rename to ") :])
-            elif line.startswith("+++ "):
-                cand = _strip_diff_header_timestamp(line[4:].strip())
-                if cand != "/dev/null":
-                    plus_path = _strip_ab_prefix(cand, "b/")
-            elif line.startswith("--- "):
-                cand = _strip_diff_header_timestamp(line[4:].strip())
-                if cand != "/dev/null":
-                    minus_path = _strip_ab_prefix(cand, "a/")
-
-        norm_old = _canonical_case_path(rename_from or minus_path or header_a or "") or None
-        norm_new = _canonical_case_path(rename_to or plus_path or header_b or "") or None
-        is_rename = bool(
-            (rename_from and rename_to) or (norm_old and norm_new and norm_old != norm_new)
-        )
-        primary = norm_new or norm_old or "(unknown)"
-
-        existing = parsed_by_primary.get(primary)
-        if existing is not None:
-            # Typechange (`T`) emits two consecutive `diff --git` chunks for the same path.
-            parsed_by_primary[primary] = _ParsedDiffChunk(
-                primary_path=primary,
-                old_path=existing.old_path or norm_old,
-                new_path=existing.new_path or norm_new,
-                is_rename=existing.is_rename or is_rename,
-                chunk_text=existing.chunk_text + chunk_text,
-                chunk_count=existing.chunk_count + 1,
-            )
-        else:
-            parsed_by_primary[primary] = _ParsedDiffChunk(
-                primary_path=primary,
-                old_path=norm_old,
-                new_path=norm_new,
-                is_rename=is_rename,
-                chunk_text=chunk_text,
-                chunk_count=1,
-            )
-            ordered_keys.append(primary)
-
-    return [parsed_by_primary[key] for key in ordered_keys]
-
-
-def _format_tier4_manifest_header(
-    tier4_entries: Sequence[DiffManifestEntry],
-    *,
-    max_header_bytes: int,
-) -> str:
-    """Build a compact bounded manifest header summarizing excluded Tier-4 noise files."""
-    if not tier4_entries or max_header_bytes <= 0:
-        return ""
-    budget = min(4096, max_header_bytes)
-    lines = [
-        f"# Summarized Tier-4 Noise Manifest ({len(tier4_entries)} file(s), "
-        "excluded from inline diff budget):"
-    ]
-    used_bytes = len((lines[0] + "\n").encode("utf-8"))
-    included = 0
-    for entry in tier4_entries:
-        kind_tag = "binary" if entry.is_binary else "lockfile/minified"
-        line = f"# - {entry.path} [{entry.change_kind}, {kind_tag}, {entry.byte_size} B]"
-        line_bytes = len((line + "\n").encode("utf-8"))
-        # Reserve room for trailing summary line if more entries remain.
-        remaining = len(tier4_entries) - (included + 1)
-        reserve = 64 if remaining > 0 else 0
-        if used_bytes + line_bytes + reserve > budget:
-            break
-        lines.append(line)
-        used_bytes += line_bytes
-        included += 1
-    omitted = len(tier4_entries) - included
-    if omitted > 0:
-        tail = f"# ... and {omitted} more Tier-4 file(s)"
-        if used_bytes + len((tail + "\n").encode("utf-8")) <= budget:
-            lines.append(tail)
-    header = "\n".join(lines) + "\n"
-    if len(header.encode("utf-8")) > budget:
-        trimmed, _, _ = truncate_utf8_bytes(header, budget)
-        return trimmed + ("\n" if trimmed and not trimmed.endswith("\n") else "")
-    return header
-
-
-def _pack_slices_into_buckets(
-    slices: Sequence[DiffChunkSlice],
-    *,
-    target_cap: int,
-    hard_cap: int,
-) -> list[list[DiffChunkSlice]]:
-    """Pack `DiffChunkSlice`s by module affinity into buckets strictly `<= hard_cap`."""
-    if not slices:
-        return []
-    grouped: dict[str, list[DiffChunkSlice]] = defaultdict(list)
-    for sl in slices:
-        grouped[_module_affinity_key(sl.file_path)].append(sl)
-
-    buckets: list[list[DiffChunkSlice]] = []
-    bucket_sizes: list[int] = []
-    cap = max(1, min(target_cap, hard_cap))
-
-    for group_key in sorted(grouped):
-        # Preserve slice order within the same file while sorting distinct files deterministically.
-        by_file: dict[str, list[DiffChunkSlice]] = defaultdict(list)
-        for sl in grouped[group_key]:
-            by_file[sl.file_path].append(sl)
-        ordered_entries = [sl for fp in sorted(by_file) for sl in by_file[fp]]
-        group_size = sum(sl.byte_size for sl in ordered_entries)
-
-        if group_size <= cap:
-            placed = False
-            for idx, cur_size in enumerate(bucket_sizes):
-                if cur_size + group_size <= cap:
-                    buckets[idx].extend(ordered_entries)
-                    bucket_sizes[idx] += group_size
-                    placed = True
-                    break
-            if not placed:
-                buckets.append(list(ordered_entries))
-                bucket_sizes.append(group_size)
-            continue
-
-        cur_idx: int | None = None
-        for sl in ordered_entries:
-            if sl.byte_size > cap:
-                buckets.append([sl])
-                bucket_sizes.append(sl.byte_size)
-                cur_idx = None
-                continue
-            if cur_idx is not None and bucket_sizes[cur_idx] + sl.byte_size <= cap:
-                buckets[cur_idx].append(sl)
-                bucket_sizes[cur_idx] += sl.byte_size
-            else:
-                buckets.append([sl])
-                bucket_sizes.append(sl.byte_size)
-                cur_idx = len(buckets) - 1
-
-    return buckets
-
-
-def _compact_buckets_within_cap(
-    buckets: list[list[DiffChunkSlice]],
-    *,
-    max_buckets: int,
-    hard_cap: int,
-) -> list[list[DiffChunkSlice]]:
-    """Merge smallest compatible buckets ONLY when combined size stays strictly `<= hard_cap`."""
-    sizes = [sum(sl.byte_size for sl in b) for b in buckets]
-    while len(buckets) > max_buckets:
-        best_pair: tuple[int, int] | None = None
-        best_score: tuple[int, int, int, int] | None = None
-        for i in range(len(buckets)):
-            top_i = _top_level_dir([sl.file_path for sl in buckets[i]])
-            for j in range(i + 1, len(buckets)):
-                combined = sizes[i] + sizes[j]
-                if combined > hard_cap:
-                    continue
-                top_j = _top_level_dir([sl.file_path for sl in buckets[j]])
-                dir_mismatch = 0 if top_i == top_j else 1
-                score = (combined, dir_mismatch, i, j)
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_pair = (i, j)
-        if best_pair is None:
-            break
-        i, j = best_pair
-        buckets[i].extend(buckets[j])
-        sizes[i] += sizes[j]
-        del buckets[j]
-        del sizes[j]
-    return buckets
-
-
-def _materialize_planned_shards(
-    buckets: Sequence[Sequence[DiffChunkSlice]],
-    *,
-    tier4_header: str,
-    hard_cap: int,
-    start_index: int = 1,
-    total_override: int | None = None,
-) -> tuple[PlannedReviewShard, ...]:
-    total = total_override if total_override is not None else len(buckets)
-    planned: list[PlannedReviewShard] = []
-    header_bytes = len(tier4_header.encode("utf-8"))
-
-    for offset, bucket in enumerate(buckets):
-        prefix = ""
-        if offset == 0 and tier4_header:
-            bucket_bytes = sum(sl.byte_size for sl in bucket)
-            if bucket_bytes + header_bytes <= hard_cap or bucket_bytes == 0:
-                prefix = tier4_header
-
-        parts: list[str] = []
-        spans: list[_SourceSpan] = []
-        files_deduped: list[str] = []
-        seen_files: set[str] = set()
-        tiers_seen: list[DiffRiskTier] = []
-        cursor = 0
-
-        if prefix:
-            parts.append(prefix)
-            cursor += len(prefix.encode("utf-8"))
-
-        for sl in bucket:
-            parts.append(sl.text)
-            if sl.file_path not in seen_files:
-                seen_files.add(sl.file_path)
-                files_deduped.append(sl.file_path)
-            if sl.tier not in tiers_seen:
-                tiers_seen.append(sl.tier)
-            for rel_span in sl.spans:
-                spans.append(
-                    _SourceSpan(
-                        file_path=sl.file_path,
-                        tier=sl.tier,
-                        emitted_start=cursor + rel_span.emitted_start,
-                        emitted_end=cursor + rel_span.emitted_end,
-                        source_start=rel_span.source_start,
-                        source_end=rel_span.source_end,
-                    )
-                )
-            cursor += sl.byte_size
-
-        combined = "".join(parts)
-        planned.append(
-            PlannedReviewShard(
-                shard=DiffShard(
-                    index=start_index + offset,
-                    total=max(1, total),
-                    files=files_deduped,
-                    diff_text=combined,
-                    byte_size=len(combined.encode("utf-8")),
-                ),
-                spans=tuple(spans),
-                tiers=tuple(tiers_seen),
-            )
-        )
-    return tuple(planned)
-
-
-def plan_priority_diff_shards(
-    diff_text: str,
-    *,
-    manifest: Sequence[DiffManifestEntry] | None = None,
-    max_shard_bytes: int,
-    max_inline_diff_bytes: int,
-    max_shards: int,
-    shard_large_diffs: bool = True,
-) -> DiffShardPlan:
-    """Reconcile diff against pinned manifest, classify Tier 1..4, and build bounded shards."""
-    hard_cap = max(1, int(max_inline_diff_bytes))
-    effective_shard_cap = max(1, min(int(max_shard_bytes), hard_cap))
-    effective_max_shards = max(1, int(max_shards))
-
-    parsed_chunks = _parse_diff_chunks_detailed(diff_text)
-
-    # Reconcile parsed diff chunks against authoritative pinned manifest when provided.
-    manifest_by_path: dict[str, DiffManifestEntry] = {}
-    if manifest is not None:
-        for entry in manifest:
-            manifest_by_path[_canonical_case_path(entry.path)] = entry
-
-        reconciled_manifest_paths: set[str] = set()
-        unexplained_extra: list[str] = []
-        unexplained_duplicates: list[str] = []
-        for chunk in parsed_chunks:
-            if chunk.is_rename and chunk.old_path and chunk.new_path:
-                old_hit = chunk.old_path in manifest_by_path
-                new_hit = chunk.new_path in manifest_by_path
-                if old_hit and new_hit:
-                    if chunk.chunk_count > 1:
-                        unexplained_duplicates.append(
-                            f"{chunk.primary_path} (chunks={chunk.chunk_count})"
-                        )
-                    reconciled_manifest_paths.add(chunk.old_path)
-                    reconciled_manifest_paths.add(chunk.new_path)
-                    continue
-            if chunk.primary_path in manifest_by_path:
-                entry = manifest_by_path[chunk.primary_path]
-                max_chunks = 2 if entry.change_kind == "T" else 1
-                if chunk.chunk_count > max_chunks:
-                    unexplained_duplicates.append(
-                        f"{chunk.primary_path} (chunks={chunk.chunk_count}, "
-                        f"change_kind={entry.change_kind})"
-                    )
-                reconciled_manifest_paths.add(chunk.primary_path)
-            else:
-                unexplained_extra.append(chunk.primary_path)
-
-        unexplained_missing = sorted(set(manifest_by_path) - reconciled_manifest_paths)
-        if unexplained_missing or unexplained_extra or unexplained_duplicates:
-            detail_parts = [
-                f"missing_in_diff={unexplained_missing}",
-                f"extra_in_diff={sorted(unexplained_extra)}",
-            ]
-            if unexplained_duplicates:
-                detail_parts.append(f"duplicate_chunks={sorted(unexplained_duplicates)}")
-            return DiffShardPlan(
-                shards=(),
-                eligible_files={},
-                tier4_entries=(),
-                tier4_header="",
-                sharded=False,
-                inventory_mismatch_reason=(
-                    "Fail-closed diff manifest inventory mismatch: " + ", ".join(detail_parts) + "."
-                ),
-            )
-
-    eligible_files: dict[str, tuple[DiffRiskTier, str, int]] = {}
-    tier4_entries: list[DiffManifestEntry] = []
-
-    for chunk in parsed_chunks:
-        manifest_entry = manifest_by_path.get(chunk.primary_path)
-        old_entry = manifest_by_path.get(chunk.old_path) if chunk.old_path else None
-        is_binary = (
-            manifest_entry.is_binary
-            if manifest_entry is not None
-            else _diff_chunk_is_binary(chunk.chunk_text)
-        )
-        old_mode = manifest_entry.old_mode if manifest_entry is not None else ""
-        new_mode = manifest_entry.new_mode if manifest_entry is not None else ""
-        chunk_bytes = len(chunk.chunk_text.encode("utf-8"))
-
-        tier = classify_diff_tier(
-            chunk.primary_path,
-            is_binary=is_binary,
-            old_mode=old_mode,
-            new_mode=new_mode,
-            diff_chunk=chunk.chunk_text,
-        )
-        if chunk.is_rename and chunk.old_path:
-            old_tier = classify_diff_tier(
-                chunk.old_path,
-                is_binary=(old_entry.is_binary if old_entry is not None else is_binary),
-                old_mode=(old_entry.old_mode if old_entry is not None else ""),
-                new_mode=(old_entry.new_mode if old_entry is not None else ""),
-                diff_chunk=chunk.chunk_text,
-            )
-            tier = DiffRiskTier(min(int(tier), int(old_tier)))
-
-        if tier == DiffRiskTier.TIER4_NOISE:
-            tier4_entries.append(
-                manifest_entry
-                if manifest_entry is not None
-                else DiffManifestEntry(
-                    path=chunk.primary_path,
-                    change_kind="M",
-                    byte_size=chunk_bytes,
-                    is_binary=is_binary,
-                )
-            )
-            continue
-
-        eligible_files[chunk.primary_path] = (tier, chunk.chunk_text, chunk_bytes)
-
-    tier4_entries.sort(key=lambda item: item.path)
-    tier4_header = _format_tier4_manifest_header(
-        tier4_entries,
-        max_header_bytes=max(0, hard_cap // 8),
-    )
-    header_bytes = len(tier4_header.encode("utf-8"))
-
-    # All-noise or completely empty diff -> zero eligible bytes.
-    if not eligible_files:
-        if tier4_header:
-            only_header_shard = PlannedReviewShard(
-                shard=DiffShard(
-                    index=1,
-                    total=1,
-                    files=[],
-                    diff_text=tier4_header,
-                    byte_size=header_bytes,
-                ),
-                spans=(),
-                tiers=(),
-            )
-            return DiffShardPlan(
-                shards=(only_header_shard,),
-                eligible_files={},
-                tier4_entries=tuple(tier4_entries),
-                tier4_header=tier4_header,
-                sharded=False,
-            )
-        return DiffShardPlan(
-            shards=(),
-            eligible_files={},
-            tier4_entries=tuple(tier4_entries),
-            tier4_header="",
-            sharded=False,
-        )
-
-    total_eligible_bytes = sum(item[2] for item in eligible_files.values())
-    ordered_eligible = sorted(
-        eligible_files.items(),
-        key=lambda item: (int(item[1][0]), item[0]),
-    )
-
-    # Single-call path: either sharding is disabled OR everything fits cleanly without sharding.
-    single_file_fits_inline = (
-        len(ordered_eligible) == 1 and total_eligible_bytes + header_bytes <= hard_cap
-    )
-    all_fit_below_threshold = (
-        total_eligible_bytes <= effective_shard_cap
-        and total_eligible_bytes + header_bytes <= hard_cap
-    )
-    if (not shard_large_diffs) or all_fit_below_threshold or single_file_fits_inline:
-        whole_slices = [
-            DiffChunkSlice(
-                file_path=fp,
-                tier=tier,
-                text=ctext,
-                byte_size=cbytes,
-                spans=(_RelativeSpan(0, cbytes, 0, cbytes),),
-            )
-            for fp, (tier, ctext, cbytes) in ordered_eligible
-        ]
-        # Only prepend `tier4_header` when it fits alongside eligible bytes within `hard_cap`
-        # so Tier-4 noise metadata never consumes Tier-1 budget or causes avoidable truncation.
-        parts: list[str] = []
-        spans: list[_SourceSpan] = []
-        files_out: list[str] = []
-        tiers_out: list[DiffRiskTier] = []
-        cursor = 0
-        if tier4_header and total_eligible_bytes + header_bytes <= hard_cap:
-            parts.append(tier4_header)
-            cursor += header_bytes
-        for sl in whole_slices:
-            parts.append(sl.text)
-            files_out.append(sl.file_path)
-            if sl.tier not in tiers_out:
-                tiers_out.append(sl.tier)
-            for rel_span in sl.spans:
-                spans.append(
-                    _SourceSpan(
-                        file_path=sl.file_path,
-                        tier=sl.tier,
-                        emitted_start=cursor + rel_span.emitted_start,
-                        emitted_end=cursor + rel_span.emitted_end,
-                        source_start=rel_span.source_start,
-                        source_end=rel_span.source_end,
-                    )
-                )
-            cursor += sl.byte_size
-        combined = "".join(parts)
-        single_planned = PlannedReviewShard(
-            shard=DiffShard(
-                index=1,
-                total=1,
-                files=files_out,
-                diff_text=combined,
-                byte_size=len(combined.encode("utf-8")),
-            ),
-            spans=tuple(spans),
-            tiers=tuple(tiers_out),
-        )
-        return DiffShardPlan(
-            shards=(single_planned,),
-            eligible_files=eligible_files,
-            tier4_entries=tuple(tier4_entries),
-            tier4_header=tier4_header,
-            sharded=False,
-        )
-
-    # Sharded path: split oversized files/hunks strictly within safe payload caps.
-    # Reserve `header_bytes` so Shard 1 with `tier4_header` never exceeds `hard_cap`.
-    slice_hard_cap = max(1, hard_cap - header_bytes) if hard_cap > header_bytes else hard_cap
-    slice_target_cap = max(1, min(effective_shard_cap, slice_hard_cap))
-
-    slices_by_tier: dict[DiffRiskTier, list[DiffChunkSlice]] = {
-        DiffRiskTier.TIER1_MANDATORY: [],
-        DiffRiskTier.TIER2_TESTS: [],
-        DiffRiskTier.TIER3_DOCS: [],
-    }
-    for fp, (tier, ctext, _cbytes) in ordered_eligible:
-        file_slices = split_file_diff_into_bounded_chunks(
-            fp,
-            ctext,
-            max_chunk_bytes=slice_hard_cap,
-            tier=tier,
-        )
-        slices_by_tier[tier].extend(file_slices)
-
-    t1_buckets = _pack_slices_into_buckets(
-        slices_by_tier[DiffRiskTier.TIER1_MANDATORY],
-        target_cap=slice_target_cap,
-        hard_cap=slice_hard_cap,
-    )
-    t2_buckets = _pack_slices_into_buckets(
-        slices_by_tier[DiffRiskTier.TIER2_TESTS],
-        target_cap=slice_target_cap,
-        hard_cap=slice_hard_cap,
-    )
-    t3_buckets = _pack_slices_into_buckets(
-        slices_by_tier[DiffRiskTier.TIER3_DOCS],
-        target_cap=slice_target_cap,
-        hard_cap=slice_hard_cap,
-    )
-
-    # Compact within each tier ONLY up to `slice_hard_cap` (never silently merging past cap!)
-    # when combined buckets across tiers exceed `effective_max_shards`. Compact lower-priority
-    # tiers first, reserving slots for remaining tiers so Tier-2 tests are not starved.
-    if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
-        t3_buckets = _compact_buckets_within_cap(
-            t3_buckets,
-            max_buckets=max(1, effective_max_shards - len(t1_buckets) - len(t2_buckets)),
-            hard_cap=slice_hard_cap,
-        )
-    if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
-        t2_buckets = _compact_buckets_within_cap(
-            t2_buckets,
-            max_buckets=max(1, effective_max_shards - len(t1_buckets) - len(t3_buckets)),
-            hard_cap=slice_hard_cap,
-        )
-    if len(t1_buckets) + len(t2_buckets) + len(t3_buckets) > effective_max_shards:
-        t1_buckets = _compact_buckets_within_cap(
-            t1_buckets,
-            max_buckets=max(1, effective_max_shards - len(t2_buckets) - len(t3_buckets)),
-            hard_cap=slice_hard_cap,
-        )
-
-    # Priority slot allocation: Tier 1 first (never merged past cap), then Tier 2, then Tier 3.
-    selected_buckets: list[list[DiffChunkSlice]] = []
-    leftover_lower_slices: list[DiffChunkSlice] = []
-
-    for bucket in t1_buckets:
-        if len(selected_buckets) < effective_max_shards:
-            selected_buckets.append(list(bucket))
-
-    for tier_buckets in (t2_buckets, t3_buckets):
-        for bucket in tier_buckets:
-            if len(selected_buckets) < effective_max_shards:
-                selected_buckets.append(list(bucket))
-            else:
-                leftover_lower_slices.extend(bucket)
-
-    # Opportunistically pack small leftover Tier-2/3 slices into spare tail bytes of existing
-    # buckets strictly AFTER existing higher-tier slices and strictly `<= slice_hard_cap`.
-    if leftover_lower_slices and selected_buckets:
-        sel_sizes = [sum(sl.byte_size for sl in b) for b in selected_buckets]
-        for sl in leftover_lower_slices:
-            for idx in range(len(selected_buckets) - 1, -1, -1):
-                if sel_sizes[idx] + sl.byte_size <= slice_hard_cap:
-                    selected_buckets[idx].append(sl)
-                    sel_sizes[idx] += sl.byte_size
-                    break
-
-    planned_shards = _materialize_planned_shards(
-        selected_buckets,
-        tier4_header=tier4_header,
-        hard_cap=hard_cap,
-    )
-    return DiffShardPlan(
-        shards=planned_shards,
-        eligible_files=eligible_files,
-        tier4_entries=tuple(tier4_entries),
-        tier4_header=tier4_header,
-        sharded=len(planned_shards) >= 2 or len(t1_buckets) > len(planned_shards),
-    )
-
-
-def _record_delivered_spans(
-    covered_by_file: dict[str, list[tuple[int, int]]],
-    *,
-    planned_shard: PlannedReviewShard,
-    max_inline_diff_bytes: int,
-    runner_result: ReviewResult | None,
-) -> None:
-    """Project real delivered prompt bytes of one executed shard onto canonical source intervals."""
-    payload_text = planned_shard.shard.diff_text
-    payload_bytes = len(payload_text.encode("utf-8"))
-    _, _, prompt_omitted = truncate_utf8_bytes(payload_text, max_inline_diff_bytes)
-    runner_omitted = 0
-    if runner_result is not None and runner_result.truncated_bytes > 0:
-        runner_omitted = runner_result.truncated_bytes
-    effective_omitted = max(prompt_omitted, runner_omitted)
-    delivered_prefix = max(0, payload_bytes - effective_omitted)
-
-    for span in planned_shard.spans:
-        if delivered_prefix <= span.emitted_start:
-            continue
-        overlap_end = min(span.emitted_end, delivered_prefix)
-        delivered_len = overlap_end - span.emitted_start
-        if delivered_len <= 0:
-            continue
-        covered_end = min(span.source_end, span.source_start + delivered_len)
-        if covered_end > span.source_start:
-            covered_by_file[span.file_path].append((span.source_start, covered_end))
-
-
-def compute_diff_coverage_report(
-    eligible_files: Mapping[str, tuple[DiffRiskTier, str, int]],
-    covered_by_file: Mapping[str, Sequence[tuple[int, int]]],
-) -> DiffCoverageReport:
-    """Compute exact unique byte-union coverage metrics across all eligible files."""
-    total_eligible = 0
-    delivered_eligible = 0
-    total_tier1 = 0
-    delivered_tier1 = 0
-    truncated_files: list[str] = []
-    omitted_tier1_intervals: list[tuple[str, tuple[tuple[int, int], ...]]] = []
-
-    for file_path in sorted(eligible_files):
-        tier, _chunk_text, file_bytes = eligible_files[file_path]
-        merged = merge_byte_intervals(
-            [(max(0, s), min(file_bytes, e)) for s, e in covered_by_file.get(file_path, ())]
-        )
-        covered_bytes = sum(e - s for s, e in merged)
-        uncovered = max(0, file_bytes - covered_bytes)
-
-        total_eligible += file_bytes
-        delivered_eligible += covered_bytes
-        if tier == DiffRiskTier.TIER1_MANDATORY:
-            total_tier1 += file_bytes
-            delivered_tier1 += covered_bytes
-            if uncovered > 0:
-                gaps = tuple(uncovered_byte_intervals(file_bytes, merged))
-                if gaps:
-                    omitted_tier1_intervals.append((file_path, gaps))
-        if uncovered > 0:
-            truncated_files.append(file_path)
-
-    diff_ratio = (delivered_eligible / total_eligible) if total_eligible > 0 else None
-    tier1_ratio = (delivered_tier1 / total_tier1) if total_tier1 > 0 else None
-    return DiffCoverageReport(
-        diff_coverage_ratio=diff_ratio,
-        tier1_coverage_ratio=tier1_ratio,
-        truncated_bytes=max(0, total_eligible - delivered_eligible),
-        tier1_truncated_bytes=max(0, total_tier1 - delivered_tier1),
-        truncated_files=tuple(truncated_files),
-        total_eligible_bytes=total_eligible,
-        delivered_eligible_bytes=delivered_eligible,
-        total_tier1_bytes=total_tier1,
-        delivered_tier1_bytes=delivered_tier1,
-        omitted_tier1_intervals=tuple(omitted_tier1_intervals),
-    )
-
-
-def _extract_uncovered_file_slices(
-    file_path: str,
-    chunk_text: str,
-    *,
-    gaps: Sequence[tuple[int, int]],
-    max_chunk_bytes: int,
-    tier: DiffRiskTier = DiffRiskTier.TIER1_MANDATORY,
-) -> list[DiffChunkSlice]:
-    """Build bounded UTF-8 chunks covering exact uncovered byte intervals of `chunk_text`."""
-    raw_bytes = chunk_text.encode("utf-8")
-    total_bytes = len(raw_bytes)
-    if not gaps or total_bytes == 0:
-        return []
-    budget = max(1, int(max_chunk_bytes))
-
-    # Wholly uncovered file -> reuse the full hunk/line-window splitter directly.
-    if len(gaps) == 1 and gaps[0] == (0, total_bytes):
-        return split_file_diff_into_bounded_chunks(
-            file_path, chunk_text, max_chunk_bytes=budget, tier=tier
-        )
-
-    # Extract file header and line spans for readable recovery context.
-    header_lines: list[tuple[str, int, int]] = []
-    hunk_headers: list[tuple[str, int, int]] = []
-    cursor = 0
-    in_hunks = False
-    for line in _split_lf_lines(chunk_text):
-        blen = len(line.encode("utf-8"))
-        rec = (line, cursor, cursor + blen)
-        if line.startswith("@@ "):
-            in_hunks = True
-            hunk_headers.append(rec)
-        elif not in_hunks:
-            header_lines.append(rec)
-        cursor += blen
-
-    file_hdr_text = "".join(item[0] for item in header_lines)
-    file_hdr_end = header_lines[-1][2] if header_lines else 0
-    file_hdr_bytes = len(file_hdr_text.encode("utf-8"))
-    file_hdr_part: list[tuple[str, int, int]] = (
-        [(file_hdr_text, 0, file_hdr_end)] if file_hdr_bytes > 0 else []
-    )
-
-    slices: list[DiffChunkSlice] = []
-    for gap_start, gap_end in gaps:
-        # Align gap boundaries to valid UTF-8 codepoint starts/ends without losing bytes.
-        s = max(0, gap_start)
-        while s > 0 and (raw_bytes[s] & 0xC0) == 0x80:
-            s -= 1
-        e = min(total_bytes, gap_end)
-        while e < total_bytes and (raw_bytes[e] & 0xC0) == 0x80:
-            e += 1
-        if e <= s:
-            continue
-
-        # Find the active hunk header preceding `s` (if `s` starts mid-hunk).
-        active_hunk_hdr: list[tuple[str, int, int]] = []
-        for h_text, h_s, h_e in hunk_headers:
-            if h_e <= s:
-                active_hunk_hdr = [(h_text, h_s, h_e)]
-            else:
-                break
-
-        gap_text = raw_bytes[s:e].decode("utf-8")
-        prefix_parts: list[tuple[str, int, int]] = []
-        if s >= file_hdr_end and file_hdr_part:
-            prefix_parts.extend(file_hdr_part)
-        if active_hunk_hdr and not gap_text.startswith("@@ "):
-            prefix_parts.extend(active_hunk_hdr)
-
-        prefix_bytes = sum(p_e - p_s for _, p_s, p_e in prefix_parts)
-        if prefix_bytes >= budget:
-            prefix_parts = []
-            prefix_bytes = 0
-
-        body_budget = max(1, budget - prefix_bytes)
-        gap_lines: list[tuple[str, int, int]] = []
-        g_cur = s
-        for line in _split_lf_lines(gap_text):
-            blen = len(line.encode("utf-8"))
-            gap_lines.append((line, g_cur, g_cur + blen))
-            g_cur += blen
-
-        window: list[tuple[str, int, int]] = []
-        window_bytes = 0
-        for line_text, ls, le in gap_lines:
-            lbytes = le - ls
-            if lbytes > body_budget:
-                if window:
-                    slices.append(
-                        _build_chunk_slice_from_parts(file_path, tier, [*prefix_parts, *window])
-                    )
-                    window = []
-                    window_bytes = 0
-                for seg_text, seg_s, seg_e in _split_utf8_safe_segments(line_text, body_budget, ls):
-                    slices.append(
-                        _build_chunk_slice_from_parts(
-                            file_path, tier, [*prefix_parts, (seg_text, seg_s, seg_e)]
-                        )
-                    )
-                continue
-            if window and window_bytes + lbytes > body_budget:
-                slices.append(
-                    _build_chunk_slice_from_parts(file_path, tier, [*prefix_parts, *window])
-                )
-                window = []
-                window_bytes = 0
-            window.append((line_text, ls, le))
-            window_bytes += lbytes
-        if window:
-            slices.append(_build_chunk_slice_from_parts(file_path, tier, [*prefix_parts, *window]))
-
-    return slices
-
-
-def build_tier1_recovery_shards(
-    eligible_files: Mapping[str, tuple[DiffRiskTier, str, int]],
-    covered_by_file: Mapping[str, Sequence[tuple[int, int]]],
-    *,
-    max_inline_diff_bytes: int,
-    max_recovery_shards: int,
-    start_index: int = 1,
-) -> tuple[PlannedReviewShard, ...]:
-    """Build up to `max_recovery_shards` bounded shards covering remaining uncovered Tier-1 gaps."""
-    if max_recovery_shards <= 0:
-        return ()
-    hard_cap = max(1, int(max_inline_diff_bytes))
-    recovery_slices: list[DiffChunkSlice] = []
-    for file_path in sorted(eligible_files):
-        tier, chunk_text, file_bytes = eligible_files[file_path]
-        if tier != DiffRiskTier.TIER1_MANDATORY:
-            continue
-        gaps = uncovered_byte_intervals(file_bytes, covered_by_file.get(file_path, ()))
-        if not gaps:
-            continue
-        recovery_slices.extend(
-            _extract_uncovered_file_slices(
-                file_path,
-                chunk_text,
-                gaps=gaps,
-                max_chunk_bytes=hard_cap,
-                tier=tier,
-            )
-        )
-    if not recovery_slices:
-        return ()
-    buckets = _pack_slices_into_buckets(
-        recovery_slices,
-        target_cap=hard_cap,
-        hard_cap=hard_cap,
-    )
-    buckets = _compact_buckets_within_cap(
-        buckets,
-        max_buckets=max_recovery_shards,
-        hard_cap=hard_cap,
-    )
-    selected = buckets[:max_recovery_shards]
-    return _materialize_planned_shards(
-        selected,
-        tier4_header="",
-        hard_cap=hard_cap,
-        start_index=start_index,
-        total_override=start_index - 1 + len(selected),
-    )
-
-
-def plan_final_blocker_audit_subcalls(
-    diff_text: str,
-    *,
-    manifest: Sequence[DiffManifestEntry] | None = None,
-    max_inline_diff_bytes: int,
-    max_subcalls: int,
-    omitted_tier1_files: Sequence[str] = (),
-    omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-) -> DiffShardPlan:
-    """Build bounded `FINAL_BLOCKER_AUDIT` subcalls prioritizing omitted Tier-1 + cross-module."""
-    hard_cap = max(1, int(max_inline_diff_bytes))
-    subcall_cap = max(1, int(max_subcalls))
-
-    base_plan = plan_priority_diff_shards(
-        diff_text,
-        manifest=manifest,
-        max_shard_bytes=hard_cap,
-        max_inline_diff_bytes=hard_cap,
-        max_shards=subcall_cap,
-        shard_large_diffs=True,
-    )
-    if base_plan.inventory_mismatch_reason is not None or not base_plan.eligible_files:
-        return base_plan
-
-    # Fast path: entire cumulative diff fits cleanly in a single subcall.
-    if (
-        not base_plan.sharded
-        and len(base_plan.shards) == 1
-        and base_plan.shards[0].shard.byte_size <= hard_cap
-    ):
-        return base_plan
-
-    omitted_file_set = {_canonical_case_path(p) for p in omitted_tier1_files if p.strip()}
-    omitted_iv_map: dict[str, list[tuple[int, int]]] = {}
-    if omitted_tier1_intervals:
-        for raw_path, pairs in omitted_tier1_intervals.items():
-            norm_path = _canonical_case_path(raw_path)
-            if norm_path and pairs:
-                omitted_iv_map[norm_path] = merge_byte_intervals(pairs)
-
-    header_bytes = len(base_plan.tier4_header.encode("utf-8"))
-    slice_hard_cap = max(1, hard_cap - header_bytes) if hard_cap > header_bytes else hard_cap
-
-    priority_omitted_slices: list[DiffChunkSlice] = []
-    remaining_t1_slices: list[DiffChunkSlice] = []
-    lower_tier_slices: list[DiffChunkSlice] = []
-
-    for fp in sorted(base_plan.eligible_files):
-        tier, chunk_text, file_bytes = base_plan.eligible_files[fp]
-        if tier == DiffRiskTier.TIER1_MANDATORY:
-            explicit_gaps = omitted_iv_map.get(fp)
-            clamped_gaps = (
-                merge_byte_intervals([(max(0, s), min(file_bytes, e)) for s, e in explicit_gaps])
-                if explicit_gaps
-                else []
-            )
-            if clamped_gaps:
-                priority_omitted_slices.extend(
-                    _extract_uncovered_file_slices(
-                        fp,
-                        chunk_text,
-                        gaps=clamped_gaps,
-                        max_chunk_bytes=slice_hard_cap,
-                        tier=tier,
-                    )
-                )
-                complement = uncovered_byte_intervals(file_bytes, clamped_gaps)
-                if complement:
-                    remaining_t1_slices.extend(
-                        _extract_uncovered_file_slices(
-                            fp,
-                            chunk_text,
-                            gaps=complement,
-                            max_chunk_bytes=slice_hard_cap,
-                            tier=tier,
-                        )
-                    )
-            elif fp in omitted_file_set or explicit_gaps:
-                priority_omitted_slices.extend(
-                    split_file_diff_into_bounded_chunks(
-                        fp,
-                        chunk_text,
-                        max_chunk_bytes=slice_hard_cap,
-                        tier=tier,
-                    )
-                )
-            else:
-                remaining_t1_slices.extend(
-                    split_file_diff_into_bounded_chunks(
-                        fp,
-                        chunk_text,
-                        max_chunk_bytes=slice_hard_cap,
-                        tier=tier,
-                    )
-                )
-        else:
-            lower_tier_slices.extend(
-                split_file_diff_into_bounded_chunks(
-                    fp,
-                    chunk_text,
-                    max_chunk_bytes=slice_hard_cap,
-                    tier=tier,
-                )
-            )
-
-    p1_buckets = _pack_slices_into_buckets(
-        priority_omitted_slices,
-        target_cap=slice_hard_cap,
-        hard_cap=slice_hard_cap,
-    )
-    p2_buckets = _pack_slices_into_buckets(
-        remaining_t1_slices,
-        target_cap=slice_hard_cap,
-        hard_cap=slice_hard_cap,
-    )
-    p3_buckets = _pack_slices_into_buckets(
-        lower_tier_slices,
-        target_cap=slice_hard_cap,
-        hard_cap=slice_hard_cap,
-    )
-
-    # Compact cross-module buckets within `slice_hard_cap` so cross-module pairs are visible
-    # together without exceeding `subcall_cap` or dropping Priority-1 omitted Tier-1 intervals.
-    if len(p1_buckets) + len(p2_buckets) + len(p3_buckets) > subcall_cap:
-        p3_buckets = _compact_buckets_within_cap(
-            p3_buckets,
-            max_buckets=max(1, subcall_cap - len(p1_buckets) - len(p2_buckets)),
-            hard_cap=slice_hard_cap,
-        )
-    if len(p1_buckets) + len(p2_buckets) + len(p3_buckets) > subcall_cap:
-        p2_buckets = _compact_buckets_within_cap(
-            p2_buckets,
-            max_buckets=max(1, subcall_cap - len(p1_buckets)),
-            hard_cap=slice_hard_cap,
-        )
-    if len(p1_buckets) > subcall_cap:
-        p1_buckets = _compact_buckets_within_cap(
-            p1_buckets,
-            max_buckets=subcall_cap,
-            hard_cap=slice_hard_cap,
-        )
-
-    selected_buckets: list[list[DiffChunkSlice]] = []
-    leftover: list[DiffChunkSlice] = []
-    for bucket in (*p1_buckets, *p2_buckets, *p3_buckets):
-        if len(selected_buckets) < subcall_cap:
-            selected_buckets.append(list(bucket))
-        else:
-            leftover.extend(bucket)
-
-    if leftover and selected_buckets:
-        sel_sizes = [sum(sl.byte_size for sl in b) for b in selected_buckets]
-        for sl in leftover:
-            for idx in range(len(selected_buckets) - 1, -1, -1):
-                if sel_sizes[idx] + sl.byte_size <= slice_hard_cap:
-                    selected_buckets[idx].append(sl)
-                    sel_sizes[idx] += sl.byte_size
-                    break
-
-    planned = _materialize_planned_shards(
-        selected_buckets,
-        tier4_header=base_plan.tier4_header,
-        hard_cap=hard_cap,
-    )
-    return DiffShardPlan(
-        shards=planned,
-        eligible_files=base_plan.eligible_files,
-        tier4_entries=base_plan.tier4_entries,
-        tier4_header=base_plan.tier4_header,
-        sharded=len(planned) >= 2,
-    )
-
-
-def format_coverage_truncation_warning(report: DiffCoverageReport) -> str:
-    """Format a deterministic, concise coverage truncation warning string."""
-    t1_pct = (
-        f"{report.tier1_coverage_ratio * 100.0:.1f}%"
-        if report.tier1_coverage_ratio is not None
-        else "N/A"
-    )
-    all_pct = (
-        f"{report.diff_coverage_ratio * 100.0:.1f}%"
-        if report.diff_coverage_ratio is not None
-        else "N/A"
-    )
-    return (
-        f"WARNING: Review diff coverage truncated (Tier-1 coverage {t1_pct}, "
-        f"overall {all_pct}; {report.tier1_truncated_bytes} Tier-1 B / "
-        f"{report.truncated_bytes} total B uncovered across "
-        f"{len(report.truncated_files)} file(s))."
-    )
 
 
 def _significant_title_tokens(title: str) -> set[str]:
@@ -4022,15 +2156,17 @@ class ReviewOrchestrator:
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
-    def _invoke_review(
+    def _invoke_review_once(
         self,
         runner: AgentRunner,
         request: ReviewRequest,
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
-        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        """Invoke `runner.run_review` exactly once (single-attempt, no retry/semaphore loop)."""
         sub_stop = resolve_subprocess_stop_event(stop_event)
+        if sub_stop is not None and sub_stop.is_set():
+            raise RuntimeError("Independent review cancelled")
         accepts_stop = False
         if sub_stop is not None:
             try:
@@ -4040,13 +2176,19 @@ class ReviewOrchestrator:
                 )
             except (TypeError, ValueError):
                 accepts_stop = False
+        if accepts_stop and sub_stop is not None:
+            return runner.run_review(request, stop_event=sub_stop)
+        return runner.run_review(request)
 
-        def _call() -> ReviewResult:
-            if sub_stop is not None and sub_stop.is_set():
-                raise RuntimeError("Independent review cancelled")
-            if accepts_stop:
-                return runner.run_review(request, stop_event=sub_stop)
-            return runner.run_review(request)
+    def _invoke_review(
+        self,
+        runner: AgentRunner,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
+        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        sub_stop = resolve_subprocess_stop_event(stop_event)
 
         # Release the shared agent slot while this individual call backs off.
         wait_event = sub_stop if sub_stop is not None else threading.Event()
@@ -4054,10 +2196,10 @@ class ReviewOrchestrator:
         while True:
             try:
                 if self.agent_call_semaphore is None:
-                    return _call()
+                    return self._invoke_review_once(runner, request, stop_event=sub_stop)
                 _acquire_semaphore_cancellable(self.agent_call_semaphore, sub_stop)
                 try:
-                    return _call()
+                    return self._invoke_review_once(runner, request, stop_event=sub_stop)
                 finally:
                     self.agent_call_semaphore.release()
             except TransientRunnerError:
@@ -4265,101 +2407,12 @@ class ReviewOrchestrator:
         worktree_path: Path,
         from_sha: str,
         to_sha: str | None,
-        diff_text: str,
-    ) -> list[DiffManifestEntry] | None:
-        """Fetch pinned `--no-renames -z` manifest when supported by `self.sandbox`."""
+    ) -> list[DiffManifestEntry]:
+        """Fetch native hook-disabled `--raw -z` / `--numstat -z` manifest when supported."""
         getter = getattr(self.sandbox, "get_diff_manifest", None)
         if not callable(getter):
-            return None
-        manifest: list[DiffManifestEntry] = list(getter(worktree_path, from_sha, to_sha))
-        if not manifest and diff_text.strip():
-            # Allow synthetic unit-test diffs ONLY when `from_sha` equals HEAD/to_sha with zero
-            # real Git changes in the worktree; distinct commits with empty manifest fail closed.
-            if to_sha is not None and from_sha == to_sha:
-                return None
-            if to_sha is None:
-                get_head = getattr(self.sandbox, "get_head_sha", None)
-                if callable(get_head) and get_head(worktree_path) == from_sha:
-                    return None
-        return manifest
-
-    def _run_shard_batch(
-        self,
-        requests: Sequence[ReviewRequest],
-        *,
-        max_parallel_shards: int,
-        stop_event: threading.Event | None,
-    ) -> list[ReviewResult]:
-        """Run one or more review requests bounded by semaphore & sibling cancellation."""
-        if not requests:
             return []
-        if len(requests) == 1:
-            return [self._invoke_review(self.runner, requests[0], stop_event=stop_event)]
-
-        max_workers = max(1, min(len(requests), max_parallel_shards))
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            cancel = threading.Event()
-            shared_stop = combine_stop_events(cancel, resolve_subprocess_stop_event(stop_event))
-            futures = [
-                executor.submit(self._invoke_review, self.runner, req, stop_event=shared_stop)
-                for req in requests
-            ]
-            try:
-                for completed in as_completed(futures):
-                    completed.result()
-            except BaseException:
-                cancel.set()
-                for sibling in futures:
-                    sibling.cancel()
-                raise
-            return [fut.result() for fut in futures]
-
-    @staticmethod
-    def _apply_coverage_gate_and_warning(
-        result: ReviewResult,
-        *,
-        report: DiffCoverageReport,
-        recovery_shards_run: int,
-        fail_closed_on_tier1_truncation: bool,
-        wall_duration_ms: int,
-    ) -> ReviewResult:
-        """Attach exact coverage telemetry, warning note, and mandatory Tier-1 fail-closed gate."""
-        updates: dict[str, object] = {
-            "diff_coverage_ratio": report.diff_coverage_ratio,
-            "tier1_coverage_ratio": report.tier1_coverage_ratio,
-            "truncated_bytes": report.truncated_bytes,
-            "tier1_truncated_bytes": report.tier1_truncated_bytes,
-            "truncated_files": list(report.truncated_files),
-            "omitted_tier1_intervals": {
-                fp: list(gaps) for fp, gaps in report.omitted_tier1_intervals
-            },
-            "wall_duration_ms": wall_duration_ms,
-        }
-        if report.tier1_truncated_bytes > 0:
-            warning = format_coverage_truncation_warning(report)
-            if warning not in result.summary:
-                updates["summary"] = (
-                    f"{result.summary.rstrip()} {warning}".strip()
-                    if result.summary.strip()
-                    else warning
-                )
-            if (
-                fail_closed_on_tier1_truncation
-                and result.completion_status == ReviewCompletionStatus.COMPLETE
-            ):
-                t1_pct = (
-                    f"{report.tier1_coverage_ratio * 100.0:.1f}%"
-                    if report.tier1_coverage_ratio is not None
-                    else "0.0%"
-                )
-                updates["completion_status"] = ReviewCompletionStatus.INCOMPLETE
-                updates["incomplete_reason"] = (
-                    f"Fail-closed Tier-1 coverage gate tripped: {report.tier1_truncated_bytes} "
-                    f"Tier-1 UTF-8 byte(s) remain uncovered ({t1_pct} Tier-1 coverage across "
-                    f"{len(report.truncated_files)} truncated file(s)) after "
-                    f"{recovery_shards_run} coverage recovery shard(s)."
-                )
-        return result.model_copy(update=updates)
+        return list(getter(worktree_path, from_sha, to_sha))
 
     def _resolve_boundary_policy(self) -> BoundaryPolicyConfig:
         raw = getattr(self.sandbox, "boundary_policy", None)
@@ -4367,261 +2420,23 @@ class ReviewOrchestrator:
             return raw
         return BoundaryPolicyConfig()
 
-    def _execute_planned_review_pass(
+    def _resolve_working_tree_scope(
         self,
         *,
-        plan: DiffShardPlan,
-        base_mode: ReviewMode,
-        run_id: str,
-        spec: SpecContract,
         worktree_path: Path,
-        base_sha: str,
         head_sha: str,
-        round_num: int,
-        stage: str | None,
-        prev_head_sha: str | None,
-        ledger: list[ReviewFinding],
-        full_diff_text: str,
-        full_changed_files: list[str],
-        active_policy: ReviewPolicyConfig,
-        effective_review_timeout: int | None,
-        wall_start: float,
-        stop_event: threading.Event | None,
-        boundary_check: PathBoundaryCheck | None = None,
-        test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
-    ) -> tuple[ReviewResult, DiffCoverageReport, int]:
-        """Execute planned shards + bounded Tier-1 coverage recovery and reconcile byte union."""
-        max_inline = active_policy.max_inline_diff_bytes
-        deadline = (
-            (wall_start + effective_review_timeout)
-            if effective_review_timeout is not None
-            else None
-        )
-        immediate = resolve_subprocess_stop_event(stop_event)
-
-        if plan.inventory_mismatch_reason is not None:
-            empty_report = DiffCoverageReport(
-                diff_coverage_ratio=None,
-                tier1_coverage_ratio=None,
-                truncated_bytes=0,
-                tier1_truncated_bytes=0,
-                truncated_files=(),
-                total_eligible_bytes=0,
-                delivered_eligible_bytes=0,
-                total_tier1_bytes=0,
-                delivered_tier1_bytes=0,
-            )
-            return (
-                ReviewResult(
-                    summary=plan.inventory_mismatch_reason,
-                    findings=[],
-                    completion_status=ReviewCompletionStatus.INCOMPLETE,
-                    incomplete_reason=plan.inventory_mismatch_reason,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                ),
-                empty_report,
-                0,
-            )
-
-        def _build_request(
-            planned: PlannedReviewShard | None,
-            *,
-            mode: ReviewMode,
-            call_timeout: int | None,
-            set_shard_meta: bool,
-        ) -> ReviewRequest:
-            payload = planned.shard.diff_text if planned is not None else ""
-            shard_files = (
-                list(planned.shard.files)
-                if planned is not None and planned.shard.files
-                else list(full_changed_files)
-            )
-            is_delta_mode = mode in {ReviewMode.DELTA_ATTACK, ReviewMode.DELTA_VERIFY}
-            scoped_boundary = _scope_boundary_check_for_shard(
-                boundary_check,
-                shard_files=shard_files,
-                test_integrity_mode=test_integrity_mode,
-                is_subset=bool(set_shard_meta and planned is not None),
-            )
-            return ReviewRequest(
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                diff_text=full_diff_text if is_delta_mode else payload,
-                changed_files=list(full_changed_files) if is_delta_mode else shard_files,
-                review_mode=mode,
-                stage=stage,
-                prev_head_sha=prev_head_sha if is_delta_mode else None,
-                delta_diff_text=payload if is_delta_mode else "",
-                delta_changed_files=shard_files if is_delta_mode else [],
-                prior_findings=list(ledger) if mode == ReviewMode.DELTA_VERIFY else [],
-                shard_index=planned.shard.index if (set_shard_meta and planned) else None,
-                shard_total=planned.shard.total if (set_shard_meta and planned) else None,
-                max_inline_diff_bytes=max_inline,
-                timeout_sec=call_timeout,
-                model=spec.review_model,
-                effort=spec.review_effort,
-                boundary_check=scoped_boundary,
-                test_integrity_mode=test_integrity_mode,
-            )
-
-        is_multi_shard = len(plan.shards) >= 2
-        if base_mode == ReviewMode.FULL and (plan.sharded or is_multi_shard):
-            initial_mode = ReviewMode.SHARD
-            use_shard_meta = True
-        elif base_mode == ReviewMode.DELTA_ATTACK:
-            initial_mode = ReviewMode.DELTA_ATTACK
-            use_shard_meta = is_multi_shard
-        else:
-            initial_mode = base_mode
-            use_shard_meta = False
-
-        if plan.shards:
-            initial_requests = [
-                _build_request(
-                    ps,
-                    mode=initial_mode,
-                    call_timeout=effective_review_timeout,
-                    set_shard_meta=use_shard_meta,
-                )
-                for ps in plan.shards
-            ]
-        else:
-            initial_requests = [
-                _build_request(
-                    None,
-                    mode=initial_mode,
-                    call_timeout=effective_review_timeout,
-                    set_shard_meta=False,
-                )
-            ]
-
-        initial_results = self._run_shard_batch(
-            initial_requests,
-            max_parallel_shards=active_policy.max_parallel_shards,
-            stop_event=stop_event,
-        )
-
-        covered_by_file: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        for ps, res in zip(plan.shards, initial_results, strict=False):
-            _record_delivered_spans(
-                covered_by_file,
-                planned_shard=ps,
-                max_inline_diff_bytes=max_inline,
-                runner_result=res,
-            )
-
-        report = compute_diff_coverage_report(plan.eligible_files, covered_by_file)
-        all_results: list[ReviewResult] = list(initial_results)
-        recovery_shards_run = 0
-        next_shard_index = len(plan.shards) + 1
-        all_initial_complete = all(
-            res.completion_status == ReviewCompletionStatus.COMPLETE for res in initial_results
-        )
-
-        # Bounded coverage-recovery shards for uncovered Tier-1 intervals.
-        remaining_recovery = active_policy.max_coverage_recovery_shards
-        while (
-            report.tier1_truncated_bytes > 0
-            and active_policy.shard_large_diffs
-            and remaining_recovery > 0
-            and all_initial_complete
-            and base_mode in {ReviewMode.FULL, ReviewMode.DELTA_ATTACK}
-        ):
-            if immediate is not None and immediate.is_set():
-                raise RuntimeError("Independent review cancelled")
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-
-            recovery_shards = build_tier1_recovery_shards(
-                plan.eligible_files,
-                covered_by_file,
-                max_inline_diff_bytes=max_inline,
-                max_recovery_shards=remaining_recovery,
-                start_index=next_shard_index,
-            )
-            if not recovery_shards:
-                break
-
-            call_timeout = effective_review_timeout
-            if effective_review_timeout is not None and deadline is not None:
-                remaining_sec = int(deadline - time.monotonic())
-                if remaining_sec <= 0:
-                    break
-                call_timeout = min(effective_review_timeout, max(30, remaining_sec))
-
-            recovery_mode = (
-                ReviewMode.DELTA_ATTACK
-                if base_mode == ReviewMode.DELTA_ATTACK
-                else ReviewMode.SHARD
-            )
-            recovery_requests = [
-                _build_request(
-                    ps,
-                    mode=recovery_mode,
-                    call_timeout=call_timeout,
-                    set_shard_meta=True,
-                )
-                for ps in recovery_shards
-            ]
-            recovery_results = self._run_shard_batch(
-                recovery_requests,
-                max_parallel_shards=active_policy.max_parallel_shards,
-                stop_event=stop_event,
-            )
-            recovery_shards_run += len(recovery_results)
-            remaining_recovery -= len(recovery_results)
-            next_shard_index += len(recovery_results)
-
-            prev_uncovered = report.tier1_truncated_bytes
-            for ps, res in zip(recovery_shards, recovery_results, strict=True):
-                _record_delivered_spans(
-                    covered_by_file,
-                    planned_shard=ps,
-                    max_inline_diff_bytes=max_inline,
-                    runner_result=res,
-                )
-            all_results.extend(recovery_results)
-            report = compute_diff_coverage_report(plan.eligible_files, covered_by_file)
-
-            if any(
-                res.completion_status != ReviewCompletionStatus.COMPLETE for res in recovery_results
-            ):
-                break
-            if report.tier1_truncated_bytes >= prev_uncovered:
-                # Anti-spin guard: stop if recovery shards made no net coverage progress.
-                break
-
-        wall_ms = int((time.monotonic() - wall_start) * 1000)
-        if len(all_results) == 1:
-            merged = all_results[0].model_copy(update={"wall_duration_ms": wall_ms})
-        else:
-            merged = merge_and_dedupe_shard_findings(
-                all_results,
-                run_id=run_id,
-                round_num=round_num,
-                wall_duration_ms=wall_ms,
-            )
-            incomplete_shards = [
-                res
-                for res in all_results
-                if res.completion_status != ReviewCompletionStatus.COMPLETE
-            ]
-            if incomplete_shards:
-                first_bad = incomplete_shards[0]
-                merged = merged.model_copy(
-                    update={
-                        "completion_status": first_bad.completion_status,
-                        "incomplete_reason": (
-                            first_bad.incomplete_reason
-                            or f"Shard review returned {first_bad.completion_status.value}."
-                        ),
-                    }
-                )
-        return merged, report, recovery_shards_run
+        include_working_tree: bool | None,
+    ) -> tuple[bool, list[str]]:
+        """Explicitly distinguish dirty working-tree review from committed two-SHA review."""
+        if include_working_tree is not True:
+            return False, []
+        inspect_wt = getattr(self.sandbox, "inspect_working_tree_changes", None)
+        if callable(inspect_wt):
+            raw = inspect_wt(worktree_path)
+            if isinstance(raw, tuple) and len(raw) == 2:
+                _dirty, untracked = raw
+                return True, list(untracked)
+        return True, []
 
     def _run_skeptic_pass(
         self,
@@ -4638,9 +2453,12 @@ class ReviewOrchestrator:
         changed_files: list[str],
         prev_head_sha: str | None,
         use_delta: bool,
+        include_working_tree: bool = False,
+        untracked_files: Sequence[str] = (),
         effective_review_timeout: int | None,
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
+        council_result: CouncilExecutionResult | None = None,
         delta_diff_text: str = "",
     ) -> tuple[
         list[ReviewFinding],
@@ -4650,9 +2468,7 @@ class ReviewOrchestrator:
         SkepticExecutionSummary | None,
     ]:
         """Run always-on deterministic grounding followed by eligible Skeptic verification."""
-        allow_worktree_head = (not use_delta) and _head_matches_worktree(
-            self.sandbox, worktree_path, head_sha
-        )
+        allow_worktree_head = bool(include_working_tree and (not use_delta))
         grounded_findings, grounding_logs = ground_candidate_blocking_findings(
             findings,
             sandbox=self.sandbox,
@@ -4683,6 +2499,39 @@ class ReviewOrchestrator:
                 if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
             ]
         )
+
+        # In auto mode after Council peer reassignment, require proven independence from ALL
+        # executed contributing seat reviewers before allowing automatic refutation.
+        if (
+            mode == "auto"
+            and raw_candidates
+            and council_result is not None
+            and council_result.reassigned_seats
+        ):
+            from forgecruise.engine._helpers import classify_runner_identity_relation
+
+            contributors = (
+                council_result.contributors_for_findings(raw_candidates)
+                or council_result.executed_reviewer_identities
+            )
+            blocking_rel: RunnerRelation | None = None
+            blocking_identity: EffectiveRunnerIdentity | None = None
+            for contrib_kind, contrib_model in contributors:
+                contrib_id = EffectiveRunnerIdentity(
+                    runner_kind=contrib_kind,
+                    requested_model=contrib_model,
+                    identity_certainty="known" if contrib_model is not None else "unknown",
+                    source="council_seat_executed",
+                )
+                contrib_rel = classify_runner_identity_relation(contrib_id, verifier_id)
+                if contrib_rel not in {"heterogeneous_runner", "heterogeneous_model"} and (
+                    blocking_rel is None or contrib_rel == "same_model"
+                ):
+                    blocking_rel = contrib_rel
+                    blocking_identity = contrib_id
+            if blocking_rel is not None and blocking_identity is not None:
+                relation = blocking_rel
+                reviewer_id = blocking_identity
 
         skeptic_candidates = self._select_skeptic_candidates(
             grounded_findings,
@@ -4781,13 +2630,15 @@ class ReviewOrchestrator:
             round_num=round_num,
             diff_text=skeptic_diff,
             changed_files=skeptic_files,
+            target_branch=spec.target_branch,
+            include_working_tree=allow_worktree_head,
+            untracked_files=list(untracked_files) if allow_worktree_head else [],
             review_mode=ReviewMode.SKEPTIC_VERIFY,
             stage=stage,
             prev_head_sha=prev_head_sha if use_delta else None,
             delta_diff_text="",
             delta_changed_files=[],
             prior_findings=eligible_candidates,
-            max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
             timeout_sec=effective_review_timeout,
             model=skeptic_model,
             effort=skeptic_effort,
@@ -4928,6 +2779,12 @@ class ReviewOrchestrator:
         audit_notes: list[str] = []
         immediate = resolve_subprocess_stop_event(stop_event)
 
+        delta_manifest = self._resolve_pinned_manifest(
+            worktree_path=worktree_path,
+            from_sha=prev_head_sha,
+            to_sha=head_sha,
+        )
+
         # Sub-step 1: Anchored LEDGER_AUDIT (skipped cleanly when frozen_ledger is empty)
         if ledger:
             audit_request = ReviewRequest(
@@ -4939,13 +2796,15 @@ class ReviewOrchestrator:
                 round_num=round_num,
                 diff_text=diff_text,
                 changed_files=list(changed_files),
+                delta_diff_manifest=list(delta_manifest),
+                target_branch=spec.target_branch,
+                include_working_tree=False,
                 review_mode=ReviewMode.LEDGER_AUDIT,
                 stage=stage,
                 prev_head_sha=prev_head_sha,
                 delta_diff_text=delta_diff_text,
                 delta_changed_files=list(delta_changed_files),
                 prior_findings=list(ledger),
-                max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
                 timeout_sec=effective_review_timeout,
                 model=spec.review_model,
                 effort=spec.review_effort,
@@ -5056,13 +2915,7 @@ class ReviewOrchestrator:
                     wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
                 )
 
-        # Sub-step 2: Fresh isolated zero-ledger DELTA_ATTACK with pinned manifest & coverage gate
-        delta_manifest = self._resolve_pinned_manifest(
-            worktree_path=worktree_path,
-            from_sha=prev_head_sha,
-            to_sha=head_sha,
-            diff_text=delta_diff_text,
-        )
+        # Sub-step 2: Fresh isolated zero-ledger DELTA_ATTACK via pinned-ref inspection
         effective_delta_files = sorted(
             {
                 norm
@@ -5081,15 +2934,43 @@ class ReviewOrchestrator:
             boundary_policy=self._resolve_boundary_policy(),
             test_integrity_mode=test_integrity_mode,
         )
-        delta_plan = plan_priority_diff_shards(
-            delta_diff_text,
-            manifest=delta_manifest,
-            max_shard_bytes=active_policy.shard_diff_threshold_bytes,
-            max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
-            max_shards=active_policy.max_review_shards,
-            shard_large_diffs=active_policy.shard_large_diffs,
+        attack_request = ReviewRequest(
+            run_id=run_id,
+            spec=spec,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=round_num,
+            diff_text=diff_text,
+            changed_files=list(changed_files),
+            delta_diff_manifest=list(delta_manifest),
+            target_branch=spec.target_branch,
+            include_working_tree=False,
+            review_mode=ReviewMode.DELTA_ATTACK,
+            stage=stage,
+            prev_head_sha=prev_head_sha,
+            delta_diff_text=delta_diff_text,
+            delta_changed_files=list(effective_delta_files or delta_changed_files),
+            prior_findings=[],
+            timeout_sec=effective_review_timeout,
+            model=spec.review_model,
+            effort=spec.review_effort,
+            boundary_check=delta_boundary,
+            test_integrity_mode=test_integrity_mode,
         )
-        if delta_plan.inventory_mismatch_reason is not None:
+        try:
+            attack_result = self._run_readonly_review_call(
+                self.runner,
+                attack_request,
+                worktree_path=worktree_path,
+                round_num=round_num,
+                label="Independent delta-attack reviewer",
+                stop_event=stop_event,
+            )
+        except RunnerExecutionError as exc:
+            if immediate is not None and immediate.is_set():
+                raise
+            diag = f"DELTA_ATTACK protocol failure: {exc}"
             preserved = self._assign_stage_round_ids(
                 retained_ledger,
                 run_id=run_id,
@@ -5097,79 +2978,16 @@ class ReviewOrchestrator:
                 stage=stage,
             )
             return ReviewResult(
-                summary=delta_plan.inventory_mismatch_reason,
+                summary=f"Delta attack failed protocol validation: {exc}",
                 findings=preserved,
                 ledger_resolutions=ledger_resolutions,
-                completion_status=ReviewCompletionStatus.INCOMPLETE,
-                incomplete_reason=delta_plan.inventory_mismatch_reason,
-                output_log="\n\n".join(
-                    [*log_parts, f"[DELTA_ATTACK] {delta_plan.inventory_mismatch_reason}"]
-                ),
+                completion_status=ReviewCompletionStatus.FAILED,
+                incomplete_reason=diag,
+                output_log="\n\n".join([*log_parts, f"[DELTA_ATTACK] {diag}"]),
                 duration_ms=total_duration_ms,
                 wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
             )
 
-        before_attack = self.sandbox.snapshot_worktree_state(worktree_path)
-        attack_exc: Exception | None = None
-        attack_result: ReviewResult | None = None
-        coverage_report: DiffCoverageReport | None = None
-        recovery_shards_run = 0
-        try:
-            attack_result, coverage_report, recovery_shards_run = self._execute_planned_review_pass(
-                plan=delta_plan,
-                base_mode=ReviewMode.DELTA_ATTACK,
-                run_id=run_id,
-                spec=spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                stage=stage,
-                prev_head_sha=prev_head_sha,
-                ledger=[],
-                full_diff_text=diff_text,
-                full_changed_files=effective_delta_files,
-                active_policy=active_policy,
-                effective_review_timeout=effective_review_timeout,
-                wall_start=wall_start,
-                stop_event=stop_event,
-                boundary_check=delta_boundary,
-                test_integrity_mode=test_integrity_mode,
-            )
-        except Exception as exc:
-            attack_exc = exc
-
-        after_attack = self.sandbox.snapshot_worktree_state(worktree_path)
-        if after_attack != before_attack:
-            raise ReadOnlyReviewViolationError(
-                f"Independent delta-attack reviewer mutated read-only worktree during round "
-                f"{round_num} (snapshot {before_attack[:12]} -> {after_attack[:12]})."
-            ) from attack_exc
-        if attack_exc is not None:
-            if isinstance(attack_exc, RunnerExecutionError):
-                if immediate is not None and immediate.is_set():
-                    raise attack_exc
-                diag = f"DELTA_ATTACK protocol failure: {attack_exc}"
-                preserved = self._assign_stage_round_ids(
-                    retained_ledger,
-                    run_id=run_id,
-                    round_num=round_num,
-                    stage=stage,
-                )
-                return ReviewResult(
-                    summary=f"Delta attack failed protocol validation: {attack_exc}",
-                    findings=preserved,
-                    ledger_resolutions=ledger_resolutions,
-                    completion_status=ReviewCompletionStatus.FAILED,
-                    incomplete_reason=diag,
-                    output_log="\n\n".join([*log_parts, f"[DELTA_ATTACK] {diag}"]),
-                    duration_ms=total_duration_ms,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
-            raise attack_exc
-
-        assert attack_result is not None
-        assert coverage_report is not None
         total_duration_ms += attack_result.duration_ms
         if attack_result.output_log.strip():
             log_parts.append(f"[DELTA_ATTACK] {attack_result.output_log.strip()}")
@@ -5188,7 +3006,7 @@ class ReviewOrchestrator:
                 round_num=round_num,
                 stage=stage,
             )
-            incomplete_res = ReviewResult(
+            return ReviewResult(
                 summary=f"Delta attack incomplete: {diag}",
                 findings=preserved,
                 ledger_resolutions=ledger_resolutions,
@@ -5196,12 +3014,6 @@ class ReviewOrchestrator:
                 incomplete_reason=diag,
                 output_log="\n\n".join(log_parts),
                 duration_ms=total_duration_ms,
-            )
-            return self._apply_coverage_gate_and_warning(
-                incomplete_res,
-                report=coverage_report,
-                recovery_shards_run=recovery_shards_run,
-                fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
                 wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
             )
 
@@ -5244,6 +3056,8 @@ class ReviewOrchestrator:
                 changed_files=changed_files,
                 prev_head_sha=prev_head_sha,
                 use_delta=True,
+                include_working_tree=False,
+                untracked_files=(),
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
@@ -5271,9 +3085,10 @@ class ReviewOrchestrator:
             incomplete_reason=None,
             output_log="\n\n".join(log_parts),
             duration_ms=total_duration_ms,
+            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
             skeptic_summary=skeptic_summary,
         )
-        annotated = self._annotate_review_summary(
+        return self._annotate_review_summary(
             final_result,
             raw_summary=attack_result.summary,
             raw_passed=attack_result.passed and not retained_ledger,
@@ -5281,13 +3096,6 @@ class ReviewOrchestrator:
             retained_ledger_count=len(id_assigned_retained),
             closed_ledger_count=max(0, len(ledger) - len(id_assigned_retained)),
             audit_notes=audit_notes,
-        )
-        return self._apply_coverage_gate_and_warning(
-            annotated,
-            report=coverage_report,
-            recovery_shards_run=recovery_shards_run,
-            fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
-            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
         )
 
     def _annotate_review_summary(
@@ -5388,183 +3196,73 @@ class ReviewOrchestrator:
         omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None,
         active_policy: ReviewPolicyConfig,
         effective_review_timeout: int | None,
+        include_working_tree: bool | None,
         stop_event: threading.Event | None,
         boundary_check: PathBoundaryCheck | None = None,
         test_integrity_mode: TestIntegrityMode = TestIntegrityMode.AUDIT,
     ) -> ReviewResult:
-        """Execute read-only, 0-Lessons cumulative `FINAL_BLOCKER_AUDIT` bounded by subcalls."""
+        """Execute read-only, 0-Lessons cumulative `FINAL_BLOCKER_AUDIT` via pinned refs."""
+        _ = omitted_tier1_intervals
         wall_start = time.monotonic()
         immediate = resolve_subprocess_stop_event(stop_event)
-        max_inline = active_policy.max_inline_diff_bytes
-
-        get_head = getattr(self.sandbox, "get_head_sha", None)
-        manifest_to = (
-            None if (callable(get_head) and get_head(worktree_path) == head_sha) else head_sha
+        is_dirty_tree, untracked_files = self._resolve_working_tree_scope(
+            worktree_path=worktree_path,
+            head_sha=head_sha,
+            include_working_tree=include_working_tree,
         )
         pinned_manifest = self._resolve_pinned_manifest(
             worktree_path=worktree_path,
             from_sha=base_sha,
-            to_sha=manifest_to,
+            to_sha=None if is_dirty_tree else head_sha,
+        )
+        request = ReviewRequest(
+            run_id=run_id,
+            spec=spec,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=round_num,
             diff_text=diff_text,
+            changed_files=list(changed_files),
+            diff_manifest=list(pinned_manifest),
+            target_branch=spec.target_branch,
+            include_working_tree=is_dirty_tree,
+            untracked_files=list(untracked_files),
+            review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
+            stage=stage,
+            prev_head_sha=None,
+            delta_diff_text="",
+            delta_changed_files=[],
+            prior_findings=[],
+            omitted_tier1_files=list(omitted_tier1_files),
+            timeout_sec=effective_review_timeout,
+            model=spec.review_model,
+            effort=spec.review_effort,
+            boundary_check=boundary_check,
+            test_integrity_mode=test_integrity_mode,
         )
-        plan = plan_final_blocker_audit_subcalls(
-            diff_text,
-            manifest=pinned_manifest,
-            max_inline_diff_bytes=max_inline,
-            max_subcalls=active_policy.final_audit_max_subcalls,
-            omitted_tier1_files=omitted_tier1_files,
-            omitted_tier1_intervals=omitted_tier1_intervals,
-        )
-        if plan.inventory_mismatch_reason is not None:
-            return ReviewResult(
-                summary=plan.inventory_mismatch_reason,
-                findings=[],
-                completion_status=ReviewCompletionStatus.INCOMPLETE,
-                incomplete_reason=plan.inventory_mismatch_reason,
-                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-            )
-
-        use_subcall_meta = len(plan.shards) >= 2
-        if plan.shards:
-            requests = [
-                ReviewRequest(
-                    run_id=run_id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    round_num=round_num,
-                    diff_text=ps.shard.diff_text,
-                    changed_files=list(ps.shard.files) if ps.shard.files else list(changed_files),
-                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
-                    stage=stage,
-                    prev_head_sha=None,
-                    delta_diff_text="",
-                    delta_changed_files=[],
-                    prior_findings=[],
-                    omitted_tier1_files=list(omitted_tier1_files),
-                    shard_index=ps.shard.index if use_subcall_meta else None,
-                    shard_total=ps.shard.total if use_subcall_meta else None,
-                    max_inline_diff_bytes=max_inline,
-                    timeout_sec=effective_review_timeout,
-                    model=spec.review_model,
-                    effort=spec.review_effort,
-                    boundary_check=_scope_boundary_check_for_shard(
-                        boundary_check,
-                        shard_files=(
-                            list(ps.shard.files) if ps.shard.files else list(changed_files)
-                        ),
-                        test_integrity_mode=test_integrity_mode,
-                        is_subset=use_subcall_meta,
-                    ),
-                    test_integrity_mode=test_integrity_mode,
-                )
-                for ps in plan.shards
-            ]
-        else:
-            requests = [
-                ReviewRequest(
-                    run_id=run_id,
-                    spec=spec,
-                    worktree_path=worktree_path,
-                    base_sha=base_sha,
-                    head_sha=head_sha,
-                    round_num=round_num,
-                    diff_text="",
-                    changed_files=list(changed_files),
-                    review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
-                    stage=stage,
-                    prev_head_sha=None,
-                    delta_diff_text="",
-                    delta_changed_files=[],
-                    prior_findings=[],
-                    omitted_tier1_files=list(omitted_tier1_files),
-                    max_inline_diff_bytes=max_inline,
-                    timeout_sec=effective_review_timeout,
-                    model=spec.review_model,
-                    effort=spec.review_effort,
-                    boundary_check=_scope_boundary_check_for_shard(
-                        boundary_check,
-                        shard_files=changed_files,
-                        test_integrity_mode=test_integrity_mode,
-                        is_subset=False,
-                    ),
-                    test_integrity_mode=test_integrity_mode,
-                )
-            ]
-
-        before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        audit_exc: Exception | None = None
-        subcall_results: list[ReviewResult] | None = None
         try:
-            subcall_results = self._run_shard_batch(
-                requests,
-                max_parallel_shards=active_policy.max_parallel_shards,
+            raw_result = self._run_readonly_review_call(
+                self.runner,
+                request,
+                worktree_path=worktree_path,
+                round_num=round_num,
+                label="Independent final blocker auditor",
                 stop_event=stop_event,
             )
-        except Exception as exc:
-            audit_exc = exc
-
-        after_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
-        if after_snapshot != before_snapshot:
-            raise ReadOnlyReviewViolationError(
-                f"Independent final blocker auditor mutated read-only worktree during round "
-                f"{round_num} (snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
-            ) from audit_exc
-        if audit_exc is not None:
-            if isinstance(audit_exc, RunnerExecutionError):
-                if immediate is not None and immediate.is_set():
-                    raise audit_exc
-                diag = f"FINAL_BLOCKER_AUDIT protocol/execution failure: {audit_exc}"
-                return ReviewResult(
-                    summary=f"Final blocker audit failed: {audit_exc}",
-                    findings=[],
-                    completion_status=ReviewCompletionStatus.INCOMPLETE,
-                    incomplete_reason=diag,
-                    output_log=f"[FINAL_BLOCKER_AUDIT] {diag}",
-                    duration_ms=0,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
-            raise audit_exc
-
-        assert subcall_results is not None
-        covered_by_file: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        for ps, res in zip(plan.shards, subcall_results, strict=False):
-            _record_delivered_spans(
-                covered_by_file,
-                planned_shard=ps,
-                max_inline_diff_bytes=max_inline,
-                runner_result=res,
+        except RunnerExecutionError as exc:
+            if immediate is not None and immediate.is_set():
+                raise
+            diag = f"FINAL_BLOCKER_AUDIT protocol/execution failure: {exc}"
+            return ReviewResult(
+                summary=f"Final blocker audit failed: {exc}",
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=diag,
+                output_log=f"[FINAL_BLOCKER_AUDIT] {diag}",
+                duration_ms=0,
+                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
             )
-        report = compute_diff_coverage_report(plan.eligible_files, covered_by_file)
-        wall_ms = int((time.monotonic() - wall_start) * 1000)
-
-        if len(subcall_results) == 1:
-            raw_result = subcall_results[0].model_copy(update={"wall_duration_ms": wall_ms})
-        else:
-            raw_result = merge_and_dedupe_shard_findings(
-                subcall_results,
-                run_id=run_id,
-                round_num=round_num,
-                wall_duration_ms=wall_ms,
-            )
-            incomplete_subs = [
-                res
-                for res in subcall_results
-                if res.completion_status != ReviewCompletionStatus.COMPLETE
-            ]
-            if incomplete_subs:
-                first_bad = incomplete_subs[0]
-                raw_result = raw_result.model_copy(
-                    update={
-                        "completion_status": first_bad.completion_status,
-                        "incomplete_reason": (
-                            first_bad.incomplete_reason
-                            or f"Final blocker audit subcall returned "
-                            f"{first_bad.completion_status.value}."
-                        ),
-                    }
-                )
 
         # Cumulative audit: NO delta-only scope filter!
         if active_policy.require_evidence_trace:
@@ -5605,6 +3303,8 @@ class ReviewOrchestrator:
                 changed_files=changed_files,
                 prev_head_sha=None,
                 use_delta=False,
+                include_working_tree=is_dirty_tree,
+                untracked_files=untracked_files,
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
@@ -5619,22 +3319,16 @@ class ReviewOrchestrator:
                 "findings": final_findings,
                 "verdicts": skeptic_verdicts,
                 "duration_ms": total_duration_ms,
+                "wall_duration_ms": int((time.monotonic() - wall_start) * 1000),
                 "output_log": "\n\n".join(log_parts),
                 "skeptic_summary": skeptic_summary,
             }
         )
-        annotated = self._annotate_review_summary(
+        return self._annotate_review_summary(
             final_result,
             raw_summary=raw_result.summary,
             raw_passed=raw_result.passed,
             use_delta=False,
-        )
-        return self._apply_coverage_gate_and_warning(
-            annotated,
-            report=report,
-            recovery_shards_run=0,
-            fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
-            wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
         )
 
     def execute_review(
@@ -5657,9 +3351,12 @@ class ReviewOrchestrator:
         omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
         boundary_check: PathBoundaryCheck | None = None,
         test_integrity_mode: TestIntegrityMode | None = None,
+        include_working_tree: bool | None = None,
         stop_event: threading.Event | None = None,
         council_plan: CouncilExecutionPlan | None = None,
         council_runner_resolver: Callable[[int, ResolvedCouncilMember], AgentRunner] | None = None,
+        council_member_targets: Sequence[BoundCouncilTarget] | None = None,
+        council_primary_target: BoundCouncilTarget | None = None,
         on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
@@ -5680,6 +3377,38 @@ class ReviewOrchestrator:
             else self._resolve_boundary_policy().test_integrity_mode
         )
 
+        if include_working_tree is False:
+            validate_rev = getattr(self.sandbox, "_validate_pinned_rev", None)
+            if callable(validate_rev):
+                validate_rev(head_sha, label="head_sha")
+            get_head = getattr(self.sandbox, "get_head_sha", None)
+            inspect_wt = getattr(self.sandbox, "inspect_working_tree_changes", None)
+            if callable(get_head) and callable(inspect_wt):
+                checked_out_head = str(get_head(worktree_path) or "").strip()
+                if checked_out_head and checked_out_head != head_sha:
+                    reason = (
+                        f"Committed review aborted: worktree HEAD `{checked_out_head}` does "
+                        f"not match pinned candidate `{head_sha}`."
+                    )
+                    return ReviewResult(
+                        summary=reason,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=reason,
+                    )
+                wt_state = inspect_wt(worktree_path)
+                if isinstance(wt_state, tuple) and len(wt_state) == 2 and bool(wt_state[0]):
+                    reason = (
+                        "Committed review aborted: worktree has uncommitted or untracked "
+                        f"changes on top of pinned candidate `{head_sha}`."
+                    )
+                    return ReviewResult(
+                        summary=reason,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=reason,
+                    )
+
         if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
             return self._execute_final_blocker_audit(
                 run_id=run_id,
@@ -5695,14 +3424,23 @@ class ReviewOrchestrator:
                 omitted_tier1_intervals=omitted_tier1_intervals,
                 active_policy=active_policy,
                 effective_review_timeout=effective_review_timeout,
+                include_working_tree=include_working_tree,
                 stop_event=stop_event,
                 boundary_check=boundary_check,
                 test_integrity_mode=effective_test_integrity_mode,
             )
 
+        use_blocking_council = (
+            stage == "converge"
+            and review_mode in (None, ReviewMode.FULL)
+            and council_plan is not None
+            and council_plan.is_blocking
+        )
+
         ledger = build_issue_ledger(prior_findings or [])
         use_delta = (
-            round_num >= 1
+            not use_blocking_council
+            and round_num >= 1
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and prev_head_sha is not None
         )
@@ -5742,80 +3480,60 @@ class ReviewOrchestrator:
             delta_diff_text, delta_changed_files = self.sandbox.get_diff_between(
                 worktree_path, prev_head_sha, head_sha
             )
-
-        use_blocking_council = (
-            stage == "converge"
-            and council_plan is not None
-            and council_plan.is_active
-            and council_plan.effective_mode == "blocking"
-            and effective_mode == ReviewMode.FULL
-        )
-
-        plan: DiffShardPlan | None = None
-        effective_boundary = boundary_check
-        if not use_blocking_council:
-            target_diff = delta_diff_text if use_delta else diff_text
-            if use_delta:
-                assert prev_head_sha is not None
-                manifest_from = prev_head_sha
-                manifest_to: str | None = head_sha
-            else:
-                manifest_from = base_sha
-                get_head = getattr(self.sandbox, "get_head_sha", None)
-                manifest_to = (
-                    None
-                    if (callable(get_head) and get_head(worktree_path) == head_sha)
-                    else head_sha
-                )
-
-            pinned_manifest = self._resolve_pinned_manifest(
+            is_dirty_tree = False
+            untracked_files: list[str] = []
+            manifest_from = prev_head_sha
+            manifest_to: str | None = head_sha
+        else:
+            is_dirty_tree, untracked_files = self._resolve_working_tree_scope(
                 worktree_path=worktree_path,
-                from_sha=manifest_from,
-                to_sha=manifest_to,
-                diff_text=target_diff,
+                head_sha=head_sha,
+                include_working_tree=include_working_tree,
             )
-            effective_boundary = (
-                _build_delta_boundary_check(
-                    spec=spec,
-                    delta_manifest=pinned_manifest,
-                    delta_changed_files=delta_changed_files,
-                    cumulative_boundary=boundary_check,
-                    boundary_policy=self._resolve_boundary_policy(),
-                    test_integrity_mode=effective_test_integrity_mode,
-                )
-                if use_delta
-                else boundary_check
+            manifest_from = base_sha
+            manifest_to = None if is_dirty_tree else head_sha
+
+        pinned_manifest = self._resolve_pinned_manifest(
+            worktree_path=worktree_path,
+            from_sha=manifest_from,
+            to_sha=manifest_to,
+        )
+        effective_boundary = (
+            _build_delta_boundary_check(
+                spec=spec,
+                delta_manifest=pinned_manifest,
+                delta_changed_files=delta_changed_files,
+                cumulative_boundary=boundary_check,
+                boundary_policy=self._resolve_boundary_policy(),
+                test_integrity_mode=effective_test_integrity_mode,
             )
-            plan = plan_priority_diff_shards(
-                target_diff,
-                manifest=pinned_manifest,
-                max_shard_bytes=active_policy.shard_diff_threshold_bytes,
-                max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
-                max_shards=active_policy.max_review_shards,
-                shard_large_diffs=(
-                    active_policy.shard_large_diffs and effective_mode == ReviewMode.FULL
-                ),
-            )
-            if plan.inventory_mismatch_reason is not None:
-                return ReviewResult(
-                    summary=plan.inventory_mismatch_reason,
-                    findings=[],
-                    completion_status=ReviewCompletionStatus.INCOMPLETE,
-                    incomplete_reason=plan.inventory_mismatch_reason,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
+            if use_delta
+            else boundary_check
+        )
 
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None
         council_result: CouncilExecutionResult | None = None
-        coverage_report: DiffCoverageReport | None = None
-        recovery_shards_run = 0
         try:
             if use_blocking_council:
                 assert council_plan is not None and council_plan.trigger is not None
                 trigger_reason = council_plan.trigger
-                seat_runner_fn = council_runner_resolver or (lambda _idx, _member: self.runner)
+                seat_runner_fn = (
+                    None
+                    if council_member_targets is not None
+                    else (council_runner_resolver or (lambda _idx, _member: self.runner))
+                )
+
+                def _check_worktree_integrity() -> str | None:
+                    current = self.sandbox.snapshot_worktree_state(worktree_path)
+                    if current != before_snapshot:
+                        return (
+                            f"Independent reviewer mutated read-only worktree during round "
+                            f"{round_num} (snapshot {before_snapshot[:12]} -> {current[:12]})."
+                        )
+                    return None
+
                 council_result = execute_council_seats(
                     plan=council_plan,
                     run_id=run_id,
@@ -5825,6 +3543,10 @@ class ReviewOrchestrator:
                     head_sha=head_sha,
                     diff_text=diff_text,
                     changed_files=changed_files,
+                    diff_manifest=pinned_manifest,
+                    target_branch=spec.target_branch,
+                    include_working_tree=is_dirty_tree,
+                    untracked_files=untracked_files,
                     timeout_sec=effective_review_timeout,
                     build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
                         spec,
@@ -5834,35 +3556,43 @@ class ReviewOrchestrator:
                         member_effort=member.effort,
                     ),
                     runner_for_member_fn=seat_runner_fn,
-                    invoke_fn=self._invoke_review,
+                    member_targets=council_member_targets,
+                    primary_target=council_primary_target,
+                    invoke_fn=self._invoke_review_once,
                     stop_event=stop_event,
+                    agent_call_semaphore=self.agent_call_semaphore,
+                    worktree_integrity_check=_check_worktree_integrity,
+                    transient_retry_delays=_REVIEW_RETRY_DELAYS,
                 )
                 raw_result = council_result.merged_result
             else:
-                assert plan is not None
-                raw_result, coverage_report, recovery_shards_run = (
-                    self._execute_planned_review_pass(
-                        plan=plan,
-                        base_mode=effective_mode,
-                        run_id=run_id,
-                        spec=spec,
-                        worktree_path=worktree_path,
-                        base_sha=base_sha,
-                        head_sha=head_sha,
-                        round_num=round_num,
-                        stage=stage,
-                        prev_head_sha=prev_head_sha if use_delta else None,
-                        ledger=ledger if use_delta else [],
-                        full_diff_text=diff_text,
-                        full_changed_files=delta_changed_files if use_delta else changed_files,
-                        active_policy=active_policy,
-                        effective_review_timeout=effective_review_timeout,
-                        wall_start=wall_start,
-                        stop_event=stop_event,
-                        boundary_check=effective_boundary,
-                        test_integrity_mode=effective_test_integrity_mode,
-                    )
+                request = ReviewRequest(
+                    run_id=run_id,
+                    spec=spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text=diff_text,
+                    changed_files=list(changed_files),
+                    diff_manifest=[] if use_delta else list(pinned_manifest),
+                    delta_diff_manifest=list(pinned_manifest) if use_delta else [],
+                    target_branch=spec.target_branch,
+                    include_working_tree=is_dirty_tree,
+                    untracked_files=list(untracked_files),
+                    review_mode=effective_mode,
+                    stage=stage,
+                    prev_head_sha=prev_head_sha if use_delta else None,
+                    delta_diff_text=delta_diff_text if use_delta else "",
+                    delta_changed_files=list(delta_changed_files) if use_delta else [],
+                    prior_findings=list(ledger) if use_delta else [],
+                    timeout_sec=effective_review_timeout,
+                    model=spec.review_model,
+                    effort=spec.review_effort,
+                    boundary_check=effective_boundary,
+                    test_integrity_mode=effective_test_integrity_mode,
                 )
+                raw_result = self._invoke_review(self.runner, request, stop_event=stop_event)
         except Exception as exc:
             review_exc = exc
 
@@ -5908,64 +3638,68 @@ class ReviewOrchestrator:
         if raw_result.output_log.strip():
             log_parts.append(raw_result.output_log.strip())
 
-        (
-            final_findings,
-            skeptic_verdicts,
-            skeptic_ms,
-            skeptic_logs,
-            skeptic_summary,
-        ) = self._run_skeptic_pass(
-            final_findings,
-            run_id=run_id,
-            spec=spec,
-            worktree_path=worktree_path,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            round_num=round_num,
-            stage=stage,
-            diff_text=diff_text,
-            changed_files=changed_files,
-            prev_head_sha=prev_head_sha,
-            use_delta=use_delta,
-            effective_review_timeout=effective_review_timeout,
-            active_policy=active_policy,
-            stop_event=stop_event,
-            delta_diff_text=delta_diff_text,
-        )
-        total_duration_ms += skeptic_ms
-        log_parts.extend(skeptic_logs)
+        skeptic_summary: SkepticExecutionSummary | None = None
+        if raw_result.completion_status == ReviewCompletionStatus.COMPLETE:
+            (
+                final_findings,
+                skeptic_verdicts,
+                skeptic_ms,
+                skeptic_logs,
+                skeptic_summary,
+            ) = self._run_skeptic_pass(
+                final_findings,
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                stage=stage,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                prev_head_sha=prev_head_sha,
+                use_delta=use_delta,
+                include_working_tree=is_dirty_tree,
+                untracked_files=untracked_files,
+                effective_review_timeout=effective_review_timeout,
+                active_policy=active_policy,
+                stop_event=stop_event,
+                council_result=council_result,
+                delta_diff_text=delta_diff_text,
+            )
+            total_duration_ms += skeptic_ms
+            log_parts.extend(skeptic_logs)
+        else:
+            skeptic_verdicts = []
 
+        wall_ms = int((time.monotonic() - wall_start) * 1000)
         final_result = raw_result.model_copy(
             update={
                 "findings": final_findings,
                 "verdicts": skeptic_verdicts,
                 "duration_ms": total_duration_ms,
+                "wall_duration_ms": wall_ms,
                 "output_log": "\n\n".join(log_parts),
                 "skeptic_summary": skeptic_summary,
             }
         )
-        annotated = self._annotate_review_summary(
+        final_out = self._annotate_review_summary(
             final_result,
             raw_summary=raw_result.summary,
             raw_passed=raw_result.passed,
             use_delta=use_delta,
         )
-        wall_ms = int((time.monotonic() - wall_start) * 1000)
-        if coverage_report is not None:
-            final_out = self._apply_coverage_gate_and_warning(
-                annotated,
-                report=coverage_report,
-                recovery_shards_run=recovery_shards_run,
-                fail_closed_on_tier1_truncation=active_policy.fail_closed_on_tier1_truncation,
-                wall_duration_ms=wall_ms,
-            )
-        else:
-            final_out = annotated.model_copy(update={"wall_duration_ms": wall_ms})
 
         if use_blocking_council and council_result is not None and on_council_completed is not None:
+            final_complete = final_out.completion_status == ReviewCompletionStatus.COMPLETE
             final_verdict = compute_engine_council_verdict(
-                complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                complete=final_complete,
                 findings=final_out.findings,
+            )
+            final_error_summary = (
+                ""
+                if final_complete
+                else redact_text(final_out.incomplete_reason or final_out.summary)
             )
             on_council_completed(
                 CouncilExecutionResult(
@@ -5974,9 +3708,9 @@ class ReviewOrchestrator:
                     findings=list(final_out.findings),
                     merged_result=final_out,
                     verdict=final_verdict,
-                    complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                    complete=final_complete,
                     duration_ms=final_out.duration_ms,
-                    error_summary="",
+                    error_summary=final_error_summary,
                 )
             )
 

@@ -1974,6 +1974,23 @@ class GitWorktreeSandbox:
             merge_base_sha = self.resolve_base_sha(worktree_path, target_branch)
             return worktree_path, merge_base_sha
 
+    def resolve_commit_oid(self, worktree_path: Path, rev: str) -> str:
+        """Resolve and pin any Git revision/ref to a full 40-hex commit OID."""
+        cleaned = self._validate_pinned_rev(rev, label="base_sha")
+        proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", f"{cleaned}^{{commit}}"],
+            cwd=worktree_path,
+            check=False,
+        )
+        oid = proc.stdout.strip()
+        if (
+            proc.returncode != 0
+            or len(oid) != 40
+            or any(c not in "0123456789abcdefABCDEF" for c in oid)
+        ):
+            raise WorkspaceError(f"Unable to resolve revision {rev!r} to a commit OID.")
+        return oid
+
     def resolve_base_sha(self, worktree_path: Path, target_branch: str) -> str:
         """Compute merge-base against `origin/<target_branch>` or `<target_branch>`."""
         target_sha: str | None = None
@@ -4146,127 +4163,6 @@ class GitWorktreeSandbox:
         return diff_text, sorted(changed_files_set)
 
     @staticmethod
-    def _unescape_git_quoted(inner: str) -> str:
-        escapes = {
-            "a": 0x07,
-            "b": 0x08,
-            "f": 0x0C,
-            "n": 0x0A,
-            "r": 0x0D,
-            "t": 0x09,
-            "v": 0x0B,
-            "\\": ord("\\"),
-            '"': ord('"'),
-        }
-        raw = bytearray()
-        i = 0
-        n = len(inner)
-        while i < n:
-            ch = inner[i]
-            if ch == "\\" and i + 1 < n:
-                nxt = inner[i + 1]
-                if (
-                    i + 3 < n
-                    and "0" <= nxt <= "3"
-                    and "0" <= inner[i + 2] <= "7"
-                    and "0" <= inner[i + 3] <= "7"
-                ):
-                    raw.append(int(inner[i + 1 : i + 4], 8))
-                    i += 4
-                    continue
-                if nxt in escapes:
-                    raw.append(escapes[nxt])
-                    i += 2
-                    continue
-                raw.extend(nxt.encode("utf-8"))
-                i += 2
-                continue
-            raw.extend(ch.encode("utf-8"))
-            i += 1
-        return raw.decode("utf-8", errors="replace")
-
-    @classmethod
-    def _parse_no_renames_header_path(cls, line: str) -> str | None:
-        rest = line[len("diff --git ") :].rstrip("\r\n")
-        if not rest:
-            return None
-        if rest.startswith('"'):
-            i = 1
-            n = len(rest)
-            while i < n:
-                if rest[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if rest[i] == '"':
-                    decoded = cls._unescape_git_quoted(rest[1:i])
-                    return decoded[2:] if decoded.startswith("a/") else decoded
-                i += 1
-            return None
-        if rest.startswith("a/"):
-            search_from = 2
-            last_pos = -1
-            while True:
-                pos = rest.find(" b/", search_from)
-                if pos == -1:
-                    break
-                left = rest[2:pos]
-                right = rest[pos + 3 :]
-                if left == right:
-                    return left
-                last_pos = pos
-                search_from = pos + 1
-            if last_pos != -1:
-                return rest[2:last_pos]
-        return None
-
-    @classmethod
-    def _measure_no_renames_chunk_bytes(
-        cls,
-        diff_text: str,
-        *,
-        expected_change_kinds: Mapping[str, str] | None = None,
-    ) -> dict[str, int]:
-        """Measure canonical UTF-8 byte sizes per path across `--no-renames` diff chunks."""
-        if not diff_text:
-            return {}
-        chunks: list[list[str]] = []
-        current: list[str] = []
-        for line in _split_lf_lines(diff_text):
-            if line.startswith("diff --git "):
-                if current:
-                    chunks.append(current)
-                current = [line]
-            elif current:
-                current.append(line)
-        if current:
-            chunks.append(current)
-
-        totals: dict[str, int] = {}
-        counts: dict[str, int] = {}
-        for chunk_lines in chunks:
-            raw_path = cls._parse_no_renames_header_path(chunk_lines[0])
-            if not raw_path:
-                raise WorkspaceError(
-                    f"Unable to parse path from diff header: {chunk_lines[0].strip()!r}"
-                )
-            norm = _display_path(_normalize_repo_rel_path(raw_path))
-            if not norm or norm == ".":
-                raise WorkspaceError(f"Invalid normalized diff path from header: {raw_path!r}")
-            new_count = counts.get(norm, 0) + 1
-            counts[norm] = new_count
-            if expected_change_kinds is not None:
-                expected_kind = expected_change_kinds.get(norm)
-                max_chunks = 2 if expected_kind == "T" else 1
-                if new_count > max_chunks:
-                    raise WorkspaceError(
-                        "Unexpected duplicate diff chunk for path "
-                        f"{norm!r} (change_kind={expected_kind!r}, count={new_count}, "
-                        f"max_allowed={max_chunks})"
-                    )
-            totals[norm] = totals.get(norm, 0) + len("".join(chunk_lines).encode("utf-8"))
-        return totals
-
-    @staticmethod
     def _validate_pinned_rev(rev: str, *, label: str) -> str:
         cleaned = rev.strip()
         if (
@@ -4672,6 +4568,25 @@ class GitWorktreeSandbox:
                 )
             return landed_sha
 
+    def inspect_working_tree_changes(self, worktree_path: Path) -> tuple[bool, list[str]]:
+        """Return `(is_dirty, untracked_files)` for `worktree_path` with hooks disabled."""
+        status_out = self._run_git(
+            ["status", "--porcelain", "--untracked-files=all", "-z"],
+            cwd=worktree_path,
+        ).stdout
+        raw_untracked = self._split_nul_paths(
+            self._run_git(
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                cwd=worktree_path,
+            ).stdout
+        )
+        untracked_set = {
+            cleaned
+            for item in raw_untracked
+            if (cleaned := item.removeprefix("./")) and cleaned != "."
+        }
+        return bool(status_out), sorted(untracked_set)
+
     def get_diff_manifest(
         self,
         worktree_path: Path,
@@ -4681,7 +4596,7 @@ class GitWorktreeSandbox:
         """Return pinned hook-disabled `--no-renames -z` diff manifest entries.
 
         Supports both pinned SHA-to-SHA (`to_sha` set) and working-tree (`to_sha=None`) diffs,
-        reconciling `--raw`, `--numstat`, and unified diff inventories fail-closed.
+        reconciling native `--raw -z` and `--numstat -z` inventories fail-closed.
         """
         cleaned_from = self._validate_pinned_rev(from_sha, label="from_sha for diff manifest")
         rev_args = [cleaned_from]
@@ -4705,7 +4620,7 @@ class GitWorktreeSandbox:
             cwd=worktree_path,
         )
         numstat_records = [rec for rec in numstat_proc.stdout.split("\x00") if rec]
-        binary_by_path: dict[str, bool] = {}
+        numstat_by_path: dict[str, tuple[bool, int | None, int | None]] = {}
         for record in numstat_records:
             parts = record.split("\t", 2)
             if len(parts) != 3:
@@ -4714,49 +4629,29 @@ class GitWorktreeSandbox:
             norm_path = _display_path(_normalize_repo_rel_path(raw_path))
             if not norm_path or norm_path == ".":
                 raise WorkspaceError(f"Invalid path in git diff --numstat manifest: {raw_path!r}")
-            if norm_path in binary_by_path:
+            if norm_path in numstat_by_path:
                 raise WorkspaceError(
                     f"Duplicate canonical path in git diff --numstat manifest: {norm_path!r}"
                 )
-            binary_by_path[norm_path] = added_str == "-" and deleted_str == "-"
+            is_binary = added_str == "-" and deleted_str == "-"
+            added_lines: int | None = None
+            deleted_lines: int | None = None
+            if not is_binary:
+                try:
+                    added_lines = int(added_str)
+                    deleted_lines = int(deleted_str)
+                except ValueError as exc:
+                    raise WorkspaceError(
+                        f"Malformed git diff --numstat counts for {norm_path!r}: {record!r}"
+                    ) from exc
+            numstat_by_path[norm_path] = (is_binary, added_lines, deleted_lines)
 
-        if set(raw_entries) != set(binary_by_path):
-            missing_num = sorted(set(raw_entries) - set(binary_by_path))
-            extra_num = sorted(set(binary_by_path) - set(raw_entries))
+        if set(raw_entries) != set(numstat_by_path):
+            missing_num = sorted(set(raw_entries) - set(numstat_by_path))
+            extra_num = sorted(set(numstat_by_path) - set(raw_entries))
             raise WorkspaceError(
                 "Unexplained diff manifest inventory mismatch between --raw and --numstat: "
                 f"missing={missing_num}, extra={extra_num}"
-            )
-
-        if not raw_entries:
-            return []
-
-        diff_proc = self._run_git(
-            [
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--submodule=short",
-                *rev_args,
-                "--",
-            ],
-            cwd=worktree_path,
-            preserve_newlines=True,
-        )
-        chunk_bytes = self._measure_no_renames_chunk_bytes(
-            diff_proc.stdout,
-            expected_change_kinds={path: meta[0] for path, meta in raw_entries.items()},
-        )
-        if set(chunk_bytes) != set(raw_entries):
-            missing_diff = sorted(set(raw_entries) - set(chunk_bytes))
-            extra_diff = sorted(set(chunk_bytes) - set(raw_entries))
-            raise WorkspaceError(
-                "Unexplained diff manifest inventory mismatch between --raw and unified diff: "
-                f"missing={missing_diff}, extra={extra_diff}"
             )
 
         return [
@@ -4765,8 +4660,10 @@ class GitWorktreeSandbox:
                 change_kind=raw_entries[path][0],
                 old_mode=raw_entries[path][1],
                 new_mode=raw_entries[path][2],
-                byte_size=chunk_bytes[path],
-                is_binary=binary_by_path[path],
+                byte_size=0,
+                is_binary=numstat_by_path[path][0],
+                added_lines=numstat_by_path[path][1],
+                deleted_lines=numstat_by_path[path][2],
             )
             for path in sorted(raw_entries)
         ]
@@ -4831,7 +4728,9 @@ class GitWorktreeSandbox:
             if target.is_symlink():
                 hasher.update(os.readlink(target).encode("utf-8", errors="surrogateescape"))
             elif target.is_file():
-                hasher.update(target.read_bytes())
+                with target.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        hasher.update(chunk)
             hasher.update(b"\0")
         return hasher.hexdigest()
 

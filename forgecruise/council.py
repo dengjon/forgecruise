@@ -6,7 +6,6 @@ import hashlib
 import inspect
 import json
 import re
-import shutil
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -17,7 +16,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from forgecruise.config import ProjectConfig, RunnerKind
+from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.models import (
+    DiffManifestEntry,
     FindingDisposition,
     ReasoningEffort,
     ReviewCompletionStatus,
@@ -30,16 +31,32 @@ from forgecruise.models import (
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import redact_text
-from forgecruise.runners._protocol import RunnerExecutionError
+from forgecruise.runners._protocol import (
+    ModelUnavailableError,
+    RunnerTimeoutError,
+    RunnerUnavailableError,
+    TransientRunnerError,
+    is_executable_missing_or_unexecutable,
+)
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner
 from forgecruise.runners.mock import MockRunner
 from forgecruise.specs import FilesystemSpecStore, SpecValidationError
-from forgecruise.workspace import resolve_subprocess_stop_event
+from forgecruise.workspace import combine_stop_events, resolve_subprocess_stop_event
 
 MIN_COUNCIL_SEATS = 1
 MAX_COUNCIL_SEATS = 5
 DEFAULT_COUNCIL_SEATS = 3
+
+HEADLESS_PEER_KINDS: frozenset[str] = frozenset(
+    {RunnerKind.ANTIGRAVITY.value, RunnerKind.CODEX.value}
+)
+UnavailableSeatPolicy = Literal["peer_runner", "fail_closed"]
+
+DEFAULT_MODEL_RETRY_DELAYS: tuple[float, ...] = (5.0,)
+DEFAULT_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (5.0, 10.0)
+MAX_ATTEMPTS_PER_BOUND_TARGET: int = 3
+_SEMAPHORE_POLL_SEC: float = 0.05
 
 _MAX_PR_BODY_IN_PROMPT_CHARS = 16_000
 
@@ -141,6 +158,17 @@ class ResolvedCouncilMember:
 
 
 @dataclass(frozen=True)
+class BoundCouncilTarget:
+    """Immutable binding of a Council member preset, runner instance, and executable."""
+
+    source: Literal["configured", "primary", "auto_peer", "cli"]
+    member_index: int | None
+    member: ResolvedCouncilMember
+    runner: Any
+    executable: str | None = None
+
+
+@dataclass(frozen=True)
 class CouncilExecutionPlan:
     """Frozen per-run multi-seat Council execution plan and deterministic fingerprint."""
 
@@ -149,6 +177,8 @@ class CouncilExecutionPlan:
     seats: int
     max_parallel_seats: int
     members: tuple[ResolvedCouncilMember, ...]
+    unavailable_seat_policy: UnavailableSeatPolicy = "peer_runner"
+    auto_detect_peer_runner: bool = True
 
     @property
     def is_active(self) -> bool:
@@ -158,6 +188,10 @@ class CouncilExecutionPlan:
             and self.seats >= MIN_COUNCIL_SEATS
             and bool(self.members)
         )
+
+    @property
+    def is_blocking(self) -> bool:
+        return self.is_active and self.effective_mode == "blocking"
 
     def seat_assignments(self) -> tuple[tuple[SeatCharter, ResolvedCouncilMember], ...]:
         """Return ordered `(SeatCharter, ResolvedCouncilMember)` assignments."""
@@ -178,6 +212,7 @@ class CouncilExecutionPlan:
                 "trigger": self.trigger.value if self.trigger is not None else None,
                 "effective_mode": self.effective_mode,
                 "seats": self.seats,
+                "unavailable_seat_policy": self.unavailable_seat_policy,
                 "assignments": [
                     {
                         "seat_index": idx + 1,
@@ -189,6 +224,8 @@ class CouncilExecutionPlan:
                     for idx, (charter, member) in enumerate(self.seat_assignments())
                 ],
             }
+            if self.is_blocking:
+                payload["unified_council_loop"] = True
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -207,6 +244,52 @@ class CouncilSeatResult:
     duration_ms: int = 0
     review_result: ReviewResult | None = None
     error: str | None = None
+    executed_runner_name: str | None = None
+    executed_model: str | None = None
+    executed_effort: ReasoningEffort | None = None
+    reassigned_from: str | None = None
+    reassign_reason_code: str | None = None
+    reassign_reason: str | None = None
+
+
+def seat_effective_runner_name(seat: CouncilSeatResult) -> str | None:
+    """Return executed runner name when invoked, or requested runner for legacy ok results."""
+    if seat.executed_runner_name is not None:
+        return seat.executed_runner_name
+    if seat.status == "ok" and seat.review_result is not None:
+        return seat.runner_name
+    return None
+
+
+def seat_effective_model_effort(
+    seat: CouncilSeatResult,
+) -> tuple[str | None, ReasoningEffort | None]:
+    """Return `(model, effort)` for display without leaking failed preset onto `None` peer."""
+    if seat.reassigned_from is not None or seat.executed_runner_name is not None:
+        return seat.executed_model, seat.executed_effort
+    return seat.requested_model, seat.requested_effort
+
+
+def compute_council_provenance(
+    plan: CouncilExecutionPlan,
+    seat_results: Sequence[CouncilSeatResult],
+) -> tuple[int, bool]:
+    """Return `(reassigned_seats_count, degraded_homogeneity)` from plan & seat outcomes."""
+    reassigned_count = sum(1 for seat in seat_results if seat.reassigned_from is not None)
+    assigned_kinds = (
+        {member.runner_kind for _charter, member in plan.seat_assignments()}
+        if plan.is_active
+        else {seat.runner_name for seat in seat_results}
+    )
+    succeeded_kinds = {
+        eff_runner
+        for seat in seat_results
+        if seat.status == "ok"
+        and seat.review_result is not None
+        and (eff_runner := seat_effective_runner_name(seat)) is not None
+    }
+    degraded_homogeneity = len(assigned_kinds) > 1 and len(succeeded_kinds) < len(assigned_kinds)
+    return reassigned_count, degraded_homogeneity
 
 
 @dataclass(frozen=True)
@@ -227,6 +310,59 @@ class CouncilExecutionResult:
         return tuple(
             seat for seat in self.seat_results if seat.status != "ok" or seat.review_result is None
         )
+
+    @property
+    def reassigned_seats(self) -> tuple[CouncilSeatResult, ...]:
+        return tuple(seat for seat in self.seat_results if seat.reassigned_from is not None)
+
+    @property
+    def degraded_homogeneity(self) -> bool:
+        _count, degraded = compute_council_provenance(self.plan, self.seat_results)
+        return degraded
+
+    @property
+    def executed_reviewer_identities(self) -> tuple[tuple[str, str | None], ...]:
+        seen: list[tuple[str, str | None]] = []
+        for seat in self.seat_results:
+            if seat.status != "ok" or seat.review_result is None:
+                continue
+            eff_runner = seat_effective_runner_name(seat)
+            if eff_runner is None:
+                continue
+            eff_model, _eff_effort = seat_effective_model_effort(seat)
+            pair = (eff_runner, eff_model)
+            if pair not in seen:
+                seen.append(pair)
+        return tuple(seen)
+
+    def contributors_for_findings(
+        self, findings: Sequence[ReviewFinding]
+    ) -> tuple[tuple[str, str | None], ...]:
+        """Return executed `(runner_kind, executed_model)` identities contributing to `findings`."""
+        from forgecruise.review import _findings_are_duplicates
+
+        contributors: list[tuple[str, str | None]] = []
+        for finding in findings:
+            matched_any = False
+            for seat in self.seat_results:
+                if seat.status != "ok" or seat.review_result is None:
+                    continue
+                eff_runner = seat_effective_runner_name(seat)
+                if eff_runner is None:
+                    continue
+                if any(
+                    _findings_are_duplicates(finding, raw) for raw in seat.review_result.findings
+                ):
+                    eff_model, _ = seat_effective_model_effort(seat)
+                    pair = (eff_runner, eff_model)
+                    if pair not in contributors:
+                        contributors.append(pair)
+                    matched_any = True
+            if not matched_any:
+                for pair in self.executed_reviewer_identities:
+                    if pair not in contributors:
+                        contributors.append(pair)
+        return tuple(contributors)
 
 
 class CouncilIncompleteError(RuntimeError):
@@ -362,6 +498,31 @@ def resolve_spec_council_trigger(
     return None
 
 
+def _probe_peer_readonly_ready(
+    peer_kind: str,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    probe_fn: Callable[..., RunnerCapabilities] | None = None,
+) -> tuple[bool, str | None]:
+    """Check whether headless peer `peer_kind` is ready for read-only Council review."""
+    if peer_kind == RunnerKind.CODEX.value:
+        bin_name = "codex"
+    elif peer_kind == RunnerKind.ANTIGRAVITY.value:
+        bin_name = "agy"
+    else:
+        return False, None
+
+    if which_fn is not None and probe_fn is None:
+        found = which_fn(bin_name)
+        return (found is not None, found)
+
+    prober = probe_fn or probe_runner_capabilities
+    caps = prober(peer_kind)
+    if caps.supports_readonly_review and caps.review_flags:
+        return True, caps.binary
+    return False, caps.binary
+
+
 def resolve_council_execution_plan(
     *,
     config: ProjectConfig,
@@ -372,6 +533,7 @@ def resolve_council_execution_plan(
     primary_effort: ReasoningEffort | None = None,
     skip_review: bool = False,
     which_fn: Callable[[str], str | None] | None = None,
+    probe_fn: Callable[..., RunnerCapabilities] | None = None,
 ) -> CouncilExecutionPlan:
     """Resolve the frozen `CouncilExecutionPlan` for an engine execution stage."""
     from forgecruise.ade.orca import OrcaAgentRunner
@@ -436,20 +598,20 @@ def resolve_council_execution_plan(
             and policy.seats >= 2
             and isinstance(primary_runner, (CodexRunner, AntigravityRunner))
         ):
-            lookup = which_fn or shutil.which
-            if isinstance(primary_runner, CodexRunner) and lookup("agy"):
+            peer_kind = (
+                RunnerKind.ANTIGRAVITY.value
+                if isinstance(primary_runner, CodexRunner)
+                else RunnerKind.CODEX.value
+            )
+            peer_ready, _peer_bin = _probe_peer_readonly_ready(
+                peer_kind,
+                which_fn=which_fn,
+                probe_fn=probe_fn,
+            )
+            if peer_ready:
                 resolved_members.append(
                     ResolvedCouncilMember(
-                        runner_kind=RunnerKind.ANTIGRAVITY.value,
-                        model=None,
-                        effort=None,
-                        source="auto_peer",
-                    )
-                )
-            elif isinstance(primary_runner, AntigravityRunner) and lookup("codex"):
-                resolved_members.append(
-                    ResolvedCouncilMember(
-                        runner_kind=RunnerKind.CODEX.value,
+                        runner_kind=peer_kind,
                         model=None,
                         effort=None,
                         source="auto_peer",
@@ -462,6 +624,8 @@ def resolve_council_execution_plan(
         seats=policy.seats,
         max_parallel_seats=policy.max_parallel_seats,
         members=tuple(resolved_members),
+        unavailable_seat_policy=policy.unavailable_seat_policy,
+        auto_detect_peer_runner=policy.auto_detect_peer_runner,
     )
 
 
@@ -835,21 +999,327 @@ def build_pr_seat_spec(
     )
 
 
+def _extract_runner_executable(runner: Any) -> str | None:
+    """Extract the configured CLI executable path from a runner instance when available."""
+    if isinstance(runner, CodexRunner):
+        return runner.codex_bin
+    if isinstance(runner, AntigravityRunner):
+        return runner.agy_bin
+    for attr in ("codex_bin", "agy_bin", "binary"):
+        val = getattr(runner, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _bind_runner_without_ctor_leakage(runner: Any, member: ResolvedCouncilMember) -> Any:
+    """Return a runner bound to `member.(model, effort)` with zero constructor-default leakage."""
+    if isinstance(runner, CodexRunner):
+        model_leaks = member.model is None and runner.model is not None
+        effort_leaks = member.effort is None and runner.effort is not None
+        if model_leaks or effort_leaks:
+            cloned = CodexRunner(
+                codex_bin=runner.codex_bin,
+                model=member.model,
+                effort=member.effort,
+                timeout_sec=runner.timeout_sec,
+                coding_timeout_sec=runner.coding_timeout_sec,
+                review_timeout_sec=runner.review_timeout_sec,
+                runner_fn=runner._runner_fn,
+                stop_event=runner._stop_event,
+                supports_output_schema=runner._supports_output_schema_cached,
+                allow_shell_inspection=runner.allow_shell_inspection,
+                capabilities=runner._capabilities,
+            )
+            cloned.codex_bin = runner.codex_bin
+            return cloned
+    elif isinstance(runner, AntigravityRunner):
+        model_leaks = member.model is None and runner.model is not None
+        effort_leaks = member.effort is None and runner.effort is not None
+        if model_leaks or effort_leaks:
+            cloned_agy = AntigravityRunner(
+                agy_bin=runner.agy_bin,
+                model=member.model,
+                effort=member.effort,
+                timeout_sec=runner.timeout_sec,
+                coding_timeout_sec=runner.coding_timeout_sec,
+                review_timeout_sec=runner.review_timeout_sec,
+                runner_fn=runner._runner_fn,
+                stop_event=runner._stop_event,
+                allow_shell_inspection=runner.allow_shell_inspection,
+                capabilities=runner._capabilities,
+            )
+            cloned_agy.agy_bin = runner.agy_bin
+            return cloned_agy
+    return runner
+
+
+def _normalize_bound_target(target: BoundCouncilTarget) -> BoundCouncilTarget:
+    runner = (
+        _bind_runner_without_ctor_leakage(target.runner, target.member)
+        if target.runner is not None
+        else None
+    )
+    executable = target.executable or (
+        _extract_runner_executable(runner) if runner is not None else None
+    )
+    return BoundCouncilTarget(
+        source=target.source,
+        member_index=target.member_index,
+        member=target.member,
+        runner=runner,
+        executable=executable,
+    )
+
+
+def _explicit_runner_kind_label(runner: Any) -> str | None:
+    raw = getattr(runner, "runner_kind", None)
+    if isinstance(raw, RunnerKind):
+        return raw.value
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
+
+
+def _validate_bound_target(
+    target: BoundCouncilTarget,
+    *,
+    for_failover: bool = False,
+    allow_unlabeled_test_double: bool = False,
+) -> None:
+    """Validate a `BoundCouncilTarget` against Orca/Mock/unknown-runner and kind mismatches."""
+    from forgecruise.ade.orca import OrcaAgentRunner
+
+    runner = target.runner
+    expected_kind = target.member.runner_kind.strip().lower()
+    if expected_kind == RunnerKind.ORCA.value:
+        raise ValueError("Orca cannot participate in Council review")
+    if runner is None:
+        return
+    if isinstance(runner, OrcaAgentRunner):
+        raise ValueError("Orca cannot participate in Council review")
+
+    explicit_kind = _explicit_runner_kind_label(runner)
+    if explicit_kind == RunnerKind.ORCA.value:
+        raise ValueError("Orca cannot participate in Council review")
+
+    if isinstance(runner, MockRunner):
+        if for_failover:
+            raise RunnerUnavailableError(
+                "MockRunner cannot fill an unavailable Council seat",
+                reason_code="runner_unavailable",
+            )
+        if expected_kind != RunnerKind.MOCK.value:
+            raise ValueError(
+                f"Council target expects runner kind {expected_kind!r} but received MockRunner"
+            )
+        return
+
+    if isinstance(runner, CodexRunner):
+        if expected_kind != RunnerKind.CODEX.value:
+            raise ValueError(
+                f"Council target expects runner kind {expected_kind!r} but received CodexRunner"
+            )
+        return
+
+    if isinstance(runner, AntigravityRunner):
+        if expected_kind != RunnerKind.ANTIGRAVITY.value:
+            raise ValueError(
+                f"Council target expects runner kind {expected_kind!r} "
+                "but received AntigravityRunner"
+            )
+        return
+
+    if explicit_kind is not None:
+        if for_failover and explicit_kind not in HEADLESS_PEER_KINDS:
+            raise RunnerUnavailableError(
+                f"Runner kind {explicit_kind!r} is not an eligible headless Council peer",
+                reason_code="runner_unavailable",
+            )
+        if explicit_kind != expected_kind:
+            raise ValueError(
+                f"Council target expects runner kind {expected_kind!r} "
+                f"but received runner of kind {explicit_kind!r}"
+            )
+        return
+
+    if for_failover:
+        if expected_kind not in HEADLESS_PEER_KINDS:
+            raise RunnerUnavailableError(
+                f"Runner kind {expected_kind!r} is not an eligible headless Council peer",
+                reason_code="runner_unavailable",
+            )
+        mod = getattr(type(runner), "__module__", "") or ""
+        if mod.startswith("forgecruise."):
+            raise RunnerUnavailableError(
+                f"Unsupported production runner {type(runner).__name__!r} for Council failover",
+                reason_code="runner_unavailable",
+            )
+        raw_name = getattr(runner, "runner_name", None)
+        if isinstance(raw_name, str) and raw_name.strip():
+            norm_name = raw_name.strip().lower()
+            if norm_name not in HEADLESS_PEER_KINDS or norm_name != expected_kind:
+                raise ValueError(
+                    f"Council failover target expects {expected_kind!r} "
+                    f"but received runner_name={norm_name!r}"
+                )
+            return
+        if not allow_unlabeled_test_double:
+            raise RunnerUnavailableError(
+                f"Unidentified runner {type(runner).__name__!r} cannot fill an unavailable seat",
+                reason_code="runner_unavailable",
+            )
+
+
 def _check_real_runner_binary(
     runner: Any,
     *,
     which_fn: Callable[[str], str | None] | None = None,
 ) -> None:
     """Verify binary availability for real CLI runners without `_runner_fn`."""
-    lookup = which_fn or shutil.which
     if isinstance(runner, CodexRunner) and runner._runner_fn is None:
         binary = runner.codex_bin
-        if not Path(binary).is_file() and lookup(binary) is None:
-            raise RunnerExecutionError(f"Configured Council runner binary {binary!r} not found")
+        if which_fn is not None:
+            missing = not Path(binary).is_file() and which_fn(binary) is None
+        else:
+            missing = is_executable_missing_or_unexecutable(binary)
+        if missing:
+            raise RunnerUnavailableError(
+                f"Configured Council runner binary {binary!r} not found",
+                reason_code="binary_missing",
+            )
     elif isinstance(runner, AntigravityRunner) and runner._runner_fn is None:
         binary = runner.agy_bin
-        if not Path(binary).is_file() and lookup(binary) is None:
-            raise RunnerExecutionError(f"Configured Council runner binary {binary!r} not found")
+        if which_fn is not None:
+            missing = not Path(binary).is_file() and which_fn(binary) is None
+        else:
+            missing = is_executable_missing_or_unexecutable(binary)
+        if missing:
+            raise RunnerUnavailableError(
+                f"Configured Council runner binary {binary!r} not found",
+                reason_code="binary_missing",
+            )
+
+
+def _preflight_peer_target_ready(
+    target: BoundCouncilTarget,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    probe_fn: Callable[..., RunnerCapabilities] | None = None,
+) -> tuple[bool, str, str]:
+    """Check whether a candidate peer target is preflight-ready before binding it."""
+    if target.runner is None:
+        return (
+            False,
+            "binary_missing",
+            f"Council peer runner binary for {target.member.runner_kind!r} not found",
+        )
+    try:
+        _check_real_runner_binary(target.runner, which_fn=which_fn)
+    except RunnerUnavailableError as exc:
+        return False, exc.reason_code, redact_text(str(exc))
+
+    runner = target.runner
+    if (
+        isinstance(runner, (CodexRunner, AntigravityRunner))
+        and runner._runner_fn is None
+        and (which_fn is None or probe_fn is not None)
+    ):
+        caps = (
+            probe_fn(target.member.runner_kind, binary=target.executable)
+            if probe_fn is not None
+            else runner.probe_capabilities()
+        )
+        if not caps.supports_readonly_review or not caps.review_flags:
+            reason_code = "binary_missing" if caps.binary is None else "runner_unavailable"
+            detail = caps.error or f"{target.member.runner_kind} read-only review unavailable"
+            return False, reason_code, redact_text(detail)
+    return True, "", ""
+
+
+@dataclass(frozen=True)
+class _UnavailableEntry:
+    reason_code: str
+    detail: str
+
+
+class _RoundUnavailabilityRegistry:
+    """Thread-safe per-round unavailability registry with scoped key granularity.
+
+    Never held during I/O, semaphore acquisition, or backoff delays.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str], _UnavailableEntry] = {}
+
+    @staticmethod
+    def _normalized_model(model: str | None) -> str:
+        return (model or "").strip().lower()
+
+    @staticmethod
+    def _exec_key(target: BoundCouncilTarget) -> str:
+        return (target.executable or target.member.runner_kind).strip()
+
+    @staticmethod
+    def _account_scope(target: BoundCouncilTarget) -> str:
+        return target.member.runner_kind.strip().lower()
+
+    def _keys_for_lookup(self, target: BoundCouncilTarget) -> tuple[tuple[str, str, str], ...]:
+        kind = target.member.runner_kind.strip().lower()
+        norm_model = self._normalized_model(target.member.model)
+        exec_key = self._exec_key(target)
+        scope = self._account_scope(target)
+        return (
+            ("binary", kind, exec_key),
+            ("account", kind, scope),
+            ("model", kind, norm_model),
+            ("transient", kind, norm_model),
+        )
+
+    def _key_for_publish(
+        self, target: BoundCouncilTarget, *, reason_code: str
+    ) -> tuple[str, str, str]:
+        kind = target.member.runner_kind.strip().lower()
+        if reason_code in {"binary_missing", "runner_unavailable"}:
+            return ("binary", kind, self._exec_key(target))
+        if reason_code in {"auth_failed", "quota_exceeded"}:
+            return ("account", kind, self._account_scope(target))
+        if reason_code == "transient_exhausted":
+            return ("transient", kind, self._normalized_model(target.member.model))
+        return ("model", kind, self._normalized_model(target.member.model))
+
+    def lookup(self, target: BoundCouncilTarget) -> _UnavailableEntry | None:
+        keys = self._keys_for_lookup(target)
+        with self._lock:
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    return entry
+        return None
+
+    def publish(self, target: BoundCouncilTarget, *, reason_code: str, detail: str) -> None:
+        key = self._key_for_publish(target, reason_code=reason_code)
+        entry = _UnavailableEntry(reason_code=reason_code, detail=redact_text(detail))
+        with self._lock:
+            self._entries.setdefault(key, entry)
+
+
+def _acquire_council_semaphore(
+    semaphore: threading.Semaphore,
+    stop_event: threading.Event,
+    *,
+    poll_interval: float = _SEMAPHORE_POLL_SEC,
+) -> None:
+    """Acquire `semaphore` with bounded polling so stop/abort events cancel cleanly."""
+    while True:
+        if stop_event.is_set():
+            raise RuntimeError("Council review cancelled")
+        if semaphore.acquire(timeout=poll_interval):
+            if stop_event.is_set():
+                semaphore.release()
+                raise RuntimeError("Council review cancelled")
+            return
 
 
 def _default_invoke_review(
@@ -861,16 +1331,29 @@ def _default_invoke_review(
     sub_stop = resolve_subprocess_stop_event(stop_event)
     if sub_stop is not None and sub_stop.is_set():
         raise RuntimeError("Council review cancelled")
+    accepts_stop = False
     if sub_stop is not None:
         try:
             sig = inspect.signature(runner.run_review)
-            if "stop_event" in sig.parameters or any(
+            accepts_stop = "stop_event" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return cast(ReviewResult, runner.run_review(request, stop_event=sub_stop))
+            )
         except (TypeError, ValueError):
-            pass
+            accepts_stop = False
+    if accepts_stop and sub_stop is not None:
+        return cast(ReviewResult, runner.run_review(request, stop_event=sub_stop))
     return cast(ReviewResult, runner.run_review(request))
+
+
+@dataclass(frozen=True)
+class _TargetAttemptOutcome:
+    ok: bool
+    invoked: bool
+    review_result: ReviewResult | None = None
+    failover_eligible: bool = False
+    reason_code: str | None = None
+    error_detail: str = ""
+    reported_duration_ms: int = 0
 
 
 def compute_engine_council_verdict(
@@ -890,6 +1373,15 @@ def compute_engine_council_verdict(
     return CouncilVerdict.READY_TO_MERGE
 
 
+def _peer_kind_for(runner_kind: str) -> str | None:
+    cleaned = runner_kind.strip().lower()
+    if cleaned == RunnerKind.CODEX.value:
+        return RunnerKind.ANTIGRAVITY.value
+    if cleaned == RunnerKind.ANTIGRAVITY.value:
+        return RunnerKind.CODEX.value
+    return None
+
+
 def execute_council_seats(
     *,
     plan: CouncilExecutionPlan,
@@ -902,15 +1394,28 @@ def execute_council_seats(
     changed_files: Sequence[str],
     timeout_sec: int | None,
     build_seat_spec_fn: Callable[[SeatCharter, ResolvedCouncilMember], SpecContract],
-    runner_for_member_fn: Callable[[int, ResolvedCouncilMember], Any],
+    runner_for_member_fn: Callable[[int, ResolvedCouncilMember], Any] | None = None,
+    member_targets: Sequence[BoundCouncilTarget] | None = None,
+    primary_target: BoundCouncilTarget | None = None,
+    auto_peer_factory: Callable[[str], BoundCouncilTarget | None] | None = None,
+    seat_target_factory: Callable[[int, BoundCouncilTarget], BoundCouncilTarget] | None = None,
     invoke_fn: Callable[..., ReviewResult] | None = None,
     stop_event: threading.Event | None = None,
     seat_run_id_fn: Callable[[int, SeatCharter], str] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
+    probe_fn: Callable[..., RunnerCapabilities] | None = None,
+    agent_call_semaphore: threading.Semaphore | None = None,
+    worktree_integrity_check: Callable[[], str | None] | None = None,
+    model_retry_delays: Sequence[float] | None = None,
+    transient_retry_delays: Sequence[float] | None = None,
+    allow_unlabeled_test_double_peer: bool = False,
+    diff_manifest: Sequence[DiffManifestEntry] = (),
+    target_branch: str | None = None,
+    include_working_tree: bool = False,
+    untracked_files: Sequence[str] = (),
 ) -> CouncilExecutionResult:
-    """Execute blind Council seats concurrently, strictly validating completeness."""
-    from forgecruise.ade.orca import OrcaAgentRunner
-    from forgecruise.review import merge_and_dedupe_shard_findings
+    """Execute blind Council seats with single-owner retry, peer failover & integrity guard."""
+    from forgecruise.review import ReadOnlyReviewViolationError, merge_and_dedupe_shard_findings
 
     immediate_stop = resolve_subprocess_stop_event(stop_event)
     if immediate_stop is not None and immediate_stop.is_set():
@@ -920,77 +1425,481 @@ def execute_council_seats(
     if not assignments:
         raise CouncilIncompleteError("Council execution plan has no active seat assignments")
 
+    bound_members: list[BoundCouncilTarget] = []
+    if member_targets is not None:
+        if len(member_targets) != len(plan.members):
+            raise ValueError(
+                f"Expected {len(plan.members)} member_targets matching plan.members, "
+                f"got {len(member_targets)}"
+            )
+        for target in member_targets:
+            normalized = _normalize_bound_target(target)
+            _validate_bound_target(normalized, for_failover=False)
+            bound_members.append(normalized)
+    else:
+        if runner_for_member_fn is None:
+            raise ValueError("Either member_targets or runner_for_member_fn must be provided")
+        for member_idx, member in enumerate(plan.members):
+            runner = runner_for_member_fn(member_idx, member)
+            normalized = _normalize_bound_target(
+                BoundCouncilTarget(
+                    source=member.source,
+                    member_index=member_idx,
+                    member=member,
+                    runner=runner,
+                    executable=_extract_runner_executable(runner),
+                )
+            )
+            _validate_bound_target(normalized, for_failover=False)
+            bound_members.append(normalized)
+
+    normalized_primary_target: BoundCouncilTarget | None = None
+    if primary_target is not None:
+        normalized_primary_target = _normalize_bound_target(primary_target)
+        _validate_bound_target(normalized_primary_target, for_failover=False)
+
     invoker = invoke_fn or _default_invoke_review
+    eff_model_delays = tuple(
+        DEFAULT_MODEL_RETRY_DELAYS if model_retry_delays is None else model_retry_delays
+    )
+    eff_transient_delays = tuple(
+        DEFAULT_TRANSIENT_RETRY_DELAYS if transient_retry_delays is None else transient_retry_delays
+    )
     max_workers = max(1, min(len(assignments), plan.max_parallel_seats))
+
+    registry = _RoundUnavailabilityRegistry()
+    abort_event = threading.Event()
+    combined = combine_stop_events(immediate_stop, abort_event)
+    effective_stop: threading.Event = combined if combined is not None else abort_event
+
+    violation_lock = threading.Lock()
+    first_violation: list[ReadOnlyReviewViolationError] = []
+
+    auto_peer_lock = threading.Lock()
+    auto_peer_cache: dict[str, BoundCouncilTarget | None] = {}
+
+    def _record_violation(err: ReadOnlyReviewViolationError) -> None:
+        with violation_lock:
+            if not first_violation:
+                first_violation.append(err)
+        abort_event.set()
+
+    def _get_violation() -> ReadOnlyReviewViolationError | None:
+        with violation_lock:
+            return first_violation[0] if first_violation else None
+
+    def _check_integrity_or_raise() -> None:
+        existing = _get_violation()
+        if existing is not None:
+            raise existing
+        if worktree_integrity_check is None:
+            return
+        try:
+            detail = worktree_integrity_check()
+        except ReadOnlyReviewViolationError as exc:
+            _record_violation(exc)
+            raise
+        if detail:
+            err = ReadOnlyReviewViolationError(detail)
+            _record_violation(err)
+            raise err
+
+    def _raise_if_aborted_or_cancelled() -> None:
+        existing = _get_violation()
+        if existing is not None:
+            raise existing
+        if abort_event.is_set():
+            raise RuntimeError("Council review aborted")
+        if immediate_stop is not None and immediate_stop.is_set():
+            raise RuntimeError("Council review cancelled")
+
+    def _build_default_auto_peer(peer_kind: str) -> BoundCouncilTarget | None:
+        ready, peer_bin = _probe_peer_readonly_ready(
+            peer_kind,
+            which_fn=which_fn,
+            probe_fn=probe_fn,
+        )
+        if not ready:
+            return None
+        if peer_kind == RunnerKind.CODEX.value:
+            peer_runner: Any = CodexRunner(
+                codex_bin=peer_bin or "codex",
+                model=None,
+                effort=None,
+                review_timeout_sec=timeout_sec,
+            )
+            if peer_bin:
+                peer_runner.codex_bin = peer_bin
+        elif peer_kind == RunnerKind.ANTIGRAVITY.value:
+            peer_runner = AntigravityRunner(
+                agy_bin=peer_bin or "agy",
+                model=None,
+                effort=None,
+                review_timeout_sec=timeout_sec,
+            )
+            if peer_bin:
+                peer_runner.agy_bin = peer_bin
+        else:
+            return None
+        return _normalize_bound_target(
+            BoundCouncilTarget(
+                source="auto_peer",
+                member_index=None,
+                member=ResolvedCouncilMember(
+                    runner_kind=peer_kind,
+                    model=None,
+                    effort=None,
+                    source="auto_peer",
+                ),
+                runner=peer_runner,
+                executable=peer_bin or _extract_runner_executable(peer_runner),
+            )
+        )
+
+    def _select_single_peer_target(failed_kind: str) -> BoundCouncilTarget | None:
+        """Select at most one eligible peer target of distinct headless kind B != A."""
+        peer_kind = _peer_kind_for(failed_kind)
+        if peer_kind is None:
+            return None
+
+        def _is_candidate_eligible(cand: BoundCouncilTarget) -> bool:
+            try:
+                _validate_bound_target(
+                    cand,
+                    for_failover=True,
+                    allow_unlabeled_test_double=allow_unlabeled_test_double_peer,
+                )
+            except (RunnerUnavailableError, ValueError):
+                return False
+            if registry.lookup(cand) is not None:
+                return False
+            ready, reason_code, detail = _preflight_peer_target_ready(
+                cand,
+                which_fn=which_fn,
+                probe_fn=probe_fn,
+            )
+            if not ready:
+                registry.publish(cand, reason_code=reason_code, detail=detail)
+                return False
+            return True
+
+        # Tier 1: Configured/CLI members in plan.members (declaration order).
+        # If ANY configured/CLI entry exists for kind B, NEVER fall through to primary or auto B.
+        configured_b = [
+            target
+            for target in bound_members
+            if target.source in {"configured", "cli"}
+            and target.member.runner_kind.strip().lower() == peer_kind
+        ]
+        if configured_b:
+            for cand in configured_b:
+                if _is_candidate_eligible(cand):
+                    return cand
+            return None
+
+        # Tier 2: Effective stage primary review runner (in-plan or out-of-plan) if kind B.
+        primary_candidates = [
+            target
+            for target in bound_members
+            if target.source == "primary" and target.member.runner_kind.strip().lower() == peer_kind
+        ]
+        if (
+            not primary_candidates
+            and normalized_primary_target is not None
+            and normalized_primary_target.member.runner_kind.strip().lower() == peer_kind
+        ):
+            primary_candidates = [normalized_primary_target]
+
+        if primary_candidates:
+            for cand in primary_candidates:
+                if _is_candidate_eligible(cand):
+                    return cand
+            return None
+
+        # Existing in-plan auto_peer entry for kind B (when already discovered during planning).
+        in_plan_auto_b = [
+            target
+            for target in bound_members
+            if target.source == "auto_peer"
+            and target.member.runner_kind.strip().lower() == peer_kind
+        ]
+        if in_plan_auto_b:
+            for cand in in_plan_auto_b:
+                if _is_candidate_eligible(cand):
+                    return cand
+            return None
+
+        # Tier 3: Implicit discovery ONLY when kind B is unconfigured AND auto_detect_peer_runner.
+        if not plan.auto_detect_peer_runner:
+            return None
+
+        with auto_peer_lock:
+            cached_hit = peer_kind in auto_peer_cache
+            cached_peer = auto_peer_cache.get(peer_kind)
+        if not cached_hit:
+            built_peer = (
+                auto_peer_factory(peer_kind)
+                if auto_peer_factory is not None
+                else _build_default_auto_peer(peer_kind)
+            )
+            normalized_peer = (
+                _normalize_bound_target(built_peer) if built_peer is not None else None
+            )
+            with auto_peer_lock:
+                auto_peer_cache.setdefault(peer_kind, normalized_peer)
+                cached_peer = auto_peer_cache[peer_kind]
+
+        if cached_peer is not None and _is_candidate_eligible(cached_peer):
+            return cached_peer
+        return None
+
+    def _execute_bound_target(
+        target: BoundCouncilTarget,
+        *,
+        seat_index: int,
+        charter: SeatCharter,
+        is_peer: bool,
+    ) -> _TargetAttemptOutcome:
+        _raise_if_aborted_or_cancelled()
+        _validate_bound_target(
+            target,
+            for_failover=is_peer,
+            allow_unlabeled_test_double=allow_unlabeled_test_double_peer,
+        )
+
+        if target.runner is None:
+            detail = f"Configured Council runner binary for {target.member.runner_kind!r} not found"
+            registry.publish(target, reason_code="binary_missing", detail=detail)
+            return _TargetAttemptOutcome(
+                ok=False,
+                invoked=False,
+                failover_eligible=True,
+                reason_code="binary_missing",
+                error_detail=redact_text(detail),
+            )
+
+        total_attempts = 0
+        model_retries_used = 0
+        transient_retries_used = 0
+        any_invoked = False
+        reported_duration_ms = 0
+
+        seat_run_id = (
+            seat_run_id_fn(seat_index, charter)
+            if seat_run_id_fn is not None
+            else f"{run_id}-seat-{seat_index}-{charter.seat_id}"
+        )
+
+        while True:
+            _raise_if_aborted_or_cancelled()
+            cached_pre = registry.lookup(target)
+            if cached_pre is not None:
+                return _TargetAttemptOutcome(
+                    ok=False,
+                    invoked=any_invoked,
+                    failover_eligible=True,
+                    reason_code=cached_pre.reason_code,
+                    error_detail=cached_pre.detail,
+                    reported_duration_ms=reported_duration_ms,
+                )
+
+            if agent_call_semaphore is not None:
+                _acquire_council_semaphore(agent_call_semaphore, effective_stop)
+
+            retry_delay: float | None = None
+            try:
+                _raise_if_aborted_or_cancelled()
+                # Permit-ordered sharing: ALWAYS recheck unavailability AFTER semaphore admission.
+                cached_post = registry.lookup(target)
+                if cached_post is not None:
+                    return _TargetAttemptOutcome(
+                        ok=False,
+                        invoked=any_invoked,
+                        failover_eligible=True,
+                        reason_code=cached_post.reason_code,
+                        error_detail=cached_post.detail,
+                        reported_duration_ms=reported_duration_ms,
+                    )
+
+                try:
+                    _check_real_runner_binary(target.runner, which_fn=which_fn)
+                except RunnerUnavailableError as exc:
+                    safe_detail = redact_text(str(exc)) or type(exc).__name__
+                    registry.publish(target, reason_code=exc.reason_code, detail=safe_detail)
+                    return _TargetAttemptOutcome(
+                        ok=False,
+                        invoked=any_invoked,
+                        failover_eligible=True,
+                        reason_code=exc.reason_code,
+                        error_detail=safe_detail,
+                        reported_duration_ms=reported_duration_ms,
+                    )
+
+                seat_spec = build_seat_spec_fn(charter, target.member)
+                request = ReviewRequest(
+                    run_id=seat_run_id,
+                    spec=seat_spec,
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    round_num=round_num,
+                    diff_text=diff_text,
+                    changed_files=list(changed_files),
+                    diff_manifest=list(diff_manifest),
+                    target_branch=target_branch or seat_spec.target_branch,
+                    include_working_tree=include_working_tree,
+                    untracked_files=list(untracked_files),
+                    review_mode=ReviewMode.FULL,
+                    timeout_sec=timeout_sec,
+                    model=target.member.model,
+                    effort=target.member.effort,
+                )
+
+                total_attempts += 1
+                any_invoked = True
+                try:
+                    result = invoker(target.runner, request, stop_event=effective_stop)
+                except ReadOnlyReviewViolationError as exc:
+                    _record_violation(exc)
+                    raise
+                except Exception as exc:
+                    # Per-attempt integrity check BEFORE retry, failover, or cancellation.
+                    _check_integrity_or_raise()
+                    _raise_if_aborted_or_cancelled()
+
+                    safe_detail = redact_text(str(exc)) or type(exc).__name__
+                    if isinstance(exc, RunnerTimeoutError):
+                        return _TargetAttemptOutcome(
+                            ok=False,
+                            invoked=True,
+                            failover_eligible=False,
+                            error_detail=safe_detail,
+                            reported_duration_ms=reported_duration_ms,
+                        )
+                    if isinstance(exc, RunnerUnavailableError):
+                        registry.publish(target, reason_code=exc.reason_code, detail=safe_detail)
+                        return _TargetAttemptOutcome(
+                            ok=False,
+                            invoked=True,
+                            failover_eligible=True,
+                            reason_code=exc.reason_code,
+                            error_detail=safe_detail,
+                            reported_duration_ms=reported_duration_ms,
+                        )
+                    if isinstance(exc, ModelUnavailableError):
+                        if (
+                            model_retries_used < len(eff_model_delays)
+                            and total_attempts < MAX_ATTEMPTS_PER_BOUND_TARGET
+                        ):
+                            retry_delay = eff_model_delays[model_retries_used]
+                            model_retries_used += 1
+                        else:
+                            registry.publish(
+                                target, reason_code=exc.reason_code, detail=safe_detail
+                            )
+                            return _TargetAttemptOutcome(
+                                ok=False,
+                                invoked=True,
+                                failover_eligible=True,
+                                reason_code=exc.reason_code,
+                                error_detail=safe_detail,
+                                reported_duration_ms=reported_duration_ms,
+                            )
+                    elif isinstance(exc, TransientRunnerError):
+                        if (
+                            transient_retries_used < len(eff_transient_delays)
+                            and total_attempts < MAX_ATTEMPTS_PER_BOUND_TARGET
+                        ):
+                            retry_delay = eff_transient_delays[transient_retries_used]
+                            transient_retries_used += 1
+                        else:
+                            registry.publish(
+                                target,
+                                reason_code="transient_exhausted",
+                                detail=safe_detail,
+                            )
+                            return _TargetAttemptOutcome(
+                                ok=False,
+                                invoked=True,
+                                failover_eligible=True,
+                                reason_code="transient_exhausted",
+                                error_detail=safe_detail,
+                                reported_duration_ms=reported_duration_ms,
+                            )
+                    else:
+                        return _TargetAttemptOutcome(
+                            ok=False,
+                            invoked=True,
+                            failover_eligible=False,
+                            error_detail=safe_detail,
+                            reported_duration_ms=reported_duration_ms,
+                        )
+                else:
+                    if result is None:
+                        _check_integrity_or_raise()
+                        return _TargetAttemptOutcome(
+                            ok=False,
+                            invoked=True,
+                            failover_eligible=False,
+                            error_detail="Reviewer returned None ReviewResult",
+                            reported_duration_ms=reported_duration_ms,
+                        )
+                    reported_duration_ms += max(0, int(result.duration_ms or 0))
+                    if result.completion_status != ReviewCompletionStatus.COMPLETE:
+                        _check_integrity_or_raise()
+                        reason = (
+                            (result.incomplete_reason or "").strip()
+                            or result.summary.strip()
+                            or (
+                                "Reviewer returned non-complete status "
+                                f"({result.completion_status.value})"
+                            )
+                        )
+                        return _TargetAttemptOutcome(
+                            ok=False,
+                            invoked=True,
+                            failover_eligible=False,
+                            error_detail=redact_text(reason),
+                            reported_duration_ms=reported_duration_ms,
+                        )
+                    return _TargetAttemptOutcome(
+                        ok=True,
+                        invoked=True,
+                        review_result=result,
+                        reported_duration_ms=reported_duration_ms,
+                    )
+            finally:
+                if agent_call_semaphore is not None:
+                    agent_call_semaphore.release()
+
+            # Backoff strictly outside semaphore and registry lock.
+            if retry_delay is not None:
+                _raise_if_aborted_or_cancelled()
+                if retry_delay > 0 and effective_stop.wait(retry_delay):
+                    _raise_if_aborted_or_cancelled()
+                _raise_if_aborted_or_cancelled()
 
     def _run_one(
         idx: int, charter: SeatCharter, member: ResolvedCouncilMember
     ) -> CouncilSeatResult:
         seat_index = idx + 1
-        if immediate_stop is not None and immediate_stop.is_set():
-            raise RuntimeError("Council review cancelled")
-        start = time.monotonic()
-        try:
-            runner = runner_for_member_fn(idx, member)
-            if isinstance(runner, OrcaAgentRunner):
-                raise ValueError("Orca cannot participate in Council review")
-            if member.source == "configured":
-                _check_real_runner_binary(runner, which_fn=which_fn)
-            seat_spec = build_seat_spec_fn(charter, member)
-            seat_run_id = (
-                seat_run_id_fn(seat_index, charter)
-                if seat_run_id_fn is not None
-                else f"{run_id}-seat-{seat_index}-{charter.seat_id}"
-            )
-            request = ReviewRequest(
-                run_id=seat_run_id,
-                spec=seat_spec,
-                worktree_path=worktree_path,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                round_num=round_num,
-                diff_text=diff_text,
-                changed_files=list(changed_files),
-                review_mode=ReviewMode.FULL,
-                timeout_sec=timeout_sec,
-                model=member.model,
-                effort=member.effort,
-            )
-            result = invoker(runner, request, stop_event=stop_event)
-            elapsed_ms = (
-                result.duration_ms
-                if result is not None and result.duration_ms
-                else int((time.monotonic() - start) * 1000)
-            )
-            if result is None:
-                return CouncilSeatResult(
-                    seat_index=seat_index,
-                    charter=charter,
-                    runner_name=member.runner_kind,
-                    requested_model=member.model,
-                    requested_effort=member.effort,
-                    status="error",
-                    duration_ms=elapsed_ms,
-                    review_result=None,
-                    error="Reviewer returned None ReviewResult",
-                )
-            if result.completion_status != ReviewCompletionStatus.COMPLETE:
-                reason = (
-                    (result.incomplete_reason or "").strip()
-                    or result.summary.strip()
-                    or f"Reviewer returned non-complete status ({result.completion_status.value})"
-                )
-                return CouncilSeatResult(
-                    seat_index=seat_index,
-                    charter=charter,
-                    runner_name=member.runner_kind,
-                    requested_model=member.model,
-                    requested_effort=member.effort,
-                    status="error",
-                    duration_ms=elapsed_ms,
-                    review_result=None,
-                    error=redact_text(reason),
-                )
+        _raise_if_aborted_or_cancelled()
+        seat_start = time.monotonic()
+        base_seat_target = bound_members[idx % len(bound_members)]
+        primary_seat_target = (
+            _normalize_bound_target(seat_target_factory(idx, base_seat_target))
+            if seat_target_factory is not None
+            else base_seat_target
+        )
+        primary_outcome = _execute_bound_target(
+            primary_seat_target,
+            seat_index=seat_index,
+            charter=charter,
+            is_peer=False,
+        )
+        if primary_outcome.ok and primary_outcome.review_result is not None:
+            wall_ms = int((time.monotonic() - seat_start) * 1000)
+            elapsed_ms = max(wall_ms, primary_outcome.reported_duration_ms)
             return CouncilSeatResult(
                 seat_index=seat_index,
                 charter=charter,
@@ -999,61 +1908,137 @@ def execute_council_seats(
                 requested_effort=member.effort,
                 status="ok",
                 duration_ms=elapsed_ms,
-                review_result=result,
+                review_result=primary_outcome.review_result,
+                executed_runner_name=member.runner_kind,
+                executed_model=member.model,
+                executed_effort=member.effort,
             )
-        except Exception as exc:
-            if immediate_stop is not None and immediate_stop.is_set():
-                raise
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            return CouncilSeatResult(
-                seat_index=seat_index,
-                charter=charter,
-                runner_name=member.runner_kind,
-                requested_model=member.model,
-                requested_effort=member.effort,
-                status="error",
-                duration_ms=elapsed_ms,
-                review_result=None,
-                error=redact_text(str(exc)) or type(exc).__name__,
-            )
+
+        # Single-hop peer failover when policy == "peer_runner" and failure is eligible.
+        if (
+            plan.unavailable_seat_policy == "peer_runner"
+            and primary_outcome.failover_eligible
+            and primary_outcome.reason_code is not None
+        ):
+            _check_integrity_or_raise()
+            _raise_if_aborted_or_cancelled()
+            peer_target = _select_single_peer_target(member.runner_kind)
+            if peer_target is not None:
+                peer_outcome = _execute_bound_target(
+                    peer_target,
+                    seat_index=seat_index,
+                    charter=charter,
+                    is_peer=True,
+                )
+                wall_ms = int((time.monotonic() - seat_start) * 1000)
+                total_reported = (
+                    primary_outcome.reported_duration_ms + peer_outcome.reported_duration_ms
+                )
+                elapsed_ms = max(wall_ms, total_reported)
+                if peer_outcome.ok and peer_outcome.review_result is not None:
+                    return CouncilSeatResult(
+                        seat_index=seat_index,
+                        charter=charter,
+                        runner_name=member.runner_kind,
+                        requested_model=member.model,
+                        requested_effort=member.effort,
+                        status="ok",
+                        duration_ms=elapsed_ms,
+                        review_result=peer_outcome.review_result,
+                        executed_runner_name=peer_target.member.runner_kind,
+                        executed_model=peer_target.member.model,
+                        executed_effort=peer_target.member.effort,
+                        reassigned_from=member.runner_kind,
+                        reassign_reason_code=primary_outcome.reason_code,
+                        reassign_reason=redact_text(primary_outcome.error_detail),
+                    )
+                combined_err = redact_text(
+                    f"{member.runner_kind} unavailable ({primary_outcome.reason_code}): "
+                    f"{primary_outcome.error_detail}; "
+                    f"peer {peer_target.member.runner_kind} failed: {peer_outcome.error_detail}"
+                )
+                return CouncilSeatResult(
+                    seat_index=seat_index,
+                    charter=charter,
+                    runner_name=member.runner_kind,
+                    requested_model=member.model,
+                    requested_effort=member.effort,
+                    status="error",
+                    duration_ms=elapsed_ms,
+                    review_result=None,
+                    error=combined_err,
+                    executed_runner_name=(
+                        peer_target.member.runner_kind if peer_outcome.invoked else None
+                    ),
+                    executed_model=peer_target.member.model if peer_outcome.invoked else None,
+                    executed_effort=peer_target.member.effort if peer_outcome.invoked else None,
+                    reassigned_from=member.runner_kind,
+                    reassign_reason_code=primary_outcome.reason_code,
+                    reassign_reason=redact_text(primary_outcome.error_detail),
+                )
+
+        wall_ms = int((time.monotonic() - seat_start) * 1000)
+        elapsed_ms = max(wall_ms, primary_outcome.reported_duration_ms)
+        return CouncilSeatResult(
+            seat_index=seat_index,
+            charter=charter,
+            runner_name=member.runner_kind,
+            requested_model=member.model,
+            requested_effort=member.effort,
+            status="error",
+            duration_ms=elapsed_ms,
+            review_result=None,
+            error=redact_text(primary_outcome.error_detail),
+            executed_runner_name=member.runner_kind if primary_outcome.invoked else None,
+            executed_model=member.model if primary_outcome.invoked else None,
+            executed_effort=member.effort if primary_outcome.invoked else None,
+        )
 
     seat_results: list[CouncilSeatResult] = []
     cancelled = False
+    fatal_exc: Exception | None = None
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures: list[Future[CouncilSeatResult]] = [
             pool.submit(_run_one, idx, charter, member)
             for idx, (charter, member) in enumerate(assignments)
         ]
-        if immediate_stop is None:
-            for fut in futures:
-                seat_results.append(fut.result())
-        else:
-            pending: set[Future[CouncilSeatResult]] = set(futures)
-            while pending:
-                if immediate_stop.is_set():
+        pending: set[Future[CouncilSeatResult]] = set(futures)
+        while pending:
+            if abort_event.is_set() or (immediate_stop is not None and immediate_stop.is_set()):
+                if immediate_stop is not None and immediate_stop.is_set():
                     cancelled = True
-                    for fut in pending:
-                        fut.cancel()
+                for fut in pending:
+                    fut.cancel()
+                break
+            done, pending = wait(pending, timeout=0.05)
+            for fut in done:
+                try:
+                    seat_results.append(fut.result())
+                except ReadOnlyReviewViolationError as exc:
+                    _record_violation(exc)
+                    for rem in pending:
+                        rem.cancel()
                     break
-                done, pending = wait(pending, timeout=0.05)
-                for fut in done:
-                    if immediate_stop.is_set():
+                except Exception as exc:
+                    if _get_violation() is not None or abort_event.is_set():
+                        continue
+                    if immediate_stop is not None and immediate_stop.is_set():
                         cancelled = True
                         break
-                    try:
-                        seat_results.append(fut.result())
-                    except Exception:
-                        if immediate_stop.is_set():
-                            cancelled = True
-                            break
-                        raise
-                if cancelled:
-                    for fut in pending:
-                        fut.cancel()
-                    break
+                    if fatal_exc is None:
+                        fatal_exc = exc
+            if abort_event.is_set() or cancelled:
+                for rem in pending:
+                    rem.cancel()
+                break
+
+    # Outer baseline integrity recheck after all workers have joined (takes strict precedence).
+    _check_integrity_or_raise()
 
     if cancelled or (immediate_stop is not None and immediate_stop.is_set()):
         raise RuntimeError("Council review cancelled")
+    if fatal_exc is not None:
+        raise fatal_exc
 
     seat_results.sort(key=lambda item: item.seat_index)
     expected_indices = list(range(1, plan.seats + 1))
@@ -1078,6 +2063,13 @@ def execute_council_seats(
         round_num=round_num,
     )
     total_duration_ms = sum(item.duration_ms for item in seat_results)
+    reassigned_count, degraded_homogeneity = compute_council_provenance(plan, seat_results)
+    reassigned_suffix = ""
+    if reassigned_count > 0:
+        reassigned_suffix = f", {reassigned_count} reassigned"
+        if degraded_homogeneity:
+            reassigned_suffix += ", degraded homogeneity"
+
     if complete:
         trigger_tag = plan.trigger.value if plan.trigger else "unknown"
         blocking_n = sum(
@@ -1087,17 +2079,18 @@ def execute_council_seats(
         )
         if blocking_n > 0:
             council_summary = (
-                f"Council review ({plan.seats} seat(s), {trigger_tag}) "
+                f"Council review ({plan.seats} seat(s), {trigger_tag}{reassigned_suffix}) "
                 f"reported {blocking_n} blocking finding(s) ({len(merged.findings)} total)."
             )
         elif merged.findings:
             council_summary = (
-                f"Council review ({plan.seats} seat(s), {trigger_tag}) "
+                f"Council review ({plan.seats} seat(s), {trigger_tag}{reassigned_suffix}) "
                 f"passed ({len(merged.findings)} non-blocking note(s))."
             )
         else:
             council_summary = (
-                f"Council review ({plan.seats} seat(s), {trigger_tag}) passed with 0 findings."
+                f"Council review ({plan.seats} seat(s), {trigger_tag}{reassigned_suffix}) "
+                "passed with 0 findings."
             )
         merged = merged.model_copy(
             update={"summary": council_summary, "duration_ms": total_duration_ms}
@@ -1153,6 +2146,43 @@ def format_member_model_effort(model: str | None, effort: ReasoningEffort | None
     return f"{model_str} / {effort_str}"
 
 
+def format_seat_runner_cell(seat: CouncilSeatResult) -> str:
+    """Format seat runner Markdown cell distinguishing peer fill, peer failure, and uninvoked."""
+    if seat.reassigned_from is not None:
+        exec_name = seat.executed_runner_name or seat.runner_name
+        if seat.status == "ok":
+            return (
+                f"`{_escape_md_cell(exec_name)}` "
+                f"(filled from `{_escape_md_cell(seat.reassigned_from)}`)"
+            )
+        return (
+            f"`{_escape_md_cell(exec_name)}` "
+            f"(peer attempt from `{_escape_md_cell(seat.reassigned_from)}`)"
+        )
+    if seat.executed_runner_name is None and seat.status != "ok":
+        return f"`{_escape_md_cell(seat.runner_name)}` (uninvoked)"
+    eff_name = seat.executed_runner_name or seat.runner_name
+    return f"`{_escape_md_cell(eff_name)}`"
+
+
+def format_seat_note_cell(seat: CouncilSeatResult) -> str:
+    """Format redacted, single-line seat notes including safe reassignment provenance."""
+    if seat.status != "ok":
+        raw = seat.error or ""
+    elif seat.reassigned_from is not None:
+        code_tag = f"[{seat.reassign_reason_code}] " if seat.reassign_reason_code else ""
+        reason_part = f"{code_tag}{seat.reassign_reason or ''}".strip()
+        summary_part = seat.review_result.summary.strip() if seat.review_result is not None else ""
+        raw = (
+            f"{reason_part} — {summary_part}"
+            if (reason_part and summary_part)
+            else (reason_part or summary_part)
+        )
+    else:
+        raw = seat.review_result.summary if seat.review_result is not None else ""
+    return _escape_md_cell(redact_text(raw))
+
+
 def format_engine_council_comment(
     result: CouncilExecutionResult,
     *,
@@ -1172,6 +2202,9 @@ def format_engine_council_comment(
     mode_label = result.plan.effective_mode
     succeeded_n = sum(
         1 for seat in result.seat_results if seat.status == "ok" and seat.review_result is not None
+    )
+    reassigned_n, degraded_homogeneity = compute_council_provenance(
+        result.plan, result.seat_results
     )
     active_blocking = [
         item
@@ -1200,24 +2233,36 @@ def format_engine_council_comment(
         f"- **Verdict:** `{eff_verdict.value}`",
         f"- **Reviewed Commit:** `{head_sha}`",
         f"- **Seats:** {succeeded_n}/{result.plan.seats} succeeded",
-        (
-            f"- **Findings:** {len(active_blocking)} active blocking, "
-            f"{len(non_blocking)} non-blocking" + (f", {refuted_n} refuted" if refuted_n else "")
-        ),
-        "",
-        "| Seat | Charter | Runner | Model / Effort | Status | Findings | Duration | Notes |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if reassigned_n > 0:
+        homogeneity_note = (
+            " (degraded homogeneity)" if degraded_homogeneity else " (homogeneity unchanged)"
+        )
+        lines.append(f"- **Peer Reassignments:** {reassigned_n} seat(s){homogeneity_note}")
+    lines.extend(
+        [
+            (
+                f"- **Findings:** {len(active_blocking)} active blocking, "
+                f"{len(non_blocking)} non-blocking"
+                + (f", {refuted_n} refuted" if refuted_n else "")
+            ),
+            "",
+            "| Seat | Charter | Runner | Model / Effort | Status | Findings | Duration | Notes |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
 
     for seat in result.seat_results:
         findings_n = len(seat.review_result.findings) if seat.review_result is not None else 0
         duration_str = f"{seat.duration_ms / 1000:.1f}s"
-        model_effort = format_member_model_effort(seat.requested_model, seat.requested_effort)
-        note = seat.error or (seat.review_result.summary if seat.review_result is not None else "")
+        eff_model, eff_effort = seat_effective_model_effort(seat)
+        model_effort = format_member_model_effort(eff_model, eff_effort)
+        runner_cell = format_seat_runner_cell(seat)
+        note_cell = format_seat_note_cell(seat)
         lines.append(
-            f"| {seat.seat_index} | `{seat.charter.seat_id}` | `{seat.runner_name}` | "
+            f"| {seat.seat_index} | `{seat.charter.seat_id}` | {runner_cell} | "
             f"`{_escape_md_cell(model_effort)}` | `{seat.status}` | {findings_n} | "
-            f"{duration_str} | {_escape_md_cell(note)} |"
+            f"{duration_str} | {note_cell} |"
         )
 
     if active_blocking:
@@ -1233,7 +2278,7 @@ def format_engine_council_comment(
             )
 
     if not result.complete and result.error_summary:
-        lines.extend(["", f"> **Incomplete:** {result.error_summary}"])
+        lines.extend(["", f"> **Incomplete:** {redact_text(result.error_summary)}"])
 
     lines.append("")
     return redact_text("\n".join(lines))

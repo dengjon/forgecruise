@@ -53,10 +53,30 @@ def _step_id() -> str:
 
 
 def _excerpt(text: str, *, limit: int = 2400) -> str:
+    """Return a tail-preserving head+tail excerpt (~20% head + ~80% tail) within `limit` chars."""
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned
-    return f"{cleaned[:limit]}\n... [truncated]"
+    if limit <= 0:
+        return ""
+    marker_reserve = 36
+    if limit <= marker_reserve + 16:
+        return cleaned[-limit:]
+    content_budget = limit - marker_reserve
+    head_budget = int(content_budget * 0.2)
+    head = cleaned[:head_budget]
+    last_nl = head.rfind("\n")
+    if last_nl > 0:
+        head = head[:last_nl]
+    tail_budget = content_budget - len(head)
+    tail = cleaned[-tail_budget:] if tail_budget > 0 else ""
+    if tail and len(cleaned) > len(head) + len(tail):
+        first_nl = tail.find("\n")
+        if 0 <= first_nl < len(tail) - 1:
+            tail = tail[first_nl + 1 :]
+    omitted = max(0, len(cleaned) - len(head) - len(tail))
+    marker = f"\n... [truncated {omitted} chars] ...\n"
+    return f"{head}{marker}{tail}" if head else f"{marker.lstrip()}{tail}"
 
 
 _VERIFY_ISO_TS_RE = re.compile(

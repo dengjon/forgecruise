@@ -729,16 +729,7 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
     _create_branch(temp_repo, "feat/sharded-r0")
-    cfg = load_config(temp_repo).model_copy(
-        update={
-            "review_policy": ReviewPolicyConfig(
-                shard_large_diffs=True,
-                shard_diff_threshold_bytes=8192,
-                max_review_shards=4,
-                max_parallel_shards=2,
-            )
-        }
-    )
+    cfg = load_config(temp_repo).model_copy(update={"review_policy": ReviewPolicyConfig()})
     spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
     sandbox = GitWorktreeSandbox(temp_repo, protected_paths=cfg.protected_paths)
     host = LocalGitAdapter(temp_repo, runtime_store)
@@ -806,8 +797,12 @@ def test_sharded_round0_surfaces_early_and_late_defects_then_converges(
 
     r0_calls = [c for c in runner.review_calls if c.round_num == 0]
     r1_calls = [c for c in runner.review_calls if c.round_num == 1]
-    assert len(r0_calls) == 2
-    assert all(c.review_mode == ReviewMode.SHARD for c in r0_calls)
+    assert len(r0_calls) == 1
+    assert r0_calls[0].review_mode == ReviewMode.FULL
+    assert {e.path for e in r0_calls[0].diff_manifest} == {
+        "app/early_mod/a.py",
+        "app/late_mod/z.py",
+    }
     assert [c.review_mode for c in r1_calls] == [
         ReviewMode.LEDGER_AUDIT,
         ReviewMode.DELTA_ATTACK,
@@ -1127,10 +1122,6 @@ def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_
         update={
             "review_timeout_sec": 600,
             "review_policy": ReviewPolicyConfig(
-                shard_large_diffs=True,
-                shard_diff_threshold_bytes=8192,
-                max_review_shards=4,
-                max_parallel_shards=2,
                 skeptic_verifier_mode="blocking_only",
             ),
         }
@@ -1192,7 +1183,7 @@ def test_per_spec_review_timeout_propagates_across_all_review_modes_with_strict_
     spec1_calls = [c for c in runner.review_calls if c.spec.id == "FIX-001"]
     modes_seen = {c.review_mode for c in spec1_calls}
     assert {
-        ReviewMode.SHARD,
+        ReviewMode.FULL,
         ReviewMode.SKEPTIC_VERIFY,
         ReviewMode.LEDGER_AUDIT,
         ReviewMode.DELTA_ATTACK,
@@ -1666,9 +1657,6 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
         update={
             "max_autofix_rounds": 2,
             "review_policy": ReviewPolicyConfig(
-                shard_large_diffs=False,
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=False,
                 final_audit_on_truncation=True,
                 skeptic_verifier_mode="off",
             ),
@@ -1688,6 +1676,61 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
 
     host = _RecordingHost(temp_repo, runtime_store)
     big_file = "\n".join(f"CONST_{i:04d} = '{'v' * 70}'" for i in range(420)) + "\n"
+
+    def _trunc_audit_handler(req: ReviewRequest) -> ReviewResult:
+        from forgecruise.models import CodeAnchor, LedgerResolutionVerdict, ReviewFinding
+
+        if req.review_mode == ReviewMode.FULL:
+            return ReviewResult(
+                summary="Clean with residual truncation",
+                findings=[],
+                diff_coverage_ratio=0.5,
+                tier1_coverage_ratio=0.5,
+                truncated_bytes=4096,
+                tier1_truncated_bytes=4096,
+                truncated_files=["app/large_mod.py"],
+            )
+        if req.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
+            return ReviewResult(
+                summary="Final audit found blocker",
+                findings=[
+                    ReviewFinding(
+                        id=f"{req.run_id}-audit-f1",
+                        run_id=req.run_id,
+                        round_num=req.round_num,
+                        severity=FindingSeverity.BLOCKER,
+                        category="correctness",
+                        file_path="app/large_mod.py",
+                        line=422,
+                        title="Missed blocker in omitted tail of large_mod.py",
+                        detail="dangerous() returns 0 instead of 1.",
+                        evidence_trace="app/large_mod.py:422 -> dangerous() -> returns 0",
+                    )
+                ],
+            )
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(
+                summary="Resolved",
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id=f.id,
+                        status="resolved",
+                        rationale="dangerous() now returns 1",
+                        anchors=[
+                            CodeAnchor(
+                                side="head",
+                                file_path="app/large_mod.py",
+                                start_line=422,
+                                end_line=422,
+                                quote="    return 1",
+                            )
+                        ],
+                    )
+                    for f in req.prior_findings
+                ],
+            )
+        return ReviewResult(summary="Clean", findings=[])
+
     runner = MockRunner(
         {
             "FIX-001": MockScenario(
@@ -1699,17 +1742,7 @@ def test_fix_006_truncation_final_blocker_audit_catches_missed_blocker_and_conve
                         "app/large_mod.py": big_file + "def dangerous() -> int:\n    return 1\n",
                     }
                 },
-                findings_by_round={0: [], 1: []},
-                final_audit_findings=[
-                    MockFindingSpec(
-                        severity=FindingSeverity.BLOCKER,
-                        file_path="app/large_mod.py",
-                        line=422,
-                        title="Missed blocker in omitted tail of large_mod.py",
-                        detail="dangerous() returns 0 instead of 1.",
-                        evidence_trace="app/large_mod.py:422 -> dangerous() -> returns 0",
-                    )
-                ],
+                review_handler=_trunc_audit_handler,
             )
         }
     )
@@ -2765,6 +2798,17 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
                     ],
                     duration_ms=5,
                 )
+            if drifted and request.review_mode == ReviewMode.FULL:
+                return ReviewResult(
+                    summary="pass1 full clean with reported truncation",
+                    findings=[],
+                    diff_coverage_ratio=0.5,
+                    tier1_coverage_ratio=0.5,
+                    truncated_bytes=4096,
+                    tier1_truncated_bytes=4096,
+                    truncated_files=["app/ra.py"],
+                    duration_ms=5,
+                )
             resolutions = [
                 LedgerResolutionVerdict(
                     finding_id=f.id,
@@ -2796,10 +2840,7 @@ def test_conflict_reentry_two_pass_review_defers_final_audit_until_pass2_and_aut
             "max_autofix_rounds": 2,
             "review_policy": cfg.review_policy.model_copy(
                 update={
-                    "shard_large_diffs": False,
-                    "max_inline_diff_bytes": 16 * 1024,
                     "final_audit_on_truncation": True,
-                    "fail_closed_on_tier1_truncation": False,
                     "require_evidence_trace": False,
                     "skeptic_verifier_mode": "off",
                 }

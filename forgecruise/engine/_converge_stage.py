@@ -202,16 +202,93 @@ def run_converge_stage(
         and runtime.resolve_live_pr_head_sha(branch, existing_pr) == resume_verified_head_sha
     )
     skip_review = bool(spec.is_promotion and not spec.integration_review)
-    if verified and not can_skip_initial_local_checks(
-        runtime,
-        spec=spec,
-        run_id=run.id,
-        head_sha=head_sha,
-        base_sha=base_sha,
+    council_plan = runtime.resolve_council_plan(
+        spec,
         stage="converge",
+        review_runner=runtime.converge_review_runner,
         skip_review=skip_review,
-    ):
-        verified = False
+    )
+    expected_fp = runtime.verification_fingerprint(
+        spec,
+        head_sha,
+        stage="converge",
+        council_plan=council_plan,
+    )
+    if verified:
+        prior_runs = [
+            candidate
+            for candidate in runtime.store.list_runs(spec_id=spec.id)
+            if candidate.id != run.id and candidate.branch_name == branch
+        ]
+        source_run = prior_runs[0] if prior_runs else None
+        if council_plan.is_blocking:
+            run_self_verified = (
+                claimed_run is not None
+                and runtime.store.verification_matches(run.id, expected_fp)
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=True,
+                )
+            )
+            source_verified = (
+                source_run is not None
+                and source_run.head_sha == head_sha
+                and runtime.store.verification_matches(source_run.id, expected_fp)
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=source_run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=True,
+                )
+                and can_skip_initial_local_checks(
+                    runtime,
+                    spec=spec,
+                    run_id=run.id,
+                    head_sha=head_sha,
+                    base_sha=base_sha,
+                    stage="converge",
+                    skip_review=skip_review,
+                    council_plan=council_plan,
+                    has_verified_unified_evidence=False,
+                )
+            )
+            if not (run_self_verified or source_verified):
+                verified = False
+        else:
+            source_ok = source_run is None or can_skip_initial_local_checks(
+                runtime,
+                spec=spec,
+                run_id=source_run.id,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                stage="converge",
+                skip_review=skip_review,
+                council_plan=council_plan,
+            )
+            run_ok = can_skip_initial_local_checks(
+                runtime,
+                spec=spec,
+                run_id=run.id,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                stage="converge",
+                skip_review=skip_review,
+                council_plan=council_plan,
+            )
+            if not (source_ok and run_ok):
+                verified = False
 
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     force_push = not has_committed_conflict_resolution(runtime, spec_id=spec.id, branch_name=branch)

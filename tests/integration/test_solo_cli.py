@@ -468,7 +468,7 @@ def test_solo_full_lifecycle_do_tasks_diff_merge_drop_and_reconciliation(
             binary="/usr/bin/codex",
             version="codex-cli 0.178.0",
             available=True,
-            coding_flags=["--sandbox", "workspace-write", "--approve-for-me"],
+            coding_flags=["--approve-for-me"],
             review_flags=["--sandbox", "read-only"],
             supports_readonly_review=True,
             requires_explicit_consent=False,

@@ -11,10 +11,12 @@ from typing import Any
 import pytest
 from forgecruise.models import (
     CodingRequest,
+    DiffManifestEntry,
     FindingSeverity,
     Lesson,
     LessonStatus,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewMode,
     ReviewRequest,
     SpecContract,
@@ -22,9 +24,10 @@ from forgecruise.models import (
     SpecStatus,
 )
 from forgecruise.runners._protocol import (
-    MAX_REVIEW_DIFF_BYTES,
+    ModelUnavailableError,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
 )
 from forgecruise.runners.antigravity import (
     LEDGER_AUDIT_JSON_SCHEMA,
@@ -326,8 +329,11 @@ def test_antigravity_runner_bounds_oversized_review_diff_over_stdin(tmp_path: Pa
     wire_payload = json.loads(captured_stdins[0])
     assert wire_payload["event"] == "user"
     prompt_in = wire_payload["message"]["content"]
-    assert len(prompt_in.encode("utf-8")) < MAX_REVIEW_DIFF_BYTES + 8192
-    assert f"git diff {base_sha} {head_sha} -- <file>" in prompt_in
+    assert len(prompt_in.encode("utf-8")) < 16 * 1024
+    assert (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{base_sha} {head_sha} -- <path>"
+    ) in prompt_in
     assert "Active Engineering Lessons" not in prompt_in
 
 
@@ -473,7 +479,7 @@ def test_antigravity_fix_004_ledger_audit_schema_terminal_event_and_no_shell(
     assert argv[argv.index("--json-schema") + 1] == LEDGER_AUDIT_JSON_SCHEMA
     prompt = json.loads(wire_stdin)["message"]["content"]
     assert "git diff " not in prompt
-    assert "Shell commands are disabled" in prompt
+    assert "Shell/Bash commands are disabled" in prompt
     assert "Active Engineering Lessons" not in prompt
 
     # Wrong terminal NDJSON event after an earlier result event MUST fail closed!
@@ -546,25 +552,23 @@ def test_antigravity_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_te
         }
         return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
 
-    runner = AntigravityRunner(agy_bin="agy", runner_fn=ok_runner)
+    runner = AntigravityRunner(agy_bin="agy", runner_fn=ok_runner, allow_shell_inspection=True)
 
     file_a = (
         "diff --git a/forgecruise/hosts/github.py b/forgecruise/hosts/github.py\n"
         "--- a/forgecruise/hosts/github.py\n"
         "+++ b/forgecruise/hosts/github.py\n"
-        "@@ -1 +1,12 @@\n" + ("+# 日本語 " + ("x" * 70) + "\n") * 12
+        "@@ -1 +1,600 @@\n" + ("+# 日本語 " + ("x" * 70) + "\n") * 600
     )
     file_b = (
         "diff --git a/forgecruise/hosts/local.py b/forgecruise/hosts/local.py\n"
         "--- a/forgecruise/hosts/local.py\n"
         "+++ b/forgecruise/hosts/local.py\n"
-        "@@ -1 +1,12 @@\n" + ("+# 🚀 " + ("y" * 70) + "\n") * 12
+        "@@ -1 +1,600 @@\n" + ("+# 🚀 " + ("y" * 70) + "\n") * 600
     )
     combined = file_a + file_b
-    total_bytes = len(combined.encode("utf-8"))
-    tight_cap = len(file_a.encode("utf-8")) + 180
 
-    res_cut = runner.run_review(
+    res_pinned = runner.run_review(
         ReviewRequest(
             run_id="run-agy-cov-1",
             spec=spec,
@@ -573,71 +577,76 @@ def test_antigravity_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_te
             head_sha="2" * 40,
             diff_text=combined,
             changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
-            max_inline_diff_bytes=tight_cap,
+            diff_manifest=[
+                DiffManifestEntry(
+                    path="forgecruise/hosts/github.py",
+                    change_kind="M",
+                    added_lines=600,
+                    deleted_lines=0,
+                ),
+                DiffManifestEntry(
+                    path="forgecruise/hosts/local.py",
+                    change_kind="M",
+                    added_lines=600,
+                    deleted_lines=0,
+                ),
+            ],
         )
     )
-    assert res_cut.truncated_bytes > 0
-    assert res_cut.diff_coverage_ratio is not None
-    delivered = total_bytes - res_cut.truncated_bytes
-    assert delivered <= tight_cap
-    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
-    assert res_cut.truncated_files == ["forgecruise/hosts/local.py"]
-    assert res_cut.wall_duration_ms is not None
-    assert "Diff truncated:" in captured_prompts[-1]
+    assert res_pinned.passed is True
+    assert res_pinned.truncated_bytes == 0
+    assert res_pinned.wall_duration_ms is not None
+    assert len(captured_prompts[-1].encode("utf-8")) < 16 * 1024
+    assert "+# 日本語" not in captured_prompts[-1]
+    assert "Diff truncated:" not in captured_prompts[-1]
+    assert "forgecruise/hosts/github.py" in captured_prompts[-1]
+    assert "+600/-0" in captured_prompts[-1]
 
-    res_full = runner.run_review(
+    # Tool-less runner writes untruncated patch file outside worktree and fails closed on
+    # explicit incomplete_reason in structured output
+    seen_patches: list[Path] = []
+
+    def incomplete_runner(
+        argv: list[str], *, input: str = "", **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        prompt_text = json.loads(input)["message"]["content"]
+        captured_prompts.append(prompt_text)
+        for line in prompt_text.splitlines():
+            if "Full Diff Patch File (read-only, outside worktree):" in line:
+                p = Path(line.split("`")[1])
+                seen_patches.append(p)
+                assert p.read_text(encoding="utf-8") == combined
+        envelope = {
+            "conversation_id": "conv-inc",
+            "status": "SUCCESS",
+            "response": '{"summary":"Partial.","findings":[],"incomplete_reason":"Missing file."}',
+            "structured_output": {
+                "summary": "Partial.",
+                "findings": [],
+                "incomplete_reason": "Missing file.",
+            },
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=_stream_json_stdout(envelope), stderr="")
+
+    toolless = AntigravityRunner(
+        agy_bin="agy", runner_fn=incomplete_runner, allow_shell_inspection=False
+    )
+    res_inc = toolless.run_review(
         ReviewRequest(
-            run_id="run-agy-cov-2",
+            run_id="run-agy-inc",
             spec=spec,
             worktree_path=tmp_path,
             base_sha="1" * 40,
             head_sha="2" * 40,
             diff_text=combined,
             changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
-            max_inline_diff_bytes=total_bytes,
         )
     )
-    assert res_full.truncated_bytes == 0
-    assert res_full.diff_coverage_ratio == 1.0
-    assert res_full.truncated_files == []
-    assert "Diff truncated:" not in captured_prompts[-1]
-
-    # Empty eligible diff leaves diff_coverage_ratio as None
-    res_empty = runner.run_review(
-        ReviewRequest(
-            run_id="run-agy-empty",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="1" * 40,
-            head_sha="2" * 40,
-            diff_text="",
-            changed_files=[],
-            max_inline_diff_bytes=16384,
-        )
-    )
-    assert res_empty.diff_coverage_ratio is None
-    assert res_empty.truncated_bytes == 0
-
-    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
-    res_delta = runner.run_review(
-        ReviewRequest(
-            run_id="run-agy-delta",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="1" * 40,
-            prev_head_sha="2" * 40,
-            head_sha="3" * 40,
-            round_num=1,
-            diff_text="tiny",
-            delta_diff_text=combined,
-            delta_changed_files=["forgecruise/hosts/github.py", "forgecruise/hosts/local.py"],
-            review_mode=ReviewMode.DELTA_ATTACK,
-            max_inline_diff_bytes=tight_cap,
-        )
-    )
-    assert res_delta.truncated_bytes == res_cut.truncated_bytes
-    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
-    assert res_delta.truncated_files == ["forgecruise/hosts/local.py"]
+    assert res_inc.passed is False
+    assert res_inc.completion_status == ReviewCompletionStatus.INCOMPLETE
+    assert res_inc.incomplete_reason == "Missing file."
+    assert len(seen_patches) == 1
+    assert not seen_patches[0].exists()
 
 
 def test_antigravity_runner_explicit_consent_metadata_and_factory_gating(tmp_path: Path) -> None:
@@ -730,6 +739,107 @@ def test_antigravity_runner_explicit_consent_metadata_and_factory_gating(tmp_pat
         )
     )
     assert ro_res.passed is True
-    assert "control plane supplies the complete/sharded diff" in captured_prompts[0]
+    assert "Tool-Less Review Inspection Protocol" in captured_prompts[0]
     assert "git diff" not in captured_prompts[0]
     assert "Active Engineering Lessons" not in captured_prompts[0]
+
+
+def test_antigravity_review_capability_probing_review_only_and_binary_spawn_guard(
+    tmp_path: Path,
+) -> None:
+    """Antigravity run_review probes real binaries, accepts review-only CLIs, and guards spawn."""
+    import sys
+    from unittest.mock import Mock
+
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-agy-cap",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+ok = True\n",
+        changed_files=["forgecruise/hosts/github.py"],
+    )
+
+    # 1. Missing --sandbox raises RunnerUnavailableError without spawning review invocation
+    no_sandbox_bin = tmp_path / "agy_no_sandbox.py"
+    no_sandbox_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.4')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    no_sandbox_bin.chmod(0o755)
+    with pytest.raises(RunnerUnavailableError) as err_no_sb:
+        AntigravityRunner(agy_bin=str(no_sandbox_bin)).run_review(review_req)
+    assert err_no_sb.value.reason_code == "runner_unavailable"
+
+    # 2. Review-only CLI (--sandbox present, --dangerously-skip-permissions absent) succeeds review
+    review_only_bin = tmp_path / "agy_review_only.py"
+    envelope_json = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": '{"summary":"Review-only clean.","findings":[]}',
+                "structured_output": {"summary": "Review-only clean.", "findings": []},
+            },
+        }
+    )
+    review_only_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.5-ro')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--sandbox --json-schema')\n"
+        "    sys.exit(0)\n"
+        "assert '--sandbox' in sys.argv\n"
+        f"print({envelope_json!r})\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    review_only_bin.chmod(0o755)
+    ro_runner = AntigravityRunner(agy_bin=str(review_only_bin))
+    ro_res = ro_runner.run_review(review_req)
+    assert ro_res.passed is True
+    assert ro_res.summary == "Review-only clean."
+
+    # 3. Narrow binary disappearance vs missing cwd
+    missing_agy = str(tmp_path / "deleted-agy")
+    run_missing = Mock(side_effect=FileNotFoundError(2, "No such file or directory", missing_agy))
+    with pytest.raises(RunnerUnavailableError) as err_bin:
+        AntigravityRunner(agy_bin=missing_agy, runner_fn=run_missing)._invoke(
+            [missing_agy], prompt="hi", cwd=tmp_path, timeout_sec=10
+        )
+    assert err_bin.value.reason_code == "binary_missing"
+
+    missing_cwd = tmp_path / "missing-cwd"
+    run_bad_cwd = Mock(
+        side_effect=FileNotFoundError(2, "No such file or directory", str(missing_cwd))
+    )
+    with pytest.raises(RunnerExecutionError) as err_cwd:
+        AntigravityRunner(agy_bin=str(review_only_bin), runner_fn=run_bad_cwd)._invoke(
+            [str(review_only_bin)], prompt="hi", cwd=missing_cwd, timeout_sec=10
+        )
+    assert type(err_cwd.value) is RunnerExecutionError
+
+    # 4. Structured envelope model_not_found -> ModelUnavailableError
+    model_err_out = _stream_json_stdout(
+        {"status": "ERROR", "error": {"code": "model_not_found", "message": "Request failed"}}
+    )
+    run_model_err = Mock(return_value=subprocess.CompletedProcess(["agy"], 0, model_err_out, ""))
+    with pytest.raises(ModelUnavailableError) as err_mod:
+        AntigravityRunner(runner_fn=run_model_err).run_review(review_req)
+    assert err_mod.value.reason_code == "model_unavailable"

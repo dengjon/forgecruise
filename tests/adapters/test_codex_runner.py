@@ -13,10 +13,12 @@ from unittest.mock import Mock
 import pytest
 from forgecruise.models import (
     CodingRequest,
+    DiffManifestEntry,
     FindingSeverity,
     Lesson,
     LessonStatus,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewFinding,
     ReviewMode,
     ReviewRequest,
@@ -29,19 +31,22 @@ from forgecruise.runners._protocol import (
     CODEX_REVIEW_JSON_SCHEMA,
     CODEX_SKEPTIC_VERIFY_JSON_SCHEMA,
     LEDGER_AUDIT_JSON_SCHEMA,
-    MAX_REVIEW_DIFF_BYTES,
     REVIEW_JSON_SCHEMA,
     SKEPTIC_VERIFY_JSON_SCHEMA,
+    ModelUnavailableError,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
     TransientRunnerError,
     build_coding_prompt,
     build_review_prompt,
+    invocation_error,
     is_transient_runner_error,
     parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
     truncate_utf8_bytes,
+    truncate_utf8_head_tail,
 )
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, _extract_codex_text
@@ -129,13 +134,12 @@ def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
     assert coding_argv[1:] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "--",
         "-",
     ]
+    assert "--sandbox" not in coding_argv
     # Prompt goes strictly over stdin, never argv
     assert "LES-001" not in " ".join(coding_argv)
     assert "LES-001" in coding_stdin
@@ -242,8 +246,6 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
     assert captured_argvs[-1][1:] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "-m",
@@ -403,10 +405,14 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
     )
     assert f"- Base SHA: `{base_sha}`" in small_prompt
     assert f"- Head SHA: `{head_sha}`" in small_prompt
-    assert small_diff in small_prompt
+    assert small_diff not in small_prompt
+    assert (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{base_sha} {head_sha} -- <path>"
+    ) in small_prompt
     assert "Diff truncated" not in small_prompt
 
-    # Oversized 220 KiB diff is cleanly capped at MAX_REVIEW_DIFF_BYTES with git diff hint
+    # Oversized >200 KiB diff uses pinned-ref repo inspection (compact stdin, zero truncation)
     huge_diff_line = "+# 中文测试行 🚀 " + ("x" * 100) + "\n"
     huge_diff = huge_diff_line * 2000
     assert len(huge_diff.encode("utf-8")) > 200 * 1024
@@ -420,14 +426,25 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
             head_sha=head_sha,
             diff_text=huge_diff,
             changed_files=["forgecruise/specs.py"],
+            diff_manifest=[
+                DiffManifestEntry(
+                    path="forgecruise/specs.py",
+                    change_kind="M",
+                    added_lines=2000,
+                    deleted_lines=0,
+                )
+            ],
         )
     )
-    assert len(bounded_prompt.encode("utf-8")) < MAX_REVIEW_DIFF_BYTES + 8192
-    assert f"git diff {base_sha} {head_sha} -- <file>" in bounded_prompt
+    assert len(bounded_prompt.encode("utf-8")) < 16 * 1024
+    assert "forgecruise/specs.py" in bounded_prompt
+    assert "+2000/-0" in bounded_prompt
+    assert huge_diff_line not in bounded_prompt
+    assert f"{base_sha} {head_sha}" in bounded_prompt
     assert "Respond with a JSON object matching:" in bounded_prompt
     assert "Active Engineering Lessons" not in bounded_prompt
 
-    # Skeptic verifier ALWAYS embeds request.diff_text even if delta_diff_text is non-empty
+    # Tool-less Skeptic verifier embeds request.diff_text rather than delta_diff_text
     skeptic_prompt = build_review_prompt(
         ReviewRequest(
             run_id="run-sk",
@@ -441,7 +458,8 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
             delta_diff_text="ROUND1_DELTA_ONLY_MARKER",
             changed_files=["forgecruise/specs.py"],
             review_mode=ReviewMode.SKEPTIC_VERIFY,
-        )
+        ),
+        allow_shell_inspection=False,
     )
     assert "FULL_PR_SLICE_MARKER" in skeptic_prompt
     assert "ROUND1_DELTA_ONLY_MARKER" not in skeptic_prompt
@@ -485,8 +503,12 @@ def test_codex_runner_calibrated_delta_verify_and_skeptic_parsing(tmp_path: Path
     assert "Frozen Issue Ledger" in prompt
     assert "run-001-r0-f1" in prompt
     assert f"- Prev Head SHA: `{'b' * 40}`" in prompt
-    assert "--- a/forgecruise/specs.py" in prompt
+    assert f"{'b' * 40} {'c' * 40}" in prompt
     assert "full diff omitted in delta mode" not in prompt
+    assert "--- a/forgecruise/specs.py" not in prompt
+    toolless_delta_prompt = build_review_prompt(delta_req, allow_shell_inspection=False)
+    assert "--- a/forgecruise/specs.py" in toolless_delta_prompt
+    assert "full diff omitted in delta mode" not in toolless_delta_prompt
 
     parsed_summary, parsed_verdicts = parse_skeptic_verdicts_json(
         '```json\n{"example": 1}\n```\n'
@@ -812,7 +834,7 @@ def test_codex_fix_004_strict_jsonl_extraction_output_schema_and_no_shell_prompt
         assert "Active Engineering Lessons" not in prompt_text
         assert "Returning `findings: []` is the expected high-signal verdict" not in prompt_text
         assert "git diff " not in prompt_text
-        assert "Shell commands are disabled" in prompt_text
+        assert "Shell/Bash commands are disabled" in prompt_text
     assert "Secret prior ledger title" not in seen_prompts[1]
     assert "Frozen Issue Ledger" not in seen_prompts[1]
 
@@ -1044,22 +1066,29 @@ def test_codex_final_only_fails_closed_on_truncated_jsonl_and_failure_events(
     assert res.findings[0].title == "Real bug after reconnect"
 
 
-def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetry(
+def test_codex_runner_pinned_ref_inspection_and_toolless_patch_file_fallback(
     tmp_path: Path,
 ) -> None:
-    from forgecruise.runners.codex import MAX_REVIEW_DIFF_BYTES as CODEX_MAX_DIFF
-
-    assert MAX_REVIEW_DIFF_BYTES == 128 * 1024
-    assert CODEX_MAX_DIFF == 128 * 1024
-
     spec = _sample_spec()
     captured_prompts: list[str] = []
+    observed_patch_contents: list[str] = []
+    observed_patch_paths: list[Path] = []
 
     def ok_runner(
         argv: list[str], *, input: str = "", **_kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
         captured_prompts.append(input)
-        payload = {"summary": "Clean.", "findings": []}
+        for line in input.splitlines():
+            if "Full Diff Patch File (read-only, outside worktree):" in line:
+                raw_path = line.split("`")[1]
+                p = Path(raw_path)
+                observed_patch_paths.append(p)
+                assert p.is_file()
+                assert not p.resolve().is_relative_to(tmp_path.resolve())
+                observed_patch_contents.append(p.read_text(encoding="utf-8"))
+        payload: dict[str, Any] = {"summary": "Clean.", "findings": [], "incomplete_reason": None}
+        if "run-incomplete" in input or "FORCE_INCOMPLETE" in input:
+            payload["incomplete_reason"] = "Could not inspect all changed hunks."
         stdout = (
             json.dumps(
                 {
@@ -1071,104 +1100,76 @@ def test_codex_runner_fix_005_max_inline_diff_bytes_and_exact_delivered_telemetr
         )
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
-    runner = CodexRunner(codex_bin="codex", runner_fn=ok_runner)
-
-    # Multi-file diff with trailing newline + multi-byte UTF-8 lines: verify exact telemetry
-    # without `.strip()` shifting bytes and explicit `max_inline_diff_bytes` propagation.
-    file_a = (
+    big_diff = (
         "diff --git a/forgecruise/a.py b/forgecruise/a.py\n"
         "--- a/forgecruise/a.py\n"
         "+++ b/forgecruise/a.py\n"
-        "@@ -1 +1,10 @@\n" + ("+# 中文A " + ("a" * 80) + "\n") * 10
+        "@@ -1 +1,1000 @@\n" + ("+# 中文A " + ("a" * 80) + "\n") * 1000
     )
-    file_b = (
-        "diff --git a/forgecruise/b.py b/forgecruise/b.py\n"
-        "--- a/forgecruise/b.py\n"
-        "+++ b/forgecruise/b.py\n"
-        "@@ -1 +1,10 @@\n" + ("+# 🚀B " + ("b" * 80) + "\n") * 10
-    )
-    combined = file_a + file_b
-    total_bytes = len(combined.encode("utf-8"))
 
-    # Tight per-request cap cuts mid-file_b (leaving file_a intact and file_b truncated)
-    tight_cap = len(file_a.encode("utf-8")) + 200
-    res_cut = runner.run_review(
+    # 1. Tool-capable runner: compact pinned-ref prompt, zero inline diff paste, zero truncation
+    shell_runner = CodexRunner(codex_bin="codex", runner_fn=ok_runner, allow_shell_inspection=True)
+    res_shell = shell_runner.run_review(
         ReviewRequest(
-            run_id="run-cov-1",
+            run_id="run-pinned-1",
             spec=spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text=combined,
-            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            max_inline_diff_bytes=tight_cap,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
+            diff_manifest=[
+                DiffManifestEntry(
+                    path="forgecruise/a.py",
+                    change_kind="M",
+                    added_lines=1000,
+                    deleted_lines=0,
+                )
+            ],
         )
     )
-    assert res_cut.truncated_bytes > 0
-    assert res_cut.diff_coverage_ratio is not None
-    assert 0.0 < res_cut.diff_coverage_ratio < 1.0
-    delivered = total_bytes - res_cut.truncated_bytes
-    assert res_cut.diff_coverage_ratio == pytest.approx(delivered / total_bytes)
-    assert delivered <= tight_cap
-    assert res_cut.truncated_files == ["forgecruise/b.py"]
-    assert res_cut.wall_duration_ms is not None
-    assert "Diff truncated:" in captured_prompts[-1]
+    assert res_shell.passed is True
+    assert res_shell.completion_status == ReviewCompletionStatus.COMPLETE
+    assert res_shell.truncated_bytes == 0
+    assert len(captured_prompts[-1].encode("utf-8")) < 16 * 1024
+    assert "+# 中文A" not in captured_prompts[-1]
+    assert "git -c core.hooksPath=/dev/null diff --no-ext-diff" in captured_prompts[-1]
 
-    # Generous cap fits 100% with zero truncation (preserving exact trailing newline byte count)
-    res_full = runner.run_review(
+    # 2. Tool-less runner: writes full untruncated patch file outside worktree & cleans up
+    toolless = CodexRunner(codex_bin="codex", runner_fn=ok_runner, allow_shell_inspection=False)
+    res_toolless = toolless.run_review(
         ReviewRequest(
-            run_id="run-cov-2",
+            run_id="run-toolless-1",
             spec=spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text=combined,
-            changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            max_inline_diff_bytes=total_bytes,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
         )
     )
-    assert res_full.truncated_bytes == 0
-    assert res_full.diff_coverage_ratio == 1.0
-    assert res_full.truncated_files == []
-    assert "Diff truncated:" not in captured_prompts[-1]
+    assert res_toolless.passed is True
+    assert len(observed_patch_contents) == 1
+    assert observed_patch_contents[0] == big_diff
+    assert not observed_patch_paths[0].exists()
+    assert "git diff" not in captured_prompts[-1]
 
-    # Empty diff reports None (never fabricated 1.0)
-    res_empty = runner.run_review(
+    # 3. Runner-declared incomplete_reason fails closed as INCOMPLETE
+    incomplete_spec = spec.model_copy(update={"body_markdown": "FORCE_INCOMPLETE"})
+    res_inc = toolless.run_review(
         ReviewRequest(
-            run_id="run-cov-empty",
-            spec=spec,
+            run_id="run-incomplete",
+            spec=incomplete_spec,
             worktree_path=tmp_path,
             base_sha="a" * 40,
             head_sha="b" * 40,
-            diff_text="",
-            changed_files=[],
-            max_inline_diff_bytes=16384,
+            diff_text=big_diff,
+            changed_files=["forgecruise/a.py"],
         )
     )
-    assert res_empty.diff_coverage_ratio is None
-    assert res_empty.truncated_bytes == 0
-    assert res_empty.truncated_files == []
-
-    # DELTA_ATTACK mode propagates max_inline_diff_bytes over delta_diff_text
-    res_delta = runner.run_review(
-        ReviewRequest(
-            run_id="run-cov-delta",
-            spec=spec,
-            worktree_path=tmp_path,
-            base_sha="a" * 40,
-            prev_head_sha="b" * 40,
-            head_sha="c" * 40,
-            round_num=1,
-            diff_text="tiny",
-            delta_diff_text=combined,
-            delta_changed_files=["forgecruise/a.py", "forgecruise/b.py"],
-            review_mode=ReviewMode.DELTA_ATTACK,
-            max_inline_diff_bytes=tight_cap,
-        )
-    )
-    assert res_delta.truncated_bytes == res_cut.truncated_bytes
-    assert res_delta.diff_coverage_ratio == pytest.approx(res_cut.diff_coverage_ratio)
-    assert res_delta.truncated_files == ["forgecruise/b.py"]
+    assert res_inc.passed is False
+    assert res_inc.completion_status == ReviewCompletionStatus.INCOMPLETE
+    assert res_inc.incomplete_reason == "Could not inspect all changed hunks."
 
 
 @pytest.mark.parametrize(
@@ -1222,7 +1223,7 @@ def test_deterministic_runner_errors(detail: str) -> None:
             "There was a network issue connecting to the server, please try again.",
             TransientRunnerError,
         ),
-        ("401 bad credentials", RunnerExecutionError),
+        ("401 bad credentials", RunnerUnavailableError),
         ("invalid JSON", RunnerExecutionError),
     ],
 )
@@ -1260,6 +1261,12 @@ if args == ["--version"]:
 if args == ["exec", "--help"]:
     print({help_text!r})
     sys.exit(0)
+if "--sandbox" in args and "--approve-for-me" in args:
+    print(
+        "error: the argument '--sandbox <SANDBOX_MODE>' cannot be used with '--approve-for-me'",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 log_path = pathlib.Path({str(argv_log)!r})
 entries = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
@@ -1301,7 +1308,8 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
         changed_files=["forgecruise/specs.py"],
     )
 
-    # 1. Codex 0.178+ prefers workspace-write/approve-for-me/ephemeral and read-only/ignore-rules
+    # 1. Codex 0.178+ prefers --approve-for-me (implies workspace-write) + --ephemeral
+    #    and read-only/ignore-rules, never combining --sandbox with --approve-for-me.
     modern_log = tmp_path / "modern_argv.json"
     modern_cli = _write_fake_codex_cli(
         tmp_path / "codex_0_178.py",
@@ -1331,8 +1339,6 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
     assert modern_calls[0] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "-m",
@@ -1342,6 +1348,8 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
         "--",
         "-",
     ]
+    assert "--sandbox" not in modern_calls[0]
+    assert "workspace-write" not in modern_calls[0]
     assert "--full-auto" not in modern_calls[0]
     assert modern_calls[1][:6] == [
         "exec",
@@ -1404,6 +1412,31 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
         unsupported_runner.run_review(review_req)
     assert not unsupported_log.exists()
 
+    # 5. Injected-runner default capabilities match detect.py (no conflicting --sandbox pair)
+    from forgecruise.ops.evaluator import SubprocessHarnessEvaluator
+
+    def _noop_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    stub_runner_caps = CodexRunner(codex_bin="codex", runner_fn=_noop_runner).probe_capabilities()
+    stub_eval_caps = SubprocessHarnessEvaluator(
+        runner_kind="codex", runner_fn=_noop_runner
+    ).probe_capabilities()
+    assert stub_runner_caps.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert stub_eval_caps.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert stub_runner_caps.review_flags == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+    assert stub_eval_caps.review_flags == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+
 
 def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_diff(
     tmp_path: Path,
@@ -1419,6 +1452,457 @@ def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_dif
         changed_files=["forgecruise/specs.py"],
     )
     prompt = build_review_prompt(req, allow_shell_inspection=False)
-    assert "control plane supplies the complete/sharded diff" in prompt
+    assert "Tool-Less Review Inspection Protocol" in prompt
     assert "shell/Bash commands disabled" in prompt
     assert "git diff" not in prompt
+
+
+def test_codex_structured_jsonl_failure_classification_and_stderr_masking(tmp_path: Path) -> None:
+    """Codex JSONL failures classify cleanly on exit-0/non-zero even when stderr has warnings."""
+    spec = _sample_spec()
+    req = ReviewRequest(
+        run_id="run-cls",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x = 1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    # 1. Harmless stderr output-schema warning must NOT mask structured stdout model_not_found
+    stdout_model_code = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {"code": "model_not_found", "message": "Request failed"},
+                }
+            ),
+        ]
+    )
+    run_masked = Mock(
+        return_value=subprocess.CompletedProcess(
+            ["codex"], 1, stdout=stdout_model_code, stderr="WARNING: --output-schema is beta\n"
+        )
+    )
+    with pytest.raises(ModelUnavailableError) as err1:
+        CodexRunner(runner_fn=run_masked).run_review(req)
+    assert err1.value.reason_code == "model_unavailable"
+    assert "model_not_found" in str(err1.value)
+
+    # 2. Observed PROMOTE-009/006 Codex metadata + ChatGPT account rejection on exit-0 & non-zero
+    stdout_chatgpt_reject = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t2"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "message": (
+                            "The 'gpt-6.3-astra' model is not supported when using Codex "
+                            "with a ChatGPT account."
+                        )
+                    },
+                }
+            ),
+        ]
+    )
+    stderr_meta = "WARN codex: Model metadata for 'gpt-6.3-astra' not found\n"
+    for exit_code in (0, 1):
+        run_reject = Mock(
+            return_value=subprocess.CompletedProcess(
+                ["codex"], exit_code, stdout=stdout_chatgpt_reject, stderr=stderr_meta
+            )
+        )
+        with pytest.raises(ModelUnavailableError) as err_rej:
+            CodexRunner(runner_fn=run_reject).run_review(req)
+        assert err_rej.value.reason_code == "model_unavailable"
+
+    # 3. Recovered non-terminal error event before turn.completed + assistant text succeeds
+    stdout_recovered = "\n".join(
+        [
+            json.dumps({"type": "error", "code": "rate_limit_exceeded", "message": "retrying"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json.dumps({"summary": "Recovered clean.", "findings": []}),
+                    },
+                }
+            ),
+            json.dumps({"type": "turn.completed"}),
+        ]
+    )
+    run_rec = Mock(return_value=subprocess.CompletedProcess(["codex"], 0, stdout_recovered, ""))
+    res_rec = CodexRunner(runner_fn=run_rec).run_review(req)
+    assert res_rec.passed is True
+    assert res_rec.summary == "Recovered clean."
+
+    # 4. Deterministic stdout invalid_request_error / permission denied MUST NOT be overridden
+    #    by startup stderr model-metadata warnings into ModelUnavailableError
+    deterministic_events = [
+        {"code": "invalid_request_error", "message": "Invalid parameter: reasoning_effort"},
+        {"message": "invalid_request_error: bad schema"},
+        {"message": "permission denied reading /workspace/secret"},
+        {"code": "permission_denied", "message": "sandbox blocked file open"},
+    ]
+    for err_obj in deterministic_events:
+        stdout_det = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t-det"}),
+                json.dumps({"type": "turn.failed", "error": err_obj}),
+            ]
+        )
+        run_det = Mock(
+            return_value=subprocess.CompletedProcess(
+                ["codex"], 1, stdout=stdout_det, stderr=stderr_meta
+            )
+        )
+        with pytest.raises(RunnerExecutionError) as err_det:
+            CodexRunner(runner_fn=run_det).run_review(req)
+        assert type(err_det.value) is RunnerExecutionError, (
+            f"Expected plain RunnerExecutionError for {err_obj!r}, got {type(err_det.value)}"
+        )
+
+    # 5. Model-unavailable message paired with invalid_request_error still classifies properly
+    stdout_model_invalid_req = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t-mod"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "code": "invalid_request_error",
+                        "message": "The 'gpt-6.3-astra' model is not supported for this account.",
+                    },
+                }
+            ),
+        ]
+    )
+    run_mod_req = Mock(
+        return_value=subprocess.CompletedProcess(
+            ["codex"], 1, stdout=stdout_model_invalid_req, stderr=stderr_meta
+        )
+    )
+    with pytest.raises(ModelUnavailableError) as err_mod_req:
+        CodexRunner(runner_fn=run_mod_req).run_review(req)
+    assert err_mod_req.value.reason_code == "model_unavailable"
+
+
+def test_invocation_error_precedence_and_false_positive_guards(tmp_path: Path) -> None:
+    """Contextual error markers avoid false positives and keep quota/protocol precedence."""
+    # Quota + 429 -> RunnerUnavailableError (quota_exceeded), NOT transient retry
+    err_quota = invocation_error("HTTP 429: insufficient_quota for account")
+    assert type(err_quota) is RunnerUnavailableError
+    assert err_quota.reason_code == "quota_exceeded"
+    assert not is_transient_runner_error("HTTP 429: insufficient_quota")
+
+    # Rate limit / 429 / overload -> TransientRunnerError
+    for transient_msg in (
+        "HTTP 429 Too Many Requests",
+        "status code: 429",
+        "server overloaded_error",
+        "rate_limit_exceeded",
+    ):
+        assert type(invocation_error(transient_msg)) is TransientRunnerError
+        assert is_transient_runner_error(transient_msg)
+
+    # Contextual negatives MUST remain plain RunnerExecutionError (never retry, never failover)
+    for neg_msg in (
+        "syntax error at line 429 in app.py",
+        "file foo.py does not exist",
+        "output-schema warning: invalid field",
+        "invalid JSON: HTTP 503",
+        "invalid_request_error: bad parameter",
+    ):
+        err_neg = invocation_error(neg_msg)
+        assert type(err_neg) is RunnerExecutionError, (
+            f"Misclassified {neg_msg!r} as {type(err_neg)}"
+        )
+        assert not is_transient_runner_error(neg_msg)
+
+    # Structured code with generic message
+    err_code = invocation_error("upstream failed", code="model_not_found")
+    assert type(err_code) is ModelUnavailableError
+    assert err_code.reason_code == "model_unavailable"
+
+
+def test_codex_binary_disappearance_and_missing_readonly_capability(tmp_path: Path) -> None:
+    """Narrow binary spawn classification avoids misclassifying missing cwd or other files."""
+    # 1. Missing executable with valid cwd -> RunnerUnavailableError(binary_missing)
+    missing_bin = str(tmp_path / "deleted-codex")
+    run_missing = Mock(side_effect=FileNotFoundError(2, "No such file or directory", missing_bin))
+    with pytest.raises(RunnerUnavailableError) as err_bin:
+        CodexRunner(codex_bin=missing_bin, runner_fn=run_missing)._invoke(
+            [missing_bin], prompt="hi", cwd=tmp_path, timeout_sec=10
+        )
+    assert err_bin.value.reason_code == "binary_missing"
+
+    # 2. Existing executable + missing cwd -> plain RunnerExecutionError (NOT binary_missing)
+    existing_bin = tmp_path / "real-codex"
+    existing_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    existing_bin.chmod(0o755)
+    missing_cwd = tmp_path / "no-such-dir"
+    run_bad_cwd = Mock(
+        side_effect=FileNotFoundError(2, "No such file or directory", str(missing_cwd))
+    )
+    with pytest.raises(RunnerExecutionError) as err_cwd:
+        CodexRunner(codex_bin=str(existing_bin), runner_fn=run_bad_cwd)._invoke(
+            [str(existing_bin)], prompt="hi", cwd=missing_cwd, timeout_sec=10
+        )
+    assert type(err_cwd.value) is RunnerExecutionError
+
+    # 3. Missing read-only review capability raises RunnerUnavailableError
+    no_ro_cli = _write_fake_codex_cli(
+        tmp_path / "codex_no_ro_avail.py",
+        version="codex-cli 0.105.0",
+        help_text="Options:\n  --full-auto\n  --json\n",
+        argv_log=tmp_path / "no_ro_avail.json",
+    )
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-no-ro",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+a=1\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+    with pytest.raises(RunnerUnavailableError) as err_ro:
+        CodexRunner(codex_bin=str(no_ro_cli)).run_review(review_req)
+    assert err_ro.value.reason_code == "runner_unavailable"
+
+
+def test_truncate_utf8_head_tail_preserves_tail_traceback_and_multibyte_boundaries() -> None:
+    text, truncated, omitted = truncate_utf8_head_tail("header\nfooter", 128)
+    assert text == "header\nfooter"
+    assert truncated is False
+    assert omitted == 0
+
+    head_marker = "START_OF_TEST_RUN_HEADER"
+    tail_traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "forgecruise/review.py", line 42, in run\n'
+        "    assert ok\n"
+        "AssertionError: critical failure at tail\n"
+        "FAILED tests/unit/test_review.py::test_tail_failure - AssertionError"
+    )
+    filler = "".join(
+        f"PASSED tests/unit/test_ok_{i:04d}.py::test_pass  # 中文🚀\n" for i in range(1500)
+    )
+    huge_log = f"{head_marker}\n{filler}{tail_traceback}\n"
+    assert len(huge_log.encode("utf-8")) > 64 * 1024
+
+    out, was_cut, omitted_bytes = truncate_utf8_head_tail(huge_log, 32 * 1024)
+    assert was_cut is True
+    assert omitted_bytes > 0
+    encoded_out = out.encode("utf-8")
+    assert len(encoded_out) <= 32 * 1024
+    assert encoded_out.decode("utf-8") == out
+    assert head_marker in out
+    assert "AssertionError: critical failure at tail" in out
+    assert "FAILED tests/unit/test_review.py::test_tail_failure" in out
+    assert "[omitted " in out
+
+    # Tiny byte budgets still return valid UTF-8 tail without splitting multibyte chars
+    multibyte = "头" * 10 + "🚀" * 20
+    for limit in (1, 2, 3, 4, 8, 15, 24):
+        small_out, small_cut, small_omitted = truncate_utf8_head_tail(multibyte, limit)
+        assert small_cut is True
+        raw_small = small_out.encode("utf-8")
+        assert len(raw_small) <= limit
+        assert raw_small.decode("utf-8") == small_out
+        assert len(raw_small) + small_omitted == len(multibyte.encode("utf-8"))
+
+
+def test_build_coding_prompt_autofix_over_64kib_preserves_tail_traceback_and_verify_log_path(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+    log_path = tmp_path / "fc-verify-run-001-r1.log"
+    log_path.write_text("full sanitized verify log\n", encoding="utf-8")
+
+    filler = "".join(
+        f"tests/unit/test_noise_{i:04d}.py::test_ok PASSED {'x' * 40}\n" for i in range(1400)
+    )
+    tail_error = (
+        "E       AssertionError: expected status 200, got 500\n"
+        "FAILED tests/unit/test_api.py::test_tail_regression\n"
+        "1 failed, 1400 passed in 12.34s"
+    )
+    huge_verify_output = f"=== test session starts ===\n{filler}{tail_error}\n"
+    assert len(huge_verify_output.encode("utf-8")) > 64 * 1024
+
+    prompt = build_coding_prompt(
+        CodingRequest(
+            run_id="run-af-tail",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=1,
+            is_autofix=True,
+            verify_failure_output=huge_verify_output,
+            verify_cmd="pytest -q",
+            verify_log_path=log_path,
+        ),
+        [],
+    )
+    assert f"- Base SHA: `{base_sha}`" in prompt
+    assert f"- Head SHA: `{head_sha}`" in prompt
+    assert "- Verify Command: `pytest -q`" in prompt
+    assert f"- Full Sanitized Verify Failure Log (read-only): `{log_path}`" in prompt
+    assert "=== test session starts ===" in prompt
+    assert "AssertionError: expected status 200, got 500" in prompt
+    assert "FAILED tests/unit/test_api.py::test_tail_regression" in prompt
+    assert "Verification output head+tail truncated:" in prompt
+    assert f"Inspect full sanitized log at `{log_path}`" in prompt
+
+
+def test_skeptic_verify_prompt_emits_prev_head_sha_and_delta_commands(tmp_path: Path) -> None:
+    spec = _sample_spec()
+    base_sha = "1" * 40
+    prev_sha = "2" * 40
+    head_sha = "3" * 40
+    candidate = ReviewFinding(
+        id="run-sk-r1-f1",
+        run_id="run-sk",
+        round_num=1,
+        severity=FindingSeverity.MAJOR,
+        category="correctness",
+        file_path="forgecruise/specs.py",
+        line=10,
+        title="Delta regression",
+        detail="Check against prev_head_sha.",
+    )
+    prompt = build_review_prompt(
+        ReviewRequest(
+            run_id="run-sk",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            prev_head_sha=prev_sha,
+            head_sha=head_sha,
+            round_num=1,
+            review_mode=ReviewMode.SKEPTIC_VERIFY,
+            changed_files=["forgecruise/specs.py"],
+            prior_findings=[candidate],
+        ),
+        allow_shell_inspection=True,
+    )
+    assert f"- Base SHA: `{base_sha}`" in prompt
+    assert f"- Prev Head SHA: `{prev_sha}`" in prompt
+    assert f"- Head SHA: `{head_sha}`" in prompt
+    assert "Committed two-SHA candidate" in prompt
+    assert (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{prev_sha} {head_sha} -- <path>"
+    ) in prompt
+    assert f"(or `{prev_sha}:<path>` for previous revision)" in prompt
+    assert '"incomplete_reason": null' in prompt
+
+
+def test_skeptic_and_ledger_audit_schemas_and_runners_handle_incomplete_reason(
+    tmp_path: Path,
+) -> None:
+    # All four exported schemas include `incomplete_reason`
+    for schema_str, is_strict in (
+        (SKEPTIC_VERIFY_JSON_SCHEMA, False),
+        (CODEX_SKEPTIC_VERIFY_JSON_SCHEMA, True),
+        (LEDGER_AUDIT_JSON_SCHEMA, False),
+        (CODEX_LEDGER_AUDIT_JSON_SCHEMA, True),
+    ):
+        parsed = json.loads(schema_str)
+        assert "incomplete_reason" in parsed["properties"]
+        if is_strict:
+            assert "incomplete_reason" in parsed["required"]
+
+    spec = _sample_spec()
+    for mode, payload in (
+        (
+            ReviewMode.SKEPTIC_VERIFY,
+            {
+                "summary": "Could not inspect candidate file",
+                "verdicts": [],
+                "incomplete_reason": "Missing blob for app/calc.py",
+            },
+        ),
+        (
+            ReviewMode.LEDGER_AUDIT,
+            {
+                "summary": "Could not inspect ledger file",
+                "resolutions": [],
+                "incomplete_reason": "Missing prev revision blob",
+            },
+        ),
+    ):
+        req = ReviewRequest(
+            run_id="run-inc-mode",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            review_mode=mode,
+            changed_files=["forgecruise/specs.py"],
+        )
+
+        # CodexRunner
+        def _codex_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            line = json.dumps({"type": "message", "text": json.dumps(_payload)})
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{line}\n", stderr="")
+
+        codex_res = CodexRunner(codex_bin="codex", runner_fn=_codex_fn).run_review(req)
+        assert codex_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert codex_res.incomplete_reason == payload["incomplete_reason"]
+
+        # AntigravityRunner (structured_output path)
+        def _agy_structured_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            env = {
+                "status": "SUCCESS",
+                "response": json.dumps(_payload),
+                "structured_output": _payload,
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"type": "result", **env}) + "\n", stderr=""
+            )
+
+        agy_res = AntigravityRunner(agy_bin="agy", runner_fn=_agy_structured_fn).run_review(req)
+        assert agy_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert agy_res.incomplete_reason == payload["incomplete_reason"]
+
+        # AntigravityRunner (text fallback path without structured_output)
+        def _agy_text_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            env = {
+                "status": "SUCCESS",
+                "response": json.dumps(_payload),
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"type": "result", **env}) + "\n", stderr=""
+            )
+
+        agy_text_res = AntigravityRunner(agy_bin="agy", runner_fn=_agy_text_fn).run_review(req)
+        assert agy_text_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert agy_text_res.incomplete_reason == payload["incomplete_reason"]

@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +19,8 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forgecruise.config import WorkspaceContext, state_dir_path
+from forgecruise.config import RunnerKind, WorkspaceContext, state_dir_path
+from forgecruise.detect import RunnerCapabilities, probe_runner_capabilities
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
     Lesson,
@@ -39,6 +40,7 @@ from forgecruise.runners._protocol import (
     RunnerExecutionError,
     RunnerTimeoutError,
     SubprocessFn,
+    _export_runner_json_schema,
     extract_final_json_object,
     format_timeout_partial_output,
     invocation_error,
@@ -175,65 +177,12 @@ class HarnessEvaluatorAdapter(Protocol):
         ...
 
 
-def _normalize_schema_node(
-    node: Any,
-    defs: Mapping[str, Any],
-    *,
-    seen_refs: frozenset[str] = frozenset(),
-) -> Any:
-    """Recursively normalize a Pydantic JSON Schema node for strict OpenAI/Codex wire schemas."""
-    if isinstance(node, list):
-        return [_normalize_schema_node(item, defs, seen_refs=seen_refs) for item in node]
-    if not isinstance(node, dict):
-        return node
-
-    if "$ref" in node:
-        ref = str(node["$ref"])
-        prefix = "#/$defs/"
-        if ref.startswith(prefix):
-            ref_name = ref[len(prefix) :]
-            if ref_name in defs and ref_name not in seen_refs:
-                resolved = _normalize_schema_node(
-                    defs[ref_name],
-                    defs,
-                    seen_refs=seen_refs | {ref_name},
-                )
-                return resolved
-
-    cleaned: dict[str, Any] = {}
-    for key, value in node.items():
-        if key in {"$defs", "title", "default"}:
-            continue
-        if key == "properties" and isinstance(value, dict):
-            cleaned["properties"] = {
-                prop_name: _normalize_schema_node(prop_schema, defs, seen_refs=seen_refs)
-                for prop_name, prop_schema in value.items()
-            }
-            continue
-        cleaned[key] = _normalize_schema_node(value, defs, seen_refs=seen_refs)
-
-    if cleaned.get("type") == "object" or "properties" in cleaned:
-        cleaned["type"] = "object"
-        props = cleaned.get("properties")
-        if isinstance(props, dict):
-            cleaned["required"] = list(props.keys())
-        else:
-            cleaned["properties"] = {}
-            cleaned["required"] = []
-        cleaned["additionalProperties"] = False
-
-    return cleaned
-
-
 def build_strict_json_schema(model_cls: type[BaseModel]) -> dict[str, Any]:
     """Generate a self-contained strict OpenAI/Codex-compatible JSON Schema for `model_cls`."""
-    raw = model_cls.model_json_schema()
-    defs = raw.get("$defs")
-    defs_map: Mapping[str, Any] = defs if isinstance(defs, dict) else {}
-    normalized = _normalize_schema_node(raw, defs_map)
-    if not isinstance(normalized, dict):
+    parsed = json.loads(_export_runner_json_schema(model_cls, openai_strict=True))
+    if not isinstance(parsed, dict):
         raise ValueError("Expected object root JSON Schema")
-    return normalized
+    return parsed
 
 
 def build_evaluator_prompt(brief: HarnessEvaluationBrief) -> str:
@@ -257,8 +206,9 @@ def build_evaluator_prompt(brief: HarnessEvaluationBrief) -> str:
         "(`spec_proposals`) whenever a recurring review pattern can be prevented by guidance.",
         "- Never propose duplicating an existing Spec listed in `active_specs`.",
         "- Never propose overwriting an existing `active` Lesson; if `stale_active_lesson_ids` "
-        "contains stale globs, record human-actionable advice in `stale_lesson_notes` and/or "
-        "propose a new candidate Lesson referencing `replaces_stale_lesson_id`.",
+        "or `partially_stale_active_lesson_ids` contains stale or partially unmatched globs, "
+        "record human-actionable advice in `stale_lesson_notes` and/or propose a new candidate "
+        "Lesson referencing `replaces_stale_lesson_id`.",
         "- Keep every Spec proposal tightly scoped with concrete, narrow, non-empty "
         "`allowed_paths` (never `**` or `*`).",
         "- Emit strictly one valid JSON object matching the EvaluationDecision schema.",
@@ -284,6 +234,8 @@ class SubprocessHarnessEvaluator:
         timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC,
         runner_fn: SubprocessFn | None = None,
         stop_event: threading.Event | None = None,
+        capabilities: RunnerCapabilities | None = None,
+        probe_capabilities_fn: Callable[[], RunnerCapabilities] | None = None,
     ) -> None:
         self.runner_kind: Literal["codex", "antigravity"] = runner_kind
         default_bin = "codex" if runner_kind == "codex" else "agy"
@@ -294,7 +246,51 @@ class SubprocessHarnessEvaluator:
         self.timeout_sec = timeout_sec
         self._runner_fn = runner_fn
         self._stop_event = stop_event
+        if capabilities is not None:
+            if capabilities.runner.strip().lower() != self.runner_kind:
+                raise ValueError(
+                    f"Expected {self.runner_kind} RunnerCapabilities, got {capabilities.runner!r}"
+                )
+            self._capabilities: RunnerCapabilities | None = capabilities.model_copy(deep=True)
+        else:
+            self._capabilities = None
+        self._probe_capabilities_fn = probe_capabilities_fn
         self.last_cwd: Path | None = None
+
+    def probe_capabilities(self, *, bypass_cache: bool = False) -> RunnerCapabilities:
+        """Return probed `RunnerCapabilities` for this evaluator's Codex CLI binary."""
+        if self._capabilities is not None and not bypass_cache:
+            return self._capabilities.model_copy(deep=True)
+        if self._probe_capabilities_fn is not None:
+            return self._probe_capabilities_fn()
+        if self._runner_fn is not None:
+            return RunnerCapabilities(
+                runner=RunnerKind.CODEX.value,
+                binary=self.binary,
+                available=True,
+                coding_flags=["--approve-for-me", "--ephemeral"],
+                review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
+                supports_readonly_review=True,
+                requires_explicit_consent=False,
+                error=None,
+            )
+        return probe_runner_capabilities(
+            RunnerKind.CODEX,
+            binary=self.binary,
+            bypass_cache=bypass_cache,
+        )
+
+    def _codex_review_flags(self) -> list[str]:
+        caps = self.probe_capabilities()
+        if not caps.supports_readonly_review or not caps.review_flags:
+            detail = caps.error or (
+                f"Codex binary {self.binary!r} does not advertise `--sandbox read-only` "
+                "for read-only evaluation."
+            )
+            raise RunnerExecutionError(
+                f"Codex read-only evaluation unavailable for {self.binary!r}: {detail}"
+            )
+        return list(caps.review_flags)
 
     def _run_process(
         self,
@@ -362,8 +358,10 @@ class SubprocessHarnessEvaluator:
     ) -> EvaluationDecision:
         """Execute the evaluator in a fresh isolated read-only temp cwd with 0 Lessons."""
         prompt = build_evaluator_prompt(brief)
-        strict_schema = build_strict_json_schema(EvaluationDecision)
-        schema_json = json.dumps(strict_schema, separators=(",", ":"), sort_keys=True)
+        schema_json = _export_runner_json_schema(
+            EvaluationDecision,
+            openai_strict=(self.runner_kind == "codex"),
+        )
 
         with tempfile.TemporaryDirectory(prefix="fc-harness-eval-") as raw_tmp:
             tmp_root = Path(raw_tmp)
@@ -373,6 +371,7 @@ class SubprocessHarnessEvaluator:
             self.last_cwd = ro_cwd
             try:
                 if self.runner_kind == "codex":
+                    review_flags = self._codex_review_flags()
                     schema_path = tmp_root / "decision_schema.json"
                     schema_path.write_text(schema_json, encoding="utf-8")
                     argv = [
@@ -380,8 +379,7 @@ class SubprocessHarnessEvaluator:
                         "exec",
                         "--json",
                         "--skip-git-repo-check",
-                        "--sandbox",
-                        "read-only",
+                        *review_flags,
                         "--output-schema",
                         str(schema_path),
                     ]
@@ -405,7 +403,7 @@ class SubprocessHarnessEvaluator:
                             stderr.strip() or stdout.strip() or f"exit {returncode}"
                         )
                         raise invocation_error(f"codex evaluator failed: {detail}")
-                    text = _extract_codex_text(stdout)
+                    text = _extract_codex_text(stdout, final_only=True)
                     parsed = extract_final_json_object(
                         text,
                         expected_key="summary",
@@ -619,6 +617,9 @@ def _resolve_proposal_branches(
     else:
         base = None
 
+    if base == target:
+        base = None
+
     return target, base
 
 
@@ -688,6 +689,11 @@ def _render_evaluation_report(
         lines.append(
             f"- **Stale Active Lessons (Human Action Needed)**: "
             f"{', '.join(brief.stale_active_lesson_ids)}"
+        )
+    if brief.partially_stale_active_lesson_ids:
+        lines.append(
+            f"- **Partially Stale Active Lessons (Human Review Advised)**: "
+            f"{', '.join(brief.partially_stale_active_lesson_ids)}"
         )
 
     if result.decision is not None:

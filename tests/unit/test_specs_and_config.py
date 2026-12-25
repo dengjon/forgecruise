@@ -1205,10 +1205,12 @@ def test_review_policy_config_layers_and_review_request_isolation(
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     temp_repo: Path, tmp_path: Path
 ) -> None:
+    import warnings
+
     from forgecruise.config import resolve_workspace
     from forgecruise.factory import build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
-    from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
+    from forgecruise.models import FindingVerificationVerdict, ReviewResult
     from forgecruise.runners.antigravity import AntigravityRunner
     from forgecruise.runners.codex import CodexRunner
 
@@ -1217,37 +1219,64 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     assert default_policy.skeptic_verifier_runner is None
     assert default_policy.skeptic_verifier_model is None
     assert default_policy.skeptic_verifier_effort is None
-    assert default_policy.shard_large_diffs is True
-    assert default_policy.max_inline_diff_bytes == 128 * 1024
-    assert default_policy.shard_diff_threshold_bytes == 96 * 1024
-    assert default_policy.max_review_shards == 8
-    assert default_policy.max_parallel_shards == 3
-    assert default_policy.max_coverage_recovery_shards == 6
-    assert default_policy.fail_closed_on_tier1_truncation is True
 
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_inline_diff_bytes=8192)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_inline_diff_bytes=600 * 1024)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=600 * 1024)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=25)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=9)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_coverage_recovery_shards=-1)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_coverage_recovery_shards=25)
+    # Deprecated sharding / Tier-1 coverage keys are tolerated with DeprecationWarning
+    legacy_payload = {
+        "max_inline_diff_bytes": 128 * 1024,
+        "shard_large_diffs": True,
+        "shard_diff_threshold_bytes": 96 * 1024,
+        "max_review_shards": 8,
+        "max_parallel_shards": 3,
+        "max_coverage_recovery_shards": 6,
+        "fail_closed_on_tier1_truncation": True,
+        "skeptic_verifier_mode": "blocking_only",
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_legacy = ReviewPolicyConfig.model_validate(legacy_payload)
+    assert loaded_legacy.skeptic_verifier_mode == "blocking_only"
+    assert any(
+        issubclass(w.category, DeprecationWarning) and "max_inline_diff_bytes" in str(w.message)
+        for w in caught
+    )
+
+    # Deprecated keys also load cleanly from config.yaml and local.yaml without crashing
+    cfg_path = temp_repo / ".forgecruise" / "config.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    raw_cfg["review_policy"] = {
+        "max_inline_diff_bytes": 65536,
+        "fail_closed_on_tier1_truncation": False,
+        "max_stagnant_rounds": 2,
+    }
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    local_path = temp_repo / ".forgecruise" / "local.yaml"
+    local_path.write_text(
+        yaml.safe_dump(
+            {
+                "review_policy": {
+                    "shard_large_diffs": False,
+                    "max_review_shards": 4,
+                    "max_parallel_shards": 2,
+                    "max_coverage_recovery_shards": 3,
+                    "shard_diff_threshold_bytes": 32768,
+                    "skeptic_verifier_mode": "off",
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    try:
+        with warnings.catch_warnings(record=True) as yaml_warnings:
+            warnings.simplefilter("always")
+            loaded_cfg = load_config(temp_repo, apply_overrides=True)
+        assert loaded_cfg.review_policy.max_stagnant_rounds == 2
+        assert loaded_cfg.review_policy.skeptic_verifier_mode == "off"
+        assert any(issubclass(w.category, DeprecationWarning) for w in yaml_warnings)
+    finally:
+        local_path.unlink(missing_ok=True)
 
     # Model shapes
-    shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)
     verdict = FindingVerificationVerdict(
         finding_id="run-001-r0-f1",
         confirmed=False,
@@ -1255,7 +1284,7 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         rationale="Already guarded.",
     )
     res = ReviewResult(summary="ok", verdicts=[verdict])
-    assert shard.index == 1 and res.verdicts[0].finding_id == "run-001-r0-f1"
+    assert res.verdicts[0].finding_id == "run-001-r0-f1"
 
     # CLI _build_engine wires dedicated skeptic_verifier_runner from review_policy
     cfg = load_config(temp_repo).model_copy(
@@ -1292,13 +1321,13 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
-    # Multi-project layered merge preserves shard/skeptic fields
+    # Multi-project layered merge preserves skeptic/audit fields and tolerates deprecated keys
     ws_root = tmp_path / "ws-skeptic"
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="blocking_only",
             skeptic_verifier_runner=RunnerKind.CODEX,
-            max_review_shards=8,
+            final_audit_max_subcalls=6,
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1309,16 +1338,19 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {"max_parallel_shards": 4},
+                "review_policy": {"max_stagnant_rounds": 3, "max_parallel_shards": 4},
             }
         ),
         encoding="utf-8",
     )
-    merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    with warnings.catch_warnings(record=True) as ws_warnings:
+        warnings.simplefilter("always")
+        merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
     assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
-    assert merged_ctx.config.review_policy.max_review_shards == 8
-    assert merged_ctx.config.review_policy.max_parallel_shards == 4
+    assert merged_ctx.config.review_policy.final_audit_max_subcalls == 6
+    assert merged_ctx.config.review_policy.max_stagnant_rounds == 3
+    assert any(issubclass(w.category, DeprecationWarning) for w in ws_warnings)
 
 
 def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(
@@ -2487,3 +2519,209 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
         )
         is False
     )
+
+
+def test_safe_load_yaml_loader_resolution_fallback_and_wrappers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify `_yaml.safe_load_yaml` parity across `CSafeLoader` and `SafeLoader` fallback."""
+    from forgecruise._yaml import _resolve_safe_loader, safe_load_yaml
+
+    # 1. Dynamic loader selection: prefer CSafeLoader when present, fall back cleanly when absent
+    if hasattr(yaml, "CSafeLoader"):
+        assert _resolve_safe_loader() is yaml.CSafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.delattr(yaml, "CSafeLoader", raising=False)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.setattr(yaml, "CSafeLoader", None)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    # 2. Exercise identical safe parsing, Unicode/BOM, unsafe tag rejection, and wrapper errors
+    #    on both CSafeLoader (when installed) and monkeypatched SafeLoader fallback.
+    modes: list[str] = ["fallback_safe"]
+    if hasattr(yaml, "CSafeLoader"):
+        modes.insert(0, "csafe")
+
+    sample_doc = (
+        "\ufeff"
+        "id: FIX-001\n"
+        "title: '中文 / 日本語 / 🚀'\n"
+        "count: 42\n"
+        "ratio: 1.5\n"
+        "enabled: true\n"
+        "optional: null\n"
+        "items:\n"
+        "  - alpha\n"
+        "  - beta\n"
+        "dup: first\n"
+        "dup: second\n"
+    )
+    valid_spec_raw = (
+        "\ufeff---\n"
+        "id: FIX-001\n"
+        "title: 'Unicode Spec 测试'\n"
+        "kind: fix\n"
+        "status: draft\n"
+        "target_branch: main\n"
+        "allowed_paths:\n"
+        "  - forgecruise/\n"
+        "---\n\n"
+        "## Goal\n"
+        "Verify safe YAML loading.\n"
+    )
+    bad_spec_raw = "---\nid: [unclosed\n---\n\n## Goal\nMalformed.\n"
+    unsafe_spec_raw = "---\nid: !!python/object/apply:os.system ['id']\n---\n\n## Goal\nUnsafe.\n"
+
+    parsed_by_mode: dict[str, object] = {}
+    for mode in modes:
+        with monkeypatch.context() as mp:
+            if mode == "fallback_safe":
+                mp.delattr(yaml, "CSafeLoader", raising=False)
+                assert _resolve_safe_loader() is yaml.SafeLoader
+            else:
+                assert _resolve_safe_loader() is yaml.CSafeLoader
+
+            # Mappings, lists, scalars, Unicode, BOM, and last-key-wins semantics
+            parsed = safe_load_yaml(sample_doc)
+            assert parsed == {
+                "id": "FIX-001",
+                "title": "中文 / 日本語 / 🚀",
+                "count": 42,
+                "ratio": 1.5,
+                "enabled": True,
+                "optional": None,
+                "items": ["alpha", "beta"],
+                "dup": "second",
+            }
+            parsed_by_mode[mode] = parsed
+
+            # Empty / comment-only inputs -> None
+            assert safe_load_yaml("") is None
+            assert safe_load_yaml("   \n# comment only\n") is None
+
+            # Unsafe YAML construction tags rejected on both loader paths
+            for unsafe_raw in (
+                "!!python/object/apply:os.system ['echo pwned']",
+                "!!python/tuple [1, 2]",
+            ):
+                with pytest.raises(yaml.YAMLError):
+                    safe_load_yaml(unsafe_raw)
+
+            # Spec parsing + _read_frontmatter_id wrapper behavior
+            spec = parse_spec_markdown(valid_spec_raw, slug="unicode-spec")
+            assert spec.id == "FIX-001"
+            assert spec.title == "Unicode Spec 测试"
+
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(bad_spec_raw, slug="bad-spec")
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(unsafe_spec_raw, slug="unsafe-spec")
+
+            repo_dir = tmp_path / f"yaml-mode-{mode}"
+            repo_dir.mkdir()
+            spec_store = FilesystemSpecStore(repo_dir / "specs", repo_root=repo_dir)
+            spec_store.ensure_dirs()
+            good_file = spec_store.active_dir / "FIX-001-unicode" / "spec.md"
+            good_file.parent.mkdir(parents=True)
+            good_file.write_text(valid_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(good_file) == "FIX-001"
+
+            bad_file = spec_store.active_dir / "FIX-002-bad" / "spec.md"
+            bad_file.parent.mkdir(parents=True)
+            bad_file.write_text(bad_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(bad_file) is None
+
+            unsafe_file = spec_store.active_dir / "FIX-003-unsafe" / "spec.md"
+            unsafe_file.parent.mkdir(parents=True)
+            unsafe_file.write_text(unsafe_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(unsafe_file) is None
+
+            # Config loading + ConfigError wrapping on malformed/unsafe YAML
+            cfg_file = repo_dir / ".forgecruise" / "config.yaml"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(
+                "\ufeffproject_name: 'demo-中文'\ndefault_branch: main\n",
+                encoding="utf-8",
+            )
+            loaded_cfg = load_config(repo_dir, apply_overrides=False)
+            assert loaded_cfg.project_name == "demo-中文"
+
+            cfg_file.write_text("project_name: [unclosed\n", encoding="utf-8")
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+            cfg_file.write_text(
+                "project_name: !!python/object/apply:os.system ['id']\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+    if len(parsed_by_mode) == 2:
+        assert parsed_by_mode["csafe"] == parsed_by_mode["fallback_safe"]
+
+
+def test_council_unavailable_seat_policy_config_validation_and_no_fallback_models(
+    tmp_path: Path,
+) -> None:
+    """CouncilPolicyConfig validates unavailable_seat_policy and forbids model fallback keys."""
+    from forgecruise.config import (
+        CouncilMemberConfig,
+        CouncilPolicyConfig,
+        ReviewPolicyConfig,
+        deep_merge_config_dicts,
+    )
+    from pydantic import ValidationError
+
+    # 1. Default is peer_runner; whitespace/case normalization works
+    default_cfg = CouncilPolicyConfig()
+    assert default_cfg.unavailable_seat_policy == "peer_runner"
+
+    normalized = CouncilPolicyConfig.model_validate(
+        {"mode": " BLOCKING ", "unavailable_seat_policy": " FAIL_CLOSED "}
+    )
+    assert normalized.mode == "blocking"
+    assert normalized.unavailable_seat_policy == "fail_closed"
+
+    with pytest.raises(ValidationError):
+        CouncilPolicyConfig.model_validate({"unavailable_seat_policy": "downgrade_model"})
+
+    # 2. Strict no-model-downgrade invariant: fallback_models / model_candidates forbidden
+    for forbidden_key in ("fallback_models", "model_candidates"):
+        with pytest.raises(ValidationError):
+            CouncilMemberConfig.model_validate(
+                {"runner": "codex", "model": "gpt-6.3-astra", forbidden_key: ["gpt-6-luna"]}
+            )
+        with pytest.raises(ValidationError):
+            CouncilPolicyConfig.model_validate({forbidden_key: ["gpt-6-luna"]})
+
+    # 3. Layered deep_merge_config_dicts override & council: null / members: [] preservation
+    base = {
+        "review_policy": {
+            "council": {
+                "mode": "blocking",
+                "unavailable_seat_policy": "peer_runner",
+                "members": [{"runner": "codex", "model": "gpt-6.3-astra"}],
+            }
+        }
+    }
+    override = {
+        "review_policy": {
+            "council": {
+                "unavailable_seat_policy": "fail_closed",
+                "members": [],
+            }
+        }
+    }
+    merged = deep_merge_config_dicts(base, override)
+    rp = ReviewPolicyConfig.model_validate(merged["review_policy"])
+    assert rp.council.mode == "blocking"
+    assert rp.council.unavailable_seat_policy == "fail_closed"
+    assert rp.council.members == []
+
+    null_council = ReviewPolicyConfig.model_validate({"council": None})
+    assert null_council.council.unavailable_seat_policy == "peer_runner"
+    assert null_council.council.members == []

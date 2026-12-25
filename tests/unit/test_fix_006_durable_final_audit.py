@@ -47,7 +47,6 @@ from forgecruise.projections import open_readonly_runtime_store
 from forgecruise.review import (
     ReadOnlyReviewViolationError,
     ReviewOrchestrator,
-    plan_final_blocker_audit_subcalls,
 )
 from forgecruise.runners._protocol import RunnerExecutionError, build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
@@ -449,15 +448,33 @@ def test_full_policy_clean_pass_with_truncation_and_opt_out_knob(
             "protected_branches": [],
             "review_policy": ReviewPolicyConfig(
                 scope_policy=ReviewScopePolicy.FULL,
-                shard_large_diffs=False,
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=False,
                 final_audit_on_truncation=True,
                 skeptic_verifier_mode="off",
             ),
         }
     )
-    runner = MockRunner({"FIX-001": MockScenario(initial_files={"app/full_big.py": big_file})})
+
+    def _truncated_full_handler(req: ReviewRequest) -> ReviewResult:
+        if req.review_mode == ReviewMode.FULL:
+            return ReviewResult(
+                summary="Clean with reported truncation",
+                findings=[],
+                diff_coverage_ratio=0.6,
+                tier1_coverage_ratio=0.6,
+                truncated_bytes=4096,
+                tier1_truncated_bytes=4096,
+                truncated_files=list(req.changed_files),
+            )
+        return ReviewResult(summary="Final audit clean", findings=[])
+
+    runner = MockRunner(
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/full_big.py": big_file},
+                review_handler=_truncated_full_handler,
+            )
+        }
+    )
     engine, spec_store, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg_on, runner=runner)
     spec = spec_store.create_spec(
         kind=SpecKind.FIX,
@@ -479,7 +496,14 @@ def test_full_policy_clean_pass_with_truncation_and_opt_out_knob(
             )
         }
     )
-    runner2 = MockRunner({"FIX-002": MockScenario(initial_files={"app/full_big2.py": big_file})})
+    runner2 = MockRunner(
+        {
+            "FIX-002": MockScenario(
+                initial_files={"app/full_big2.py": big_file},
+                review_handler=_truncated_full_handler,
+            )
+        }
+    )
     engine2, spec_store2, _, _ = _make_engine(temp_repo, runtime_store, cfg=cfg_off, runner=runner2)
     spec2 = spec_store2.create_spec(
         kind=SpecKind.FIX,
@@ -496,6 +520,8 @@ def test_full_policy_clean_pass_with_truncation_and_opt_out_knob(
 def test_trigger_matrix_round1_truncation_and_both_triggers_single_audit(
     temp_repo: Path, runtime_store: RuntimeStore
 ) -> None:
+    from forgecruise.models import CodeAnchor, LedgerResolutionVerdict
+
     _create_branch(temp_repo, "feat/trunc-r1")
     big_file = "\n".join(f"LINE_{i:04d} = '{'x' * 70}'" for i in range(420)) + "\n"
 
@@ -505,31 +531,64 @@ def test_trigger_matrix_round1_truncation_and_both_triggers_single_audit(
             "protected_branches": [],
             "review_policy": ReviewPolicyConfig(
                 scope_policy=ReviewScopePolicy.FROZEN_DELTA,
-                shard_large_diffs=False,
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=False,
                 final_audit_on_truncation=True,
                 skeptic_verifier_mode="off",
             ),
         }
     )
+
+    def _r0_trunc_handler(req: ReviewRequest) -> ReviewResult:
+        if req.review_mode == ReviewMode.FULL:
+            return ReviewResult(
+                summary="Found 1 issue with truncation",
+                findings=[
+                    ReviewFinding(
+                        id=f"{req.run_id}-r0-f1",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/big.py",
+                        line=421,
+                        title="VAL must be 1",
+                        detail="Fix VAL.",
+                    )
+                ],
+                diff_coverage_ratio=0.5,
+                tier1_coverage_ratio=0.5,
+                truncated_bytes=4096,
+                tier1_truncated_bytes=4096,
+                truncated_files=["app/big.py"],
+            )
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(
+                summary="Resolved",
+                ledger_resolutions=[
+                    LedgerResolutionVerdict(
+                        finding_id=f.id,
+                        status="resolved",
+                        rationale="VAL fixed to 1",
+                        anchors=[
+                            CodeAnchor(
+                                side="head",
+                                file_path="app/big.py",
+                                start_line=421,
+                                end_line=421,
+                                quote="VAL = 1",
+                            )
+                        ],
+                    )
+                    for f in req.prior_findings
+                ],
+            )
+        return ReviewResult(summary="Clean", findings=[])
+
     runner = MockRunner(
         {
             "FIX-001": MockScenario(
                 initial_files={"app/big.py": big_file + "VAL = 0\n"},
                 autofix_files_by_round={1: {"app/big.py": big_file + "VAL = 1\n"}},
-                findings_by_round={
-                    0: [
-                        MockFindingSpec(
-                            severity=FindingSeverity.MAJOR,
-                            file_path="app/big.py",
-                            line=421,
-                            title="VAL must be 1",
-                            detail="Fix VAL.",
-                        )
-                    ],
-                    1: [],
-                },
+                review_handler=_r0_trunc_handler,
             )
         }
     )
@@ -543,9 +602,9 @@ def test_trigger_matrix_round1_truncation_and_both_triggers_single_audit(
     spec_store.mark_ready(spec.id)
     run = engine.tick(spec_id=spec.id)[0]
     assert run.phase == RunPhase.MERGED
-    # 1 logical FINAL_BLOCKER_AUDIT at Round 1 (may fan out into <= final_audit_max_subcalls)
+    # 1 logical FINAL_BLOCKER_AUDIT at Round 1
     r1_audits = [c for c in runner.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]
-    assert 1 <= len(r1_audits) <= cfg.review_policy.final_audit_max_subcalls
+    assert len(r1_audits) == 1
     assert {c.round_num for c in r1_audits} == {1}
     assert [
         c.review_mode
@@ -572,6 +631,24 @@ def test_trigger_matrix_round1_truncation_and_both_triggers_single_audit(
         allowed_paths=["app/"],
     )
     spec_store.mark_ready(promo.id)
+    runner.register_scenario(
+        promo.id,
+        MockScenario(
+            review_handler=lambda req: (
+                ReviewResult(
+                    summary="Clean with truncation",
+                    findings=[],
+                    diff_coverage_ratio=0.5,
+                    tier1_coverage_ratio=0.5,
+                    truncated_bytes=4096,
+                    tier1_truncated_bytes=4096,
+                    truncated_files=["app/huge_promo.py"],
+                )
+                if req.review_mode == ReviewMode.FULL
+                else ReviewResult(summary="Final audit clean", findings=[])
+            )
+        ),
+    )
     p_run = engine.tick(spec_id=promo.id)[0]
     assert p_run.phase == RunPhase.MERGED
     promo_audit_started = [
@@ -583,7 +660,7 @@ def test_trigger_matrix_round1_truncation_and_both_triggers_single_audit(
     final_audit_calls = [
         c for c in runner.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
     ]
-    assert 1 <= len(final_audit_calls) <= cfg.review_policy.final_audit_max_subcalls
+    assert len(final_audit_calls) == 1
     assert runtime_store.get_review_audit_state(p_run.id).had_tier1_truncation is True
 
 
@@ -730,9 +807,7 @@ def test_final_audit_subcall_cap_prompt_format_and_readonly_worktree_guard(
             allowed_paths=["app/"],
         )
         policy = ReviewPolicyConfig(
-            max_inline_diff_bytes=20 * 1024,
             final_audit_max_subcalls=2,
-            fail_closed_on_tier1_truncation=False,
             skeptic_verifier_mode="off",
         )
         runner = MockRunner()
@@ -750,11 +825,11 @@ def test_final_audit_subcall_cap_prompt_format_and_readonly_worktree_guard(
             omitted_tier1_files=["app/d.py"],
         )
         assert res.completion_status == ReviewCompletionStatus.COMPLETE
-        # Strictly bounded by final_audit_max_subcalls == 2
-        assert len(runner.review_calls) <= 2
-        assert all(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in runner.review_calls)
-        # Previously omitted Tier-1 file `app/d.py` is prioritized into subcall 1!
+        # Single pinned-ref FINAL_BLOCKER_AUDIT call covering all files and focus file
+        assert len(runner.review_calls) == 1
+        assert runner.review_calls[0].review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
         assert "app/d.py" in runner.review_calls[0].changed_files
+        assert "app/d.py" in runner.review_calls[0].omitted_tier1_files
         prompt = build_review_prompt(runner.review_calls[0])
         assert "Final Blocker Audit" in prompt
         assert "app/d.py" in prompt
@@ -896,16 +971,30 @@ def test_dispatch_to_converge_stage_reentry_no_double_spend_and_restores_state(
             "dispatch_verify_cmd": "true",
             "converge_verify_cmd": "pytest -q",
             "review_policy": ReviewPolicyConfig(
-                shard_large_diffs=False,
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=False,
                 final_audit_on_truncation=True,
                 skeptic_verifier_mode="off",
             ),
         }
     )
     dispatch_runner = MockRunner(
-        {"FIX-001": MockScenario(initial_files={"app/big_stage.py": big_file})}
+        {
+            "FIX-001": MockScenario(
+                initial_files={"app/big_stage.py": big_file},
+                review_handler=lambda req: (
+                    ReviewResult(
+                        summary="Clean with truncation",
+                        findings=[],
+                        diff_coverage_ratio=0.5,
+                        tier1_coverage_ratio=0.5,
+                        truncated_bytes=4096,
+                        tier1_truncated_bytes=4096,
+                        truncated_files=["app/big_stage.py"],
+                    )
+                    if req.review_mode == ReviewMode.FULL
+                    else ReviewResult(summary="Audit clean", findings=[])
+                ),
+            )
+        }
     )
     converge_review_runner = MockRunner()
     engine, spec_store, _, _ = _make_engine(
@@ -1043,9 +1132,6 @@ def test_base_drift_invalidates_old_audited_head_sha_and_requires_fresh_delta_ve
             "protected_branches": [],
             "merge_freshness_policy": MergeFreshnessPolicy.TRIAL_MERGE_VERIFY,
             "review_policy": ReviewPolicyConfig(
-                shard_large_diffs=False,
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=False,
                 final_audit_on_truncation=True,
                 skeptic_verifier_mode="off",
             ),
@@ -1071,6 +1157,19 @@ def test_base_drift_invalidates_old_audited_head_sha_and_requires_fresh_delta_ve
                         )
                     }
                 },
+                review_handler=lambda req: (
+                    ReviewResult(
+                        summary="Clean with truncation",
+                        findings=[],
+                        diff_coverage_ratio=0.5,
+                        tier1_coverage_ratio=0.5,
+                        truncated_bytes=4096,
+                        tier1_truncated_bytes=4096,
+                        truncated_files=["app/big_drift.py"],
+                    )
+                    if req.review_mode == ReviewMode.FULL
+                    else ReviewResult(summary="Clean", findings=[])
+                ),
             )
         }
     )
@@ -1230,39 +1329,11 @@ def test_concurrent_runs_sharing_convergence_loop_have_zero_state_crosstalk(
         engine.sandbox.cleanup_worktree(wt_b)
 
 
-def test_final_audit_planner_keeps_shrunk_omitted_tier1_file_in_priority_one() -> None:
-    """Previously omitted Tier-1 files stay Priority 1 even if byte intervals exceed new EOF."""
-    small_omitted = (
-        "diff --git a/app/z_shrunk.py b/app/z_shrunk.py\n"
-        "--- a/app/z_shrunk.py\n"
-        "+++ b/app/z_shrunk.py\n"
-        "@@ -1,2 +1,2 @@\n"
-        "-OLD = 1\n"
-        "+NEW = 2\n"
-    )
-    large_other = (
-        "diff --git a/app/a_other.py b/app/a_other.py\n"
-        "--- a/app/a_other.py\n"
-        "+++ b/app/a_other.py\n"
-        "@@ -1,20 +1,20 @@\n" + "".join(f"+OTHER_{idx} = '{'x' * 60}'\n" for idx in range(20))
-    )
-    diff_text = large_other + small_omitted
-    plan = plan_final_blocker_audit_subcalls(
-        diff_text,
-        max_inline_diff_bytes=500,
-        max_subcalls=1,
-        omitted_tier1_files=["app/z_shrunk.py"],
-        omitted_tier1_intervals={"app/z_shrunk.py": [(5000, 6000)]},
-    )
-    assert len(plan.shards) == 1
-    assert "app/z_shrunk.py" in plan.shards[0].shard.files
-
-
 def test_final_audit_clean_pass_with_tier1_truncation_preserves_warning_in_pr_comment(
     temp_repo: Path,
     runtime_store: RuntimeStore,
 ) -> None:
-    """Under fail_closed=False, a passing truncated final audit still surfaces its warning."""
+    """A passing final audit reporting residual truncation preserves its warning in PR comments."""
     _create_branch(temp_repo, "feat/warn-promo")
     _commit_on_branch(
         temp_repo,
@@ -1275,8 +1346,6 @@ def test_final_audit_clean_pass_with_tier1_truncation_preserves_warning_in_pr_co
             "protected_branches": [],
             "review_policy": ReviewPolicyConfig(
                 promotion_final_audit=True,
-                fail_closed_on_tier1_truncation=False,
-                max_inline_diff_bytes=16384,
                 final_audit_max_subcalls=1,
             ),
         }
@@ -1284,10 +1353,18 @@ def test_final_audit_clean_pass_with_tier1_truncation_preserves_warning_in_pr_co
     save_config(temp_repo, cfg)
     runner = MockRunner(
         {
-            "FEAT-001": MockScenario(
+            "PROMOTE-001": MockScenario(
                 final_audit_result=ReviewResult(
-                    summary="Final audit passed.",
+                    summary=(
+                        "Final audit passed. WARNING: Review diff coverage truncated "
+                        "(Tier-1 50.0%)."
+                    ),
                     findings=[],
+                    diff_coverage_ratio=0.5,
+                    tier1_coverage_ratio=0.5,
+                    truncated_bytes=2048,
+                    tier1_truncated_bytes=2048,
+                    truncated_files=["app/promo.py"],
                     output_log="final audit truncated",
                     duration_ms=10,
                 )

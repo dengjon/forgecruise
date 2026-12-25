@@ -614,13 +614,13 @@ def test_sharded_boundary_propagation_and_backward_compat_exports(temp_repo: Pat
         boundary_check=bc,
     )
     assert res.passed
-    assert len(shard_requests) >= 2
-    # Every shard receives global verification_control_files and diff_stats!
-    for req in shard_requests:
-        assert req.review_mode == ReviewMode.SHARD
-        assert req.boundary_check is not None
-        assert "tests/conftest.py" in req.boundary_check.verification_control_files
-        assert req.boundary_check.diff_stats.files_changed == bc.diff_stats.files_changed
+    assert len(shard_requests) == 1
+    # Pinned-ref inspection sends one unsharded FULL request with global boundary signals.
+    req = shard_requests[0]
+    assert req.review_mode == ReviewMode.FULL
+    assert req.boundary_check is not None
+    assert "tests/conftest.py" in req.boundary_check.verification_control_files
+    assert req.boundary_check.diff_stats.files_changed == bc.diff_stats.files_changed
 
     # Backward-compatible exports used by scripts/protected_branch_review.py stay intact.
     merged = merge_and_dedupe_shard_findings([res], run_id="run-shard", round_num=0)
@@ -1049,4 +1049,6 @@ def test_skeptic_receives_incremental_delta_hunk_and_prev_head_sha_on_weakened_r
 
     prompt = build_review_prompt(sk_req)
     assert f"- Prev Head SHA: `{r0_head}`" in prompt
-    assert '-    assert greet("Strict") == "Hello, Strict!"' in prompt
+    assert f"{r0_head} {r1_head}" in prompt
+    toolless_prompt = build_review_prompt(sk_req, allow_shell_inspection=False)
+    assert '-    assert greet("Strict") == "Hello, Strict!"' in toolless_prompt

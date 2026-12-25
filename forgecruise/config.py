@@ -5,12 +5,14 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import socket
 import subprocess
 import urllib.parse
+import warnings
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
     AllowedPathsMode,
     DispatchMode,
@@ -217,6 +220,38 @@ class MergeFreshnessPolicy(StrEnum):
 
     TRIAL_MERGE_VERIFY = "trial_merge_verify"
     MERGE_IF_CLEAN = "merge_if_clean"
+
+
+DEPRECATED_REVIEW_POLICY_SHARDING_KEYS: frozenset[str] = frozenset(
+    {
+        "max_inline_diff_bytes",
+        "shard_large_diffs",
+        "shard_diff_threshold_bytes",
+        "max_review_shards",
+        "max_parallel_shards",
+        "max_coverage_recovery_shards",
+        "fail_closed_on_tier1_truncation",
+    }
+)
+
+
+def _strip_deprecated_review_policy_keys(
+    data: dict[str, Any], *, source: str = "review_policy"
+) -> dict[str, Any]:
+    """Warn and drop deprecated byte-sharding / Tier-1 coverage keys for backward compatibility."""
+    found = sorted(k for k in data if k in DEPRECATED_REVIEW_POLICY_SHARDING_KEYS)
+    if found:
+        joined = ", ".join(found)
+        msg = (
+            f"Deprecated review_policy key(s) in {source} ignored: {joined}. "
+            "Pinned-ref repository inspection replaced diff-byte sharding and Tier-1 coverage "
+            "gating; remove these keys from your configuration."
+        )
+        warnings.warn(msg, DeprecationWarning, stacklevel=3)
+        logging.getLogger(__name__).warning("%s", msg)
+        for key in found:
+            data.pop(key, None)
+    return data
 
 
 def _reject_legacy_poc_keys(data: Any, *, source: str = "review_policy") -> None:
@@ -650,6 +685,7 @@ class CouncilPolicyConfig(BaseModel):
     on_protected_branches: bool = Field(default=True)
     on_promotion: bool = Field(default=True)
     auto_detect_peer_runner: bool = Field(default=True)
+    unavailable_seat_policy: Literal["peer_runner", "fail_closed"] = Field(default="peer_runner")
     members: list[CouncilMemberConfig] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -660,6 +696,10 @@ class CouncilPolicyConfig(BaseModel):
         copied = dict(data)
         if "mode" in copied and isinstance(copied["mode"], str):
             copied["mode"] = copied["mode"].strip().lower()
+        if "unavailable_seat_policy" in copied and isinstance(
+            copied["unavailable_seat_policy"], str
+        ):
+            copied["unavailable_seat_policy"] = copied["unavailable_seat_policy"].strip().lower()
         return copied
 
     @model_validator(mode="after")
@@ -685,13 +725,6 @@ class ReviewPolicyConfig(BaseModel):
     skeptic_verifier_runner: RunnerKind | None = Field(default=None)
     skeptic_verifier_model: str | None = Field(default=None)
     skeptic_verifier_effort: ReasoningEffort | None = Field(default=None)
-    shard_large_diffs: bool = Field(default=True)
-    max_inline_diff_bytes: int = Field(default=128 * 1024, ge=16 * 1024, le=512 * 1024)
-    shard_diff_threshold_bytes: int = Field(default=96 * 1024, ge=8 * 1024, le=512 * 1024)
-    max_review_shards: int = Field(default=8, ge=1, le=24)
-    max_parallel_shards: int = Field(default=3, ge=1, le=8)
-    max_coverage_recovery_shards: int = Field(default=6, ge=0, le=24)
-    fail_closed_on_tier1_truncation: bool = Field(default=True)
     promotion_final_audit: bool = Field(default=True)
     final_audit_on_truncation: bool = Field(default=True)
     final_audit_max_subcalls: int = Field(default=4, ge=1, le=12)
@@ -703,7 +736,7 @@ class ReviewPolicyConfig(BaseModel):
         if isinstance(data, Mapping):
             _reject_legacy_poc_keys(data, source="review_policy")
             _reject_legacy_model_keys(data, source="review_policy")
-            copied = dict(data)
+            copied = _strip_deprecated_review_policy_keys(dict(data), source="review_policy")
             if "skeptic_verifier_effort" in copied:
                 copied["skeptic_verifier_effort"] = _normalize_optional_effort(
                     copied["skeptic_verifier_effort"]
@@ -1571,12 +1604,19 @@ def _validate_overlay_mapping(
             cleaned[key] = dict(val)
         elif key == "review_policy":
             assert isinstance(val, Mapping)
-            sub_unknown = sorted(set(val.keys()) - set(ReviewPolicyConfig.model_fields))
+            sub_unknown = sorted(
+                set(val.keys())
+                - set(ReviewPolicyConfig.model_fields)
+                - DEPRECATED_REVIEW_POLICY_SHARDING_KEYS
+            )
             if sub_unknown:
                 raise ConfigError(
                     f"Unknown key(s) in {source} (review_policy): {', '.join(sub_unknown)}"
                 )
-            non_null = {k: v for k, v in val.items() if v is not None}
+            stripped_val = _strip_deprecated_review_policy_keys(
+                dict(val), source=f"{source} (review_policy)"
+            )
+            non_null = {k: v for k, v in stripped_val.items() if v is not None}
             raw_council = non_null.get("council")
             if isinstance(raw_council, BaseModel):
                 raw_council = raw_council.model_dump(mode="python", exclude_unset=True)
@@ -1601,7 +1641,7 @@ def _validate_overlay_mapping(
                 ReviewPolicyConfig.model_validate(non_null)
             except ValidationError as exc:
                 raise ConfigError(f"Invalid `review_policy` override in {source}: {exc}") from exc
-            cleaned[key] = dict(val)
+            cleaned[key] = stripped_val
         elif key == "pr_report":
             assert isinstance(val, Mapping)
             sub_unknown = sorted(set(val.keys()) - set(PrReportConfig.model_fields))
@@ -1919,7 +1959,7 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
             raise ConfigError(f"Configuration file not found at {file_path}.")
         return {}
     try:
-        raw_data: Any = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+        raw_data: Any = safe_load_yaml(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {file_path}: {exc}") from exc
 

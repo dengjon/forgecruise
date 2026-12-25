@@ -967,6 +967,7 @@ def _run_reentry_single_pass(
     coverage_warnings: CoverageWarningTracker,
     prior_results: list[ReviewResult],
     allow_final_audit: bool,
+    persist_findings: bool | None = None,
 ) -> tuple[str, RunRecord, ReviewResult | None, list[ReviewFinding]]:
     """Run one review pass (and optional final audit) persisting once at `persist_round_num`."""
     audit_state = runtime.store.get_review_audit_state(run.id)
@@ -997,6 +998,9 @@ def _run_reentry_single_pass(
         f"Dispatching Independent Reviewer (round {persist_round_num})",
         finished=False,
     )
+    pr_head_synced = current_pr is not None and (
+        not current_pr.head_sha or current_pr.head_sha == head_sha
+    )
     council_results: list[CouncilExecutionResult] = []
     try:
         rev_res = run_convergent_review(
@@ -1024,6 +1028,7 @@ def _run_reentry_single_pass(
             isinstance(exc, CouncilIncompleteError)
             and exc.execution_result is not None
             and cfg.post_review_comments
+            and pr_head_synced
             and current_pr is not None
         ):
             runtime.safe_post_comment(
@@ -1063,7 +1068,7 @@ def _run_reentry_single_pass(
             rev_res, round_num=persist_round_num, review_label=cfg.review_label
         )
         coverage_warnings.record(
-            warning_note, posted_now=bool(cfg.post_review_comments and current_pr is not None)
+            warning_note, posted_now=bool(cfg.post_review_comments and pr_head_synced)
         )
 
     all_results: list[ReviewResult] = [*prior_results, rev_res]
@@ -1078,7 +1083,14 @@ def _run_reentry_single_pass(
 
     if allow_final_audit and pass_clean:
         audit_state = runtime.store.get_review_audit_state(run.id)
-        if is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state):
+        if is_final_audit_eligible(
+            runtime,
+            spec=spec,
+            audit_state=audit_state,
+            stage=cfg.stage,
+            council_plan=council_plan,
+            review_runner=cfg.review_runner,
+        ):
             policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=cfg.stage)
             claim = runtime.store.claim_final_audit(
                 run.id,
@@ -1216,7 +1228,7 @@ def _run_reentry_single_pass(
                     )
                     coverage_warnings.record(
                         audit_warn,
-                        posted_now=bool(cfg.post_review_comments and current_pr is not None),
+                        posted_now=bool(cfg.post_review_comments and pr_head_synced),
                     )
                 if completed_state is None:
                     combined_completion_status = ReviewCompletionStatus.INCOMPLETE
@@ -1278,7 +1290,9 @@ def _run_reentry_single_pass(
     combined_raw = _merge_reentry_findings(all_results, run_id=run.id, round_num=persist_round_num)
     # Persist on the final pass, OR immediately on failure/incompletion (early return).
     should_persist_now = (
-        allow_final_audit or not is_complete or bool(build_issue_ledger(combined_raw))
+        (persist_findings if persist_findings is not None else allow_final_audit)
+        or not is_complete
+        or bool(build_issue_ledger(combined_raw))
     )
     if should_persist_now:
         persisted = persist_annotated_findings(
@@ -1289,7 +1303,7 @@ def _run_reentry_single_pass(
     blocking = build_issue_ledger(persisted)
     review_passed = is_complete and len(blocking) == 0
 
-    if cfg.post_review_comments and current_pr is not None:
+    if cfg.post_review_comments and pr_head_synced and current_pr is not None:
         if council_results:
             comment_body = format_engine_council_comment(
                 council_results[-1],
@@ -1369,6 +1383,37 @@ def execute_conflict_reentry_review(
       passes have completed.
     """
     delta_round = max(1, round_num)
+
+    # Unified Blocking Council supersedes split full+delta conflict re-entry with one full pass.
+    if cfg.stage == "converge" and council_plan is not None and council_plan.is_blocking:
+        c_status, run, _c_res, c_blocking = _run_reentry_single_pass(
+            runtime,
+            spec=spec,
+            eval_spec=eval_spec,
+            run=run,
+            worktree_path=worktree_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            last_diff=last_diff,
+            changed_files=changed_files,
+            persist_round_num=round_num,
+            review_round_num=round_num,
+            cfg=cfg,
+            prev_head_sha=None,
+            prior_findings=[],
+            current_pr=current_pr,
+            stop_event=stop_event,
+            council_plan=council_plan,
+            coverage_warnings=coverage_warnings,
+            prior_results=[],
+            allow_final_audit=False,
+            persist_findings=True,
+        )
+        if c_status == "paused":
+            return ReviewDispatchOutcome(
+                "paused", run, c_blocking, False, reentry_state, prev_head_sha
+            )
+        return ReviewDispatchOutcome(c_status, run, c_blocking, False, None, head_sha)
 
     # Case 1: Only pending delta remains (full pass already completed on an earlier round).
     if not reentry_state.pending_full and reentry_state.pending_delta:

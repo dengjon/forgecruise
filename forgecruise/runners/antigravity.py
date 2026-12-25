@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from forgecruise.config import RunnerKind
@@ -17,6 +19,7 @@ from forgecruise.models import (
     CodingResult,
     Lesson,
     ReasoningEffort,
+    ReviewCompletionStatus,
     ReviewMode,
     ReviewRequest,
     ReviewResult,
@@ -30,18 +33,23 @@ from forgecruise.runners._protocol import (
     SKEPTIC_VERIFY_JSON_SCHEMA,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
     SubprocessFn,
     build_coding_prompt,
-    build_review_prompt_with_telemetry,
+    build_review_prompt,
+    classify_spawn_os_error,
+    extract_review_incomplete_reason,
     findings_from_structured,
     format_timeout_partial_output,
     invocation_error,
+    is_executable_missing_or_unexecutable,
     ledger_resolutions_from_structured,
-    parse_ledger_audit_json,
-    parse_review_json,
-    parse_skeptic_verdicts_json,
+    parse_ledger_audit_result,
+    parse_review_verdict,
+    parse_skeptic_verdict_result,
     review_json_schema_for_mode,
     verdicts_from_structured,
+    write_toolless_review_patch,
 )
 from forgecruise.workspace import (
     build_sanitized_env,
@@ -197,6 +205,20 @@ class AntigravityRunner:
         )
         return caps.model_copy(update={"requires_explicit_consent": True}, deep=True)
 
+    def _review_flags(self) -> list[str]:
+        caps = self.probe_capabilities()
+        if not caps.supports_readonly_review or not caps.review_flags:
+            detail = caps.error or (
+                f"Antigravity binary {self.agy_bin!r} does not advertise `--sandbox` "
+                "for read-only review."
+            )
+            reason_code = "binary_missing" if caps.binary is None else "runner_unavailable"
+            raise RunnerUnavailableError(
+                f"Antigravity review mode unavailable for {self.agy_bin!r}: {detail}",
+                reason_code=reason_code,
+            )
+        return list(caps.review_flags)
+
     def _base_flags(
         self,
         *,
@@ -236,6 +258,8 @@ class AntigravityRunner:
         subprocess_timeout = timeout_sec + 30
         stdin_payload = _encode_stream_json_prompt(prompt)
         effective_stop = combine_stop_events(self._stop_event, stop_event)
+        executable = argv[0] if argv else self.agy_bin
+        from_bounded = False
 
         if self._runner_fn is not None:
             if effective_stop is not None and effective_stop.is_set():
@@ -261,19 +285,29 @@ class AntigravityRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 ) from exc
+            except (FileNotFoundError, PermissionError) as exc:
+                raise classify_spawn_os_error(
+                    exc, executable=executable, cwd=cwd, label="agy"
+                ) from exc
             elapsed_ms = int((time.monotonic() - start) * 1000)
             returncode = proc.returncode
             stdout = proc.stdout
             stderr = proc.stderr
         else:
-            bounded = run_subprocess_bounded(
-                argv,
-                cwd=cwd,
-                env=env,
-                timeout_sec=subprocess_timeout,
-                stop_event=effective_stop,
-                stdin_text=stdin_payload,
-            )
+            from_bounded = True
+            try:
+                bounded = run_subprocess_bounded(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    timeout_sec=subprocess_timeout,
+                    stop_event=effective_stop,
+                    stdin_text=stdin_payload,
+                )
+            except (FileNotFoundError, PermissionError) as exc:
+                raise classify_spawn_os_error(
+                    exc, executable=executable, cwd=cwd, label="agy"
+                ) from exc
             if bounded.timed_out:
                 partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
                 raise RunnerTimeoutError(
@@ -294,11 +328,43 @@ class AntigravityRunner:
             str(envelope.get("response") or "").strip() if envelope is not None else ""
         )
         partial = envelope_response or format_timeout_partial_output(stdout, stderr)
+
+        def _extract_envelope_error(env_obj: dict[str, Any] | None) -> tuple[str | None, str]:
+            if env_obj is None:
+                return None, ""
+            raw_err = env_obj.get("error")
+            code: str | None = None
+            msg = ""
+            if isinstance(raw_err, dict):
+                raw_code = raw_err.get("code") or raw_err.get("type")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    code = raw_code.strip()
+                raw_msg = raw_err.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    msg = raw_msg.strip()
+            elif isinstance(raw_err, str) and raw_err.strip():
+                msg = raw_err.strip()
+            if code is None:
+                raw_code = env_obj.get("error_code") or env_obj.get("code")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    code = raw_code.strip()
+            return code, msg
+
         if returncode != 0:
-            err_msg = ""
-            if envelope and isinstance(envelope.get("error"), str):
-                err_msg = envelope["error"]
-            detail = err_msg or stderr.strip() or stdout.strip() or f"exit {returncode}"
+            stderr_clean = stderr.strip()
+            if (
+                from_bounded
+                and ("FileNotFoundError" in stderr_clean or "PermissionError" in stderr_clean)
+                and is_executable_missing_or_unexecutable(executable)
+                and (cwd is None or Path(cwd).is_dir())
+            ):
+                err_detail = stderr_clean or f"exit {returncode}"
+                raise RunnerUnavailableError(
+                    f"agy binary unavailable ({executable!r}): {err_detail}",
+                    reason_code="binary_missing",
+                )
+            err_code, err_msg = _extract_envelope_error(envelope)
+            detail = err_msg or stderr_clean or stdout.strip() or f"exit {returncode}"
             if _is_agy_print_timeout(detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {detail}",
@@ -306,7 +372,7 @@ class AntigravityRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise invocation_error(f"agy failed: {detail}")
+            raise invocation_error(f"agy failed: {detail}", code=err_code)
         if envelope is None:
             detail = stderr.strip() or stdout.strip() or "no terminal result event emitted"
             if _is_agy_print_timeout(detail):
@@ -319,7 +385,8 @@ class AntigravityRunner:
             raise RunnerExecutionError(f"agy exited without a terminal result event: {detail}")
         status_val = str(envelope.get("status") or "").strip().upper()
         if status_val and status_val != "SUCCESS":
-            err_detail = str(envelope.get("error") or f"Unknown Antigravity CLI {status_val} error")
+            err_code, err_msg = _extract_envelope_error(envelope)
+            err_detail = err_msg or f"Unknown Antigravity CLI {status_val} error"
             if _is_agy_print_timeout(err_detail, envelope):
                 raise RunnerTimeoutError(
                     f"agy timed out: {err_detail}",
@@ -327,7 +394,7 @@ class AntigravityRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 )
-            raise invocation_error(f"agy returned {status_val} status: {err_detail}")
+            raise invocation_error(f"agy returned {status_val} status: {err_detail}", code=err_code)
         return envelope, stdout, elapsed_ms
 
     def run_coding(
@@ -381,45 +448,50 @@ class AntigravityRunner:
         *,
         stop_event: threading.Event | None = None,
     ) -> ReviewResult:
-        """Invoke `agy --sandbox --json-schema ...` with zero lessons over stream-json stdin."""
+        """Invoke `agy <probed-review-flags> --json-schema ...` with zero lessons over stdin."""
         effective_timeout = request.timeout_sec or self.review_timeout_sec
-        if self._capabilities is not None:
-            if (
-                not self._capabilities.supports_readonly_review
-                or not self._capabilities.review_flags
-            ):
-                detail = (
-                    self._capabilities.error
-                    or "Antigravity CLI does not advertise `--sandbox` for review mode."
-                )
-                raise RunnerExecutionError(
-                    f"Antigravity review mode unavailable for {self.agy_bin!r}: {detail}"
-                )
-            review_flags = list(self._capabilities.review_flags)
-        else:
-            review_flags = ["--sandbox"]
-        prompt, telemetry = build_review_prompt_with_telemetry(
-            request,
-            allow_shell_inspection=self.allow_shell_inspection,
-        )
-        schema = review_json_schema_for_mode(request.review_mode)
-        argv = [
-            *self._base_flags(
+        review_flags = self._review_flags()
+        patch_file: Path | None = None
+        try:
+            if not self.allow_shell_inspection:
+                patch_file, patch_incomplete = write_toolless_review_patch(request)
+                if patch_incomplete is not None:
+                    return ReviewResult(
+                        summary=patch_incomplete,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=patch_incomplete,
+                        duration_ms=0,
+                    )
+
+            prompt = build_review_prompt(
+                request,
+                allow_shell_inspection=self.allow_shell_inspection,
+                patch_file_path=patch_file,
+            )
+            schema = review_json_schema_for_mode(request.review_mode)
+            argv = [
+                *self._base_flags(
+                    timeout_sec=effective_timeout,
+                    model=request.model,
+                    effort=request.effort,
+                ),
+                *review_flags,
+                "--json-schema",
+                schema,
+            ]
+            envelope, raw_stdout, elapsed_ms = self._invoke(
+                argv,
+                prompt=prompt,
+                cwd=request.worktree_path,
                 timeout_sec=effective_timeout,
-                model=request.model,
-                effort=request.effort,
-            ),
-            *review_flags,
-            "--json-schema",
-            schema,
-        ]
-        envelope, raw_stdout, elapsed_ms = self._invoke(
-            argv,
-            prompt=prompt,
-            cwd=request.worktree_path,
-            timeout_sec=effective_timeout,
-            stop_event=stop_event,
-        )
+                stop_event=stop_event,
+            )
+        finally:
+            if patch_file is not None:
+                with suppress(OSError):
+                    patch_file.unlink()
+
         text = str(envelope.get("response") or "").strip() or raw_stdout.strip()
 
         structured = envelope.get("structured_output")
@@ -433,15 +505,24 @@ class AntigravityRunner:
         if structured is not None and (not isinstance(structured, dict) or key not in structured):
             raise RunnerExecutionError(f"Structured output is missing required '{key}' key")
 
+        incomplete_reason: str | None = None
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, verdicts = parse_skeptic_verdicts_json(text)
+                summary, verdicts, incomplete_reason = parse_skeptic_verdict_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
@@ -450,12 +531,20 @@ class AntigravityRunner:
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
             if isinstance(structured, dict):
                 summary, resolutions = ledger_resolutions_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, resolutions = parse_ledger_audit_json(text)
+                summary, resolutions, incomplete_reason = parse_ledger_audit_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 ledger_resolutions=resolutions,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
@@ -467,22 +556,27 @@ class AntigravityRunner:
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
+            incomplete_reason = extract_review_incomplete_reason(structured)
         else:
-            summary, findings = parse_review_json(
+            summary, findings, incomplete_reason = parse_review_verdict(
                 text,
                 run_id=request.run_id,
                 round_num=request.round_num,
             )
 
+        completion_status = (
+            ReviewCompletionStatus.INCOMPLETE
+            if incomplete_reason is not None
+            else ReviewCompletionStatus.COMPLETE
+        )
         return ReviewResult(
             summary=summary,
             findings=findings,
+            completion_status=completion_status,
+            incomplete_reason=incomplete_reason,
             output_log=text,
             duration_ms=elapsed_ms,
             wall_duration_ms=elapsed_ms,
-            diff_coverage_ratio=telemetry.diff_coverage_ratio,
-            truncated_bytes=telemetry.truncated_bytes,
-            truncated_files=list(telemetry.truncated_files),
         )
 
 
