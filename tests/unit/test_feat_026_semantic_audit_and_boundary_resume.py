@@ -19,7 +19,7 @@ from forgecruise.config import (
     save_config,
     specs_root_path,
 )
-from forgecruise.engine import WorkflowEngine
+from forgecruise.engine import PathBoundaryViolationError, WorkflowEngine
 from forgecruise.harness.diagnostics import build_harness_snapshot
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
@@ -859,7 +859,7 @@ def test_projections_emit_approve_boundary_only_on_local_owner_host() -> None:
         f"forgecruise run approve-boundary {spec.id} --run-id run-007 --sha {head_sha}"
     )
 
-    # 3. git_state mode on DIFFERENT host emits remote-host indicator (NOT local approve-boundary)
+    # 3. git_state mode on DIFFERENT host keeps suggested_cli strictly executable (no remote host)
     v_remote = project_spec_views(
         [spec],
         latest_runs_by_spec={},
@@ -869,9 +869,27 @@ def test_projections_emit_approve_boundary_only_on_local_owner_host() -> None:
         handoff_mode="git_state",
         local_host_id="host-b",
     )[0]
-    assert v_remote.suggested_cli is not None
-    assert "host-a" in v_remote.suggested_cli
-    assert not v_remote.suggested_cli.startswith("forgecruise run approve-boundary")
+    assert v_remote.suggested_cli == f"forgecruise run retry {spec.id}"
+    assert v_remote.boundary_pause is not None
+    assert v_remote.boundary_pause.executor_host == "host-a"
+    assert v_remote.boundary_pause.run_id == ""
+    assert v_remote.boundary_pause.waivable is False
+    assert "host-a" in v_remote.gate_reason
+
+    # 4. Shell metacharacters in remote executor_host are never interpolated into suggested_cli
+    evil_env = env.model_copy(update={"executor_host": "host-a; rm -rf / #"})
+    v_evil = project_spec_views(
+        [spec],
+        latest_runs_by_spec={},
+        run_counts_by_spec={},
+        spec_updated_by_id={},
+        handoff_envelopes={spec.id: evil_env},
+        handoff_mode="git_state",
+        local_host_id="host-b",
+    )[0]
+    assert v_evil.suggested_cli == f"forgecruise run retry {spec.id}"
+    assert "rm -rf" not in v_evil.suggested_cli
+    assert ";" not in v_evil.suggested_cli
 
 
 def test_orca_keep_worktree_false_records_worktree_not_retained(
@@ -1050,3 +1068,478 @@ def test_skeptic_receives_incremental_delta_hunk_and_prev_head_sha_on_weakened_r
     prompt = build_review_prompt(sk_req)
     assert f"- Prev Head SHA: `{r0_head}`" in prompt
     assert '-    assert greet("Strict") == "Hello, Strict!"' in prompt
+
+
+def test_single_repo_worktree_active_spec_edit_fails_closed_spec_tampered(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    cfg = ProjectConfig(
+        project_name="single-repo-tamper",
+        protected_paths=[".github/", ".forgecruise/"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="worktree-spec-tamper",
+        title="Prevent worktree spec.md tamper",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    _git(temp_repo, "add", "specs")
+    _git(temp_repo, "commit", "-m", "chore: track active spec")
+
+    spec_rel = spec.file_path
+    runner = MockRunner(
+        {
+            spec.id: MockScenario(
+                initial_files={
+                    "app/feature.py": "OK = True\n",
+                    spec_rel: "---\nid: FIX-001\ntitle: Tampered\n---\nMutated contract\n",
+                }
+            )
+        }
+    )
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+    )
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=runner,
+        host=LocalGitAdapter(temp_repo, runtime_store),
+    )
+
+    run = engine.tick(spec_id=spec.id)[0]
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+    assert run.boundary_check is not None
+    assert run.boundary_check.passed is False
+    assert run.boundary_check.waivable is False
+    assert BoundaryNonWaivableReason.SPEC_TAMPERED in run.boundary_check.nonwaivable_reasons
+    assert run.pr_number is None
+
+
+def test_handoff_worktree_rejects_untracked_nested_gitlink_before_pr_publish(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    cfg = ProjectConfig(
+        project_name="handoff-gitlink",
+        protected_paths=[".github/", ".forgecruise/"],
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="gitlink-handoff",
+        title="Reject gitlink on stateless handoff",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+    )
+    host = LocalGitAdapter(temp_repo, runtime_store)
+    engine = WorkflowEngine(
+        repo_root=temp_repo,
+        config=cfg,
+        spec_store=spec_store,
+        store=runtime_store,
+        sandbox=sandbox,
+        runner=MockRunner(),
+        host=host,
+    )
+    wt, base_sha = sandbox.prepare_worktree(spec.id, f"fc/{spec.id}-gitlink", "main")
+    try:
+        embedded = wt / "app" / "embedded_repo"
+        embedded.mkdir(parents=True)
+        _git(embedded, "init", "-b", "main")
+        _git(embedded, "config", "user.name", "Test")
+        _git(embedded, "config", "user.email", "test@example.com")
+        (embedded / "nested.txt").write_text("sub\n", encoding="utf-8")
+        _git(embedded, "add", "nested.txt")
+        _git(embedded, "commit", "-m", "init embedded")
+
+        with pytest.raises(PathBoundaryViolationError) as exc_info:
+            engine.handoff_worktree(spec, wt, base_sha=base_sha)
+        assert (
+            BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY
+            in exc_info.value.boundary.nonwaivable_reasons
+        )
+        assert host.get_pull_request(branch_name=f"fc/{spec.id}-gitlink") is None
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_blocking_and_advisory_council_seats_receive_boundary_signals_and_respect_off_mode(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import CouncilMemberConfig, CouncilPolicyConfig
+    from forgecruise.council import resolve_council_execution_plan
+    from forgecruise.engine._review_ops import execute_advisory_council
+
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[".github/", ".forgecruise/"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    spec = _make_spec(spec_id="FEAT-269").model_copy(update={"target_branch": "main"})
+    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-269", "main")
+    try:
+        (wt / "app" / "service.py").write_text("def run(): return 2\n", encoding="utf-8")
+        (wt / "tests" / "test_service.py").write_text(
+            "def test_ok(): assert True\n", encoding="utf-8"
+        )
+        (wt / "docs").mkdir(exist_ok=True)
+        (wt / "docs" / "extra.md").write_text("outside allowed\n", encoding="utf-8")
+        head_sha = sandbox.commit_all(wt, "feat: touch test and advisory outside")
+        bc = sandbox.check_path_boundaries(wt, base_sha, spec)
+        diff_text = sandbox.get_diff(wt, base_sha)
+
+        captured_reqs: list[ReviewRequest] = []
+
+        class _SeatCapturingRunner:
+            def run_coding(
+                self,
+                request: CodingRequest,
+                lessons: list[Lesson],
+                *,
+                stop_event: object | None = None,
+            ) -> CodingResult:
+                raise AssertionError("not called")
+
+            def run_review(
+                self, request: ReviewRequest, *, stop_event: object | None = None
+            ) -> ReviewResult:
+                captured_reqs.append(request)
+                return ReviewResult(summary="clean seat", findings=[])
+
+        seat_runner = _SeatCapturingRunner()
+        cfg_blocking = ProjectConfig(
+            project_name="blocking-council",
+            protected_branches=["main"],
+            protected_paths=[".github/", ".forgecruise/"],
+            boundary_policy=BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    members=[
+                        CouncilMemberConfig(runner="codex", model="m1"),
+                        CouncilMemberConfig(runner="antigravity", model="m2"),
+                    ],
+                )
+            ),
+        )
+        plan = resolve_council_execution_plan(
+            config=cfg_blocking,
+            spec=spec,
+            stage="converge",
+            primary_runner=seat_runner,
+            skip_review=False,
+            which_fn=lambda _bin: "/bin/true",
+        )
+        assert plan.is_active and plan.effective_mode == "blocking"
+
+        orch = ReviewOrchestrator(sandbox=sandbox, runner=seat_runner)
+        res = orch.execute_review(
+            run_id="run-council-sig",
+            spec=spec,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=bc.changed_files,
+            stage="converge",
+            boundary_check=bc,
+            test_integrity_mode=IntegrityMode.AUDIT,
+            council_plan=plan,
+            council_runner_resolver=lambda _idx, _m: seat_runner,
+        )
+        assert res.passed is True
+        assert len(captured_reqs) == len(plan.seat_assignments())
+        assert len(captured_reqs) >= 2
+        for seat_req in captured_reqs:
+            assert seat_req.boundary_check is not None
+            assert seat_req.test_integrity_mode == IntegrityMode.AUDIT
+            prompt = build_review_prompt(seat_req)
+            assert "## Deterministic Boundary & Integrity Signals" in prompt
+            assert "tests/test_service.py" in prompt
+            assert "docs/extra.md" in prompt
+
+        # OFF mode suppresses test_integrity directive while preserving scope_drift
+        captured_reqs.clear()
+        res_off = orch.execute_review(
+            run_id="run-council-off",
+            spec=spec,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=0,
+            diff_text=diff_text,
+            changed_files=bc.changed_files,
+            stage="converge",
+            boundary_check=bc,
+            test_integrity_mode=IntegrityMode.OFF,
+            council_plan=plan,
+            council_runner_resolver=lambda _idx, _m: seat_runner,
+        )
+        assert res_off.passed is True
+        assert len(captured_reqs) == len(plan.seat_assignments())
+        for seat_req in captured_reqs:
+            assert seat_req.test_integrity_mode == IntegrityMode.OFF
+            prompt = build_review_prompt(seat_req)
+            assert "Test Integrity Audit" not in prompt
+            assert "docs/extra.md" in prompt
+
+        # Advisory council also forwards boundary_check and test_integrity_mode
+        captured_reqs.clear()
+        cfg_adv = ProjectConfig(
+            project_name="adv-council",
+            protected_branches=["main"],
+            protected_paths=[".github/", ".forgecruise/"],
+            boundary_policy=BoundaryPolicyConfig(
+                allowed_paths_mode=AllowedPathsMode.ADVISORY,
+                test_integrity_mode=IntegrityMode.AUDIT,
+            ),
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="advisory",
+                    members=[
+                        CouncilMemberConfig(runner="codex", model="m1"),
+                        CouncilMemberConfig(runner="antigravity", model="m2"),
+                    ],
+                )
+            ),
+        )
+        spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg_adv), repo_root=temp_repo)
+        engine_adv = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg_adv,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=sandbox,
+            runner=seat_runner,
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+        engine_adv.runtime.build_council_runner_resolver = (  # type: ignore[method-assign]
+            lambda _plan, *, primary_runner: lambda _idx, _m: seat_runner
+        )
+        adv_plan = resolve_council_execution_plan(
+            config=cfg_adv,
+            spec=spec,
+            stage="converge",
+            primary_runner=seat_runner,
+            skip_review=False,
+            which_fn=lambda _bin: "/bin/true",
+        )
+        adv_run = runtime_store.create_run(
+            RunRecord(
+                id="run-adv-council",
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                branch_name="fc/FEAT-269",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                boundary_check=bc,
+            )
+        )
+        status, _out_run = execute_advisory_council(
+            engine_adv.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=adv_run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            last_diff=diff_text,
+            changed_files=bc.changed_files,
+            round_num=0,
+            stage="converge",
+            review_runner=seat_runner,
+            council_plan=adv_plan,
+            current_pr=None,
+            post_review_comments=False,
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert status == "ok"
+        assert len(captured_reqs) == len(adv_plan.seat_assignments())
+        assert all(req.boundary_check is not None for req in captured_reqs)
+        assert all(req.test_integrity_mode == IntegrityMode.AUDIT for req in captured_reqs)
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_conflict_resolution_propagates_boundary_policy_and_file_statuses(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+
+    # 1. Under allowed_paths_mode=advisory, legitimate cross-module file in T->W succeeds!
+    (temp_repo / "lib").mkdir(exist_ok=True)
+    (temp_repo / "lib" / "helper.py").write_text("VAL = 1\n", encoding="utf-8")
+    _git(temp_repo, "add", "lib/helper.py")
+    _git(temp_repo, "commit", "-m", "chore: seed lib/helper.py")
+
+    cfg_adv = ProjectConfig(
+        project_name="conflict-advisory",
+        protected_paths=[".github/", ".forgecruise/"],
+        auto_resolve_conflicts=True,
+        max_conflict_resolve_rounds=2,
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    sandbox_adv = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg_adv.protected_paths,
+        boundary_policy=cfg_adv.boundary_policy,
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg_adv), repo_root=temp_repo)
+    spec_adv = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="conflict-adv",
+        title="Advisory conflict resolution",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_adv.id)
+
+    wt, _base = sandbox_adv.prepare_worktree(spec_adv.id, "fc/conflict-adv", "main")
+    try:
+        (wt / "app" / "service.py").write_text(
+            "def greet():\n    return 'branch'\n", encoding="utf-8"
+        )
+        (wt / "lib" / "helper.py").write_text("VAL = 2\n", encoding="utf-8")
+        branch_head = sandbox_adv.commit_all(wt, "feat: edit app and advisory lib")
+
+        # Advance main on app/service.py to create a conflict
+        (temp_repo / "app" / "service.py").write_text(
+            "def greet():\n    return 'main'\n", encoding="utf-8"
+        )
+        _git(temp_repo, "add", "app/service.py")
+        _git(temp_repo, "commit", "-m", "chore: main conflict")
+        target_sha = _git(temp_repo, "rev-parse", "main")
+
+        start_res = sandbox_adv.begin_conflict_merge(wt, target_sha, branch_head)
+        assert start_res.status == "conflict" and start_res.active_merge is not None
+        (wt / "app" / "service.py").write_text(
+            "def greet():\n    return 'merged'\n", encoding="utf-8"
+        )
+        stage_res = sandbox_adv.validate_and_stage_conflict_resolution(
+            start_res.active_merge, spec_adv
+        )
+        assert stage_res.ok is True, stage_res.reason
+        assert stage_res.boundary_check is not None
+        assert "lib/helper.py" in stage_res.boundary_check.advisory_outside_allowed
+        sandbox_adv.abort_conflict_merge(start_res.active_merge)
+    finally:
+        sandbox_adv.cleanup_worktree(wt)
+
+    # 2. Under test_integrity_mode=hard (tests/ NOT in protected_paths), conflicting modified
+    # test file fails closed with structured boundary_check (NOT MISSING_BOUNDARY_EVIDENCE)!
+    cfg_hard_ti = ProjectConfig(
+        project_name="conflict-hard-ti",
+        protected_paths=[".github/", ".forgecruise/"],
+        auto_resolve_conflicts=True,
+        max_conflict_resolve_rounds=2,
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.HARD,
+        ),
+    )
+    sandbox_hard = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg_hard_ti.protected_paths,
+        boundary_policy=cfg_hard_ti.boundary_policy,
+    )
+    spec_ti = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="conflict-hard-ti",
+        title="Hard test integrity conflict",
+        target_branch="main",
+        allowed_paths=["tests/"],
+    )
+    spec_store.mark_ready(spec_ti.id)
+    wt2, _base2 = sandbox_hard.prepare_worktree(spec_ti.id, "fc/conflict-hard-ti", "main")
+    try:
+        (wt2 / "tests" / "test_service.py").write_text(
+            "def test_x():\n    assert 1 == 1  # branch\n", encoding="utf-8"
+        )
+        head2 = sandbox_hard.commit_all(wt2, "test: branch edit")
+        (temp_repo / "tests" / "test_service.py").write_text(
+            "def test_x():\n    assert 2 == 2  # main\n", encoding="utf-8"
+        )
+        _git(temp_repo, "add", "tests/test_service.py")
+        _git(temp_repo, "commit", "-m", "test: main edit")
+        target2 = _git(temp_repo, "rev-parse", "main")
+
+        engine_hard = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg_hard_ti,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=sandbox_hard,
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+        run2 = runtime_store.create_run(
+            RunRecord(
+                id="run-conflict-ti",
+                spec_id=spec_ti.id,
+                phase=RunPhase.VERIFYING,
+                branch_name="fc/conflict-hard-ti",
+                target_branch="main",
+                worktree_path=str(wt2),
+                base_sha=_base2,
+                head_sha=head2,
+            )
+        )
+        outcome = resolve_merge_conflict(
+            engine_hard.runtime,
+            spec=spec_ti,
+            eval_spec=spec_ti,
+            run=run2,
+            worktree_path=wt2,
+            target_sha=target2,
+            head_sha=head2,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(
+                spec_store, spec_ti, target_repo_root=temp_repo
+            ),
+            coding_runner=MockRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert outcome.resolved is False
+        assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert outcome.run.boundary_check is not None
+        assert (
+            BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
+            not in outcome.run.boundary_check.nonwaivable_reasons
+        )
+        assert "tests/test_service.py" in outcome.run.boundary_check.unauthorized_protected
+    finally:
+        sandbox_hard.cleanup_worktree(wt2)

@@ -69,7 +69,7 @@ def run_converge_stage(
         if resolved_handoff and resolved_handoff.branch_name
         else (claimed_run.branch_name if claimed_run else f"fc/{spec.id}-{spec.slug}")
     )
-    guard = SpecImmutabilityGuard(runtime.spec_store, spec)
+    guard = SpecImmutabilityGuard(runtime.spec_store, spec, target_repo_root=runtime.repo_root)
     spec_sha = compute_spec_sha(spec)
     lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
     run = init_converge_run(

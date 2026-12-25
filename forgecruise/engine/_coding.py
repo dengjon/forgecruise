@@ -34,7 +34,13 @@ from forgecruise.specs import FilesystemSpecStore
 class SpecImmutabilityGuard:
     """Guard the exact contract bytes without following replacement symlinks."""
 
-    def __init__(self, spec_store: FilesystemSpecStore, spec: SpecContract) -> None:
+    def __init__(
+        self,
+        spec_store: FilesystemSpecStore,
+        spec: SpecContract,
+        *,
+        target_repo_root: Path | None = None,
+    ) -> None:
         self.spec_store = spec_store
         self.spec = spec
         self.spec_path = spec_store.resolve_spec_path(spec)
@@ -44,13 +50,111 @@ class SpecImmutabilityGuard:
         if original is None:
             raise FileNotFoundError(self.spec_path)
         self.original_bytes = original
+        self.worktree_relative: Path | None = None
+        target_root = target_repo_root.resolve() if target_repo_root is not None else None
+        resolved_spec = self.spec_path.resolve()
+        if target_root is not None:
+            if resolved_spec.is_relative_to(target_root):
+                self.worktree_relative = resolved_spec.relative_to(target_root)
+        elif resolved_spec.is_relative_to(self.root.resolve()):
+            self.worktree_relative = resolved_spec.relative_to(self.root.resolve())
 
-    def check_and_restore_detail(self) -> tuple[str, BoundaryNonWaivableReason] | None:
+    def _check_worktree_contract(
+        self,
+        worktree_path: Path,
+        base_sha: str | None = None,
+    ) -> tuple[str, BoundaryNonWaivableReason] | None:
+        """Detect edits to the active contract copy inside a single-repo candidate worktree."""
+        if self.worktree_relative is None:
+            return None
+        try:
+            wt_resolved = worktree_path.resolve()
+            if wt_resolved == self.root.resolve():
+                return None
+        except OSError:
+            return None
+
+        rel_posix = self.worktree_relative.as_posix()
+        wt_file = wt_resolved / self.worktree_relative
+        try:
+            cur = wt_resolved
+            for part in self.worktree_relative.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    return (
+                        f"Active Spec contract {self.spec.id} ({rel_posix}) was replaced with "
+                        "a symlink in the candidate worktree.",
+                        BoundaryNonWaivableReason.SPEC_TAMPERED,
+                    )
+        except OSError:
+            return (
+                f"Active Spec contract {self.spec.id} ({rel_posix}) could not be verified "
+                "in the candidate worktree.",
+                BoundaryNonWaivableReason.SPEC_TAMPERED,
+            )
+
+        if base_sha:
+            from forgecruise.workspace import _run_git_hardened
+
+            diff_proc = _run_git_hardened(
+                ["diff", "--no-renames", "--name-only", "-z", base_sha, "--", rel_posix],
+                cwd=wt_resolved,
+                check=False,
+                literal_pathspecs=True,
+            )
+            cached_proc = _run_git_hardened(
+                [
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    base_sha,
+                    "--",
+                    rel_posix,
+                ],
+                cwd=wt_resolved,
+                check=False,
+                literal_pathspecs=True,
+            )
+            untracked_proc = _run_git_hardened(
+                ["ls-files", "--others", "--exclude-standard", "-z", "--", rel_posix],
+                cwd=wt_resolved,
+                check=False,
+                literal_pathspecs=True,
+            )
+            changed_in_wt = bool(
+                diff_proc.stdout.strip("\x00")
+                or cached_proc.stdout.strip("\x00")
+                or untracked_proc.stdout.strip("\x00")
+            )
+            if changed_in_wt:
+                if self.spec.is_promotion and wt_file.is_file():
+                    try:
+                        if read_checked(wt_resolved, self.worktree_relative) == self.original_bytes:
+                            return None
+                    except OSError:
+                        pass
+                return (
+                    f"Spec contract {self.spec.id} ({rel_posix}) was modified in the "
+                    "candidate worktree.",
+                    BoundaryNonWaivableReason.SPEC_TAMPERED,
+                )
+        return None
+
+    def check_and_restore_detail(
+        self,
+        *,
+        worktree_path: Path | None = None,
+        base_sha: str | None = None,
+    ) -> tuple[str, BoundaryNonWaivableReason] | None:
         """Verify `spec.md` is byte-identical; return `(message, typed_reason)` on tampering."""
         with self.spec_store.locked():
             try:
                 current = read_checked(self.root, self.relative)
                 if current == self.original_bytes:
+                    if worktree_path is not None:
+                        return self._check_worktree_contract(worktree_path, base_sha=base_sha)
                     return None
                 replace_checked(self.root, self.relative, self.original_bytes)
             except OSError as exc:
@@ -65,9 +169,14 @@ class SpecImmutabilityGuard:
                 BoundaryNonWaivableReason.SPEC_TAMPERED,
             )
 
-    def check_and_restore(self) -> str | None:
+    def check_and_restore(
+        self,
+        *,
+        worktree_path: Path | None = None,
+        base_sha: str | None = None,
+    ) -> str | None:
         """Verify `spec.md` is byte-identical & valid; restore original bytes on any tampering."""
-        detail = self.check_and_restore_detail()
+        detail = self.check_and_restore_detail(worktree_path=worktree_path, base_sha=base_sha)
         return detail[0] if detail is not None else None
 
 
@@ -239,7 +348,10 @@ class CodingExecutor:
                 caught_exc = exc
             finally:
                 if immutability_guard is not None:
-                    guard_detail = immutability_guard.check_and_restore_detail()
+                    guard_detail = immutability_guard.check_and_restore_detail(
+                        worktree_path=worktree_path,
+                        base_sha=base_sha,
+                    )
 
             guard_violation = guard_detail[0] if guard_detail is not None else None
             guard_reason_enum = guard_detail[1] if guard_detail is not None else None
@@ -278,12 +390,13 @@ class CodingExecutor:
                     duration_ms=caught_exc.elapsed_ms,
                     output_excerpt=_excerpt(caught_exc.partial_output or str(caught_exc)),
                 )
-                boundary = self.runtime.sandbox.check_path_boundaries(
+                boundary = self.runtime.check_path_boundaries(
                     worktree_path,
                     base_sha,
                     spec,
                     grant=run.boundary_approval,
                     spec_sha=effective_boundary_spec_sha,
+                    active_spec=target_spec,
                 )
                 run = self.runtime.store.update_run(
                     run.model_copy(

@@ -1062,6 +1062,23 @@ def execute_advisory_council(
     before_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
+    eff_boundary = run.boundary_check
+    eff_test_integrity_mode = runtime.config.boundary_policy.test_integrity_mode
+
+    def _invoke_advisory_seat(
+        seat_runner: AgentRunner,
+        seat_request: Any,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
+        enriched_req = seat_request.model_copy(
+            update={
+                "boundary_check": eff_boundary,
+                "test_integrity_mode": eff_test_integrity_mode,
+            }
+        )
+        return orchestrator._invoke_review(seat_runner, enriched_req, stop_event=stop_event)
+
     try:
         council_res = execute_council_seats(
             plan=council_plan,
@@ -1081,7 +1098,7 @@ def execute_advisory_council(
                 member_effort=member.effort,
             ),
             runner_for_member_fn=seat_runner_fn,
-            invoke_fn=orchestrator._invoke_review,
+            invoke_fn=_invoke_advisory_seat,
             stop_event=stop_event,
         )
     except Exception as exc:

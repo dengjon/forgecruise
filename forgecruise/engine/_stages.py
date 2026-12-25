@@ -20,6 +20,7 @@ from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
 from forgecruise.models import (
     HandoffStage,
     Lesson,
+    PullRequestState,
     RunPhase,
     RunRecord,
     RunStage,
@@ -110,7 +111,7 @@ def _finalize_dispatch_handoff(
     run = out.run
     head_sha = out.head_sha
     spec_sha = compute_spec_sha(spec)
-    recheck = runtime.sandbox.check_path_boundaries(
+    recheck = runtime.check_path_boundaries(
         wt,
         out.base_sha,
         spec,
@@ -172,6 +173,7 @@ def _finalize_dispatch_handoff(
             verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
             publish_state=False,
             pr_report_ctx=dispatch_pr_ctx,
+            force_push=out.force_push,
         )
     except Exception as exc:
         runtime.record_step(
@@ -516,23 +518,45 @@ def run_boundary_resumed_spec(
 
     wt = Path(run.worktree_path)
     base_sha = run.base_sha
-    guard = SpecImmutabilityGuard(runtime.spec_store, spec)
+    guard = SpecImmutabilityGuard(runtime.spec_store, spec, target_repo_root=runtime.repo_root)
     lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
     frozen_ledger = (
         build_issue_ledger(runtime.store.list_findings(run.id, round_num=run.autofix_round - 1))
         if run.autofix_round > 0
         else []
     )
-    existing_pr = (
-        runtime.safe_get_pull_request(
-            branch_name=run.branch_name,
-            pr_number=run.pr_number,
-            spec_id=spec.id,
-            run_id=run.id,
-        )
-        if run.pr_number is not None
-        else None
+    h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+    from forgecruise.engine._controls import (
+        check_boundary_resume_remote_pr_head,
+        lookup_boundary_pause_event_payload,
     )
+
+    pause_payload = lookup_boundary_pause_event_payload(runtime, run) or {}
+    raw_paused_remote = pause_payload.get("paused_remote_branch_sha")
+    paused_remote_sha = raw_paused_remote if isinstance(raw_paused_remote, str) else None
+    live_head = runtime.sandbox.get_head_sha(wt).strip().lower()
+    existing_pr, remote_err = check_boundary_resume_remote_pr_head(
+        runtime,
+        spec,
+        run,
+        wt_path=wt,
+        local_head_sha=live_head,
+        paused_remote_branch_sha=paused_remote_sha,
+        prev_head_sha=prev_head_sha,
+        fetch=True,
+    )
+    if remote_err is not None:
+        invalidated = runtime.store.update_run(run.model_copy(update={"boundary_approval": None}))
+        runtime.record_step(
+            invalidated.id,
+            invalidated.autofix_round,
+            StepKind.PR_SYNC,
+            StepStatus.FAILED,
+            remote_err,
+        )
+        return runtime.pause_cb(spec, invalidated, remote_err, handoff_stage=h_stage)
+    if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
+        return merge_queue.record_external_merge(spec, run, existing_pr)
 
     if run.stage == RunStage.DISPATCH:
         d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
@@ -545,6 +569,7 @@ def run_boundary_resumed_spec(
             review_runner=runtime.review_runner,
             sync_pr=False,
             check_remote_ci=False,
+            force_push=False,
             commit_round0=False,
             skip_review=False,
             post_review_comments=False,
@@ -589,6 +614,7 @@ def run_boundary_resumed_spec(
         review_runner=review_runner,
         sync_pr=True,
         check_remote_ci=True,
+        force_push=False,
         commit_round0=False,
         skip_review=False,
         post_review_comments=True,
@@ -627,5 +653,6 @@ def run_boundary_resumed_spec(
         verify_cmd=c_cmd,
         active_lessons=lessons,
         immutability_guard=guard,
+        no_force_push=not out.force_push,
         stop_event=stop_event,
     )

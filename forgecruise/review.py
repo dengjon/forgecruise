@@ -5816,6 +5816,21 @@ class ReviewOrchestrator:
                 assert council_plan is not None and council_plan.trigger is not None
                 trigger_reason = council_plan.trigger
                 seat_runner_fn = council_runner_resolver or (lambda _idx, _member: self.runner)
+
+                def _invoke_council_seat(
+                    seat_runner: AgentRunner,
+                    seat_request: ReviewRequest,
+                    *,
+                    stop_event: threading.Event | None = None,
+                ) -> ReviewResult:
+                    enriched_req = seat_request.model_copy(
+                        update={
+                            "boundary_check": effective_boundary,
+                            "test_integrity_mode": effective_test_integrity_mode,
+                        }
+                    )
+                    return self._invoke_review(seat_runner, enriched_req, stop_event=stop_event)
+
                 council_result = execute_council_seats(
                     plan=council_plan,
                     run_id=run_id,
@@ -5834,7 +5849,7 @@ class ReviewOrchestrator:
                         member_effort=member.effort,
                     ),
                     runner_for_member_fn=seat_runner_fn,
-                    invoke_fn=self._invoke_review,
+                    invoke_fn=_invoke_council_seat,
                     stop_event=stop_event,
                 )
                 raw_result = council_result.merged_result

@@ -436,12 +436,13 @@ def evaluate_round_path_boundary(
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck, str]:
     """Run Step-1 PathGuard, committing locally on waivable pauses for exact-SHA approval."""
-    boundary = runtime.sandbox.check_path_boundaries(
+    boundary = runtime.check_path_boundaries(
         worktree_path,
         base_sha,
         eval_spec,
         grant=run.boundary_approval,
         spec_sha=effective_spec_sha,
+        active_spec=spec,
     )
     b_summary = (
         f"Path boundary check clean ({len(boundary.changed_files)} file(s))"
@@ -474,12 +475,13 @@ def evaluate_round_path_boundary(
             head_sha = runtime.sandbox.get_head_sha(worktree_path)
         if boundary_spec_sha_resolver is not None:
             pause_spec_sha = boundary_spec_sha_resolver(base_sha, head_sha)
-        boundary = runtime.sandbox.check_path_boundaries(
+        boundary = runtime.check_path_boundaries(
             worktree_path,
             base_sha,
             eval_spec,
             grant=run.boundary_approval,
             spec_sha=pause_spec_sha,
+            active_spec=spec,
         )
         run = runtime.store.update_run(
             run.model_copy(
@@ -570,12 +572,13 @@ def sync_pr_for_round(
     pause_on_conflict: bool = True,
 ) -> tuple[bool, PullRequestInfo | None, RunRecord]:
     effective_spec_sha = spec_sha or compute_spec_sha(spec)
-    recheck = runtime.sandbox.check_path_boundaries(
+    recheck = runtime.check_path_boundaries(
         worktree_path,
         base_sha,
         eval_spec or spec,
         grant=run.boundary_approval,
         spec_sha=effective_spec_sha,
+        active_spec=spec,
     )
     if not recheck.passed:
         runtime.record_step(
@@ -798,12 +801,13 @@ def execute_verify_and_ci(
     if skip_local:
         cmd_res = CommandExecutionResult(command=verify_cmd, exit_code=0, duration_ms=0)
     else:
-        recheck = runtime.sandbox.check_path_boundaries(
+        recheck = runtime.check_path_boundaries(
             worktree_path,
             base_sha,
             eval_spec,
             grant=run.boundary_approval,
             spec_sha=effective_spec_sha,
+            active_spec=spec,
         )
         if not recheck.passed:
             return (
@@ -1169,7 +1173,10 @@ def check_immutability_and_paths(
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck | None, str]:
     """Run `SpecImmutabilityGuard` + path boundary check before committing or pushing."""
-    guard_detail = immutability_guard.check_and_restore_detail()
+    guard_detail = immutability_guard.check_and_restore_detail(
+        worktree_path=worktree_path,
+        base_sha=base_sha,
+    )
     if guard_detail is not None:
         violation, nw_reason = guard_detail
         return (

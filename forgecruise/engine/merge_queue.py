@@ -260,7 +260,7 @@ class MergeQueue:
                     return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
                 if reason := pre_merge_error(self.runtime, spec, run, live_pr.number, final_pr):
                     return pause(reason)
-                if reason := self.runtime.approval_error(spec, run):
+                if reason := self.runtime.approval_error(spec, run, target_sha=cur_target_sha):
                     return pause(reason)
                 if (
                     not isinstance(self.runtime.host, LocalGitAdapter)

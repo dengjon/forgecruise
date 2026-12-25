@@ -10,7 +10,7 @@ import type {
 import { HarnessView } from "../views/HarnessView";
 import { RunsView } from "../views/RunsView";
 import { SpecsView } from "../views/SpecsView";
-import { isRemoteBoundaryPause } from "./BoundarySignals";
+import { classifyBoundaryApproval, isRemoteBoundaryPause } from "./BoundarySignals";
 import { SpecDrawer } from "./SpecDrawer";
 import { StacksDagView } from "./StacksDagView";
 
@@ -1181,5 +1181,49 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     const sdCluster = document.querySelector('[data-failure-cluster="review:scope_drift"]') as HTMLElement;
     expect(within(sdCluster).getByText("scope_drift").closest("span")).toHaveClass("fc-pill-amber");
     expect(within(sdCluster).getByText("forgecruise harness diagnose")).toBeInTheDocument();
+  });
+
+  it("classifies a revoked same-path waiver on a failed Gate #2 pause as historical", () => {
+    const baseSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const headSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const revokedRun: RunRecord = {
+      id: "run-revoked-ui",
+      spec_id: "FEAT-027",
+      phase: "needs_human",
+      needs_human_gate: "path_boundary_violation",
+      branch_name: "fc/feat-027",
+      target_branch: "main",
+      base_sha: baseSha,
+      head_sha: headSha,
+      autofix_round: 1,
+      max_autofix_rounds: 2,
+      pr_approved: false,
+      coding_ms: 100,
+      review_ms: 0,
+      autofix_ms: 100,
+      verify_ms: 0,
+      stage: "full",
+      status_reason: "Touched protected path again",
+      boundary_check: {
+        passed: false,
+        reason: "Touched .github/workflows/ci.yml",
+        audited_by_review: false,
+        waivable: true,
+        unauthorized_protected: [".github/workflows/ci.yml"],
+        verified_approved_paths: [],
+      },
+      boundary_approval: {
+        run_id: "run-revoked-ui",
+        base_sha: baseSha,
+        head_sha: headSha,
+        spec_sha: "specsha",
+        policy_digest: "poldigest",
+        approved_entries: [{ path: ".github/workflows/ci.yml" }],
+      },
+    };
+    expect(classifyBoundaryApproval(revokedRun)).toEqual({
+      kind: "historical",
+      label: "Historical Approval",
+    });
   });
 });

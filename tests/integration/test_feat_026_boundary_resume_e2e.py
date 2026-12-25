@@ -694,8 +694,12 @@ def test_dual_host_fc_state_owner_only_claim_loss_and_no_converge_grant_inferenc
             local_host_id="host-b",
         )[0]
         assert view_b.active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
-        assert view_b.suggested_cli is not None and "host-a" in view_b.suggested_cli
-        assert not view_b.suggested_cli.startswith("forgecruise run approve-boundary")
+        assert view_b.suggested_cli == f"forgecruise run retry {spec.id}"
+        assert view_b.boundary_pause is not None
+        assert view_b.boundary_pause.executor_host == "host-a"
+        assert view_b.boundary_pause.run_id == ""
+        assert view_b.boundary_pause.waivable is False
+        assert "host-a" in view_b.gate_reason
 
         # 3. Host B cannot approve Host A's pause
         with pytest.raises(ValueError):
@@ -1787,3 +1791,306 @@ def test_promotion_resume_rejects_pre_pause_fetched_remote_drift_under_local_ada
         assert not (wt_path / "MAIN_SYNC.txt").exists()
         assert len(runner.review_calls) == 0
         assert host.get_pull_request(branch_name=paused.branch_name) is None
+
+
+def test_missing_or_incomplete_pause_evidence_and_handoff_disable_bypass_rejected(
+    tmp_path: Path,
+) -> None:
+    # Build bare origin + control-plane specs repo so we can test git_state handoff disable bypass
+    origin_target = tmp_path / "origin-target.git"
+    origin_specs = tmp_path / "origin-specs.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin_target))
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin_specs))
+
+    seed_target = tmp_path / "seed-target"
+    _git(tmp_path, "clone", str(origin_target), str(seed_target))
+    _git(seed_target, "config", "user.name", "Test")
+    _git(seed_target, "config", "user.email", "test@example.com")
+    (seed_target / "app").mkdir()
+    (seed_target / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (seed_target / ".github" / "workflows").mkdir(parents=True)
+    (seed_target / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+    _git(seed_target, "add", ".")
+    _git(seed_target, "commit", "-m", "chore: seed")
+    _git(seed_target, "push", "-u", "origin", "main")
+
+    seed_specs = tmp_path / "seed-specs"
+    _git(tmp_path, "clone", str(origin_specs), str(seed_specs))
+    _git(seed_specs, "config", "user.name", "Test")
+    _git(seed_specs, "config", "user.email", "test@example.com")
+    spec_store_seed = FilesystemSpecStore(seed_specs / "specs", repo_root=seed_specs)
+    spec = spec_store_seed.create_spec(
+        kind=SpecKind.FIX,
+        slug="pause-evidence-and-handoff-disable",
+        title="Require complete pause evidence and enforce persisted host ownership",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store_seed.mark_ready(spec.id)
+    _git(seed_specs, "add", ".")
+    _git(seed_specs, "commit", "-m", "chore: seed spec")
+    _git(seed_specs, "push", "-u", "origin", "main")
+
+    host_a_target = tmp_path / "host-a-target"
+    host_a_specs = tmp_path / "host-a-specs"
+    _git(tmp_path, "clone", str(origin_target), str(host_a_target))
+    _git(tmp_path, "clone", str(origin_specs), str(host_a_specs))
+    for r in (host_a_target, host_a_specs):
+        _git(r, "config", "user.name", "Test")
+        _git(r, "config", "user.email", "test@example.com")
+
+    cfg_a = ProjectConfig(
+        project_name="proj-sec",
+        host_id="host-a",
+        handoff_mode=HandoffMode.GIT_STATE,
+        protected_paths=[".github/", ".forgecruise/"],
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store_a = FilesystemSpecStore(host_a_specs / "specs", repo_root=host_a_specs)
+    db_path = tmp_path / "sec_runtime.db"
+    with RuntimeStore(db_path) as store_a:
+        channel_a = GitStateChannel(host_a_specs)
+        engine_a = WorkflowEngine(
+            repo_root=host_a_target,
+            config=cfg_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(
+                host_a_target,
+                protected_paths=cfg_a.protected_paths,
+                boundary_policy=cfg_a.boundary_policy,
+            ),
+            runner=MockRunner(
+                {
+                    spec.id: MockScenario(
+                        initial_files={".github/workflows/ci.yml": "name: Modified CI\n"}
+                    )
+                }
+            ),
+            host=LocalGitAdapter(host_a_target, store_a),
+            handoff_channel=channel_a,
+            control_plane_syncer=ControlPlaneSyncer(
+                host_a_specs, specs_root=host_a_specs / "specs"
+            ),
+        )
+        paused = engine_a.tick(worker_role=WorkerRole.DISPATCH)[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha is not None
+
+        # 1. Disabling handoff & changing host_id against the same DB/worktree MUST fail closed!
+        cfg_disabled_b = cfg_a.model_copy(
+            update={"handoff_mode": HandoffMode.NONE, "host_id": "host-b"}
+        )
+        engine_disabled_b = WorkflowEngine(
+            repo_root=host_a_target,
+            config=cfg_disabled_b,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(
+                host_a_target,
+                protected_paths=cfg_disabled_b.protected_paths,
+                boundary_policy=cfg_disabled_b.boundary_policy,
+            ),
+            runner=MockRunner(),
+            host=LocalGitAdapter(host_a_target, store_a),
+        )
+        with pytest.raises(ValueError, match="owner-host-only"):
+            engine_disabled_b.request_boundary_approval(
+                spec.id, run_id=paused.id, expected_sha=paused.head_sha
+            )
+
+        # Even keeping host_id=host-a while disabling git_state handoff MUST fail closed!
+        cfg_disabled_a = cfg_a.model_copy(update={"handoff_mode": HandoffMode.NONE})
+        engine_disabled_a = WorkflowEngine(
+            repo_root=host_a_target,
+            config=cfg_disabled_a,
+            spec_store=spec_store_a,
+            store=store_a,
+            sandbox=GitWorktreeSandbox(
+                host_a_target,
+                protected_paths=cfg_disabled_a.protected_paths,
+                boundary_policy=cfg_disabled_a.boundary_policy,
+            ),
+            runner=MockRunner(),
+            host=LocalGitAdapter(host_a_target, store_a),
+        )
+        with pytest.raises(ValueError, match="git_state handoff"):
+            engine_disabled_a.request_boundary_approval(
+                spec.id, run_id=paused.id, expected_sha=paused.head_sha
+            )
+
+        # 2. Missing pause event evidence (e.g. crash between update_run & append_event) MUST fail!
+        store_a._conn.execute(  # noqa: SLF001
+            "DELETE FROM events WHERE run_id = ? AND event_type = 'run.needs_human'",
+            (paused.id,),
+        )
+        store_a._conn.commit()  # noqa: SLF001
+        with pytest.raises(ValueError, match="Missing Gate #2 pause evidence"):
+            engine_a.request_boundary_approval(
+                spec.id, run_id=paused.id, expected_sha=paused.head_sha
+            )
+
+        # 3. Incomplete pause event (missing spec_sha/policy_digest) MUST also fail closed!
+        store_a.append_event(
+            "run.needs_human",
+            "Incomplete event",
+            spec_id=spec.id,
+            run_id=paused.id,
+            payload={
+                "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
+                "pause_revision": paused.pause_revision,
+            },
+        )
+        with pytest.raises(ValueError, match="Incomplete Gate #2 pause evidence"):
+            engine_a.request_boundary_approval(
+                spec.id, run_id=paused.id, expected_sha=paused.head_sha
+            )
+
+
+def test_promotion_grant_becomes_stale_when_target_advances_during_gate4(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "promo-stale")
+    _git(repo, "checkout", "-b", "feat/promo-stale")
+    (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: Promo CI\n", encoding="utf-8")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    _git(repo, "commit", "-m", "feat: touch protected path on integration branch")
+    _git(repo, "checkout", "main")
+
+    cfg = ProjectConfig(
+        project_name="promo-stale",
+        protected_branches=["main"],
+        protected_paths=[".github/", ".forgecruise/"],
+        default_verify_cmd="true",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+    promo = spec_store.create_spec(
+        kind=SpecKind.FEAT,
+        slug="promo-stale-grant",
+        title="Promotion stale grant on target advance",
+        target_branch="main",
+        promote_from="feat/promo-stale",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(promo.id)
+
+    with RuntimeStore(tmp_path / "promo_stale.db") as store:
+        sandbox = GitWorktreeSandbox(
+            repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+        )
+        host = LocalGitAdapter(repo, store)
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=MockRunner(),
+            host=host,
+        )
+        paused = engine.tick(spec_id=promo.id)[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha is not None
+
+        engine.request_boundary_approval(promo.id, run_id=paused.id, expected_sha=paused.head_sha)
+        gate4_run = engine.tick(spec_id=promo.id)[0]
+        assert gate4_run.phase == RunPhase.NEEDS_HUMAN
+        assert gate4_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert gate4_run.boundary_approval is not None
+        assert gate4_run.pr_number is not None
+
+        # Advance main cleanly during Gate #4 -> target-bound promotion digest is now stale!
+        (repo / "README.md").write_text("main advanced\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "chore: advance main during Gate #4")
+
+        err = engine.runtime.approval_error(promo, gate4_run)
+        assert err is not None and "stale" in err.lower()
+
+        host.approve_pull_request(pr_number=gate4_run.pr_number)
+        pr = host.get_pull_request(
+            branch_name=gate4_run.branch_name, pr_number=gate4_run.pr_number
+        )
+        assert pr is not None
+        outcome = engine.merge_queue.land(promo, gate4_run, pr)
+        assert outcome.merged is False
+        assert outcome.run.phase == RunPhase.NEEDS_HUMAN
+        assert outcome.run.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert "stale" in (outcome.run.status_reason or "").lower()
+
+
+def test_boundary_resume_rejects_divergent_newer_remote_pr_head(tmp_path: Path) -> None:
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+
+    repo = _init_repo(tmp_path / "local-repo")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(origin), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+
+    cfg = ProjectConfig(
+        project_name="remote-pr-head-guard",
+        protected_paths=[".github/", ".forgecruise/"],
+        default_verify_cmd="true",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(repo, cfg), repo_root=repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="remote-head-guard",
+        title="Do not overwrite newer remote PR head on boundary resume",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    with RuntimeStore(tmp_path / "remote_head.db") as store:
+        sandbox = GitWorktreeSandbox(
+            repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+        )
+        host = LocalGitAdapter(repo, store)
+        runner = MockRunner(
+            {spec.id: MockScenario(initial_files={".github/workflows/ci.yml": "name: Paused CI\n"})}
+        )
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+        )
+        paused = engine.tick(spec_id=spec.id)[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.head_sha is not None
+
+        # Queue approval before external contributor pushes to origin/<branch>
+        intent = engine.request_boundary_approval(
+            spec.id, run_id=paused.id, expected_sha=paused.head_sha
+        )
+        assert intent.status == ControlIntentStatus.PENDING
+
+        # External contributor pushes a commit on the PR branch to origin
+        _git(ext_clone, "checkout", "-b", paused.branch_name, "origin/main")
+        (ext_clone / "app" / "contributor.py").write_text("CONTRIB = 1\n", encoding="utf-8")
+        _git(ext_clone, "add", "app/contributor.py")
+        _git(ext_clone, "commit", "-m", "feat: contributor commit on PR branch")
+        ext_sha = _git(ext_clone, "rev-parse", "HEAD")
+        _git(ext_clone, "push", "-u", "origin", paused.branch_name)
+
+        # Resume MUST reject overwriting the newer remote head!
+        resumed_list = engine.tick(spec_id=spec.id)
+        if resumed_list:
+            assert resumed_list[0].phase == RunPhase.NEEDS_HUMAN
+            assert resumed_list[0].needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            assert "diverged" in (resumed_list[0].status_reason or "").lower()
+        # Verify origin/<branch> still points strictly to contributor's commit (NOT overwritten!)
+        assert _git(origin, "rev-parse", f"refs/heads/{paused.branch_name}") == ext_sha

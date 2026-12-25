@@ -26,6 +26,7 @@ from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._promotion_ops import (
     check_promotion_source_drift,
     lookup_paused_promote_from_remote_sha,
+    resolve_remote_branch_sha,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
@@ -36,6 +37,7 @@ from forgecruise.engine.planner import (
     WorkPlanner,
 )
 from forgecruise.handoff import ClaimConflictError, HandoffError
+from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     BoundaryApprovalGrant,
     CheckStatus,
@@ -47,6 +49,7 @@ from forgecruise.models import (
     HandoffState,
     Lesson,
     NeedsHumanGate,
+    PullRequestInfo,
     PullRequestState,
     ReviewFinding,
     ReviewMode,
@@ -142,17 +145,28 @@ def run_handoff_worktree(
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
     base = base_sha or runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
-    boundary = runtime.sandbox.check_path_boundaries(
+    effective_spec_sha = spec_sha or compute_spec_sha(spec)
+    boundary = runtime.check_path_boundaries(
         worktree_path,
         base,
         spec,
         grant=grant,
-        spec_sha=spec_sha or compute_spec_sha(spec),
+        spec_sha=effective_spec_sha,
     )
     if not boundary.passed:
         raise PathBoundaryViolationError(boundary)
     msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
     head = runtime.sandbox.commit_all(worktree_path, msg)
+    post_boundary = runtime.check_path_boundaries(
+        worktree_path,
+        base,
+        spec,
+        grant=grant,
+        spec_sha=effective_spec_sha,
+    )
+    if not post_boundary.passed:
+        raise PathBoundaryViolationError(post_boundary)
+    boundary = post_boundary
     resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
     diff_text = runtime.sandbox.get_diff(worktree_path, base)
     local_review_passed = bool(reviewed_head_sha and reviewed_head_sha.strip() == head)
@@ -302,6 +316,95 @@ def _allow_resumable_needs_human(
     )
 
 
+def lookup_boundary_pause_event_payload(
+    runtime: EngineRuntime, run: RunRecord
+) -> dict[str, object] | None:
+    """Return the exact `run.needs_human` payload for `run.pause_revision` at Gate #2, or None."""
+    pause_events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    for ev in reversed(pause_events):
+        ev_payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if ev_payload.get("pause_revision") != run.pause_revision:
+            continue
+        if ev_payload.get("gate") != NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value:
+            continue
+        return ev_payload
+    return None
+
+
+def check_boundary_resume_remote_pr_head(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    wt_path: Path,
+    local_head_sha: str,
+    paused_remote_branch_sha: str | None = None,
+    prev_head_sha: str | None = None,
+    fetch: bool = False,
+) -> tuple[PullRequestInfo | None, str | None]:
+    """Validate live remote PR / `origin/<branch>` head against paused branch provenance."""
+    if fetch and (not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin()):
+        runtime.fetch_target_origin()
+
+    existing_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name,
+        pr_number=run.pr_number,
+        spec_id=spec.id,
+        run_id=run.id,
+    )
+    if existing_pr is not None:
+        if identity_err := validate_pr_branch_identity(spec, run.branch_name, existing_pr):
+            return existing_pr, identity_err
+        if existing_pr.state == PullRequestState.MERGED:
+            return existing_pr, None
+        if existing_pr.state != PullRequestState.OPEN:
+            return (
+                existing_pr,
+                f"Cannot resume {spec.id} ({run.id}): PR #{existing_pr.number} is "
+                f"{existing_pr.state.value}.",
+            )
+
+    norm_local = local_head_sha.strip().lower()
+    allowed_ancestors: set[str] = set()
+    if paused_remote_branch_sha and paused_remote_branch_sha.strip():
+        allowed_ancestors.add(paused_remote_branch_sha.strip().lower())
+    if prev_head_sha and prev_head_sha.strip():
+        allowed_ancestors.add(prev_head_sha.strip().lower())
+
+    origin_sha = resolve_remote_branch_sha(runtime, run.branch_name)
+    pr_head_sha = (
+        existing_pr.head_sha.strip().lower()
+        if existing_pr is not None and existing_pr.head_sha and existing_pr.head_sha.strip()
+        else None
+    )
+    checks: list[tuple[str, str | None]] = [
+        (f"origin/{run.branch_name}", origin_sha),
+        (
+            f"PR #{existing_pr.number}" if existing_pr is not None else "PR",
+            pr_head_sha,
+        ),
+    ]
+    for label, remote_sha in checks:
+        if not remote_sha or remote_sha == norm_local:
+            continue
+        if remote_sha in allowed_ancestors:
+            anc_proc = runtime.run_target_git(
+                ["merge-base", "--is-ancestor", remote_sha, norm_local],
+                cwd=wt_path,
+                check=False,
+            )
+            if anc_proc.returncode == 0:
+                continue
+        return (
+            existing_pr,
+            f"Remote {label} head ({remote_sha[:12]}) diverged from paused branch provenance "
+            f"(local HEAD {norm_local[:12]}); refusing to overwrite remote commits on "
+            "boundary resume.",
+        )
+
+    return existing_pr, None
+
+
 def _validate_boundary_resume_context(
     runtime: EngineRuntime,
     promotion: PromotionCoordinator,
@@ -368,17 +471,78 @@ def _validate_boundary_resume_context(
             "use `forgecruise run retry` instead."
         )
 
+    # Require complete, exact pause_revision Gate #2 evidence before permitting any approval.
+    ev_payload = lookup_boundary_pause_event_payload(runtime, latest)
+    if ev_payload is None:
+        raise ValueError(
+            f"Missing Gate #2 pause evidence for {spec.id} ({latest.id}, "
+            f"pause_revision={latest.pause_revision}); retry instead."
+        )
+    paused_spec_sha = ev_payload.get("spec_sha")
+    paused_policy = ev_payload.get("policy_digest")
+    paused_base = ev_payload.get("base_sha")
+    paused_head = ev_payload.get("head_sha")
+    paused_handoff_mode = ev_payload.get("handoff_mode")
+    paused_handoff_enabled = ev_payload.get("handoff_enabled")
+    paused_executor_host = ev_payload.get("executor_host")
+    if (
+        not isinstance(paused_spec_sha, str)
+        or not paused_spec_sha.strip()
+        or not isinstance(paused_policy, str)
+        or not paused_policy.strip()
+        or not isinstance(paused_base, str)
+        or not paused_base.strip()
+        or not isinstance(paused_head, str)
+        or not paused_head.strip()
+        or not isinstance(paused_handoff_mode, str)
+        or not paused_handoff_mode.strip()
+        or not isinstance(paused_executor_host, str)
+        or not paused_executor_host.strip()
+    ):
+        raise ValueError(
+            f"Incomplete Gate #2 pause evidence for {spec.id} ({latest.id}, "
+            f"pause_revision={latest.pause_revision}); retry instead."
+        )
+    if paused_head.strip().lower() != normalized_sha:
+        raise ValueError(
+            f"Pause event head_sha mismatch for {spec.id} ({latest.id}): "
+            f"expected {normalized_sha}, recorded {paused_head!r}."
+        )
+    if paused_base != latest.base_sha:
+        raise ValueError(
+            f"Base SHA mismatch since Gate #2 pause on {spec.id} ({latest.id}); retry instead."
+        )
+
+    # Enforce persisted ownership & handoff requirements even if handoff was later disabled.
     local_host = runtime.config.resolved_host_id()
+    if paused_executor_host.strip() != local_host:
+        raise ValueError(
+            f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
+            f"{paused_executor_host!r}, not local host {local_host!r}."
+        )
+    if latest.executor_host and latest.executor_host.strip() != local_host:
+        raise ValueError(
+            f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
+            f"{latest.executor_host!r}, not local host {local_host!r}."
+        )
+    required_git_state = (
+        paused_handoff_mode.strip().lower() == "git_state" or paused_handoff_enabled is True
+    )
+    if required_git_state and not runtime.handoff_enabled():
+        raise ValueError(
+            f"Cannot approve boundary for {spec.id} ({latest.id}): pause was created under "
+            "git_state handoff, which is currently disabled."
+        )
     if runtime.handoff_enabled():
-        if latest.executor_host != local_host:
-            raise ValueError(
-                f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
-                f"{latest.executor_host!r}, not local host {local_host!r}."
-            )
         assert runtime.handoff_channel is not None
         env = runtime.handoff_channel.get_envelope(
             runtime.channel_project_id(), spec.id, pull_first=pull_handoff
         )
+        if env is None and required_git_state:
+            raise ValueError(
+                f"Missing fc/state handoff envelope for {spec.id} ({latest.id}); "
+                "cannot verify owner-host state."
+            )
         if env is not None:
             if env.executor_host != local_host:
                 raise ValueError(
@@ -464,44 +628,46 @@ def _validate_boundary_resume_context(
                 f"Paused base_sha ({latest.base_sha[:8]}) is not an ancestor of "
                 f"HEAD ({normalized_sha[:8]})."
             )
+        raw_paused_remote = ev_payload.get("paused_remote_branch_sha")
+        raw_prev_head = ev_payload.get("prev_head_sha")
+        existing_pr, remote_err = check_boundary_resume_remote_pr_head(
+            runtime,
+            spec,
+            latest,
+            wt_path=wt_path,
+            local_head_sha=normalized_sha,
+            paused_remote_branch_sha=(
+                raw_paused_remote if isinstance(raw_paused_remote, str) else None
+            ),
+            prev_head_sha=(raw_prev_head if isinstance(raw_prev_head, str) else None),
+            fetch=False,
+        )
+        if remote_err is not None:
+            raise ValueError(remote_err)
+        if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
+            raise ValueError(
+                f"Cannot approve boundary for {spec.id} ({latest.id}): "
+                f"PR #{existing_pr.number} is already merged."
+            )
 
-    # Verify spec_sha, base_sha, and policy_digest still match the recorded Gate #2 pause event.
-    pause_events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[latest.id])
-    for ev in reversed(pause_events):
-        ev_payload = ev.payload if isinstance(ev.payload, dict) else {}
-        if ev_payload.get("pause_revision") != latest.pause_revision:
-            continue
-        if ev_payload.get("gate") != NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value:
-            continue
-        paused_spec_sha = ev_payload.get("spec_sha")
-        if (
-            isinstance(paused_spec_sha, str)
-            and paused_spec_sha
-            and paused_spec_sha != effective_spec_sha
-        ):
-            raise ValueError(
-                f"Spec contract or Promotion envelope drifted since Gate #2 pause on {spec.id} "
-                f"({latest.id}); retry instead."
-            )
-        paused_policy = ev_payload.get("policy_digest")
-        if isinstance(paused_policy, str) and paused_policy and paused_policy != policy_digest:
-            raise ValueError(
-                f"Boundary policy changed since Gate #2 pause on {spec.id} ({latest.id}); "
-                "retry to re-evaluate under the updated policy."
-            )
-        paused_base = ev_payload.get("base_sha")
-        if isinstance(paused_base, str) and paused_base and paused_base != latest.base_sha:
-            raise ValueError(
-                f"Base SHA mismatch since Gate #2 pause on {spec.id} ({latest.id}); retry instead."
-            )
-        break
+    if paused_spec_sha != effective_spec_sha:
+        raise ValueError(
+            f"Spec contract or Promotion envelope drifted since Gate #2 pause on {spec.id} "
+            f"({latest.id}); retry instead."
+        )
+    if paused_policy != policy_digest:
+        raise ValueError(
+            f"Boundary policy changed since Gate #2 pause on {spec.id} ({latest.id}); "
+            "retry to re-evaluate under the updated policy."
+        )
 
-    live_check = runtime.sandbox.check_path_boundaries(
+    live_check = runtime.check_path_boundaries(
         wt_path,
         latest.base_sha,
         eval_spec,
         grant=latest.boundary_approval,
         spec_sha=effective_spec_sha,
+        active_spec=spec,
     )
     if live_check.nonwaivable_reasons:
         reasons = ", ".join(r.value for r in live_check.nonwaivable_reasons)

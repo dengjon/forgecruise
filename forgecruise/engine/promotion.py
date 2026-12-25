@@ -7,10 +7,12 @@ import threading
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._promotion_ops import (
+    build_promotion_envelope_contract,
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
     resume_promotion_after_boundary_approval,
+    select_unpromoted_members_for_runtime,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceLoop
@@ -31,7 +33,6 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.pr_report import PrReportContext, render_promotion_pr_body_structured
-from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
@@ -106,65 +107,27 @@ class PromotionCoordinator:
         return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
 
     def select_unpromoted_members(
-        self, spec: SpecContract, all_specs: list[SpecContract]
+        self,
+        spec: SpecContract,
+        all_specs: list[SpecContract],
+        *,
+        source_sha: str | None = None,
+        target_sha: str | None = None,
     ) -> list[SpecContract]:
         """Return ONLY `MERGED` member Specs unmerged on `target..source`."""
-        if not spec.promote_from:
-            return []
-        source_branch, target_branch = spec.promote_from, spec.target_branch
-        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
-        source_sha = self.runtime.resolve_target_branch_sha(source_branch)
-        prior_heads = self._prior_promoted_source_heads(source_branch, target_branch, all_specs)
-        log_args = [
-            "log",
-            "--format=%s",
-            source_sha,
-            f"^{target_sha}",
-            *(f"^{p}" for p in prior_heads if self._commit_exists(p)),
-        ]
-        log_proc = self.runtime.run_target_git(log_args, check=False)
-        unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
-
-        candidates = sorted(
-            (
-                item
-                for item in all_specs
-                if item.id != spec.id
-                and item.target_branch == source_branch
-                and item.status == SpecStatus.MERGED
-            ),
-            key=lambda item: item.id,
+        return select_unpromoted_members_for_runtime(
+            self.runtime,
+            spec,
+            all_specs,
+            source_sha=source_sha,
+            target_sha=target_sha,
         )
-        unpromoted: list[SpecContract] = []
-        for member in candidates:
-            runs = self.runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
-            merge_sha = runs[0].merge_sha if runs else None
-            if merge_sha and merge_sha != "merged":
-                if self._is_commit_ancestor(merge_sha, target_sha):
-                    continue
-                if any(self._is_commit_ancestor(merge_sha, p_head) for p_head in prior_heads):
-                    continue
-                if self._is_commit_ancestor(merge_sha, source_sha):
-                    unpromoted.append(member)
-                continue
-            if _exact_spec_id_in_text(member.id, unmerged_subjects):
-                unpromoted.append(member)
-        return unpromoted
 
     @staticmethod
     def build_promotion_envelope(
         spec: SpecContract, merged_members: list[SpecContract]
     ) -> SpecContract:
-        envelope_specs = [*merged_members, spec]
-        allowed = (
-            []
-            if merged_members and any(not m.allowed_paths for m in merged_members)
-            else sorted({p for item in envelope_specs for p in item.allowed_paths})
-        )
-        auth_prot = sorted({p for item in envelope_specs for p in item.authorized_protected_paths})
-        return spec.model_copy(
-            update={"allowed_paths": allowed, "authorized_protected_paths": auth_prot}
-        )
+        return build_promotion_envelope_contract(spec, merged_members)
 
     def compute_promotion_envelope_and_digest(
         self,
@@ -209,7 +172,9 @@ class PromotionCoordinator:
             raise ValueError(f"Spec {spec.id} is not a Promotion Spec (promote_from is unset)")
 
         source_branch, target_branch = spec.promote_from, spec.target_branch
-        guard = SpecImmutabilityGuard(self.runtime.spec_store, spec)
+        guard = SpecImmutabilityGuard(
+            self.runtime.spec_store, spec, target_repo_root=self.runtime.repo_root
+        )
         max_rounds = (
             self.runtime.config.max_autofix_rounds if self.runtime.config.promotion_autofix else 0
         )

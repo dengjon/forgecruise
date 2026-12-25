@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import os
 import re
 import selectors
@@ -1059,9 +1060,9 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out), re.DOTALL)
 
 
-def _normalize_repo_rel_path(raw: str) -> str:
-    """Normalize a repo-relative path preserving dotfiles/dotdirs and Unicode NFC."""
-    cleaned = unicodedata.normalize("NFC", raw.strip()).replace("\\", "/")
+def _clean_repo_rel_path_raw(raw: str) -> str:
+    """Clean a repo-relative path without Unicode normalization (preserves raw Git path bytes)."""
+    cleaned = raw.strip().replace("\\", "/")
     if not cleaned:
         return ""
     trailing_slash = cleaned.endswith("/")
@@ -1070,6 +1071,11 @@ def _normalize_repo_rel_path(raw: str) -> str:
         return "." if "." in cleaned else ""
     joined = "/".join(parts)
     return f"{joined}/" if trailing_slash else joined
+
+
+def _normalize_repo_rel_path(raw: str) -> str:
+    """Normalize a repo-relative path preserving dotfiles/dotdirs and Unicode NFC."""
+    return _clean_repo_rel_path_raw(unicodedata.normalize("NFC", raw))
 
 
 def match_repo_path_rule(rel_path: str, rule: str, *, case_insensitive: bool = False) -> bool:
@@ -1530,50 +1536,89 @@ def evaluate_path_boundaries(
     verified_exact = set(verified_literal_paths or ())
     merged_nonwaivable: set[BoundaryNonWaivableReason] = set(nonwaivable_reasons or ())
 
-    deduped_norm = sorted(
-        {
-            norm
-            for item in changed_files
-            if item.strip() and (norm := _normalize_repo_rel_path(item)) and norm != "."
-        }
-    )
-    ambiguous = sorted({_display_path(item) for item in changed_files if _ambiguous_path(item)})
-    unsafe_raw = sorted(
-        {_display_path(item) for item in changed_files if _is_unsafe_repo_path(item)}
-    )
-    if ambiguous or unsafe_raw:
-        merged_nonwaivable.add(BoundaryNonWaivableReason.UNSAFE_PATH)
+    raw_keys_set: set[str] = set()
+    ambiguous_set: set[str] = set()
+    unsafe_raw_set: set[str] = set()
+    norm_to_raw_keys: dict[str, set[str]] = {}
 
-    deduped = sorted(
-        {_display_path(item) for item in deduped_norm} | set(ambiguous) | set(unsafe_raw)
-    )
+    for item in changed_files:
+        if not item.strip():
+            continue
+        is_amb = _ambiguous_path(item)
+        is_unsafe = _is_unsafe_repo_path(item)
+        if is_amb:
+            disp = _display_path(item)
+            ambiguous_set.add(disp)
+            raw_keys_set.add(disp)
+        if is_unsafe:
+            disp = _display_path(item)
+            unsafe_raw_set.add(disp)
+            raw_keys_set.add(disp)
+        if not is_amb and not is_unsafe:
+            raw_clean = _clean_repo_rel_path_raw(item)
+            if raw_clean and raw_clean != ".":
+                disp = _display_path(raw_clean)
+                raw_keys_set.add(disp)
+                norm = _normalize_repo_rel_path(raw_clean)
+                if norm and norm != ".":
+                    norm_to_raw_keys.setdefault(norm, set()).add(disp)
 
-    status_by_path: dict[str, FileChangeKind] = {}
+    status_by_raw: dict[str, FileChangeKind] = {}
+    status_by_norm: dict[str, FileChangeKind] = {}
     if file_statuses:
         for entry in file_statuses:
-            norm = _normalize_repo_rel_path(entry.path)
-            key = _display_path(norm if (norm and norm != ".") else entry.path)
-            status_by_path[key] = entry.change_kind
-    resolved_statuses = [
-        ChangedFileStatus(
-            path=path,
-            change_kind=status_by_path.get(path, FileChangeKind.MODIFIED),
-        )
-        for path in deduped
-    ]
+            raw_entry = _clean_repo_rel_path_raw(entry.path)
+            raw_key = _display_path(raw_entry if (raw_entry and raw_entry != ".") else entry.path)
+            status_by_raw[raw_key] = entry.change_kind
+            norm_entry = _normalize_repo_rel_path(entry.path)
+            if norm_entry and norm_entry != ".":
+                norm_disp = _display_path(norm_entry)
+                status_by_norm.setdefault(norm_disp, entry.change_kind)
+                if not _ambiguous_path(entry.path) and not _is_unsafe_repo_path(entry.path):
+                    norm_to_raw_keys.setdefault(norm_entry, set()).add(raw_key)
+
+    colliding_raw: set[str] = set()
+    for raw_variants in norm_to_raw_keys.values():
+        if len(raw_variants) > 1:
+            colliding_raw.update(raw_variants)
+
+    if ambiguous_set or unsafe_raw_set or colliding_raw:
+        merged_nonwaivable.add(BoundaryNonWaivableReason.UNSAFE_PATH)
+
+    deduped = sorted(raw_keys_set)
+
+    resolved_statuses: list[ChangedFileStatus] = []
+    for path in deduped:
+        if path in status_by_raw:
+            kind = status_by_raw[path]
+        elif path not in colliding_raw:
+            norm_p = _normalize_repo_rel_path(path)
+            kind = status_by_norm.get(_display_path(norm_p), FileChangeKind.MODIFIED)
+        else:
+            kind = FileChangeKind.MODIFIED
+        resolved_statuses.append(ChangedFileStatus(path=path, change_kind=kind))
+
+    status_lookup = {entry.path: entry.change_kind for entry in resolved_statuses}
 
     unauthorized_protected: list[str] = []
-    outside_allowed: list[str] = sorted(set(ambiguous) | set(unsafe_raw))
+    outside_allowed: list[str] = sorted(ambiguous_set | unsafe_raw_set | colliding_raw)
     advisory_outside_allowed: list[str] = []
     added_test_files: list[str] = []
     modified_or_deleted_test_files: list[str] = []
     verification_control_files: list[str] = []
+    verified_approved_paths: list[str] = []
 
     for rel_file in deduped:
-        change_kind = status_by_path.get(rel_file, FileChangeKind.MODIFIED)
-        is_exact_granted = rel_file in verified_exact
-        is_authorized = is_exact_granted or any(
-            match_repo_path_rule(rel_file, rule) for rule in authorized_protected_paths
+        change_kind = status_lookup.get(rel_file, FileChangeKind.MODIFIED)
+        is_unsafe_or_colliding = (
+            rel_file in colliding_raw or rel_file in ambiguous_set or rel_file in unsafe_raw_set
+        )
+        is_exact_granted = (not is_unsafe_or_colliding) and (rel_file in verified_exact)
+        if is_exact_granted:
+            verified_approved_paths.append(rel_file)
+        is_authorized = is_exact_granted or (
+            (not is_unsafe_or_colliding)
+            and any(match_repo_path_rule(rel_file, rule) for rule in authorized_protected_paths)
         )
         is_protected = any(
             match_repo_path_rule(rel_file, rule, case_insensitive=True) for rule in protected_paths
@@ -1627,9 +1672,13 @@ def evaluate_path_boundaries(
     added_test_files = sorted(set(added_test_files))
     modified_or_deleted_test_files = sorted(set(modified_or_deleted_test_files))
     verification_control_files = sorted(set(verification_control_files))
+    verified_approved_paths = sorted(set(verified_approved_paths))
     ordered_nonwaivable = sorted(merged_nonwaivable, key=lambda r: r.value)
 
     reasons: list[str] = []
+    if colliding_raw:
+        joined = ", ".join(sorted(colliding_raw))
+        reasons.append(f"Ambiguous canonical path collision: {joined}")
     if unauthorized_protected:
         joined = ", ".join(unauthorized_protected)
         reasons.append(f"Touched protected_paths without authorization: {joined}")
@@ -1662,6 +1711,7 @@ def evaluate_path_boundaries(
         dot_typo_roots=sorted(set(dot_typo_roots or ())),
         diff_stats=effective_stats,
         nonwaivable_reasons=ordered_nonwaivable,
+        verified_approved_paths=verified_approved_paths,
     )
 
 
@@ -1737,6 +1787,8 @@ class GitWorktreeSandbox:
         self.author_email = author_email
         self.repo_locks = repo_locks or GitRepoLocks()
         self.verify_semaphore = verify_semaphore
+        self._trusted_cache_lock = threading.Lock()
+        self._trusted_verify_caches: dict[str, dict[str, str]] = {}
 
     def _run_git(
         self,
@@ -2778,6 +2830,10 @@ class GitWorktreeSandbox:
         self,
         active_merge: ActiveConflictMerge,
         spec: SpecContract,
+        *,
+        grant: BoundaryApprovalGrant | None = None,
+        spec_sha: str | None = None,
+        active_spec_rel: str | None = None,
     ) -> ConflictStageResult:
         """Validate runner edits, stage ONLY original conflict paths, and check `T -> W`."""
         wt = active_merge.worktree_path
@@ -2829,6 +2885,10 @@ class GitWorktreeSandbox:
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
+                file_statuses=[
+                    ChangedFileStatus(path=p, change_kind=FileChangeKind.ADDED) for p in untracked
+                ],
+                boundary_policy=self.boundary_policy,
             )
             return ConflictStageResult(
                 ok=False,
@@ -2876,11 +2936,24 @@ class GitWorktreeSandbox:
 
         touched_non_conflict = sorted({*changed_index_paths, *extra_unmerged, *non_conflict_dirty})
         if touched_non_conflict:
+            non_conflict_statuses: list[ChangedFileStatus] = []
+            for p in touched_non_conflict:
+                in_cur = p in cur_non_conflict_stage0
+                in_exp = p in expected_non_conflict
+                if in_cur and not in_exp:
+                    kind = FileChangeKind.ADDED
+                elif in_exp and not in_cur:
+                    kind = FileChangeKind.DELETED
+                else:
+                    kind = FileChangeKind.MODIFIED
+                non_conflict_statuses.append(ChangedFileStatus(path=p, change_kind=kind))
             boundary = evaluate_path_boundaries(
                 changed_files=touched_non_conflict,
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
+                file_statuses=non_conflict_statuses,
+                boundary_policy=self.boundary_policy,
             )
             reason_parts: list[str] = []
             if changed_index_paths:
@@ -2989,31 +3062,7 @@ class GitWorktreeSandbox:
         if not tree_oid:
             return ConflictStageResult(ok=False, reason="git write-tree returned empty tree OID.")
 
-        # Two-sided `--no-renames -z` boundary check for `T -> W`.
-        raw_t_to_w = self._split_nul_paths(
-            self._run_git(
-                [
-                    "diff-tree",
-                    "-r",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    active_merge.target_sha,
-                    tree_oid,
-                ],
-                cwd=wt,
-                check=True,
-            ).stdout
-        )
-        boundary = evaluate_path_boundaries(
-            changed_files=raw_t_to_w,
-            protected_paths=self.protected_paths,
-            allowed_paths=spec.allowed_paths,
-            authorized_protected_paths=spec.authorized_protected_paths,
-        )
-        sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(wt, raw_t_to_w, spec)
-
-        # Also inspect staged tree modes (`T -> W`) for masked Git symlinks.
+        # Two-sided `--raw --no-renames -z` boundary check for `T -> W`.
         raw_tree_diff = self._run_git(
             [
                 "diff-tree",
@@ -3028,30 +3077,128 @@ class GitWorktreeSandbox:
             cwd=wt,
             check=True,
         ).stdout
-        diff_records = self._split_nul_paths(raw_tree_diff)
-        for meta, path in zip(diff_records[::2], diff_records[1::2], strict=True):
-            fields = meta.lstrip(":").split()
-            if len(fields) >= 4 and fields[1] == "120000":
-                target = wt / path
+        t_to_w_records = _parse_raw_diff_z(raw_tree_diff)
+        raw_t_to_w = [rec.raw_path for rec in t_to_w_records]
+        t_to_w_statuses = [
+            ChangedFileStatus(
+                path=rec.raw_path,
+                change_kind=_status_code_to_change_kind(rec.status_code),
+            )
+            for rec in t_to_w_records
+        ]
+
+        nonwaivable_conflict: set[BoundaryNonWaivableReason] = set()
+        extra_prot_conflict: list[str] = []
+        extra_out_conflict: list[str] = []
+        extra_reasons_conflict: list[str] = []
+
+        for rec in t_to_w_records:
+            is_gitlink = rec.old_mode == "160000" or rec.new_mode == "160000"
+            is_bad_status = rec.status_code not in {"A", "M", "D"}
+            if is_gitlink or is_bad_status:
+                nonwaivable_conflict.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+                extra_out_conflict.append(rec.raw_path)
+                extra_reasons_conflict.append(
+                    f"Unsupported Git entry (status={rec.status_code}, "
+                    f"modes={rec.old_mode}->{rec.new_mode}) at {rec.display_path!r}"
+                )
+
+        eff_active_spec_rel = self._resolve_active_spec_target_rel(spec, active_spec_rel)
+        if eff_active_spec_rel:
+            norm_active = _normalize_repo_rel_path(eff_active_spec_rel).casefold()
+            for raw_p in raw_t_to_w:
+                if _normalize_repo_rel_path(raw_p).casefold() == norm_active:
+                    nonwaivable_conflict.add(BoundaryNonWaivableReason.SPEC_TAMPERED)
+                    extra_prot_conflict.append(raw_p)
+                    extra_reasons_conflict.append(
+                        f"Active Spec contract {eff_active_spec_rel!r} was modified in "
+                        "candidate conflict tree."
+                    )
+
+        verified_literal_conflict: set[str] = set()
+        if grant is not None:
+            effective_spec_sha = spec_sha or compute_spec_sha(spec)
+            policy_digest = compute_boundary_policy_digest(
+                self.protected_paths, self.boundary_policy
+            )
+            verified_literal_conflict = self._verify_boundary_grant_against_tree(
+                wt,
+                active_merge.target_sha,
+                tree_oid,
+                active_merge.head_sha,
+                effective_spec_sha,
+                policy_digest,
+                grant,
+            )
+
+        boundary = evaluate_path_boundaries(
+            changed_files=raw_t_to_w,
+            protected_paths=self.protected_paths,
+            allowed_paths=spec.allowed_paths,
+            authorized_protected_paths=spec.authorized_protected_paths,
+            file_statuses=t_to_w_statuses,
+            boundary_policy=self.boundary_policy,
+            verified_literal_paths=verified_literal_conflict,
+            nonwaivable_reasons=sorted(nonwaivable_conflict, key=lambda r: r.value),
+        )
+        sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(wt, raw_t_to_w, spec)
+
+        # Also inspect staged tree modes (`T -> W`) for masked Git symlinks.
+        for rec in t_to_w_records:
+            if rec.new_mode == "120000":
+                target = wt / rec.raw_path
                 if target.is_symlink():
                     blob = self._run_git(
-                        ["cat-file", "blob", fields[3]], cwd=wt, filesystem_io=True
+                        ["cat-file", "blob", rec.new_oid], cwd=wt, filesystem_io=True
                     )
                     if blob.stdout == os.readlink(target):
                         continue
-                sym_out.append(_display_path(path))
-                sym_reasons.append(f"Masked Git symlink at {path!r}")
+                sym_out.append(_display_path(rec.raw_path))
+                sym_reasons.append(f"Masked Git symlink at {rec.raw_path!r}")
 
-        if not boundary.passed or sym_prot or sym_out or sym_reasons:
-            merged_prot = sorted({*boundary.unauthorized_protected, *sym_prot})
-            merged_out = sorted({*boundary.outside_allowed, *sym_out})
-            reasons = [r for r in (boundary.reason, *sym_reasons) if r]
+        if sym_prot or sym_out or sym_reasons:
+            nonwaivable_conflict.add(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
+
+        if (
+            not boundary.passed
+            or sym_prot
+            or sym_out
+            or sym_reasons
+            or extra_prot_conflict
+            or extra_out_conflict
+            or extra_reasons_conflict
+        ):
+            merged_prot = sorted(
+                {*boundary.unauthorized_protected, *sym_prot, *extra_prot_conflict}
+            )
+            merged_out = sorted({*boundary.outside_allowed, *sym_out, *extra_out_conflict})
+            merged_nw = sorted(
+                {*boundary.nonwaivable_reasons, *nonwaivable_conflict},
+                key=lambda r: r.value,
+            )
+            reasons = [
+                r
+                for r in (
+                    boundary.reason,
+                    *dict.fromkeys([*extra_reasons_conflict, *sym_reasons]),
+                )
+                if r
+            ]
             full_boundary = PathBoundaryCheck(
                 passed=False,
                 changed_files=boundary.changed_files,
                 unauthorized_protected=merged_prot,
                 outside_allowed=merged_out,
                 reason="; ".join(reasons),
+                file_statuses=boundary.file_statuses,
+                advisory_outside_allowed=boundary.advisory_outside_allowed,
+                added_test_files=boundary.added_test_files,
+                modified_or_deleted_test_files=boundary.modified_or_deleted_test_files,
+                verification_control_files=boundary.verification_control_files,
+                dot_typo_roots=boundary.dot_typo_roots,
+                diff_stats=boundary.diff_stats,
+                nonwaivable_reasons=merged_nw,
+                verified_approved_paths=boundary.verified_approved_paths,
             )
             return ConflictStageResult(
                 ok=False,
@@ -3177,6 +3324,7 @@ class GitWorktreeSandbox:
     _BENIGN_TOOL_CACHE_DIRS: frozenset[str] = frozenset(
         {".pytest_cache", ".ruff_cache", ".mypy_cache"}
     )
+    _PROVENANCE_CACHE_NAMES: frozenset[str] = frozenset({".venv", "node_modules", "dist", "build"})
     _CONTROLLED_CACHE_NAMES: frozenset[str] = frozenset(
         {
             ".venv",
@@ -3194,8 +3342,49 @@ class GitWorktreeSandbox:
     _MAX_UNTRACKED_LINECOUNT_BYTES: int = 2 * 1024 * 1024
     _CACHEDIR_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
     _DISALLOWED_CACHE_SUFFIXES: frozenset[str] = frozenset(
-        {".py", ".pyi", ".pth", ".sh", ".bash", ".zsh", ".so", ".dylib"}
+        {
+            ".py",
+            ".pyi",
+            ".pth",
+            ".js",
+            ".mjs",
+            ".cjs",
+            ".ts",
+            ".mts",
+            ".cts",
+            ".jsx",
+            ".tsx",
+            ".sh",
+            ".bash",
+            ".zsh",
+            ".so",
+            ".dylib",
+            ".dll",
+            ".exe",
+            ".bat",
+            ".cmd",
+            ".ps1",
+            ".node",
+            ".wasm",
+            ".pl",
+            ".rb",
+            ".php",
+        }
     )
+    _VENV_PYTHON_NAME_RE: re.Pattern[str] = re.compile(
+        r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE
+    )
+    _EXECUTABLE_MAGIC_PREFIXES: tuple[bytes, ...] = (
+        b"#!",
+        b"\x7fELF",
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"MZ",
+    )
+    _UNVERIFIED_SYMLINK_PROBE_LIMIT: int = 256
 
     @staticmethod
     def _split_nul_paths(raw: str) -> list[str]:
@@ -3205,56 +3394,356 @@ class GitWorktreeSandbox:
     def _is_gitignore_rel_path(raw_rel: str) -> bool:
         return raw_rel == ".gitignore" or raw_rel.endswith("/.gitignore")
 
-    def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
-        """Return True only for untouched standard pytest/ruff/mypy cache `.gitignore` dirs."""
-        if "/" not in raw_gi_rel:
-            return False
-        cache_name, filename = raw_gi_rel.split("/", 1)
-        if filename != ".gitignore" or cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
-            return False
-        if any(
-            match_repo_path_rule(raw_gi_rel, rule, case_insensitive=True)
-            or match_repo_path_rule(f"{cache_name}/", rule, case_insensitive=True)
-            for rule in self.protected_paths
-        ):
+    @classmethod
+    def _is_executable_or_script_file(cls, fpath: Path, st: os.stat_result) -> bool:
+        """Return True if a regular file is executable, a script/module suffix, or binary magic."""
+        if (st.st_mode & 0o111) != 0:
+            return True
+        suffix = fpath.suffix.casefold()
+        if suffix in cls._DISALLOWED_CACHE_SUFFIXES:
+            return True
+        if not suffix and st.st_size >= 2:
+            try:
+                with open(fpath, "rb") as fh:
+                    magic = fh.read(4)
+            except OSError:
+                return True
+            if any(magic.startswith(prefix) for prefix in cls._EXECUTABLE_MAGIC_PREFIXES):
+                return True
+        return False
+
+    def _trusted_cache_provenance_file(self, worktree_path: Path) -> Path | None:
+        if self.state_dir is None:
+            return None
+        key = hashlib.sha256(str(worktree_path.resolve()).encode("utf-8")).hexdigest()[:32]
+        return self.state_dir / "trusted_verify_caches" / f"{key}.json"
+
+    def _load_trusted_verify_caches(self, worktree_path: Path) -> dict[str, str]:
+        wt_key = str(worktree_path.resolve())
+        with self._trusted_cache_lock:
+            cached = self._trusted_verify_caches.get(wt_key)
+            if cached is not None:
+                return dict(cached)
+            prov_file = self._trusted_cache_provenance_file(worktree_path)
+            if prov_file is not None and prov_file.is_file() and not prov_file.is_symlink():
+                try:
+                    raw_data = json.loads(prov_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_data, dict):
+                        loaded = {
+                            str(k): str(v)
+                            for k, v in raw_data.items()
+                            if isinstance(k, str) and isinstance(v, str)
+                        }
+                        self._trusted_verify_caches[wt_key] = loaded
+                        return dict(loaded)
+                except (OSError, ValueError):
+                    pass
+            return {}
+
+    def _save_trusted_verify_caches(self, worktree_path: Path, mapping: dict[str, str]) -> None:
+        wt_key = str(worktree_path.resolve())
+        with self._trusted_cache_lock:
+            self._trusted_verify_caches[wt_key] = dict(mapping)
+            prov_file = self._trusted_cache_provenance_file(worktree_path)
+            if prov_file is not None:
+                try:
+                    prov_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = prov_file.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(mapping, sort_keys=True), encoding="utf-8")
+                    tmp.replace(prov_file)
+                except OSError:
+                    pass
+
+    def _clear_trusted_verify_caches(self, worktree_path: Path) -> None:
+        wt_key = str(worktree_path.resolve())
+        with self._trusted_cache_lock:
+            self._trusted_verify_caches.pop(wt_key, None)
+            prov_file = self._trusted_cache_provenance_file(worktree_path)
+            if prov_file is not None:
+                with suppress(OSError):
+                    prov_file.unlink()
+
+    def _is_safe_provenance_symlink(
+        self,
+        resolved_root: Path,
+        target_root: Path,
+        entry_path: Path,
+        rel_inside: str,
+        *,
+        cache_kind: str,
+    ) -> bool:
+        """Validate a symlink inside a control-plane provenance cache directory."""
+        try:
+            resolved_target = entry_path.resolve(strict=False)
+        except (RuntimeError, OSError):
             return False
 
-        cache_dir = worktree_path / cache_name
+        if resolved_target.is_relative_to(resolved_root):
+            target_rel = resolved_target.relative_to(resolved_root).as_posix()
+            if target_rel in {"", "."}:
+                return False
+            target_cf = target_rel.casefold()
+            if target_cf == ".git" or target_cf.startswith(".git/"):
+                return False
+            if resolved_target.is_relative_to(target_root):
+                return True
+            return not any(
+                match_repo_path_rule(target_rel, rule, case_insensitive=True)
+                or match_repo_path_rule(f"{target_rel}/", rule, case_insensitive=True)
+                for rule in self.protected_paths
+            )
+
+        if cache_kind == ".venv":
+            parts = [p for p in rel_inside.split("/") if p]
+            if (
+                len(parts) == 2
+                and parts[0].casefold() in {"bin", "scripts"}
+                and self._VENV_PYTHON_NAME_RE.fullmatch(parts[1])
+                and self._VENV_PYTHON_NAME_RE.fullmatch(resolved_target.name)
+            ):
+                try:
+                    return resolved_target.is_file() and os.access(resolved_target, os.X_OK)
+                except OSError:
+                    return False
+        return False
+
+    def _scan_provenance_cache_dir(
+        self,
+        worktree_path: Path,
+        target: Path,
+        *,
+        cache_kind: str,
+    ) -> tuple[str | None, bool]:
+        """Fast `os.scandir` structural metadata digest + symlink safety validation."""
+        resolved_root = worktree_path.resolve()
+        resolved_target = target.resolve()
+        hasher = hashlib.sha256()
+        hasher.update(f"{cache_kind}\x00".encode())
+        stack: list[tuple[str, str]] = [(str(target), "")]
+        try:
+            while stack:
+                cur_dir, rel_prefix = stack.pop()
+                with os.scandir(cur_dir) as it:
+                    entries = sorted(it, key=lambda item: item.name)
+                for entry in entries:
+                    rel_inside = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                    st = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        ep = Path(entry.path)
+                        if not self._is_safe_provenance_symlink(
+                            resolved_root,
+                            resolved_target,
+                            ep,
+                            rel_inside,
+                            cache_kind=cache_kind,
+                        ):
+                            return None, True
+                        link_raw = os.readlink(entry.path)
+                        hasher.update(
+                            f"L:{rel_inside}:{st.st_mode}:{st.st_mtime_ns}:{link_raw}\x00".encode(
+                                "utf-8", "surrogateescape"
+                            )
+                        )
+                    elif stat.S_ISDIR(st.st_mode):
+                        hasher.update(
+                            f"D:{rel_inside}:{st.st_mode}:{st.st_ino}\x00".encode(
+                                "utf-8", "surrogateescape"
+                            )
+                        )
+                        stack.append((entry.path, rel_inside))
+                    elif stat.S_ISREG(st.st_mode):
+                        hasher.update(
+                            f"F:{rel_inside}:{st.st_mode}:{st.st_size}:"
+                            f"{st.st_mtime_ns}:{st.st_ino}\x00".encode("utf-8", "surrogateescape")
+                        )
+                    else:
+                        return None, False
+        except OSError:
+            return None, False
+        return hasher.hexdigest(), False
+
+    def _probe_unverified_dir_for_escaping_symlink(
+        self,
+        worktree_path: Path,
+        target: Path,
+    ) -> bool:
+        """Bounded fast probe to surface `SYMLINK_ESCAPE` on unverified ignored directories."""
+        resolved_root = worktree_path.resolve()
+        stack: list[str] = [str(target)]
+        seen = 0
+        try:
+            while stack and seen < self._UNVERIFIED_SYMLINK_PROBE_LIMIT:
+                cur_dir = stack.pop()
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        seen += 1
+                        if seen > self._UNVERIFIED_SYMLINK_PROBE_LIMIT:
+                            break
+                        if entry.is_symlink():
+                            try:
+                                resolved = Path(entry.path).resolve(strict=False)
+                            except (RuntimeError, OSError):
+                                return True
+                            if not resolved.is_relative_to(resolved_root):
+                                return True
+                            rel = resolved.relative_to(resolved_root).as_posix()
+                            if (
+                                rel in {"", "."}
+                                or rel.casefold() == ".git"
+                                or rel.casefold().startswith(".git/")
+                            ):
+                                return True
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+        except OSError:
+            return False
+        return False
+
+    def _record_post_verify_caches(self, worktree_path: Path) -> None:
+        """Record control-plane provenance for dependency/build caches populated by `run_verify`."""
+        try:
+            ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
+        except WorkspaceError:
+            return
+        if not ignored_paths:
+            return
+
+        provenance = self._load_trusted_verify_caches(worktree_path)
+        changed = False
+        for raw_ign in ignored_paths:
+            rel = raw_ign.rstrip("/")
+            if not rel or rel == "." or _is_unsafe_repo_path(rel):
+                continue
+            parts = [p for p in rel.split("/") if p not in {"", "."}]
+            if not parts:
+                continue
+            cache_idx = next(
+                (idx for idx, part in enumerate(parts) if part in self._PROVENANCE_CACHE_NAMES),
+                None,
+            )
+            if cache_idx is None:
+                continue
+            cache_kind = parts[cache_idx]
+            cache_rel = "/".join(parts[: cache_idx + 1])
+            if any(
+                match_repo_path_rule(cache_rel, rule, case_insensitive=True)
+                or match_repo_path_rule(f"{cache_rel}/", rule, case_insensitive=True)
+                for rule in self.protected_paths
+            ):
+                continue
+            cur = worktree_path
+            parent_sym = False
+            for part in parts[: cache_idx + 1]:
+                cur = cur / part
+                try:
+                    if cur.is_symlink():
+                        parent_sym = True
+                        break
+                except OSError:
+                    parent_sym = True
+                    break
+            if parent_sym or not cur.is_dir():
+                continue
+            digest, found_sym = self._scan_provenance_cache_dir(
+                worktree_path, cur, cache_kind=cache_kind
+            )
+            if digest is not None and not found_sym and provenance.get(cache_rel) != digest:
+                provenance[cache_rel] = digest
+                changed = True
+        if changed:
+            self._save_trusted_verify_caches(worktree_path, provenance)
+
+    def _is_clean_tool_cache_dir(
+        self, worktree_path: Path, cache_rel: str, cache_name: str
+    ) -> tuple[bool, bool]:
+        """Validate a pure non-executable tool cache dir (`.pytest_cache`/`.ruff_cache`/`.mypy`)."""
+        if cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
+            return False, False
+        if any(
+            match_repo_path_rule(cache_rel, rule, case_insensitive=True)
+            or match_repo_path_rule(f"{cache_rel}/", rule, case_insensitive=True)
+            or match_repo_path_rule(f"{cache_rel}/.gitignore", rule, case_insensitive=True)
+            for rule in self.protected_paths
+        ):
+            return False, False
+
+        parts = [p for p in cache_rel.split("/") if p not in {"", "."}]
+        if not parts:
+            return False, False
+        cur = worktree_path
+        for part in parts:
+            cur = cur / part
+            try:
+                if cur.is_symlink():
+                    return False, True
+            except OSError:
+                return False, False
+
+        cache_dir = cur
         gi_path = cache_dir / ".gitignore"
         tag_path = cache_dir / "CACHEDIR.TAG"
         try:
-            if cache_dir.is_symlink() or not cache_dir.is_dir():
-                return False
-            if gi_path.is_symlink() or not gi_path.is_file():
-                return False
-            if tag_path.is_symlink() or not tag_path.is_file():
-                return False
+            if not cache_dir.is_dir():
+                return False, False
+            if tag_path.is_symlink():
+                return False, True
+            if not tag_path.is_file():
+                return False, False
+            tag_st = os.lstat(tag_path)
+            if (tag_st.st_mode & 0o111) != 0:
+                return False, False
             tag_text = tag_path.read_text(encoding="utf-8", errors="ignore")
             if not tag_text.startswith(self._CACHEDIR_TAG_SIGNATURE):
-                return False
-            gi_lines = [
-                line.strip()
-                for line in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            ]
-            if gi_lines != ["*"]:
-                return False
-            for dirpath, dirnames, filenames in os.walk(cache_dir, followlinks=False):
-                dir_p = Path(dirpath)
-                for dname in dirnames:
-                    if (dir_p / dname).is_symlink():
-                        return False
-                for fname in filenames:
-                    fpath = dir_p / fname
-                    if fpath.is_symlink():
-                        return False
-                    if fname == ".gitignore" and fpath != gi_path:
-                        return False
-                    if fpath.suffix.casefold() in self._DISALLOWED_CACHE_SUFFIXES:
-                        return False
+                return False, False
+            if os.path.lexists(gi_path):
+                if gi_path.is_symlink():
+                    return False, True
+                if not gi_path.is_file():
+                    return False, False
+                gi_st = os.lstat(gi_path)
+                if (gi_st.st_mode & 0o111) != 0:
+                    return False, False
+                gi_lines = [
+                    line.strip()
+                    for line in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                ]
+                if gi_lines != ["*"]:
+                    return False, False
+
+            gi_str = str(gi_path)
+            stack: list[str] = [str(cache_dir)]
+            while stack:
+                cur_dir = stack.pop()
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode):
+                            return False, True
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append(entry.path)
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            return False, False
+                        if entry.name == ".gitignore" and entry.path != gi_str:
+                            return False, False
+                        if self._is_executable_or_script_file(Path(entry.path), st):
+                            return False, False
         except OSError:
+            return False, False
+        return True, False
+
+    def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
+        """Return True for untouched pytest/ruff/mypy cache `.gitignore` dirs at any depth."""
+        parts = [p for p in raw_gi_rel.split("/") if p not in {"", "."}]
+        if len(parts) < 2 or parts[-1] != ".gitignore":
             return False
-        return True
+        cache_name = parts[-2]
+        if cache_name not in self._BENIGN_TOOL_CACHE_DIRS:
+            return False
+        cache_rel = "/".join(parts[:-1])
+        ok, _found_sym = self._is_clean_tool_cache_dir(worktree_path, cache_rel, cache_name)
+        return ok
 
     def _load_gitignore_diff_state(
         self,
@@ -3441,17 +3930,25 @@ class GitWorktreeSandbox:
 
         # Identify whether this path belongs to the controlled cache allowlist
         matching_cache_idx = next(
-            (idx for idx, part in enumerate(parts) if part in self._CONTROLLED_CACHE_NAMES),
+            (
+                idx
+                for idx, part in enumerate(parts)
+                if part in self._CONTROLLED_CACHE_NAMES or part.startswith(".coverage.")
+            ),
             None,
         )
         if matching_cache_idx is None:
             return False, False
-        cache_kind = parts[matching_cache_idx]
+        raw_cache_part = parts[matching_cache_idx]
+        cache_kind = ".coverage" if raw_cache_part.startswith(".coverage.") else raw_cache_part
+        cache_rel = "/".join(parts[: matching_cache_idx + 1])
 
         # Enforce protected_paths exclusion (allowing only clean Python bytecode __pycache__)
         if cache_kind != "__pycache__" and any(
             match_repo_path_rule(rel, rule, case_insensitive=True)
             or match_repo_path_rule(f"{rel}/", rule, case_insensitive=True)
+            or match_repo_path_rule(cache_rel, rule, case_insensitive=True)
+            or match_repo_path_rule(f"{cache_rel}/", rule, case_insensitive=True)
             for rule in self.protected_paths
         ):
             return False, False
@@ -3464,59 +3961,73 @@ class GitWorktreeSandbox:
         if stat.S_ISLNK(st.st_mode):
             return False, True
 
-        if stat.S_ISREG(st.st_mode):
-            if target.name == ".gitignore":
-                return self._is_clean_tool_cache_gitignore(worktree_path, rel), False
-            suffix = target.suffix.casefold()
-            if cache_kind == "__pycache__":
-                return suffix in self._PYCACHE_ALLOWED_SUFFIXES, False
-            if suffix in self._DISALLOWED_CACHE_SUFFIXES:
+        # Pure non-executable tool caches (`.pytest_cache`, `.ruff_cache`, `.mypy_cache`)
+        if cache_kind in self._BENIGN_TOOL_CACHE_DIRS:
+            return self._is_clean_tool_cache_dir(worktree_path, cache_rel, cache_kind)
+
+        # Coverage data files (`.coverage` / `.coverage.*`)
+        if cache_kind == ".coverage":
+            if not stat.S_ISREG(st.st_mode):
+                return False, False
+            return (not self._is_executable_or_script_file(target, st)), False
+
+        # Python bytecode cache (`__pycache__`)
+        if cache_kind == "__pycache__":
+            if stat.S_ISREG(st.st_mode):
+                return (
+                    (st.st_mode & 0o111) == 0
+                    and target.suffix.casefold() in self._PYCACHE_ALLOWED_SUFFIXES
+                ), False
+            if not stat.S_ISDIR(st.st_mode):
+                return False, False
+            stack: list[str] = [str(target)]
+            try:
+                while stack:
+                    cur_dir = stack.pop()
+                    with os.scandir(cur_dir) as it:
+                        for entry in it:
+                            est = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(est.st_mode):
+                                return False, True
+                            if stat.S_ISDIR(est.st_mode):
+                                stack.append(entry.path)
+                                continue
+                            if not stat.S_ISREG(est.st_mode):
+                                return False, False
+                            if (est.st_mode & 0o111) != 0 or Path(
+                                entry.path
+                            ).suffix.casefold() not in self._PYCACHE_ALLOWED_SUFFIXES:
+                                return False, False
+            except OSError:
                 return False, False
             return True, False
 
-        if not stat.S_ISDIR(st.st_mode):
-            return False, False
+        # Executable dependency & build directories (`.venv`, `node_modules`, `dist`, `build`)
+        # MUST have control-plane `run_verify` provenance with matching structural digest.
+        if cache_kind in self._PROVENANCE_CACHE_NAMES:
+            cache_dir = worktree_path / cache_rel
+            if not cache_dir.is_dir() or cache_dir.is_symlink():
+                return False, cache_dir.is_symlink()
+            provenance = self._load_trusted_verify_caches(worktree_path)
+            expected_digest = provenance.get(cache_rel)
+            if not expected_digest:
+                found_escape = self._probe_unverified_dir_for_escaping_symlink(
+                    worktree_path, cache_dir
+                )
+                return False, found_escape
+            live_digest, found_sym = self._scan_provenance_cache_dir(
+                worktree_path, cache_dir, cache_kind=cache_kind
+            )
+            if found_sym:
+                return False, True
+            return (live_digest is not None and live_digest == expected_digest), False
 
-        root_gi_path: Path | None = None
-        if len(parts) == 1 and cache_kind in self._BENIGN_TOOL_CACHE_DIRS:
-            candidate_gi = target / ".gitignore"
-            if os.path.lexists(candidate_gi):
-                if not self._is_clean_tool_cache_gitignore(
-                    worktree_path, f"{cache_kind}/.gitignore"
-                ):
-                    has_sym = candidate_gi.is_symlink()
-                    return False, has_sym
-                root_gi_path = candidate_gi
-
-        found_symlink = False
-        try:
-            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
-                dir_p = Path(dirpath)
-                for dname in dirnames:
-                    if (dir_p / dname).is_symlink():
-                        found_symlink = True
-                        return False, True
-                for fname in filenames:
-                    fpath = dir_p / fname
-                    if fpath.is_symlink():
-                        found_symlink = True
-                        return False, True
-                    if fname == ".gitignore" and fpath != root_gi_path:
-                        return False, False
-                    suffix = fpath.suffix.casefold()
-                    if cache_kind == "__pycache__":
-                        if suffix not in self._PYCACHE_ALLOWED_SUFFIXES:
-                            return False, False
-                    elif suffix in self._DISALLOWED_CACHE_SUFFIXES:
-                        return False, False
-        except OSError:
-            return False, found_symlink
-        return True, False
+        return False, False
 
     def _collect_ignored_porcelain_paths(self, worktree_path: Path) -> list[str]:
-        """Collect raw ignored paths via `git status --ignored --porcelain -z`."""
+        """Collect raw ignored paths via `git status --ignored=matching --porcelain -z`."""
         proc = self._run_git(
-            ["status", "--ignored", "--porcelain", "-z"],
+            ["status", "--ignored=matching", "--porcelain", "-z"],
             cwd=worktree_path,
         )
         tokens = proc.stdout.split("\x00")
@@ -3844,6 +4355,95 @@ class GitWorktreeSandbox:
                         break
         return sorted(extra_protected), sorted(extra_outside), reasons
 
+    def _resolve_active_spec_target_rel(
+        self, spec: SpecContract, active_spec_rel: str | None
+    ) -> str | None:
+        """Return target-repo-relative path of the active spec contract if it lives in this repo."""
+        if active_spec_rel is not None:
+            cleaned = active_spec_rel.strip()
+            return cleaned or None
+        raw_fp = (spec.file_path or "").strip()
+        if not raw_fp or _is_unsafe_repo_path(raw_fp):
+            return None
+        try:
+            resolved_repo = self.repo_root.resolve()
+            candidate = (resolved_repo / raw_fp).resolve()
+            if candidate.is_file() and candidate.is_relative_to(resolved_repo):
+                return candidate.relative_to(resolved_repo).as_posix()
+        except OSError:
+            return None
+        return None
+
+    def _verify_boundary_grant_against_tree(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        tree_oid: str,
+        head_sha: str,
+        spec_sha: str,
+        policy_digest: str,
+        grant: BoundaryApprovalGrant,
+    ) -> set[str]:
+        """Verify grant entries against a staged `tree_oid` during conflict validation."""
+        cleaned_base = base_sha.strip()
+        cleaned_tree = tree_oid.strip()
+        cleaned_head = head_sha.strip()
+        cleaned_grant_head = grant.head_sha.strip()
+        if (
+            not cleaned_base
+            or cleaned_base.startswith("-")
+            or not cleaned_tree
+            or cleaned_tree.startswith("-")
+            or not cleaned_head
+            or cleaned_head.startswith("-")
+            or not cleaned_grant_head
+            or cleaned_grant_head.startswith("-")
+            or grant.base_sha != cleaned_base
+            or grant.spec_sha != spec_sha.strip()
+            or grant.policy_digest != policy_digest.strip()
+        ):
+            return set()
+        if cleaned_head != cleaned_grant_head:
+            anc = self._run_git(
+                ["merge-base", "--is-ancestor", cleaned_grant_head, cleaned_head],
+                cwd=worktree_path,
+                check=False,
+            )
+            if anc.returncode != 0:
+                return set()
+        verified: set[str] = set()
+        for entry in grant.approved_entries:
+            literal_path = entry.path
+            if _is_unsafe_repo_path(literal_path) or literal_path.endswith("/"):
+                continue
+            if entry.base_blob_oid is None and entry.head_blob_oid is None:
+                continue
+            try:
+                cur_base_oid, cur_base_mode = _lookup_pinned_blob(
+                    worktree_path,
+                    cleaned_base,
+                    literal_path,
+                    git_bin=self.git_bin,
+                    timeout_sec=self.git_timeout_sec,
+                )
+                cur_tree_oid, cur_tree_mode = _lookup_pinned_blob(
+                    worktree_path,
+                    cleaned_tree,
+                    literal_path,
+                    git_bin=self.git_bin,
+                    timeout_sec=self.git_timeout_sec,
+                )
+            except WorkspaceError:
+                continue
+            if (
+                cur_base_oid == entry.base_blob_oid
+                and cur_base_mode == entry.base_mode
+                and cur_tree_oid == entry.head_blob_oid
+                and cur_tree_mode == entry.head_mode
+            ):
+                verified.add(literal_path)
+        return verified
+
     def check_path_boundaries(
         self,
         worktree_path: Path,
@@ -3852,6 +4452,7 @@ class GitWorktreeSandbox:
         *,
         grant: BoundaryApprovalGrant | None = None,
         spec_sha: str | None = None,
+        active_spec_rel: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against layered boundary policy, security guards, and grants."""
         working_records = self._collect_raw_diff_records(worktree_path, [base_sha])
@@ -3910,8 +4511,26 @@ class GitWorktreeSandbox:
             )
 
         untrusted_ignored: list[str] = []
+        cache_check_memo: dict[str, tuple[bool, bool]] = {}
         for raw_ign in ignored_porcelain:
-            clean_cache, found_sym = self._is_clean_controlled_cache(worktree_path, raw_ign)
+            rel_key = raw_ign.rstrip("/")
+            parts_key = [p for p in rel_key.split("/") if p not in {"", "."}]
+            cache_idx = next(
+                (
+                    idx
+                    for idx, part in enumerate(parts_key)
+                    if part in self._CONTROLLED_CACHE_NAMES or part.startswith(".coverage.")
+                ),
+                None,
+            )
+            memo_key = "/".join(parts_key[: cache_idx + 1]) if cache_idx is not None else rel_key
+            cached_res = cache_check_memo.get(memo_key)
+            if cached_res is not None:
+                clean_cache, found_sym = cached_res
+            else:
+                clean_cache, found_sym = self._is_clean_controlled_cache(worktree_path, raw_ign)
+                if cache_idx is not None:
+                    cache_check_memo[memo_key] = (clean_cache, found_sym)
             if found_sym:
                 nonwaivable.add(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
             if not clean_cache:
@@ -3933,32 +4552,71 @@ class GitWorktreeSandbox:
                     extra_outside.add(disp_ign)
                 extra_reasons.append(f"Untrusted ignored input in worktree: {disp_ign!r}")
 
-        # Build operation-aware status inventory and detect unsupported Git entries (T/160000/U)
-        status_by_key: dict[str, FileChangeKind] = {}
+        # Build operation-aware status inventory preserving raw Git path identity,
+        # detect unsupported Git entries (T/160000/U or untracked embedded git repos),
+        # and reject edits to the active spec contract inside single-repo candidate trees.
+        status_by_raw: dict[str, FileChangeKind] = {}
         for rec in working_records:
-            status_by_key[rec.display_path] = _status_code_to_change_kind(rec.status_code)
+            status_by_raw[rec.raw_path] = _status_code_to_change_kind(rec.status_code)
         for rec in cached_records:
-            status_by_key.setdefault(rec.display_path, _status_code_to_change_kind(rec.status_code))
+            status_by_raw.setdefault(rec.raw_path, _status_code_to_change_kind(rec.status_code))
         for raw_item in (*raw_untracked, *hidden_gitignores, *raw_newly_ignored):
             if raw_item and raw_item != ".":
-                norm = _normalize_repo_rel_path(raw_item)
-                key = _display_path(norm if (norm and norm != ".") else raw_item)
-                status_by_key.setdefault(key, FileChangeKind.ADDED)
+                status_by_raw.setdefault(raw_item, FileChangeKind.ADDED)
+
+        for raw_item in raw_untracked:
+            if raw_item.endswith("/"):
+                nested_git = worktree_path / raw_item.rstrip("/") / ".git"
+                if os.path.lexists(nested_git):
+                    nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+                    extra_outside.add(_display_path(raw_item))
+                    extra_reasons.append(
+                        f"Untracked embedded Git repository (gitlink candidate) at {raw_item!r}"
+                    )
 
         for rec in (*working_records, *cached_records, *head_records):
             is_gitlink = rec.old_mode == "160000" or rec.new_mode == "160000"
             is_bad_status = rec.status_code not in {"A", "M", "D"}
             if is_gitlink or is_bad_status:
                 nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
-                extra_outside.add(rec.display_path)
+                extra_outside.add(_display_path(rec.raw_path))
                 extra_reasons.append(
                     f"Unsupported Git entry (status={rec.status_code}, "
                     f"modes={rec.old_mode}->{rec.new_mode}) at {rec.display_path!r}"
                 )
 
+        eff_active_spec_rel = self._resolve_active_spec_target_rel(spec, active_spec_rel)
+        if eff_active_spec_rel:
+            norm_active_cf = _normalize_repo_rel_path(eff_active_spec_rel).casefold()
+            candidate_paths = {
+                *raw_changed,
+                *(rec.raw_path for rec in (*working_records, *cached_records, *head_records)),
+                *raw_untracked,
+            }
+            for cand in sorted(candidate_paths):
+                if _normalize_repo_rel_path(cand).casefold() == norm_active_cf:
+                    if spec.is_promotion:
+                        try:
+                            src_bytes = (self.repo_root / eff_active_spec_rel).read_bytes()
+                            wt_cand = worktree_path / cand
+                            if (
+                                not wt_cand.is_symlink()
+                                and wt_cand.is_file()
+                                and wt_cand.read_bytes() == src_bytes
+                            ):
+                                continue
+                        except OSError:
+                            pass
+                    nonwaivable.add(BoundaryNonWaivableReason.SPEC_TAMPERED)
+                    extra_protected.add(_display_path(cand))
+                    extra_reasons.append(
+                        f"Active Spec contract {eff_active_spec_rel!r} was modified in "
+                        "candidate worktree."
+                    )
+
         file_statuses = [
             ChangedFileStatus(path=path, change_kind=kind)
-            for path, kind in sorted(status_by_key.items())
+            for path, kind in sorted(status_by_raw.items())
         ]
 
         # Verify optional content-addressed grant strictly against committed HEAD (no dirty ride)
@@ -3980,16 +4638,16 @@ class GitWorktreeSandbox:
             if verified_literal:
                 dirty_vs_head = (
                     {
-                        rec.display_path
+                        rec.raw_path
                         for rec in self._collect_raw_diff_records(worktree_path, ["HEAD"])
                     }
                     | {
-                        rec.display_path
+                        rec.raw_path
                         for rec in self._collect_raw_diff_records(
                             worktree_path, ["--cached", "HEAD"]
                         )
                     }
-                    | {_display_path(_normalize_repo_rel_path(p) or p) for p in raw_untracked if p}
+                    | {p for p in raw_untracked if p}
                 )
                 verified_literal -= dirty_vs_head
 
@@ -4078,6 +4736,7 @@ class GitWorktreeSandbox:
             dot_typo_roots=base_check.dot_typo_roots,
             diff_stats=base_check.diff_stats,
             nonwaivable_reasons=merged_nonwaivable,
+            verified_approved_paths=base_check.verified_approved_paths,
         )
 
     def commit_all(self, worktree_path: Path, message: str) -> str:
@@ -5062,6 +5721,9 @@ class GitWorktreeSandbox:
                 if self.verify_semaphore is not None:
                     self.verify_semaphore.release()
 
+            if not res.cancelled:
+                self._record_post_verify_caches(worktree_path)
+
             total_duration_ms += res.duration_ms
             if res.cancelled:
                 return _VerifyExecutionResult.create(
@@ -5310,6 +5972,7 @@ class GitWorktreeSandbox:
         if worktree_path.resolve() == self.repo_root.resolve():
             raise WorkspaceError("Refusing to remove primary checkout")
         with self.repo_locks.git_admin():
+            self._clear_trusted_verify_caches(worktree_path)
             if worktree_path.exists():
                 proc = self._run_git(
                     ["worktree", "remove", "--force", str(worktree_path)],

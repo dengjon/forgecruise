@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forgecruise.models import (
+    BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
     BoundaryPauseSummary,
     CodeAnchor,
@@ -171,6 +172,24 @@ _MAX_BOUNDARY_PAUSE_PATHS = 20
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
+def _has_active_boundary_approval(
+    run: RunRecord, bc: PathBoundaryCheck, offending: list[str]
+) -> bool:
+    """Derive active waiver status strictly from current verified entries (fail closed)."""
+    grant = run.boundary_approval
+    if grant is None:
+        return False
+    if grant.run_id and grant.run_id != run.id:
+        return False
+    if run.base_sha is None or grant.base_sha != run.base_sha:
+        return False
+    if not bc.verified_approved_paths:
+        return False
+    grant_paths = {entry.path for entry in grant.approved_entries}
+    offending_set = set(offending)
+    return any(p in grant_paths and p not in offending_set for p in bc.verified_approved_paths)
+
+
 def _build_boundary_pause_summary(
     *,
     latest_run: RunRecord | None,
@@ -191,10 +210,7 @@ def _build_boundary_pause_summary(
         ):
             bc = latest_run.boundary_check
             all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
-            has_approval = latest_run.boundary_approval is not None and (
-                latest_run.base_sha is None
-                or latest_run.boundary_approval.base_sha == latest_run.base_sha
-            )
+            has_approval = _has_active_boundary_approval(latest_run, bc, all_offending)
             return BoundaryPauseSummary(
                 run_id=latest_run.id,
                 head_sha=envelope.head_sha,
@@ -233,9 +249,7 @@ def _build_boundary_pause_summary(
         )
 
     all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
-    has_approval = latest_run.boundary_approval is not None and (
-        latest_run.base_sha is None or latest_run.boundary_approval.base_sha == latest_run.base_sha
-    )
+    has_approval = _has_active_boundary_approval(latest_run, local_bc, all_offending)
     return BoundaryPauseSummary(
         run_id=latest_run.id,
         head_sha=latest_run.head_sha,
@@ -511,11 +525,15 @@ def project_spec_views(
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             if is_remote_owned:
                 remote_host = boundary_pause.executor_host or "owner-host"
-                suggested_cli = (
+                remote_note = (
                     f"Remote pause on {remote_host} (approve-boundary is owner-host-only; "
-                    f"approve on {remote_host} or run "
-                    f"forgecruise run retry {quoted_spec}{safe_project_flag})"
+                    f"approve on {remote_host} or retry from a clean worktree)."
                 )
+                if remote_note not in gate_reason:
+                    gate_reason = (
+                        f"{gate_reason} {remote_note}".strip() if gate_reason else remote_note
+                    )
+                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
             elif (
                 boundary_pause.waivable
                 and boundary_pause.run_id
@@ -669,10 +687,23 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     """Return a copy of `env` with secrets redacted in diagnostic excerpts and reasons."""
     return env.model_copy(
         update={
+            "executor_host": redact_text(env.executor_host),
             "reason": redact_text(env.reason),
             "verify_profile": redact_optional_text(env.verify_profile),
             "error_excerpt": redact_text(env.error_excerpt),
             "pr_url": redact_optional_text(env.pr_url),
+        }
+    )
+
+
+def redact_boundary_approval_grant(grant: BoundaryApprovalGrant) -> BoundaryApprovalGrant:
+    """Return a copy of `grant` with secrets redacted from approved file paths."""
+    return grant.model_copy(
+        update={
+            "approved_entries": [
+                entry.model_copy(update={"path": redact_text(entry.path)})
+                for entry in grant.approved_entries
+            ]
         }
     )
 
@@ -694,6 +725,7 @@ def redact_path_boundary_check(check: PathBoundaryCheck) -> PathBoundaryCheck:
                 redact_text(p) for p in check.verification_control_files
             ],
             "dot_typo_roots": [redact_text(p) for p in check.dot_typo_roots],
+            "verified_approved_paths": [redact_text(p) for p in check.verified_approved_paths],
             "file_statuses": [
                 st.model_copy(update={"path": redact_text(st.path)}) for st in check.file_statuses
             ],
@@ -716,6 +748,8 @@ def redact_spec_view(view: SpecView) -> SpecView:
     return view.model_copy(
         update={
             "gate_reason": redact_text(view.gate_reason),
+            "suggested_cli": redact_optional_text(view.suggested_cli),
+            "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
             "title": redact_text(view.title),
             "body_markdown": redact_text(view.body_markdown),
@@ -736,10 +770,18 @@ def redact_run_record(run: RunRecord) -> RunRecord:
     return run.model_copy(
         update={
             "status_reason": redact_text(run.status_reason),
+            "suggested_cli": redact_optional_text(run.suggested_cli),
+            "executor_host": redact_optional_text(run.executor_host),
+            "changed_files": [redact_text(p) for p in run.changed_files],
             "pr_url": redact_optional_text(run.pr_url),
             "boundary_check": (
                 redact_path_boundary_check(run.boundary_check)
                 if run.boundary_check is not None
+                else None
+            ),
+            "boundary_approval": (
+                redact_boundary_approval_grant(run.boundary_approval)
+                if run.boundary_approval is not None
                 else None
             ),
         }
@@ -747,14 +789,17 @@ def redact_run_record(run: RunRecord) -> RunRecord:
 
 
 def redact_code_anchor(anchor: CodeAnchor) -> CodeAnchor:
-    """Return a copy of `anchor` with secrets redacted from its quoted snippet."""
-    return anchor.model_copy(update={"quote": redact_text(anchor.quote)})
+    """Return a copy of `anchor` with secrets redacted from its path and quoted snippet."""
+    return anchor.model_copy(
+        update={"file_path": redact_text(anchor.file_path), "quote": redact_text(anchor.quote)}
+    )
 
 
 def redact_review_finding(finding: ReviewFinding) -> ReviewFinding:
     """Return a copy of `finding` with secrets redacted across text and anchor quotes."""
     return finding.model_copy(
         update={
+            "file_path": redact_optional_text(finding.file_path),
             "title": redact_text(finding.title),
             "detail": redact_text(finding.detail),
             "evidence_trace": redact_text(finding.evidence_trace),
@@ -800,10 +845,18 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
     return detail.model_copy(
         update={
             "status_reason": redact_text(detail.status_reason),
+            "suggested_cli": redact_optional_text(detail.suggested_cli),
+            "executor_host": redact_optional_text(detail.executor_host),
+            "changed_files": [redact_text(p) for p in detail.changed_files],
             "pr_url": redact_optional_text(detail.pr_url),
             "boundary_check": (
                 redact_path_boundary_check(detail.boundary_check)
                 if detail.boundary_check is not None
+                else None
+            ),
+            "boundary_approval": (
+                redact_boundary_approval_grant(detail.boundary_approval)
+                if detail.boundary_approval is not None
                 else None
             ),
             "steps": steps,

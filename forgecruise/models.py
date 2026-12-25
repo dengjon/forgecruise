@@ -835,6 +835,7 @@ class PathBoundaryCheck(BaseModel):
     dot_typo_roots: list[str] = Field(default_factory=list)
     diff_stats: DiffBudgetStats = Field(default_factory=DiffBudgetStats)
     nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
+    verified_approved_paths: list[str] = Field(default_factory=list)
     waivable: bool = False
     audited_by_review: bool = False
 

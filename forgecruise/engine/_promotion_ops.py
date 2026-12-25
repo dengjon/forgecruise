@@ -22,13 +22,16 @@ from forgecruise.models import (
     PathBoundaryCheck,
     PullRequestInfo,
     ReviewFinding,
+    RunPhase,
     RunRecord,
     SpecContract,
+    SpecStatus,
     StepKind,
     StepStatus,
     compute_spec_sha,
 )
 from forgecruise.review import build_issue_ledger
+from forgecruise.specs import _exact_spec_id_in_text
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator
@@ -115,6 +118,150 @@ def check_promotion_source_drift(
     return None
 
 
+def _prior_promoted_source_heads_for_runtime(
+    runtime: EngineRuntime,
+    source_branch: str,
+    target_branch: str,
+    all_specs: list[SpecContract],
+) -> list[str]:
+    heads: list[str] = []
+    for other in all_specs:
+        if (
+            not other.is_promotion
+            or other.promote_from != source_branch
+            or other.target_branch != target_branch
+            or other.status != SpecStatus.MERGED
+        ):
+            continue
+        for run in runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
+            if run.head_sha and run.head_sha not in heads:
+                heads.append(run.head_sha)
+    return heads
+
+
+def select_unpromoted_members_for_runtime(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    all_specs: list[SpecContract],
+    *,
+    source_sha: str | None = None,
+    target_sha: str | None = None,
+) -> list[SpecContract]:
+    """Return ONLY `MERGED` member Specs unmerged on `target..source` for exact SHAs."""
+    if not spec.promote_from:
+        return []
+    source_branch, target_branch = spec.promote_from, spec.target_branch
+    eff_target_sha = (
+        target_sha.strip()
+        if target_sha is not None and target_sha.strip()
+        else runtime.resolve_target_branch_sha(target_branch)
+    )
+    eff_source_sha = (
+        source_sha.strip()
+        if source_sha is not None and source_sha.strip()
+        else runtime.resolve_target_branch_sha(source_branch)
+    )
+    prior_heads = _prior_promoted_source_heads_for_runtime(
+        runtime, source_branch, target_branch, all_specs
+    )
+
+    def _commit_exists(sha: str) -> bool:
+        return (
+            runtime.run_target_git(["rev-parse", "--verify", f"{sha}^{{commit}}"]).returncode == 0
+        )
+
+    def _is_ancestor(ancestor: str, descendant: str) -> bool:
+        return (
+            runtime.run_target_git(
+                ["merge-base", "--is-ancestor", ancestor, descendant], check=False
+            ).returncode
+            == 0
+        )
+
+    log_args = [
+        "log",
+        "--format=%s",
+        eff_source_sha,
+        f"^{eff_target_sha}",
+        *(f"^{p}" for p in prior_heads if _commit_exists(p)),
+    ]
+    log_proc = runtime.run_target_git(log_args, check=False)
+    unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
+
+    candidates = sorted(
+        (
+            item
+            for item in all_specs
+            if item.id != spec.id
+            and item.target_branch == source_branch
+            and item.status == SpecStatus.MERGED
+        ),
+        key=lambda item: item.id,
+    )
+    unpromoted: list[SpecContract] = []
+    for member in candidates:
+        runs = runtime.store.list_runs(spec_id=member.id, phases=[RunPhase.MERGED])
+        merge_sha = runs[0].merge_sha if runs else None
+        if merge_sha and merge_sha != "merged":
+            if _is_ancestor(merge_sha, eff_target_sha):
+                continue
+            if any(_is_ancestor(merge_sha, p_head) for p_head in prior_heads):
+                continue
+            if _is_ancestor(merge_sha, eff_source_sha):
+                unpromoted.append(member)
+            continue
+        if _exact_spec_id_in_text(member.id, unmerged_subjects):
+            unpromoted.append(member)
+    return unpromoted
+
+
+def build_promotion_envelope_contract(
+    spec: SpecContract, merged_members: list[SpecContract]
+) -> SpecContract:
+    envelope_specs = [*merged_members, spec]
+    allowed = (
+        []
+        if merged_members and any(not m.allowed_paths for m in merged_members)
+        else sorted({p for item in envelope_specs for p in item.allowed_paths})
+    )
+    auth_prot = sorted({p for item in envelope_specs for p in item.authorized_protected_paths})
+    return spec.model_copy(
+        update={"allowed_paths": allowed, "authorized_protected_paths": auth_prot}
+    )
+
+
+def compute_promotion_envelope_and_digest_for_runtime(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    source_sha: str,
+    target_sha: str,
+    audit_base_sha: str,
+) -> tuple[list[SpecContract], SpecContract, str]:
+    """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
+    norm_target_sha = target_sha.strip().lower()
+    all_specs = runtime.spec_store.list_specs(include_archived=True)
+    unpromoted = select_unpromoted_members_for_runtime(
+        runtime,
+        spec,
+        all_specs,
+        source_sha=source_sha.strip().lower(),
+        target_sha=norm_target_sha,
+    )
+    envelope_spec = build_promotion_envelope_contract(spec, unpromoted)
+    payload = {
+        "spec_sha": compute_spec_sha(spec),
+        "envelope_sha": compute_spec_sha(envelope_spec),
+        "source_branch": spec.promote_from,
+        "target_branch": spec.target_branch,
+        "target_sha": norm_target_sha,
+        "audit_base_sha": audit_base_sha,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return unpromoted, envelope_spec, digest
+
+
 def compute_promotion_envelope_and_digest(
     coordinator: PromotionCoordinator,
     spec: SpecContract,
@@ -124,16 +271,21 @@ def compute_promotion_envelope_and_digest(
     audit_base_sha: str,
 ) -> tuple[list[SpecContract], SpecContract, str]:
     """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
-    _ = source_sha  # Pinned per-grant via BoundaryApprovalGrant.head_sha + descendant lineage.
+    norm_target_sha = target_sha.strip().lower()
     all_specs = coordinator.runtime.spec_store.list_specs(include_archived=True)
-    unpromoted = coordinator.select_unpromoted_members(spec, all_specs)
+    unpromoted = coordinator.select_unpromoted_members(
+        spec,
+        all_specs,
+        source_sha=source_sha.strip().lower(),
+        target_sha=norm_target_sha,
+    )
     envelope_spec = coordinator.build_promotion_envelope(spec, unpromoted)
     payload = {
         "spec_sha": compute_spec_sha(spec),
         "envelope_sha": compute_spec_sha(envelope_spec),
         "source_branch": spec.promote_from,
         "target_branch": spec.target_branch,
-        "target_sha": target_sha,
+        "target_sha": norm_target_sha,
         "audit_base_sha": audit_base_sha,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -183,12 +335,13 @@ def build_promotion_merge_base_hook(
         cur_run = runtime.store.update_run(
             cur_run.model_copy(update={"base_sha": n_base, "head_sha": n_head})
         )
-        re_b = runtime.sandbox.check_path_boundaries(
+        re_b = runtime.check_path_boundaries(
             wt_path,
             n_base,
             envelope_spec,
             grant=cur_run.boundary_approval,
             spec_sha=live_digest,
+            active_spec=spec,
         )
         cur_run = runtime.store.update_run(
             cur_run.model_copy(update={"changed_files": re_b.changed_files, "boundary_check": re_b})
@@ -448,7 +601,7 @@ def resume_promotion_after_boundary_approval(
         promo_digest=promo_digest,
         verify_cmd=runtime.resolve_verify_cmd(spec, stage="converge"),
         max_rounds=(runtime.config.max_autofix_rounds if runtime.config.promotion_autofix else 0),
-        guard=SpecImmutabilityGuard(runtime.spec_store, spec),
+        guard=SpecImmutabilityGuard(runtime.spec_store, spec, target_repo_root=runtime.repo_root),
         pre_commit_hook=merge_base_hook,
         initial_pr=existing_pr,
         initial_round=run.autofix_round,

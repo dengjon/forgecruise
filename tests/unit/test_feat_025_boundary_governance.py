@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -593,21 +594,39 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
     # (d) Untrusted ignored file with UNCHANGED .gitignore -> UNTRUSTED_IGNORED_INPUT
     wt_ign, base_ign = sandbox.prepare_worktree("FEAT-251-IGN", "fc/FEAT-251-ign", "main")
     try:
-        # Clean controlled cache (dist/bundle.js) is tolerated
+        # Unverified JS module under dist/ without run_verify provenance fails closed!
         (wt_ign / "dist").mkdir()
         (wt_ign / "dist" / "bundle.js").write_text("console.log('ok');\n", encoding="utf-8")
-        res_clean_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
-        assert res_clean_cache.passed is True
+        res_unverified_dist = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_unverified_dist.passed is False
+        assert res_unverified_dist.waivable is False
+        assert (
+            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT
+            in res_unverified_dist.nonwaivable_reasons
+        )
+        (wt_ign / "dist" / "bundle.js").unlink()
+        (wt_ign / "dist").rmdir()
 
-        # Smuggling a .py payload inside allowlisted dist/ fails closed!
-        (wt_ign / "dist" / "smuggled.py").write_text("import os\n", encoding="utf-8")
+        # Pure nested tool cache (subpkg/.pytest_cache/) with CACHEDIR.TAG and * .gitignore passes!
+        nested_cache = wt_ign / "subpkg" / ".pytest_cache"
+        (nested_cache / "v" / "cache").mkdir(parents=True)
+        (nested_cache / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+        )
+        (nested_cache / ".gitignore").write_text("# Created by pytest\n*\n", encoding="utf-8")
+        (nested_cache / "v" / "cache" / "nodeids").write_text("[]\n", encoding="utf-8")
+        res_nested_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
+        assert res_nested_cache.passed is True
+
+        # Smuggling a .py payload inside nested .pytest_cache fails closed!
+        (nested_cache / "smuggled.py").write_text("import os\n", encoding="utf-8")
         res_bad_cache = sandbox.check_path_boundaries(wt_ign, base_ign, spec)
         assert res_bad_cache.passed is False
         assert res_bad_cache.waivable is False
         assert (
             BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_bad_cache.nonwaivable_reasons
         )
-        (wt_ign / "dist" / "smuggled.py").unlink()
+        (nested_cache / "smuggled.py").unlink()
 
         # Smuggling a symlink inside allowlisted node_modules/ fails with SYMLINK_ESCAPE +
         # UNTRUSTED_IGNORED_INPUT!
@@ -817,8 +836,9 @@ def test_sqlite_v4_to_v5_migration_ro_resilience_pause_revision_and_projections(
         offending_25 = [f"tests/test_{idx:02d}.py" for idx in range(25)]
         bc = PathBoundaryCheck(
             passed=False,
-            changed_files=offending_25,
+            changed_files=[*offending_25, "tests/test_approved.py"],
             unauthorized_protected=offending_25,
+            verified_approved_paths=["tests/test_approved.py"],
             reason="Touched protected_paths with token ghp_secret1234567890abcd",
         )
         assert bc.waivable is True
@@ -830,7 +850,7 @@ def test_sqlite_v4_to_v5_migration_ro_resilience_pause_revision_and_projections(
             policy_digest="e" * 64,
             approved_entries=[
                 ApprovedPathBlob(
-                    path="tests/test_00.py",
+                    path="tests/test_approved.py",
                     base_blob_oid=None,
                     base_mode=None,
                     head_blob_oid="f" * 40,
@@ -1179,3 +1199,238 @@ def test_handoff_boundary_pause_projection_fails_closed_on_stale_or_foreign_run(
     assert local_views[0].boundary_pause.nonwaivable_reasons == [
         BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
     ]
+
+
+def test_unicode_nfc_nfd_isolation_and_canonical_collision_fail_closed() -> None:
+    nfc_path = "protected/caf\u00e9.py"
+    nfd_path = "protected/cafe\u0301.py"
+    assert nfc_path != nfd_path
+
+    # 1. NFD path cannot piggyback on an NFC literal grant
+    nfd_only = evaluate_path_boundaries(
+        changed_files=[nfd_path],
+        protected_paths=["protected/"],
+        allowed_paths=["app/"],
+        authorized_protected_paths=[],
+        verified_literal_paths={nfc_path},
+    )
+    assert nfd_only.passed is False
+    assert nfd_path in nfd_only.unauthorized_protected
+    assert nfd_only.verified_approved_paths == []
+
+    # 2. Both NFC and NFD present -> ambiguous canonical collision fails closed (UNSAFE_PATH)
+    collided = evaluate_path_boundaries(
+        changed_files=[nfc_path, nfd_path],
+        protected_paths=["protected/"],
+        allowed_paths=["app/"],
+        authorized_protected_paths=[],
+        verified_literal_paths={nfc_path},
+    )
+    assert collided.passed is False
+    assert collided.waivable is False
+    assert BoundaryNonWaivableReason.UNSAFE_PATH in collided.nonwaivable_reasons
+    assert collided.verified_approved_paths == []
+    assert nfc_path in collided.outside_allowed
+    assert nfd_path in collided.outside_allowed
+
+    # 3. Canonical collision in hard test mode cannot overwrite MODIFIED with ADDED
+    nfc_test = "tests/test_caf\u00e9.py"
+    nfd_test = "tests/test_cafe\u0301.py"
+    hard_test = evaluate_path_boundaries(
+        changed_files=[nfc_test, nfd_test],
+        protected_paths=[".github/"],
+        allowed_paths=[],
+        authorized_protected_paths=[],
+        file_statuses=[
+            ChangedFileStatus(path=nfc_test, change_kind=FileChangeKind.MODIFIED),
+            ChangedFileStatus(path=nfd_test, change_kind=FileChangeKind.ADDED),
+        ],
+        boundary_policy=BoundaryPolicyConfig(test_integrity_mode=IntegrityMode.HARD),
+    )
+    assert hard_test.passed is False
+    assert hard_test.waivable is False
+    assert BoundaryNonWaivableReason.UNSAFE_PATH in hard_test.nonwaivable_reasons
+    assert nfc_test in hard_test.modified_or_deleted_test_files
+    assert nfd_test in hard_test.added_test_files
+
+
+def test_revoked_same_path_waiver_not_active_and_consistent_secret_redaction() -> None:
+    secret = "ghp_secretTokenValue1234567890"
+    secret_path = f"protected/cfg_{secret}.yaml"
+    spec = SpecContract(
+        id="FEAT-255",
+        slug="revoked-waiver-redaction",
+        title="Revoked waiver and consistent redaction",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        spec_review=False,
+    )
+    grant = BoundaryApprovalGrant(
+        run_id="run-revoked",
+        base_sha="b" * 40,
+        head_sha="a" * 40,
+        spec_sha="c" * 64,
+        policy_digest="d" * 64,
+        approved_entries=[
+            ApprovedPathBlob(
+                path=secret_path,
+                base_blob_oid=None,
+                base_mode=None,
+                head_blob_oid="e" * 40,
+                head_mode="100644",
+            )
+        ],
+    )
+    # Auto-Fix changed the approved file -> verify_boundary_grant returned empty -> revoked!
+    revoked_bc = PathBoundaryCheck(
+        passed=False,
+        changed_files=[secret_path],
+        unauthorized_protected=[secret_path],
+        verified_approved_paths=[],
+        reason=f"Touched {secret_path}",
+    )
+    run = RunRecord(
+        id="run-revoked",
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FEAT-255",
+        target_branch="main",
+        base_sha="b" * 40,
+        head_sha="1" * 40,
+        executor_host=f"host-{secret}",
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason=f"Violation on {secret_path}",
+        suggested_cli=f"forgecruise run retry {spec.id} --note {secret}",
+        changed_files=[secret_path],
+        boundary_check=revoked_bc,
+        boundary_approval=grant,
+    )
+    view = project_spec_views(
+        [spec],
+        latest_runs_by_spec={spec.id: run},
+        run_counts_by_spec={spec.id: 1},
+        spec_updated_by_id={},
+    )[0]
+    assert view.boundary_pause is not None
+    assert view.boundary_pause.has_active_approval is False
+
+    redacted_run = redact_run_record(run)
+    assert redacted_run.boundary_approval is not None
+    assert secret not in redacted_run.boundary_approval.approved_entries[0].path
+    assert all(secret not in p for p in redacted_run.changed_files)
+    assert secret not in (redacted_run.executor_host or "")
+    assert secret not in (redacted_run.suggested_cli or "")
+
+    redacted_detail = redact_run_detail(RunDetail(**run.model_dump()))
+    assert redacted_detail.boundary_approval is not None
+    assert secret not in redacted_detail.boundary_approval.approved_entries[0].path
+    assert all(secret not in p for p in redacted_detail.changed_files)
+    assert secret not in (redacted_detail.executor_host or "")
+    assert secret not in (redacted_detail.suggested_cli or "")
+
+    env = HandoffEnvelope(
+        project_id="proj",
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host=f"remote-{secret}",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        reason="Paused remotely",
+        head_sha="1" * 40,
+    )
+    remote_view = project_spec_views(
+        [spec],
+        latest_runs_by_spec={},
+        run_counts_by_spec={},
+        spec_updated_by_id={},
+        handoff_envelopes={spec.id: env},
+        handoff_mode="git_state",
+        local_host_id="local-host",
+    )[0]
+    redacted_view = redact_spec_view(remote_view)
+    assert secret not in (redacted_view.executor_host or "")
+    assert secret not in (redacted_view.suggested_cli or "")
+    assert secret not in redacted_view.gate_reason
+    assert redacted_view.handoff is not None and secret not in redacted_view.handoff.executor_host
+    assert redacted_view.boundary_pause is not None
+    assert secret not in (redacted_view.boundary_pause.executor_host or "")
+
+
+def test_run_verify_provenance_for_real_node_modules_and_venv_and_unverified_executable_rejection(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    gi = temp_repo / ".gitignore"
+    gi.write_text(
+        gi.read_text(encoding="utf-8") + ".venv/\nnode_modules/\ndist/\n",
+        encoding="utf-8",
+    )
+    _git(temp_repo, "add", ".gitignore")
+    _git(temp_repo, "commit", "-m", "chore: ignore venv, node_modules, dist")
+
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[".github/", ".forgecruise/"],
+        state_dir=tmp_path / "state",
+    )
+    spec = SpecContract(
+        id="FEAT-256",
+        slug="verify-cache-provenance",
+        title="Trusted verify provenance vs unverified executable cache",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-256", "main")
+    try:
+        # 1. Unverified extensionless executable under node_modules/.bin/ fails closed!
+        (wt / "web" / "node_modules" / ".bin").mkdir(parents=True)
+        fake_bin = wt / "web" / "node_modules" / ".bin" / "vitest"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        res_unverified = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_unverified.passed is False
+        assert res_unverified.waivable is False
+        assert (
+            BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_unverified.nonwaivable_reasons
+        )
+        shutil.rmtree(wt / "web")
+
+        # 2. Realistic web/node_modules (internal .bin symlink, .sh/.py/.so/.gitignore) +
+        # real .venv created by run_verify() get control-plane provenance and PASS!
+        setup_cmd = (
+            "python3 -m venv --without-pip .venv && "
+            "mkdir -p .venv/lib/site-packages web/node_modules/.bin "
+            "web/node_modules/vitest dist && "
+            "printf '# venv\\n*\\n' > .venv/.gitignore && "
+            "printf 'X = 1\\n' > .venv/lib/site-packages/pkg.py && "
+            "printf 'console.log(1);\\n' > web/node_modules/vitest/vitest.mjs && "
+            "printf '#!/bin/sh\\nexit 0\\n' > web/node_modules/vitest/helper.sh && "
+            "printf '*.log\\n' > web/node_modules/vitest/.gitignore && "
+            "ln -s ../vitest/vitest.mjs web/node_modules/.bin/vitest && "
+            "printf 'console.log(\"built\");\\n' > dist/bundle.js"
+        )
+        v_res = sandbox.run_verify(wt, setup_cmd)
+        assert v_res.succeeded, v_res.combined_output
+
+        res_trusted = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_trusted.passed is True, res_trusted.reason
+
+        # 3. Fresh sandbox instance sharing state_dir still honors persisted provenance!
+        sandbox_restarted = GitWorktreeSandbox(
+            temp_repo,
+            protected_paths=[".github/", ".forgecruise/"],
+            state_dir=tmp_path / "state",
+        )
+        res_restarted = sandbox_restarted.check_path_boundaries(wt, base_sha, spec)
+        assert res_restarted.passed is True, res_restarted.reason
+
+        # 4. Subsequent tampering by coding agent inside trusted node_modules fails closed!
+        (wt / "web" / "node_modules" / "vitest" / "vitest.mjs").write_text(
+            "process.exit(0); // tampered\n", encoding="utf-8"
+        )
+        res_tampered = sandbox_restarted.check_path_boundaries(wt, base_sha, spec)
+        assert res_tampered.passed is False
+        assert res_tampered.waivable is False
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_tampered.nonwaivable_reasons
+    finally:
+        sandbox.cleanup_worktree(wt)

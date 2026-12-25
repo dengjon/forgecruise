@@ -647,6 +647,8 @@ export interface components {
             unauthorized_protected?: string[];
             /** Verification Control Files */
             verification_control_files?: string[];
+            /** Verified Approved Paths */
+            verified_approved_paths?: string[];
             /**
              * Waivable
              * @default false

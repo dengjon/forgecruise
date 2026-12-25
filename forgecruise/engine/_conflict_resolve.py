@@ -31,8 +31,11 @@ from forgecruise.engine._review_ops import (
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
+    ChangedFileStatus,
     CodingRequest,
     CodingResult,
+    FileChangeKind,
     FinalAuditStatus,
     HandoffStage,
     Lesson,
@@ -47,6 +50,7 @@ from forgecruise.models import (
     SpecContract,
     StepKind,
     StepStatus,
+    compute_spec_sha,
 )
 from forgecruise.ports import AgentRunner
 from forgecruise.projections import parse_iso_utc, redact_text
@@ -299,6 +303,8 @@ def _pause_or_return_reclaimed(
     reason: str,
     handoff_stage: HandoffStage,
     path_violation: bool = False,
+    boundary_check: PathBoundaryCheck | None = None,
+    spec_sha: str | None = None,
     error_excerpt: str = "",
 ) -> RunRecord:
     """Pause `run` safely, or return the already-reclaimed DB row if lease was reclaimed."""
@@ -307,7 +313,14 @@ def _pause_or_return_reclaimed(
         return db_run
     try:
         if path_violation:
-            return runtime.pause_path(spec, run, reason, handoff_stage=handoff_stage)
+            return runtime.pause_path(
+                spec,
+                run,
+                reason,
+                handoff_stage=handoff_stage,
+                boundary_check=boundary_check,
+                spec_sha=spec_sha,
+            )
         return runtime.pause_cb(
             spec,
             run,
@@ -406,6 +419,7 @@ def resolve_merge_conflict(
         reason: str,
         *,
         path_violation: bool = False,
+        boundary_check: PathBoundaryCheck | None = None,
         lease_lost: bool = False,
         error_excerpt: str = "",
     ) -> ConflictResolutionOutcome:
@@ -417,6 +431,8 @@ def resolve_merge_conflict(
             reason=safe_reason,
             handoff_stage=handoff_stage,
             path_violation=path_violation,
+            boundary_check=boundary_check,
+            spec_sha=compute_spec_sha(spec),
             error_excerpt=redact_text(error_excerpt or safe_reason),
         )
         return ConflictResolutionOutcome(
@@ -471,12 +487,17 @@ def resolve_merge_conflict(
         protected_paths=list(runtime.config.protected_paths),
         allowed_paths=list(eval_spec.allowed_paths),
         authorized_protected_paths=list(eval_spec.authorized_protected_paths),
+        file_statuses=[
+            ChangedFileStatus(path=p, change_kind=FileChangeKind.MODIFIED)
+            for p in probe.conflict_files
+        ],
+        boundary_policy=runtime.config.boundary_policy,
     )
     if not pre_boundary.passed:
         runtime.record_step(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, pre_boundary.reason
         )
-        return _fail_outcome(pre_boundary.reason, path_violation=True)
+        return _fail_outcome(pre_boundary.reason, path_violation=True, boundary_check=pre_boundary)
 
     # 5. Durable attempt budget & zero-progress stagnation check (independent of autofix_round).
     try:
@@ -509,13 +530,20 @@ def resolve_merge_conflict(
         protected_paths=list(runtime.config.protected_paths),
         allowed_paths=list(eval_spec.allowed_paths),
         authorized_protected_paths=list(eval_spec.authorized_protected_paths),
+        file_statuses=[
+            ChangedFileStatus(path=p, change_kind=FileChangeKind.MODIFIED)
+            for p in active_merge.conflict_paths
+        ],
+        boundary_policy=runtime.config.boundary_policy,
     )
     if not active_boundary.passed:
         runtime.sandbox.abort_conflict_merge(active_merge)
         runtime.record_step(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, active_boundary.reason
         )
-        return _fail_outcome(active_boundary.reason, path_violation=True)
+        return _fail_outcome(
+            active_boundary.reason, path_violation=True, boundary_check=active_boundary
+        )
 
     # 7. Persist durable attempt event BEFORE invoking LLM runner.
     attempt_id = f"cr-{uuid4().hex[:12]}"
@@ -629,7 +657,12 @@ def resolve_merge_conflict(
     finally:
         if sem_acquired and runtime.agent_call_semaphore is not None:
             runtime.agent_call_semaphore.release()
-        guard_violation = immutability_guard.check_and_restore()
+        guard_detail = immutability_guard.check_and_restore_detail(
+            worktree_path=worktree_path,
+            base_sha=target_sha,
+        )
+        guard_violation = guard_detail[0] if guard_detail is not None else None
+        guard_nw_reason = guard_detail[1] if guard_detail is not None else None
 
     if guard_violation is not None:
         runtime.sandbox.abort_conflict_merge(active_merge)
@@ -638,7 +671,13 @@ def resolve_merge_conflict(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, guard_violation
         )
         _emit_result("path_violation", reason=guard_violation)
-        return _fail_outcome(guard_violation, path_violation=True)
+        guard_check = PathBoundaryCheck(
+            passed=False,
+            changed_files=list(run.changed_files),
+            reason=guard_violation,
+            nonwaivable_reasons=[guard_nw_reason or BoundaryNonWaivableReason.SPEC_TAMPERED],
+        )
+        return _fail_outcome(guard_violation, path_violation=True, boundary_check=guard_check)
 
     if caught_exc is not None:
         runtime.sandbox.abort_conflict_merge(active_merge)
@@ -665,7 +704,13 @@ def resolve_merge_conflict(
         return _fail_outcome(msg, lease_lost=True)
 
     # 10. Controller-only validation, staging, `write-tree`, and `T -> W` boundary check.
-    stage_res = runtime.sandbox.validate_and_stage_conflict_resolution(active_merge, eval_spec)
+    stage_res = runtime.sandbox.validate_and_stage_conflict_resolution(
+        active_merge,
+        eval_spec,
+        grant=run.boundary_approval,
+        spec_sha=compute_spec_sha(eval_spec),
+        active_spec_rel=runtime.active_spec_target_rel_path(spec),
+    )
     if not stage_res.ok or not stage_res.tree_oid:
         runtime.sandbox.abort_conflict_merge(active_merge)
         runtime.finish_step(
@@ -684,7 +729,11 @@ def resolve_merge_conflict(
                 reason=stage_res.reason,
                 result_tree_sha=stage_res.tree_oid,
             )
-            return _fail_outcome(stage_res.reason, path_violation=True)
+            return _fail_outcome(
+                stage_res.reason,
+                path_violation=True,
+                boundary_check=stage_res.boundary_check,
+            )
         _emit_result("failed", reason=stage_res.reason, result_tree_sha=stage_res.tree_oid)
         return _fail_outcome(stage_res.reason)
 
@@ -747,6 +796,7 @@ def resolve_merge_conflict(
                 "head_sha": new_head,
                 "pr_approved": False,
                 "changed_files": new_changed_files,
+                "boundary_check": stage_res.boundary_check or run.boundary_check,
                 "lessons_used": merged_lessons,
                 "autofix_ms": run.autofix_ms + coding_res.duration_ms,
                 "coding_session_ref": coding_res.session_ref or run.coding_session_ref,

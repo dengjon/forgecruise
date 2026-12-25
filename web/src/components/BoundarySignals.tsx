@@ -321,8 +321,15 @@ export function classifyBoundaryApproval(
     run.phase === "needs_human" &&
     run.needs_human_gate === "path_boundary_violation";
   const checkFailed = run.boundary_check?.passed === false;
+  const verifiedApproved = run.boundary_check?.verified_approved_paths ?? [];
 
-  if (sameRun && sameBase && run.head_sha && grant.head_sha === run.head_sha) {
+  if (
+    sameRun &&
+    sameBase &&
+    run.head_sha &&
+    grant.head_sha === run.head_sha &&
+    (!checkFailed || verifiedApproved.length > 0)
+  ) {
     return {
       kind: "active_exact",
       label: "Current Active Grant",

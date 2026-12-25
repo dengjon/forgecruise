@@ -96,6 +96,10 @@ class WorkspaceSandbox(Protocol):
         self,
         active_merge: ActiveConflictMerge,
         spec: SpecContract,
+        *,
+        grant: BoundaryApprovalGrant | None = None,
+        spec_sha: str | None = None,
+        active_spec_rel: str | None = None,
     ) -> ConflictStageResult:
         """Validate runner conflict edits, stage ONLY conflict paths, and check `T -> W`."""
 
@@ -130,6 +134,7 @@ class WorkspaceSandbox(Protocol):
         *,
         grant: BoundaryApprovalGrant | None = None,
         spec_sha: str | None = None,
+        active_spec_rel: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against `allowed_paths`, `protected_paths`, and boundary policy."""
 

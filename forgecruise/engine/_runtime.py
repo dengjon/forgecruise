@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import re
 import shlex
@@ -377,7 +378,50 @@ class EngineRuntime:
         ]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
-    def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:
+    def active_spec_target_rel_path(self, spec: SpecContract) -> str:
+        """Return target-repo-relative path of `spec.md` if it belongs to `repo_root`, else `""`."""
+        try:
+            spec_path = self.spec_store.resolve_spec_path(spec).resolve()
+            target_root = self.repo_root.resolve()
+            if spec_path.is_relative_to(target_root):
+                return spec_path.relative_to(target_root).as_posix()
+        except Exception:
+            return ""
+        return ""
+
+    def check_path_boundaries(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        spec: SpecContract,
+        *,
+        grant: BoundaryApprovalGrant | None = None,
+        spec_sha: str | None = None,
+        active_spec: SpecContract | None = None,
+    ) -> PathBoundaryCheck:
+        """Invoke `sandbox.check_path_boundaries` forwarding `active_spec_rel` when supported."""
+        fn = self.sandbox.check_path_boundaries
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(fn).parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "grant" in params or has_varkw:
+                kwargs["grant"] = grant
+            if "spec_sha" in params or has_varkw:
+                kwargs["spec_sha"] = spec_sha
+            if "active_spec_rel" in params or has_varkw:
+                kwargs["active_spec_rel"] = self.active_spec_target_rel_path(active_spec or spec)
+        except (TypeError, ValueError):
+            kwargs = {"grant": grant, "spec_sha": spec_sha}
+        return fn(worktree_path, base_sha, spec, **kwargs)
+
+    def approval_error(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        *,
+        target_sha: str | None = None,
+    ) -> str | None:
         current = self.spec_store.get_spec(spec.id)
         if (
             current.archived
@@ -392,6 +436,44 @@ class EngineRuntime:
             ),
         ):
             return "Missing or changed verification evidence, retry to review the current Spec"
+        if current.is_promotion and run.boundary_approval is not None:
+            grant = run.boundary_approval
+            if not run.base_sha or not run.head_sha:
+                return (
+                    "Promotion boundary approval is missing base/head commit evidence; "
+                    "retry to re-audit."
+                )
+            if (
+                grant.base_sha != run.base_sha
+                or grant.policy_digest != self.boundary_policy_digest()
+            ):
+                return (
+                    "Promotion boundary approval no longer matches run base or boundary policy; "
+                    "retry to re-audit."
+                )
+            from forgecruise.engine._promotion_ops import (
+                compute_promotion_envelope_and_digest_for_runtime,
+            )
+
+            live_target_sha = (
+                target_sha.strip().lower()
+                if target_sha is not None and target_sha.strip()
+                else self.resolve_target_branch_sha(current.target_branch).strip().lower()
+            )
+            _unpromoted, _envelope_spec, live_promo_digest = (
+                compute_promotion_envelope_and_digest_for_runtime(
+                    self,
+                    current,
+                    source_sha=run.head_sha.strip().lower(),
+                    target_sha=live_target_sha,
+                    audit_base_sha=run.base_sha,
+                )
+            )
+            if grant.spec_sha != live_promo_digest:
+                return (
+                    "Promotion boundary approval is stale (target branch or member envelope "
+                    "changed since approval); retry to re-audit."
+                )
         return None
 
     def resolve_coding_model_effort(
@@ -762,6 +844,9 @@ class EngineRuntime:
             "head_sha": run.head_sha,
             "waivable": eff_check.waivable,
             "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
+            "handoff_mode": self.config.handoff_mode.value,
+            "handoff_enabled": self.handoff_enabled(),
+            "executor_host": (run.executor_host or self.config.resolved_host_id()),
         }
         if spec.is_promotion and spec.promote_from:
             remote_proc = self.run_target_git(
@@ -770,6 +855,15 @@ class EngineRuntime:
             )
             if remote_proc.returncode == 0 and remote_proc.stdout.strip():
                 extra_payload["promote_from_remote_sha"] = remote_proc.stdout.strip().lower()
+        elif run.branch_name:
+            remote_branch_proc = self.run_target_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{run.branch_name}"],
+                check=False,
+            )
+            if remote_branch_proc.returncode == 0 and remote_branch_proc.stdout.strip():
+                extra_payload["paused_remote_branch_sha"] = (
+                    remote_branch_proc.stdout.strip().lower()
+                )
         if prev_head_sha is not None:
             extra_payload["prev_head_sha"] = prev_head_sha
         return self.pause_needs_human(

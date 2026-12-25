@@ -182,7 +182,7 @@ def prepare_coding_execution(
                 )
             raise
 
-    guard = SpecImmutabilityGuard(runtime.spec_store, spec)
+    guard = SpecImmutabilityGuard(runtime.spec_store, spec, target_repo_root=runtime.repo_root)
     lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
     lesson_ids = [item.id for item in lessons]
 
@@ -289,6 +289,7 @@ def open_pr_and_build_handoff(
     verify_profile: str | None,
     publish_state: bool,
     pr_report_ctx: PrReportContext | None = None,
+    force_push: bool = True,
 ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
     pr_info: PullRequestInfo | None = None
     pr_number: int | None = None
@@ -300,13 +301,14 @@ def open_pr_and_build_handoff(
             target_branch=spec.target_branch,
             head_sha=head_sha,
             body=render_pr_body(spec, ctx=pr_report_ctx, config=runtime.config.pr_report),
+            force_push=force_push,
         )
         pr_number, pr_url = pr_info.number, pr_info.url
         runtime.safe_attach_worktree_reference(worktree_path, url=pr_info.url)
         if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
+            runtime.push_target_branch_to_origin(worktree_path, branch_name, force=force_push)
     else:
-        runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
+        runtime.push_target_branch_to_origin(worktree_path, branch_name, force=force_push)
 
     meta = runtime.safe_get_worktree_metadata(worktree_path)
     envelope = HandoffEnvelope(
