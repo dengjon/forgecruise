@@ -1494,14 +1494,17 @@ def check_tree_oid_stagnation(
 ) -> tuple[RunRecord | None, str]:
     """Check `HEAD^{tree}` against prior rounds to block empty/tree-equivalent or A->B->A loops."""
     current_tree_oid = runtime.sandbox.get_tree_oid(worktree_path, "HEAD")
-    # A waivable Auto-Fix is committed before the pause, but first reaches
-    # this guard on resume. A second stage may legitimately reuse the same round.
-    resumed_repeat = (
-        run.boundary_approval is not None
-        and seen_tree_oids.get(current_tree_oid, round_num) < round_num
+    resumed_prior_oscillation = (
+        round_num > 0
+        and current_tree_oid in seen_tree_oids
+        and seen_tree_oids[current_tree_oid] < round_num
     )
-    if round_num > initial_round or resumed_repeat:
-        if last_committed_tree_oid is not None and current_tree_oid == last_committed_tree_oid:
+    if round_num > initial_round or resumed_prior_oscillation:
+        if (
+            round_num > initial_round
+            and last_committed_tree_oid is not None
+            and current_tree_oid == last_committed_tree_oid
+        ):
             msg = (
                 f"Convergence guard tripped: Auto-Fix round {round_num} produced an empty or "
                 f"tree-equivalent commit (tree OID {current_tree_oid[:12]} unchanged)."
@@ -1510,7 +1513,7 @@ def check_tree_oid_stagnation(
                 runtime.pause_cb(spec, run, msg, handoff_stage=handoff_stage, error_excerpt=msg),
                 current_tree_oid,
             )
-        if current_tree_oid in seen_tree_oids:
+        if current_tree_oid in seen_tree_oids and seen_tree_oids[current_tree_oid] < round_num:
             prior_round = seen_tree_oids[current_tree_oid]
             msg = (
                 f"Convergence guard tripped: Auto-Fix round {round_num} reverted worktree to "

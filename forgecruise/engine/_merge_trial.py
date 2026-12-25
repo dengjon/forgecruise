@@ -449,12 +449,30 @@ def evaluate_branch_freshness_in_lock(
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
     )
-    # Even on an unchanged base, rebase drops merge commits and their resolutions.
-    needs_tree_audit = not spec.is_promotion and (
-        cur_target_sha != run.base_sha
-        or runtime.resolve_merge_strategy(spec) == MergeStrategy.REBASE
-    )
-    if target_unchanged and in_lock_pr.mergeable and not needs_tree_audit:
+    if (
+        target_unchanged
+        and in_lock_pr.mergeable
+        and (spec.is_promotion or cur_target_sha == run.base_sha)
+    ):
+        if (
+            not spec.is_promotion
+            and pinned_head_sha
+            and runtime.resolve_merge_strategy(spec) == MergeStrategy.REBASE
+        ):
+            try:
+                expected_tree = runtime.run_target_git(
+                    ["rev-parse", f"{pinned_head_sha}^{{tree}}"], check=True
+                ).stdout.strip()
+                runtime._verify_promotion_rebase_replay_tree(
+                    cur_target_sha, pinned_head_sha, expected_tree
+                )
+            except (WorkspaceError, OSError, ValueError) as exc:
+                return BranchFreshnessResult(
+                    run=run,
+                    cur_target_sha=cur_target_sha,
+                    in_lock_pr=in_lock_pr,
+                    in_lock_pr_error=f"Cannot audit rebase replay tree: {exc}",
+                )
         return BranchFreshnessResult(
             run=run,
             trial=trial,
@@ -492,7 +510,7 @@ def evaluate_branch_freshness_in_lock(
                 ),
             ),
         )
-    if needs_tree_audit and in_lock_pr.mergeable:
+    if not spec.is_promotion and in_lock_pr.mergeable and cur_target_sha != run.base_sha:
         current = runtime.spec_store.get_spec(spec.id)
         trial = runtime.audit_merge_tree(
             current,

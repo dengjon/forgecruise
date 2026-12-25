@@ -518,14 +518,19 @@ def project_spec_views(
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             boundary_pause = boundary_pause.model_copy(update={"remote_owned": is_remote_owned})
             if is_remote_owned:
-                # Keep guidance inert even if a client offers copy-to-shell.
+                # Non-owner hosts must never emit an executable retry command that could
+                # race with the owning host resuming its retained worktree.
                 host = boundary_pause.executor_host or ""
-                label = (
-                    f" ({host})"
-                    if redact_text(host) == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
+                safe_host = redact_text(host)
+                host_hint = (
+                    f" {safe_host}"
+                    if safe_host == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
                     else ""
                 )
-                suggested_cli = f"# Resolve this boundary pause on the owner host{label}."
+                suggested_cli = (
+                    f"# Run on owner host{host_hint}: "
+                    f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+                )
             elif (
                 boundary_pause.waivable
                 and boundary_pause.run_id

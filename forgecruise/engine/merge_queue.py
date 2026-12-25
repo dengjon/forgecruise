@@ -87,7 +87,7 @@ class MergeQueue:
         if reason := validate_pr_branch_identity(spec, run.branch_name, pr):
             return pause(reason)
 
-        if self.runtime.should_check_remote_publication():
+        if not isinstance(self.runtime.host, LocalGitAdapter) or self.runtime.has_target_origin():
             self.runtime.fetch_target_origin()
 
         by_id = {
@@ -337,7 +337,10 @@ class MergeQueue:
                         )
                     ):
                         merge_sha = (rechecked_pr.merge_sha or "").strip() or "merged"
-                        if self.runtime.should_check_remote_publication():
+                        if (
+                            not isinstance(self.runtime.host, LocalGitAdapter)
+                            or self.runtime.has_target_origin()
+                        ):
                             with contextlib.suppress(Exception):
                                 self.runtime.fetch_target_origin()
                     else:

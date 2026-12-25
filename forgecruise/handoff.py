@@ -777,8 +777,10 @@ class GitStateChannel:
                 rel_path.as_posix(),
             ],
             cwd=self.worktree_path,
-            check=True,
+            check=False,
         )
+        if proc.returncode != 0:
+            return None
         for line in proc.stdout.splitlines():
             cleaned = line.strip()
             if cleaned:
@@ -1335,7 +1337,6 @@ class GitStateChannel:
         expected_blob_oid: str | None = _UNSET,
         expected_owner: str | None = None,
         execution_id: str | None = None,
-        require_execution_match: bool = False,
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
@@ -1359,12 +1360,6 @@ class GitStateChannel:
             initial_blob_oid: str | None,
             is_retry: bool,
         ) -> tuple[Literal["noop", "write", "delete"], Any, str, str | None]:
-            if require_execution_match and existing_exec_id != clean_exec_id:
-                raise ClaimConflictError(
-                    f"Publish execution_id mismatch for {envelope.spec_id}",
-                    spec_id=envelope.spec_id,
-                    existing_envelope=existing,
-                )
             # Identical replay (same substantive payload and compatible execution_id) is idempotent
             if (
                 existing is not None
@@ -1427,7 +1422,6 @@ class GitStateChannel:
         expected_owner: str | None = None,
         expected_host: str | None = None,
         execution_id: str | None = None,
-        before_clear: Callable[[], None] | None = None,
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
@@ -1506,9 +1500,10 @@ class GitStateChannel:
                     spec_id=clean_spec,
                     existing_envelope=existing,
                 )
-            if existing_exec_id != clean_exec_id and (
-                before_clear is not None
-                or (clean_exec_id is not None and existing_exec_id is not None)
+            if (
+                clean_exec_id is not None
+                and existing_exec_id is not None
+                and existing_exec_id != clean_exec_id
             ):
                 raise ClaimConflictError(
                     f"Clear execution_id mismatch for {clean_spec}: "
@@ -1517,11 +1512,6 @@ class GitStateChannel:
                     existing_envelope=existing,
                 )
 
-            # Retry cleanup requires an exact execution match (including manual
-            # pauses with no trailer). Run once under the channel lock, after
-            # validation but before deletion, never again on a push conflict.
-            if before_clear is not None and not is_retry:
-                before_clear()
             return ("delete", True, commit_msg, clean_exec_id)
 
         removed: bool = self._cas_update_envelope(

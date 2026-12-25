@@ -13,7 +13,6 @@ from forgecruise.engine._planner_rules import (
     PromotionCheck,
     cached_get_pr,
     collect_active_running_specs,
-    dispatch_conflict_reason,
     dispatch_promotion_check,
     filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
@@ -25,7 +24,6 @@ from forgecruise.engine._planner_rules import (
     plan_ready_phase2,
     project_spec_review_gates,
     promotion_members_ready,
-    rotate_promotions,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
@@ -363,27 +361,48 @@ class WorkPlanner:
         excluded_ids = {sid.strip().upper() for sid in (exclude_spec_ids or ()) if sid}
         selected: list[WorkPlan] = []
         deferred: list[tuple[str, str]] = []
-        drained = dispatch_promotion_check(
-            self.runtime, self._is_promotion_drained, stop_event, deferred
-        )
+        drained = dispatch_promotion_check(self.runtime, self._is_promotion_drained, stop_event)
         for sid in [norm_id] if norm_id else specs_by_id:
             self._last_plans_by_spec.pop(sid, None)
         ordered_candidates = self.sort_dispatch_candidates([p.spec for p in executable.values()])
-        self._promotion_cursor = rotate_promotions(
-            ordered_candidates,
-            {sid for sid, plan in executable.items() if plan.action == "promotion"},
-            self._promotion_cursor,
-        )
+        # Rotate ordinary promotion candidates across passes so earlier 0-ahead
+        # promotions cannot permanently monopolize the bounded remote refresh budget.
+        promo_indices = [
+            idx
+            for idx, item in enumerate(ordered_candidates)
+            if executable[item.id].action == "promotion"
+        ]
+        if len(promo_indices) > 1:
+            offset = self._promotion_cursor % len(promo_indices)
+            rotated = [
+                ordered_candidates[i] for i in promo_indices[offset:] + promo_indices[:offset]
+            ]
+            for pos, spec_item in zip(promo_indices, rotated, strict=True):
+                ordered_candidates[pos] = spec_item
+            self._promotion_cursor = (offset + 1) % len(promo_indices)
         for cand in ordered_candidates:
             if len(selected) >= max_slots:
                 break
             if cand.id in running_by_id or cand.id in excluded_ids:
                 continue
             pool = [*running_specs, *(item.spec for item in selected)]
-            reason = dispatch_conflict_reason(self.runtime, cand, pool, check_paths=norm_id is None)
-            if reason:
-                deferred.append((cand.id, reason))
+            if has_branch_promotion_conflict(cand, pool):
+                label = cand.promote_from or cand.target_branch
+                deferred.append(
+                    (cand.id, f"Deferred due to Promotion branch exclusivity on {label!r}.")
+                )
                 continue
+            if norm_id is None:
+                overlap = find_path_overlap_conflict(self.runtime, cand, pool)
+                if overlap is not None:
+                    deferred.append(
+                        (
+                            cand.id,
+                            f"Deferred due to allowed_paths overlap with active Spec "
+                            f"{overlap} on {cand.target_branch!r}.",
+                        )
+                    )
+                    continue
             plan = executable[cand.id]
             if plan.action == "promotion" and not drained(cand, specs):
                 continue

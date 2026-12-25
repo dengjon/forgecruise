@@ -2198,21 +2198,25 @@ class ConcurrentScheduler:
                             )
                             else None
                         )
-                        claim_result = None
                         if (
-                            resumed_boundary_intent is None
-                            or (proj.project_id, resumed_boundary_intent.id)
-                            in self._admitted_boundary_intents
+                            resumed_boundary_intent is not None
+                            and (proj.project_id, resumed_boundary_intent.id)
+                            not in self._admitted_boundary_intents
                         ):
-                            claim_stage = proj.engine._resolve_claim_stage(
-                                candidate,
-                                effective_role=effective_role,
-                                envelopes_by_id=envelopes,
-                            )
-                            claim_result = proj.engine.claim_spec_run(
-                                candidate, stage=claim_stage, stop_event=planning_stop
-                            )
-                        # Deferred recovery also frees this slot for another candidate.
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
+                            continue
+                        claim_stage = proj.engine._resolve_claim_stage(
+                            candidate,
+                            effective_role=effective_role,
+                            envelopes_by_id=envelopes,
+                        )
+                        claim_result = proj.engine.claim_spec_run(
+                            candidate, stage=claim_stage, stop_event=planning_stop
+                        )
                         if claim_result is None:
                             if resumed_boundary_intent is not None:
                                 updated_intent = proj.engine.store.get_intent(

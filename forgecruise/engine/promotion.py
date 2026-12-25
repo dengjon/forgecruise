@@ -251,7 +251,6 @@ class PromotionCoordinator(PromotionEnvelope):
         host_id = self.runtime.config.resolved_host_id()
         h_stage = HandoffStage.CONVERGE
 
-        exec_id = claimed_run.id if claimed_run is not None else None
         if self.runtime.handoff_enabled():
             assert self.runtime.handoff_channel is not None
             claim = HandoffEnvelope(
@@ -265,7 +264,7 @@ class PromotionCoordinator(PromotionEnvelope):
                 branch_name=source_branch,
             )
             try:
-                exec_id = exec_id or self.runtime.store.reserve_run_id()
+                exec_id = claimed_run.id if claimed_run is not None else None
                 self.runtime.handoff_channel.claim_spec(
                     claim, allow_same_host_reclaim=True, execution_id=exec_id
                 )
@@ -279,8 +278,6 @@ class PromotionCoordinator(PromotionEnvelope):
                     self.runtime.store.update_run(claimed_run.model_copy(update=upd))
                 raise
 
-        # Worktree preparation prefers origin/* even for LocalGit. Prune deleted
-        # branches before a stale tracking tip can reset the local integration branch.
         self.runtime.fetch_target_origin()
         if self.runtime.handoff_enabled():
             self.runtime.sync_local_target_branch_from_origin(target_branch)
@@ -290,7 +287,7 @@ class PromotionCoordinator(PromotionEnvelope):
         else:
             self.runtime.sync_specs()
             run = RunRecord(
-                id=exec_id or self.runtime.store.next_run_id(),
+                id=self.runtime.store.next_run_id(),
                 spec_id=spec.id,
                 phase=RunPhase.VERIFYING,
                 stage=RunStage.CONVERGE,

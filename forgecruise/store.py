@@ -1179,11 +1179,6 @@ class RuntimeStore:
         current = int(row["value"]) if row else 0
         return f"run-{current + 1:03d}"
 
-    def reserve_run_id(self) -> str:
-        """Reserve an execution ID before a direct (non-scheduler) Git handoff claim."""
-        with self._write_tx():
-            return self._allocate_run_id_in_tx()
-
     def _allocate_run_id_in_tx(self) -> str:
         """Atomically increment and return the next `run-NNN` identifier in O(1)."""
         row = self._conn.execute(

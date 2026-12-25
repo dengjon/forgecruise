@@ -88,15 +88,8 @@ def check_promotion_source_drift(
                 f"(expected {normalized_head}, live {live_source_sha})."
             )
 
-    # A checkout already stale at pause is unsafe even for a local adapter.
-    # Subsequent tracking-ref changes only matter when publishing to origin.
-    remote_publication = runtime.should_check_remote_publication()
-    live_remote_sha = (
-        resolve_remote_branch_sha(runtime, spec.promote_from)
-        if remote_publication
-        else paused_remote_source_sha
-    )
-    if remote_publication and paused_remote_source_sha is not None:
+    live_remote_sha = resolve_remote_branch_sha(runtime, spec.promote_from)
+    if paused_remote_source_sha is not None:
         pinned_remote = paused_remote_source_sha.strip().lower()
         if live_remote_sha is None:
             return (
