@@ -739,7 +739,7 @@ def merge_and_dedupe_shard_findings(
     source_shards: list[tuple[int, ...]] | None = None,
 ) -> ReviewResult:
     """Merge reports, optionally returning the contributing shard indices in final order."""
-    original_sources = _report_sources(shard_results) if source_shards is not None else {}
+    sources_by_key = _report_sources(shard_results) if source_shards is not None else {}
     merged: list[tuple[ReviewFinding, set[int]]] = []
     for shard_idx, result in enumerate(shard_results):
         available = dict(enumerate(merged))
@@ -758,12 +758,12 @@ def merge_and_dedupe_shard_findings(
                     continue
                 idx = matches.pop()
                 existing, sources = available.pop(idx)
-                reporters = original_sources[_report_key(finding)]
+                reporters = sources_by_key[_report_key(finding)]
                 merged[idx] = _merge_two_findings(existing, finding), sources | reporters
 
         for finding in pending:
             reporters = (
-                original_sources[_report_key(finding)] if source_shards is not None else {shard_idx}
+                sources_by_key[_report_key(finding)] if source_shards is not None else {shard_idx}
             )
             matched_idx = next(
                 (
@@ -777,7 +777,21 @@ def merge_and_dedupe_shard_findings(
                 merged.append((finding, reporters))
             else:
                 existing, sources = available.pop(matched_idx)
-                merged[matched_idx] = _merge_two_findings(existing, finding), sources | reporters
+                combined = _merge_two_findings(existing, finding)
+                contributors = sources | reporters
+                if source_shards is not None:
+                    # A winning title can borrow the other report's line. Attribute
+                    # each such version before a later merge can replace it, even
+                    # if a matching report is consumed by a different finding.
+                    key = _report_key(combined)
+                    if key not in sources_by_key:
+                        sources_by_key[key] = {
+                            idx
+                            for idx, shard in enumerate(shard_results)
+                            if any(_findings_are_duplicates(combined, f) for f in shard.findings)
+                        }
+                    contributors.update(sources_by_key[key])
+                merged[matched_idx] = combined, contributors
 
     merged.sort(
         key=lambda pair: (
