@@ -2487,3 +2487,146 @@ def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
         )
         is False
     )
+
+
+def test_safe_load_yaml_loader_resolution_fallback_and_wrappers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify `_yaml.safe_load_yaml` parity across `CSafeLoader` and `SafeLoader` fallback."""
+    from forgecruise._yaml import _resolve_safe_loader, safe_load_yaml
+
+    # 1. Dynamic loader selection: prefer CSafeLoader when present, fall back cleanly when absent
+    if hasattr(yaml, "CSafeLoader"):
+        assert _resolve_safe_loader() is yaml.CSafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.delattr(yaml, "CSafeLoader", raising=False)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    with monkeypatch.context() as mp:
+        mp.setattr(yaml, "CSafeLoader", None)
+        assert _resolve_safe_loader() is yaml.SafeLoader
+
+    # 2. Exercise identical safe parsing, Unicode/BOM, unsafe tag rejection, and wrapper errors
+    #    on both CSafeLoader (when installed) and monkeypatched SafeLoader fallback.
+    modes: list[str] = ["fallback_safe"]
+    if hasattr(yaml, "CSafeLoader"):
+        modes.insert(0, "csafe")
+
+    sample_doc = (
+        "\ufeff"
+        "id: FIX-001\n"
+        "title: '中文 / 日本語 / 🚀'\n"
+        "count: 42\n"
+        "ratio: 1.5\n"
+        "enabled: true\n"
+        "optional: null\n"
+        "items:\n"
+        "  - alpha\n"
+        "  - beta\n"
+        "dup: first\n"
+        "dup: second\n"
+    )
+    valid_spec_raw = (
+        "\ufeff---\n"
+        "id: FIX-001\n"
+        "title: 'Unicode Spec 测试'\n"
+        "kind: fix\n"
+        "status: draft\n"
+        "target_branch: main\n"
+        "allowed_paths:\n"
+        "  - forgecruise/\n"
+        "---\n\n"
+        "## Goal\n"
+        "Verify safe YAML loading.\n"
+    )
+    bad_spec_raw = "---\nid: [unclosed\n---\n\n## Goal\nMalformed.\n"
+    unsafe_spec_raw = "---\nid: !!python/object/apply:os.system ['id']\n---\n\n## Goal\nUnsafe.\n"
+
+    parsed_by_mode: dict[str, object] = {}
+    for mode in modes:
+        with monkeypatch.context() as mp:
+            if mode == "fallback_safe":
+                mp.delattr(yaml, "CSafeLoader", raising=False)
+                assert _resolve_safe_loader() is yaml.SafeLoader
+            else:
+                assert _resolve_safe_loader() is yaml.CSafeLoader
+
+            # Mappings, lists, scalars, Unicode, BOM, and last-key-wins semantics
+            parsed = safe_load_yaml(sample_doc)
+            assert parsed == {
+                "id": "FIX-001",
+                "title": "中文 / 日本語 / 🚀",
+                "count": 42,
+                "ratio": 1.5,
+                "enabled": True,
+                "optional": None,
+                "items": ["alpha", "beta"],
+                "dup": "second",
+            }
+            parsed_by_mode[mode] = parsed
+
+            # Empty / comment-only inputs -> None
+            assert safe_load_yaml("") is None
+            assert safe_load_yaml("   \n# comment only\n") is None
+
+            # Unsafe YAML construction tags rejected on both loader paths
+            for unsafe_raw in (
+                "!!python/object/apply:os.system ['echo pwned']",
+                "!!python/tuple [1, 2]",
+            ):
+                with pytest.raises(yaml.YAMLError):
+                    safe_load_yaml(unsafe_raw)
+
+            # Spec parsing + _read_frontmatter_id wrapper behavior
+            spec = parse_spec_markdown(valid_spec_raw, slug="unicode-spec")
+            assert spec.id == "FIX-001"
+            assert spec.title == "Unicode Spec 测试"
+
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(bad_spec_raw, slug="bad-spec")
+            with pytest.raises(SpecValidationError, match="Invalid YAML frontmatter"):
+                parse_spec_markdown(unsafe_spec_raw, slug="unsafe-spec")
+
+            repo_dir = tmp_path / f"yaml-mode-{mode}"
+            repo_dir.mkdir()
+            spec_store = FilesystemSpecStore(repo_dir / "specs", repo_root=repo_dir)
+            spec_store.ensure_dirs()
+            good_file = spec_store.active_dir / "FIX-001-unicode" / "spec.md"
+            good_file.parent.mkdir(parents=True)
+            good_file.write_text(valid_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(good_file) == "FIX-001"
+
+            bad_file = spec_store.active_dir / "FIX-002-bad" / "spec.md"
+            bad_file.parent.mkdir(parents=True)
+            bad_file.write_text(bad_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(bad_file) is None
+
+            unsafe_file = spec_store.active_dir / "FIX-003-unsafe" / "spec.md"
+            unsafe_file.parent.mkdir(parents=True)
+            unsafe_file.write_text(unsafe_spec_raw, encoding="utf-8")
+            assert spec_store._read_frontmatter_id(unsafe_file) is None
+
+            # Config loading + ConfigError wrapping on malformed/unsafe YAML
+            cfg_file = repo_dir / ".forgecruise" / "config.yaml"
+            cfg_file.parent.mkdir(parents=True)
+            cfg_file.write_text(
+                "\ufeffproject_name: 'demo-中文'\ndefault_branch: main\n",
+                encoding="utf-8",
+            )
+            loaded_cfg = load_config(repo_dir, apply_overrides=False)
+            assert loaded_cfg.project_name == "demo-中文"
+
+            cfg_file.write_text("project_name: [unclosed\n", encoding="utf-8")
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+            cfg_file.write_text(
+                "project_name: !!python/object/apply:os.system ['id']\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(ConfigError, match="Invalid YAML"):
+                load_config(repo_dir, apply_overrides=False)
+
+    if len(parsed_by_mode) == 2:
+        assert parsed_by_mode["csafe"] == parsed_by_mode["fallback_safe"]
