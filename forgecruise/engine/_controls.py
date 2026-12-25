@@ -1241,6 +1241,96 @@ def run_approve_pr(
     return run
 
 
+_RETRY_REASON = "Superseded by human retry."
+
+
+def _pin_retry_pause(
+    runtime: EngineRuntime, spec: SpecContract, latest: RunRecord | None
+) -> tuple[HandoffEnvelope, str] | None:
+    """Keep a non-dispatchable pause until local retry succeeds, including across crashes."""
+    channel = runtime.handoff_channel
+    if channel is None:
+        raise ValueError(f"Missing fc/state channel for {spec.id}")
+    project = runtime.channel_project_id()
+    host = runtime.config.resolved_host_id()
+    env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
+    if env is None:
+        return None
+    conflict = ValueError(f"Cannot retry {spec.id}: no matching fc/state pause on {host}.")
+    if not oid or env.executor_host != host or env.spec_id != spec.id:
+        raise conflict
+    if latest is None:
+        # Manual 'pr handoff' publishes Gate #2 without an automated execution.
+        if (
+            env.stage != HandoffStage.HANDOFF
+            or env.state != HandoffState.NEEDS_HUMAN
+            or env.gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            or env.owner != spec.owner
+        ):
+            raise conflict
+        return env, oid
+
+    if latest.executor_host != host:
+        raise conflict
+    if env.state == HandoffState.NEEDS_HUMAN:
+        if (
+            latest.phase == RunPhase.NEEDS_HUMAN
+            or (latest.phase == RunPhase.HANDED_OFF and env.reason == _RETRY_REASON)
+            or (
+                latest.phase == RunPhase.ABORTED
+                and latest.status_reason == f"{_RETRY_REASON} (fc/state {oid})"
+            )
+        ):
+            return env, oid
+        raise conflict
+
+    if latest.phase == RunPhase.HANDED_OFF and env.state == HandoffState.READY_FOR_CONVERGE:
+        # Reserve before cleanup so a concurrent converge takeover loses the CAS.
+        reason = _RETRY_REASON
+    elif (
+        latest.phase == RunPhase.NEEDS_HUMAN
+        and latest.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        and env.state in {HandoffState.RUNNING, HandoffState.CONVERGING}
+        and env.branch_name == latest.branch_name
+        and env.stage
+        == (HandoffStage.DISPATCH if latest.stage == RunStage.DISPATCH else HandoffStage.CONVERGE)
+    ):
+        # Publication may have failed after SQLite committed the pause. Never
+        # overwrite a newer resume claim for the same execution.
+        events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[latest.id])
+        if events:
+            payload = events[-1].payload
+            if (
+                payload.get("pause_revision") != latest.pause_revision
+                or payload.get("handoff_predecessor", oid) != oid
+            ):
+                raise conflict
+        reason = latest.status_reason
+    else:
+        raise conflict
+
+    paused = channel.publish_envelope(
+        env.model_copy(
+            update={
+                "state": HandoffState.NEEDS_HUMAN,
+                "gate": latest.needs_human_gate,
+                "reason": reason,
+                "head_sha": latest.head_sha,
+                "updated_at": utc_now_iso(),
+            }
+        ),
+        expected_blob_oid=oid,
+        expected_executor_host=host,
+        expected_state=env.state,
+        execution_id=latest.id,
+        require_execution_match=True,
+    )
+    current, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
+    if not oid or current != paused:
+        raise conflict
+    return paused, oid
+
+
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1251,55 +1341,54 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot retry Spec {spec.id}: latest run {latest.id} is already merged.")
-    # Fail before discarding the retained worktree if another host or a
-    # resumed execution owns the claim. Pin the pause across the read/clear race.
-    if runtime.config.handoff_mode == HandoffMode.GIT_STATE:
-        channel = runtime.handoff_channel
-        if channel is None:
-            raise ValueError(f"Missing fc/state channel for {spec.id}")
-        project = runtime.channel_project_id()
-        env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
-        if env is not None:
-            host = runtime.config.resolved_host_id()
-            if (
-                not oid
-                or env.executor_host != host
-                or latest is None
-                or (latest.phase, env.state)
-                not in {
-                    (RunPhase.NEEDS_HUMAN, HandoffState.NEEDS_HUMAN),
-                    (RunPhase.HANDED_OFF, HandoffState.READY_FOR_CONVERGE),
-                }
-            ):
-                raise ValueError(f"Cannot retry {spec.id}: no matching fc/state pause on {host}.")
-            channel.clear_envelope(
-                project,
-                spec.id,
-                expected_blob_oid=oid,
-                expected_host=host,
-                expected_owner=env.owner,
-                expected_state=env.state,
-                expected_stage=env.stage,
-                execution_id=latest.id,
-            )
-    if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
-        if latest.worktree_path:
-            runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
-        runtime.store.update_run(
-            latest.model_copy(
-                update={
-                    "phase": RunPhase.ABORTED,
-                    "status_reason": "Superseded by human retry.",
-                    "finished_at": utc_now_iso(),
-                }
-            )
-        )
-    updated = (
-        runtime.spec_store.set_status(spec.id, SpecStatus.READY)
-        if spec.status != SpecStatus.READY
-        else spec
+    pause = (
+        _pin_retry_pause(runtime, spec, latest)
+        if runtime.config.handoff_mode == HandoffMode.GIT_STATE
+        else None
     )
-    runtime.sync_specs()
+    updated = spec
+
+    def finish_local_retry() -> None:
+        nonlocal updated
+        if runtime.store.get_latest_run_for_spec(spec.id) != latest:
+            raise ValueError(f"Cannot retry {spec.id}: local execution changed.")
+        if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
+            if latest.worktree_path:
+                runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
+            runtime.store.update_run(
+                latest.model_copy(
+                    update={
+                        "phase": RunPhase.ABORTED,
+                        "status_reason": (
+                            f"{_RETRY_REASON} (fc/state {pause[1]})" if pause else _RETRY_REASON
+                        ),
+                        "finished_at": utc_now_iso(),
+                    }
+                )
+            )
+        updated = (
+            runtime.spec_store.set_status(spec.id, SpecStatus.READY)
+            if spec.status != SpecStatus.READY
+            else spec
+        )
+        runtime.sync_specs()
+
+    if pause is None:
+        finish_local_retry()
+    else:
+        env, oid = pause
+        assert runtime.handoff_channel is not None
+        runtime.handoff_channel.clear_envelope(
+            runtime.channel_project_id(),
+            spec.id,
+            expected_blob_oid=oid,
+            expected_host=env.executor_host,
+            expected_owner=env.owner,
+            expected_state=env.state,
+            expected_stage=env.stage,
+            execution_id=latest.id if latest else None,
+            before_clear=finish_local_retry,
+        )
     runtime.store.append_event(
         "spec.retried", f"Reset {spec.id} to ready for retry.", spec_id=spec.id
     )

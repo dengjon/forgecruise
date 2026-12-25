@@ -151,7 +151,9 @@ def prepare_coding_execution(
 ) -> tuple[RunRecord, list[Lesson], Path | None, str | None, SpecImmutabilityGuard | None]:
     branch_name = f"fc/{spec.id}-{spec.slug}"
     executor_host = runtime.config.resolved_host_id()
+    execution_id = claimed_run.id if claimed_run is not None else None
     if runtime.handoff_enabled():
+        execution_id = execution_id or runtime.store.reserve_run_id()
         assert runtime.handoff_channel is not None
         claim_env = HandoffEnvelope(
             project_id=runtime.project_id,
@@ -164,10 +166,7 @@ def prepare_coding_execution(
             branch_name=branch_name,
         )
         try:
-            runtime.handoff_channel.claim_spec(
-                claim_env,
-                execution_id=claimed_run.id if claimed_run is not None else None,
-            )
+            runtime.handoff_channel.claim_spec(claim_env, execution_id=execution_id)
         except ClaimConflictError:
             if claimed_run is not None:
                 runtime.store.update_run(
@@ -190,7 +189,7 @@ def prepare_coding_execution(
     else:
         runtime.sync_specs()
         run = RunRecord(
-            id=runtime.store.next_run_id(),
+            id=execution_id or runtime.store.next_run_id(),
             spec_id=spec.id,
             phase=RunPhase.CODING,
             stage=run_stage,

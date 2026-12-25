@@ -357,6 +357,16 @@ def plan_ready_phase2(
     ):
         return None
 
+    if envelope is not None and (
+        envelope.state
+        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
+        or (
+            envelope.state in ACTIVE_CLAIM_STATES
+            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
+        )
+    ):
+        return None
+
     if spec.is_promotion:
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE} and is_promotion_drained(
             spec, specs
@@ -368,16 +378,6 @@ def plan_ready_phase2(
             return make_plan(
                 spec, "promotion", RunStage.CONVERGE, reason, latest_run=latest, handoff=envelope
             )
-        return None
-
-    if envelope is not None and (
-        envelope.state
-        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
-        or (
-            envelope.state in ACTIVE_CLAIM_STATES
-            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
-        )
-    ):
         return None
 
     if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:

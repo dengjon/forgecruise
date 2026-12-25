@@ -32,6 +32,25 @@ class PromotionAuthError(WorkspaceError):
     """The configured adapter could not authenticate a promotion refresh."""
 
 
+def _credential_rejected(exc: GitHostError) -> bool:
+    # The App provider exposes only GitHostError. Match its local key errors
+    # and explicit denials, never arbitrary text inside an HTTP error body.
+    message = str(exc)
+    if message.startswith("GitHub App token request failed (HTTP 403)"):
+        return "rate limit" not in message.lower()
+    return message.startswith(
+        (
+            "GitHub App token request failed (HTTP 401)",
+            "GitHub App token request failed (HTTP 404)",
+            "GitHub App private key",
+            "Invalid GitHub App private key",
+            "Decoded GitHub App private key",
+            "Decoded base64 material is not a valid PEM private key",
+            "Failed to sign GitHub App JWT",
+        )
+    )
+
+
 class TargetGitOps:
     """Target-repo Git operations routed through `WorkspaceSandbox` + `GitRepoLocks`."""
 
@@ -161,6 +180,8 @@ class TargetGitOps:
                 try:
                     result = self._promotion_fetch(args, bounded, deadline, stop_event)
                 except GitHostError as exc:
+                    if not _credential_rejected(exc):
+                        raise WorkspaceError("Promotion refresh temporarily unavailable") from exc
                     raise PromotionAuthError(
                         "Promotion fetch failed. Check the Git host adapter credentials."
                     ) from exc
