@@ -109,6 +109,7 @@ from forgecruise.projections import (
     redact_ledger_resolution,
     redact_lesson,
     redact_optional_text,
+    redact_path_boundary_check,
     redact_repo_url,
     redact_review_finding,
     redact_run_record,
@@ -3992,8 +3993,8 @@ def cmd_pr_handoff(
                             stage=HandoffStage.HANDOFF,
                             state=HandoffState.NEEDS_HUMAN,
                             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
-                            reason=exc.boundary.reason,
-                            error_excerpt=exc.boundary.reason,
+                            reason=redact_text(exc.boundary.reason),
+                            error_excerpt=redact_text(exc.boundary.reason),
                             branch_name=resolved_branch,
                             dispatch_rounds=rounds,
                             coding_ms=coding_ms,
@@ -4011,7 +4012,7 @@ def cmd_pr_handoff(
                             handoff_publish_error = redact_text(str(pub_exc))
 
                     redacted_reason = redact_text(exc.boundary.reason)
-                    redacted_boundary = exc.boundary.model_copy(update={"reason": redacted_reason})
+                    redacted_boundary = redact_path_boundary_check(exc.boundary)
                     redacted_published = (
                         redact_handoff_envelope(published_envelope)
                         if published_envelope is not None

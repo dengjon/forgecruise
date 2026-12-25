@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from forgecruise.config import WorkerRole
+from forgecruise.config import HandoffMode, WorkerRole
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
@@ -35,7 +35,7 @@ from forgecruise.engine.planner import (
     WorkPlan,
     WorkPlanner,
 )
-from forgecruise.handoff import ClaimConflictError, HandoffError
+from forgecruise.handoff import HandoffError
 from forgecruise.models import (
     BoundaryApprovalGrant,
     CheckStatus,
@@ -47,6 +47,7 @@ from forgecruise.models import (
     HandoffState,
     Lesson,
     NeedsHumanGate,
+    PathBoundaryCheck,
     PullRequestState,
     ReviewFinding,
     ReviewMode,
@@ -155,25 +156,39 @@ def run_handoff_worktree(
                 f"Invalid boundary approval grant for {spec.id}: "
                 f"grant does not match active stored run {grant.run_id!r}."
             )
-    boundary = runtime.sandbox.check_path_boundaries(
-        worktree_path,
-        base,
-        spec,
-        grant=grant,
-        spec_sha=spec_sha or compute_spec_sha(spec),
-    )
+
+    def check_handoff(head: str | None = None) -> PathBoundaryCheck:
+        eval_spec = spec
+        digest = compute_spec_sha(spec)
+        if grant is not None:
+            current = runtime.spec_store.get_spec(spec.id)
+            if compute_spec_sha(current) != digest:
+                raise ValueError(f"Stale handoff contract for {spec.id}")
+            if current.is_promotion:
+                from forgecruise.engine.promotion import PromotionEnvelope
+
+                _, eval_spec, digest = PromotionEnvelope(
+                    runtime
+                ).compute_promotion_envelope_and_digest(
+                    current,
+                    source_sha=head or runtime.sandbox.get_head_sha(worktree_path),
+                    target_sha=runtime.resolve_target_branch_sha(current.target_branch),
+                    audit_base_sha=base,
+                )
+            if grant.spec_sha != digest:
+                raise ValueError(f"Stale boundary approval grant for {spec.id}")
+        if spec_sha is not None and spec_sha != digest:
+            raise ValueError(f"Stale handoff digest for {spec.id}")
+        return runtime.sandbox.check_path_boundaries(
+            worktree_path, base, eval_spec, grant=grant, spec_sha=digest, expected_head_sha=head
+        )
+
+    boundary = check_handoff()
     if not boundary.passed:
         raise PathBoundaryViolationError(boundary)
     msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
     head = runtime.sandbox.commit_all(worktree_path, msg)
-    committed = runtime.sandbox.check_path_boundaries(
-        worktree_path,
-        base,
-        spec,
-        grant=grant,
-        spec_sha=spec_sha or compute_spec_sha(spec),
-        expected_head_sha=head,
-    )
+    committed = check_handoff(head)
     if not committed.passed:
         raise PathBoundaryViolationError(committed)
     resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
@@ -392,31 +407,34 @@ def _validate_boundary_resume_context(
         )
 
     local_host = runtime.config.resolved_host_id()
-    if runtime.handoff_enabled():
-        if latest.executor_host != local_host:
-            raise ValueError(
-                f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
-                f"{latest.executor_host!r}, not local host {local_host!r}."
-            )
+    if latest.executor_host != local_host:
+        raise ValueError(
+            f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
+            f"{latest.executor_host!r}, not local host {local_host!r}."
+        )
+    if runtime.config.handoff_mode == HandoffMode.GIT_STATE:
+        if not runtime.handoff_enabled():
+            raise ValueError(f"Missing fc/state channel for {spec.id}")
         assert runtime.handoff_channel is not None
         env = runtime.handoff_channel.get_envelope(
             runtime.channel_project_id(), spec.id, pull_first=pull_handoff
         )
-        if env is not None:
-            if env.executor_host != local_host:
-                raise ValueError(
-                    f"fc/state ownership mismatch for {spec.id}: owned by {env.executor_host!r}, "
-                    f"not local host {local_host!r}."
-                )
-            if (
-                env.state != HandoffState.NEEDS_HUMAN
-                or env.gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
-                or (env.head_sha or "").strip().lower() != normalized_sha
-            ):
-                raise ValueError(
-                    f"fc/state envelope for {spec.id} does not match paused Gate #2 state "
-                    f"(state={env.state.value}, gate={env.gate}, head_sha={env.head_sha!r})."
-                )
+        if env is None:
+            raise ValueError(f"Missing fc/state pause for {spec.id}")
+        if env.executor_host != local_host:
+            raise ValueError(
+                f"fc/state ownership mismatch for {spec.id}: owned by {env.executor_host!r}, "
+                f"not local host {local_host!r}."
+            )
+        if (
+            env.state != HandoffState.NEEDS_HUMAN
+            or env.gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            or (env.head_sha or "").strip().lower() != normalized_sha
+        ):
+            raise ValueError(
+                f"fc/state envelope for {spec.id} does not match paused Gate #2 state "
+                f"(state={env.state.value}, gate={env.gate}, head_sha={env.head_sha!r})."
+            )
 
     if not latest.worktree_path:
         raise ValueError(f"Paused run {latest.id} ({spec.id}) has no retained worktree_path.")
@@ -466,6 +484,13 @@ def _validate_boundary_resume_context(
             continue
         if ev_payload.get("gate") != NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value:
             continue
+        if (
+            ev_payload.get("handoff_mode") != runtime.config.handoff_mode.value
+            or ev_payload.get("executor_host") != local_host
+        ):
+            raise ValueError(
+                f"Gate #2 handoff mode or executor changed for {latest.id}; retry instead."
+            )
         paused_spec_sha = ev_payload.get("spec_sha")
         if ev_payload.get("head_sha") != latest.head_sha:
             raise ValueError(f"Missing or stale Gate #2 HEAD evidence for {latest.id}")
@@ -589,6 +614,8 @@ def run_request_boundary_approval(
             "spec_sha": effective_spec_sha,
             "policy_digest": policy_digest,
             "grant": grant.model_dump(mode="json"),
+            # Durable correlation for recovery if the process exits between Git CAS and COMMIT.
+            "transition_id": uuid4().hex,
         },
         project_id=runtime.project_id,
         expected_run_id=latest.id,
@@ -598,11 +625,53 @@ def run_request_boundary_approval(
     )
 
 
+def _restore_interrupted_boundary_claim(
+    runtime: EngineRuntime, intent: ControlIntent, marker: str
+) -> None:
+    """Restore only this pending intent's remote transition, including after restart."""
+    channel = runtime.handoff_channel
+    if not runtime.handoff_enabled() or channel is None:
+        return
+    run = runtime.store.get_latest_run_for_spec(intent.spec_id)
+    if (
+        run is None
+        or run.id != intent.payload["run_id"]
+        or run.executor_host != runtime.config.resolved_host_id()
+        or run.phase != RunPhase.NEEDS_HUMAN
+        or run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or run.pause_revision != intent.payload["pause_revision"]
+        or run.head_sha != intent.payload["head_sha"]
+    ):
+        return
+    env, oid = channel.get_envelope_with_oid(
+        runtime.channel_project_id(), run.spec_id, pull_first=True
+    )
+    if env is None or env.reason != marker:
+        return
+    dispatch = run.stage == RunStage.DISPATCH
+    channel.publish_envelope(
+        env.model_copy(
+            update={
+                "state": HandoffState.NEEDS_HUMAN,
+                "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                "reason": run.status_reason,
+                "error_excerpt": run.status_reason,
+                "updated_at": utc_now_iso(),
+            }
+        ),
+        expected_blob_oid=oid,
+        expected_executor_host=run.executor_host,
+        expected_stage=HandoffStage.DISPATCH if dispatch else HandoffStage.CONVERGE,
+        expected_state=HandoffState.RUNNING if dispatch else HandoffState.CONVERGING,
+        expected_head_sha=run.head_sha,
+        execution_id=run.id,
+    )
+
+
 def _claim_boundary_resume_plan(
     runtime: EngineRuntime,
     planner: WorkPlanner,
     promotion: PromotionCoordinator,
-    claim_lock: threading.Lock,
     spec: SpecContract,
     plan: WorkPlan,
 ) -> tuple[RunRecord, list[Lesson]] | None:
@@ -617,6 +686,7 @@ def _claim_boundary_resume_plan(
     raw_spec_sha = payload.get("spec_sha")
     raw_policy_digest = payload.get("policy_digest")
     raw_grant = payload.get("grant")
+    transition_id = payload.get("transition_id")
 
     def _fail_intent(reason: str) -> None:
         runtime.store.complete_intent(
@@ -633,6 +703,8 @@ def _claim_boundary_resume_plan(
         or not isinstance(raw_spec_sha, str)
         or not isinstance(raw_policy_digest, str)
         or not isinstance(raw_grant, dict)
+        or not isinstance(transition_id, str)
+        or not transition_id
     ):
         _fail_intent("Malformed approve_boundary intent payload.")
         return None
@@ -642,6 +714,14 @@ def _claim_boundary_resume_plan(
     except ValidationError as exc:
         _fail_intent(f"Invalid boundary approval grant payload: {exc}")
         return None
+
+    marker = f"Resuming {spec.id} ({raw_run_id}) after boundary approval {transition_id}."
+    # PENDING and the remote marker survive a process crash. Repair before revalidation
+    # so even a subsequently changed policy cannot strand the remote claim.
+    current_intent = runtime.store.get_intent(intent.id)
+    if current_intent != intent or intent.status != ControlIntentStatus.PENDING:
+        return None
+    _restore_interrupted_boundary_claim(runtime, intent, marker)
 
     try:
         if spec.is_promotion:
@@ -703,8 +783,6 @@ def _claim_boundary_resume_plan(
         return None
 
     # Acquire fc/state ownership CAS BEFORE mutating local SQLite state.
-    published_handoff_stage: HandoffStage | None = None
-    published_target_state: HandoffState | None = None
     local_host = runtime.config.resolved_host_id()
     raw_contract_spec_sha = compute_spec_sha(live_spec)
     if runtime.handoff_enabled():
@@ -722,7 +800,7 @@ def _claim_boundary_resume_plan(
             executor_host=local_host,
             stage=published_handoff_stage,
             state=published_target_state,
-            reason=f"Resuming {live_spec.id} ({latest.id}) after boundary approval.",
+            reason=marker,
         )
         try:
             runtime.handoff_channel.publish_envelope(
@@ -735,11 +813,13 @@ def _claim_boundary_resume_plan(
                 expected_head_sha=normalized_sha,
                 execution_id=latest.id,
             )
-        except (ClaimConflictError, HandoffError) as exc:
+        except HandoffError as exc:
+            # A failed push can have an ambiguous outcome if the acknowledgement was lost.
+            _restore_interrupted_boundary_claim(runtime, intent, marker)
             _fail_intent(f"fc/state ownership CAS failed before boundary resume: {exc}")
             return None
 
-    with claim_lock:
+    try:
         claimed = runtime.store.claim_boundary_resume(
             intent_id=intent.id,
             spec_id=live_spec.id,
@@ -748,35 +828,13 @@ def _claim_boundary_resume_plan(
             expected_head_sha=normalized_sha,
             grant=grant,
         )
+    except Exception:
+        # Leave the intent pending if SQLite or compensation fails. A later pickup
+        # can retry without replaying a committed approval.
+        _restore_interrupted_boundary_claim(runtime, intent, marker)
+        raise
     if claimed is None:
-        if (
-            runtime.handoff_enabled()
-            and published_handoff_stage is not None
-            and published_target_state is not None
-        ):
-            assert runtime.handoff_channel is not None
-            rollback_env = build_handoff_envelope(
-                project_id=runtime.project_id,
-                spec=live_spec,
-                run=latest,
-                executor_host=local_host,
-                stage=published_handoff_stage,
-                state=HandoffState.NEEDS_HUMAN,
-                gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
-                reason=latest.status_reason,
-                error_excerpt=latest.status_reason,
-            )
-            with contextlib.suppress(HandoffError):
-                runtime.handoff_channel.publish_envelope(
-                    rollback_env,
-                    expected_executor_host=local_host,
-                    expected_owner=live_spec.owner,
-                    expected_stage=published_handoff_stage,
-                    expected_state=published_target_state,
-                    expected_spec_sha=raw_contract_spec_sha,
-                    expected_head_sha=normalized_sha,
-                    execution_id=latest.id,
-                )
+        _restore_interrupted_boundary_claim(runtime, intent, marker)
         _fail_intent(
             f"Atomic CAS failed claiming boundary resume for {live_spec.id} ({latest.id})."
         )
@@ -810,9 +868,8 @@ def run_claim_spec(
         and promotion is not None
     ):
         planner.invalidate_plan(spec.id)
-        return _claim_boundary_resume_plan(
-            runtime, planner, promotion, claim_lock, spec, candidate_plan
-        )
+        with claim_lock:
+            return _claim_boundary_resume_plan(runtime, planner, promotion, spec, candidate_plan)
 
     if spec.is_promotion:
         if not spec.promote_from:

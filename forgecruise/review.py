@@ -2217,6 +2217,7 @@ class ReviewOrchestrator:
         test_integrity_mode: TestIntegrityMode,
         prev_head_sha: str | None,
         delivered: threading.Event | None = None,
+        delta_diff_text: str | None = None,
     ) -> Callable[..., ReviewResult]:
         """Bind identical engine evidence to every seat, including retries and failover."""
         evidence, delta = self._merge_incremental_boundary_evidence(
@@ -2227,6 +2228,11 @@ class ReviewOrchestrator:
             boundary_check=boundary_check,
             test_integrity_mode=test_integrity_mode,
         )
+
+        if delta_diff_text is None and prev_head_sha:
+            delta_diff_text, _ = self.sandbox.get_diff_between(
+                worktree_path, prev_head_sha, head_sha
+            )
 
         def invoke(
             runner: AgentRunner,
@@ -2241,6 +2247,7 @@ class ReviewOrchestrator:
                     else None,
                     "test_integrity_mode": test_integrity_mode,
                     "prev_head_sha": prev_head_sha,
+                    "delta_diff_text": delta_diff_text or "",
                     "delta_diff_manifest": list(delta),
                     "delta_changed_files": [entry.path for entry in delta],
                 }
@@ -2571,7 +2578,7 @@ class ReviewOrchestrator:
             worktree_path=worktree_path,
             head_sha=head_sha,
             base_sha=base_sha,
-            prev_head_sha=prev_head_sha if use_delta else None,
+            prev_head_sha=prev_head_sha,
             diff_text=diff_text,
             allow_worktree_head=allow_worktree_head,
         )
@@ -2687,9 +2694,9 @@ class ReviewOrchestrator:
             worktree_path=worktree_path,
             head_sha=head_sha,
             base_sha=base_sha,
-            prev_head_sha=prev_head_sha if use_delta else None,
+            prev_head_sha=prev_head_sha,
             allow_worktree_head=allow_worktree_head,
-            delta_diff_text=delta_diff_text if use_delta else "",
+            delta_diff_text=delta_diff_text,
         )
         context_logs = list(grounding_logs)
         if missing_context_ids:
@@ -2731,7 +2738,7 @@ class ReviewOrchestrator:
             untracked_files=list(untracked_files) if allow_worktree_head else [],
             review_mode=ReviewMode.SKEPTIC_VERIFY,
             stage=stage,
-            prev_head_sha=prev_head_sha if use_delta else None,
+            prev_head_sha=prev_head_sha,
             delta_diff_text="",
             delta_changed_files=[],
             prior_findings=eligible_candidates,
@@ -3570,12 +3577,13 @@ class ReviewOrchestrator:
         effective_mode = ReviewMode.FULL
         delta_diff_text = ""
         delta_changed_files = []
-        if use_delta:
-            assert prev_head_sha is not None
-            effective_mode = ReviewMode.DELTA_VERIFY
+        if prev_head_sha:
             delta_diff_text, delta_changed_files = self.sandbox.get_diff_between(
                 worktree_path, prev_head_sha, head_sha
             )
+        if use_delta:
+            assert prev_head_sha is not None
+            effective_mode = ReviewMode.DELTA_VERIFY
             is_dirty_tree = False
             untracked_files: list[str] = []
             manifest_from = prev_head_sha
@@ -3672,6 +3680,7 @@ class ReviewOrchestrator:
                         test_integrity_mode=effective_test_integrity_mode,
                         prev_head_sha=prev_head_sha,
                         delivered=delivered,
+                        delta_diff_text=delta_diff_text,
                     ),
                     stop_event=stop_event,
                     agent_call_semaphore=self.agent_call_semaphore,
@@ -3704,13 +3713,9 @@ class ReviewOrchestrator:
                     untracked_files=list(untracked_files),
                     review_mode=effective_mode,
                     stage=stage,
-                    prev_head_sha=prev_head_sha if (use_delta or full_delta_manifest) else None,
-                    delta_diff_text=delta_diff_text if use_delta else "",
-                    delta_changed_files=(
-                        list(delta_changed_files)
-                        if use_delta
-                        else [entry.path for entry in full_delta_manifest]
-                    ),
+                    prev_head_sha=prev_head_sha,
+                    delta_diff_text=delta_diff_text,
+                    delta_changed_files=list(delta_changed_files),
                     prior_findings=list(ledger) if use_delta else [],
                     timeout_sec=effective_review_timeout,
                     model=spec.review_model,

@@ -59,7 +59,6 @@ from forgecruise.handoff import (
 from forgecruise.models import (
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
-    ChangedFileStatus,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
@@ -87,9 +86,6 @@ from forgecruise.store import RuntimeStore
 from forgecruise.workspace import (
     GitRepoLocks,
     WorkspaceError,
-    _parse_raw_diff_z,
-    _status_code_to_change_kind,
-    evaluate_path_boundaries,
 )
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -511,48 +507,20 @@ class EngineRuntime:
     ) -> PathBoundaryCheck:
         """Evaluate committed `base_sha..head_sha` diff against live Promotion envelope."""
         assert run.base_sha and run.head_sha
-        diff_proc = self.run_target_git(
-            [
-                "diff",
-                "--no-color",
-                "--raw",
-                "--no-renames",
-                "--no-abbrev",
-                "-z",
-                run.base_sha,
-                run.head_sha,
-                "--",
-            ],
-            check=False,
-        )
-        if diff_proc.returncode == 0:
-            records = _parse_raw_diff_z(diff_proc.stdout)
-            changed_files = [rec.raw_path for rec in records]
-            file_statuses = [
-                ChangedFileStatus(
-                    path=rec.display_path,
-                    change_kind=_status_code_to_change_kind(rec.status_code),
-                )
-                for rec in records
-            ]
-            nonwaivable: list[BoundaryNonWaivableReason] = []
-            if any(
-                rec.status_code not in {"A", "M", "D"} or "160000" in (rec.old_mode, rec.new_mode)
-                for rec in records
-            ):
-                nonwaivable.append(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
-        else:
-            changed_files = list(run.changed_files)
-            file_statuses = []
-            nonwaivable = []
-        return evaluate_path_boundaries(
-            changed_files=changed_files,
-            protected_paths=list(self.config.protected_paths),
-            allowed_paths=list(envelope.allowed_paths),
-            authorized_protected_paths=list(envelope.authorized_protected_paths),
-            file_statuses=file_statuses,
-            boundary_policy=self.config.boundary_policy,
-            nonwaivable_reasons=nonwaivable,
+        from forgecruise.workspace import GitWorktreeSandbox
+
+        if isinstance(self.sandbox, GitWorktreeSandbox):
+            try:
+                with self.sandbox._verification_checkout(run.head_sha) as checkout:
+                    return self.sandbox.check_path_boundaries(
+                        checkout, run.base_sha, envelope, expected_head_sha=run.head_sha
+                    )
+            except (WorkspaceError, OSError, ValueError):
+                pass
+        return PathBoundaryCheck(
+            passed=False,
+            reason="Cannot verify pinned Promotion tree",
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
         )
 
     def regate_promotion(
@@ -1031,9 +999,27 @@ class EngineRuntime:
             "policy_digest": self.boundary_policy_digest(),
             "base_sha": run.base_sha,
             "head_sha": run.head_sha,
+            "handoff_mode": self.config.handoff_mode.value,
+            "executor_host": run.executor_host,
             "waivable": eff_check.waivable,
             "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
         }
+        if not spec.is_promotion and eff_check.waivable:
+            # Freeze the publication baseline before a fetch can advance tracking refs.
+            remote = self.run_target_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{run.branch_name}"]
+            )
+            extra_payload["publication_remote_sha"] = (
+                remote.stdout.strip() if remote.returncode == 0 else None
+            )
+            pr = self.safe_get_pull_request(
+                branch_name=run.branch_name,
+                pr_number=run.pr_number,
+                spec_id=spec.id,
+                run_id=run.id,
+            )
+            extra_payload["publication_pr_number"] = pr.number if pr else run.pr_number
+            extra_payload["publication_pr_sha"] = pr.head_sha if pr else None
         if spec.is_promotion and spec.promote_from:
             remote_proc = self.run_target_git(
                 ["rev-parse", "--verify", f"refs/remotes/origin/{spec.promote_from}"],

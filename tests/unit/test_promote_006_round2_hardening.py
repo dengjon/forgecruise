@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -10,28 +11,38 @@ import pytest
 from forgecruise.cli.main import app as cli_app
 from forgecruise.config import (
     BoundaryPolicyConfig,
+    HandoffMode,
     ProjectConfig,
     ReviewPolicyConfig,
     WorkerRole,
     compute_boundary_policy_digest,
     save_config,
 )
+from forgecruise.council import CouncilExecutionPlan, CouncilTriggerReason, ResolvedCouncilMember
 from forgecruise.engine import WorkflowEngine
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlanner
+from forgecruise.handoff import GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     AllowedPathsMode,
     ApprovedPathBlob,
     BoundaryApprovalGrant,
+    BoundaryNonWaivableReason,
+    CodeAnchor,
     CodingRequest,
     CodingResult,
     ControlIntentKind,
+    FindingSeverity,
+    FindingVerificationVerdict,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
     Lesson,
     NeedsHumanGate,
     PathBoundaryCheck,
+    ReasoningEffort,
+    ReviewFinding,
+    ReviewMode,
     ReviewRequest,
     ReviewResult,
     ReviewScopePolicy,
@@ -188,7 +199,7 @@ def test_check_paths_redacts_token_bearing_filenames_in_text_and_json(tmp_path: 
         boundary_policy=cfg.boundary_policy,
     )
     wt, _ = sandbox.prepare_worktree(spec.id, "fc/FIX-102-redact", "main")
-    secret_token = "ghp_1234567890abcdef1234567890abcdef1234"
+    secret_token = "ghp_" + "1234567890abcdef" * 2 + "1234"
     (wt / "secrets").mkdir()
     (wt / "secrets" / f"{secret_token}.txt").write_text("x\n", encoding="utf-8")
 
@@ -271,6 +282,26 @@ def test_handoff_worktree_rejects_unowned_or_mismatched_boundary_grant(tmp_path:
         )
         with pytest.raises(ValueError, match="does not match active stored run"):
             engine.handoff_worktree(spec, wt, base_sha=base_sha, grant=forged_grant)
+
+        valid_grant = forged_grant.model_copy(update={"run_id": "run-owned"})
+        engine.store.create_run(
+            RunRecord(
+                id=valid_grant.run_id,
+                spec_id=spec.id,
+                phase=RunPhase.IN_REVIEW,
+                branch_name="fc/FIX-103-grant",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=head_sha,
+                boundary_approval=valid_grant,
+            )
+        )
+        changed = spec_store.mark_ready(spec.id)
+        assert compute_spec_sha(changed) != valid_grant.spec_sha
+        with pytest.raises(ValueError, match="Stale"):
+            engine.handoff_worktree(
+                changed, wt, base_sha=base_sha, grant=valid_grant, spec_sha=valid_grant.spec_sha
+            )
 
         # Grant belonging to a different Spec is also rejected.
         other_run = RunRecord(
@@ -355,8 +386,8 @@ def test_regate_promotion_handles_missing_worktree_and_gates_no_grant_drift(
     try:
         # Prepare integration branch touching a protected path.
         _git(repo, "checkout", "-b", "feat/promo-src")
-        (repo / "secrets").mkdir()
-        (repo / "secrets" / "policy.txt").write_text("allow\n", encoding="utf-8")
+        # Only the link is changed. Its protected target requires live member authorization.
+        (repo / "app" / "link").symlink_to("../secrets/policy.txt")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-m", "feat: member change (FEAT-201)")
         source_sha = _git(repo, "rev-parse", "HEAD")
@@ -430,7 +461,7 @@ def test_regate_promotion_handles_missing_worktree_and_gates_no_grant_drift(
                 worktree_path=None,
                 base_sha=base_sha,
                 head_sha=source_sha,
-                changed_files=["secrets/policy.txt"],
+                changed_files=["app/link"],
                 pr_approved=True,
                 pause_revision=0,
                 boundary_approval=None,
@@ -535,7 +566,7 @@ def test_planner_blocks_boundary_approved_promotion_when_branch_not_drained(
 
 
 def test_project_spec_views_redacts_token_like_remote_executor_host() -> None:
-    token_host = "ghp_1234567890abcdef1234567890abcdef1234"
+    token_host = "ghp_" + "1234567890abcdef" * 2 + "1234"
     head_sha = "a" * 40
     spec = SpecContract(
         id="FIX-105",
@@ -570,8 +601,12 @@ def test_project_spec_views_redacts_token_like_remote_executor_host() -> None:
     assert token_host not in (views[0].boundary_pause.executor_host or "")
 
 
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("council", [False, True])
 def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
     tmp_path: Path,
+    delete: bool,
+    council: bool,
 ) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -608,6 +643,9 @@ def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
         '    assert greet("X") == "Hello, X!"\n',
         encoding="utf-8",
     )
+    path = "tests/test_added_in_r0.py"
+    if delete:
+        (wt / path).unlink()
     r1_head = sandbox.commit_all(wt, "fix: weaken round-0 test")
 
     captured: list[ReviewRequest] = []
@@ -629,18 +667,65 @@ def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
             stop_event: object | None = None,
         ) -> ReviewResult:
             captured.append(request)
-            return ReviewResult(summary="ok", findings=[])
+            if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
+                return ReviewResult(
+                    summary="confirmed",
+                    verdicts=[
+                        FindingVerificationVerdict(
+                            finding_id=f.id, confirmed=True, rationale="Assertion removed"
+                        )
+                        for f in request.prior_findings
+                    ],
+                )
+            return ReviewResult(
+                summary="missing assertion",
+                findings=[
+                    ReviewFinding(
+                        id="weak",
+                        run_id=request.run_id,
+                        round_num=1,
+                        severity=FindingSeverity.MAJOR,
+                        category="test_integrity",
+                        title="Removed Y assertion",
+                        detail="Regression for Y can now pass.",
+                        file_path=path,
+                        line=5,
+                        evidence_trace=f"{path}:5 -> no coverage for Y",
+                        changed_anchor=CodeAnchor(
+                            side="prev",
+                            file_path=path,
+                            start_line=5,
+                            end_line=5,
+                            quote='assert greet("Y") == "Hello, Y!"',
+                        ),
+                    )
+                ],
+            )
 
     orch = ReviewOrchestrator(
         sandbox=sandbox,
         runner=_CaptureRunner(),
-        policy=ReviewPolicyConfig(scope_policy=ReviewScopePolicy.FULL),
+        policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FULL, skeptic_verifier_mode="blocking_only"
+        ),
     )
     cum_boundary = sandbox.check_path_boundaries(wt, base_sha, spec)
     assert cum_boundary.modified_or_deleted_test_files == []
 
-    orch.execute_review(
+    member = ResolvedCouncilMember(
+        runner_kind="codex", model="test", effort=ReasoningEffort.HIGH, source="configured"
+    )
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=1,
+        members=(member, member),
+    )
+    result = orch.execute_review(
         run_id="run-full-delta",
+        stage="converge",
+        council_plan=plan if council else None,
         spec=spec,
         worktree_path=wt,
         base_sha=base_sha,
@@ -653,7 +738,17 @@ def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
         test_integrity_mode=IntegrityMode.AUDIT,
     )
 
-    assert len(captured) == 1
+    assert not result.passed
+    assert any(f.category == "test_integrity" and f.severity.blocks_merge for f in result.findings)
+    skeptic = captured[-1]
+    assert skeptic.review_mode == ReviewMode.SKEPTIC_VERIFY
+    assert skeptic.prev_head_sha == r0_head
+    assert "# Incremental Delta Diff" in skeptic.diff_text
+    removed = '-    assert greet("Y") == "Hello, Y!"'
+    assert removed in skeptic.diff_text
+    assert len(captured) == (3 if council else 2)
+    for seat in captured[:-1]:
+        assert removed in build_review_prompt(seat, allow_shell_inspection=False)
     req = captured[0]
     assert req.prev_head_sha == r0_head
     assert req.boundary_check is not None
@@ -662,3 +757,125 @@ def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
     prompt = build_review_prompt(req)
     assert "tests/test_added_in_r0.py" in prompt
     assert "incremental delta from the previous pinned head" in prompt
+
+
+def test_ignored_submodules_and_protected_symlinks_are_not_waivable(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo)
+    sandbox = GitWorktreeSandbox(repo, protected_paths=["secrets/"])
+    spec = SpecContract(id="FIX-107", title="Links", kind=SpecKind.FIX, target_branch="main")
+    (repo / "secrets").mkdir()
+    link = repo / "secrets/link"
+    link.symlink_to("../app/service.py")
+    added = sandbox.commit_all(repo, "add internal symlink")
+    for start in (base, added):
+        check = sandbox.check_path_boundaries(repo, start, spec)
+        assert not check.waivable
+        assert BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY in check.nonwaivable_reasons
+        if start == base:
+            link.unlink()
+            sandbox.commit_all(repo, "delete internal symlink")
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},module")
+    _git(repo, "commit", "-m", "add gitlink")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert [entry.path for entry in sandbox.get_diff_manifest(repo, base, head)] == ["module"]
+    check = sandbox.check_path_boundaries(repo, base, spec)
+    assert BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY in check.nonwaivable_reasons
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_boundary_resume_recovers_remote_claim_and_rejects_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+) -> None:
+    repo = tmp_path / "repo"
+    base = _init_repo(repo)
+    remote = tmp_path / "remote.git"
+    _git(repo, "init", "--bare", str(remote))
+    _git(repo, "remote", "add", "origin", str(remote))
+    branch = "fc/FIX-108-claim"
+    _git(repo, "push", "origin", f"main:refs/heads/{branch}")
+    engine, specs = _build_engine(repo, tmp_path / "state")
+    try:
+        runtime = engine.runtime
+        runtime.config.handoff_mode = HandoffMode.GIT_STATE
+        channel = GitStateChannel(repo, single_repo=True)
+        runtime.handoff_channel = channel
+        specs.create_spec(
+            spec_id="FIX-108",
+            slug="claim",
+            title="Claim",
+            kind=SpecKind.FIX,
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec = specs.mark_ready("FIX-108")
+        wt, _ = engine.sandbox.prepare_worktree(spec.id, branch, "main")
+        (wt / "secrets").mkdir()
+        (wt / "secrets/policy").write_text("change")
+        head = engine.sandbox.commit_all(wt, "change policy")
+        boundary = engine.sandbox.check_path_boundaries(wt, base, spec)
+        run = engine.store.create_run(
+            RunRecord(
+                id="run-claim",
+                spec_id=spec.id,
+                branch_name=branch,
+                target_branch="main",
+                stage=RunStage.FULL,
+                phase=RunPhase.CODING,
+                executor_host=runtime.config.resolved_host_id(),
+                base_sha=base,
+                head_sha=head,
+                worktree_path=str(wt),
+            )
+        )
+        token = "ghp_" + "a" * 36
+        runtime.pause_path(
+            spec,
+            run,
+            f"Ignored input: {token}",
+            boundary_check=boundary,
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert token not in _git(remote, "log", "-p", "fc/state")
+        runtime.config.handoff_mode = HandoffMode.NONE
+        with pytest.raises(ValueError, match="handoff mode"):
+            engine.request_boundary_approval(spec.id, expected_sha=head)
+        runtime.config.handoff_mode = HandoffMode.GIT_STATE
+        engine.request_boundary_approval(spec.id, expected_sha=head)
+
+        def plan_resume():
+            return engine.planner.collect_plans(
+                specs=[spec],
+                envelopes_by_id=runtime.read_handoff_envelopes(),
+                effective_role=WorkerRole.ALL,
+                effective_owner=None,
+                normalized_spec_id=spec.id,
+            )[0]
+
+        def crash(**kwargs: object) -> None:
+            if interrupt:
+                raise SystemExit()
+            raise sqlite3.OperationalError("simulated COMMIT failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.store, "claim_boundary_resume", crash)
+            with pytest.raises(SystemExit if interrupt else sqlite3.OperationalError):
+                engine.claim_spec_run(spec, plan=plan_resume())
+        env = channel.get_envelope(None, spec.id, pull_first=True)
+        assert env and env.state == (
+            HandoffState.CONVERGING if interrupt else HandoffState.NEEDS_HUMAN
+        )
+        claimed = engine.claim_spec_run(spec, plan=plan_resume())
+        assert claimed is not None
+        # An external commit and a fetch after claim must not authorize a force push.
+        _git(repo, "commit", "--allow-empty", "-m", "external")
+        external = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "push", "origin", f"HEAD:refs/heads/{branch}")
+        _git(repo, "fetch", "origin")
+        paused = engine.run_claimed_spec(spec, *claimed)
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert "drifted" in paused.status_reason
+        assert _git(remote, "rev-parse", branch) == external
+    finally:
+        engine.store.close()

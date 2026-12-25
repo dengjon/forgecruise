@@ -2731,7 +2731,17 @@ class GitWorktreeSandbox:
             # Git binary heuristic via --numstat on both sides.
             for tip in (clean_head, clean_target):
                 num_proc = self._run_git(
-                    ["diff", "--numstat", "--no-renames", "-z", merge_base_sha, tip, "--", rel_p],
+                    [
+                        "diff",
+                        "--numstat",
+                        "--no-renames",
+                        "--ignore-submodules=none",
+                        "-z",
+                        merge_base_sha,
+                        tip,
+                        "--",
+                        rel_p,
+                    ],
                     cwd=worktree_path,
                     check=False,
                 )
@@ -2915,7 +2925,9 @@ class GitWorktreeSandbox:
         # Ensure no unstaged edits to non-conflict files.
         wt_diff_paths = self._split_nul_paths(
             self._run_git(
-                ["diff", "--no-renames", "--name-only", "-z", "--"], cwd=wt, check=True
+                ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--"],
+                cwd=wt,
+                check=True,
             ).stdout
         )
         non_conflict_dirty = sorted(p for p in wt_diff_paths if p not in conflict_set)
@@ -3021,7 +3033,9 @@ class GitWorktreeSandbox:
 
         remaining_dirty = self._split_nul_paths(
             self._run_git(
-                ["diff", "--no-renames", "--name-only", "-z", "--"], cwd=wt, check=True
+                ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--"],
+                cwd=wt,
+                check=True,
             ).stdout
         )
         if remaining_dirty:
@@ -3044,6 +3058,7 @@ class GitWorktreeSandbox:
                 "-r",
                 "--raw",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--no-abbrev",
                 "-z",
                 active_merge.target_sha,
@@ -3470,7 +3485,17 @@ class GitWorktreeSandbox:
     ) -> list[_RawDiffRecord]:
         """Run ONE shared hook-disabled `--raw --no-renames --no-abbrev -z` inventory query."""
         raw_proc = self._run_git(
-            ["diff", "--no-color", "--raw", "--no-renames", "--no-abbrev", "-z", *rev_args, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                *rev_args,
+                "--",
+            ],
             cwd=worktree_path,
         )
         return _parse_raw_diff_z(raw_proc.stdout)
@@ -3630,7 +3655,16 @@ class GitWorktreeSandbox:
     ) -> DiffBudgetStats:
         """Compute insertions, deletions, binary count, and warning threshold flags."""
         numstat_proc = self._run_git(
-            ["diff", "--no-color", "--no-renames", "--numstat", "-z", base_sha, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--numstat",
+                "-z",
+                base_sha,
+                "--",
+            ],
             cwd=worktree_path,
         )
         insertions = 0
@@ -4128,6 +4162,19 @@ class GitWorktreeSandbox:
             diff_stats=diff_stats,
             nonwaivable_reasons=sorted(nonwaivable, key=lambda r: r.value),
         )
+        # Literal grants support regular file blobs only, including on the deletion side.
+        if base_check.waivable:
+            offending = set(base_check.unauthorized_protected) | set(base_check.outside_allowed)
+            if any(
+                rec.display_path in offending and "120000" in (rec.old_mode, rec.new_mode)
+                for rec in (*working_records, *cached_records, *head_records)
+            ) or any(
+                _display_path(_normalize_repo_rel_path(path) or path) in offending
+                and (worktree_path / path).is_symlink()
+                for path in raw_untracked
+            ):
+                nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+                extra_reasons.append("Literal boundary approval does not support symlinks")
         if not extra_protected and not extra_outside and not extra_reasons:
             return base_check
 
@@ -4181,6 +4228,7 @@ class GitWorktreeSandbox:
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--submodule=short",
@@ -4202,6 +4250,7 @@ class GitWorktreeSandbox:
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--submodule=short",
@@ -4242,6 +4291,7 @@ class GitWorktreeSandbox:
                 "--no-color",
                 "--name-status",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "-z",
                 f"{cleaned_base}..{cleaned_head}",
                 "--",
@@ -4312,6 +4362,7 @@ class GitWorktreeSandbox:
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--submodule=short",
@@ -4672,7 +4723,16 @@ class GitWorktreeSandbox:
             raw_entries[rec.display_path] = (rec.status_code, rec.old_mode, rec.new_mode)
 
         numstat_proc = self._run_git(
-            ["diff", "--no-color", "--numstat", "--no-renames", "-z", *rev_args, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--numstat",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+                *rev_args,
+                "--",
+            ],
             cwd=worktree_path,
         )
         numstat_records = [rec for rec in numstat_proc.stdout.split("\x00") if rec]

@@ -1060,6 +1060,17 @@ def _format_manifest_summary(
     return lines
 
 
+def _toolless_diff(request: ReviewRequest, *, delta_only: bool) -> str:
+    if delta_only:
+        return request.delta_diff_text
+    if request.review_mode == ReviewMode.FULL and request.delta_diff_text:
+        return (
+            f"{request.diff_text}\n# Incremental Delta Diff "
+            f"({request.prev_head_sha}..{request.head_sha})\n{request.delta_diff_text}"
+        )
+    return request.diff_text
+
+
 def build_review_prompt(
     request: ReviewRequest,
     *,
@@ -1411,7 +1422,7 @@ def build_review_prompt(
 
     # Tool-less fallback: never paste inline diffs for tool-capable runners.
     if not allow_shell_inspection:
-        raw_diff = request.delta_diff_text if use_delta_scope else request.diff_text
+        raw_diff = _toolless_diff(request, delta_only=use_delta_scope)
         raw_diff_bytes = len(raw_diff.encode("utf-8"))
         if raw_diff and (patch_file_path is None or raw_diff_bytes <= _TOOLLESS_INLINE_DIFF_BYTES):
             diff_heading = (
@@ -1804,7 +1815,7 @@ def write_toolless_review_patch(request: ReviewRequest) -> tuple[Path | None, st
         ReviewMode.LEDGER_AUDIT,
         ReviewMode.DELTA_ATTACK,
     }
-    raw_diff = request.delta_diff_text if use_delta else request.diff_text
+    raw_diff = _toolless_diff(request, delta_only=use_delta)
     untracked = (
         list(request.untracked_files) if (request.include_working_tree and not use_delta) else []
     )

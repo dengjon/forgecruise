@@ -28,6 +28,7 @@ from forgecruise.models import (
     SpecStatus,
     compute_spec_sha,
 )
+from forgecruise.projections import redact_handoff_envelope
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
 from forgecruise.workspace import build_sanitized_env
 
@@ -1329,6 +1330,7 @@ class GitStateChannel:
         expected_executor_host: str | None = None,
     ) -> HandoffEnvelope:
         """Publish an updated envelope to `fc/state` with strict ownership & CAS checks."""
+        envelope = redact_handoff_envelope(envelope)
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
         commit_msg = (
             f"fc(state): {envelope.spec_id} -> {envelope.stage.value}/{envelope.state.value} "

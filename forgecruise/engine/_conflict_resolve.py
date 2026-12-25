@@ -31,6 +31,7 @@ from forgecruise.engine._review_ops import (
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
     CodingRequest,
     CodingResult,
     FinalAuditStatus,
@@ -413,6 +414,19 @@ def resolve_merge_conflict(
         lease_lost: bool = False,
         error_excerpt: str = "",
     ) -> ConflictResolutionOutcome:
+        # The failed merge is never the retained HEAD, even after a clean abort.
+        if path_violation and boundary_check is not None:
+            boundary_check = PathBoundaryCheck.model_validate(
+                {
+                    **boundary_check.model_dump(),
+                    "nonwaivable_reasons": sorted(
+                        {
+                            *boundary_check.nonwaivable_reasons,
+                            BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+                        }
+                    ),
+                }
+            )
         safe_reason = redact_text(reason)
         paused = _pause_or_return_reclaimed(
             runtime,

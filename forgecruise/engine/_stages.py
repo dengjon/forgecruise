@@ -14,6 +14,7 @@ from forgecruise.engine._convergence_ops import build_post_convergence_pr_contex
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
 from forgecruise.engine._helpers import _excerpt, _normalize_worker_role
 from forgecruise.engine._lifecycle import open_pr_and_build_handoff, prepare_coding_execution
+from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop, ConvergenceOutcome
 from forgecruise.engine.merge_queue import MergeQueue
@@ -21,6 +22,7 @@ from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlan
 from forgecruise.models import (
     HandoffStage,
     Lesson,
+    PullRequestState,
     RunPhase,
     RunRecord,
     RunStage,
@@ -173,6 +175,7 @@ def _finalize_dispatch_handoff(
             review_profile=runtime.resolve_review_profile(stage="dispatch", spec=spec),
             verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
             publish_state=False,
+            force_push=run.boundary_approval is None,
             pr_report_ctx=dispatch_pr_ctx,
         )
     except Exception as exc:
@@ -529,16 +532,57 @@ def run_boundary_resumed_spec(
         if run.autofix_round > 0
         else []
     )
-    existing_pr = (
-        runtime.safe_get_pull_request(
-            branch_name=run.branch_name,
-            pr_number=run.pr_number,
-            spec_id=spec.id,
-            run_id=run.id,
-        )
-        if run.pr_number is not None
-        else None
+    # A fetched tracking ref is not evidence that the owner approved that revision.
+    # Check live PR metadata and the actual remote separately, then push fast-forward only.
+    events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
+    baseline = next(
+        (
+            ev.payload
+            for ev in reversed(events)
+            if ev.payload.get("pause_revision") == run.pause_revision
+            and "publication_remote_sha" in ev.payload
+        ),
+        {},
     )
+    existing_pr = runtime.safe_get_pull_request(
+        branch_name=run.branch_name, pr_number=run.pr_number, spec_id=spec.id, run_id=run.id
+    )
+    remote_sha = None
+    if runtime.has_target_origin():
+        remote = runtime.run_target_git(
+            ["ls-remote", "--refs", "origin", f"refs/heads/{run.branch_name}"]
+        )
+        remote_sha = remote.stdout.split()[0] if remote.stdout.strip() else None
+        if remote.returncode:
+            remote_sha = "unavailable"
+    if (
+        not baseline
+        or baseline.get("publication_remote_sha") != remote_sha
+        or baseline.get("publication_pr_number") != (existing_pr.number if existing_pr else None)
+        or (
+            existing_pr is not None
+            and (
+                existing_pr.state != PullRequestState.OPEN
+                or validate_pr_branch_identity(spec, run.branch_name, existing_pr)
+                or not existing_pr.head_sha
+                or existing_pr.head_sha != baseline.get("publication_pr_sha")
+                or (run.pr_number is not None and existing_pr.number != run.pr_number)
+            )
+        )
+        or any(
+            runtime.run_target_git(["merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt).returncode
+            for sha in (remote_sha, existing_pr.head_sha if existing_pr else None)
+            if sha
+        )
+    ):
+        return runtime.pause_cb(
+            spec,
+            run,
+            "PR or remote branch drifted since the boundary pause. Retry before publishing.",
+            handoff_stage=HandoffStage.DISPATCH
+            if run.stage == RunStage.DISPATCH
+            else HandoffStage.CONVERGE,
+        )
 
     if run.stage == RunStage.DISPATCH:
         d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
@@ -597,7 +641,7 @@ def run_boundary_resumed_spec(
         coding_runner=coding_runner,
         review_runner=review_runner,
         sync_pr=True,
-        force_push=not post_conflict,
+        force_push=False,
         sync_pr_after_local_checks=post_conflict,
         check_remote_ci=True,
         commit_round0=False,
@@ -638,6 +682,7 @@ def run_boundary_resumed_spec(
         round_num=out.round_num,
         verify_cmd=c_cmd,
         active_lessons=lessons,
+        no_force_push=True,
         immutability_guard=guard,
         stop_event=stop_event,
     )
