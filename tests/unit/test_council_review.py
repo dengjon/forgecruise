@@ -3476,12 +3476,12 @@ def test_unified_protected_branch_three_round_delta_lifecycle(tmp_path: Path) ->
 def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
     tmp_path: Path,
 ) -> None:
-    """Council propagates diff budget, prioritizes Tier-1, gates coverage, and guards heads."""
+    """Blocking Council inspects >512 KiB diffs via pinned refs and fails closed on INCOMPLETE."""
     repo = _init_repo(tmp_path)
 
-    # Sub-case A: Tier-1 fits after prioritization while eligible Tier-2 is clipped;
-    # Round 0 -> AutoFix -> Round 1 both report review.coverage_truncated with mode == FULL.
-    class _Tier1AndTier2Runner(_RecordingReviewRunner):
+    # Sub-case A: > 512 KiB multi-file diff succeeds in Blocking Council without stdin truncation
+    # or false INCOMPLETE pause; Round 0 blocker -> AutoFix -> Round 1 clean AWAITING_PR_APPROVAL.
+    class _LargeMultiFileRunner(_RecordingReviewRunner):
         def run_coding(
             self,
             request: CodingRequest,
@@ -3494,10 +3494,16 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
             (request.worktree_path / "app" / "small.py").write_text(
                 f"SMALL_VAL = {request.round_num}\n", encoding="utf-8"
             )
+            big_py = "\n".join(
+                f"ROW_{request.round_num}_{i:05d} = '{'a' * 80}'" for i in range(4000)
+            )
+            (request.worktree_path / "app" / "large_module.py").write_text(
+                big_py + "\n", encoding="utf-8"
+            )
             doc_dir = request.worktree_path / "docs"
             doc_dir.mkdir(parents=True, exist_ok=True)
             big_doc = "\n".join(
-                f"Section {request.round_num}.{i:04d}: {'x' * 75}" for i in range(300)
+                f"Section {request.round_num}.{i:05d}: {'x' * 80}" for i in range(2500)
             )
             (doc_dir / "big_guide.md").write_text(big_doc + "\n", encoding="utf-8")
             return CodingResult(summary=f"coded r{request.round_num}", duration_ms=10)
@@ -3520,7 +3526,7 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
             ]
         return []
 
-    rec_a = _Tier1AndTier2Runner(findings_fn=_r0_blocker_only)
+    rec_a = _LargeMultiFileRunner(findings_fn=_r0_blocker_only)
     cfg_a = ProjectConfig(
         host=HostKind.LOCAL,
         default_verify_cmd="true",
@@ -3528,8 +3534,6 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
         review_policy=ReviewPolicyConfig(
             scope_policy=ReviewScopePolicy.FROZEN_DELTA,
             skeptic_verifier_mode="off",
-            max_inline_diff_bytes=16 * 1024,
-            fail_closed_on_tier1_truncation=True,
             final_audit_on_truncation=True,
             council=CouncilPolicyConfig(mode="blocking", seats=2),
         ),
@@ -3547,24 +3551,21 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
     run_a = eng_a.execute_spec(spec_a)
     assert run_a.phase == RunPhase.NEEDS_HUMAN
     assert run_a.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Every Council seat received configured max_inline_diff_bytes AND Tier-1 diff came first
+    # Every Council seat received pinned-ref metadata and manifest for the >512 KiB multi-file diff
     assert len(rec_a.review_calls) == 4
-    assert all(req.max_inline_diff_bytes == 16 * 1024 for req in rec_a.review_calls)
+    assert all(len(req.diff_text.encode("utf-8")) > 512 * 1024 for req in rec_a.review_calls)
     for req in rec_a.review_calls:
-        idx_t1 = req.diff_text.find("app/small.py")
-        idx_t3 = req.diff_text.find("docs/big_guide.md")
-        assert 0 <= idx_t1 < idx_t3
+        manifest_paths = {e.path for e in req.diff_manifest}
+        assert {"app/small.py", "app/large_module.py", "docs/big_guide.md"} <= manifest_paths
+        assert req.include_working_tree is False
+    # Zero false coverage_truncated events on pinned-ref >512 KiB diffs
     cov_evs_a = [
         ev for ev in _run_events(st_a, run_a.id) if ev.event_type == "review.coverage_truncated"
     ]
-    assert [ev.payload["round"] for ev in cov_evs_a] == [0, 1]
-    assert all(ev.payload["mode"] == ReviewMode.FULL.value for ev in cov_evs_a)
-    assert all(ev.payload["tier1_truncated_bytes"] == 0 for ev in cov_evs_a)
-    assert all(ev.payload["truncated_bytes"] > 0 for ev in cov_evs_a)
-    assert all(ev.payload["fail_closed"] is False for ev in cov_evs_a)
+    assert cov_evs_a == []
 
-    # Sub-case B & C: Oversized Tier-1 diff under fail_closed_on_tier1_truncation=True vs False
-    class _BigTier1Runner(_RecordingReviewRunner):
+    # Sub-case B: Runner-declared INCOMPLETE seat in Blocking Council fails closed at Gate #3
+    class _IncompleteSeatRunner(_RecordingReviewRunner):
         def run_coding(
             self,
             request: CodingRequest,
@@ -3580,73 +3581,76 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
             )
             return CodingResult(summary="coded big tier1", duration_ms=10)
 
-    for fail_closed, spec_id in ((True, "FEAT-511"), (False, "FEAT-512")):
-        posted: list[str] = []
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> ReviewResult:
+            _ = stop_event
+            self.review_calls.append(request)
+            if "security" in request.run_id:
+                return ReviewResult(
+                    summary="Incomplete seat inspection",
+                    findings=[],
+                    completion_status=ReviewCompletionStatus.INCOMPLETE,
+                    incomplete_reason="Seat could not inspect app/big_tier1.py",
+                    duration_ms=10,
+                )
+            return ReviewResult(summary="Clean seat", findings=[], duration_ms=10)
 
-        class _CovHost(LocalGitAdapter):
-            def __init__(self, *args: Any, sink: list[str], **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                self._sink = sink
+    posted: list[str] = []
 
-            def post_comment(self, *, pr_number: int, body: str) -> None:
-                self._sink.append(body)
-                super().post_comment(pr_number=pr_number, body=body)
+    class _CovHost(LocalGitAdapter):
+        def __init__(self, *args: Any, sink: list[str], **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._sink = sink
 
-        rec_t1 = _BigTier1Runner()
-        cfg_t1 = ProjectConfig(
-            host=HostKind.LOCAL,
-            default_verify_cmd="true",
-            protected_branches=["main"],
-            review_policy=ReviewPolicyConfig(
-                skeptic_verifier_mode="off",
-                max_inline_diff_bytes=16 * 1024,
-                fail_closed_on_tier1_truncation=fail_closed,
-                final_audit_on_truncation=True,
-                council=CouncilPolicyConfig(mode="blocking", seats=2),
-            ),
-        )
-        st_t1 = RuntimeStore(repo / ".forgecruise" / "state" / f"cov_{spec_id}.db")
-        host_t1 = _CovHost(repo, st_t1, sink=posted)
-        ss_t1 = FilesystemSpecStore(repo / "specs", repo_root=repo)
-        sb_t1 = GitWorktreeSandbox(
-            repo,
-            protected_paths=cfg_t1.protected_paths,
-            worktrees_root=repo / ".forgecruise" / "state" / f"wt_{spec_id}",
-            state_dir=repo / ".forgecruise" / "state",
-        )
-        eng_t1 = WorkflowEngine(
-            repo_root=repo,
-            config=cfg_t1,
-            spec_store=ss_t1,
-            store=st_t1,
-            sandbox=sb_t1,
-            runner=rec_t1,
-            review_runner=rec_t1,
-            host=host_t1,
-        )
-        spec_t1 = _ready_spec(ss_t1, spec_id=spec_id, slug=spec_id.lower(), target_branch="main")
-        run_t1 = eng_t1.execute_spec(spec_t1)
-        evs_t1 = _run_events(st_t1, run_t1.id)
-        council_ev = next(ev for ev in evs_t1 if ev.event_type == "review.council_completed")
-        cov_ev = next(ev for ev in evs_t1 if ev.event_type == "review.coverage_truncated")
-        assert cov_ev.payload["mode"] == ReviewMode.FULL.value
-        assert cov_ev.payload["tier1_truncated_bytes"] > 0
-        # Zero FINAL_BLOCKER_AUDIT calls in either mode!
-        assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in rec_t1.review_calls)
-        assert len(posted) == 1
-        assert "> **Coverage Warning:**" in posted[0]
-        if fail_closed:
-            assert run_t1.phase == RunPhase.NEEDS_HUMAN
-            assert run_t1.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
-            assert council_ev.payload["verdict"] == CouncilVerdict.INCOMPLETE.value
-            assert council_ev.payload["error_summary"] != ""
-            assert "Fail-closed Tier-1 coverage gate tripped" in council_ev.payload["error_summary"]
-            assert "> **Incomplete:**" in posted[0]
-        else:
-            assert run_t1.phase == RunPhase.NEEDS_HUMAN
-            assert run_t1.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-            assert council_ev.payload["verdict"] == CouncilVerdict.READY_TO_MERGE.value
-            assert "> **Incomplete:**" not in posted[0]
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            self._sink.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    rec_inc = _IncompleteSeatRunner()
+    cfg_inc = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            final_audit_on_truncation=True,
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    st_inc = RuntimeStore(repo / ".forgecruise" / "state" / "cov_FEAT-511.db")
+    host_inc = _CovHost(repo, st_inc, sink=posted)
+    ss_inc = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    sb_inc = GitWorktreeSandbox(
+        repo,
+        protected_paths=cfg_inc.protected_paths,
+        worktrees_root=repo / ".forgecruise" / "state" / "wt_FEAT-511",
+        state_dir=repo / ".forgecruise" / "state",
+    )
+    eng_inc = WorkflowEngine(
+        repo_root=repo,
+        config=cfg_inc,
+        spec_store=ss_inc,
+        store=st_inc,
+        sandbox=sb_inc,
+        runner=rec_inc,
+        review_runner=rec_inc,
+        host=host_inc,
+    )
+    spec_inc = _ready_spec(ss_inc, spec_id="FEAT-511", slug="feat-511", target_branch="main")
+    run_inc = eng_inc.execute_spec(spec_inc)
+    evs_inc = _run_events(st_inc, run_inc.id)
+    council_ev = next(ev for ev in evs_inc if ev.event_type == "review.council_completed")
+    assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in rec_inc.review_calls)
+    assert run_inc.phase == RunPhase.NEEDS_HUMAN
+    assert run_inc.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert council_ev.payload["verdict"] == CouncilVerdict.INCOMPLETE.value
+    assert council_ev.payload["error_summary"] != ""
+    assert len(posted) == 1
+    assert "> **Incomplete:**" in posted[0]
 
     # Sub-case D: Lagging PR head suppresses Council comment even outside sync_pr_after_local_checks
     lag_comments: list[str] = []
@@ -4639,6 +4643,25 @@ def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
             )
             return CodingResult(summary=f"coded r{request.round_num}", duration_ms=10)
 
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> ReviewResult:
+            res = super().run_review(request, stop_event=stop_event)
+            if request.stage == "dispatch" and request.review_mode == ReviewMode.FULL:
+                return res.model_copy(
+                    update={
+                        "tier1_coverage_ratio": 0.5,
+                        "diff_coverage_ratio": 0.5,
+                        "tier1_truncated_bytes": 4096,
+                        "truncated_bytes": 4096,
+                        "truncated_files": ["app/twopass.py"],
+                    }
+                )
+            return res
+
     rec = _BigTwoPassRunner()
     cfg = ProjectConfig(
         host=HostKind.LOCAL,
@@ -4648,9 +4671,6 @@ def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="off",
-            shard_large_diffs=False,
-            max_inline_diff_bytes=16 * 1024,
-            fail_closed_on_tier1_truncation=False,
             final_audit_on_truncation=True,
             council=CouncilPolicyConfig(mode="blocking", seats=2),
         ),

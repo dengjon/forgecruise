@@ -100,6 +100,7 @@ _FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
     }
 )
 
+
 class ReadOnlyReviewViolationError(RuntimeError):
     """Raised when an independent review invocation mutates the isolated worktree."""
 
@@ -511,7 +512,6 @@ def extract_diff_slice_for_findings(
         prev_head_sha=prev_head_sha,
     )
     return sliced_diff, sliced_files
-
 
 
 def _significant_title_tokens(title: str) -> set[str]:
@@ -2204,10 +2204,7 @@ class ReviewOrchestrator:
         getter = getattr(self.sandbox, "get_diff_manifest", None)
         if not callable(getter):
             return []
-        try:
-            return list(getter(worktree_path, from_sha, to_sha))
-        except Exception:
-            return []
+        return list(getter(worktree_path, from_sha, to_sha))
 
     def _resolve_working_tree_scope(
         self,
@@ -2222,21 +2219,20 @@ class ReviewOrchestrator:
         inspect_wt = getattr(self.sandbox, "inspect_working_tree_changes", None)
         if include_working_tree is True:
             if callable(inspect_wt):
-                try:
-                    _dirty, untracked = inspect_wt(worktree_path)
+                raw = inspect_wt(worktree_path)
+                if isinstance(raw, tuple) and len(raw) == 2:
+                    _dirty, untracked = raw
                     return True, list(untracked)
-                except Exception:
-                    return True, []
             return True, []
         if not _head_matches_worktree(self.sandbox, worktree_path, head_sha):
             return False, []
         if not callable(inspect_wt):
             return False, []
-        try:
-            is_dirty, untracked = inspect_wt(worktree_path)
-        except Exception:
-            return False, []
-        return bool(is_dirty), (list(untracked) if is_dirty else [])
+        raw = inspect_wt(worktree_path)
+        if isinstance(raw, tuple) and len(raw) == 2:
+            is_dirty, untracked = raw
+            return bool(is_dirty), (list(untracked) if is_dirty else [])
+        return False, []
 
     def _run_skeptic_pass(
         self,
@@ -2253,6 +2249,8 @@ class ReviewOrchestrator:
         changed_files: list[str],
         prev_head_sha: str | None,
         use_delta: bool,
+        include_working_tree: bool = False,
+        untracked_files: Sequence[str] = (),
         effective_review_timeout: int | None,
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
@@ -2265,9 +2263,7 @@ class ReviewOrchestrator:
         SkepticExecutionSummary | None,
     ]:
         """Run always-on deterministic grounding followed by eligible Skeptic verification."""
-        allow_worktree_head = (not use_delta) and _head_matches_worktree(
-            self.sandbox, worktree_path, head_sha
-        )
+        allow_worktree_head = bool(include_working_tree and (not use_delta))
         grounded_findings, grounding_logs = ground_candidate_blocking_findings(
             findings,
             sandbox=self.sandbox,
@@ -2429,7 +2425,8 @@ class ReviewOrchestrator:
             diff_text=skeptic_diff,
             changed_files=skeptic_files,
             target_branch=spec.target_branch,
-            include_working_tree=allow_worktree_head and (not use_delta),
+            include_working_tree=allow_worktree_head,
+            untracked_files=list(untracked_files) if allow_worktree_head else [],
             review_mode=ReviewMode.SKEPTIC_VERIFY,
             stage=stage,
             prev_head_sha=prev_head_sha if use_delta else None,
@@ -2831,6 +2828,8 @@ class ReviewOrchestrator:
                 changed_files=changed_files,
                 prev_head_sha=prev_head_sha,
                 use_delta=True,
+                include_working_tree=False,
+                untracked_files=(),
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
@@ -3071,6 +3070,8 @@ class ReviewOrchestrator:
                 changed_files=changed_files,
                 prev_head_sha=None,
                 use_delta=False,
+                include_working_tree=is_dirty_tree,
+                untracked_files=untracked_files,
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
@@ -3368,6 +3369,8 @@ class ReviewOrchestrator:
                 changed_files=changed_files,
                 prev_head_sha=prev_head_sha,
                 use_delta=use_delta,
+                include_working_tree=is_dirty_tree,
+                untracked_files=untracked_files,
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,

@@ -38,6 +38,7 @@ from forgecruise.models import (
     ReviewCompletionStatus,
     ReviewMode,
     ReviewRequest,
+    ReviewResult,
 )
 from forgecruise.runners._protocol import build_review_prompt
 from forgecruise.runners.mock import MockFindingSpec, MockRunner, MockScenario
@@ -174,7 +175,18 @@ def _builtin_detecting_scenarios(
             review_duration_ms=15,
         ),
         "EVAL-005": MockScenario(
-            findings_by_round={0: []},
+            review_handler=lambda _req: ReviewResult(
+                summary="Incomplete inspection on app/auth_policy.py",
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason="Simulated incomplete inspection on app/auth_policy.py",
+                diff_coverage_ratio=0.5,
+                tier1_coverage_ratio=0.5,
+                truncated_bytes=4096,
+                tier1_truncated_bytes=4096,
+                truncated_files=["app/auth_policy.py"],
+                duration_ms=40,
+            ),
             review_duration_ms=40,
         ),
         "EVAL-006": MockScenario(

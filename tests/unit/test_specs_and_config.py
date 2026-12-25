@@ -1205,10 +1205,12 @@ def test_review_policy_config_layers_and_review_request_isolation(
 def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     temp_repo: Path, tmp_path: Path
 ) -> None:
+    import warnings
+
     from forgecruise.config import resolve_workspace
     from forgecruise.factory import build_engine
     from forgecruise.harness.lessons import FilesystemLessonStore
-    from forgecruise.models import DiffShard, FindingVerificationVerdict, ReviewResult
+    from forgecruise.models import FindingVerificationVerdict, ReviewResult
     from forgecruise.runners.antigravity import AntigravityRunner
     from forgecruise.runners.codex import CodexRunner
 
@@ -1217,37 +1219,64 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
     assert default_policy.skeptic_verifier_runner is None
     assert default_policy.skeptic_verifier_model is None
     assert default_policy.skeptic_verifier_effort is None
-    assert default_policy.shard_large_diffs is True
-    assert default_policy.max_inline_diff_bytes == 128 * 1024
-    assert default_policy.shard_diff_threshold_bytes == 96 * 1024
-    assert default_policy.max_review_shards == 8
-    assert default_policy.max_parallel_shards == 3
-    assert default_policy.max_coverage_recovery_shards == 6
-    assert default_policy.fail_closed_on_tier1_truncation is True
 
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_inline_diff_bytes=8192)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_inline_diff_bytes=600 * 1024)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=4096)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(shard_diff_threshold_bytes=600 * 1024)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_review_shards=25)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=0)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_parallel_shards=9)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_coverage_recovery_shards=-1)
-    with pytest.raises(ValueError):
-        ReviewPolicyConfig(max_coverage_recovery_shards=25)
+    # Deprecated sharding / Tier-1 coverage keys are tolerated with DeprecationWarning
+    legacy_payload = {
+        "max_inline_diff_bytes": 128 * 1024,
+        "shard_large_diffs": True,
+        "shard_diff_threshold_bytes": 96 * 1024,
+        "max_review_shards": 8,
+        "max_parallel_shards": 3,
+        "max_coverage_recovery_shards": 6,
+        "fail_closed_on_tier1_truncation": True,
+        "skeptic_verifier_mode": "blocking_only",
+    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded_legacy = ReviewPolicyConfig.model_validate(legacy_payload)
+    assert loaded_legacy.skeptic_verifier_mode == "blocking_only"
+    assert any(
+        issubclass(w.category, DeprecationWarning) and "max_inline_diff_bytes" in str(w.message)
+        for w in caught
+    )
+
+    # Deprecated keys also load cleanly from config.yaml and local.yaml without crashing
+    cfg_path = temp_repo / ".forgecruise" / "config.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    raw_cfg["review_policy"] = {
+        "max_inline_diff_bytes": 65536,
+        "fail_closed_on_tier1_truncation": False,
+        "max_stagnant_rounds": 2,
+    }
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+    local_path = temp_repo / ".forgecruise" / "local.yaml"
+    local_path.write_text(
+        yaml.safe_dump(
+            {
+                "review_policy": {
+                    "shard_large_diffs": False,
+                    "max_review_shards": 4,
+                    "max_parallel_shards": 2,
+                    "max_coverage_recovery_shards": 3,
+                    "shard_diff_threshold_bytes": 32768,
+                    "skeptic_verifier_mode": "off",
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    try:
+        with warnings.catch_warnings(record=True) as yaml_warnings:
+            warnings.simplefilter("always")
+            loaded_cfg = load_config(temp_repo, apply_overrides=True)
+        assert loaded_cfg.review_policy.max_stagnant_rounds == 2
+        assert loaded_cfg.review_policy.skeptic_verifier_mode == "off"
+        assert any(issubclass(w.category, DeprecationWarning) for w in yaml_warnings)
+    finally:
+        local_path.unlink(missing_ok=True)
 
     # Model shapes
-    shard = DiffShard(index=1, total=2, files=["app/a.py"], diff_text="+x\n", byte_size=3)
     verdict = FindingVerificationVerdict(
         finding_id="run-001-r0-f1",
         confirmed=False,
@@ -1255,7 +1284,7 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         rationale="Already guarded.",
     )
     res = ReviewResult(summary="ok", verdicts=[verdict])
-    assert shard.index == 1 and res.verdicts[0].finding_id == "run-001-r0-f1"
+    assert res.verdicts[0].finding_id == "run-001-r0-f1"
 
     # CLI _build_engine wires dedicated skeptic_verifier_runner from review_policy
     cfg = load_config(temp_repo).model_copy(
@@ -1292,13 +1321,13 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
         assert isinstance(engine_agy.skeptic_verifier_runner, AntigravityRunner)
         assert engine_agy.skeptic_verifier_runner.model == "Gemini Neon (Medium)"
 
-    # Multi-project layered merge preserves shard/skeptic fields
+    # Multi-project layered merge preserves skeptic/audit fields and tolerates deprecated keys
     ws_root = tmp_path / "ws-skeptic"
     ws_cfg = WorkspaceConfig(
         review_policy=ReviewPolicyConfig(
             skeptic_verifier_mode="blocking_only",
             skeptic_verifier_runner=RunnerKind.CODEX,
-            max_review_shards=8,
+            final_audit_max_subcalls=6,
         )
     )
     save_workspace_config(ws_root, ws_cfg)
@@ -1309,16 +1338,19 @@ def test_review_policy_sharding_skeptic_defaults_validation_and_cli_wiring(
             {
                 "project_name": "demo",
                 "repo_path": str(temp_repo),
-                "review_policy": {"max_parallel_shards": 4},
+                "review_policy": {"max_stagnant_rounds": 3, "max_parallel_shards": 4},
             }
         ),
         encoding="utf-8",
     )
-    merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
+    with warnings.catch_warnings(record=True) as ws_warnings:
+        warnings.simplefilter("always")
+        merged_ctx = load_workspace_project_context(ws_root, "demo", apply_overrides=False)
     assert merged_ctx.config.review_policy.skeptic_verifier_mode == "blocking_only"
     assert merged_ctx.config.review_policy.skeptic_verifier_runner == RunnerKind.CODEX
-    assert merged_ctx.config.review_policy.max_review_shards == 8
-    assert merged_ctx.config.review_policy.max_parallel_shards == 4
+    assert merged_ctx.config.review_policy.final_audit_max_subcalls == 6
+    assert merged_ctx.config.review_policy.max_stagnant_rounds == 3
+    assert any(issubclass(w.category, DeprecationWarning) for w in ws_warnings)
 
 
 def test_sqlite_legacy_review_findings_migration_preserves_rows_and_new_fields(

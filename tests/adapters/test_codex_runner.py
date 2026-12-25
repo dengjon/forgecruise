@@ -46,6 +46,7 @@ from forgecruise.runners._protocol import (
     parse_review_json,
     parse_skeptic_verdicts_json,
     truncate_utf8_bytes,
+    truncate_utf8_head_tail,
 )
 from forgecruise.runners.antigravity import AntigravityRunner
 from forgecruise.runners.codex import CodexRunner, _extract_codex_text
@@ -405,7 +406,10 @@ def test_build_review_prompt_clean_diff_cap_and_skeptic_full_slice(tmp_path: Pat
     assert f"- Base SHA: `{base_sha}`" in small_prompt
     assert f"- Head SHA: `{head_sha}`" in small_prompt
     assert small_diff not in small_prompt
-    assert f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames {base_sha} {head_sha} -- <path>" in small_prompt
+    assert (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{base_sha} {head_sha} -- <path>"
+    ) in small_prompt
     assert "Diff truncated" not in small_prompt
 
     # Oversized >200 KiB diff uses pinned-ref repo inspection (compact stdin, zero truncation)
@@ -1671,3 +1675,234 @@ def test_codex_binary_disappearance_and_missing_readonly_capability(tmp_path: Pa
     with pytest.raises(RunnerUnavailableError) as err_ro:
         CodexRunner(codex_bin=str(no_ro_cli)).run_review(review_req)
     assert err_ro.value.reason_code == "runner_unavailable"
+
+
+def test_truncate_utf8_head_tail_preserves_tail_traceback_and_multibyte_boundaries() -> None:
+    text, truncated, omitted = truncate_utf8_head_tail("header\nfooter", 128)
+    assert text == "header\nfooter"
+    assert truncated is False
+    assert omitted == 0
+
+    head_marker = "START_OF_TEST_RUN_HEADER"
+    tail_traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "forgecruise/review.py", line 42, in run\n'
+        "    assert ok\n"
+        "AssertionError: critical failure at tail\n"
+        "FAILED tests/unit/test_review.py::test_tail_failure - AssertionError"
+    )
+    filler = "".join(
+        f"PASSED tests/unit/test_ok_{i:04d}.py::test_pass  # 中文🚀\n" for i in range(1500)
+    )
+    huge_log = f"{head_marker}\n{filler}{tail_traceback}\n"
+    assert len(huge_log.encode("utf-8")) > 64 * 1024
+
+    out, was_cut, omitted_bytes = truncate_utf8_head_tail(huge_log, 32 * 1024)
+    assert was_cut is True
+    assert omitted_bytes > 0
+    encoded_out = out.encode("utf-8")
+    assert len(encoded_out) <= 32 * 1024
+    assert encoded_out.decode("utf-8") == out
+    assert head_marker in out
+    assert "AssertionError: critical failure at tail" in out
+    assert "FAILED tests/unit/test_review.py::test_tail_failure" in out
+    assert "[omitted " in out
+
+    # Tiny byte budgets still return valid UTF-8 tail without splitting multibyte chars
+    multibyte = "头" * 10 + "🚀" * 20
+    for limit in (1, 2, 3, 4, 8, 15, 24):
+        small_out, small_cut, small_omitted = truncate_utf8_head_tail(multibyte, limit)
+        assert small_cut is True
+        raw_small = small_out.encode("utf-8")
+        assert len(raw_small) <= limit
+        assert raw_small.decode("utf-8") == small_out
+        assert len(raw_small) + small_omitted == len(multibyte.encode("utf-8"))
+
+
+def test_build_coding_prompt_autofix_over_64kib_preserves_tail_traceback_and_verify_log_path(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+    log_path = tmp_path / "fc-verify-run-001-r1.log"
+    log_path.write_text("full sanitized verify log\n", encoding="utf-8")
+
+    filler = "".join(
+        f"tests/unit/test_noise_{i:04d}.py::test_ok PASSED {'x' * 40}\n" for i in range(1400)
+    )
+    tail_error = (
+        "E       AssertionError: expected status 200, got 500\n"
+        "FAILED tests/unit/test_api.py::test_tail_regression\n"
+        "1 failed, 1400 passed in 12.34s"
+    )
+    huge_verify_output = f"=== test session starts ===\n{filler}{tail_error}\n"
+    assert len(huge_verify_output.encode("utf-8")) > 64 * 1024
+
+    prompt = build_coding_prompt(
+        CodingRequest(
+            run_id="run-af-tail",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            round_num=1,
+            is_autofix=True,
+            verify_failure_output=huge_verify_output,
+            verify_cmd="pytest -q",
+            verify_log_path=log_path,
+        ),
+        [],
+    )
+    assert f"- Base SHA: `{base_sha}`" in prompt
+    assert f"- Head SHA: `{head_sha}`" in prompt
+    assert "- Verify Command: `pytest -q`" in prompt
+    assert f"- Full Sanitized Verify Failure Log (read-only): `{log_path}`" in prompt
+    assert "=== test session starts ===" in prompt
+    assert "AssertionError: expected status 200, got 500" in prompt
+    assert "FAILED tests/unit/test_api.py::test_tail_regression" in prompt
+    assert "Verification output head+tail truncated:" in prompt
+    assert f"Inspect full sanitized log at `{log_path}`" in prompt
+
+
+def test_skeptic_verify_prompt_emits_prev_head_sha_and_delta_commands(tmp_path: Path) -> None:
+    spec = _sample_spec()
+    base_sha = "1" * 40
+    prev_sha = "2" * 40
+    head_sha = "3" * 40
+    candidate = ReviewFinding(
+        id="run-sk-r1-f1",
+        run_id="run-sk",
+        round_num=1,
+        severity=FindingSeverity.MAJOR,
+        category="correctness",
+        file_path="forgecruise/specs.py",
+        line=10,
+        title="Delta regression",
+        detail="Check against prev_head_sha.",
+    )
+    prompt = build_review_prompt(
+        ReviewRequest(
+            run_id="run-sk",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha=base_sha,
+            prev_head_sha=prev_sha,
+            head_sha=head_sha,
+            round_num=1,
+            review_mode=ReviewMode.SKEPTIC_VERIFY,
+            changed_files=["forgecruise/specs.py"],
+            prior_findings=[candidate],
+        ),
+        allow_shell_inspection=True,
+    )
+    assert f"- Base SHA: `{base_sha}`" in prompt
+    assert f"- Prev Head SHA: `{prev_sha}`" in prompt
+    assert f"- Head SHA: `{head_sha}`" in prompt
+    assert "Committed two-SHA candidate" in prompt
+    assert (
+        f"git -c core.hooksPath=/dev/null diff --no-ext-diff --no-textconv --no-renames "
+        f"{prev_sha} {head_sha} -- <path>"
+    ) in prompt
+    assert f"(or `{prev_sha}:<path>` for previous revision)" in prompt
+    assert '"incomplete_reason": null' in prompt
+
+
+def test_skeptic_and_ledger_audit_schemas_and_runners_handle_incomplete_reason(
+    tmp_path: Path,
+) -> None:
+    # All four exported schemas include `incomplete_reason`
+    for schema_str, is_strict in (
+        (SKEPTIC_VERIFY_JSON_SCHEMA, False),
+        (CODEX_SKEPTIC_VERIFY_JSON_SCHEMA, True),
+        (LEDGER_AUDIT_JSON_SCHEMA, False),
+        (CODEX_LEDGER_AUDIT_JSON_SCHEMA, True),
+    ):
+        parsed = json.loads(schema_str)
+        assert "incomplete_reason" in parsed["properties"]
+        if is_strict:
+            assert "incomplete_reason" in parsed["required"]
+
+    spec = _sample_spec()
+    for mode, payload in (
+        (
+            ReviewMode.SKEPTIC_VERIFY,
+            {
+                "summary": "Could not inspect candidate file",
+                "verdicts": [],
+                "incomplete_reason": "Missing blob for app/calc.py",
+            },
+        ),
+        (
+            ReviewMode.LEDGER_AUDIT,
+            {
+                "summary": "Could not inspect ledger file",
+                "resolutions": [],
+                "incomplete_reason": "Missing prev revision blob",
+            },
+        ),
+    ):
+        req = ReviewRequest(
+            run_id="run-inc-mode",
+            spec=spec,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            prev_head_sha="b" * 40,
+            head_sha="c" * 40,
+            round_num=1,
+            review_mode=mode,
+            changed_files=["forgecruise/specs.py"],
+        )
+
+        # CodexRunner
+        def _codex_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            line = json.dumps({"type": "message", "text": json.dumps(_payload)})
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{line}\n", stderr="")
+
+        codex_res = CodexRunner(codex_bin="codex", runner_fn=_codex_fn).run_review(req)
+        assert codex_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert codex_res.incomplete_reason == payload["incomplete_reason"]
+
+        # AntigravityRunner (structured_output path)
+        def _agy_structured_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            env = {
+                "status": "SUCCESS",
+                "response": json.dumps(_payload),
+                "structured_output": _payload,
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"type": "result", **env}) + "\n", stderr=""
+            )
+
+        agy_res = AntigravityRunner(agy_bin="agy", runner_fn=_agy_structured_fn).run_review(req)
+        assert agy_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert agy_res.incomplete_reason == payload["incomplete_reason"]
+
+        # AntigravityRunner (text fallback path without structured_output)
+        def _agy_text_fn(
+            argv: list[str],
+            *,
+            _payload: dict[str, Any] = payload,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            env = {
+                "status": "SUCCESS",
+                "response": json.dumps(_payload),
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"type": "result", **env}) + "\n", stderr=""
+            )
+
+        agy_text_res = AntigravityRunner(agy_bin="agy", runner_fn=_agy_text_fn).run_review(req)
+        assert agy_text_res.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert agy_text_res.incomplete_reason == payload["incomplete_reason"]

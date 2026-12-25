@@ -48,9 +48,7 @@ def _write_sanitized_verify_log(
     if not cleaned:
         return None
     sanitized = redact_text(cleaned)
-    bounded, _was_cut, _omitted = truncate_utf8_head_tail(
-        sanitized, _MAX_VERIFY_LOG_FILE_BYTES
-    )
+    bounded, _was_cut, _omitted = truncate_utf8_head_tail(sanitized, _MAX_VERIFY_LOG_FILE_BYTES)
     safe_run = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in run_id)[:40]
     fd, tmp_name = tempfile.mkstemp(
         prefix=f"fc-verify-{safe_run}-r{round_num}-",
@@ -207,9 +205,7 @@ class CodingExecutor:
             resolve_verify_cmd(self.runtime.config, spec, stage=stage) if is_autofix else None
         )
         verify_log_path = (
-            _write_sanitized_verify_log(
-                verify_failure_output, run_id=run.id, round_num=round_num
-            )
+            _write_sanitized_verify_log(verify_failure_output, run_id=run.id, round_num=round_num)
             if is_autofix and verify_failure_output.strip()
             else None
         )

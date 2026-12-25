@@ -46,9 +46,9 @@ from forgecruise.runners._protocol import (
     invocation_error,
     is_executable_missing_or_unexecutable,
     ledger_resolutions_from_structured,
-    parse_ledger_audit_json,
+    parse_ledger_audit_result,
     parse_review_verdict,
-    parse_skeptic_verdicts_json,
+    parse_skeptic_verdict_result,
     review_json_schema_for_mode,
     verdicts_from_structured,
 )
@@ -514,15 +514,24 @@ class AntigravityRunner:
         if structured is not None and (not isinstance(structured, dict) or key not in structured):
             raise RunnerExecutionError(f"Structured output is missing required '{key}' key")
 
+        incomplete_reason: str | None = None
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
             if isinstance(structured, dict):
                 summary, verdicts = verdicts_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, verdicts = parse_skeptic_verdicts_json(text)
+                summary, verdicts, incomplete_reason = parse_skeptic_verdict_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
@@ -531,18 +540,25 @@ class AntigravityRunner:
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
             if isinstance(structured, dict):
                 summary, resolutions = ledger_resolutions_from_structured(structured)
+                incomplete_reason = extract_review_incomplete_reason(structured)
             else:
-                summary, resolutions = parse_ledger_audit_json(text)
+                summary, resolutions, incomplete_reason = parse_ledger_audit_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 ledger_resolutions=resolutions,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
             )
 
-        incomplete_reason: str | None = None
         if isinstance(structured, dict):
             summary, findings = findings_from_structured(
                 structured,

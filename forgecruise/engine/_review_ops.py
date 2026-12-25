@@ -1192,15 +1192,12 @@ def execute_advisory_council(
 
     advisory_manifest = []
     manifest_getter = getattr(runtime.sandbox, "get_diff_manifest", None)
-    if callable(manifest_getter):
-        try:
-            advisory_manifest = list(manifest_getter(worktree_path, base_sha, head_sha))
-        except Exception:
-            advisory_manifest = []
 
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
     try:
+        if callable(manifest_getter):
+            advisory_manifest = list(manifest_getter(worktree_path, base_sha, head_sha))
         council_res = execute_council_seats(
             plan=council_plan,
             run_id=f"{run.id}-advisory",

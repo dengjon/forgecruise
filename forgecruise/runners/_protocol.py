@@ -425,6 +425,7 @@ class _SkepticVerdictSchema(BaseModel):
 
     summary: str
     verdicts: list[_SkepticVerdictSchemaItem]
+    incomplete_reason: str | None = None
 
 
 class _LedgerAuditResolutionSchemaItem(BaseModel):
@@ -442,6 +443,7 @@ class _LedgerAuditSchema(BaseModel):
 
     summary: str
     resolutions: list[_LedgerAuditResolutionSchemaItem]
+    incomplete_reason: str | None = None
 
 
 _OPENAI_UNSUPPORTED_KEYWORDS: frozenset[str] = frozenset(
@@ -781,9 +783,7 @@ def build_coding_prompt(
         )
         raw_cont = request.continuation_context.strip()
         if raw_cont:
-            cont_text, was_cut, omitted = truncate_utf8_head_tail(
-                raw_cont, max_continuation_bytes
-            )
+            cont_text, was_cut, omitted = truncate_utf8_head_tail(raw_cont, max_continuation_bytes)
             lines.append(cont_text)
             if was_cut:
                 total = len(raw_cont.encode("utf-8"))
@@ -976,25 +976,17 @@ def build_review_prompt(
     prev_sha = request.prev_head_sha or request.base_sha
     diff_from_sha = prev_sha if use_delta_scope else request.base_sha
     target_branch = request.target_branch or request.spec.target_branch
-    active_manifest = (
-        request.delta_diff_manifest if use_delta_scope else request.diff_manifest
-    )
-    active_files = (
-        request.delta_changed_files if use_delta_scope else request.changed_files
-    )
+    active_manifest = request.delta_diff_manifest if use_delta_scope else request.diff_manifest
+    active_files = request.delta_changed_files if use_delta_scope else request.changed_files
 
     if is_skeptic:
         title_line = f"# Independent Skeptic Verifier — {request.spec.id}: {request.spec.title}"
         role_line = "You are an independent read-only adversarial false-positive verifier."
     elif is_final_audit:
-        title_line = (
-            f"# Independent Final Blocker Audit — {request.spec.id}: {request.spec.title}"
-        )
+        title_line = f"# Independent Final Blocker Audit — {request.spec.id}: {request.spec.title}"
         role_line = "You are an independent read-only cumulative final blocker auditor."
     elif is_ledger_audit:
-        title_line = (
-            f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}"
-        )
+        title_line = f"# Independent Ledger Closure Audit — {request.spec.id}: {request.spec.title}"
         role_line = (
             "You are an independent read-only code auditor verifying closure of prior "
             "blocking findings against pinned repository content."
@@ -1026,7 +1018,8 @@ def build_review_prompt(
         f"- Target Branch: `{target_branch}`",
         f"- Base SHA: `{request.base_sha}`",
     ]
-    if use_delta_scope:
+    has_prev_sha = use_delta_scope or bool(request.prev_head_sha)
+    if has_prev_sha:
         header_lines.append(f"- Prev Head SHA: `{prev_sha}`")
     header_lines.append(f"- Head SHA: `{request.head_sha}`")
     if is_dirty_tree:
@@ -1039,9 +1032,7 @@ def build_review_prompt(
             "- Candidate Scope: **Committed two-SHA candidate** (verified pinned refs)."
         )
     if is_final_audit and request.omitted_tier1_files:
-        header_lines.append(
-            f"- Focus files: `{', '.join(request.omitted_tier1_files)}`"
-        )
+        header_lines.append(f"- Focus files: `{', '.join(request.omitted_tier1_files)}`")
 
     if allow_shell_inspection:
         if is_dirty_tree:
@@ -1055,6 +1046,8 @@ def build_review_prompt(
                 "  - Read any untracked files listed below directly from disk in the worktree.",
                 "- Inspect callers, references, and tests directly in the worktree.",
                 "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
+                "- If any required file or diff range cannot be inspected completely, set "
+                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
             ]
         else:
             inspection_lines = [
@@ -1066,19 +1059,26 @@ def build_review_prompt(
                 f"{diff_from_sha} {request.head_sha} --`",
                 f"  - Per-file or full diff: `git -c core.hooksPath=/dev/null diff --no-ext-diff "
                 f"--no-textconv --no-renames {diff_from_sha} {request.head_sha} -- <path>`",
-                f"  - Pinned file blob: `git -c core.hooksPath=/dev/null show "
-                f"{request.head_sha}:<path>`"
-                + (
-                    f" (or `{prev_sha}:<path>` for previous revision)"
-                    if use_delta_scope
-                    else ""
-                ),
-                "- Inspect untouched callers, downstream consumers, and tests directly in the "
-                "read-only worktree.",
-                "- Strictly read-only: NEVER create, modify, delete, stage, or commit any file.",
-                "- If any required file or diff range cannot be inspected completely, set "
-                '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
             ]
+            if not use_delta_scope and request.prev_head_sha:
+                inspection_lines.append(
+                    f"  - Incremental delta diff: `git -c core.hooksPath=/dev/null diff "
+                    f"--no-ext-diff --no-textconv --no-renames "
+                    f"{prev_sha} {request.head_sha} -- <path>`"
+                )
+            inspection_lines.extend(
+                [
+                    f"  - Pinned file blob: `git -c core.hooksPath=/dev/null show "
+                    f"{request.head_sha}:<path>`"
+                    + (f" (or `{prev_sha}:<path>` for previous revision)" if has_prev_sha else ""),
+                    "- Inspect untouched callers, downstream consumers, and tests directly in the "
+                    "read-only worktree.",
+                    "- Strictly read-only: NEVER create, modify, delete, stage, or commit any "
+                    "file.",
+                    "- If any required file or diff range cannot be inspected completely, set "
+                    '`"incomplete_reason"` to a concrete explanation so the review fails closed.',
+                ]
+            )
     else:
         header_lines.append(
             "- Review Environment: Read-only sandbox with shell/Bash commands disabled. "
@@ -1103,7 +1103,7 @@ def build_review_prompt(
                 "in the read-only worktree using file-view tools."
             )
         inspection_lines.append(
-            '- If you cannot inspect the complete diff or all relevant files, set '
+            "- If you cannot inspect the complete diff or all relevant files, set "
             '`"incomplete_reason"` in your JSON response to explain what was omitted.'
         )
 
@@ -1220,7 +1220,7 @@ def build_review_prompt(
     if is_skeptic:
         footer_lines = [
             "Respond with a JSON object matching:",
-            '{"summary": "<concise verification summary>", "verdicts": ['
+            '{"summary": "<concise verification summary>", "incomplete_reason": null, "verdicts": ['
             '{"finding_id": "<candidate finding id>", "confirmed": true, '
             '"adjusted_severity": "blocker|major|minor|nit"|null, '
             '"rationale": "<concrete code/spec evidence for confirming or refuting>"}]}',
@@ -1228,7 +1228,8 @@ def build_review_prompt(
     elif is_ledger_audit:
         footer_lines = [
             "Respond with a JSON object matching:",
-            '{"summary": "<concise ledger audit summary>", "resolutions": ['
+            '{"summary": "<concise ledger audit summary>", "incomplete_reason": null, '
+            '"resolutions": ['
             '{"finding_id": "<ledger finding id>", "status": "resolved|unresolved", '
             '"rationale": "<concrete code evidence>", '
             '"anchors": [{"side": "head|prev", "file_path": "path.py", '
@@ -1280,17 +1281,11 @@ def build_review_prompt(
     if not allow_shell_inspection:
         raw_diff = request.delta_diff_text if use_delta_scope else request.diff_text
         raw_diff_bytes = len(raw_diff.encode("utf-8"))
-        if raw_diff and (
-            patch_file_path is None or raw_diff_bytes <= _TOOLLESS_INLINE_DIFF_BYTES
-        ):
+        if raw_diff and (patch_file_path is None or raw_diff_bytes <= _TOOLLESS_INLINE_DIFF_BYTES):
             diff_heading = (
                 f"## Incremental Delta Diff (`{prev_sha}..{request.head_sha}`)"
                 if use_delta_scope
-                else (
-                    "## Candidate File Unified Diff"
-                    if is_skeptic
-                    else "## Unified Diff"
-                )
+                else ("## Candidate File Unified Diff" if is_skeptic else "## Unified Diff")
             )
             lines.extend(["", diff_heading, "```diff", raw_diff, "```"])
         elif raw_diff and patch_file_path is not None:
@@ -1672,25 +1667,43 @@ def parse_review_json(text: str, *, run_id: str, round_num: int) -> tuple[str, l
     return summary, findings
 
 
-def parse_skeptic_verdicts_json(
+def parse_skeptic_verdict_result(
     text: str,
-) -> tuple[str, list[FindingVerificationVerdict]]:
-    """Parse the final structured Skeptic Verifier JSON verdicts payload from response text."""
+) -> tuple[str, list[FindingVerificationVerdict], str | None]:
+    """Parse structured Skeptic Verifier verdicts JSON including optional incomplete reason."""
     parsed = extract_final_json_object(
         text,
         expected_key="verdicts",
         error_label="valid JSON verdicts",
     )
-    return verdicts_from_structured(parsed)
+    summary, verdicts = verdicts_from_structured(parsed)
+    return summary, verdicts, extract_review_incomplete_reason(parsed)
+
+
+def parse_skeptic_verdicts_json(
+    text: str,
+) -> tuple[str, list[FindingVerificationVerdict]]:
+    """Parse the final structured Skeptic Verifier JSON verdicts payload from response text."""
+    summary, verdicts, _incomplete = parse_skeptic_verdict_result(text)
+    return summary, verdicts
+
+
+def parse_ledger_audit_result(
+    text: str,
+) -> tuple[str, list[LedgerResolutionVerdict], str | None]:
+    """Parse structured `LEDGER_AUDIT` resolutions JSON including optional incomplete reason."""
+    parsed = extract_final_json_object(
+        text,
+        expected_key="resolutions",
+        error_label="valid ledger audit JSON resolutions",
+    )
+    summary, resolutions = ledger_resolutions_from_structured(parsed)
+    return summary, resolutions, extract_review_incomplete_reason(parsed)
 
 
 def parse_ledger_audit_json(
     text: str,
 ) -> tuple[str, list[LedgerResolutionVerdict]]:
     """Parse the final structured `LEDGER_AUDIT` JSON resolutions payload strictly."""
-    parsed = extract_final_json_object(
-        text,
-        expected_key="resolutions",
-        error_label="valid ledger audit JSON resolutions",
-    )
-    return ledger_resolutions_from_structured(parsed)
+    summary, resolutions, _incomplete = parse_ledger_audit_result(text)
+    return summary, resolutions

@@ -549,19 +549,19 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
                 seen_modes.append(request.review_mode)
             try:
                 time.sleep(0.03)
-                if request.review_mode == ReviewMode.SHARD:
+                if request.review_mode == ReviewMode.FULL:
                     finding = ReviewFinding(
-                        id=f"{request.run_id}-r{request.round_num}-s{request.shard_index}",
+                        id=f"{request.run_id}-r{request.round_num}-f1",
                         run_id=request.run_id,
                         round_num=request.round_num,
                         severity=FindingSeverity.MAJOR,
                         category="correctness",
                         file_path=request.changed_files[0] if request.changed_files else "a.py",
                         line=1,
-                        title=f"Issue in shard {request.shard_index}",
+                        title="Issue in pinned-ref review",
                         detail="Potential bug.",
                     )
-                    return ReviewResult(summary="shard finding", findings=[finding])
+                    return ReviewResult(summary="full finding", findings=[finding])
                 if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
                     verdicts = [
                         FindingVerificationVerdict(
@@ -575,7 +575,7 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
                 with counter_lock:
                     active_calls -= 1
 
-    # Build a multi-file diff exceeding shard_diff_threshold_bytes (8192 bytes) to trigger 3 shards
+    # Multi-file diff inspected via pinned refs (single FULL call + Skeptic Verifier)
     big_body = "+" + ("x" * 100) + "\n"
     diff_parts = []
     changed_files = []
@@ -591,10 +591,6 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
     large_diff = "".join(diff_parts)
 
     policy = ReviewPolicyConfig(
-        shard_large_diffs=True,
-        shard_diff_threshold_bytes=8192,
-        max_review_shards=6,
-        max_parallel_shards=3,
         skeptic_verifier_mode="blocking_only",
     )
     agent_sem = threading.Semaphore(1)
@@ -616,8 +612,7 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
         changed_files=changed_files,
     )
     assert peak_calls == 1
-    assert seen_modes.count(ReviewMode.SHARD) >= 2
-    assert ReviewMode.SKEPTIC_VERIFY in seen_modes
+    assert seen_modes == [ReviewMode.FULL, ReviewMode.SKEPTIC_VERIFY]
     assert res.passed is True  # Skeptic verifier refuted -> downgraded
 
 

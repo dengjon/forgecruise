@@ -49,8 +49,10 @@ from forgecruise.runners._protocol import (
     is_deterministic_runner_failure,
     is_executable_missing_or_unexecutable,
     parse_ledger_audit_json,
+    parse_ledger_audit_result,
     parse_review_json,
     parse_review_verdict,
+    parse_skeptic_verdict_result,
     parse_skeptic_verdicts_json,
     review_json_schema_for_mode,
     truncate_utf8_bytes,
@@ -700,21 +702,35 @@ class CodexRunner:
 
         text = _extract_codex_text(stdout, final_only=True)
         if request.review_mode == ReviewMode.SKEPTIC_VERIFY:
-            summary, verdicts = parse_skeptic_verdicts_json(text)
+            summary, verdicts, incomplete_reason = parse_skeptic_verdict_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 verdicts=verdicts,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
             )
         if request.review_mode == ReviewMode.LEDGER_AUDIT:
-            summary, resolutions = parse_ledger_audit_json(text)
+            summary, resolutions, incomplete_reason = parse_ledger_audit_result(text)
+            completion_status = (
+                ReviewCompletionStatus.INCOMPLETE
+                if incomplete_reason is not None
+                else ReviewCompletionStatus.COMPLETE
+            )
             return ReviewResult(
                 summary=summary,
                 findings=[],
                 ledger_resolutions=resolutions,
+                completion_status=completion_status,
+                incomplete_reason=incomplete_reason,
                 output_log=text,
                 duration_ms=elapsed_ms,
                 wall_duration_ms=elapsed_ms,
