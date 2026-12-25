@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -16,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from forgecruise._safe_files import read_checked
 from forgecruise.models import (
     CodeAnchor,
     CodingRequest,
@@ -1675,50 +1675,37 @@ def write_toolless_review_patch(request: ReviewRequest) -> tuple[Path | None, st
         sections.append("\n# === Untracked Working-Tree Files (Complete Inventory) ===\n")
         total_untracked_bytes = 0
         for rel in untracked:
-            candidate = request.worktree_path / rel
+            rel_path = Path(rel)
             try:
-                st = os.lstat(candidate)
-            except OSError as exc:
-                return None, f"Tool-less dirty review cannot stat untracked file `{rel}`: {exc}"
-            if stat.S_ISLNK(st.st_mode):
+                blob = read_checked(wt_root, rel_path)
+            except (OSError, ValueError) as exc:
                 return None, (
-                    f"Tool-less dirty review refused untracked symlink `{rel}` "
-                    "(symlinks are not followed in read-only fallback artifacts)."
+                    f"Tool-less dirty review refused unsafe or unreadable untracked path "
+                    f"`{rel}` (no symlinks or escapes allowed): {exc}"
                 )
-            if not stat.S_ISREG(st.st_mode):
-                return (
-                    None,
-                    f"Tool-less dirty review cannot inspect non-regular untracked path `{rel}`.",
-                )
-            try:
-                resolved = candidate.resolve(strict=True)
-                resolved.relative_to(wt_root)
-            except (OSError, ValueError):
-                return (
-                    None,
-                    f"Tool-less dirty review refused untracked path escaping worktree: `{rel}`.",
-                )
-            if total_untracked_bytes + st.st_size > _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES:
+            if blob is None:
+                return None, f"Tool-less dirty review cannot find untracked file `{rel}`."
+            if total_untracked_bytes + len(blob) > _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES:
                 return None, (
                     f"Tool-less dirty review exceeded safe untracked payload budget "
                     f"({_MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES} bytes) at `{rel}`; "
                     "cannot deliver complete untracked files."
                 )
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            if b"\x00" in blob:
+                return None, (
+                    f"Tool-less dirty review cannot deliver binary untracked file `{rel}` "
+                    f"({len(blob)} bytes) in text patch artifact."
+                )
             try:
-                file_fd = os.open(candidate, flags)
-                with os.fdopen(file_fd, "rb") as fh:
-                    blob = fh.read()
-            except OSError as exc:
-                return None, f"Tool-less dirty review failed to read untracked file `{rel}`: {exc}"
+                decoded = blob.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return None, (
+                    f"Tool-less dirty review cannot deliver non-UTF-8 untracked file `{rel}`: {exc}"
+                )
             total_untracked_bytes += len(blob)
             sections.append(f"\n--- /dev/null\n+++ b/{rel}\n")
-            if b"\x00" in blob:
-                sections.append(f"[binary untracked file: {len(blob)} bytes]\n")
-            else:
-                decoded = blob.decode("utf-8", errors="replace")
-                for line in decoded.splitlines():
-                    sections.append(f"+{line}\n")
+            for line in decoded.splitlines():
+                sections.append(f"+{line}\n")
 
     payload = "".join(sections)
     patch_fd, patch_name = tempfile.mkstemp(prefix="fc-review-diff-", suffix=".patch")
@@ -1750,9 +1737,9 @@ def extract_review_incomplete_reason(data: dict[str, Any]) -> str | None:
 
     if "coverage_complete" in data:
         raw_cov = data["coverage_complete"]
-        if raw_cov is not None and not isinstance(raw_cov, bool):
+        if not isinstance(raw_cov, bool):
             raise RunnerExecutionError(
-                "Malformed review verdict 'coverage_complete': expected boolean or null, "
+                "Malformed review verdict 'coverage_complete': expected boolean, "
                 f"got {type(raw_cov).__name__}"
             )
     else:
@@ -1760,9 +1747,9 @@ def extract_review_incomplete_reason(data: dict[str, Any]) -> str | None:
 
     if "incomplete" in data:
         raw_inc = data["incomplete"]
-        if raw_inc is not None and not isinstance(raw_inc, bool):
+        if not isinstance(raw_inc, bool):
             raise RunnerExecutionError(
-                "Malformed review verdict 'incomplete': expected boolean or null, "
+                "Malformed review verdict 'incomplete': expected boolean, "
                 f"got {type(raw_inc).__name__}"
             )
     else:

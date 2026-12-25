@@ -3213,6 +3213,35 @@ class ReviewOrchestrator:
             to_sha=manifest_to,
         )
 
+        if not is_dirty_tree and include_working_tree is False:
+            get_head = getattr(self.sandbox, "get_head_sha", None)
+            inspect_wt = getattr(self.sandbox, "inspect_working_tree_changes", None)
+            if callable(get_head) and callable(inspect_wt):
+                checked_out_head = str(get_head(worktree_path) or "").strip()
+                if checked_out_head and checked_out_head != head_sha:
+                    reason = (
+                        f"Committed review aborted: worktree HEAD `{checked_out_head}` does "
+                        f"not match pinned candidate `{head_sha}`."
+                    )
+                    return ReviewResult(
+                        summary=reason,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=reason,
+                    )
+                wt_state = inspect_wt(worktree_path)
+                if isinstance(wt_state, tuple) and len(wt_state) == 2 and bool(wt_state[0]):
+                    reason = (
+                        "Committed review aborted: worktree has uncommitted or untracked "
+                        f"changes on top of pinned candidate `{head_sha}`."
+                    )
+                    return ReviewResult(
+                        summary=reason,
+                        findings=[],
+                        completion_status=ReviewCompletionStatus.INCOMPLETE,
+                        incomplete_reason=reason,
+                    )
+
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
         raw_result: ReviewResult | None = None

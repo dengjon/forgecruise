@@ -3745,9 +3745,9 @@ class GitWorktreeSandbox:
             ).stdout
         )
         untracked_set = {
-            _display_path(norm)
+            cleaned
             for item in raw_untracked
-            if (norm := _normalize_repo_rel_path(item)) and norm != "."
+            if (cleaned := item.removeprefix("./")) and cleaned != "."
         }
         return bool(status_out), sorted(untracked_set)
 

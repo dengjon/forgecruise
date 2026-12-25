@@ -425,7 +425,7 @@ def test_skeptic_pass_preserves_committed_and_dirty_working_tree_scope(temp_repo
         assert f"{base_sha} {head_sha} -- <path>" in sk_clean_prompt
 
         # Case 2: Explicit include_working_tree=False on a dirty worktree with HEAD == head_sha
-        # -> skeptic_request still stays committed (include_working_tree=False) and ignores disk!
+        # -> committed review fails closed as INCOMPLETE without dispatching reviewer!
         (wt / "app" / "calc.py").write_text("VAL = 999  # uncommitted edit\n", encoding="utf-8")
         (wt / "app" / "untracked_note.py").write_text("NOTE = 1\n", encoding="utf-8")
         runner_explicit_false = _CapturingSkepticRunner()
@@ -437,7 +437,7 @@ def test_skeptic_pass_preserves_committed_and_dirty_working_tree_scope(temp_repo
                 skeptic_verifier_model="verifier-b",
             ),
         )
-        orch_false.execute_review(
+        res_false = orch_false.execute_review(
             run_id="run-sk-false",
             spec=spec,
             worktree_path=wt,
@@ -448,9 +448,9 @@ def test_skeptic_pass_preserves_committed_and_dirty_working_tree_scope(temp_repo
             changed_files=["app/calc.py"],
             include_working_tree=False,
         )
-        sk_false = runner_explicit_false.calls[1]
-        assert sk_false.include_working_tree is False
-        assert sk_false.untracked_files == []
+        assert res_false.completion_status == ReviewCompletionStatus.INCOMPLETE
+        assert res_false.passed is False
+        assert runner_explicit_false.calls == []
 
         # Case 3: Genuine dirty working-tree review (`include_working_tree=True`)
         # -> skeptic_request preserves include_working_tree=True AND untracked_files!
@@ -606,7 +606,13 @@ def test_malformed_incomplete_reason_and_toolless_dirty_patch_safety(
         )
     with pytest.raises(RunnerExecutionError, match="coverage_complete"):
         parse_review_verdict(
-            '{"summary": "ok", "findings": [], "coverage_complete": "no"}',
+            '{"summary": "ok", "findings": [], "coverage_complete": null}',
+            run_id="r1",
+            round_num=0,
+        )
+    with pytest.raises(RunnerExecutionError, match="incomplete"):
+        parse_review_verdict(
+            '{"summary": "ok", "findings": [], "incomplete": null}',
             run_id="r1",
             round_num=0,
         )
