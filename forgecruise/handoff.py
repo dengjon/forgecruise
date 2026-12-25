@@ -281,11 +281,7 @@ def _can_claim_over(
     """Return True if `incoming` is permitted to claim over `existing`."""
     if existing is None:
         return True
-    # A stale plan must never replace Gate #2. Only the resume CAS or retry can lift it.
-    if existing.state == HandoffState.MERGED or (
-        existing.state == HandoffState.NEEDS_HUMAN
-        and existing.gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
-    ):
+    if existing.state == HandoffState.MERGED:
         return False
     if existing.state not in _ACTIVE_CLAIM_STATES:
         return True
@@ -1426,7 +1422,6 @@ class GitStateChannel:
         expected_owner: str | None = None,
         expected_host: str | None = None,
         execution_id: str | None = None,
-        require_execution_id: bool = False,
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
@@ -1505,7 +1500,7 @@ class GitStateChannel:
                     spec_id=clean_spec,
                     existing_envelope=existing,
                 )
-            if (require_execution_id and (not clean_exec_id or not existing_exec_id)) or (
+            if (
                 clean_exec_id is not None
                 and existing_exec_id is not None
                 and existing_exec_id != clean_exec_id

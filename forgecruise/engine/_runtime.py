@@ -545,7 +545,7 @@ class EngineRuntime:
         )
 
     def _is_prior_squash_base_intact(
-        self, spec: SpecContract, audit_base_sha: str, target_sha: str, source_sha: str
+        self, spec: SpecContract, audit_base_sha: str, target_sha: str
     ) -> bool:
         """Return True iff `audit_base_sha` is a prior promoted head still landed on target."""
         from forgecruise.engine.promotion import PromotionEnvelope
@@ -557,7 +557,6 @@ class EngineRuntime:
             spec.target_branch,
             self.spec_store.list_specs(include_archived=True),
             target_sha=target_sha,
-            source_sha=source_sha,
         )
 
     def verify_merge_trial(
@@ -922,7 +921,7 @@ class EngineRuntime:
                     ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
                 )
                 if anc.returncode != 0 and not self._is_prior_squash_base_intact(
-                    current, run.base_sha, target_sha, run.head_sha
+                    current, run.base_sha, target_sha
                 ):
                     invalidated = run.model_copy(
                         update={

@@ -43,11 +43,6 @@ from forgecruise.workspace import (
 )
 
 
-def landing_title(spec: SpecContract) -> str:
-    """Canonical subject used for landing and cross-host Promotion attribution."""
-    return f"{spec.kind.value}: {spec.title} ({spec.id})"
-
-
 @dataclass(frozen=True)
 class MergeOutcome:
     """Typed outcome of a `MergeQueue.land()` attempt."""
@@ -320,7 +315,7 @@ class MergeQueue:
                     merge_sha = merge(
                         pr_number=live_pr.number,
                         target_branch=spec.target_branch,
-                        commit_title=landing_title(spec),
+                        commit_title=f"{spec.kind.value}: {spec.title} ({spec.id})",
                         merge_strategy=strategy,
                         **options,
                     )

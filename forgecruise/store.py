@@ -1402,7 +1402,6 @@ class RuntimeStore:
         expected_pause_revision: int,
         expected_head_sha: str,
         grant: BoundaryApprovalGrant,
-        stop_event: threading.Event | None = None,
         lease_ttl_sec: float | int = DEFAULT_RUN_LEASE_TTL_SEC,
         lease_owner_pid: int | None = None,
     ) -> tuple[RunRecord, RuntimeEvent] | None:
@@ -1475,7 +1474,6 @@ class RuntimeStore:
                 or latest_run.boundary_check is None
                 or not latest_run.boundary_check.waivable
                 or bool(latest_run.boundary_check.nonwaivable_reasons)
-                or (stop_event is not None and stop_event.is_set())
             ):
                 return None
 

@@ -14,11 +14,10 @@ from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._review_ops import guard_final_audit_before_land
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
-from forgecruise.engine.merge_queue import MergeQueue, landing_title
+from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.models import (
     BaseSyncStrategy,
     HandoffStage,
-    MergeStrategy,
     NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -30,53 +29,9 @@ from forgecruise.models import (
     compute_spec_sha,
 )
 from forgecruise.review import build_issue_ledger
-from forgecruise.specs import _exact_spec_id_in_text
-from forgecruise.workspace import WorkspaceError
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
-
-
-def archived_merge_heads(
-    runtime: EngineRuntime, archived: list[SpecContract], source_sha: str, target_sha: str
-) -> list[str]:
-    """Prove prior landings from Git when the local run ledger is absent.
-
-    The target exclusion already covers both parents of an ordinary merge. A
-    squash or rebase needs a recorded source head to exclude historical grants.
-    """
-    # Include non-merges: a squash with the same title makes the attribution ambiguous
-    # even if the project's default strategy has since changed.
-    history = runtime.run_target_git(
-        ["log", "--first-parent", "--format=%P%x00%s", target_sha], check=True
-    )
-    landings = [line.partition("\0") for line in history.stdout.split("\n")]
-    confirmed: list[str] = []
-    for spec in archived:
-        if runtime.resolve_merge_strategy(spec) != MergeStrategy.MERGE:
-            raise WorkspaceError(f"Missing prior Promotion run for {spec.id}")
-        title = landing_title(spec)
-        matches = [parents.split() for parents, _, subject in landings if subject == title]
-        if len(matches) != 1 or len(matches[0]) != 2:
-            raise WorkspaceError(f"Cannot confirm prior Promotion merge for {spec.id}")
-        _, head = matches[0]
-        if runtime.run_target_git(
-            ["merge-base", "--is-ancestor", head, source_sha], check=False
-        ).returncode:
-            raise WorkspaceError(f"Cannot confirm prior Promotion merge for {spec.id}")
-        confirmed.append(head)
-    return confirmed
-
-
-def member_subject_matches(member: SpecContract, unmerged: str, prior: str) -> bool:
-    """Resolve ledgerless members without silently widening an ambiguous envelope."""
-    if not _exact_spec_id_in_text(member.id, unmerged):
-        return False
-    if prior and (member.authorized_protected_paths or _exact_spec_id_in_text(member.id, prior)):
-        title = landing_title(member)
-        if title not in unmerged.split("\n") or title in prior.split("\n"):
-            raise WorkspaceError(f"Ambiguous Promotion member attribution for {member.id}")
-    return True
 
 
 def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:
