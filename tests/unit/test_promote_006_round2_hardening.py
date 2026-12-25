@@ -719,11 +719,15 @@ def test_full_scope_autofix_review_merges_incremental_test_weakening_evidence(
                 ],
             )
 
+    capture_runner = _CaptureRunner()
     orch = ReviewOrchestrator(
         sandbox=sandbox,
-        runner=_CaptureRunner(),
+        runner=capture_runner,
+        skeptic_verifier_runner=capture_runner,
         policy=ReviewPolicyConfig(
-            scope_policy=ReviewScopePolicy.FULL, skeptic_verifier_mode="blocking_only"
+            scope_policy=ReviewScopePolicy.FULL,
+            skeptic_verifier_mode="blocking_only",
+            skeptic_verifier_model="judge-model",
         ),
     )
     cum_boundary = sandbox.check_path_boundaries(wt, base_sha, spec)
@@ -1337,12 +1341,14 @@ def test_round4_target_rollback_retry_clean_ignored_nested_and_projection_badge(
         )
         # With target at B, diff B..H touches only app/service.py -> passes.
         assert engine.runtime.regate_promotion(promo, run, commit_b) is None
-        # Move target backward to A -> A..H introduces secrets/workflow.yml -> MUST pause Gate #2!
+        # Move target backward to A -> MUST fail closed and require fresh planning!
         paused = engine.runtime.regate_promotion(promo, run, commit_a)
         assert paused is not None
         assert paused.phase == RunPhase.NEEDS_HUMAN
-        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert paused.boundary_approval is None
         assert paused.pr_approved is False
+        assert paused.pause_revision == 1
     finally:
         engine.store.close()
 

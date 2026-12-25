@@ -578,6 +578,8 @@ def run_boundary_resumed_spec(
         remote_sha = ls_sha if ls_ok else "unavailable"
     if (
         not baseline
+        or remote_sha == "unavailable"
+        or baseline.get("publication_remote_sha") == "unavailable"
         or baseline.get("publication_remote_sha") != remote_sha
         or baseline.get("publication_pr_number") != (existing_pr.number if existing_pr else None)
         or (

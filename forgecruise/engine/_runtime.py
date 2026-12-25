@@ -562,9 +562,8 @@ class EngineRuntime:
         if not run.head_sha or not run.base_sha or not current.is_promotion:
             return self.pause_cb(spec, run, "Missing Promotion authorization inputs")
 
-        # Detect target branch rollbacks or non-linear history divergence from `run.base_sha`.
-        effective_base = run.base_sha
-        target_rolled_back = False
+        # Reject target branch rollbacks or non-linear history divergence from `run.base_sha`
+        # without attempting to recompute a replacement diff inside `regate_promotion`.
         if target_sha and target_sha != run.base_sha:
             anc = self.run_target_git(
                 ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
@@ -572,32 +571,30 @@ class EngineRuntime:
             if anc.returncode != 0 and not self._is_prior_squash_base_intact(
                 current, run.base_sha, target_sha
             ):
-                target_rolled_back = True
-                mb = self.run_target_git(["merge-base", target_sha, run.head_sha], check=False)
-                if mb.returncode != 0 or not mb.stdout.strip():
-                    return self.pause_cb(
-                        current,
-                        run.model_copy(
-                            update={
-                                "boundary_approval": None,
-                                "pr_approved": False,
-                                "pause_revision": run.pause_revision + 1,
-                            }
-                        ),
-                        "Promotion target history diverged incompatibly from audited base_sha.",
-                        handoff_stage=HandoffStage.CONVERGE,
-                    )
-                effective_base = mb.stdout.strip()
+                invalidated = run.model_copy(
+                    update={
+                        "boundary_approval": None,
+                        "pr_approved": False,
+                        "pause_revision": run.pause_revision + 1,
+                    }
+                )
+                return self.pause_cb(
+                    current,
+                    invalidated,
+                    "Promotion target branch history moved backward or diverged from audited "
+                    "base_sha; retry to re-audit.",
+                    handoff_stage=HandoffStage.CONVERGE,
+                )
 
         _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
             current,
             source_sha=run.head_sha,
             target_sha=target_sha,
-            audit_base_sha=effective_base,
+            audit_base_sha=run.base_sha,
         )
         grant = run.boundary_approval
         if grant is not None:
-            if not target_rolled_back and digest == grant.spec_sha:
+            if digest == grant.spec_sha:
                 return None
             reason = (
                 "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
@@ -615,7 +612,7 @@ class EngineRuntime:
                     wt = self.validate_retained_worktree(run)
                     candidate = self.sandbox.check_path_boundaries(
                         wt,
-                        effective_base,
+                        run.base_sha,
                         envelope,
                         spec_sha=digest,
                         expected_head_sha=run.head_sha,
@@ -642,7 +639,7 @@ class EngineRuntime:
                 wt = self.validate_retained_worktree(run)
                 live_boundary = self.sandbox.check_path_boundaries(
                     wt,
-                    effective_base,
+                    run.base_sha,
                     envelope,
                     spec_sha=digest,
                     expected_head_sha=run.head_sha,
@@ -651,10 +648,8 @@ class EngineRuntime:
             except (ValueError, WorkspaceError, OSError):
                 worktree_checked = False
         if not worktree_checked:
-            live_boundary = self._evaluate_promotion_envelope_without_worktree(
-                run, envelope, audit_base_sha=effective_base
-            )
-        if live_boundary is not None and live_boundary.passed and not target_rolled_back:
+            live_boundary = self._evaluate_promotion_envelope_without_worktree(run, envelope)
+        if live_boundary is not None and live_boundary.passed:
             return None
         invalidated = run.model_copy(
             update={
@@ -663,25 +658,17 @@ class EngineRuntime:
                 "pause_revision": run.pause_revision + 1,
             }
         )
-        if live_boundary is None or not live_boundary.passed:
-            reason = (
-                "Promotion target or member envelope changed and no longer authorizes the "
-                "candidate diff. Fresh Gate #2 authorization required."
-            )
-            return self.pause_path(
-                current,
-                invalidated,
-                reason,
-                handoff_stage=HandoffStage.CONVERGE,
-                boundary_check=live_boundary if worktree_checked else None,
-                spec_sha=digest,
-            )
-        return self.pause_cb(
+        reason = (
+            "Promotion target or member envelope changed and no longer authorizes the "
+            "candidate diff. Fresh Gate #2 authorization required."
+        )
+        return self.pause_path(
             current,
             invalidated,
-            "Promotion target branch history moved backward or diverged from audited base_sha; "
-            "retry to re-audit.",
+            reason,
             handoff_stage=HandoffStage.CONVERGE,
+            boundary_check=live_boundary if worktree_checked else None,
+            spec_sha=digest,
         )
 
     def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:
@@ -1086,14 +1073,11 @@ class EngineRuntime:
             "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
         }
         if not spec.is_promotion and eff_check.waivable:
-            # Freeze the publication baseline before a fetch can advance tracking refs.
+            # Freeze the live remote publication baseline when online so pause and resume compare
+            # authoritative remote state rather than a potentially stale tracking ref.
             if self.should_check_remote_publication() and self.has_target_origin():
-                remote = self.run_target_git(
-                    ["rev-parse", "--verify", f"refs/remotes/origin/{run.branch_name}"]
-                )
-                extra_payload["publication_remote_sha"] = (
-                    remote.stdout.strip() if remote.returncode == 0 else None
-                )
+                ls_ok, ls_sha = self.ls_remote_branch_sha(run.branch_name)
+                extra_payload["publication_remote_sha"] = ls_sha if ls_ok else "unavailable"
             else:
                 extra_payload["publication_remote_sha"] = None
             pr = self.safe_get_pull_request(

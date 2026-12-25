@@ -3662,9 +3662,18 @@ class GitWorktreeSandbox:
             for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
                 dir_p = Path(dirpath)
                 for dname in dirnames:
-                    if (dir_p / dname).is_symlink():
+                    dpath = dir_p / dname
+                    if dpath.is_symlink():
                         found_symlink = True
                         return False, True
+                    if cache_kind != "__pycache__":
+                        d_rel = dpath.relative_to(worktree_path).as_posix()
+                        if any(
+                            match_repo_path_rule(d_rel, rule, case_insensitive=True)
+                            or match_repo_path_rule(f"{d_rel}/", rule, case_insensitive=True)
+                            for rule in self.protected_paths
+                        ):
+                            return False, False
                 for fname in filenames:
                     fpath = dir_p / fname
                     f_st = os.lstat(fpath)
@@ -3675,6 +3684,13 @@ class GitWorktreeSandbox:
                         return False, False
                     if fname == ".gitignore":
                         return False, False
+                    if cache_kind != "__pycache__":
+                        f_rel = fpath.relative_to(worktree_path).as_posix()
+                        if any(
+                            match_repo_path_rule(f_rel, rule, case_insensitive=True)
+                            for rule in self.protected_paths
+                        ):
+                            return False, False
                     suffix = fpath.suffix.casefold()
                     if cache_kind == "__pycache__":
                         if suffix not in self._PYCACHE_ALLOWED_SUFFIXES:
