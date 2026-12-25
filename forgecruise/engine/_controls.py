@@ -142,6 +142,19 @@ def run_handoff_worktree(
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
     base = base_sha or runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    if grant is not None:
+        owning_run = runtime.store.get_run(grant.run_id)
+        if (
+            owning_run is None
+            or owning_run.spec_id != spec.id
+            or owning_run.boundary_approval != grant
+            or owning_run.phase in {RunPhase.ABORTED, RunPhase.MERGED}
+            or grant.base_sha != base
+        ):
+            raise ValueError(
+                f"Invalid boundary approval grant for {spec.id}: "
+                f"grant does not match active stored run {grant.run_id!r}."
+            )
     boundary = runtime.sandbox.check_path_boundaries(
         worktree_path,
         base,
@@ -915,7 +928,7 @@ def run_approve_pr(
     immediate = resolve_subprocess_stop_event(stop_event)
     if immediate is not None and immediate.is_set():
         raise ValueError("Approval cancelled")
-    if spec.is_promotion and run.boundary_approval is not None:
+    if spec.is_promotion:
         if runtime.has_target_origin():
             runtime.fetch_target_origin()
         with runtime.repo_locks.merge_branch(spec.target_branch):

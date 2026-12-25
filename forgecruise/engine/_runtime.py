@@ -59,6 +59,7 @@ from forgecruise.handoff import (
 from forgecruise.models import (
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
+    ChangedFileStatus,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
@@ -83,7 +84,13 @@ from forgecruise.projections import _sanitize_cli_project_flag
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks
+from forgecruise.workspace import (
+    GitRepoLocks,
+    WorkspaceError,
+    _parse_raw_diff_z,
+    _status_code_to_change_kind,
+    evaluate_path_boundaries,
+)
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -438,35 +445,55 @@ class EngineRuntime:
 
     def validate_retained_worktree(self, run: RunRecord) -> Path:
         """Verify both directions of Git's linked-worktree registration before reuse."""
-        wt = Path(run.worktree_path or "")
-        expected = self.sandbox.worktree_path_for(run.spec_id).absolute()
+        raw_wt = (run.worktree_path or "").strip()
+        if not raw_wt:
+            raise ValueError(f"Missing retained worktree path for {run.id}")
+        wt = Path(raw_wt)
+        if wt.is_symlink() or not wt.exists() or not wt.is_dir():
+            raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        wt_resolved = wt.resolve(strict=True)
+        repo_resolved = self.repo_root.resolve(strict=True)
         if (
-            not wt.is_dir()
-            or wt.absolute() != expected
-            or wt.resolve() != expected
-            or wt.resolve() == self.repo_root.resolve()
+            wt_resolved == repo_resolved
             or (wt / ".git").is_symlink()
+            or not (wt / ".git").is_file()
         ):
             raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        if run.ade_provider != "orca":
+            expected_resolved = self.sandbox.worktree_path_for(run.spec_id).resolve()
+            if wt_resolved != expected_resolved:
+                raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
         common = Path(
             self.run_target_git(
                 ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=True
             ).stdout.rstrip("\n")
-        ).resolve()
+        ).resolve(strict=True)
         admin = Path(
             self.run_target_git(
                 ["rev-parse", "--absolute-git-dir"], cwd=wt, check=True
             ).stdout.rstrip("\n")
-        ).resolve()
+        ).resolve(strict=True)
+        gitdir_file = admin / "gitdir"
         if (
             admin.parent != common / "worktrees"
-            or (admin / "gitdir").is_symlink()
-            or (admin / "gitdir").read_text().rstrip("\n") != str(wt / ".git")
-            or self.run_target_git(
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt, check=True
-            ).stdout.rstrip("\n")
-            != str(common)
+            or gitdir_file.is_symlink()
+            or not gitdir_file.is_file()
         ):
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}")
+        try:
+            recorded_gitdir = Path(gitdir_file.read_text(encoding="utf-8").rstrip("\n")).resolve(
+                strict=True
+            )
+            wt_common = Path(
+                self.run_target_git(
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    cwd=wt,
+                    check=True,
+                ).stdout.rstrip("\n")
+            ).resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}") from exc
+        if recorded_gitdir != (wt_resolved / ".git") or wt_common != common:
             raise ValueError(f"Worktree is not registered to the managed repository: {wt}")
         branch = self.run_target_git(["symbolic-ref", "-q", "HEAD"], cwd=wt)
         if branch.stdout.strip() != f"refs/heads/{run.branch_name}":
@@ -479,14 +506,62 @@ class EngineRuntime:
             raise ValueError(f"Retained worktree for {run.id} is not clean")
         return wt
 
+    def _evaluate_promotion_envelope_without_worktree(
+        self, run: RunRecord, envelope: SpecContract
+    ) -> PathBoundaryCheck:
+        """Evaluate committed `base_sha..head_sha` diff against live Promotion envelope."""
+        assert run.base_sha and run.head_sha
+        diff_proc = self.run_target_git(
+            [
+                "diff",
+                "--no-color",
+                "--raw",
+                "--no-renames",
+                "--no-abbrev",
+                "-z",
+                run.base_sha,
+                run.head_sha,
+                "--",
+            ],
+            check=False,
+        )
+        if diff_proc.returncode == 0:
+            records = _parse_raw_diff_z(diff_proc.stdout)
+            changed_files = [rec.raw_path for rec in records]
+            file_statuses = [
+                ChangedFileStatus(
+                    path=rec.display_path,
+                    change_kind=_status_code_to_change_kind(rec.status_code),
+                )
+                for rec in records
+            ]
+            nonwaivable: list[BoundaryNonWaivableReason] = []
+            if any(
+                rec.status_code not in {"A", "M", "D"} or "160000" in (rec.old_mode, rec.new_mode)
+                for rec in records
+            ):
+                nonwaivable.append(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+        else:
+            changed_files = list(run.changed_files)
+            file_statuses = []
+            nonwaivable = []
+        return evaluate_path_boundaries(
+            changed_files=changed_files,
+            protected_paths=list(self.config.protected_paths),
+            allowed_paths=list(envelope.allowed_paths),
+            authorized_protected_paths=list(envelope.authorized_protected_paths),
+            file_statuses=file_statuses,
+            boundary_policy=self.config.boundary_policy,
+            nonwaivable_reasons=nonwaivable,
+        )
+
     def regate_promotion(
         self, spec: SpecContract, run: RunRecord, target_sha: str
     ) -> RunRecord | None:
-        """Re-evaluate a grant against the live member envelope before host writes."""
+        """Re-evaluate Promotion authorization against the live member envelope."""
         from forgecruise.engine.promotion import PromotionEnvelope
 
-        grant = run.boundary_approval
-        if not spec.is_promotion or grant is None:
+        if not spec.is_promotion:
             return None
         current = self.spec_store.get_spec(spec.id)
         if not run.head_sha or not run.base_sha or not current.is_promotion:
@@ -494,10 +569,68 @@ class EngineRuntime:
         _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
             current, source_sha=run.head_sha, target_sha=target_sha, audit_base_sha=run.base_sha
         )
-        if digest == grant.spec_sha:
+        grant = run.boundary_approval
+        if grant is not None:
+            if digest == grant.spec_sha:
+                return None
+            reason = (
+                "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
+            )
+            invalidated = run.model_copy(
+                update={
+                    "boundary_approval": None,
+                    "pr_approved": False,
+                    "pause_revision": run.pause_revision + 1,
+                }
+            )
+            boundary: PathBoundaryCheck | None = None
+            if run.worktree_path:
+                try:
+                    wt = self.validate_retained_worktree(run)
+                    candidate = self.sandbox.check_path_boundaries(
+                        wt,
+                        run.base_sha,
+                        envelope,
+                        spec_sha=digest,
+                        expected_head_sha=run.head_sha,
+                    )
+                    if not candidate.passed:
+                        boundary = candidate
+                except (ValueError, WorkspaceError, OSError):
+                    boundary = None
+            return self.pause_path(
+                current,
+                invalidated,
+                reason,
+                handoff_stage=HandoffStage.CONVERGE,
+                boundary_check=boundary,
+                spec_sha=digest,
+            )
+
+        # Even without a prior Gate #2 waiver, verify the live member envelope still authorizes
+        # every file in the candidate diff before PR approval or merge.
+        worktree_checked = False
+        live_boundary: PathBoundaryCheck | None = None
+        if run.worktree_path:
+            try:
+                wt = self.validate_retained_worktree(run)
+                live_boundary = self.sandbox.check_path_boundaries(
+                    wt,
+                    run.base_sha,
+                    envelope,
+                    spec_sha=digest,
+                    expected_head_sha=run.head_sha,
+                )
+                worktree_checked = True
+            except (ValueError, WorkspaceError, OSError):
+                worktree_checked = False
+        if not worktree_checked:
+            live_boundary = self._evaluate_promotion_envelope_without_worktree(run, envelope)
+        if live_boundary is not None and live_boundary.passed:
             return None
         reason = (
-            "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
+            "Promotion target or member envelope changed and no longer authorizes the candidate "
+            "diff. Fresh Gate #2 authorization required."
         )
         invalidated = run.model_copy(
             update={
@@ -506,20 +639,12 @@ class EngineRuntime:
                 "pause_revision": run.pause_revision + 1,
             }
         )
-        boundary = None
-        if run.worktree_path:
-            wt = self.validate_retained_worktree(run)
-            boundary = self.sandbox.check_path_boundaries(
-                wt, run.base_sha, envelope, spec_sha=digest
-            )
-            if boundary.passed:
-                boundary = None
         return self.pause_path(
             current,
             invalidated,
             reason,
             handoff_stage=HandoffStage.CONVERGE,
-            boundary_check=boundary,
+            boundary_check=live_boundary if worktree_checked else None,
             spec_sha=digest,
         )
 

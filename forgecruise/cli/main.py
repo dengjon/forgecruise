@@ -1656,14 +1656,25 @@ def cmd_check_paths(
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    payload = {
-        "ok": boundary.passed,
-        "spec_id": spec.id,
-        "worktree": str(wt_path),
-        "allowed_paths_mode": ctx.config.boundary_policy.allowed_paths_mode.value,
-        "test_integrity_mode": ctx.config.boundary_policy.test_integrity_mode.value,
-        **boundary.model_dump(mode="json"),
-    }
+    def _redact_json_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value)
+        if isinstance(value, list):
+            return [_redact_json_value(item) for item in value]
+        if isinstance(value, dict):
+            return {k: _redact_json_value(v) for k, v in value.items()}
+        return value
+
+    payload = _redact_json_value(
+        {
+            "ok": boundary.passed,
+            "spec_id": spec.id,
+            "worktree": str(wt_path),
+            "allowed_paths_mode": ctx.config.boundary_policy.allowed_paths_mode.value,
+            "test_integrity_mode": ctx.config.boundary_policy.test_integrity_mode.value,
+            **boundary.model_dump(mode="json"),
+        }
+    )
     if json_mode:
         _emit_json(payload)
     else:
@@ -1693,19 +1704,20 @@ def cmd_check_paths(
         else:
             err_console.print(
                 f"[bold red]Path boundary violation[/bold red] for "
-                f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(boundary.reason)}"
+                f"[bold]{rich_escape(spec.id)}[/bold]: "
+                f"{rich_escape(redact_text(boundary.reason))}"
             )
             err_console.print(f"  {rich_escape(policy_line)}")
             err_console.print(f"  {rich_escape(stats_line)}")
             if boundary.unauthorized_protected:
                 err_console.print(
                     "  Unauthorized protected paths: "
-                    + rich_escape(", ".join(boundary.unauthorized_protected))
+                    + rich_escape(redact_text(", ".join(boundary.unauthorized_protected)))
                 )
             if boundary.outside_allowed:
                 err_console.print(
                     "  Outside allowed_paths (hard): "
-                    + rich_escape(", ".join(boundary.outside_allowed))
+                    + rich_escape(redact_text(", ".join(boundary.outside_allowed)))
                 )
             if boundary.nonwaivable_reasons:
                 err_console.print(
@@ -1720,26 +1732,27 @@ def cmd_check_paths(
         if boundary.verification_control_files:
             signal_console.print(
                 "  [yellow]Verification control files:[/yellow] "
-                + rich_escape(", ".join(boundary.verification_control_files))
+                + rich_escape(redact_text(", ".join(boundary.verification_control_files)))
             )
         if boundary.modified_or_deleted_test_files:
             signal_console.print(
                 "  [yellow]Modified/deleted test files:[/yellow] "
-                + rich_escape(", ".join(boundary.modified_or_deleted_test_files))
+                + rich_escape(redact_text(", ".join(boundary.modified_or_deleted_test_files)))
             )
         if boundary.added_test_files:
             signal_console.print(
-                "  Added test files: " + rich_escape(", ".join(boundary.added_test_files))
+                "  Added test files: "
+                + rich_escape(redact_text(", ".join(boundary.added_test_files)))
             )
         if boundary.advisory_outside_allowed:
             signal_console.print(
                 "  [yellow]Advisory outside allowed_paths:[/yellow] "
-                + rich_escape(", ".join(boundary.advisory_outside_allowed))
+                + rich_escape(redact_text(", ".join(boundary.advisory_outside_allowed)))
             )
         if boundary.dot_typo_roots:
             signal_console.print(
                 "  [yellow]Suspected dot-typo roots:[/yellow] "
-                + rich_escape(", ".join(boundary.dot_typo_roots))
+                + rich_escape(redact_text(", ".join(boundary.dot_typo_roots)))
             )
 
     if not boundary.passed:

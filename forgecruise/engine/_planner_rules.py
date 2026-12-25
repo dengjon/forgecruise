@@ -549,11 +549,14 @@ def plan_boundary_resume(
     effective_role: WorkerRole,
     action_name: str,
     make_plan: Callable[..., Any],
+    promotion_drained: bool = True,
 ) -> Any | None:
     """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
     if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
         return None
     if (spec.spec_review and not spec.spec_approved) or not deps_merged:
+        return None
+    if spec.is_promotion and not promotion_drained:
         return None
     if (
         latest is None

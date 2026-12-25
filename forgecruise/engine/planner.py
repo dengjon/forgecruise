@@ -209,6 +209,9 @@ class WorkPlanner:
                     effective_role=effective_role,
                     action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
                     make_plan=WorkPlan,
+                    promotion_drained=(
+                        not spec.is_promotion or self._is_promotion_drained(spec, specs)
+                    ),
                 )
                 if b_plan is not None:
                     plans.append(b_plan)

@@ -201,7 +201,7 @@ def _build_boundary_pause_summary(
                 executor_host=envelope.executor_host,
                 waivable=bc.waivable,
                 nonwaivable_reasons=list(bc.nonwaivable_reasons),
-                offending_paths=all_offending[:_MAX_BOUNDARY_PAUSE_PATHS],
+                offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
                 offending_count=len(all_offending),
                 has_active_approval=has_approval,
             )
@@ -242,7 +242,7 @@ def _build_boundary_pause_summary(
         executor_host=latest_run.executor_host,
         waivable=local_bc.waivable,
         nonwaivable_reasons=list(local_bc.nonwaivable_reasons),
-        offending_paths=all_offending[:_MAX_BOUNDARY_PAUSE_PATHS],
+        offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
         offending_count=len(all_offending),
         has_active_approval=has_approval,
     )
@@ -511,9 +511,14 @@ def project_spec_views(
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             if is_remote_owned:
                 # Ownership prose belongs in the pause panel. Retain a single inert
-                # host label for CLI clients only when it is a plain hostname.
+                # host label for CLI clients only when it is a plain, non-secret hostname.
                 host = boundary_pause.executor_host or ""
-                label = f" # {host}" if re.fullmatch(r"[A-Za-z0-9_.-]+", host) else ""
+                safe_host = redact_text(host)
+                label = (
+                    f" # {safe_host}"
+                    if safe_host == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
+                    else ""
+                )
                 suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}{label}"
             elif (
                 boundary_pause.waivable
@@ -528,6 +533,10 @@ def project_spec_views(
                 )
             else:
                 suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+            if boundary_pause.executor_host is not None:
+                boundary_pause = boundary_pause.model_copy(
+                    update={"executor_host": redact_text(boundary_pause.executor_host)}
+                )
 
         base_payload = spec.model_dump()
         base_payload["status"] = effective_status

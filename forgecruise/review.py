@@ -2156,18 +2156,17 @@ class ReviewOrchestrator:
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
-    def council_invoker(
+    def _merge_incremental_boundary_evidence(
         self,
         *,
         spec: SpecContract,
         worktree_path: Path,
         head_sha: str,
+        prev_head_sha: str | None,
         boundary_check: PathBoundaryCheck | None,
         test_integrity_mode: TestIntegrityMode,
-        prev_head_sha: str | None,
-        delivered: threading.Event | None = None,
-    ) -> Callable[..., ReviewResult]:
-        """Bind identical engine evidence to every seat, including retries and failover."""
+    ) -> tuple[PathBoundaryCheck | None, list[DiffManifestEntry]]:
+        """Merge `prev_head_sha..head_sha` test-weakening signals into full-scope evidence."""
         delta = (
             self._resolve_pinned_manifest(
                 worktree_path=worktree_path, from_sha=prev_head_sha, to_sha=head_sha
@@ -2186,7 +2185,7 @@ class ReviewOrchestrator:
                 test_integrity_mode=test_integrity_mode,
             )
             assert incremental is not None
-            # Full Council scope must also cover tests added then weakened or removed.
+            # Full-scope reviews must also cover tests added earlier and then weakened/removed.
             if evidence is None:
                 evidence = incremental
             else:
@@ -2196,13 +2195,38 @@ class ReviewOrchestrator:
                             set(evidence.modified_or_deleted_test_files)
                             | set(incremental.modified_or_deleted_test_files)
                         ),
-                        "verification_control_files": incremental.verification_control_files,
+                        "verification_control_files": sorted(
+                            set(evidence.verification_control_files)
+                            | set(incremental.verification_control_files)
+                        ),
                         "advisory_outside_allowed": sorted(
                             set(evidence.advisory_outside_allowed)
                             | set(incremental.advisory_outside_allowed)
                         ),
                     }
                 )
+        return evidence, delta
+
+    def council_invoker(
+        self,
+        *,
+        spec: SpecContract,
+        worktree_path: Path,
+        head_sha: str,
+        boundary_check: PathBoundaryCheck | None,
+        test_integrity_mode: TestIntegrityMode,
+        prev_head_sha: str | None,
+        delivered: threading.Event | None = None,
+    ) -> Callable[..., ReviewResult]:
+        """Bind identical engine evidence to every seat, including retries and failover."""
+        evidence, delta = self._merge_incremental_boundary_evidence(
+            spec=spec,
+            worktree_path=worktree_path,
+            head_sha=head_sha,
+            prev_head_sha=prev_head_sha,
+            boundary_check=boundary_check,
+            test_integrity_mode=test_integrity_mode,
+        )
 
         def invoke(
             runner: AgentRunner,
@@ -3570,8 +3594,9 @@ class ReviewOrchestrator:
             from_sha=manifest_from,
             to_sha=manifest_to,
         )
-        effective_boundary = (
-            _build_delta_boundary_check(
+        full_delta_manifest: list[DiffManifestEntry] = []
+        if use_delta:
+            effective_boundary = _build_delta_boundary_check(
                 spec=spec,
                 delta_manifest=pinned_manifest,
                 delta_changed_files=delta_changed_files,
@@ -3579,9 +3604,17 @@ class ReviewOrchestrator:
                 boundary_policy=self._resolve_boundary_policy(),
                 test_integrity_mode=effective_test_integrity_mode,
             )
-            if use_delta
-            else boundary_check
-        )
+        elif not use_blocking_council and prev_head_sha:
+            effective_boundary, full_delta_manifest = self._merge_incremental_boundary_evidence(
+                spec=spec,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                prev_head_sha=prev_head_sha,
+                boundary_check=boundary_check,
+                test_integrity_mode=effective_test_integrity_mode,
+            )
+        else:
+            effective_boundary = boundary_check
 
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
@@ -3663,15 +3696,21 @@ class ReviewOrchestrator:
                     diff_text=diff_text,
                     changed_files=list(changed_files),
                     diff_manifest=[] if use_delta else list(pinned_manifest),
-                    delta_diff_manifest=list(pinned_manifest) if use_delta else [],
+                    delta_diff_manifest=(
+                        list(pinned_manifest) if use_delta else list(full_delta_manifest)
+                    ),
                     target_branch=spec.target_branch,
                     include_working_tree=is_dirty_tree,
                     untracked_files=list(untracked_files),
                     review_mode=effective_mode,
                     stage=stage,
-                    prev_head_sha=prev_head_sha if use_delta else None,
+                    prev_head_sha=prev_head_sha if (use_delta or full_delta_manifest) else None,
                     delta_diff_text=delta_diff_text if use_delta else "",
-                    delta_changed_files=list(delta_changed_files) if use_delta else [],
+                    delta_changed_files=(
+                        list(delta_changed_files)
+                        if use_delta
+                        else [entry.path for entry in full_delta_manifest]
+                    ),
                     prior_findings=list(ledger) if use_delta else [],
                     timeout_sec=effective_review_timeout,
                     model=spec.review_model,

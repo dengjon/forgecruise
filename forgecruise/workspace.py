@@ -2805,10 +2805,16 @@ class GitWorktreeSandbox:
         if spec.file_path:
             contract = Path(spec.file_path)
             if contract.is_absolute():
-                if not contract.is_relative_to(self.repo_root):
+                resolved_root = self.repo_root.resolve()
+                resolved_contract = contract.resolve()
+                if not resolved_contract.is_relative_to(resolved_root):
                     return []
-                contract = contract.relative_to(self.repo_root)
-            if contract.as_posix() in paths:
+                contract = resolved_contract.relative_to(resolved_root)
+            contract_norm = _normalize_repo_rel_path(contract.as_posix())
+            norm_paths = {
+                norm for item in paths if (norm := _normalize_repo_rel_path(item)) and norm != "."
+            }
+            if contract_norm and contract_norm in norm_paths:
                 return [BoundaryNonWaivableReason.SPEC_TAMPERED]
         return []
 
@@ -3088,13 +3094,17 @@ class GitWorktreeSandbox:
             reasons = [r for r in (boundary.reason, *sym_reasons) if r]
             if sym_prot or sym_out or sym_reasons:
                 violations.append(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
+            merged_nonwaivable = sorted(
+                set(boundary.nonwaivable_reasons + violations), key=lambda r: r.value
+            )
             full_boundary = PathBoundaryCheck.model_validate(
                 {
                     **boundary.model_dump(),
                     "passed": False,
                     "unauthorized_protected": merged_prot,
                     "outside_allowed": merged_out,
-                    "nonwaivable_reasons": sorted(set(boundary.nonwaivable_reasons + violations)),
+                    "nonwaivable_reasons": merged_nonwaivable,
+                    "waivable": False if merged_nonwaivable else boundary.waivable,
                     "reason": "; ".join(reasons),
                 }
             )
@@ -3543,9 +3553,12 @@ class GitWorktreeSandbox:
                         return False, True
                 for fname in filenames:
                     fpath = dir_p / fname
-                    if fpath.is_symlink():
+                    f_st = os.lstat(fpath)
+                    if stat.S_ISLNK(f_st.st_mode):
                         found_symlink = True
                         return False, True
+                    if not stat.S_ISREG(f_st.st_mode):
+                        return False, False
                     if fname == ".gitignore" and fpath != root_gi_path:
                         return False, False
                     suffix = fpath.suffix.casefold()
@@ -4831,6 +4844,72 @@ class GitWorktreeSandbox:
             return None
         return proc.stdout.splitlines()
 
+    def _assert_checkout_symlinks_contained(self, checkout_path: Path) -> None:
+        """Fail closed if any tracked or untracked symlink escapes `checkout_path`."""
+        resolved_root = checkout_path.resolve(strict=True)
+        index_proc = self._run_git(
+            ["ls-files", "-s", "-z"],
+            cwd=checkout_path,
+        )
+        symlink_paths: list[str] = []
+        for entry in index_proc.stdout.split("\x00"):
+            if not entry or "\t" not in entry:
+                continue
+            meta, raw_path = entry.split("\t", 1)
+            fields = meta.split()
+            if fields and fields[0] == "120000" and raw_path:
+                symlink_paths.append(raw_path)
+
+        untracked_paths = self._split_nul_paths(
+            self._run_git(
+                ["ls-files", "--others", "--exclude-standard", "-z"],
+                cwd=checkout_path,
+            ).stdout
+        )
+        for raw_path in untracked_paths:
+            if not raw_path or _is_unsafe_repo_path(raw_path):
+                continue
+            try:
+                if (checkout_path / raw_path).is_symlink():
+                    symlink_paths.append(raw_path)
+            except OSError:
+                symlink_paths.append(raw_path)
+
+        for raw_rel in sorted(set(symlink_paths)):
+            if _is_unsafe_repo_path(raw_rel):
+                raise WorkspaceError(
+                    f"Refusing verification: unsafe symlink path {raw_rel!r} in checkout."
+                )
+            parts = [part for part in raw_rel.split("/") if part not in {"", "."}]
+            cur = checkout_path
+            for part in parts:
+                cur = cur / part
+                try:
+                    is_sym = cur.is_symlink()
+                except OSError as exc:
+                    raise WorkspaceError(
+                        f"Refusing verification: could not inspect symlink {raw_rel!r} ({exc})."
+                    ) from exc
+                if not is_sym:
+                    continue
+                try:
+                    resolved_target = cur.resolve(strict=False)
+                except (RuntimeError, OSError) as exc:
+                    raise WorkspaceError(
+                        f"Refusing verification: symlink {raw_rel!r} could not be resolved ({exc})."
+                    ) from exc
+                if not resolved_target.is_relative_to(resolved_root):
+                    raise WorkspaceError(
+                        f"Refusing verification: symlink {raw_rel!r} escapes verification checkout."
+                    )
+                target_rel = resolved_target.relative_to(resolved_root).as_posix()
+                target_cf = target_rel.casefold()
+                if target_rel in {"", "."} or target_cf == ".git" or target_cf.startswith(".git/"):
+                    raise WorkspaceError(
+                        f"Refusing verification: symlink {raw_rel!r} targets forbidden path "
+                        f"{target_rel!r}."
+                    )
+
     def run_verify(
         self,
         worktree_path: Path,
@@ -4842,13 +4921,25 @@ class GitWorktreeSandbox:
         """Execute `verify_cmd` in `worktree_path` with sanitized env, cache isolation & retry."""
         # Cache classification permits retention, never execution. Provision dependencies
         # via verify_cmd on a detached candidate if any ignored inputs are present.
-        if (worktree_path / ".git").exists() and self._collect_ignored_porcelain_paths(
-            worktree_path
-        ):
-            with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
-                return self._run_verify_command(
-                    clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
-                )
+        if (worktree_path / ".git").exists():
+            if self._collect_ignored_porcelain_paths(worktree_path):
+                is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
+                if is_dirty:
+                    return CommandExecutionResult(
+                        command=verify_cmd,
+                        exit_code=1,
+                        stdout="",
+                        stderr=(
+                            "Refusing to run verify_cmd on dirty worktree containing ignored "
+                            "inputs; commit or clean changes before verification."
+                        ),
+                        duration_ms=0,
+                    )
+                with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
+                    return self._run_verify_command(
+                        clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                    )
+            self._assert_checkout_symlinks_contained(worktree_path)
         return self._run_verify_command(
             worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
         )
@@ -5246,6 +5337,7 @@ class GitWorktreeSandbox:
                     stderr=f"Trial merge with {target_branch!r} failed: {detail}",
                     duration_ms=0,
                 )
+            self._assert_checkout_symlinks_contained(scratch_dir)
             return self._invoke_run_verify(scratch_dir, verify_cmd, stop_event=stop_event)
 
     @contextmanager
@@ -5262,6 +5354,7 @@ class GitWorktreeSandbox:
                     ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
                     check=True,
                 )
+            self._assert_checkout_symlinks_contained(scratch_dir)
             yield scratch_dir
         finally:
             with self.repo_locks.git_admin():
