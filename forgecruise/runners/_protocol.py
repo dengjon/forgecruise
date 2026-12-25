@@ -432,6 +432,13 @@ class _SkepticVerdictSchema(BaseModel):
     incomplete_reason: str | None = None
 
 
+class _SkepticResponse(_SkepticVerdictSchema):
+    """Accept legacy completion flags without requiring them in the runner output schema."""
+
+    coverage_complete: bool = Field(default=True, strict=True)
+    incomplete: bool = Field(default=False, strict=True)
+
+
 class _LedgerAuditResolutionSchemaItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1553,7 +1560,7 @@ def verdicts_from_structured(
 ) -> tuple[str, list[FindingVerificationVerdict]]:
     """Convert structured skeptic verification JSON mapping into validated verdict models."""
     try:
-        batch = _SkepticVerdictSchema.model_validate(data)
+        batch = _SkepticResponse.model_validate(data)
     except ValidationError as exc:
         raise RunnerExecutionError("Malformed skeptic verification JSON") from exc
 

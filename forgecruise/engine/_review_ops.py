@@ -234,9 +234,9 @@ def _verify_prior_council_review_history(
     if not events:
         return False
 
-    # Events are chronological. A later attempt supersedes the previous evidence
-    # for that round, including when it failed or used different refs.
-    completed: tuple[int, str, int] | None = None
+    # A retry replaces its round and invalidates descendants, but can still
+    # validate against the preceding round, even after a failed attempt.
+    completed: dict[int, tuple[str, int]] = {}
     for ev in events:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         if payload.get("stage") != stage:
@@ -244,7 +244,8 @@ def _verify_prior_council_review_history(
         ev_round = payload.get("round")
         if type(ev_round) is not int or not 0 <= ev_round < round_num:
             continue
-        parent, completed = completed, None
+        for stale_round in [r for r in completed if r >= ev_round]:
+            del completed[stale_round]
         if payload.get("plan_digest") != expected_digest or payload.get("base_sha") != base_sha:
             continue
         ev_head = payload.get("head_sha")
@@ -265,22 +266,22 @@ def _verify_prior_council_review_history(
             ):
                 continue
         elif ev.event_type == "review.frozen_delta_completed":
+            parent = completed.get(ev_round - 1)
             if (
                 payload.get("complete") is not True
                 or parent is None
-                or ev_round != parent[0] + 1
-                or payload.get("prev_head_sha") != parent[1]
+                or payload.get("prev_head_sha") != parent[0]
             ):
                 continue
         else:
             continue
-        completed = (ev_round, ev_head, count)
+        completed[ev_round] = (ev_head, count)
 
-    if completed is None:
+    prior_round = round_num - 1
+    prior = completed.get(prior_round)
+    if prior is None or prior[0] != prev_head_sha:
         return False
-    prior_round, prior_head, prior_event_blocking = completed
-    if prior_round != round_num - 1 or prior_head != prev_head_sha:
-        return False
+    prior_event_blocking = prior[1]
     stage_prefix = f"{run_id}-{stage}-r{prior_round}-"
     stage_re = re.compile(rf"^{re.escape(run_id)}-(.+)-r\d+-")
     persisted_prior: list[ReviewFinding] = []

@@ -702,6 +702,13 @@ def _merge_two_findings(existing: ReviewFinding, incoming: ReviewFinding) -> Rev
     )
 
 
+_ReportKey = tuple[str | None, int | None, str, str]
+
+
+def _report_key(item: ReviewFinding) -> _ReportKey:
+    return _normalize_rel_path(item.file_path), item.line, item.category, item.title
+
+
 def merge_and_dedupe_shard_findings(
     shard_results: list[ReviewResult],
     *,
@@ -711,22 +718,58 @@ def merge_and_dedupe_shard_findings(
     source_shards: list[tuple[int, ...]] | None = None,
 ) -> ReviewResult:
     """Merge reports, optionally returning the contributing shard indices in final order."""
-    merged: list[tuple[ReviewFinding, list[int]]] = []
+    # Index original reports before a higher-quality fuzzy match can replace
+    # their wording. A later seat can report both versions independently.
+    original_sources: dict[_ReportKey, set[int]] = defaultdict(set)
+    if source_shards is not None:
+        for shard_idx, result in enumerate(shard_results):
+            for finding in result.findings:
+                original_sources[_report_key(finding)].add(shard_idx)
+
+    merged: list[tuple[ReviewFinding, set[int]]] = []
     for shard_idx, result in enumerate(shard_results):
-        # Match each previous shard finding at most once in this shard.
         available = dict(enumerate(merged))
-        for finding in result.findings:
-            matched_idx: int | None = None
-            for idx, (existing, _) in available.items():
-                if _findings_are_duplicates(existing, finding):
+        pending = result.findings
+        if source_shards is not None:
+            # Reserve exact Council pairs across the entire seat before either
+            # side of a pair can be consumed by a nearby fuzzy match.
+            exact: dict[_ReportKey, list[int]] = defaultdict(list)
+            for idx in reversed(available):
+                exact[_report_key(available[idx][0])].append(idx)
+            pending = []
+            for finding in result.findings:
+                matches = exact.get(_report_key(finding))
+                if not matches:
+                    pending.append(finding)
+                    continue
+                idx = matches.pop()
+                existing, sources = available.pop(idx)
+                merged[idx] = _merge_two_findings(existing, finding), sources | {shard_idx}
+
+        # Merge one-to-one, but attribute ambiguous reports in both directions.
+        # Even a consumed fuzzy match can be a co-reporter of another finding.
+        candidates = available.copy() if source_shards is not None else available
+        for finding in pending:
+            matched_idx = None
+            reporters = (
+                original_sources[_report_key(finding)].copy()
+                if source_shards is not None
+                else {shard_idx}
+            )
+            for idx, (existing, sources) in candidates.items():
+                if not _findings_are_duplicates(existing, finding):
+                    continue
+                reporters.update(sources)
+                merged[idx][1].add(shard_idx)
+                if matched_idx is None and idx in available:
                     matched_idx = idx
+                if source_shards is None:
                     break
             if matched_idx is not None:
-                existing, sources = available.pop(matched_idx)
-                sources.append(shard_idx)
-                merged[matched_idx] = _merge_two_findings(existing, finding), sources
+                existing, _ = available.pop(matched_idx)
+                merged[matched_idx] = _merge_two_findings(existing, finding), reporters
             else:
-                merged.append((finding, [shard_idx]))
+                merged.append((finding, reporters))
 
     merged.sort(
         key=lambda pair: (
@@ -738,7 +781,7 @@ def merge_and_dedupe_shard_findings(
         )
     )
     if source_shards is not None:
-        source_shards[:] = [tuple(sources) for _, sources in merged]
+        source_shards[:] = [tuple(sorted(sources)) for _, sources in merged]
 
     reindexed = [
         item.model_copy(
@@ -894,6 +937,15 @@ def _quote_matches_pinned_lines(quote: str, pinned_slice: Sequence[str]) -> bool
             if pinned_lines[offset : offset + span] == quote_lines:
                 return True
     return False
+
+
+def _mode_only_delta_paths(diff_text: str) -> set[str]:
+    """Only a complete mode-only patch can stand in for textual hunks."""
+    return {
+        path
+        for path, chunk in split_unified_diff_by_file(diff_text)
+        if re.fullmatch(r"diff --git [^\n]+\nold mode [0-7]{6}\nnew mode [0-7]{6}\n?", chunk)
+    }
 
 
 def extract_delta_hunk_lines(delta_diff_text: str) -> dict[str, tuple[set[int], set[int]]]:
@@ -2620,6 +2672,9 @@ class ReviewOrchestrator:
         total_unchanged = 0
         total_reduced = 0
         total_refuted = 0
+        mode_only_paths = (
+            _mode_only_delta_paths(diff_text) if use_delta and "\nold mode " in diff_text else set()
+        )
 
         for b_key, routed_pairs in grouped_items.items():
             binding = grouped_bindings[b_key]
@@ -2647,7 +2702,9 @@ class ReviewOrchestrator:
                 delta_paths = {_normalize_rel_path(path) for path in changed_files}
                 for candidate in batch_candidates:
                     path = _normalize_rel_path(candidate.file_path)
-                    if path in delta_paths and (not path or not any(hunks.get(path, ()))):
+                    if path in delta_paths and (
+                        not path or (path not in mode_only_paths and not any(hunks.get(path, ())))
+                    ):
                         missing_context_ids.add(candidate.id)
                     for anchor in (candidate.changed_anchor, candidate.impact_anchor):
                         if anchor is None or anchor.side != "prev":
