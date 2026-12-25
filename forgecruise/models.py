@@ -1020,6 +1020,30 @@ class EffectiveRunnerIdentity(BaseModel):
     source: str = Field(default="default", min_length=1)
 
 
+class SkepticBatchSummary(BaseModel):
+    """Per-binding Judge/Skeptic batch execution telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verifier_identity: EffectiveRunnerIdentity
+    relation: (
+        Literal[
+            "same_model",
+            "heterogeneous_model",
+            "heterogeneous_runner",
+            "unknown_default",
+        ]
+        | None
+    ) = None
+    submitted_finding_ids: list[str] = Field(default_factory=list)
+    completed: bool = False
+    unchanged_confirmed_count: int = Field(default=0, ge=0)
+    severity_reduced_count: int = Field(default=0, ge=0)
+    refuted_count: int = Field(default=0, ge=0)
+    unadjudicated_count: int = Field(default=0, ge=0)
+    error: str | None = None
+
+
 class SkepticExecutionSummary(BaseModel):
     """Structured telemetry capturing whether Skeptic verification ran or was skipped."""
 
@@ -1031,6 +1055,9 @@ class SkepticExecutionSummary(BaseModel):
     candidate_count: int = Field(default=0, ge=0)
     confirmed_count: int = Field(default=0, ge=0)
     refuted_count: int = Field(default=0, ge=0)
+    unchanged_confirmed_count: int = Field(default=0, ge=0)
+    severity_reduced_count: int = Field(default=0, ge=0)
+    unadjudicated_count: int = Field(default=0, ge=0)
     skip_reason: str | None = None
     relation: (
         Literal[
@@ -1043,6 +1070,10 @@ class SkepticExecutionSummary(BaseModel):
     ) = None
     reviewer_identity: EffectiveRunnerIdentity | None = None
     verifier_identity: EffectiveRunnerIdentity | None = None
+    batches: list[SkepticBatchSummary] = Field(default_factory=list)
+    unadjudicated_finding_ids: list[str] = Field(default_factory=list)
+    unadjudicated_reasons: dict[str, str] = Field(default_factory=dict)
+    verdict_rationales: dict[str, str] = Field(default_factory=dict)
 
 
 class FindingVerificationVerdict(BaseModel):

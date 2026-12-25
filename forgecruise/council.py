@@ -26,6 +26,7 @@ from forgecruise.models import (
     ReviewMode,
     ReviewRequest,
     ReviewResult,
+    SkepticExecutionSummary,
     SpecContract,
     SpecKind,
 )
@@ -117,7 +118,16 @@ SEAT_CATALOG: tuple[SeatCharter, ...] = (
             "Audit the 6 AGENTS.md core invariants (`-c core.hooksPath=/dev/null` on all git "
             "subprocesses, symlink/path boundaries, sanitized subprocess env scrubbing, "
             "read-only FastAPI/SSE endpoints, epistemic reviewer isolation with zero lessons, "
-            "and clean tool-repo hygiene) plus command/path/markdown injection and secret safety."
+            "and clean tool-repo hygiene) plus command/path/markdown injection and secret safety. "
+            "Require a concrete reachable trigger and real consequence (wrong functional output, "
+            "runtime crash, data corruption/loss, unauthorized disclosure, or approval/boundary "
+            "bypass) for blocking severity. Treat local-host TOCTOU filesystem race conditions "
+            "assuming concurrent local write access (a tracked escaping symlink needs no hostile "
+            "local writer and remains blocking), speculative Markdown/prompt injection via "
+            "malformed filenames without proven disclosure or execution consequence, and "
+            "hypothetical forced history rollbacks (`git reset --hard`) of protected target "
+            "branches without a concrete breach of an active contract as rebuttable non-blocking "
+            "(`minor`) presumptions unless a concrete trigger and consequence are proven."
         ),
     ),
     SeatCharter(
@@ -125,7 +135,13 @@ SEAT_CATALOG: tuple[SeatCharter, ...] = (
         label="Tests, Regression & Rollback",
         focus=(
             "Audit missing regression and failure-path tests, test flakiness or nondeterminism, "
-            "hot-path performance budgets, and rollback safety."
+            "hot-path performance budgets, and rollback safety. Require a concrete reachable "
+            "trigger and real behavioral regression or contract breach (wrong functional output, "
+            "runtime crash, data corruption/loss, unauthorized disclosure, or approval/boundary "
+            "bypass) for blocking severity; treat recursive defensive layering, stylistic "
+            "preferences, and pure 'add a test' suggestions without a concrete behavioral "
+            "regression as rebuttable non-blocking (`minor`) presumptions while preserving "
+            "explicit Spec requirements."
         ),
     ),
     SeatCharter(
@@ -324,7 +340,11 @@ class CouncilExecutionResult:
     def executed_reviewer_identities(self) -> tuple[tuple[str, str | None], ...]:
         seen: list[tuple[str, str | None]] = []
         for seat in self.seat_results:
-            if seat.status != "ok" or seat.review_result is None:
+            if (
+                seat.status != "ok"
+                or seat.review_result is None
+                or seat.review_result.completion_status != ReviewCompletionStatus.COMPLETE
+            ):
                 continue
             eff_runner = seat_effective_runner_name(seat)
             if eff_runner is None:
@@ -345,7 +365,11 @@ class CouncilExecutionResult:
         for finding in findings:
             matched_any = False
             for seat in self.seat_results:
-                if seat.status != "ok" or seat.review_result is None:
+                if (
+                    seat.status != "ok"
+                    or seat.review_result is None
+                    or seat.review_result.completion_status != ReviewCompletionStatus.COMPLETE
+                ):
                     continue
                 eff_runner = seat_effective_runner_name(seat)
                 if eff_runner is None:
@@ -2183,6 +2207,74 @@ def format_seat_note_cell(seat: CouncilSeatResult) -> str:
     return _escape_md_cell(redact_text(raw))
 
 
+def format_judge_summary_markdown(
+    skeptic_summary: SkepticExecutionSummary | None,
+) -> list[str]:
+    """Render concise, redacted Markdown lines for Council Judge / Skeptic adjudication."""
+    if skeptic_summary is None:
+        return []
+    if not skeptic_summary.invoked and skeptic_summary.unadjudicated_count <= 0:
+        if skeptic_summary.candidate_count <= 0 or skeptic_summary.skip_reason is None:
+            return []
+        return [
+            "",
+            "### Council Judge",
+            (
+                f"- **Status:** skipped (`{_escape_md_cell(skeptic_summary.skip_reason)}`), "
+                f"{skeptic_summary.candidate_count} candidate(s) preserved unadjudicated."
+            ),
+        ]
+
+    lines = ["", "### Council Judge"]
+    if skeptic_summary.invoked:
+        lines.append(
+            "- **Adjudication:** "
+            f"{skeptic_summary.unchanged_confirmed_count} unchanged confirmed, "
+            f"{skeptic_summary.severity_reduced_count} severity reduced, "
+            f"{skeptic_summary.refuted_count} refuted, "
+            f"{skeptic_summary.unadjudicated_count} unadjudicated "
+            f"(candidates={skeptic_summary.candidate_count}, "
+            f"completed={skeptic_summary.completed})."
+        )
+    else:
+        reason = skeptic_summary.skip_reason or "no_independent_judge"
+        lines.append(
+            f"- **Adjudication:** skipped (`{_escape_md_cell(reason)}`), "
+            f"{skeptic_summary.unadjudicated_count} unadjudicated "
+            f"(candidates={skeptic_summary.candidate_count})."
+        )
+
+    if skeptic_summary.batches:
+        for idx, batch in enumerate(skeptic_summary.batches, start=1):
+            ver_model = batch.verifier_identity.requested_model or "default"
+            ver_kind = _escape_md_cell(batch.verifier_identity.runner_kind)
+            ver_label = f"`{ver_kind}/{_escape_md_cell(ver_model)}`"
+            status_label = "ok" if batch.completed else "failed"
+            err_note = f" — {_escape_md_cell(redact_text(batch.error))}" if batch.error else ""
+            lines.append(
+                f"- **Batch {idx} ({ver_label}, `{status_label}`):** "
+                f"{len(batch.submitted_finding_ids)} submitted "
+                f"({batch.unchanged_confirmed_count} unchanged confirmed, "
+                f"{batch.severity_reduced_count} severity reduced, "
+                f"{batch.refuted_count} refuted, "
+                f"{batch.unadjudicated_count} unadjudicated){err_note}"
+            )
+    elif skeptic_summary.verifier_identity is not None and skeptic_summary.invoked:
+        ver_model = skeptic_summary.verifier_identity.requested_model or "default"
+        lines.append(
+            f"- **Judge:** `{_escape_md_cell(skeptic_summary.verifier_identity.runner_kind)}/"
+            f"{_escape_md_cell(ver_model)}`"
+        )
+
+    if skeptic_summary.verdict_rationales:
+        for fid, rationale in list(skeptic_summary.verdict_rationales.items())[:10]:
+            cleaned = _escape_md_cell(redact_text(rationale))
+            if cleaned:
+                lines.append(f"- `{_escape_md_cell(fid)}`: {cleaned}")
+
+    return lines
+
+
 def format_engine_council_comment(
     result: CouncilExecutionResult,
     *,
@@ -2190,6 +2282,8 @@ def format_engine_council_comment(
     round_num: int | None = None,
     findings: Sequence[ReviewFinding] | None = None,
     verdict: CouncilVerdict | None = None,
+    base_sha: str | None = None,
+    skeptic_summary: SkepticExecutionSummary | None = None,
 ) -> str:
     """Render a concise, redacted Markdown PR comment for engine Council review."""
     eff_findings = list(findings) if findings is not None else list(result.findings)
@@ -2197,6 +2291,9 @@ def format_engine_council_comment(
         verdict
         if verdict is not None
         else compute_engine_council_verdict(complete=result.complete, findings=eff_findings)
+    )
+    eff_skeptic = (
+        skeptic_summary if skeptic_summary is not None else result.merged_result.skeptic_summary
     )
     trigger_label = result.plan.trigger.value if result.plan.trigger is not None else "unknown"
     mode_label = result.plan.effective_mode
@@ -2230,10 +2327,13 @@ def format_engine_council_comment(
         "",
         f"- **Trigger:** `{trigger_label}`",
         f"- **Mode:** `{mode_label}`",
+        "- **Review Mode:** `full_council`",
         f"- **Verdict:** `{eff_verdict.value}`",
         f"- **Reviewed Commit:** `{head_sha}`",
-        f"- **Seats:** {succeeded_n}/{result.plan.seats} succeeded",
     ]
+    if base_sha:
+        lines.append(f"- **Refs:** `{base_sha[:12]}..{head_sha[:12]}`")
+    lines.append(f"- **Seats:** {succeeded_n}/{result.plan.seats} succeeded")
     if reassigned_n > 0:
         homogeneity_note = (
             " (degraded homogeneity)" if degraded_homogeneity else " (homogeneity unchanged)"
@@ -2276,6 +2376,8 @@ def format_engine_council_comment(
             lines.append(
                 f"- **[{item.severity.value.upper()}]** `{item.category}` {loc} — **{item.title}**"
             )
+
+    lines.extend(format_judge_summary_markdown(eff_skeptic))
 
     if not result.complete and result.error_summary:
         lines.extend(["", f"> **Incomplete:** {redact_text(result.error_summary)}"])

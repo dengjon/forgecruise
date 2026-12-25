@@ -1116,13 +1116,34 @@ def build_review_prompt(
 
     if is_skeptic:
         rubric_lines = [
-            "## Adversarial False-Positive Verification Mandate",
+            "## Adversarial False-Positive Verification Mandate (Council Judge)",
             "- Verify every candidate finding's factual premises directly against the actual "
             "code lines in the read-only worktree, checking callers, upstream guards, type "
             "invariants, and explicit Spec Contract clauses.",
+            "- Require a concrete, reachable trigger and real consequence (wrong functional "
+            "output, runtime crash, data corruption/loss, unauthorized disclosure, or "
+            "approval/boundary bypass) for any finding to remain merge-blocking (`blocker` or "
+            "`major`).",
             "- Challenge speculative, unreachable, already-guarded, or out-of-spec claims: "
-            "set `confirmed: false` with concrete file:line or Spec rationale whenever a "
+            "set `confirmed: false` with concrete `file:line` or Spec rationale whenever a "
             "candidate finding is a false positive or mischaracterizes the code.",
+            "- Rebuttable Non-Blocking Presumptions — downgrade to `minor` advisory "
+            '(`confirmed: true`, `adjusted_severity: "minor"`) unless a concrete, reachable '
+            "trigger and real consequence are proven:",
+            "  1. Local-host TOCTOU filesystem race conditions assuming concurrent local write "
+            "access (note: a tracked escaping symlink needs no hostile local writer and remains "
+            "blocking).",
+            "  2. Speculative Markdown/prompt injection via malformed filenames without a proven "
+            "disclosure or execution consequence.",
+            "  3. Hypothetical forced history rollbacks (`git reset --hard`) of protected target "
+            "branches without a concrete breach of an active contract.",
+            '  4. Recursive defensive layering, stylistic preferences, or pure "add a test" '
+            "suggestions without a concrete behavioral regression.",
+            "- Preserve explicit Spec Contract requirements: never refute or downgrade a finding "
+            "that proves a violation of an explicit Spec requirement.",
+            "- Missing reviewer context is NEVER grounds for refutation: if you cannot verify a "
+            "referenced file or caller from the read-only worktree, preserve the finding "
+            "(`confirmed: true`) or report `incomplete_reason` rather than refuting it.",
             "- Confirm genuine defects (`confirmed: true`) only when the claimed failure path "
             "is demonstrably real; optionally set `adjusted_severity` to a strictly lower "
             "severity (`major|minor|nit`) if the real defect is non-blocking or overstated.",
