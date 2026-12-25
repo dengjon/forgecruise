@@ -6,7 +6,6 @@ import contextlib
 from datetime import UTC, datetime
 from pathlib import Path
 
-from forgecruise.engine._helpers import build_handoff_envelope
 from forgecruise.engine._pr_guard import external_merge_error, validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import HandoffError
@@ -106,8 +105,6 @@ class RunReconciler:
 
     def _recover_boundary_handoffs(self, specs: dict[str, SpecContract]) -> None:
         """Replay a committed pause only over its exact pre-publication fc/state blob."""
-        channel = self.runtime.handoff_channel
-        assert channel is not None
         host = self.runtime.config.resolved_host_id()
         store = self.runtime.store
         for run in store.list_runs(phases=[RunPhase.NEEDS_HUMAN]):
@@ -136,19 +133,15 @@ class RunReconciler:
             ):
                 continue
             with contextlib.suppress(HandoffError, OSError, ValueError):
-                env = build_handoff_envelope(
-                    project_id=self.runtime.project_id,
+                self.runtime.publish_handoff_state(
+                    expected_blob_oid=payload["handoff_predecessor"],
                     spec=spec,
                     run=run,
-                    executor_host=host,
                     stage=HandoffStage(payload.get("handoff_stage", "")),
                     state=HandoffState.NEEDS_HUMAN,
                     gate=run.needs_human_gate,
                     reason=run.status_reason or "",
                     error_excerpt=run.status_reason or "",
-                )
-                channel.publish_envelope(
-                    env, execution_id=run.id, expected_blob_oid=payload["handoff_predecessor"]
                 )
 
     def _recover_external_merge(

@@ -555,6 +555,13 @@ def _validate_boundary_resume_context(
             raise ValueError(
                 f"Gate #2 handoff mode or executor changed for {latest.id}; retry instead."
             )
+        if not spec.is_promotion:
+            # Older pauses could advertise a waiver even when ls-remote failed.
+            remote = ev_payload.get("publication_remote_sha", "unavailable")
+            if remote is not None and (
+                not isinstance(remote, str) or not _FULL_HEX_SHA_RE.fullmatch(remote)
+            ):
+                raise ValueError(f"Missing publication evidence for {latest.id}. Retry instead.")
         paused_spec_sha = ev_payload.get("spec_sha")
         if ev_payload.get("head_sha") != latest.head_sha:
             raise ValueError(f"Missing or stale Gate #2 HEAD evidence for {latest.id}")

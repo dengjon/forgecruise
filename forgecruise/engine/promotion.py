@@ -59,26 +59,34 @@ class PromotionEnvelope:
                 or other.status != SpecStatus.MERGED
             ):
                 continue
-            for run in self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
-                # A rolled-back or unidentifiable squash cannot exclude source history.
-                if (
-                    run.head_sha
-                    and run.head_sha not in heads
-                    and run.merge_sha
+            runs = self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED])
+            if not runs:
+                raise WorkspaceError(f"Missing prior Promotion run for {other.id}")
+            for run in runs:
+                # Never drop an uncertain exclusion: that would restore the old member grants.
+                head = run.head_sha
+                if not head or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+                    raise WorkspaceError(f"Missing prior Promotion head for {other.id}")
+                # Direct ancestry proves landing even when a host returned only "merged".
+                # A squash needs separate evidence before its head can narrow the audit.
+                if not self._is_commit_ancestor(head, target_sha) and not (
+                    run.merge_sha
                     and re.fullmatch(r"[0-9a-fA-F]{40}", run.merge_sha)
                     and self._is_commit_ancestor(run.merge_sha, target_sha)
                 ):
-                    heads.append(run.head_sha)
+                    raise WorkspaceError(
+                        f"Cannot confirm prior Promotion {other.id} landed on {target_branch}"
+                    )
+                if head not in heads:
+                    heads.append(head)
         return heads
-
-    def _commit_exists(self, sha: str) -> bool:
-        proc = self.runtime.run_target_git(["rev-parse", "--verify", f"{sha}^{{commit}}"])
-        return proc.returncode == 0
 
     def _is_commit_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
         proc = self.runtime.run_target_git(
             ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha], check=False
         )
+        if proc.returncode not in (0, 1):
+            raise WorkspaceError(f"Cannot verify Promotion ancestry: {proc.stderr.strip()}")
         return proc.returncode == 0
 
     def is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:
@@ -108,14 +116,17 @@ class PromotionEnvelope:
             return False
         if commits_ahead <= 0:
             return False
-        source_sha = self.runtime.resolve_target_branch_sha(source_branch)
-        prior_heads = self._prior_promoted_source_heads(
-            source_branch,
-            spec.target_branch,
-            all_specs,
-            target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
-        )
-        return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
+        try:
+            source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+            prior_heads = self._prior_promoted_source_heads(
+                source_branch,
+                spec.target_branch,
+                all_specs,
+                target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
+            )
+            return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
+        except WorkspaceError:
+            return False
 
     def select_unpromoted_members(
         self,
@@ -141,7 +152,7 @@ class PromotionEnvelope:
             "--format=%s",
             source_sha,
             f"^{target_sha}",
-            *(f"^{p}" for p in prior_heads if self._commit_exists(p)),
+            *(f"^{p}" for p in prior_heads),
         ]
         log_proc = self.runtime.run_target_git(log_args, check=False)
         unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
@@ -353,21 +364,25 @@ class PromotionCoordinator(PromotionEnvelope):
         all_specs = self.runtime.spec_store.list_specs(include_archived=True)
         target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         audit_base_sha = merge_base_sha
-        for p_head in self._prior_promoted_source_heads(
-            source_branch, target_branch, all_specs, target_sha=target_sha
-        ):
-            if (
-                p_head != head_sha
-                and self._is_commit_ancestor(audit_base_sha, p_head)
-                and self._is_commit_ancestor(p_head, head_sha)
+        try:
+            for p_head in self._prior_promoted_source_heads(
+                source_branch, target_branch, all_specs, target_sha=target_sha
             ):
-                audit_base_sha = p_head
-        unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
-            spec,
-            source_sha=head_sha,
-            target_sha=target_sha,
-            audit_base_sha=audit_base_sha,
-        )
+                if (
+                    p_head != head_sha
+                    and self._is_commit_ancestor(audit_base_sha, p_head)
+                    and self._is_commit_ancestor(p_head, head_sha)
+                ):
+                    audit_base_sha = p_head
+            unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
+                spec,
+                source_sha=head_sha,
+                target_sha=target_sha,
+                audit_base_sha=audit_base_sha,
+            )
+        except WorkspaceError as exc:
+            return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
+
         if audit_base_sha != merge_base_sha:
             run = self.runtime.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
 

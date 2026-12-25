@@ -53,11 +53,13 @@ from forgecruise.engine._helpers import (
     safe_report_worktree_status,
 )
 from forgecruise.handoff import (
+    _UNSET,
     ArchiveVersionMismatchError,
     ControlPlaneSyncer,
     GitStateChannel,
     HandoffError,
 )
+from forgecruise.hosts import GitHostError
 from forgecruise.models import (
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
@@ -73,6 +75,7 @@ from forgecruise.models import (
     ReasoningEffort,
     RunPhase,
     RunRecord,
+    RunStage,
     SpecContract,
     SpecStatus,
     StepKind,
@@ -694,9 +697,9 @@ class EngineRuntime:
         """Fail closed deterministically if target-relative merge alters review-sensitive files.
 
         Never runs a synchronous LLM review inside `audit_promotion` (which executes on the
-        scheduler control thread and during `run_approve_pr`). Honors `integration_review=False`.
+        scheduler control thread and during `run_approve_pr`). Only Promotions may skip this audit.
         """
-        if not envelope.integration_review:
+        if envelope.is_promotion and not envelope.integration_review:
             return
         assert run.base_sha
         paths = sorted(
@@ -872,12 +875,15 @@ class EngineRuntime:
         current = self.spec_store.get_spec(run.spec_id)
         if not current.is_promotion or not run.base_sha or run.head_sha != trial.head_sha:
             return False
-        _, _, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
-            current,
-            source_sha=trial.head_sha,
-            target_sha=trial.target_sha,
-            audit_base_sha=run.base_sha,
-        )
+        try:
+            _, _, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+                current,
+                source_sha=trial.head_sha,
+                target_sha=trial.target_sha,
+                audit_base_sha=run.base_sha,
+            )
+        except WorkspaceError:
+            return False
         return digest == trial.envelope_digest
 
     def regate_promotion(
@@ -908,36 +914,39 @@ class EngineRuntime:
         if not run.head_sha or not run.base_sha or not current.is_promotion:
             return self.pause_cb(spec, run, "Missing Promotion authorization inputs")
 
-        # Reject target branch rollbacks or non-linear history divergence from `run.base_sha`
-        # without attempting to recompute a replacement diff inside `regate_promotion`.
-        if target_sha and target_sha != run.base_sha:
-            anc = self.run_target_git(
-                ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
-            )
-            if anc.returncode != 0 and not self._is_prior_squash_base_intact(
-                current, run.base_sha, target_sha
-            ):
-                invalidated = run.model_copy(
-                    update={
-                        "boundary_approval": None,
-                        "pr_approved": False,
-                        "pause_revision": run.pause_revision + 1,
-                    }
+        try:
+            # Reject target branch rollbacks or non-linear history divergence from `run.base_sha`
+            # without attempting to recompute a replacement diff inside `regate_promotion`.
+            if target_sha and target_sha != run.base_sha:
+                anc = self.run_target_git(
+                    ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
                 )
-                return self.pause_cb(
-                    current,
-                    invalidated,
-                    "Promotion target branch history moved backward or diverged from audited "
-                    "base_sha; retry to re-audit.",
-                    handoff_stage=HandoffStage.CONVERGE,
-                )
+                if anc.returncode != 0 and not self._is_prior_squash_base_intact(
+                    current, run.base_sha, target_sha
+                ):
+                    invalidated = run.model_copy(
+                        update={
+                            "boundary_approval": None,
+                            "pr_approved": False,
+                            "pause_revision": run.pause_revision + 1,
+                        }
+                    )
+                    return self.pause_cb(
+                        current,
+                        invalidated,
+                        "Promotion target branch history moved backward or diverged from audited "
+                        "base_sha; retry to re-audit.",
+                        handoff_stage=HandoffStage.CONVERGE,
+                    )
 
-        _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
-            current,
-            source_sha=run.head_sha,
-            target_sha=target_sha,
-            audit_base_sha=run.base_sha,
-        )
+            _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+                current,
+                source_sha=run.head_sha,
+                target_sha=target_sha,
+                audit_base_sha=run.base_sha,
+            )
+        except WorkspaceError as exc:
+            return self.pause_cb(current, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
         grant = run.boundary_approval
         if grant is not None and digest != grant.spec_sha:
             reason = (
@@ -1128,6 +1137,7 @@ class EngineRuntime:
         gate: NeedsHumanGate | None = None,
         reason: str = "",
         error_excerpt: str = "",
+        expected_blob_oid: str | None = _UNSET,
     ) -> None:
         if not self.handoff_enabled():
             return
@@ -1143,7 +1153,9 @@ class EngineRuntime:
             reason=reason,
             error_excerpt=error_excerpt,
         )
-        self.handoff_channel.publish_envelope(env, execution_id=run.id)
+        self.handoff_channel.publish_envelope(
+            env, execution_id=run.id, expected_blob_oid=expected_blob_oid
+        )
 
     def finalize_archived_spec(
         self,
@@ -1332,15 +1344,6 @@ class EngineRuntime:
         if boundary_check is not None:
             updates["boundary_check"] = boundary_check
         payload = dict(extra_event_payload or {})
-        if handoff_stage is not None and self.handoff_enabled() and boundary_check is not None:
-            payload["handoff_stage"] = handoff_stage.value
-            payload["contract_sha"] = compute_spec_sha(spec)
-            # Pin the predecessor so startup can replay only this interrupted publication.
-            assert self.handoff_channel is not None
-            with contextlib.suppress(HandoffError, OSError):
-                _, payload["handoff_predecessor"] = self.handoff_channel.get_envelope_with_oid(
-                    self.channel_project_id(), spec.id
-                )
         paused = self.store.pause_run(run.model_copy(update=updates), payload)
         self.safe_report_worktree_status(
             paused.worktree_path,
@@ -1349,10 +1352,11 @@ class EngineRuntime:
             needs_attention=True,
         )
         if handoff_stage is not None and self.handoff_enabled():
-            with contextlib.suppress(HandoffError):
+            with contextlib.suppress(HandoffError, OSError):
                 self.publish_handoff_state(
                     spec=spec,
                     run=paused,
+                    expected_blob_oid=payload.get("handoff_predecessor", _UNSET),
                     stage=handoff_stage,
                     state=HandoffState.NEEDS_HUMAN,
                     gate=gate,
@@ -1391,6 +1395,30 @@ class EngineRuntime:
         """Return `(ok, sha_or_none)` from authenticated `git ls-remote origin`."""
         return self.git_ops.ls_remote_branch_sha(branch_name)
 
+    def _publication_baseline(self, run: RunRecord) -> dict[str, Any] | None:
+        """Distinguish an absent branch or PR from unavailable publication evidence."""
+        remote_sha = None
+        if self.should_check_remote_publication() and self.has_target_origin():
+            ok, remote_sha = self.ls_remote_branch_sha(run.branch_name)
+            if not ok:
+                # Retry this read once before making a retained candidate retry-only.
+                ok, remote_sha = self.ls_remote_branch_sha(run.branch_name)
+            if not ok or (remote_sha is not None and not _FULL_HEX_SHA_RE.fullmatch(remote_sha)):
+                return None
+        try:
+            pr = self.host.get_pull_request(branch_name=run.branch_name, pr_number=run.pr_number)
+        except (GitHostError, WorkspaceError, OSError):
+            return None
+        if (run.pr_number is not None and (not pr or pr.number != run.pr_number)) or (
+            pr and not pr.head_sha
+        ):
+            return None
+        return {
+            "publication_remote_sha": remote_sha,
+            "publication_pr_number": pr.number if pr else None,
+            "publication_pr_sha": pr.head_sha if pr else None,
+        }
+
     def pause_path(
         self,
         spec: SpecContract,
@@ -1426,6 +1454,51 @@ class EngineRuntime:
                 }
             )
 
+        extra_payload: dict[str, Any] = {
+            "spec_sha": spec_sha or compute_spec_sha(spec),
+            "policy_digest": self.boundary_policy_digest(),
+            "base_sha": run.base_sha,
+            "head_sha": run.head_sha,
+            "handoff_mode": self.config.handoff_mode.value,
+            "executor_host": run.executor_host,
+        }
+        if self.handoff_enabled():
+            assert self.handoff_channel is not None
+            handoff_stage = handoff_stage or (
+                HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+            )
+            extra_payload["handoff_stage"] = handoff_stage.value
+            extra_payload["contract_sha"] = compute_spec_sha(spec)
+            # Persist the same CAS condition used by initial publication and startup replay.
+            try:
+                _, extra_payload["handoff_predecessor"] = (
+                    self.handoff_channel.get_envelope_with_oid(self.channel_project_id(), spec.id)
+                )
+            except (HandoffError, OSError):
+                handoff_stage = None
+                reason += " Cannot pin fc/state predecessor. Retry after restoring access."
+
+        if not spec.is_promotion and eff_check.waivable:
+            baseline = self._publication_baseline(run)
+            if baseline is None:
+                reason += " Publication evidence unavailable. Retry after restoring access."
+            else:
+                extra_payload.update(baseline)
+
+        if eff_check.waivable and (
+            (self.handoff_enabled() and "handoff_predecessor" not in extra_payload)
+            or (not spec.is_promotion and "publication_remote_sha" not in extra_payload)
+        ):
+            eff_check = eff_check.model_copy(
+                update={
+                    "waivable": False,
+                    "nonwaivable_reasons": [BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+                    "reason": reason,
+                }
+            )
+        extra_payload["waivable"] = eff_check.waivable
+        extra_payload["nonwaivable_reasons"] = [r.value for r in eff_check.nonwaivable_reasons]
+
         safe_project_flag = _sanitize_cli_project_flag(self.cli_flag)
         if eff_check.waivable and run.head_sha and _FULL_HEX_SHA_RE.fullmatch(run.head_sha.strip()):
             suggested_cli = (
@@ -1436,32 +1509,6 @@ class EngineRuntime:
         else:
             suggested_cli = self.build_retry_cli(spec.id)
 
-        extra_payload: dict[str, Any] = {
-            "spec_sha": spec_sha or compute_spec_sha(spec),
-            "policy_digest": self.boundary_policy_digest(),
-            "base_sha": run.base_sha,
-            "head_sha": run.head_sha,
-            "handoff_mode": self.config.handoff_mode.value,
-            "executor_host": run.executor_host,
-            "waivable": eff_check.waivable,
-            "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
-        }
-        if not spec.is_promotion and eff_check.waivable:
-            # Freeze the live remote publication baseline when online so pause and resume compare
-            # authoritative remote state rather than a potentially stale tracking ref.
-            if self.should_check_remote_publication() and self.has_target_origin():
-                ls_ok, ls_sha = self.ls_remote_branch_sha(run.branch_name)
-                extra_payload["publication_remote_sha"] = ls_sha if ls_ok else "unavailable"
-            else:
-                extra_payload["publication_remote_sha"] = None
-            pr = self.safe_get_pull_request(
-                branch_name=run.branch_name,
-                pr_number=run.pr_number,
-                spec_id=spec.id,
-                run_id=run.id,
-            )
-            extra_payload["publication_pr_number"] = pr.number if pr else run.pr_number
-            extra_payload["publication_pr_sha"] = pr.head_sha if pr else None
         if spec.is_promotion and spec.promote_from:
             remote_proc = self.run_target_git(
                 ["rev-parse", "--verify", f"refs/remotes/origin/{spec.promote_from}"],
