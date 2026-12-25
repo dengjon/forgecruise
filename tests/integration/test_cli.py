@@ -2009,6 +2009,161 @@ def test_cli_doctor_reports_orca_cli_and_runtime_health(
     assert all("open" not in cmd for cmd in seen_calls)
 
 
+def test_cli_doctor_orca_runtime_installed_agents_stage_effort_and_linux_hint(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import forgecruise.doctor as doctor_mod
+    from forgecruise.config import OrcaConfig, SandboxKind
+    from forgecruise.models import ReasoningEffort
+
+    repo = git_repo_factory(tmp_path / "orca-doctor-hardened")
+    fake_orca_bin = tmp_path / "orca-ide-mock"
+    fake_orca_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_orca_bin.chmod(0o755)
+
+    status_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {
+            "app": {"running": True},
+            "runtime": {"reachable": True, "state": "ready"},
+        },
+    }
+    installed_payload: dict[str, Any] = {
+        "ok": True,
+        "result": {"agents": [{"id": "codex", "installed": True}, {"id": "claude"}]},
+    }
+
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "status", lambda self: status_payload)
+    monkeypatch.setattr(doctor_mod.OrcaCLIClient, "agent_installed", lambda self: installed_payload)
+
+    def _save(
+        *,
+        runner: RunnerKind = RunnerKind.ORCA,
+        converge_runner: RunnerKind | None = None,
+        coding_model: str | None = None,
+        coding_effort: ReasoningEffort | None = None,
+        converge_model: str | None = None,
+        converge_effort: ReasoningEffort | None = None,
+        coding_agent: str = "codex",
+        cli_bin: str | None = str(fake_orca_bin),
+    ) -> None:
+        save_config(
+            repo,
+            ProjectConfig(
+                project_name="orca-doc-hardened",
+                default_branch="main",
+                sandbox=SandboxKind.ORCA,
+                runner=runner,
+                review_runner=RunnerKind.MOCK,
+                converge_runner=converge_runner,
+                coding_model=coding_model,
+                coding_effort=coding_effort,
+                converge_model=converge_model,
+                converge_effort=converge_effort,
+                host=HostKind.LOCAL,
+                orca=OrcaConfig(cli_bin=cli_bin, coding_agent=coding_agent),
+            ),
+        )
+
+    # 1. Runtime reachable=True & state=ready + installed coding_agent -> healthy
+    _save(coding_agent="codex", coding_model="gpt-5", coding_effort=ReasoningEffort.HIGH)
+    res_ok = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_ok.exit_code == 0, res_ok.stdout
+    assert json.loads(res_ok.stdout)["ok"] is True
+
+    # 2. runtime.reachable=false fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": False, "state": "ready"}},
+    }
+    res_unreach = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_unreach.exit_code == 1
+    data_unreach = json.loads(res_unreach.stdout)
+    assert data_unreach["ok"] is False
+    assert data_unreach["orca_status_ok"] is False
+    assert "runtime.reachable=false" in str(data_unreach["orca_error"])
+
+    # 3. runtime.state not in {"ready", "connected"} fails doctor
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "starting"}},
+    }
+    res_state = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_state.exit_code == 1
+    data_state = json.loads(res_state.stdout)
+    assert data_state["ok"] is False
+    assert "runtime.state='starting'" in str(data_state["orca_error"])
+
+    # 4. Missing configured coding_agent in `agent installed` fails with installed IDs
+    status_payload = {
+        "ok": True,
+        "result": {"app": {"running": True}, "runtime": {"reachable": True, "state": "connected"}},
+    }
+    _save(coding_agent="antigravity")
+    res_agent = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_agent.exit_code == 1
+    data_agent = json.loads(res_agent.stdout)
+    assert data_agent["ok"] is False
+    assert "antigravity" in str(data_agent["orca_error"])
+    assert "codex" in str(data_agent["orca_error"])
+
+    # 5. Best-effort degradation when `agent installed` returns no `agents` list
+    installed_payload = {"ok": True, "result": {}}
+    res_degrade = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_degrade.exit_code == 0, res_degrade.stdout
+    assert json.loads(res_degrade.stdout)["ok"] is True
+
+    # 6. Stage-aware (model, effort): sandbox=orca + headless runner + coding_effort=high PASSES
+    _save(runner=RunnerKind.MOCK, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_headless = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_headless.exit_code == 0, res_headless.stdout
+    assert json.loads(res_headless.stdout)["ok"] is True
+
+    # 7. Stage-aware (model, effort): runner=orca + coding_effort=high without coding_model FAILS
+    _save(runner=RunnerKind.ORCA, coding_model=None, coding_effort=ReasoningEffort.HIGH)
+    res_no_model = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_no_model.exit_code == 1
+    data_no_model = json.loads(res_no_model.stdout)
+    assert data_no_model["ok"] is False
+    assert "coding_model" in str(data_no_model["orca_error"])
+    assert "coding_effort: null" in str(data_no_model["orca_error"])
+
+    # 8. Stage-aware: converge_runner=orca + converge_effort=high without model FAILS
+    _save(
+        runner=RunnerKind.MOCK,
+        converge_runner=RunnerKind.ORCA,
+        coding_effort=ReasoningEffort.HIGH,
+        converge_model=None,
+        converge_effort=ReasoningEffort.HIGH,
+    )
+    res_conv = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_conv.exit_code == 1
+    data_conv = json.loads(res_conv.stdout)
+    assert data_conv["ok"] is False
+    assert "converge" in str(data_conv["orca_error"])
+    assert "converge_model" in str(data_conv["orca_error"])
+
+    # 9. Linux missing `orca-ide` surfaces shim & local.yaml hint
+    _save(runner=RunnerKind.MOCK, cli_bin=None)
+    monkeypatch.setattr(doctor_mod.sys, "platform", "linux")
+    monkeypatch.setattr(doctor_mod, "resolve_orca_cli_bin", lambda _bin: "orca-ide")
+    real_which = doctor_mod.shutil.which
+    monkeypatch.setattr(
+        doctor_mod.shutil,
+        "which",
+        lambda name: None if name == "orca-ide" else real_which(name),
+    )
+    res_hint = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_hint.exit_code == 1
+    data_hint = json.loads(res_hint.stdout)
+    assert data_hint["ok"] is False
+    assert "~/.config/orca/linux-orca-cli-shim/orca-ide" in str(data_hint["orca_error"])
+    assert "orca.cli_bin" in str(data_hint["orca_error"])
+    assert "local.yaml" in str(data_hint["orca_error"])
+
+
 def test_cli_run_once_drain_executes_multi_wave_parallel_and_dependent_dag(
     tmp_path: Path,
     git_repo_factory: Callable[[Path], Path],
@@ -3404,3 +3559,175 @@ def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
     assert rev_data["round"] == 0
     assert rev_data["completion_status"] == "complete"
     assert rev_data["worktree"] == str(wt_dir.resolve())
+
+
+def test_cli_doctor_council_readiness_matrix(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor` reports Council readiness cleanly without masking required runners."""
+    import os
+    import shutil
+
+    from forgecruise.config import CouncilMemberConfig, CouncilPolicyConfig, ReviewPolicyConfig
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-council-repo")
+    bin_dir = tmp_path / "council-bin"
+    bin_dir.mkdir()
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.5')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    # Ensure PATH has git + fake agy, and NO codex
+    real_which = shutil.which
+    git_dir = str(Path(real_which("git") or "/usr/bin/git").parent)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{git_dir}")
+    monkeypatch.setattr(
+        "forgecruise.doctor.shutil.which",
+        lambda name: (
+            str(fake_agy) if name == "agy" else (None if name == "codex" else real_which(name))
+        ),
+    )
+
+    # 1. Inapplicable Council: mode="auto" on MockRunner with empty members -> exit 0, inapplicable
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-mock",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_mock = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mock.exit_code == 0, res_mock.stdout
+    data_mock = json.loads(res_mock.stdout)
+    assert data_mock["ok"] is True
+    assert data_mock["council_ok"] is True
+    assert data_mock["council_readiness"]["applicable"] is False
+    assert data_mock["council_readiness"]["status"] == "inapplicable"
+
+    # 2. Healthy single CLI (agy) without required peer -> exit 0, status=ready
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-single",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_single = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_single.exit_code == 0, res_single.stdout
+    data_single = json.loads(res_single.stdout)
+    assert data_single["ok"] is True
+    assert data_single["council_readiness"]["status"] == "ready"
+
+    # 3. Degraded peer_runner warning: agy primary + [agy, codex], codex missing -> exit 0 + WARN
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-degraded",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_deg = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_deg.exit_code == 0, res_deg.stdout
+    data_deg = json.loads(res_deg.stdout)
+    assert data_deg["ok"] is True
+    assert data_deg["council_ok"] is True
+    assert data_deg["council_readiness"]["status"] == "degraded"
+    assert data_deg["council_readiness"]["degraded"] is True
+    assert "peer_runner" in (data_deg["council_readiness"]["warning"] or "")
+
+    res_deg_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_deg_table.exit_code == 0, res_deg_table.stdout
+    assert "Council Review" in res_deg_table.stdout
+    assert "WARN" in res_deg_table.stdout
+
+    # 4. Degraded Council warning MUST NEVER mask an independently required missing runner
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-no-mask",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_mask = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mask.exit_code == 1, res_mask.stdout
+    data_mask = json.loads(res_mask.stdout)
+    assert data_mask["ok"] is False
+    assert data_mask["council_readiness"]["status"] == "degraded"
+
+    # 5. fail_closed with missing Council member -> exit 1, council_ok=False, table FAIL
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-fail-closed",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="fail_closed",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_fc = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_fc.exit_code == 1, res_fc.stdout
+    data_fc = json.loads(res_fc.stdout)
+    assert data_fc["ok"] is False
+    assert data_fc["council_ok"] is False
+    assert data_fc["council_readiness"]["status"] == "unavailable"
+
+    res_fc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_fc_table.exit_code == 1
+    assert "FAIL" in res_fc_table.stdout

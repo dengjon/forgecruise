@@ -698,6 +698,48 @@ def test_claim_race_re_evaluates_claimable_remote_transition(tmp_path: Path) -> 
     assert remote_env == converge_claim
 
 
+@pytest.mark.parametrize("same_timestamp", [True, False])
+def test_identical_boundary_resume_cannot_claim_twice_or_roll_back_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_timestamp: bool
+) -> None:
+    _bare, clones = _init_bare_remote_with_clones(tmp_path)
+    winner = GitStateChannel(clones["host-a"])
+    loser = GitStateChannel(clones["host-b"])
+    paused = _sample_envelope(
+        "FEAT-026",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+        gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+    )
+    winner.publish_envelope(paused, execution_id="run-106")
+    _, paused_oid = loser.get_envelope_with_oid("forgecruise", paused.spec_id, pull_first=True)
+    active = paused.model_copy(update={"state": HandoffState.CONVERGING, "gate": None})
+    push = loser._push_once
+
+    def win_before_push() -> subprocess.CompletedProcess[str]:
+        winner.publish_envelope(
+            active, expected_state=HandoffState.NEEDS_HUMAN, execution_id="run-106"
+        )
+        return push()
+
+    # Even without an explicit predicate, a changed blob on retry defeats identical replay.
+    replay = active.model_copy(update={"updated_at": _recent_utc_iso(60)})
+    monkeypatch.setattr(loser, "_push_once", win_before_push)
+    with pytest.raises(ClaimConflictError):
+        loser.publish_envelope(active if same_timestamp else replay, execution_id="run-106")
+
+    # A late claimant must fail before reaching the SQLite claim and its rollback path.
+    with pytest.raises(ClaimConflictError) as conflict:
+        loser.publish_envelope(
+            active, expected_state=HandoffState.NEEDS_HUMAN, execution_id="run-106"
+        )
+    assert conflict.value.existing_envelope == active
+    with pytest.raises(ClaimConflictError):
+        loser.publish_envelope(active, expected_blob_oid=paused_oid, execution_id="run-106")
+    assert winner.get_envelope("forgecruise", paused.spec_id, pull_first=True) == active
+    assert winner.publish_envelope(replay, expected_state=HandoffState.CONVERGING) == active
+
+
 def test_publish_envelope_prevents_hybrid_json_merges_and_enforces_ownership(
     tmp_path: Path,
 ) -> None:

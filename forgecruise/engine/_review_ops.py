@@ -14,6 +14,7 @@ from forgecruise.council import (
     CouncilExecutionResult,
     CouncilIncompleteError,
     build_engine_seat_spec,
+    compute_council_provenance,
     compute_engine_council_verdict,
     execute_council_seats,
     format_engine_council_comment,
@@ -81,11 +82,19 @@ def _emit_council_completed_event(
         for item in result.findings
         if item.disposition == FindingDisposition.ACTIVE and not item.severity.blocks_merge
     )
+    reassigned_n, degraded_homogeneity = compute_council_provenance(
+        result.plan, result.seat_results
+    )
+    reassigned_note = (
+        f", {reassigned_n} reassigned" + (", degraded homogeneity" if degraded_homogeneity else "")
+        if reassigned_n > 0
+        else ""
+    )
     message = redact_text(
         f"Council review ({result.plan.effective_mode}, trigger={trigger_val}) "
         f"finished round {round_num} for {spec.id} at {head_sha[:8]}: "
-        f"verdict={result.verdict.value} ({succeeded_n}/{result.plan.seats} seat(s) ok, "
-        f"{blocking_n} blocking, {non_blocking_n} non-blocking)."
+        f"verdict={result.verdict.value} ({succeeded_n}/{result.plan.seats} seat(s) ok"
+        f"{reassigned_note}, {blocking_n} blocking, {non_blocking_n} non-blocking)."
     )
     runtime.store.append_event(
         "review.council_completed",
@@ -102,6 +111,9 @@ def _emit_council_completed_event(
             "expected_seats": result.plan.seats,
             "succeeded_seats": succeeded_n,
             "failed_seats": failed_n,
+            "reassigned_seats": reassigned_n,
+            "degraded_homogeneity": degraded_homogeneity,
+            "unavailable_seat_policy": result.plan.unavailable_seat_policy,
             "blocking_findings": blocking_n,
             "non_blocking_findings": non_blocking_n,
             "plan_digest": result.plan.plan_digest(),
@@ -113,6 +125,16 @@ def _emit_council_completed_event(
                     "runner": seat.runner_name,
                     "model": seat.requested_model,
                     "effort": seat.requested_effort.value if seat.requested_effort else None,
+                    "executed_runner": seat.executed_runner_name,
+                    "executed_model": seat.executed_model,
+                    "executed_effort": (
+                        seat.executed_effort.value if seat.executed_effort else None
+                    ),
+                    "reassigned_from": seat.reassigned_from,
+                    "reassign_reason_code": seat.reassign_reason_code,
+                    "reassign_reason": (
+                        redact_text(seat.reassign_reason) if seat.reassign_reason else None
+                    ),
                     "status": seat.status,
                     "duration_ms": seat.duration_ms,
                     "findings": (
@@ -229,18 +251,24 @@ def run_convergent_review(
     orchestrator = runtime.get_review_orchestrator(runner)
     if review_mode == ReviewMode.FINAL_BLOCKER_AUDIT:
         eff_plan: CouncilExecutionPlan | None = None
-        council_runner_resolver = None
+        council_member_targets = None
+        council_primary_target = None
     else:
         eff_plan = (
             council_plan
             if council_plan is not None
             else runtime.resolve_council_plan(spec, stage=stage, review_runner=orchestrator.runner)
         )
-        council_runner_resolver = (
-            runtime.build_council_runner_resolver(eff_plan, primary_runner=orchestrator.runner)
-            if eff_plan.is_active and eff_plan.effective_mode == "blocking"
-            else None
-        )
+        if eff_plan.is_active and eff_plan.effective_mode == "blocking":
+            council_member_targets, council_primary_target = runtime.build_council_bound_targets(
+                eff_plan,
+                primary_runner=orchestrator.runner,
+                spec=spec,
+                stage=stage,
+            )
+        else:
+            council_member_targets = None
+            council_primary_target = None
 
     def _handle_council_completed(council_res: CouncilExecutionResult) -> None:
         _emit_council_completed_event(
@@ -275,7 +303,8 @@ def run_convergent_review(
         test_integrity_mode=runtime.config.boundary_policy.test_integrity_mode,
         stop_event=stop_event,
         council_plan=eff_plan,
-        council_runner_resolver=council_runner_resolver,
+        council_member_targets=council_member_targets,
+        council_primary_target=council_primary_target,
         on_council_completed=_handle_council_completed,
     )
     skeptic_summary = result.skeptic_summary
@@ -1053,13 +1082,28 @@ def execute_advisory_council(
         )
 
     orchestrator = runtime.get_review_orchestrator(review_runner)
-    seat_runner_fn = runtime.build_council_runner_resolver(
-        council_plan, primary_runner=orchestrator.runner
+    member_targets, primary_target = runtime.build_council_bound_targets(
+        council_plan,
+        primary_runner=orchestrator.runner,
+        spec=spec,
+        stage=stage,
     )
     effective_timeout = eval_spec.review_timeout_sec or runtime.config.review_timeout_sec
     trigger_reason = council_plan.trigger
 
     before_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
+
+    def _check_advisory_integrity() -> str | None:
+        current = runtime.sandbox.snapshot_worktree_state(worktree_path)
+        if current != before_snapshot:
+            return (
+                f"Advisory Council mutated read-only worktree during round {round_num} "
+                f"(snapshot {before_snapshot[:12]} -> {current[:12]})."
+            )
+        return None
+
+    import forgecruise.review as _review_mod
+
     council_exc: Exception | None = None
     council_res: CouncilExecutionResult | None = None
     eff_boundary = run.boundary_check
@@ -1077,7 +1121,7 @@ def execute_advisory_council(
                 "test_integrity_mode": eff_test_integrity_mode,
             }
         )
-        return orchestrator._invoke_review(seat_runner, enriched_req, stop_event=stop_event)
+        return orchestrator._invoke_review_once(seat_runner, enriched_req, stop_event=stop_event)
 
     try:
         council_res = execute_council_seats(
@@ -1097,18 +1141,26 @@ def execute_advisory_council(
                 member_model=member.model,
                 member_effort=member.effort,
             ),
-            runner_for_member_fn=seat_runner_fn,
+            member_targets=member_targets,
+            primary_target=primary_target,
             invoke_fn=_invoke_advisory_seat,
             stop_event=stop_event,
+            agent_call_semaphore=runtime.agent_call_semaphore,
+            worktree_integrity_check=_check_advisory_integrity,
+            transient_retry_delays=_review_mod._REVIEW_RETRY_DELAYS,
         )
     except Exception as exc:
         council_exc = exc
 
     after_snapshot = runtime.sandbox.snapshot_worktree_state(worktree_path)
-    if after_snapshot != before_snapshot:
-        violation = ReadOnlyReviewViolationError(
-            f"Advisory Council mutated read-only worktree during round {round_num} "
-            f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+    if after_snapshot != before_snapshot or isinstance(council_exc, ReadOnlyReviewViolationError):
+        violation = (
+            council_exc
+            if isinstance(council_exc, ReadOnlyReviewViolationError)
+            else ReadOnlyReviewViolationError(
+                f"Advisory Council mutated read-only worktree during round {round_num} "
+                f"(snapshot {before_snapshot[:12]} -> {after_snapshot[:12]})."
+            )
         )
         safe_msg = redact_text(str(violation))
         return (

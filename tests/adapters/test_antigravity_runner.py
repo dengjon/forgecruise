@@ -23,8 +23,10 @@ from forgecruise.models import (
 )
 from forgecruise.runners._protocol import (
     MAX_REVIEW_DIFF_BYTES,
+    ModelUnavailableError,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
 )
 from forgecruise.runners.antigravity import (
     LEDGER_AUDIT_JSON_SCHEMA,
@@ -733,3 +735,104 @@ def test_antigravity_runner_explicit_consent_metadata_and_factory_gating(tmp_pat
     assert "control plane supplies the complete/sharded diff" in captured_prompts[0]
     assert "git diff" not in captured_prompts[0]
     assert "Active Engineering Lessons" not in captured_prompts[0]
+
+
+def test_antigravity_review_capability_probing_review_only_and_binary_spawn_guard(
+    tmp_path: Path,
+) -> None:
+    """Antigravity run_review probes real binaries, accepts review-only CLIs, and guards spawn."""
+    import sys
+    from unittest.mock import Mock
+
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    spec = _sample_spec()
+    review_req = ReviewRequest(
+        run_id="run-agy-cap",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+ok = True\n",
+        changed_files=["forgecruise/hosts/github.py"],
+    )
+
+    # 1. Missing --sandbox raises RunnerUnavailableError without spawning review invocation
+    no_sandbox_bin = tmp_path / "agy_no_sandbox.py"
+    no_sandbox_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.4')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    no_sandbox_bin.chmod(0o755)
+    with pytest.raises(RunnerUnavailableError) as err_no_sb:
+        AntigravityRunner(agy_bin=str(no_sandbox_bin)).run_review(review_req)
+    assert err_no_sb.value.reason_code == "runner_unavailable"
+
+    # 2. Review-only CLI (--sandbox present, --dangerously-skip-permissions absent) succeeds review
+    review_only_bin = tmp_path / "agy_review_only.py"
+    envelope_json = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": '{"summary":"Review-only clean.","findings":[]}',
+                "structured_output": {"summary": "Review-only clean.", "findings": []},
+            },
+        }
+    )
+    review_only_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.5-ro')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--sandbox --json-schema')\n"
+        "    sys.exit(0)\n"
+        "assert '--sandbox' in sys.argv\n"
+        f"print({envelope_json!r})\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    review_only_bin.chmod(0o755)
+    ro_runner = AntigravityRunner(agy_bin=str(review_only_bin))
+    ro_res = ro_runner.run_review(review_req)
+    assert ro_res.passed is True
+    assert ro_res.summary == "Review-only clean."
+
+    # 3. Narrow binary disappearance vs missing cwd
+    missing_agy = str(tmp_path / "deleted-agy")
+    run_missing = Mock(side_effect=FileNotFoundError(2, "No such file or directory", missing_agy))
+    with pytest.raises(RunnerUnavailableError) as err_bin:
+        AntigravityRunner(agy_bin=missing_agy, runner_fn=run_missing)._invoke(
+            [missing_agy], prompt="hi", cwd=tmp_path, timeout_sec=10
+        )
+    assert err_bin.value.reason_code == "binary_missing"
+
+    missing_cwd = tmp_path / "missing-cwd"
+    run_bad_cwd = Mock(
+        side_effect=FileNotFoundError(2, "No such file or directory", str(missing_cwd))
+    )
+    with pytest.raises(RunnerExecutionError) as err_cwd:
+        AntigravityRunner(agy_bin=str(review_only_bin), runner_fn=run_bad_cwd)._invoke(
+            [str(review_only_bin)], prompt="hi", cwd=missing_cwd, timeout_sec=10
+        )
+    assert type(err_cwd.value) is RunnerExecutionError
+
+    # 4. Structured envelope model_not_found -> ModelUnavailableError
+    model_err_out = _stream_json_stdout(
+        {"status": "ERROR", "error": {"code": "model_not_found", "message": "Request failed"}}
+    )
+    run_model_err = Mock(return_value=subprocess.CompletedProcess(["agy"], 0, model_err_out, ""))
+    with pytest.raises(ModelUnavailableError) as err_mod:
+        AntigravityRunner(runner_fn=run_model_err).run_review(review_req)
+    assert err_mod.value.reason_code == "model_unavailable"

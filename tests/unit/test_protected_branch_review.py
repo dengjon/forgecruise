@@ -562,7 +562,9 @@ def test_parallel_execution_alternates_codex_and_antigravity_with_zero_lessons(
         seats=5,
         dry_run=True,
         cwd=tmp_path,
-        project_config=ProjectConfig(),
+        project_config=ProjectConfig(
+            review_policy=ReviewPolicyConfig(council=CouncilPolicyConfig(max_parallel_seats=5))
+        ),
         run_fn=router,
         which_fn=_fake_which({"git", "gh", "codex", "agy"}),
         runner_factory=_clean_runner_factory(
@@ -1664,3 +1666,290 @@ def test_non_complete_seat_status_yields_incomplete_verdict(
     assert "`INCOMPLETE`" in report
     assert "1/2 succeeded" in report
     assert "seat truncated before finishing" in report
+
+
+@pytest.mark.parametrize("missing_slot", [0, 1, 2])
+def test_local_script_slot_alignment_peer_rescue_and_distinct_bins(
+    tmp_path: Path, missing_slot: int
+) -> None:
+    """Missing first/middle/last slot preserves multi-slot alignment and rescues via peer_runner."""
+    members_cfg = [
+        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Model-A"),
+        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Model-B"),
+    ]
+    members_cfg.insert(
+        missing_slot,
+        CouncilMemberConfig(runner=RunnerKind.CODEX, model="Model-C"),
+    )
+    present_bins = {"git", "gh", "agy"}
+
+    seen_by_seat: dict[int, tuple[str, str, str | None]] = {}
+    lock = threading.Lock()
+
+    def _factory(
+        runner_name: str,
+        bin_path: str,
+        timeout_sec: int,
+        *,
+        model: str | None = None,
+        effort: Any = None,
+    ) -> Any:
+        _ = (timeout_sec, model, effort)
+
+        class _SlotRunner:
+            def __init__(self) -> None:
+                self.runner_name = runner_name
+
+            def run_review(self, req: ReviewRequest) -> ReviewResult:
+                seat_num = int(req.run_id.split("-seat-")[1].split("-")[0])
+                with lock:
+                    seen_by_seat[seat_num] = (runner_name, bin_path, req.model)
+                return ReviewResult(summary="ok", findings=[], duration_ms=10)
+
+        return _SlotRunner()
+
+    router = FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=101))
+    cfg = ProjectConfig(
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                seats=3,
+                unavailable_seat_policy="peer_runner",
+                members=members_cfg,
+            )
+        )
+    )
+    code, report = pbr.run_protected_branch_review(
+        pr_number=101,
+        seats=3,
+        dry_run=True,
+        cwd=tmp_path,
+        project_config=cfg,
+        run_fn=router,
+        which_fn=_fake_which(present_bins),
+        runner_factory=_factory,
+    )
+    assert code == 0
+    assert "`READY_TO_MERGE`" in report
+    assert "filled from" in report
+    assert "degraded homogeneity" in report
+
+    expected_by_seat: dict[int, tuple[str, str, str | None]] = {}
+    for slot_idx, member in enumerate(members_cfg):
+        seat_num = slot_idx + 1
+        if slot_idx == missing_slot:
+            # Missing CODEX slot is rescued by the first healthy configured ANTIGRAVITY peer
+            expected_by_seat[seat_num] = ("antigravity", "/usr/bin/agy", "Model-A")
+        else:
+            # Surviving ANTIGRAVITY slots keep their exact declared model and seat slot
+            expected_by_seat[seat_num] = ("antigravity", "/usr/bin/agy", member.model)
+    assert seen_by_seat == expected_by_seat
+
+
+def test_local_script_cli_member_override_fail_closed_and_max_parallel_cap(tmp_path: Path) -> None:
+    """CLI --member overrides config wholesale; fail_closed exits 2; max_parallel_seats caps."""
+    # 1. CLI --member does NOT resurrect overridden config members
+    seen_models: list[str | None] = []
+
+    def _rec_factory(
+        runner_name: str,
+        bin_path: str,
+        timeout_sec: int,
+        *,
+        model: str | None = None,
+        effort: Any = None,
+    ) -> Any:
+        _ = (bin_path, timeout_sec, effort)
+
+        class _R:
+            def __init__(self) -> None:
+                self.runner_name = runner_name
+
+            def run_review(self, req: ReviewRequest) -> ReviewResult:
+                seen_models.append(req.model)
+                return ReviewResult(summary="ok", findings=[], duration_ms=5)
+
+        return _R()
+
+    cfg_with_members = ProjectConfig(
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                seats=2,
+                unavailable_seat_policy="peer_runner",
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="CONFIG-SHOULD-NOT-APPEAR"),
+                ],
+            )
+        )
+    )
+    router = FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=102))
+    code, _rep = pbr.run_protected_branch_review(
+        pr_number=102,
+        seats=2,
+        dry_run=True,
+        members=[CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="CLI-ONLY")],
+        cwd=tmp_path,
+        project_config=cfg_with_members,
+        run_fn=router,
+        which_fn=_fake_which({"git", "gh", "codex", "agy"}),
+        runner_factory=_rec_factory,
+    )
+    assert code == 0
+    assert seen_models == ["CLI-ONLY", "CLI-ONLY"]
+
+    # 2. fail_closed exits 2 on missing member; passes when healthy
+    cfg_fc = ProjectConfig(
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                seats=2,
+                unavailable_seat_policy="fail_closed",
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="G1"),
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="C1"),
+                ],
+            )
+        )
+    )
+    with pytest.raises(pbr.ReviewToolError) as exc_fc:
+        pbr.run_protected_branch_review(
+            pr_number=103,
+            seats=2,
+            dry_run=True,
+            cwd=tmp_path,
+            project_config=cfg_fc,
+            run_fn=FakeSubprocessRouter(
+                repo_root=tmp_path, pr_payload=_make_pr_payload(number=103)
+            ),
+            which_fn=_fake_which({"git", "gh", "agy"}),
+            runner_factory=_clean_runner_factory(),
+        )
+    assert exc_fc.value.exit_code == pbr.EXIT_USAGE_OR_GATE
+
+    code_fc_ok, rep_fc_ok = pbr.run_protected_branch_review(
+        pr_number=103,
+        seats=2,
+        dry_run=True,
+        cwd=tmp_path,
+        project_config=cfg_fc,
+        run_fn=FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=103)),
+        which_fn=_fake_which({"git", "gh", "agy", "codex"}),
+        runner_factory=_clean_runner_factory(),
+    )
+    assert code_fc_ok == 0
+    assert "`READY_TO_MERGE`" in rep_fc_ok
+
+    # 3. Single missing configured member rescued via external peer when auto_detect_peer_runner
+    cfg_single_missing = ProjectConfig(
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                seats=2,
+                unavailable_seat_policy="peer_runner",
+                auto_detect_peer_runner=True,
+                members=[CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra")],
+            )
+        )
+    )
+    code_ext, rep_ext = pbr.run_protected_branch_review(
+        pr_number=104,
+        seats=2,
+        dry_run=True,
+        cwd=tmp_path,
+        project_config=cfg_single_missing,
+        run_fn=FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=104)),
+        which_fn=_fake_which({"git", "gh", "agy"}),
+        runner_factory=_clean_runner_factory(),
+    )
+    assert code_ext == 0
+    assert "`READY_TO_MERGE`" in rep_ext
+    assert "filled from `codex`" in rep_ext
+
+    # 4. max_parallel_seats cap is strictly enforced
+    import time
+
+    active = 0
+    peak = 0
+    cap_lock = threading.Lock()
+
+    def _cap_factory(runner_name: str, _b: str, _t: int) -> Any:
+        class _CapRunner:
+            def __init__(self) -> None:
+                self.runner_name = runner_name
+
+            def run_review(self, _req: ReviewRequest) -> ReviewResult:
+                nonlocal active, peak
+                with cap_lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.03)
+                    return ReviewResult(summary="ok", findings=[], duration_ms=10)
+                finally:
+                    with cap_lock:
+                        active -= 1
+
+        return _CapRunner()
+
+    code_cap, _rep_cap = pbr.run_protected_branch_review(
+        pr_number=105,
+        seats=5,
+        dry_run=True,
+        cwd=tmp_path,
+        project_config=ProjectConfig(
+            review_policy=ReviewPolicyConfig(council=CouncilPolicyConfig(max_parallel_seats=2))
+        ),
+        run_fn=FakeSubprocessRouter(repo_root=tmp_path, pr_payload=_make_pr_payload(number=105)),
+        which_fn=_fake_which({"git", "gh", "codex", "agy"}),
+        runner_factory=_cap_factory,
+    )
+    assert code_cap == 0
+    assert peak <= 2
+
+
+def test_local_script_factory_error_not_retried_and_finally_checks_worktree_on_exception(
+    tmp_path: Path,
+) -> None:
+    """Internal factory ValueError is not retried as legacy 3-arg; finally checks mutated tree."""
+    from forgecruise.review import ReadOnlyReviewViolationError
+
+    factory_calls = 0
+
+    def _buggy_factory(
+        runner_name: str,
+        bin_path: str,
+        timeout_sec: int,
+        *,
+        model: str | None = None,
+        effort: Any = None,
+    ) -> Any:
+        nonlocal factory_calls
+        factory_calls += 1
+        raise ValueError("internal factory boom")
+
+    with pytest.raises(ValueError, match="internal factory boom"):
+        pbr._invoke_runner_factory(
+            _buggy_factory, "codex", "/usr/bin/codex", 30, model="m", effort=None
+        )
+    assert factory_calls == 1
+
+    # Exceptional exit during execute_council_seats still checks status/HEAD before cleanup
+    router = FakeSubprocessRouter(
+        repo_root=tmp_path,
+        pr_payload=_make_pr_payload(number=106),
+        status_before="",
+        status_after="?? dirty_before_crash.txt\n",
+    )
+
+    def _exploding_factory(_r: str, _b: str, _t: int) -> Any:
+        raise RuntimeError("unexpected factory crash")
+
+    with pytest.raises(ReadOnlyReviewViolationError, match="dirty_before_crash.txt"):
+        pbr.run_protected_branch_review(
+            pr_number=106,
+            seats=1,
+            dry_run=True,
+            cwd=tmp_path,
+            project_config=ProjectConfig(),
+            run_fn=router,
+            which_fn=_fake_which({"git", "gh", "codex"}),
+            runner_factory=_exploding_factory,
+        )
+    assert len(router.worktree_removed_paths) == 1

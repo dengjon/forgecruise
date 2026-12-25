@@ -87,7 +87,8 @@ from forgecruise.store import SSE_QUEUE_MAXSIZE, RuntimeStore
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SSE_POLL_INTERVAL_SEC = 0.15
+DEFAULT_SSE_POLL_INTERVAL_SEC = 0.5
+DEFAULT_SSE_INIT_WAIT_SEC = 0.15
 DEFAULT_SSE_HEARTBEAT_SEC = 1.5
 DEFAULT_SSE_MAX_BUFFER = 2000
 DEFAULT_SSE_MAX_CLIENTS = 64
@@ -581,6 +582,29 @@ class _AppRuntime:
             self._clients.discard(token)
             self._client_subs.pop(token, None)
 
+    @staticmethod
+    def _make_spec_owner_loader(
+        specs_root: Path,
+        control_root: Path,
+    ) -> Callable[[], dict[str, str | None]]:
+        """Build a single-tick lazy spec -> owner loader guarded by an explicit sentinel."""
+        loaded = False
+        owners: dict[str, str | None] = {}
+
+        def _load() -> dict[str, str | None]:
+            nonlocal loaded
+            if not loaded:
+                loaded = True
+                try:
+                    spec_store = FilesystemSpecStore(specs_root, repo_root=control_root)
+                    for spec in spec_store.list_specs(include_archived=True):
+                        owners[spec.id.upper()] = spec.owner
+                except Exception:
+                    pass
+            return owners
+
+        return _load
+
     def poll_once(self) -> list[RuntimeEvent]:
         """Execute ONE read-only SQLite + `fc/state` poll cycle across registered projects."""
         hook = self.poll_hook
@@ -600,15 +624,7 @@ class _AppRuntime:
                 tag_project_id = (
                     ctx.project_id if (self.is_workspace_mode or ctx.project_id) else None
                 )
-
-                # Build lightweight spec -> owner lookup for this project (corrupt-isolated)
-                spec_owners: dict[str, str | None] = {}
-                try:
-                    spec_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
-                    for spec in spec_store.list_specs(include_archived=True):
-                        spec_owners[spec.id.upper()] = spec.owner
-                except Exception:
-                    pass
+                get_spec_owners = self._make_spec_owner_loader(ctx.specs_root, ctx.control_root)
 
                 # 1. Read-only SQLite WAL poll (never creates or writes DB)
                 store_res = self.open_store_for_context(ctx)
@@ -621,12 +637,20 @@ class _AppRuntime:
                         self._polled_stores[proj_key] = weakref.ref(store_res.store)
                         last_id = self._last_raw_id.get(proj_key, 0)
                         tip = store_res.store.latest_event_id()
+                        if tip < last_id:
+                            # Same-handle/same-inode DB reset or truncation invalidated cursor.
+                            last_id = 0
+                            reset_clients = True
                         # Seed the replay window in one pass. Never enqueue historical
                         # pages to subscribers that joined after the initial snapshot.
                         if tip - last_id > self.max_buffer:
                             last_id = tip - self.max_buffer
                             reset_clients = True
-                        batch = store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
+                        batch = (
+                            store_res.store.list_events(since_id=last_id, limit=self.max_buffer)
+                            if tip > last_id
+                            else []
+                        )
                         for ev in batch:
                             if ev.id > last_id:
                                 last_id = ev.id
@@ -640,7 +664,7 @@ class _AppRuntime:
                                 str(redacted.payload["owner"])
                                 if isinstance(redacted.payload.get("owner"), str)
                                 else (
-                                    spec_owners.get(redacted.spec_id.upper())
+                                    get_spec_owners().get(redacted.spec_id.upper())
                                     if redacted.spec_id
                                     else None
                                 )
@@ -676,7 +700,7 @@ class _AppRuntime:
                         pending_handoff.append((proj_key, redact_runtime_event(ev), ev_owner))
                     for spec_id_upper, env in snap.envelopes.items():
                         key = (proj_key, spec_id_upper)
-                        ev_owner = env.owner or spec_owners.get(spec_id_upper)
+                        ev_owner = env.owner or get_spec_owners().get(spec_id_upper)
                         current = (_envelope_fingerprint(env), ev_owner)
                         prev = self._handoff_fingerprints.get(key)
                         self._handoff_fingerprints[key] = current
@@ -849,7 +873,7 @@ class _AppRuntime:
             # A blocked Git read must not block overview indefinitely. Cursor zero
             # replays the seeded buffer (or resets when history was evicted).
             if self._poller_thread is not None and self._poller_thread.is_alive():
-                self._init_done.wait(timeout=self.poll_interval_sec)
+                self._init_done.wait(timeout=min(self.poll_interval_sec, DEFAULT_SSE_INIT_WAIT_SEC))
             else:
                 self.ensure_initialized()
             with self._state_lock:

@@ -19,6 +19,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
     AllowedPathsMode,
     DispatchMode,
@@ -650,6 +651,7 @@ class CouncilPolicyConfig(BaseModel):
     on_protected_branches: bool = Field(default=True)
     on_promotion: bool = Field(default=True)
     auto_detect_peer_runner: bool = Field(default=True)
+    unavailable_seat_policy: Literal["peer_runner", "fail_closed"] = Field(default="peer_runner")
     members: list[CouncilMemberConfig] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -660,6 +662,10 @@ class CouncilPolicyConfig(BaseModel):
         copied = dict(data)
         if "mode" in copied and isinstance(copied["mode"], str):
             copied["mode"] = copied["mode"].strip().lower()
+        if "unavailable_seat_policy" in copied and isinstance(
+            copied["unavailable_seat_policy"], str
+        ):
+            copied["unavailable_seat_policy"] = copied["unavailable_seat_policy"].strip().lower()
         return copied
 
     @model_validator(mode="after")
@@ -1919,7 +1925,7 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
             raise ConfigError(f"Configuration file not found at {file_path}.")
         return {}
     try:
-        raw_data: Any = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+        raw_data: Any = safe_load_yaml(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {file_path}: {exc}") from exc
 

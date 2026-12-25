@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sqlite3
 import stat
 import subprocess
@@ -25,8 +26,10 @@ from forgecruise.config import (
     save_workspace_config,
     state_dir_path,
 )
+from forgecruise.detect import RunnerCapabilities
 from forgecruise.harness.lessons import FilesystemLessonStore
 from forgecruise.models import (
+    FailureCluster,
     FindingSeverity,
     Lesson,
     LessonStatus,
@@ -38,6 +41,7 @@ from forgecruise.models import (
     SpecStatus,
     StepKind,
     StepStatus,
+    SuggestionSeverity,
     TimelineStep,
 )
 from forgecruise.ops.evaluator import (
@@ -45,17 +49,27 @@ from forgecruise.ops.evaluator import (
     LessonProposal,
     SpecProposal,
     SubprocessHarnessEvaluator,
+    _resolve_proposal_branches,
+    build_evaluator_prompt,
     build_strict_json_schema,
     evaluate_and_materialize_proposals,
 )
 from forgecruise.ops.harness_brief import (
+    ActiveSpecSummary,
     BriefInputError,
+    ConvergenceFailureSummary,
+    DeNoisedFindingGroup,
     EngineDriftStatus,
     HarnessEvaluationBrief,
     RestartScope,
+    ServeMode,
+    SuggestionSummary,
+    TransientInterruptionSummary,
+    _enforce_brief_byte_budget,
     build_harness_evaluation_brief,
     classify_restart_scope,
     compute_engine_drift,
+    fetch_remote_watch_branch,
 )
 from forgecruise.ops.lifecycle import (
     CommandOutcome,
@@ -67,10 +81,12 @@ from forgecruise.ops.lifecycle import (
     ServeReleaseState,
     SmokeCheckResult,
     StartedProcess,
+    _open_trusted_log_fd,
     clear_quarantine,
     load_self_evolve_state,
     save_self_evolve_state,
 )
+from forgecruise.runners._protocol import RunnerExecutionError
 from forgecruise.scheduler import ProcessFileLock
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -1165,6 +1181,8 @@ def test_lifecycle_full_restart_success_and_preconditions(tmp_path: Path) -> Non
         probe_health=_probe_health,
         inspect_daemon=_inspect_daemon,
         run_smoke_check=_smoke,
+        verify_pid_owned=lambda pid, _role: pid == 1112,
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
 
@@ -1266,6 +1284,8 @@ def test_lifecycle_serve_only_leaves_daemon_untouched_and_tracks_epoch(tmp_path:
             healthy=True, status="ok", event_epoch="epoch-serve-2", projects_ok=True
         ),
         build_web_assets=lambda repo, _bak: web_built.append(str(repo)),
+        verify_pid_owned=lambda pid, _role: pid == 9002,
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
     save_self_evolve_state(
@@ -1349,6 +1369,8 @@ def test_lifecycle_serve_only_rollback_on_stale_epoch_restores_web_and_quarantin
         ),
         build_web_assets=_build_web,
         restore_web_assets=_restore_web,
+        verify_pid_owned=lambda pid, _role: pid == 5000,
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
     save_self_evolve_state(
@@ -1400,6 +1422,8 @@ def test_lifecycle_drain_timeout_aborts_untouched(tmp_path: Path) -> None:
         watch_branch=branch,
         drain_daemon=lambda _t: DrainResult(drained=False, timed_out=True, detail="drain timeout"),
         stop_serve=lambda _pid: globals().update() or None,
+        probe_health=lambda _url: HealthProbeResult(healthy=False, detail="stopped"),
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
 
@@ -1469,9 +1493,13 @@ def test_lifecycle_rollback_restores_db_cleans_wal_shm_and_quarantines(tmp_path:
         start_serve=lambda: (start_calls.append("serve"), StartedProcess(pid=7002))[1],
         stop_serve=lambda _pid: None,
         probe_health=lambda _url: HealthProbeResult(
-            healthy=True, status="ok", event_epoch="epoch-lkg", projects_ok=True
+            healthy="serve" in start_calls,
+            status="ok" if "serve" in start_calls else "down",
+            event_epoch="epoch-lkg" if "serve" in start_calls else None,
+            projects_ok="serve" in start_calls,
         ),
         run_smoke_check=_corrupt_db_on_smoke,
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
 
@@ -1564,6 +1592,7 @@ def test_lifecycle_refuses_db_rewind_when_new_work_recorded_post_upgrade(tmp_pat
         stop_serve=lambda _pid: None,
         probe_health=lambda _url: HealthProbeResult(healthy=False, detail="health failed"),
         run_smoke_check=lambda _repo: SmokeCheckResult(passed=True),
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
 
@@ -1766,6 +1795,10 @@ def test_subprocess_cli_help_executes_cleanly() -> None:
         "--max-pending-proposals",
         "--drain-timeout-sec",
         "--serve-url",
+        "--serve-mode",
+        "--serve-host",
+        "--daemon-interval",
+        "--no-fetch",
         "--dry-run",
         "--no-auto-propose",
         "--no-auto-restart",
@@ -2021,6 +2054,8 @@ def test_lifecycle_serve_only_build_failure_preserves_live_serve_without_duplica
         stop_serve=lambda pid: stop_calls.append(pid),
         build_web_assets=_failing_web_build,
         restore_web_assets=_restore_web,
+        verify_pid_owned=lambda pid, _role: pid == 5000,
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
     save_self_evolve_state(
@@ -2092,8 +2127,12 @@ def test_lifecycle_full_restart_contended_fence_aborts_without_quarantine(
         start_serve=lambda: (events.append("start_serve"), StartedProcess(pid=7002))[1],
         stop_serve=lambda _pid: events.append("stop_serve"),
         probe_health=lambda _url: HealthProbeResult(
-            healthy=True, status="ok", event_epoch="epoch-lkg", projects_ok=True
+            healthy="start_serve" in events,
+            status="ok" if "start_serve" in events else "down",
+            event_epoch="epoch-lkg" if "start_serve" in events else None,
+            projects_ok="start_serve" in events,
         ),
+        is_port_occupied=lambda _h, _p: False,
         sleep_fn=lambda _s: None,
     )
 
@@ -2216,3 +2255,1333 @@ def test_self_evolve_loop_all_projects_per_project_cooldown_and_merges(
     assert evals2[1]["skipped"] is True
     assert "min_merges_not_reached" in (evals2[1]["skip_reason"] or "")
     assert [b.project_id for b in evaluator.calls] == ["proj-a", "proj-b", "proj-a"]
+
+
+# ======================================================================
+# 6. FIX-012 Hardening & Regression Tests
+# ======================================================================
+
+
+def _push_remote_commit_no_fetch(
+    tmp_path: Path,
+    bare: Path,
+    *,
+    branch: str,
+    files: dict[str, str],
+    message: str,
+) -> str:
+    """Push a commit to bare `origin` WITHOUT fetching it into `engine_repo`."""
+    scratch = tmp_path / f"nofetch-pusher-{abs(hash((message, tuple(sorted(files))))) % 100000}"
+    if not scratch.exists():
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "clone",
+                "-b",
+                branch,
+                str(bare),
+                str(scratch),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _git(scratch, "config", "user.email", "ops-test@example.com")
+        _git(scratch, "config", "user.name", "Ops Test")
+    else:
+        _git(scratch, "pull", "--ff-only", "origin", branch)
+
+    for rel_path, content in files.items():
+        full = scratch / rel_path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(content, encoding="utf-8")
+    _git(scratch, "add", ".")
+    _git(scratch, "commit", "-m", message)
+    _git(scratch, "push", "origin", branch)
+    return _git(scratch, "rev-parse", "HEAD")
+
+
+def test_fetch_remote_watch_branch_stale_clone_env_and_exact_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    # Push commit to origin WITHOUT fetching into engine_repo (genuinely stale local clone)
+    remote_sha = _push_remote_commit_no_fetch(
+        tmp_path,
+        bare,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 42\n"},
+        message="unfetched remote commit",
+    )
+
+    # Offline drift check does not mutate refs and resolves exact refs/remotes/origin/<branch>
+    offline_drift = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+        fetch_remote=False,
+    )
+    assert offline_drift.remote_ref == f"refs/remotes/origin/{branch}"
+    assert offline_drift.remote_head_sha == base_sha
+    assert offline_drift.restart_scope == RestartScope.NONE
+
+    # Verify fetch_remote_watch_branch passes hook/fsmonitor-disabled exact refspec & clean env
+    monkeypatch.setenv("GIT_DIR", "/tmp/bogus-git-dir")
+    monkeypatch.setenv("GIT_WORK_TREE", "/tmp/bogus-work-tree")
+    monkeypatch.setenv("GIT_INDEX_FILE", "/tmp/bogus-index")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/tmp/evil'")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock")
+
+    captured_call: dict[str, Any] = {}
+    real_run = subprocess.run
+
+    def _spy_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_call["argv"] = list(argv)
+        captured_call["env"] = dict(kwargs.get("env") or {})
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _spy_run)
+    fetched_ref = fetch_remote_watch_branch(engine_repo, branch)
+    assert fetched_ref == f"refs/remotes/origin/{branch}"
+
+    argv = captured_call["argv"]
+    assert "-c" in argv
+    assert "core.hooksPath=/dev/null" in argv
+    assert "core.fsmonitor=false" in argv
+    assert argv[-5:] == [
+        "fetch",
+        "--no-tags",
+        "--",
+        "origin",
+        f"refs/heads/{branch}:refs/remotes/origin/{branch}",
+    ]
+    env = captured_call["env"]
+    assert env.get("GIT_TERMINAL_PROMPT") == "0"
+    assert "GIT_DIR" not in env
+    assert "GIT_WORK_TREE" not in env
+    assert "GIT_INDEX_FILE" not in env
+    assert "GIT_CONFIG_PARAMETERS" not in env
+    assert env.get("SSH_AUTH_SOCK") == "/tmp/fake-ssh-agent.sock"
+
+    # Now drift sees the newly fetched remote commit via exact ref
+    live_drift = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+        fetch_remote=False,
+    )
+    assert live_drift.remote_head_sha == remote_sha
+    assert live_drift.restart_scope == RestartScope.FULL_RESTART
+
+    # Opt-in fetch_remote=True on compute_engine_drift fetches another new commit directly
+    monkeypatch.setattr(subprocess, "run", real_run)
+    for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS"):
+        monkeypatch.delenv(k, raising=False)
+    remote_sha_2 = _push_remote_commit_no_fetch(
+        tmp_path,
+        bare,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 43\n"},
+        message="second unfetched remote commit",
+    )
+    fetched_drift = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+        fetch_remote=True,
+    )
+    assert fetched_drift.remote_head_sha == remote_sha_2
+    assert fetched_drift.daemon_commits_behind == 2
+
+
+def test_self_evolve_loop_fetch_once_per_cycle_dry_run_purity_and_loop_resilience(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loop_mod = _load_loop_script_module()
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ws_root, contexts = _make_multi_project_workspace(tmp_path, target_repo=engine_repo)
+    for ctx in contexts:
+        with RuntimeStore(ctx.runtime_db) as store:
+            _insert_run(
+                store, run_id=f"{ctx.project_id}-1", spec_id="FEAT-001", phase=RunPhase.MERGED
+            )
+
+    # Push one fetched commit so apply_upgrade(dry_run=True) runs git status --porcelain,
+    # plus one unfetched commit to prove --dry-run NEVER fetches!
+    fetched_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 10\n"},
+        message="fetched candidate",
+    )
+    unfetched_sha = _push_remote_commit_no_fetch(
+        tmp_path,
+        bare,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 11\n"},
+        message="unfetched candidate",
+    )
+
+    def _snapshot_git_internals(repo: Path) -> dict[str, bytes | None]:
+        git_dir = repo / ".git"
+        snap: dict[str, bytes | None] = {}
+        for rel in ("index", "FETCH_HEAD"):
+            p = git_dir / rel
+            snap[rel] = p.read_bytes() if p.is_file() else None
+        refs_root = git_dir / "refs"
+        for f in sorted(refs_root.rglob("*")):
+            if f.is_file():
+                snap[str(f.relative_to(git_dir))] = f.read_bytes()
+        return snap
+
+    before_git = _snapshot_git_internals(engine_repo)
+    evaluator = _StaticEvaluator(EvaluationDecision(summary="Dry run check"))
+
+    # 1. --dry-run strictly implies --no-fetch and --no-optional-locks: zero .git mutations!
+    rc_dry = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--dry-run",
+            "--json",
+        ],
+        evaluator=evaluator,
+    )
+    assert rc_dry == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["cycles"][0]["briefs"][0]["engine_drift"]["remote_head_sha"] == fetched_sha
+    assert dry_payload["cycles"][0]["upgrade"]["outcome"] == "dry_run"
+    assert _snapshot_git_internals(engine_repo) == before_git
+
+    # 2. Live multi-project cycle fetches ONCE per cycle (not once per project)
+    fetch_calls: list[list[str]] = []
+
+    def _counting_git_runner(
+        args: list[str], repo_dir: Path, timeout_sec: float
+    ) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "fetch":
+            fetch_calls.append(list(args))
+        return subprocess.run(
+            [
+                "git",
+                "--no-optional-locks" if not args or args[0] != "fetch" else "-c",
+                *([] if not args or args[0] != "fetch" else ["core.fsmonitor=false"]),
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(repo_dir),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+
+    rc_live = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=evaluator,
+        git_runner=_counting_git_runner,
+    )
+    assert rc_live == 0
+    live_out = json.loads(capsys.readouterr().out)
+    assert len(fetch_calls) == 1
+    assert live_out["cycles"][0]["briefs"][0]["engine_drift"]["remote_head_sha"] == unfetched_sha
+    assert live_out["cycles"][0]["briefs"][1]["engine_drift"]["remote_head_sha"] == unfetched_sha
+
+    # 3. --mode once fails closed on fetch error with redacted stderr/stdout
+    synthetic_secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+
+    def _failing_fetch_runner(
+        args: list[str], repo_dir: Path, timeout_sec: float
+    ) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "fetch":
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=128,
+                stdout="",
+                stderr=f"fatal: unable to access https://{synthetic_secret}@example.com/repo.git",
+            )
+        return _counting_git_runner(args, repo_dir, timeout_sec)
+
+    rc_once_err = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "once",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=evaluator,
+        git_runner=_failing_fetch_runner,
+    )
+    assert rc_once_err == loop_mod.EXIT_ERROR
+    once_err_out = json.loads(capsys.readouterr().out)
+    assert once_err_out["ok"] is False
+    assert synthetic_secret not in once_err_out["error"]
+    assert "[REDACTED]" in once_err_out["error"]
+
+    # 4. --mode loop survives transient fetch failures, emits redacted stderr, and bounds history
+    fetch_attempt = {"n": 0}
+
+    def _flaky_fetch_runner(
+        args: list[str], repo_dir: Path, timeout_sec: float
+    ) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "fetch":
+            fetch_attempt["n"] += 1
+            if fetch_attempt["n"] in {1, 2}:
+                return subprocess.CompletedProcess(
+                    args=args,
+                    returncode=128,
+                    stdout="",
+                    stderr=f"fatal: transient network timeout with {synthetic_secret}",
+                )
+        return _counting_git_runner(args, repo_dir, timeout_sec)
+
+    sleeps: list[float] = []
+    rc_loop = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ws_root),
+            "--all-projects",
+            "--engine-repo",
+            str(engine_repo),
+            "--watch-branch",
+            branch,
+            "--mode",
+            "loop",
+            "--max-cycles",
+            "5",
+            "--poll-interval",
+            "0.1",
+            "--no-auto-restart",
+            "--json",
+        ],
+        evaluator=evaluator,
+        git_runner=_flaky_fetch_runner,
+        sleep_fn=lambda s: sleeps.append(s),
+        max_cycle_history=3,
+    )
+    assert rc_loop == 0
+    captured = capsys.readouterr()
+    assert synthetic_secret not in captured.err
+    assert "[cycle 1] transient error:" in captured.err
+    assert "[cycle 2] transient error:" in captured.err
+    loop_out = json.loads(captured.out)
+    assert loop_out["ok"] is True
+    # Ring buffer cap bounds in-memory history to last 3 cycles out of 5 executed
+    assert len(loop_out["cycles"]) == 3
+    assert all(c["ok"] is True for c in loop_out["cycles"])
+    assert len(sleeps) == 4
+
+
+def test_brief_budget_preserves_finding_groups_build_flags_and_partially_stale_lessons(
+    tmp_path: Path,
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    # Seed lessons: LES-002 fully stale (0 matched), LES-003 partially stale (>0 + unmatched)
+    lesson_store = FilesystemLessonStore(ctx.lessons_dir)
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-002",
+            title="Fully stale active lesson",
+            status=LessonStatus.ACTIVE,
+            path_globs=["deleted_legacy/**"],
+            cue="legacy",
+            guidance="legacy guidance",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-003",
+            title="Partially stale active lesson",
+            status=LessonStatus.ACTIVE,
+            path_globs=["forgecruise/core.py", "forgecruise/engine.py"],
+            cue="engine edits",
+            guidance="Check decomposed engine package",
+        )
+    )
+    lesson_store.save_lesson(
+        Lesson(
+            id="LES-004",
+            title="Candidate partially unmatched lesson",
+            status=LessonStatus.CANDIDATE,
+            path_globs=["forgecruise/core.py", "nonexistent_candidate.py"],
+            cue="candidate",
+            guidance="candidate guidance",
+        )
+    )
+
+    # Push a huge commit touching >100 files INCLUDING web/ and pyproject.toml
+    bulk_files = {f"docs/generated_{idx:03d}.txt": f"doc {idx}\n" for idx in range(120)}
+    bulk_files["web/src/App.tsx"] = "export const App = () => null;\n"
+    bulk_files["pyproject.toml"] = "[project]\nname = 'forgecruise'\n"
+    _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files=bulk_files,
+        message="huge commit with web and pyproject",
+    )
+
+    brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha, "error": None},
+        max_brief_bytes=3000,
+    )
+    assert brief.stale_active_lesson_ids == ["LES-002"]
+    assert brief.partially_stale_active_lesson_ids == ["LES-003"]
+    # Even after drift changed_files is trimmed to fit byte budget, immutable flags survive!
+    assert brief.truncated is True
+    assert brief.engine_drift.web_changed is True
+    assert brief.engine_drift.pyproject_changed is True
+    assert len(brief.engine_drift.changed_files) < len(bulk_files)
+
+    # Evaluator prompt explicitly highlights partially_stale_active_lesson_ids
+    prompt_text = build_evaluator_prompt(brief)
+    assert "partially_stale_active_lesson_ids" in prompt_text
+
+    # Verify exact byte-budget trimming priority: low-signal bloat trimmed BEFORE finding_groups!
+    rich_brief = brief.model_copy(
+        update={
+            "truncated": False,
+            "transient_interruptions": [
+                TransientInterruptionSummary(
+                    run_id=f"tr-{i}",
+                    spec_id=f"FIX-{i:03d}",
+                    reason_excerpt="network timeout " * 10,
+                    updated_at=f"2026-12-24T10:{59 - i:02d}:00Z",
+                )
+                for i in range(6)
+            ],
+            "failure_clusters": [
+                FailureCluster(
+                    cluster_key="cl-high",
+                    category="verify",
+                    count=9,
+                    sample_title="High count cluster",
+                    sample_reason="reason " * 10,
+                ),
+                FailureCluster(
+                    cluster_key="cl-low",
+                    category="style",
+                    count=1,
+                    sample_title="Low count cluster",
+                    sample_reason="reason " * 10,
+                ),
+            ],
+            "convergence_failures": [
+                ConvergenceFailureSummary(
+                    run_id=f"cf-{i}",
+                    spec_id=f"FIX-{i:03d}",
+                    phase=RunPhase.NEEDS_HUMAN,
+                    reason_excerpt="convergence detail " * 10,
+                    updated_at=f"2026-12-24T10:{59 - i:02d}:00Z",
+                )
+                for i in range(5)
+            ],
+            "suggestions": [
+                SuggestionSummary(
+                    id="sug-open",
+                    category="review",
+                    severity=SuggestionSeverity.HIGH,
+                    title="Unresolved suggestion",
+                    evidence="evidence " * 10,
+                    action_hint="hint " * 5,
+                    resolved=False,
+                ),
+                SuggestionSummary(
+                    id="sug-resolved",
+                    category="review",
+                    severity=SuggestionSeverity.LOW,
+                    title="Resolved suggestion",
+                    evidence="resolved evidence " * 10,
+                    action_hint="hint " * 5,
+                    resolved=True,
+                ),
+            ],
+            "active_specs": [
+                ActiveSpecSummary(
+                    id="FEAT-100",
+                    slug="verbose-paths",
+                    status=SpecStatus.READY,
+                    kind=SpecKind.FEAT,
+                    title="Spec with verbose paths",
+                    target_branch=branch,
+                    allowed_paths=[
+                        f"forgecruise/very_long_module_path_{i:02d}.py" for i in range(25)
+                    ],
+                )
+            ],
+            "finding_groups": [
+                DeNoisedFindingGroup(
+                    category="security",
+                    file_path="forgecruise/ops/lifecycle.py",
+                    count=5,
+                    severities=["blocker"],
+                    affected_specs=["FIX-012"],
+                    affected_runs=["run-1"],
+                    sample_title="Top round-0 blocker finding",
+                    sample_excerpt="Must survive ahead of historical bloat",
+                )
+            ],
+            "engine_drift": brief.engine_drift.model_copy(
+                update={"daemon_changed_files": [], "serve_changed_files": [], "changed_files": []}
+            ),
+        }
+    )
+
+    # Budget A: tight enough that transients, clusters, convergence_failures, and resolved
+    # suggestions are trimmed while unresolved suggestion + active_specs + finding_groups survive.
+    from forgecruise.ops.harness_brief import _serialized_size_bytes
+
+    base_without_resolved = rich_brief.model_copy(
+        update={
+            "truncated": True,
+            "transient_interruptions": [],
+            "failure_clusters": [],
+            "convergence_failures": [],
+            "suggestions": [s for s in rich_brief.suggestions if not s.resolved],
+        }
+    )
+    budget_drop_resolved = _serialized_size_bytes(base_without_resolved) + 20
+    trimmed_a = _enforce_brief_byte_budget(rich_brief, max_brief_bytes=budget_drop_resolved)
+    assert trimmed_a.truncated is True
+    assert trimmed_a.transient_interruptions == []
+    assert [s.id for s in trimmed_a.suggestions] == ["sug-open"]
+    assert len(trimmed_a.finding_groups) == 1
+    assert trimmed_a.finding_groups[0].category == "security"
+
+    # Budget B: tighter still so active_specs[0].allowed_paths is compacted before dropping
+    # active_specs[0], while top finding_groups AND partially_stale_active_lesson_ids still survive!
+    base_compacted_paths = base_without_resolved.model_copy(
+        update={
+            "suggestions": [],
+            "active_specs": [
+                rich_brief.active_specs[0].model_copy(
+                    update={"allowed_paths": rich_brief.active_specs[0].allowed_paths[:5]}
+                )
+            ],
+        }
+    )
+    budget_compact_paths = _serialized_size_bytes(base_compacted_paths) + 20
+    trimmed_b = _enforce_brief_byte_budget(rich_brief, max_brief_bytes=budget_compact_paths)
+    assert trimmed_b.truncated is True
+    assert len(trimmed_b.active_specs) == 1
+    assert len(trimmed_b.active_specs[0].allowed_paths) < 25
+    assert len(trimmed_b.finding_groups) == 1
+    assert trimmed_b.finding_groups[0].category == "security"
+    assert trimmed_b.partially_stale_active_lesson_ids == ["LES-003"]
+
+
+def test_lifecycle_managed_unmanaged_port_occupancy_pid_ownership_and_dead_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    target_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 2\n"},
+        message="core update",
+    )
+
+    drain_called = False
+
+    def _forbidden_drain(_t: float) -> DrainResult:
+        nonlocal drain_called
+        drain_called = True
+        return DrainResult(drained=True)
+
+    drift_full = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"refs/remotes/origin/{branch}",
+        remote_head_sha=target_sha,
+        daemon_commit=base_sha,
+        changed_files=["forgecruise/core.py"],
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+
+    # 1. Occupied AND unhealthy port with no owned PID -> abort BEFORE drain/Git/quarantine!
+    ctrl_unhealthy_port = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.MANAGED,
+        drain_daemon=_forbidden_drain,
+        probe_health=lambda _url: HealthProbeResult(healthy=False, detail="HTTP 503"),
+        is_port_occupied=lambda _h, _p: True,
+        sleep_fn=lambda _s: None,
+    )
+    res_occ = ctrl_unhealthy_port.apply_upgrade(drift_full)
+    assert res_occ.outcome == "aborted"
+    assert res_occ.quarantined is False
+    assert "--serve-mode external" in res_occ.reason
+    assert drain_called is False
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    assert (
+        target_sha not in load_self_evolve_state(ctrl_unhealthy_port.state_path).quarantined_commits
+    )
+
+    # 2. Persisted PID ownership fails verification AND serve URL responds healthy -> abort cleanly
+    save_self_evolve_state(
+        ctrl_unhealthy_port.state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha),
+            serve_release=ServeReleaseState(commit=base_sha, lkg_commit=base_sha, pid=99999),
+        ),
+        state_dir=ctrl_unhealthy_port.state_dir,
+    )
+    ctrl_unverified_pid = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.MANAGED,
+        drain_daemon=_forbidden_drain,
+        probe_health=lambda _url: HealthProbeResult(healthy=True, status="ok", event_epoch="ep-1"),
+        verify_pid_owned=lambda _pid, _role: False,
+        is_port_occupied=lambda _h, _p: False,
+        sleep_fn=lambda _s: None,
+    )
+    res_unver = ctrl_unverified_pid.apply_upgrade(drift_full)
+    assert res_unver.outcome == "aborted"
+    assert res_unver.quarantined is False
+    assert "not a verified owned serve process" in res_unver.reason
+    assert drain_called is False
+
+    # 3. _default_stop_serve / _default_stop_daemon NEVER signal unverified/recycled PIDs
+    killed_pids: list[int] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed_pids.append(pid))
+    ctrl_unverified_pid._default_stop_serve(99999)
+    ctrl_unverified_pid._default_stop_daemon(99999)
+    assert killed_pids == []
+
+    # 4. Dead-on-start child fails verification immediately and reaps the child!
+    reaped = {"waited": False}
+
+    class _DeadChild:
+        pid = 54321
+
+        def poll(self) -> int:
+            return 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            reaped["waited"] = True
+            return 1
+
+    dead_child: Any = _DeadChild()
+    ctrl_dead = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.MANAGED,
+        verify_probes=3,
+        verify_interval_sec=0.0,
+        probe_health=lambda _url: HealthProbeResult(
+            healthy=True, status="ok", event_epoch="epoch-other", projects_ok=True
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    ctrl_dead._managed_children[dead_child.pid] = ("serve", dead_child)
+    ok, probe = ctrl_dead._verify_serve_health_window("epoch-old", candidate_pid=dead_child.pid)
+    assert ok is False
+    assert "exited immediately (code=1)" in probe.detail
+    assert reaped["waited"] is True
+    assert dead_child.pid not in ctrl_dead._managed_children
+
+
+def test_lifecycle_external_and_none_serve_modes(tmp_path: Path) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    # Push a serve_only commit first
+    serve_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/api/app.py": "API_VER = 2\n"},
+        message="serve only change",
+    )
+
+    se_dir = state_dir_path(ctx.workspace_root) / "self_evolve"
+    state_path = se_dir / "state.json"
+    initial_serve_release = ServeReleaseState(
+        commit=base_sha,
+        lkg_commit=base_sha,
+        pid=8888,
+        event_epoch="epoch-stale-external",
+        updated_at="2026-12-24T09:00:00Z",
+    )
+    save_self_evolve_state(
+        state_path,
+        SelfEvolveState(
+            daemon_release=DaemonReleaseState(commit=base_sha, lkg_commit=base_sha, pid=7777),
+            serve_release=initial_serve_release,
+        ),
+        state_dir=se_dir,
+    )
+
+    # 1. In external/none mode, compute_engine_drift ignores stale serve_release baseline
+    #    and avoids serve_only skip churn.
+    for mode in (ServeMode.EXTERNAL, ServeMode.NONE):
+        drift_serve = compute_engine_drift(
+            engine_repo=engine_repo,
+            watch_branch=branch,
+            daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+            self_evolve_state_path=state_path,
+            serve_mode=mode,
+        )
+        assert drift_serve.serve_commit is None
+        assert drift_serve.restart_scope == RestartScope.NONE
+
+    # 2. Direct apply_upgrade on SERVE_ONLY skips with exact mode-specific reason
+    serve_calls: list[str] = []
+    probe_calls: list[str] = []
+
+    def _forbid_serve(*_args: Any, **_kwargs: Any) -> Any:
+        serve_calls.append("called")
+        raise AssertionError("serve must never be touched in external/none mode")
+
+    def _forbid_probe(url: str) -> HealthProbeResult:
+        probe_calls.append(url)
+        raise AssertionError("probe_health must not be called in external/none mode")
+
+    for mode, expected_reason in (
+        (ServeMode.EXTERNAL, "external_serve_not_managed"),
+        (ServeMode.NONE, "serve_mode_none"),
+    ):
+        ctrl = SelfHostUpgradeController(
+            workspace_root=ctx.workspace_root,
+            project_contexts=[ctx],
+            engine_repo=engine_repo,
+            watch_branch=branch,
+            serve_mode=mode,
+            start_serve=_forbid_serve,
+            stop_serve=_forbid_serve,
+            probe_health=_forbid_probe,
+            sleep_fn=lambda _s: None,
+        )
+        skip_res = ctrl.apply_upgrade(
+            EngineDriftStatus(
+                watch_branch=branch,
+                remote_ref=f"refs/remotes/origin/{branch}",
+                remote_head_sha=serve_sha,
+                daemon_commit=base_sha,
+                changed_files=["forgecruise/api/app.py"],
+                restart_scope=RestartScope.SERVE_ONLY,
+            )
+        )
+        assert skip_res.outcome == "skipped"
+        assert skip_res.reason == expected_reason
+        assert serve_calls == []
+        assert probe_calls == []
+
+    # 3. Push a core runtime change -> daemon full_restart triggers & upgrades daemon only
+    #    without touching serve_release across fence failure, rollback, and success!
+    core_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={"forgecruise/core.py": "VALUE = 99\n"},
+        message="core daemon update",
+    )
+    drift_core = compute_engine_drift(
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={"alive": True, "state": "running", "engine_commit": base_sha},
+        self_evolve_state_path=state_path,
+        serve_mode=ServeMode.NONE,
+    )
+    assert drift_core.restart_scope == RestartScope.FULL_RESTART
+
+    daemon_state = {"alive": False, "commit": base_sha, "lock_held": False}
+    smoke_should_fail = {"fail": False}
+
+    ctrl_none = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        verify_probes=2,
+        verify_interval_sec=0.0,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": daemon_state["alive"],
+            "lock_held": daemon_state["lock_held"],
+            "engine_commit": daemon_state["commit"],
+            "pid": 6100 if daemon_state["alive"] else None,
+            "daemon_nonce": "nonce-6100",
+            "error": None,
+        },
+        start_daemon=lambda: (
+            daemon_state.update({"alive": True, "commit": _git(engine_repo, "rev-parse", "HEAD")}),
+            StartedProcess(pid=6100),
+        )[1],
+        stop_daemon=lambda _pid: daemon_state.update({"alive": False}),
+        start_serve=_forbid_serve,
+        stop_serve=_forbid_serve,
+        probe_health=_forbid_probe,
+        run_smoke_check=lambda _r: SmokeCheckResult(
+            passed=not smoke_should_fail["fail"],
+            detail="boom" if smoke_should_fail["fail"] else "ok",
+        ),
+        build_web_assets=lambda _r, _b: None,
+        restore_web_assets=lambda _r, _b: None,
+        sleep_fn=lambda _s: None,
+    )
+
+    # 3a. Fence-failure path leaves serve_release untouched
+    with ProcessFileLock(ctx.state_dir / "specs.lock", mode="cli_edit"):
+        fence_res = ctrl_none.apply_upgrade(drift_core)
+    assert fence_res.outcome == "aborted"
+    assert load_self_evolve_state(state_path).serve_release == initial_serve_release
+
+    # 3b. Rollback path leaves serve_release untouched
+    smoke_should_fail["fail"] = True
+    rb_res = ctrl_none.apply_upgrade(drift_core)
+    assert rb_res.outcome == "rolled_back"
+    assert load_self_evolve_state(state_path).serve_release == initial_serve_release
+    clear_quarantine(state_path, core_sha, state_dir=se_dir)
+
+    # 3c. Success path upgrades daemon only, skips probe_health, leaves serve_release untouched
+    smoke_should_fail["fail"] = False
+    ok_res = ctrl_none.apply_upgrade(drift_core)
+    assert ok_res.outcome == "succeeded"
+    final_st = load_self_evolve_state(state_path)
+    assert final_st.daemon_release.commit == core_sha
+    assert final_st.serve_release == initial_serve_release
+    assert serve_calls == []
+    assert probe_calls == []
+
+
+def test_lifecycle_serve_host_daemon_interval_and_symlink_safe_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, _bare, _base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    # 1. Invalid daemon_interval rejected in both controller and CLI
+    for bad_interval in (0.1, 0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="daemon_interval"):
+            SelfHostUpgradeController(
+                workspace_root=ctx.workspace_root,
+                project_contexts=[ctx],
+                engine_repo=engine_repo,
+                watch_branch=branch,
+                daemon_interval=bad_interval,
+            )
+
+    loop_mod = _load_loop_script_module()
+    rc_bad = loop_mod.main(
+        [
+            "--workspace-path",
+            str(ctx.workspace_root),
+            "--daemon-interval",
+            "0.1",
+            "--json",
+        ]
+    )
+    assert rc_bad == loop_mod.EXIT_USAGE
+    assert "0.2" in json.loads(capsys.readouterr().out)["error"]
+
+    # 2. --serve-host is separate from --serve-url and --daemon-interval forwards --interval
+    ctrl = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_url="http://127.0.0.1:9123",
+        serve_host="0.0.0.0",
+        daemon_interval=1.5,
+    )
+    spawned: list[dict[str, Any]] = []
+
+    class _FakePopen:
+        def __init__(self, argv: list[str], **kwargs: Any) -> None:
+            spawned.append({"argv": list(argv), "stdout": kwargs.get("stdout")})
+            self.pid = 77700 + len(spawned)
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    ctrl._default_start_daemon()
+    ctrl._default_start_serve()
+
+    daemon_argv = spawned[0]["argv"]
+    assert daemon_argv[daemon_argv.index("--interval") + 1] == "1.5"
+    serve_argv = spawned[1]["argv"]
+    assert serve_argv[serve_argv.index("--host") + 1] == "0.0.0.0"
+    assert serve_argv[serve_argv.index("--port") + 1] == "9123"
+    # Verify parent log FDs were closed in finally (os.fstat on closed FD raises EBADF)
+    for rec in spawned:
+        fd = rec["stdout"]
+        assert isinstance(fd, int)
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert (ctrl.state_dir / "logs" / "daemon.log").is_file()
+    assert (ctrl.state_dir / "logs" / "serve.log").is_file()
+
+    # 3. Parent log FD is ALSO closed when subprocess.Popen raises!
+    leaked_fd: dict[str, int] = {}
+
+    def _raising_popen(argv: list[str], **kwargs: Any) -> Any:
+        leaked_fd["fd"] = kwargs["stdout"]
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", _raising_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        ctrl._default_start_serve()
+    with pytest.raises(OSError):
+        os.fstat(leaked_fd["fd"])
+
+    # 4. O_NOFOLLOW symlink rejection on logs/daemon.log, logs/serve.log, and logs/ dir
+    outside = tmp_path / "outside.log"
+    outside.write_text("victim\n", encoding="utf-8")
+    (ctrl.state_dir / "logs" / "daemon.log").unlink()
+    (ctrl.state_dir / "logs" / "daemon.log").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink log file"):
+        _open_trusted_log_fd(ctrl.state_dir, "daemon.log")
+
+    (ctrl.state_dir / "logs" / "serve.log").unlink()
+    (ctrl.state_dir / "logs" / "serve.log").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink log file"):
+        _open_trusted_log_fd(ctrl.state_dir, "serve.log")
+
+    sym_state = tmp_path / "sym_state"
+    sym_state.mkdir()
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (sym_state / "logs").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="symlink log directory"):
+        _open_trusted_log_fd(sym_state, "daemon.log")
+
+
+def test_lifecycle_full_diff_build_flags_and_reversible_candidate_venv(tmp_path: Path) -> None:
+    branch = "test/basic_func_v0.0.1"
+    engine_repo, bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+
+    # Commit touches pyproject.toml AND forgecruise/core.py
+    target_sha = _push_remote_commit(
+        tmp_path,
+        bare,
+        engine_repo,
+        branch=branch,
+        files={
+            "pyproject.toml": "[project]\nname = 'forgecruise'\nversion = '0.2.0'\n",
+            "forgecruise/core.py": "VALUE = 200\n",
+        },
+        message="bump pyproject dependency",
+    )
+
+    # Simulate brief truncation that emptied drift.changed_files while flags were False:
+    # lifecycle.py must STILL detect pyproject_changed from full git diff <lkg>..<target>!
+    trimmed_drift = EngineDriftStatus(
+        watch_branch=branch,
+        remote_ref=f"refs/remotes/origin/{branch}",
+        remote_head_sha=target_sha,
+        daemon_commit=base_sha,
+        changed_files=[],
+        web_changed=False,
+        pyproject_changed=False,
+        restart_scope=RestartScope.FULL_RESTART,
+    )
+
+    # 1. Partial failure / offline rollback: pip install fails -> restores LKG interpreter,
+    #    cleans up failed candidate venv, and does NOT call restore_web_assets!
+    recorded_cmds: list[list[str]] = []
+    restore_web_called = False
+    started_pythons: list[str] = []
+
+    def _run_cmd_offline(
+        argv: list[str], cwd: Path | None, timeout: float | None
+    ) -> CommandOutcome:
+        recorded_cmds.append(list(argv))
+        if "-m" in argv and "venv" in argv:
+            venv_dir = Path(argv[-1])
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            py = venv_dir / "bin" / "python"
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            py.chmod(0o755)
+            return CommandOutcome(returncode=0, stdout="venv created")
+        if "-m" in argv and "pip" in argv:
+            return CommandOutcome(returncode=1, stderr="Could not find a version (offline)")
+        # Delegate git commands to real git
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    ctrl_offline = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        run_cmd=_run_cmd_offline,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "engine_commit": base_sha,
+            "error": None,
+        },
+        start_daemon=lambda: (
+            started_pythons.append(ctrl_offline._active_python_executable),
+            StartedProcess(pid=3100),
+        )[1],
+        stop_daemon=lambda _pid: None,
+        restore_web_assets=lambda _r, _b: (
+            globals().update()
+            or (_ for _ in ()).throw(
+                AssertionError("restore_web_assets must not run when web_build_attempted=False")
+            )
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    rb_res = ctrl_offline.apply_upgrade(trimmed_drift)
+    assert rb_res.outcome == "rolled_back"
+    assert rb_res.quarantined is True
+    assert "Candidate venv pip install failed" in rb_res.reason
+    assert restore_web_called is False
+    # Failed candidate venv cleaned up and LKG interpreter restored
+    assert not (ctrl_offline.venvs_dir / target_sha).exists()
+    assert started_pythons == [sys.executable]
+    assert _git(engine_repo, "rev-parse", "HEAD") == base_sha
+    assert (
+        load_self_evolve_state(ctrl_offline.state_path).daemon_release.python_executable
+        == sys.executable
+    )
+
+    clear_quarantine(ctrl_offline.state_path, target_sha, state_dir=ctrl_offline.state_dir)
+
+    # 2. Checkout failure before sync: restore_python_env must NOT be called!
+    restore_py_called = False
+
+    def _fail_checkout(argv: list[str], cwd: Path | None, timeout: float | None) -> CommandOutcome:
+        if "merge" in argv or "checkout" in argv:
+            return CommandOutcome(returncode=1, stderr="simulated checkout error")
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    ctrl_pre_sync = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        run_cmd=_fail_checkout,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": False,
+            "lock_held": False,
+            "engine_commit": base_sha,
+            "error": None,
+        },
+        start_daemon=lambda: StartedProcess(pid=3101),
+        stop_daemon=lambda _pid: None,
+        restore_python_env=lambda _r, _b: (_ for _ in ()).throw(
+            AssertionError("restore_python_env must not run when python_env_sync_attempted=False")
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    pre_sync_res = ctrl_pre_sync.apply_upgrade(trimmed_drift)
+    assert pre_sync_res.outcome == "rolled_back"
+    assert restore_py_called is False
+    clear_quarantine(ctrl_pre_sync.state_path, target_sha, state_dir=ctrl_pre_sync.state_dir)
+
+    # 3. Successful candidate-venv staging swaps interpreter ONLY after import & doctor pass!
+    candidate_stages: list[str] = []
+    launched_exe: list[str] = []
+    daemon_live = {"alive": False, "commit": base_sha}
+
+    def _run_cmd_success(
+        argv: list[str], cwd: Path | None, timeout: float | None
+    ) -> CommandOutcome:
+        if "-m" in argv and "venv" in argv:
+            candidate_stages.append("venv")
+            venv_dir = Path(argv[-1])
+            (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            py = venv_dir / "bin" / "python"
+            py.write_text("#!/bin/sh\n", encoding="utf-8")
+            py.chmod(0o755)
+            return CommandOutcome(returncode=0)
+        if "-m" in argv and "pip" in argv:
+            candidate_stages.append("pip_install")
+            return CommandOutcome(returncode=0)
+        if "-c" in argv and any("import forgecruise" in tok for tok in argv):
+            candidate_stages.append("import_check")
+            return CommandOutcome(returncode=0, stdout="forgecruise/__init__.py\n")
+        if "doctor" in argv:
+            candidate_stages.append("doctor")
+            return CommandOutcome(returncode=0, stdout='{"ok": true}\n')
+        proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        return CommandOutcome(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    ctrl_ok = SelfHostUpgradeController(
+        workspace_root=ctx.workspace_root,
+        project_contexts=[ctx],
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        serve_mode=ServeMode.NONE,
+        verify_probes=1,
+        verify_interval_sec=0.0,
+        run_cmd=_run_cmd_success,
+        drain_daemon=lambda _t: DrainResult(drained=True),
+        inspect_daemon=lambda: {
+            "alive": daemon_live["alive"],
+            "lock_held": False,
+            "engine_commit": daemon_live["commit"],
+            "pid": 3200 if daemon_live["alive"] else None,
+            "daemon_nonce": "nonce-3200",
+            "error": None,
+        },
+        start_daemon=lambda: (
+            launched_exe.append(ctrl_ok._active_python_executable),
+            daemon_live.update({"alive": True, "commit": _git(engine_repo, "rev-parse", "HEAD")}),
+            StartedProcess(pid=3200),
+        )[2],
+        stop_daemon=lambda _pid: None,
+        sleep_fn=lambda _s: None,
+    )
+    ok_res = ctrl_ok.apply_upgrade(trimmed_drift)
+    assert ok_res.outcome == "succeeded"
+    expected_cand_py = str(ctrl_ok.venvs_dir / target_sha / "bin" / "python")
+    assert candidate_stages[:4] == ["venv", "pip_install", "import_check", "doctor"]
+    assert launched_exe == [expected_cand_py]
+    st_ok = load_self_evolve_state(ctrl_ok.state_path)
+    assert st_ok.daemon_release.python_executable == expected_cand_py
+
+
+def test_evaluator_branch_normalization_shared_schema_codex_flags_and_final_only(
+    tmp_path: Path,
+) -> None:
+    watch = "test/basic_func_v0.0.1"
+
+    # 1. _resolve_proposal_branches normalizes base_branch == target_branch to None
+    same_watch = SpecProposal(
+        kind=SpecKind.FIX,
+        slug="same-watch",
+        title="Same watch branch",
+        target_branch=watch,
+        base_branch=watch,
+        allowed_paths=["forgecruise/core.py"],
+        goal="Goal",
+        in_scope=["Item"],
+        acceptance_criteria=["AC"],
+    )
+    assert _resolve_proposal_branches(
+        same_watch, clean_slug="same-watch", watch_branch=watch, default_target_branch=None
+    ) == (watch, None)
+
+    same_custom = same_watch.model_copy(
+        update={"target_branch": "release/v1", "base_branch": "release/v1"}
+    )
+    assert _resolve_proposal_branches(
+        same_custom, clean_slug="same-custom", watch_branch=watch, default_target_branch=None
+    ) == ("release/v1", None)
+
+    distinct_explicit = same_watch.model_copy(
+        update={"target_branch": "feat/custom", "base_branch": "release/v1"}
+    )
+    assert _resolve_proposal_branches(
+        distinct_explicit, clean_slug="distinct", watch_branch=watch, default_target_branch=None
+    ) == ("feat/custom", "release/v1")
+
+    # 2. Shared strict wire schema strips OpenAI-unsupported keywords while Antigravity keeps
+    #    openai_strict=False nullable unions
+    strict_schema = build_strict_json_schema(EvaluationDecision)
+    forbidden_keywords = {"minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum"}
+
+    def _assert_no_unsupported_keywords(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_no_unsupported_keywords(item)
+            return
+        if not isinstance(node, dict):
+            return
+        assert forbidden_keywords.isdisjoint(node.keys())
+        for key, val in node.items():
+            if key == "properties" and isinstance(val, dict):
+                for prop_val in val.values():
+                    _assert_no_unsupported_keywords(prop_val)
+            else:
+                _assert_no_unsupported_keywords(val)
+
+    _assert_no_unsupported_keywords(strict_schema)
+
+    branch = watch
+    engine_repo, _bare, base_sha = _init_git_repo_with_remote(tmp_path, branch=branch)
+    ctx = _make_workspace_context(tmp_path, target_repo=engine_repo)
+    brief = build_harness_evaluation_brief(
+        ctx,
+        engine_repo=engine_repo,
+        watch_branch=branch,
+        daemon_status={
+            "alive": False,
+            "state": "stopped",
+            "engine_commit": base_sha,
+            "error": None,
+        },
+    )
+
+    agy_captured: dict[str, Any] = {}
+
+    def _capture_agy(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        agy_captured["schema"] = json.loads(argv[argv.index("--json-schema") + 1])
+        envelope = {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "summary": "Agy schema ok",
+                    "keep_items": [],
+                    "stale_lesson_notes": [],
+                    "lesson_proposals": [],
+                    "spec_proposals": [],
+                },
+            },
+        }
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=json.dumps(envelope) + "\n", stderr=""
+        )
+
+    SubprocessHarnessEvaluator(runner_kind="antigravity", runner_fn=_capture_agy).evaluate(brief)
+    lesson_props = agy_captured["schema"]["properties"]["lesson_proposals"]["items"]["properties"]
+    assert lesson_props["source_run_id"]["type"] == ["string", "null"]
+
+    # 3. Capability-gated Codex argv (legacy vs 0.178+ vs unsupported)
+    valid_decision_json = json.dumps(
+        {
+            "summary": "Codex ok",
+            "keep_items": [],
+            "stale_lesson_notes": [],
+            "lesson_proposals": [],
+            "spec_proposals": [],
+        }
+    )
+    captured_argvs: list[list[str]] = []
+
+    def _ok_codex(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_argvs.append(list(argv))
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=0,
+            stdout=json.dumps({"text": valid_decision_json}) + "\n",
+            stderr="",
+        )
+
+    legacy_caps = RunnerCapabilities(
+        runner="codex",
+        available=True,
+        supports_readonly_review=True,
+        review_flags=["--sandbox", "read-only"],
+    )
+    modern_caps = RunnerCapabilities(
+        runner="codex",
+        available=True,
+        supports_readonly_review=True,
+        review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
+    )
+    unsupported_caps = RunnerCapabilities(
+        runner="codex",
+        available=False,
+        supports_readonly_review=False,
+        review_flags=[],
+        error="missing --sandbox read-only",
+    )
+
+    SubprocessHarnessEvaluator(
+        runner_kind="codex", runner_fn=_ok_codex, capabilities=legacy_caps
+    ).evaluate(brief)
+    assert "--sandbox" in captured_argvs[-1]
+    assert "--ephemeral" not in captured_argvs[-1]
+    assert "--ignore-rules" not in captured_argvs[-1]
+
+    SubprocessHarnessEvaluator(
+        runner_kind="codex", runner_fn=_ok_codex, capabilities=modern_caps
+    ).evaluate(brief)
+    assert "--ephemeral" in captured_argvs[-1]
+    assert "--ignore-rules" in captured_argvs[-1]
+
+    with pytest.raises(RunnerExecutionError, match="read-only evaluation unavailable"):
+        SubprocessHarnessEvaluator(
+            runner_kind="codex", runner_fn=_ok_codex, capabilities=unsupported_caps
+        ).evaluate(brief)
+
+    # 4. final_only=True fails closed on malformed JSONL tail AND turn.failed events
+    def _truncated_tail_codex(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        stdout = json.dumps({"text": valid_decision_json}) + "\n" + '{"type":"turn.completed",'
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
+
+    with pytest.raises(RunnerExecutionError, match="truncated or malformed JSONL"):
+        SubprocessHarnessEvaluator(runner_kind="codex", runner_fn=_truncated_tail_codex).evaluate(
+            brief
+        )
+
+    def _turn_failed_codex(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        stdout = (
+            json.dumps({"text": valid_decision_json})
+            + "\n"
+            + json.dumps({"type": "turn.failed", "error": {"message": "rate limit exceeded"}})
+            + "\n"
+        )
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
+
+    with pytest.raises(RunnerExecutionError, match="turn.failed"):
+        SubprocessHarnessEvaluator(runner_kind="codex", runner_fn=_turn_failed_codex).evaluate(
+            brief
+        )

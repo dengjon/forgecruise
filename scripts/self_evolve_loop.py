@@ -7,10 +7,12 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -40,11 +42,15 @@ from forgecruise.ops.evaluator import (  # noqa: E402
 )
 from forgecruise.ops.harness_brief import (  # noqa: E402
     BriefInputError,
+    GitRunnerFn,
     HarnessEvaluationBrief,
+    ServeMode,
     build_harness_evaluation_brief,
+    fetch_remote_watch_branch,
 )
 from forgecruise.ops.lifecycle import (  # noqa: E402
     DEFAULT_DRAIN_TIMEOUT_SEC,
+    MIN_DAEMON_INTERVAL_SEC,
     ProjectEvaluationState,
     SelfHostUpgradeController,
     UpgradeResult,
@@ -63,6 +69,7 @@ EXIT_LOCK_CONTENDED = 3
 DEFAULT_WATCH_BRANCH = "test/basic_func_v0.0.1"
 DEFAULT_POLL_INTERVAL_SEC = 60.0
 DEFAULT_SERVE_URL = "http://127.0.0.1:8787"
+MAX_CYCLE_HISTORY = 50
 
 ControllerFactoryFn = Callable[
     [Path, Sequence[WorkspaceContext], argparse.Namespace],
@@ -210,12 +217,49 @@ def build_parser() -> argparse.ArgumentParser:
         "--serve-url",
         type=str,
         default=DEFAULT_SERVE_URL,
-        help=f"Base URL of controller-owned `forgecruise serve` (default: {DEFAULT_SERVE_URL}).",
+        help=f"Client probe base URL for `forgecruise serve` (default: {DEFAULT_SERVE_URL}).",
+    )
+    parser.add_argument(
+        "--serve-mode",
+        choices=("managed", "external", "none"),
+        default=ServeMode.MANAGED.value,
+        help=(
+            "Ownership mode for `forgecruise serve`: `managed` (controller-owned upgrade), "
+            "`external` (user-managed serve left untouched), or `none` (daemon-only)."
+        ),
+    )
+    parser.add_argument(
+        "--serve-host",
+        type=str,
+        default=None,
+        help=(
+            "Bind host for managed `forgecruise serve` (e.g. `0.0.0.0`), kept separate from "
+            "`--serve-url` client health probe URL."
+        ),
+    )
+    parser.add_argument(
+        "--daemon-interval",
+        type=float,
+        default=None,
+        help=(
+            f"Optional poll interval (>= {MIN_DAEMON_INTERVAL_SEC}s) passed to managed "
+            "`forgecruise run daemon --interval`."
+        ),
+    )
+    parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help=(
+            "Skip fetching `origin/<watch-branch>` before drift checks "
+            "(`--dry-run` strictly implies `--no-fetch`)."
+        ),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Perform zero mutations (no lock metadata, state.json, specs, lessons, or reports).",
+        help=(
+            "Perform zero mutations (implies --no-fetch; no locks, state.json, specs, or git refs)."
+        ),
     )
     parser.add_argument(
         "--no-auto-propose",
@@ -271,6 +315,9 @@ def _default_controller_factory(
         engine_repo=args.engine_repo,
         watch_branch=args.watch_branch,
         serve_url=args.serve_url,
+        serve_mode=ServeMode(getattr(args, "serve_mode", ServeMode.MANAGED.value)),
+        serve_host=getattr(args, "serve_host", None),
+        daemon_interval=getattr(args, "daemon_interval", None),
         all_projects=bool(args.all_projects),
         drain_timeout_sec=float(args.drain_timeout_sec),
     )
@@ -283,11 +330,23 @@ def run_single_cycle(
     args: argparse.Namespace,
     evaluator: HarnessEvaluatorAdapter | None = None,
     controller: SelfHostUpgradeController | None = None,
+    git_runner: GitRunnerFn | None = None,
 ) -> dict[str, Any]:
     """Execute one complete observe -> evaluate/propose -> upgrade/restart cycle."""
     se_state_dir = state_dir_path(workspace_root) / "self_evolve"
     state_path = se_state_dir / "state.json"
     state = load_self_evolve_state(state_path)
+    serve_mode = ServeMode(getattr(args, "serve_mode", ServeMode.MANAGED.value))
+
+    # Fetch remote watch branch ONCE per cycle before the per-project brief loop.
+    # Strictly skipped in --dry-run (implies --no-fetch) or when --no-fetch is set.
+    should_fetch = (not bool(args.dry_run)) and (not bool(getattr(args, "no_fetch", False)))
+    if should_fetch:
+        fetch_remote_watch_branch(
+            args.engine_repo,
+            args.watch_branch,
+            git_runner=git_runner,
+        )
 
     active_evaluator: HarnessEvaluatorAdapter = (
         evaluator if evaluator is not None else SubprocessHarnessEvaluator(runner_kind=args.runner)
@@ -313,6 +372,9 @@ def run_single_cycle(
             watch_branch=args.watch_branch,
             all_projects=bool(args.all_projects),
             self_evolve_state_path=state_path,
+            git_runner=git_runner,
+            fetch_remote=False,
+            serve_mode=serve_mode,
         )
         briefs.append(brief)
 
@@ -400,6 +462,12 @@ def _emit_output(payload: dict[str, Any], *, json_mode: bool) -> None:
     cycles = redacted.get("cycles")
     if isinstance(cycles, list):
         for idx, cycle in enumerate(cycles, start=1):
+            if not cycle.get("ok", True):
+                sys.stdout.write(
+                    f"[cycle {idx}] projects={','.join(cycle.get('projects', []))} "
+                    f"error={redact_text(str(cycle.get('error') or 'unknown error'))}\n"
+                )
+                continue
             upgrade = cycle.get("upgrade") or {}
             evals = cycle.get("evaluations") or []
             sys.stdout.write(
@@ -414,6 +482,8 @@ def main(
     evaluator: HarnessEvaluatorAdapter | None = None,
     controller_factory: ControllerFactoryFn | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    git_runner: GitRunnerFn | None = None,
+    max_cycle_history: int = MAX_CYCLE_HISTORY,
 ) -> int:
     """CLI entrypoint for the standalone self-evolve orchestrator loop."""
     parser = build_parser()
@@ -423,9 +493,38 @@ def main(
         code = exc.code if isinstance(exc.code, int) else EXIT_USAGE
         return code
 
-    if args.poll_interval < 0 or args.eval_interval < 0 or args.drain_timeout_sec <= 0:
+    if (
+        not math.isfinite(args.poll_interval)
+        or not math.isfinite(args.eval_interval)
+        or not math.isfinite(args.drain_timeout_sec)
+        or args.poll_interval < 0
+        or args.eval_interval < 0
+        or args.drain_timeout_sec <= 0
+    ):
         _emit_output(
-            {"ok": False, "error": "Interval/timeout flags must be non-negative (drain > 0)."},
+            {
+                "ok": False,
+                "error": "Interval/timeout flags must be finite and non-negative (drain > 0).",
+            },
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_USAGE
+
+    if args.daemon_interval is not None and (
+        not math.isfinite(args.daemon_interval) or args.daemon_interval < MIN_DAEMON_INTERVAL_SEC
+    ):
+        _emit_output(
+            {
+                "ok": False,
+                "error": f"`--daemon-interval` must be finite and >= {MIN_DAEMON_INTERVAL_SEC}.",
+            },
+            json_mode=bool(args.json_mode),
+        )
+        return EXIT_USAGE
+
+    if args.max_cycles is not None and args.max_cycles < 1:
+        _emit_output(
+            {"ok": False, "error": "`--max-cycles` must be >= 1."},
             json_mode=bool(args.json_mode),
         )
         return EXIT_USAGE
@@ -500,34 +599,58 @@ def main(
         controller = factory(workspace_root, contexts, args)
         mode: Literal["once", "loop"] = args.mode
         max_cycles = 1 if mode == "once" else args.max_cycles
-        cycles_output: list[dict[str, Any]] = []
+        cycles_output: deque[dict[str, Any]] = deque(maxlen=max(1, max_cycle_history))
         cycle_num = 0
         try:
             while True:
                 cycle_num += 1
-                cycle_res = run_single_cycle(
-                    workspace_root=workspace_root,
-                    contexts=contexts,
-                    args=args,
-                    evaluator=evaluator,
-                    controller=controller,
-                )
-                cycles_output.append(cycle_res)
+                try:
+                    cycle_res = run_single_cycle(
+                        workspace_root=workspace_root,
+                        contexts=contexts,
+                        args=args,
+                        evaluator=evaluator,
+                        controller=controller,
+                        git_runner=git_runner,
+                    )
+                    cycles_output.append(cycle_res)
+                except BriefInputError as exc:
+                    err_msg = redact_text(str(exc))
+                    if mode == "once":
+                        _emit_output(
+                            {"ok": False, "error": err_msg, "cycles": list(cycles_output)},
+                            json_mode=bool(args.json_mode),
+                        )
+                        return EXIT_ERROR
+                    error_cycle: dict[str, Any] = redact_payload(
+                        {
+                            "ok": False,
+                            "cycle": cycle_num,
+                            "dry_run": bool(args.dry_run),
+                            "workspace_root": str(workspace_root),
+                            "projects": [c.project_id or c.config.project_name for c in contexts],
+                            "error": err_msg,
+                        }
+                    )
+                    cycles_output.append(error_cycle)
+                    sys.stderr.write(f"[cycle {cycle_num}] transient error: {err_msg}\n")
+                    sys.stderr.flush()
+
                 if max_cycles is not None and cycle_num >= max_cycles:
                     break
                 if args.poll_interval > 0:
                     sleep_fn(float(args.poll_interval))
         except KeyboardInterrupt:
             pass
-        except (BriefInputError, ConfigError, ValueError, OSError, RuntimeError) as exc:
+        except (ConfigError, ValueError, OSError, RuntimeError) as exc:
             _emit_output(
-                {"ok": False, "error": redact_text(str(exc)), "cycles": cycles_output},
+                {"ok": False, "error": redact_text(str(exc)), "cycles": list(cycles_output)},
                 json_mode=bool(args.json_mode),
             )
             return EXIT_ERROR
 
         _emit_output(
-            {"ok": True, "dry_run": bool(args.dry_run), "cycles": cycles_output},
+            {"ok": True, "dry_run": bool(args.dry_run), "cycles": list(cycles_output)},
             json_mode=bool(args.json_mode),
         )
         return EXIT_OK

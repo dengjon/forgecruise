@@ -314,9 +314,9 @@ def _can_publish_over(
     concurrent_change: bool = False,
 ) -> bool:
     """Strict ownership-enforcing publish predicate without unsafe same-host overwrite."""
+    if concurrent_change:
+        return False
     if existing is None:
-        if concurrent_change:
-            return False
         return not (
             expected_owner is not None
             or expected_spec_sha is not None
@@ -347,8 +347,6 @@ def _can_publish_over(
         return False
 
     # Same executor_host: enforce strict ownership & forward-progress invariants (no blind clobber)
-    if concurrent_change:
-        return False
     if existing.owner != incoming.owner:
         return False
     if existing.spec_sha and incoming.spec_sha and existing.spec_sha != incoming.spec_sha:
@@ -1091,6 +1089,7 @@ class GitStateChannel:
         return self._run_git(
             [
                 "push",
+                "--porcelain",
                 self.remote_name,
                 f"HEAD:refs/heads/{self.handoff_branch}",
             ],
@@ -1185,7 +1184,12 @@ class GitStateChannel:
                 last_error = ""
                 for attempt in range(self.max_retries + 1):
                     push_proc = self._push_once()
-                    if push_proc.returncode == 0:
+                    # Concurrent writers can create the same commit. An up-to-date push
+                    # did not win the ref update, so re-evaluate CAS against the remote.
+                    up_to_date = any(
+                        line.startswith("=\t") for line in push_proc.stdout.splitlines()
+                    )
+                    if push_proc.returncode == 0 and not up_to_date:
                         # Keep remote-tracking ref in sync with the pushed HEAD
                         pushed_sha = self._head_sha()
                         self._run_git(
@@ -1343,18 +1347,6 @@ class GitStateChannel:
             initial_blob_oid: str | None,
             is_retry: bool,
         ) -> tuple[Literal["noop", "write", "delete"], Any, str, str | None]:
-            # Identical replay (same substantive payload and compatible execution_id) is idempotent
-            if (
-                existing is not None
-                and _envelopes_semantically_equal(existing, envelope)
-                and (
-                    clean_exec_id is None
-                    or existing_exec_id is None
-                    or existing_exec_id == clean_exec_id
-                )
-            ):
-                return ("noop", existing, commit_msg, clean_exec_id)
-
             if expected_blob_oid is not _UNSET and blob_oid != expected_blob_oid:
                 raise ClaimConflictError(
                     f"CAS blob mismatch publishing {envelope.spec_id}: "
@@ -1385,6 +1377,17 @@ class GitStateChannel:
                     spec_id=envelope.spec_id,
                     existing_envelope=existing,
                 )
+            # A replay is idempotent only after the caller's CAS preconditions hold.
+            if (
+                existing is not None
+                and _envelopes_semantically_equal(existing, envelope)
+                and (
+                    clean_exec_id is None
+                    or existing_exec_id is None
+                    or existing_exec_id == clean_exec_id
+                )
+            ):
+                return ("noop", existing, commit_msg, clean_exec_id)
             return ("write", envelope, commit_msg, clean_exec_id)
 
         result: HandoffEnvelope = self._cas_update_envelope(

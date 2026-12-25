@@ -35,14 +35,20 @@ from forgecruise.runners._protocol import (
     REVIEW_JSON_SCHEMA,
     RUNNER_PROXY_ENV_KEYS,
     SKEPTIC_VERIFY_JSON_SCHEMA,
+    ModelUnavailableError,
+    RunnerAvailabilityError,
     RunnerExecutionError,
     RunnerTimeoutError,
+    RunnerUnavailableError,
     SubprocessFn,
     build_coding_prompt,
     build_review_prompt,
     build_review_prompt_with_telemetry,
+    classify_spawn_os_error,
     format_timeout_partial_output,
     invocation_error,
+    is_deterministic_runner_failure,
+    is_executable_missing_or_unexecutable,
     parse_ledger_audit_json,
     parse_review_json,
     parse_skeptic_verdicts_json,
@@ -114,19 +120,97 @@ def _extract_content_blocks(content: Any) -> str:
     return "\n".join(parts).strip()
 
 
-def _format_codex_event_error(event: dict[str, Any]) -> str:
-    """Extract a readable diagnostic message from a Codex JSONL failure/error event."""
+def _extract_codex_event_error(event: dict[str, Any]) -> tuple[str | None, str]:
+    """Extract `(error_code, message)` from a Codex JSONL failure/error event."""
     err = event.get("error")
+    err_code: str | None = None
+    err_msg: str | None = None
     if isinstance(err, dict):
+        raw_code = err.get("code") or err.get("type")
+        if isinstance(raw_code, str) and raw_code.strip():
+            err_code = raw_code.strip()
         msg = err.get("message")
         if isinstance(msg, str) and msg.strip():
-            return msg.strip()
+            err_msg = msg.strip()
     elif isinstance(err, str) and err.strip():
-        return err.strip()
-    msg = event.get("message")
-    if isinstance(msg, str) and msg.strip():
-        return msg.strip()
-    return json.dumps(event, ensure_ascii=False)
+        err_msg = err.strip()
+    if err_code is None:
+        raw_code = event.get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            err_code = raw_code.strip()
+    if err_msg is None:
+        msg = event.get("message")
+        if isinstance(msg, str) and msg.strip():
+            err_msg = msg.strip()
+    if err_msg is None:
+        err_msg = json.dumps(event, ensure_ascii=False)
+    return err_code, err_msg
+
+
+def _format_codex_event_error(event: dict[str, Any]) -> str:
+    """Extract a readable diagnostic message preserving structured error codes when present."""
+    err_code, err_msg = _extract_codex_event_error(event)
+    if err_code and err_code.lower() not in err_msg.lower():
+        return f"[{err_code}] {err_msg}"
+    return err_msg
+
+
+def _extract_codex_terminal_failure(raw_stdout: str) -> tuple[str | None, str] | None:
+    """Scan `codex exec --json` stdout for terminal `turn.failed` or unresolved `error` events.
+
+    Recovered `error` events followed by `turn.completed` or assistant text remain non-terminal.
+    """
+    pending_error: tuple[str | None, str] | None = None
+    for raw_line in raw_stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        ev_type = str(event.get("type") or "").strip().lower()
+        ev_role = str(event.get("role") or "").strip().lower()
+
+        if ev_type == "turn.failed":
+            return _extract_codex_event_error(event)
+        if ev_type == "error":
+            pending_error = _extract_codex_event_error(event)
+            continue
+        if ev_type == "turn.completed":
+            pending_error = None
+            continue
+        if ev_type in _NON_ASSISTANT_EVENT_TYPES or ev_role in _NON_ASSISTANT_ROLES:
+            continue
+
+        item = event.get("item")
+        if isinstance(item, dict):
+            item_type = str(item.get("type") or "").strip().lower()
+            item_role = str(item.get("role") or "").strip().lower()
+            if item_type == "error":
+                pending_error = _extract_codex_event_error(item)
+                continue
+            if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
+                continue
+            if (isinstance(item.get("text"), str) and item["text"].strip()) or (
+                _extract_content_blocks(item.get("content"))
+            ):
+                pending_error = None
+            continue
+
+        if ev_type not in {"", "message", "agent_message", "assistant_message", "result"}:
+            continue
+        if (
+            (isinstance(event.get("text"), str) and event["text"].strip())
+            or (isinstance(event.get("message"), str) and event["message"].strip())
+            or _extract_content_blocks(event.get("content"))
+        ):
+            pending_error = None
+
+    return pending_error
 
 
 def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
@@ -139,7 +223,7 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
     """
     assistant_messages: list[str] = []
     saw_jsonl_events = False
-    pending_error: str | None = None
+    pending_error: tuple[str | None, str] | None = None
 
     for raw_line in raw_stdout.splitlines():
         line = raw_line.strip()
@@ -166,11 +250,13 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
 
         if final_only:
             if ev_type == "turn.failed":
-                raise RunnerExecutionError(
-                    f"codex exec emitted turn.failed event: {_format_codex_event_error(event)}"
+                err_code, _ = _extract_codex_event_error(event)
+                raise invocation_error(
+                    f"codex exec emitted turn.failed event: {_format_codex_event_error(event)}",
+                    code=err_code,
                 )
             if ev_type == "error":
-                pending_error = _format_codex_event_error(event)
+                pending_error = _extract_codex_event_error(event)
                 continue
             if ev_type == "turn.completed":
                 pending_error = None
@@ -184,7 +270,7 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
             item_type = str(item.get("type") or "").strip().lower()
             item_role = str(item.get("role") or "").strip().lower()
             if final_only and item_type == "error":
-                pending_error = _format_codex_event_error(item)
+                pending_error = _extract_codex_event_error(item)
                 continue
             if item_type not in _ASSISTANT_ITEM_TYPES or item_role in _NON_ASSISTANT_ROLES:
                 continue
@@ -215,7 +301,16 @@ def _extract_codex_text(raw_stdout: str, *, final_only: bool = False) -> str:
                 pending_error = None
 
     if final_only and pending_error is not None:
-        raise RunnerExecutionError(f"codex exec terminated on error event: {pending_error}")
+        err_code, err_msg = pending_error
+        formatted = (
+            f"[{err_code}] {err_msg}"
+            if (err_code and err_code.lower() not in err_msg.lower())
+            else err_msg
+        )
+        raise invocation_error(
+            f"codex exec terminated on error event: {formatted}",
+            code=err_code,
+        )
 
     if assistant_messages:
         if final_only:
@@ -313,8 +408,10 @@ class CodexRunner:
                 f"Codex binary {self.codex_bin!r} does not advertise `--sandbox read-only` "
                 "for read-only review."
             )
-            raise RunnerExecutionError(
-                f"Codex read-only review unavailable for {self.codex_bin!r}: {detail}"
+            reason_code = "binary_missing" if caps.binary is None else "runner_unavailable"
+            raise RunnerUnavailableError(
+                f"Codex read-only review unavailable for {self.codex_bin!r}: {detail}",
+                reason_code=reason_code,
             )
         return list(caps.review_flags)
 
@@ -355,6 +452,60 @@ class CodexRunner:
             flags.extend(["-c", f"model_reasoning_effort={effective_effort.value}"])
         return flags
 
+    def _raise_nonzero_error(
+        self,
+        *,
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        executable: str,
+        cwd: Any,
+        from_bounded: bool,
+    ) -> None:
+        stderr_clean = stderr.strip()
+        stdout_clean = stdout.strip()
+        if (
+            from_bounded
+            and ("FileNotFoundError" in stderr_clean or "PermissionError" in stderr_clean)
+            and is_executable_missing_or_unexecutable(executable)
+            and (cwd is None or Path(cwd).is_dir())
+        ):
+            err_detail = stderr_clean or f"exit {returncode}"
+            raise RunnerUnavailableError(
+                f"codex binary unavailable ({executable!r}): {err_detail}",
+                reason_code="binary_missing",
+            )
+
+        terminal_err = _extract_codex_terminal_failure(stdout)
+        if terminal_err is not None:
+            err_code, err_msg = terminal_err
+            formatted = (
+                f"[{err_code}] {err_msg}"
+                if (err_code and err_code.lower() not in err_msg.lower())
+                else err_msg
+            )
+            primary_err = invocation_error(f"codex exec failed: {formatted}", code=err_code)
+            if (
+                type(primary_err) is RunnerExecutionError
+                and stderr_clean
+                and not is_deterministic_runner_failure(formatted, code=err_code)
+            ):
+                stderr_err = invocation_error(f"codex exec failed: {stderr_clean}")
+                if isinstance(stderr_err, RunnerAvailabilityError):
+                    if isinstance(stderr_err, ModelUnavailableError):
+                        raise ModelUnavailableError(
+                            f"codex exec failed: {formatted} ({stderr_clean})",
+                            reason_code=stderr_err.reason_code,
+                        )
+                    raise RunnerUnavailableError(
+                        f"codex exec failed: {formatted} ({stderr_clean})",
+                        reason_code=stderr_err.reason_code,
+                    )
+            raise primary_err
+
+        detail = stderr_clean or stdout_clean or f"exit {returncode}"
+        raise invocation_error(f"codex exec failed: {detail}")
+
     def _invoke(
         self,
         argv: list[str],
@@ -366,6 +517,7 @@ class CodexRunner:
     ) -> tuple[str, int]:
         env = build_sanitized_env(extra_allow=set(CODEX_EXTRA_ENV_KEYS))
         effective_stop = combine_stop_events(self._stop_event, stop_event)
+        executable = argv[0] if argv else self.codex_bin
         if self._runner_fn is not None:
             if effective_stop is not None and effective_stop.is_set():
                 raise RunnerExecutionError("codex exec cancelled by stop_event")
@@ -390,20 +542,35 @@ class CodexRunner:
                     elapsed_ms=elapsed_ms,
                     partial_output=partial,
                 ) from exc
+            except (FileNotFoundError, PermissionError) as exc:
+                raise classify_spawn_os_error(
+                    exc, executable=executable, cwd=cwd, label="codex exec"
+                ) from exc
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-                raise invocation_error(f"codex exec failed: {detail}")
+                self._raise_nonzero_error(
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    executable=executable,
+                    cwd=cwd,
+                    from_bounded=False,
+                )
             return proc.stdout, elapsed_ms
 
-        bounded = run_subprocess_bounded(
-            argv,
-            cwd=cwd,
-            env=env,
-            timeout_sec=timeout_sec,
-            stop_event=effective_stop,
-            stdin_text=prompt,
-        )
+        try:
+            bounded = run_subprocess_bounded(
+                argv,
+                cwd=cwd,
+                env=env,
+                timeout_sec=timeout_sec,
+                stop_event=effective_stop,
+                stdin_text=prompt,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise classify_spawn_os_error(
+                exc, executable=executable, cwd=cwd, label="codex exec"
+            ) from exc
         if bounded.timed_out:
             partial = format_timeout_partial_output(bounded.stdout, bounded.stderr)
             raise RunnerTimeoutError(
@@ -415,10 +582,14 @@ class CodexRunner:
         if bounded.cancelled:
             raise RunnerExecutionError("codex exec cancelled by stop_event")
         if bounded.returncode != 0:
-            detail = (
-                bounded.stderr.strip() or bounded.stdout.strip() or f"exit {bounded.returncode}"
+            self._raise_nonzero_error(
+                returncode=bounded.returncode,
+                stdout=bounded.stdout,
+                stderr=bounded.stderr,
+                executable=executable,
+                cwd=cwd,
+                from_bounded=True,
             )
-            raise invocation_error(f"codex exec failed: {detail}")
         return bounded.stdout, bounded.duration_ms
 
     def run_coding(

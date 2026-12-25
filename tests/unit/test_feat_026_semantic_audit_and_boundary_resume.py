@@ -1338,10 +1338,8 @@ def test_blocking_and_advisory_council_seats_receive_boundary_signals_and_respec
             store=runtime_store,
             sandbox=sandbox,
             runner=seat_runner,
+            council_member_runners=[_SeatCapturingRunner(), _SeatCapturingRunner()],
             host=LocalGitAdapter(temp_repo, runtime_store),
-        )
-        engine_adv.runtime.build_council_runner_resolver = (  # type: ignore[method-assign]
-            lambda _plan, *, primary_runner: lambda _idx, _m: seat_runner
         )
         adv_plan = resolve_council_execution_plan(
             config=cfg_adv,

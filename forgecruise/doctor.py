@@ -126,6 +126,358 @@ def _format_runner_capability_status(
     return rich_escape(f"{prefix} ({'; '.join(details)})")
 
 
+def _extract_installed_orca_agents(payload: Any) -> list[str] | None:
+    """Extract installed agent IDs from `orca agent installed --json`, or None if unavailable."""
+    if not isinstance(payload, dict):
+        return None
+    raw_result = payload.get("result")
+    inner: dict[str, Any] = raw_result if isinstance(raw_result, dict) else payload
+    raw_agents = inner.get("agents")
+    if not isinstance(raw_agents, list):
+        return None
+    installed: list[str] = []
+    for entry in raw_agents:
+        if isinstance(entry, str):
+            cleaned = entry.strip()
+            if cleaned:
+                installed.append(cleaned)
+        elif isinstance(entry, dict):
+            if entry.get("installed") is False:
+                continue
+            raw_id = entry.get("id") or entry.get("agent") or entry.get("name")
+            if isinstance(raw_id, str) and raw_id.strip():
+                installed.append(raw_id.strip())
+    return installed
+
+
+def _validate_orca_stage_model_effort(cfg: ProjectConfig) -> str | None:
+    """Validate Orca `--effort requires --model` strictly for stages routed to `RunnerKind.ORCA`."""
+    invalid_stages: list[str] = []
+    if cfg.runner == RunnerKind.ORCA:
+        kind, model, effort, _source = resolve_stage_runner_config(
+            cfg, "coding", execution_stage="dispatch"
+        )
+        if kind == RunnerKind.ORCA and effort is not None and model is None:
+            invalid_stages.append(
+                f"coding (effort={effort.value}, model=None; set `coding_model` or "
+                "clear `coding_effort: null` in `.forgecruise/local.yaml`)"
+            )
+    if (cfg.converge_runner or cfg.runner) == RunnerKind.ORCA:
+        kind, model, effort, _source = resolve_stage_runner_config(
+            cfg, "converge", execution_stage="converge"
+        )
+        if (
+            kind == RunnerKind.ORCA
+            and effort is not None
+            and model is None
+            and (cfg.converge_runner == RunnerKind.ORCA or cfg.converge_effort is not None)
+        ):
+            invalid_stages.append(
+                f"converge (effort={effort.value}, model=None; set `converge_model` "
+                "(or `coding_model`) or clear `converge_effort: null` in "
+                "`.forgecruise/local.yaml`)"
+            )
+    if not invalid_stages:
+        return None
+    return (
+        "Orca CLI requires `--model` whenever `--effort` is set (`--effort requires --model`) "
+        f"for stage(s): {'; '.join(invalid_stages)}"
+    )
+
+
+def _is_headless_council_runner_ready(
+    kind: RunnerKind,
+    *,
+    agy_bin: str | None,
+    codex_bin: str | None,
+    codex_caps: RunnerCapabilities,
+    agy_caps: RunnerCapabilities,
+) -> tuple[bool, str | None]:
+    """Return `(ready_for_readonly_review, error_detail)` aligned with `_runner_binary_ok`."""
+    if kind == RunnerKind.CODEX:
+        if codex_bin is None:
+            return False, redact_text(codex_caps.error or "Codex binary not found in PATH")
+        if codex_caps.binary is not None:
+            ready = bool(codex_caps.supports_readonly_review and codex_caps.review_flags)
+            return ready, None if ready else redact_text(
+                codex_caps.error or "Codex read-only review is unavailable"
+            )
+        return True, None
+    if kind == RunnerKind.ANTIGRAVITY:
+        if agy_bin is None:
+            return False, redact_text(agy_caps.error or "Antigravity binary not found in PATH")
+        if agy_caps.binary is not None:
+            ready = bool(agy_caps.supports_readonly_review and agy_caps.review_flags)
+            return ready, None if ready else redact_text(
+                agy_caps.error or "Antigravity read-only review is unavailable"
+            )
+        return True, None
+    return False, f"Unsupported Council runner {kind.value!r}"
+
+
+def _evaluate_council_readiness(
+    cfg: ProjectConfig | None,
+    *,
+    agy_bin: str | None,
+    codex_bin: str | None,
+    codex_caps: RunnerCapabilities,
+    agy_caps: RunnerCapabilities,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Evaluate local Council readiness using probed read-only capabilities (zero network)."""
+    if cfg is None:
+        return True, None
+
+    policy = cfg.review_policy.council
+    converge_review_kind, _model, _effort, _source = resolve_stage_runner_config(
+        cfg, "review", execution_stage="converge"
+    )
+    codex_ready, codex_err = _is_headless_council_runner_ready(
+        RunnerKind.CODEX,
+        agy_bin=agy_bin,
+        codex_bin=codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+    )
+    agy_ready, agy_err = _is_headless_council_runner_ready(
+        RunnerKind.ANTIGRAVITY,
+        agy_bin=agy_bin,
+        codex_bin=codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+    )
+    ready_by_kind: dict[str, bool] = {
+        RunnerKind.CODEX.value: codex_ready,
+        RunnerKind.ANTIGRAVITY.value: agy_ready,
+    }
+    err_by_kind: dict[str, str | None] = {
+        RunnerKind.CODEX.value: codex_err,
+        RunnerKind.ANTIGRAVITY.value: agy_err,
+    }
+    ready_headless = [kind for kind, is_ok in ready_by_kind.items() if is_ok]
+
+    inapplicable = (
+        policy.mode == "off"
+        or (not policy.on_protected_branches and not policy.on_promotion)
+        or (
+            policy.mode == "auto" and not policy.members and converge_review_kind == RunnerKind.MOCK
+        )
+    )
+    if inapplicable:
+        return True, {
+            "applicable": False,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": "inapplicable",
+            "ready": True,
+            "degraded": False,
+            "ready_headless_runners": ready_headless,
+            "members": [],
+            "warning": None,
+            "error": None,
+        }
+
+    def _peer_kind(kind_val: str) -> str:
+        return (
+            RunnerKind.ANTIGRAVITY.value
+            if kind_val == RunnerKind.CODEX.value
+            else RunnerKind.CODEX.value
+        )
+
+    if policy.members:
+        configured_kinds = {m.runner.value for m in policy.members}
+        member_reports: list[dict[str, Any]] = []
+        missing_kinds: list[str] = []
+        for member in policy.members:
+            kind_val = member.runner.value
+            m_ready = ready_by_kind.get(kind_val, False)
+            member_reports.append(
+                {
+                    "runner": kind_val,
+                    "model": member.model,
+                    "effort": member.effort.value if member.effort else None,
+                    "ready": m_ready,
+                    "error": None if m_ready else err_by_kind.get(kind_val),
+                }
+            )
+            if not m_ready and kind_val not in missing_kinds:
+                missing_kinds.append(kind_val)
+
+        if not missing_kinds:
+            return True, {
+                "applicable": True,
+                "mode": policy.mode,
+                "seats": policy.seats,
+                "unavailable_seat_policy": policy.unavailable_seat_policy,
+                "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+                "status": "ready",
+                "ready": True,
+                "degraded": False,
+                "ready_headless_runners": ready_headless,
+                "members": member_reports,
+                "warning": None,
+                "error": None,
+            }
+
+        rescue_peers: list[str] = []
+        all_rescuable = policy.unavailable_seat_policy == "peer_runner"
+        if all_rescuable:
+            for missing in missing_kinds:
+                peer = _peer_kind(missing)
+                if peer in configured_kinds or converge_review_kind.value == peer:
+                    peer_eligible = ready_by_kind.get(peer, False)
+                else:
+                    peer_eligible = policy.auto_detect_peer_runner and ready_by_kind.get(
+                        peer, False
+                    )
+                if peer_eligible:
+                    if peer not in rescue_peers:
+                        rescue_peers.append(peer)
+                else:
+                    all_rescuable = False
+                    break
+
+        if all_rescuable and rescue_peers:
+            warning = (
+                f"Configured Council runner(s) unavailable ({', '.join(missing_kinds)}); "
+                f"unavailable_seat_policy=peer_runner can fill seats via "
+                f"{', '.join(rescue_peers)} (degraded homogeneity)."
+            )
+            return True, {
+                "applicable": True,
+                "mode": policy.mode,
+                "seats": policy.seats,
+                "unavailable_seat_policy": policy.unavailable_seat_policy,
+                "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+                "status": "degraded",
+                "ready": True,
+                "degraded": True,
+                "ready_headless_runners": ready_headless,
+                "members": member_reports,
+                "warning": warning,
+                "error": None,
+            }
+
+        error_msg = (
+            f"Council runner(s) unavailable ({', '.join(missing_kinds)}) under "
+            f"unavailable_seat_policy={policy.unavailable_seat_policy!r}"
+            + (
+                " with no eligible ready headless peer."
+                if policy.unavailable_seat_policy == "peer_runner"
+                else "."
+            )
+        )
+        return False, {
+            "applicable": True,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": "unavailable",
+            "ready": False,
+            "degraded": False,
+            "ready_headless_runners": ready_headless,
+            "members": member_reports,
+            "warning": None,
+            "error": error_msg,
+        }
+
+    # Empty `policy.members`: Council uses the effective converge review runner (+ optional peer).
+    if converge_review_kind == RunnerKind.MOCK:
+        return True, {
+            "applicable": True,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": "ready",
+            "ready": True,
+            "degraded": False,
+            "ready_headless_runners": ready_headless,
+            "members": [
+                {
+                    "runner": RunnerKind.MOCK.value,
+                    "model": None,
+                    "effort": None,
+                    "ready": True,
+                    "error": None,
+                }
+            ],
+            "warning": None,
+            "error": None,
+        }
+
+    primary_val = converge_review_kind.value
+    primary_ready = ready_by_kind.get(primary_val, False)
+    primary_entry = {
+        "runner": primary_val,
+        "model": None,
+        "effort": None,
+        "ready": primary_ready,
+        "error": None if primary_ready else err_by_kind.get(primary_val),
+    }
+    if primary_ready:
+        return True, {
+            "applicable": True,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": "ready",
+            "ready": True,
+            "degraded": False,
+            "ready_headless_runners": ready_headless,
+            "members": [primary_entry],
+            "warning": None,
+            "error": None,
+        }
+
+    peer_val = _peer_kind(primary_val)
+    if (
+        policy.unavailable_seat_policy == "peer_runner"
+        and policy.auto_detect_peer_runner
+        and ready_by_kind.get(peer_val, False)
+    ):
+        warning = (
+            f"Primary Council review runner ({primary_val}) unavailable; "
+            f"unavailable_seat_policy=peer_runner can fill seats via {peer_val}."
+        )
+        return True, {
+            "applicable": True,
+            "mode": policy.mode,
+            "seats": policy.seats,
+            "unavailable_seat_policy": policy.unavailable_seat_policy,
+            "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+            "status": "degraded",
+            "ready": True,
+            "degraded": True,
+            "ready_headless_runners": ready_headless,
+            "members": [primary_entry],
+            "warning": warning,
+            "error": None,
+        }
+
+    error_msg = (
+        f"Primary Council review runner ({primary_val}) unavailable under "
+        f"unavailable_seat_policy={policy.unavailable_seat_policy!r}."
+    )
+    return False, {
+        "applicable": True,
+        "mode": policy.mode,
+        "seats": policy.seats,
+        "unavailable_seat_policy": policy.unavailable_seat_policy,
+        "auto_detect_peer_runner": policy.auto_detect_peer_runner,
+        "status": "unavailable",
+        "ready": False,
+        "degraded": False,
+        "ready_headless_runners": ready_headless,
+        "members": [primary_entry],
+        "warning": None,
+        "error": error_msg,
+    }
+
+
 def _effective_runners_summary(cfg: ProjectConfig) -> dict[str, dict[str, str | None]]:
     """Compute effective `(runner, model, effort, identity_certainty, source)` across 4 stages."""
     summary: dict[str, dict[str, str | None]] = {}
@@ -344,6 +696,13 @@ def run_doctor(
         agy_caps=agy_caps,
         for_review=True,
     )
+    council_ok, council_readiness = _evaluate_council_readiness(
+        cfg,
+        agy_bin=effective_agy_bin,
+        codex_bin=effective_codex_bin,
+        codex_caps=codex_caps,
+        agy_caps=agy_caps,
+    )
 
     orca_required = bool(
         cfg
@@ -359,6 +718,7 @@ def run_doctor(
     orca_status_ok: bool | None = None
     orca_status_payload: dict[str, Any] | None = None
     orca_error: str | None = None
+    orca_config_ok = True
     orca_ok = True
     if orca_required and cfg is not None:
         orca_cfg = cfg.orca or OrcaConfig()
@@ -371,6 +731,13 @@ def run_doctor(
             if not orca_available:
                 orca_status_ok = False
                 orca_error = f"Orca CLI binary not found: {orca_cli_bin}"
+                if sys.platform.lower().startswith("linux") and (
+                    orca_cli_bin == "orca-ide" or Path(orca_cli_bin).name == "orca-ide"
+                ):
+                    orca_error += (
+                        " (hint: ensure `~/.config/orca/linux-orca-cli-shim/orca-ide` is on PATH "
+                        "or set `orca.cli_bin` in `.forgecruise/local.yaml`)"
+                    )
             else:
                 client = orca_cls(
                     cli_bin=orca_cli_bin,
@@ -385,17 +752,59 @@ def run_doctor(
                 )
                 raw_app_info = inner.get("app")
                 app_info = raw_app_info if isinstance(raw_app_info, dict) else None
+                raw_runtime_info = inner.get("runtime")
+                runtime_info = raw_runtime_info if isinstance(raw_runtime_info, dict) else None
                 if app_info is not None and app_info.get("running") is False:
                     orca_status_ok = False
                     orca_error = "Orca runtime reports app.running=false"
+                elif runtime_info is not None and runtime_info.get("reachable") is False:
+                    orca_status_ok = False
+                    orca_error = "Orca runtime reports runtime.reachable=false"
+                elif (
+                    runtime_info is not None
+                    and runtime_info.get("state") is not None
+                    and str(runtime_info.get("state")).strip().lower() not in {"ready", "connected"}
+                ):
+                    orca_status_ok = False
+                    orca_error = (
+                        f"Orca runtime reports runtime.state={runtime_info.get('state')!r} "
+                        "(expected 'ready' or 'connected')"
+                    )
                 else:
                     orca_status_ok = True
+
+                if orca_status_ok and (
+                    cfg.runner == RunnerKind.ORCA or cfg.converge_runner == RunnerKind.ORCA
+                ):
+                    installed_payload: Any = None
+                    if hasattr(client, "agent_installed"):
+                        with contextlib.suppress(Exception):
+                            installed_payload = client.agent_installed()
+                    installed_agents = _extract_installed_orca_agents(installed_payload)
+                    if installed_agents is not None:
+                        expected_agent = orca_cfg.coding_agent.strip().lower()
+                        if expected_agent not in {agent.lower() for agent in installed_agents}:
+                            orca_status_ok = False
+                            installed_desc = (
+                                ", ".join(installed_agents) if installed_agents else "none"
+                            )
+                            orca_error = (
+                                f"Configured orca.coding_agent={orca_cfg.coding_agent!r} is not "
+                                f"installed in Orca (installed: {installed_desc})"
+                            )
         except OrcaCLIError as exc:
             if orca_available is None:
                 orca_available = False
             orca_status_ok = False
             orca_error = redact_text(str(exc))
-        orca_ok = bool(orca_available and orca_status_ok)
+
+        orca_stage_config_error = _validate_orca_stage_model_effort(cfg)
+        if orca_stage_config_error is not None:
+            orca_config_ok = False
+            if orca_error is None:
+                orca_error = orca_stage_config_error
+
+        orca_ok = bool(orca_available and orca_status_ok and orca_config_ok)
 
     host_bin_ok = True
     if cfg and cfg.host == HostKind.GITHUB:
@@ -473,6 +882,7 @@ def run_doctor(
         and review_runner_bin_ok
         and converge_runner_bin_ok
         and skeptic_verifier_runner_bin_ok
+        and council_ok
         and orca_ok
         and host_bin_ok
         and host_auth_ok
@@ -535,6 +945,8 @@ def run_doctor(
         "review_runner_bin_ok": review_runner_bin_ok,
         "converge_runner_bin_ok": converge_runner_bin_ok,
         "skeptic_verifier_runner_bin_ok": skeptic_verifier_runner_bin_ok,
+        "council_ok": council_ok,
+        "council_readiness": council_readiness,
         "effective_runners": effective_runners,
         "coding_review_relation": coding_review_relation,
         "review_skeptic_relation": review_skeptic_relation,
@@ -641,6 +1053,27 @@ def render_doctor_table(
             detail = f"{runner_name} (model={model_display}, effort={effort_name})"
             table.add_row(stage_label, rich_escape(detail))
 
+    council_info = rep.get("council_readiness")
+    if isinstance(council_info, dict):
+        c_status = str(council_info.get("status") or "")
+        c_mode = str(council_info.get("mode") or "")
+        c_policy = str(council_info.get("unavailable_seat_policy") or "")
+        if c_status == "inapplicable":
+            c_cell = f"Inapplicable (mode={c_mode})"
+        elif c_status == "ready":
+            ready_list = council_info.get("ready_headless_runners")
+            ready_desc = (
+                ", ".join(str(item) for item in ready_list)
+                if isinstance(ready_list, list) and ready_list
+                else "ready"
+            )
+            c_cell = f"OK (mode={c_mode}, policy={c_policy}, ready={ready_desc})"
+        elif c_status == "degraded":
+            c_cell = f"WARN ({council_info.get('warning') or 'degraded'})"
+        else:
+            c_cell = f"FAIL ({council_info.get('error') or 'unavailable'})"
+        table.add_row("Council Review", rich_escape(c_cell))
+
     advisories = rep.get("advisories")
     if isinstance(advisories, list) and advisories:
         for adv in advisories:
@@ -665,6 +1098,11 @@ def render_doctor_table(
             if rep["orca_status_ok"]
             else f"FAIL ({rich_escape(str(rep['orca_error'] or 'unavailable'))})",
         )
+        if rep["orca_available"] and rep["orca_status_ok"] and rep.get("orca_error"):
+            table.add_row(
+                "Orca Configuration",
+                f"FAIL ({rich_escape(str(rep['orca_error']))})",
+            )
     if cfg and cfg.github_app is not None:
         key_src = rich_escape(str(rep["github_app_key_source"]))
         app_status = (

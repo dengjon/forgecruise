@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -81,9 +82,32 @@ _TRANSIENT_INTERRUPTION_RE = re.compile(
 
 GitRunnerFn = Callable[[list[str], Path, float], subprocess.CompletedProcess[str]]
 
+_AMBIENT_GIT_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SUPER_PREFIX",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+    }
+)
+
 
 class BriefInputError(RuntimeError):
     """Fail-closed error raised when required read-only inputs are missing or unreadable."""
+
+
+class ServeMode(StrEnum):
+    """Ownership mode for `forgecruise serve` during self-hosted upgrades."""
+
+    MANAGED = "managed"
+    EXTERNAL = "external"
+    NONE = "none"
 
 
 class RestartScope(StrEnum):
@@ -210,6 +234,8 @@ class EngineDriftStatus(BaseModel):
     daemon_changed_files: list[str] = Field(default_factory=list)
     serve_changed_files: list[str] = Field(default_factory=list)
     changed_files: list[str] = Field(default_factory=list)
+    web_changed: bool = False
+    pyproject_changed: bool = False
     daemon_restart_scope: RestartScope = RestartScope.NONE
     serve_restart_scope: RestartScope = RestartScope.NONE
     restart_scope: RestartScope = RestartScope.NONE
@@ -237,6 +263,7 @@ class HarnessEvaluationBrief(BaseModel):
     active_specs: list[ActiveSpecSummary] = Field(default_factory=list)
     lesson_audits: list[LessonGlobAudit] = Field(default_factory=list)
     stale_active_lesson_ids: list[str] = Field(default_factory=list)
+    partially_stale_active_lesson_ids: list[str] = Field(default_factory=list)
     engine_drift: EngineDriftStatus
     truncated: bool = False
 
@@ -329,17 +356,34 @@ def classify_restart_scope(changed_files: Sequence[str]) -> RestartScope:
     return RestartScope.FULL_RESTART
 
 
+def _build_git_clean_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a non-interactive Git env stripping ambient `GIT_DIR`/`GIT_CONFIG_*` overrides.
+
+    Preserves configured non-interactive credentials, HOME, proxy, and SSH agent variables
+    needed for trusted `origin` fetches while disabling terminal prompts.
+    """
+    source = os.environ if base_env is None else base_env
+    clean: dict[str, str] = {}
+    for key, value in source.items():
+        if key in _AMBIENT_GIT_OVERRIDE_KEYS or key.startswith("GIT_CONFIG_"):
+            continue
+        clean[key] = value
+    clean["GIT_TERMINAL_PROMPT"] = "0"
+    return clean
+
+
 def _default_git_runner(
     args: list[str],
     repo_dir: Path,
     timeout_sec: float,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute a read-only Git command with hooks and fsmonitor unconditionally disabled."""
+    """Execute a read-only Git command with optional locks, hooks, and fsmonitor disabled."""
     git_bin = shutil.which("git")
     if not git_bin:
         raise BriefInputError("`git` binary not found in PATH")
     argv = [
         git_bin,
+        "--no-optional-locks",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -351,6 +395,7 @@ def _default_git_runner(
     try:
         return subprocess.run(
             argv,
+            env=_build_git_clean_env(),
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -358,6 +403,62 @@ def _default_git_runner(
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise BriefInputError(f"Git command failed in {repo_dir}: {exc}") from exc
+
+
+def fetch_remote_watch_branch(
+    engine_repo: Path,
+    watch_branch: str,
+    *,
+    git_runner: GitRunnerFn | None = None,
+    timeout_sec: float = DEFAULT_GIT_TIMEOUT_SEC,
+) -> str:
+    """Fetch `refs/heads/<watch_branch>` into `refs/remotes/origin/<watch_branch>` safely."""
+    clean_branch = validate_git_branch_name(watch_branch, field_name="watch_branch")
+    if not engine_repo.is_dir():
+        raise BriefInputError(f"Engine repository directory does not exist: {engine_repo}")
+
+    remote_ref = f"refs/remotes/origin/{clean_branch}"
+    refspec = f"refs/heads/{clean_branch}:{remote_ref}"
+    fetch_args = ["fetch", "--no-tags", "--", "origin", refspec]
+
+    if git_runner is not None:
+        proc = git_runner(fetch_args, engine_repo, timeout_sec)
+    else:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise BriefInputError("`git` binary not found in PATH")
+        argv = [
+            git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            str(engine_repo),
+            *fetch_args,
+        ]
+        try:
+            proc = subprocess.run(
+                argv,
+                env=_build_git_clean_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise BriefInputError(
+                f"Git fetch failed for {clean_branch!r} in {engine_repo}: {redact_text(str(exc))}"
+            ) from exc
+
+    if proc.returncode != 0:
+        detail = redact_text(
+            proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        )
+        raise BriefInputError(
+            f"Failed to fetch remote watch branch {clean_branch!r} in {engine_repo}: {detail}"
+        )
+    return remote_ref
 
 
 def _list_tracked_repo_files(
@@ -382,7 +483,7 @@ def _list_tracked_repo_files(
 def _audit_lessons_against_tracked_files(
     ctx: WorkspaceContext,
     tracked_files: Sequence[str],
-) -> tuple[list[LessonGlobAudit], list[str]]:
+) -> tuple[list[LessonGlobAudit], list[str], list[str]]:
     """Audit Lesson metadata (`id`, `status`, `title`, `path_globs` ONLY) against tracked files."""
     lesson_store = FilesystemLessonStore(ctx.lessons_dir)
     lessons, lesson_errors = lesson_store.list_lessons_with_errors()
@@ -394,6 +495,7 @@ def _audit_lessons_against_tracked_files(
 
     audits: list[LessonGlobAudit] = []
     stale_active_ids: list[str] = []
+    partially_stale_active_ids: list[str] = []
     for lesson in lessons:
         clean_globs = [g.strip() for g in lesson.path_globs if g.strip()]
         matched_files: set[str] = set()
@@ -410,6 +512,12 @@ def _audit_lessons_against_tracked_files(
         is_stale = lesson.status == LessonStatus.ACTIVE and len(matched_files) == 0
         if is_stale:
             stale_active_ids.append(lesson.id)
+        elif (
+            lesson.status == LessonStatus.ACTIVE
+            and len(matched_files) > 0
+            and bool(unmatched_globs)
+        ):
+            partially_stale_active_ids.append(lesson.id)
         audits.append(
             LessonGlobAudit(
                 id=lesson.id,
@@ -421,7 +529,7 @@ def _audit_lessons_against_tracked_files(
                 unmatched_globs=unmatched_globs,
             )
         )
-    return audits, stale_active_ids
+    return audits, stale_active_ids, partially_stale_active_ids
 
 
 def _git_diff_against_remote(
@@ -513,12 +621,23 @@ def compute_engine_drift(
     self_evolve_state_path: Path | None = None,
     git_runner: GitRunnerFn | None = None,
     timeout_sec: float = DEFAULT_GIT_TIMEOUT_SEC,
+    fetch_remote: bool = False,
+    serve_mode: ServeMode | str = ServeMode.MANAGED,
 ) -> EngineDriftStatus:
-    """Compare tracked `daemon` and `serve` commits against fetched `origin/<watch_branch>`."""
+    """Compare tracked `daemon` and `serve` commits against `refs/remotes/origin/<watch_branch>`."""
     clean_branch = validate_git_branch_name(watch_branch, field_name="watch_branch")
-    remote_ref = f"origin/{clean_branch}"
+    effective_serve_mode = ServeMode(serve_mode)
+    remote_ref = f"refs/remotes/origin/{clean_branch}"
     if not engine_repo.is_dir():
         raise BriefInputError(f"Engine repository directory does not exist: {engine_repo}")
+
+    if fetch_remote:
+        fetch_remote_watch_branch(
+            engine_repo,
+            clean_branch,
+            git_runner=git_runner,
+            timeout_sec=timeout_sec,
+        )
 
     runner = git_runner or _default_git_runner
     remote_proc = runner(
@@ -554,7 +673,8 @@ def compute_engine_drift(
 
     daemon_commit = live_daemon_commit or state_daemon_commit
     daemon_commit_known = daemon_commit is not None
-    serve_commit = state_serve_commit
+    # When serve is external or disabled, ignore any stale serve_release baseline from state.json.
+    serve_commit = state_serve_commit if effective_serve_mode == ServeMode.MANAGED else None
 
     if daemon_commit is None:
         head_proc = runner(["rev-parse", "--verify", "HEAD^{commit}"], engine_repo, timeout_sec)
@@ -593,7 +713,14 @@ def compute_engine_drift(
         )
         serve_scope = classify_restart_scope(serve_changed)
 
-    if daemon_scope == RestartScope.FULL_RESTART:
+    if effective_serve_mode in {ServeMode.EXTERNAL, ServeMode.NONE}:
+        if daemon_scope == RestartScope.FULL_RESTART:
+            overall_scope = RestartScope.FULL_RESTART
+            effective_changed = daemon_changed
+        else:
+            overall_scope = RestartScope.NONE
+            effective_changed = daemon_changed
+    elif daemon_scope == RestartScope.FULL_RESTART:
         overall_scope = RestartScope.FULL_RESTART
         effective_changed = daemon_changed
     elif not daemon_commit_known and serve_scope == RestartScope.FULL_RESTART:
@@ -613,6 +740,9 @@ def compute_engine_drift(
         overall_scope = RestartScope.NONE
         effective_changed = daemon_changed
 
+    web_changed = any(f.startswith("web/") for f in effective_changed)
+    pyproject_changed = any(f == "pyproject.toml" for f in effective_changed)
+
     return EngineDriftStatus(
         watch_branch=clean_branch,
         remote_ref=remote_ref,
@@ -624,6 +754,8 @@ def compute_engine_drift(
         daemon_changed_files=daemon_changed,
         serve_changed_files=serve_changed,
         changed_files=effective_changed,
+        web_changed=web_changed,
+        pyproject_changed=pyproject_changed,
         daemon_restart_scope=daemon_scope,
         serve_restart_scope=serve_scope,
         restart_scope=overall_scope,
@@ -732,44 +864,131 @@ def _serialized_size_bytes(brief: HarnessEvaluationBrief) -> int:
     return len(encoded)
 
 
+def _pop_lowest_count_tail(items: list[Any]) -> None:
+    """Remove the last element with the minimum `.count` attribute from `items`."""
+    min_count = min(item.count for item in items)
+    for idx in range(len(items) - 1, -1, -1):
+        if items[idx].count == min_count:
+            items.pop(idx)
+            return
+
+
 def _enforce_brief_byte_budget(
     brief: HarnessEvaluationBrief,
     *,
     max_brief_bytes: int,
 ) -> HarnessEvaluationBrief:
-    """Deterministically bound serialized UTF-8 JSON size of `brief` to `max_brief_bytes`."""
+    """Deterministically bound serialized UTF-8 JSON size of `brief` to `max_brief_bytes`.
+
+    Preserves high-signal round-0 `finding_groups` and immutable `web_changed`/`pyproject_changed`
+    build flags ahead of low-signal historical bloat.
+    """
     if max_brief_bytes <= 0 or _serialized_size_bytes(brief) <= max_brief_bytes:
         return brief
 
     current = brief.model_copy(update={"truncated": True})
 
-    # Progressive trimming from highest-volume diagnostic lists while preserving core invariants.
-    trim_fields = (
-        "finding_groups",
-        "convergence_failures",
-        "transient_interruptions",
-        "failure_clusters",
-        "suggestions",
-        "active_runs",
-        "lesson_audits",
-        "active_specs",
-    )
-    for field_name in trim_fields:
-        items = list(getattr(current, field_name))
-        while items and _serialized_size_bytes(current) > max_brief_bytes:
-            items.pop()
-            current = current.model_copy(update={field_name: items})
+    # 1. transient_interruptions (tail/oldest first)
+    transients = list(current.transient_interruptions)
+    while transients and _serialized_size_bytes(current) > max_brief_bytes:
+        transients.pop()
+        current = current.model_copy(update={"transient_interruptions": list(transients)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 2. failure_clusters (lowest-count tail first)
+    clusters = list(current.failure_clusters)
+    while clusters and _serialized_size_bytes(current) > max_brief_bytes:
+        _pop_lowest_count_tail(clusters)
+        current = current.model_copy(update={"failure_clusters": list(clusters)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 3. convergence_failures (tail/oldest first)
+    failures = list(current.convergence_failures)
+    while failures and _serialized_size_bytes(current) > max_brief_bytes:
+        failures.pop()
+        current = current.model_copy(update={"convergence_failures": list(failures)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 4. suggestions (drop resolved=True items first from tail, then unresolved tail)
+    suggestions = list(current.suggestions)
+    for idx in range(len(suggestions) - 1, -1, -1):
         if _serialized_size_bytes(current) <= max_brief_bytes:
             return current
+        if suggestions[idx].resolved:
+            suggestions.pop(idx)
+            current = current.model_copy(update={"suggestions": list(suggestions)})
+    while suggestions and _serialized_size_bytes(current) > max_brief_bytes:
+        suggestions.pop()
+        current = current.model_copy(update={"suggestions": list(suggestions)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
 
-    # Final fallback: trim drift file lists if commit range touched hundreds of files.
+    # 5. compact active_specs[i].allowed_paths before dropping active_specs entries
+    specs = list(current.active_specs)
+    while _serialized_size_bytes(current) > max_brief_bytes:
+        max_idx = -1
+        max_len = 0
+        for idx, sp in enumerate(specs):
+            if len(sp.allowed_paths) > max_len:
+                max_len = len(sp.allowed_paths)
+                max_idx = idx
+        if max_idx < 0 or max_len == 0:
+            break
+        target_spec = specs[max_idx]
+        specs[max_idx] = target_spec.model_copy(
+            update={"allowed_paths": target_spec.allowed_paths[:-1]}
+        )
+        current = current.model_copy(update={"active_specs": list(specs)})
+    while specs and _serialized_size_bytes(current) > max_brief_bytes:
+        specs.pop()
+        current = current.model_copy(update={"active_specs": list(specs)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 6. lesson_audits (tail first)
+    audits = list(current.lesson_audits)
+    while audits and _serialized_size_bytes(current) > max_brief_bytes:
+        audits.pop()
+        current = current.model_copy(update={"lesson_audits": list(audits)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 7. finding_groups (lowest-count tail first — late fallback only)
+    findings = list(current.finding_groups)
+    while findings and _serialized_size_bytes(current) > max_brief_bytes:
+        _pop_lowest_count_tail(findings)
+        current = current.model_copy(update={"finding_groups": list(findings)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 8. active_runs (tail first)
+    active_runs = list(current.active_runs)
+    while active_runs and _serialized_size_bytes(current) > max_brief_bytes:
+        active_runs.pop()
+        current = current.model_copy(update={"active_runs": list(active_runs)})
+    if _serialized_size_bytes(current) <= max_brief_bytes:
+        return current
+
+    # 9. drift file lists (preserving immutable web_changed/pyproject_changed flags)
     drift = current.engine_drift
     for list_name in ("daemon_changed_files", "serve_changed_files", "changed_files"):
         files = list(getattr(drift, list_name))
         while files and _serialized_size_bytes(current) > max_brief_bytes:
             files.pop()
-            drift = drift.model_copy(update={list_name: files})
+            drift = drift.model_copy(update={list_name: list(files)})
             current = current.model_copy(update={"engine_drift": drift})
+        if _serialized_size_bytes(current) <= max_brief_bytes:
+            return current
+
+    # Final fallback: cap stale lesson ID lists only if still over budget.
+    for id_field in ("partially_stale_active_lesson_ids", "stale_active_lesson_ids"):
+        ids = list(getattr(current, id_field))
+        while ids and _serialized_size_bytes(current) > max_brief_bytes:
+            ids.pop()
+            current = current.model_copy(update={id_field: list(ids)})
         if _serialized_size_bytes(current) <= max_brief_bytes:
             return current
 
@@ -788,6 +1007,8 @@ def build_harness_evaluation_brief(
     max_brief_bytes: int = DEFAULT_MAX_BRIEF_BYTES,
     git_runner: GitRunnerFn | None = None,
     daemon_status: Mapping[str, Any] | None = None,
+    fetch_remote: bool = False,
+    serve_mode: ServeMode | str = ServeMode.MANAGED,
 ) -> HarnessEvaluationBrief:
     """Compile a strictly read-only, redacted, field-whitelisted `HarnessEvaluationBrief`.
 
@@ -830,8 +1051,8 @@ def build_harness_evaluation_brief(
         store.close()
 
     tracked_files = _list_tracked_repo_files(ctx.target_repo, git_runner=git_runner)
-    lesson_audits, stale_active_lesson_ids = _audit_lessons_against_tracked_files(
-        ctx, tracked_files
+    lesson_audits, stale_active_lesson_ids, partially_stale_active_lesson_ids = (
+        _audit_lessons_against_tracked_files(ctx, tracked_files)
     )
 
     effective_daemon_status = (
@@ -850,6 +1071,8 @@ def build_harness_evaluation_brief(
         daemon_status=effective_daemon_status,
         self_evolve_state_path=resolved_state_path,
         git_runner=git_runner,
+        fetch_remote=fetch_remote,
+        serve_mode=serve_mode,
     )
 
     steps_by_run: dict[str, list[TimelineStep]] = defaultdict(list)
@@ -987,6 +1210,7 @@ def build_harness_evaluation_brief(
         active_specs=active_specs,
         lesson_audits=lesson_audits,
         stale_active_lesson_ids=stale_active_lesson_ids,
+        partially_stale_active_lesson_ids=partially_stale_active_lesson_ids,
         engine_drift=engine_drift,
     )
     return _enforce_brief_byte_budget(brief, max_brief_bytes=max_brief_bytes)
