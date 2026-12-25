@@ -56,6 +56,38 @@ def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bo
     )
 
 
+def rotate_promotions(ordered: list[SpecContract], promotion_ids: set[str], cursor: int) -> int:
+    """Share the bounded refresh budget across passes without reordering ordinary work."""
+    positions = [i for i, spec in enumerate(ordered) if spec.id in promotion_ids]
+    if len(positions) < 2:
+        return cursor
+    offset = cursor % len(positions)
+    rotated = [ordered[i] for i in positions[offset:] + positions[:offset]]
+    for pos, spec in zip(positions, rotated, strict=True):
+        ordered[pos] = spec
+    return (offset + 1) % len(positions)
+
+
+def dispatch_conflict_reason(
+    runtime: EngineRuntime,
+    candidate: SpecContract,
+    pool: Sequence[SpecContract],
+    *,
+    check_paths: bool,
+) -> str | None:
+    if has_branch_promotion_conflict(candidate, pool):
+        label = candidate.promote_from or candidate.target_branch
+        return f"Deferred due to Promotion branch exclusivity on {label!r}."
+    if check_paths:
+        overlap = find_path_overlap_conflict(runtime, candidate, pool)
+        if overlap is not None:
+            return (
+                f"Deferred due to allowed_paths overlap with active Spec "
+                f"{overlap} on {candidate.target_branch!r}."
+            )
+    return None
+
+
 def dispatch_promotion_check(
     runtime: EngineRuntime, check: PromotionCheck, stop_event: threading.Event | None
 ) -> PromotionCheck:
@@ -319,6 +351,16 @@ def plan_ready_phase2(
     ):
         return None
 
+    if envelope is not None and (
+        envelope.state
+        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
+        or (
+            envelope.state in ACTIVE_CLAIM_STATES
+            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
+        )
+    ):
+        return None
+
     if spec.is_promotion:
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE} and is_promotion_drained(
             spec, specs
@@ -330,16 +372,6 @@ def plan_ready_phase2(
             return make_plan(
                 spec, "promotion", RunStage.CONVERGE, reason, latest_run=latest, handoff=envelope
             )
-        return None
-
-    if envelope is not None and (
-        envelope.state
-        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
-        or (
-            envelope.state in ACTIVE_CLAIM_STATES
-            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
-        )
-    ):
         return None
 
     if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
@@ -593,6 +625,10 @@ def plan_awaiting_or_paused_phase1(
                 )
             if (
                 not spec.is_promotion
+                and not (
+                    runtime.handoff_enabled()
+                    and latest.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+                )
                 and deps_merged
                 and pr.state == PullRequestState.OPEN
                 and latest.head_sha

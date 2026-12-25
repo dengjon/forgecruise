@@ -372,6 +372,15 @@ def _allow_resumable_needs_human(
     plan: WorkPlan | None,
     latest: RunRecord | None,
 ) -> bool:
+    # An ordinary manual-push pickup cannot replace the owner's paused execution.
+    if (
+        runtime.handoff_enabled()
+        and latest is not None
+        and latest.phase == RunPhase.NEEDS_HUMAN
+        and latest.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        and latest.pr_number is not None
+    ):
+        return False
     if (
         plan is not None
         and plan.spec.id == spec.id
@@ -831,7 +840,7 @@ def _claim_boundary_resume_plan(
 ) -> tuple[RunRecord, list[Lesson]] | None:
     """Atomically validate, acquire `fc/state` ownership CAS, and consume `APPROVE_BOUNDARY`."""
     intent = plan.boundary_intent
-    if intent is None:
+    if intent is None or (stop_event is not None and stop_event.is_set()):
         return None
     payload = intent.payload
     raw_run_id = payload.get("run_id")
@@ -890,6 +899,8 @@ def _claim_boundary_resume_plan(
                 return None
             except (WorkspaceError, OSError):
                 return None  # No fresh evidence. Keep the pause and retry the intent.
+            if stop_event is not None and stop_event.is_set():
+                return None
             if runtime.handoff_enabled():
                 runtime.sync_local_target_branch_from_origin(spec.target_branch)
         (
@@ -978,6 +989,8 @@ def _claim_boundary_resume_plan(
             state=published_target_state,
             reason=marker,
         )
+        if stop_event is not None and stop_event.is_set():
+            return None
         try:
             runtime.handoff_channel.publish_envelope(
                 resume_env,
@@ -998,6 +1011,9 @@ def _claim_boundary_resume_plan(
             _fail_intent(f"fc/state ownership CAS failed before boundary resume: {exc}")
             return None
 
+    if stop_event is not None and stop_event.is_set():
+        restore_interrupted_boundary_claim(runtime, intent)
+        return None
     try:
         claimed = runtime.store.claim_boundary_resume(
             intent_id=intent.id,
@@ -1006,6 +1022,7 @@ def _claim_boundary_resume_plan(
             expected_pause_revision=raw_rev,
             expected_head_sha=normalized_sha,
             grant=grant,
+            stop_event=stop_event,
         )
     except Exception:
         # Leave the intent pending if SQLite or compensation fails. A later pickup
@@ -1014,6 +1031,8 @@ def _claim_boundary_resume_plan(
         raise
     if claimed is None:
         if not restore_interrupted_boundary_claim(runtime, intent):
+            return None
+        if stop_event is not None and stop_event.is_set():
             return None
         _fail_intent(
             f"Atomic CAS failed claiming boundary resume for {live_spec.id} ({latest.id})."
@@ -1241,6 +1260,55 @@ def run_approve_pr(
     return run
 
 
+def _clear_retry_handoff(
+    runtime: EngineRuntime, spec: SpecContract, latest: RunRecord | None
+) -> None:
+    """Resolve remote cleanup before deleting the retained checkout or aborting locally."""
+    channel = runtime.handoff_channel
+    assert channel is not None
+    project = runtime.channel_project_id()
+    env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
+    if env is None:
+        return
+    if not oid:
+        raise HandoffError(f"Cannot pin fc/state for retry of {spec.id}")
+    expected = HandoffState.NEEDS_HUMAN
+    require_execution_id = False
+    if latest and latest.phase == RunPhase.HANDED_OFF:
+        expected = HandoffState.READY_FOR_CONVERGE
+    elif (
+        latest
+        and latest.phase == RunPhase.NEEDS_HUMAN
+        and env.state in {HandoffState.RUNNING, HandoffState.CONVERGING}
+    ):
+        # Publication may have failed before or after recording the predecessor.
+        # Without a pinned blob, require positive proof of the same execution.
+        events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[latest.id])
+        payload = events[-1].payload if events else {}
+        # Crash recovery can record a new circuit-breaker pause without an event.
+        # Never use a predecessor from an earlier pause revision.
+        if (
+            payload.get("pause_revision") == latest.pause_revision
+            and "handoff_predecessor" in payload
+        ):
+            if payload["handoff_predecessor"] != oid:
+                raise HandoffError(f"fc/state changed since pause for {spec.id}")
+        else:
+            require_execution_id = True
+        expected = env.state
+    cleared = channel.clear_envelope(
+        project,
+        spec.id,
+        expected_blob_oid=oid,
+        expected_host=runtime.config.resolved_host_id(),
+        execution_id=latest.id if latest else None,
+        require_execution_id=require_execution_id,
+        expected_state=expected,
+    )
+    if not cleared:
+        raise HandoffError(f"Could not clear fc/state for retry of {spec.id}")
+
+
 def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     spec = runtime.spec_store.get_spec(spec_id)
     if spec.archived or spec.status in _TERMINAL_OR_DRAFT:
@@ -1251,6 +1319,8 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot retry Spec {spec.id}: latest run {latest.id} is already merged.")
+    if runtime.handoff_enabled():
+        _clear_retry_handoff(runtime, spec, latest)
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
@@ -1263,19 +1333,6 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
                 }
             )
         )
-    if runtime.handoff_enabled():
-        assert runtime.handoff_channel is not None
-        clear_expected_state = (
-            HandoffState.NEEDS_HUMAN
-            if (latest is None or latest.phase == RunPhase.NEEDS_HUMAN)
-            else None
-        )
-        with contextlib.suppress(HandoffError):
-            runtime.handoff_channel.clear_envelope(
-                runtime.channel_project_id(),
-                spec.id,
-                expected_state=clear_expected_state,
-            )
     updated = (
         runtime.spec_store.set_status(spec.id, SpecStatus.READY)
         if spec.status != SpecStatus.READY

@@ -18,6 +18,7 @@ from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.models import (
     BaseSyncStrategy,
     HandoffStage,
+    MergeStrategy,
     NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
@@ -29,9 +30,55 @@ from forgecruise.models import (
     compute_spec_sha,
 )
 from forgecruise.review import build_issue_ledger
+from forgecruise.specs import _exact_spec_id_in_text
+from forgecruise.workspace import WorkspaceError
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
+
+
+def archived_merge_heads(
+    runtime: EngineRuntime, archived: list[SpecContract], source_sha: str, target_sha: str
+) -> list[str]:
+    """Prove prior landings from Git when the local run ledger is absent.
+
+    The target exclusion already covers both parents of an ordinary merge. A
+    squash or rebase needs a recorded source head to exclude historical grants.
+    """
+    history = runtime.run_target_git(
+        ["log", "--first-parent", "--merges", "--max-parents=2", "--format=%P%x00%s", target_sha],
+        check=True,
+    )
+    merges = [line.partition("\0") for line in history.stdout.splitlines()]
+    confirmed: list[str] = []
+    for spec in archived:
+        if spec.merge_strategy not in (None, MergeStrategy.MERGE):
+            raise WorkspaceError(f"Missing prior Promotion run for {spec.id}")
+        heads = [
+            parents.split()[1]
+            for parents, _, subject in merges
+            if _exact_spec_id_in_text(spec.id, subject) and len(parents.split()) == 2
+        ]
+        if (
+            len(heads) != 1
+            or runtime.run_target_git(
+                ["merge-base", "--is-ancestor", heads[0], source_sha], check=False
+            ).returncode
+        ):
+            raise WorkspaceError(f"Cannot confirm prior Promotion merge for {spec.id}")
+        confirmed.append(heads[0])
+    return confirmed
+
+
+def member_subject_matches(member: SpecContract, unmerged: str, prior: str) -> bool:
+    """An incidental mention cannot restore a previous wave's protected scope."""
+    if _exact_spec_id_in_text(member.id, prior):
+        return False
+    if prior and member.authorized_protected_paths:
+        # Without a local merge SHA, require the landing title emitted by MergeQueue.
+        title = f"{member.kind.value}: {member.title} ({member.id})"
+        return title in unmerged.splitlines()
+    return _exact_spec_id_in_text(member.id, unmerged)
 
 
 def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:

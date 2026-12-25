@@ -116,7 +116,6 @@ class RunReconciler:
                 or spec.archived
                 or spec.status != SpecStatus.READY
                 or not run.boundary_check
-                or not run.boundary_check.waivable
                 or store.get_latest_run_for_spec(run.spec_id) != run
             ):
                 continue

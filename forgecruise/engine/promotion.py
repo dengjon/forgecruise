@@ -9,9 +9,11 @@ from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
 from forgecruise.engine._planner_rules import promotion_members_ready
 from forgecruise.engine._promotion_ops import (
+    archived_merge_heads,
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
     converge_and_land_promotion,
+    member_subject_matches,
     resume_promotion_after_boundary_approval,
 )
 from forgecruise.engine._runtime import EngineRuntime
@@ -33,7 +35,6 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.pr_report import PrReportContext, render_promotion_pr_body_structured
-from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
@@ -50,8 +51,10 @@ class PromotionEnvelope:
         all_specs: list[SpecContract],
         *,
         target_sha: str,
+        source_sha: str,
     ) -> list[str]:
         heads: list[str] = []
+        missing: list[SpecContract] = []
         for other in all_specs:
             if (
                 not other.is_promotion
@@ -62,7 +65,8 @@ class PromotionEnvelope:
                 continue
             runs = self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED])
             if not runs:
-                raise WorkspaceError(f"Missing prior Promotion run for {other.id}")
+                missing.append(other)
+                continue
             for run in runs:
                 # Never drop an uncertain exclusion: that would restore the old member grants.
                 head = run.head_sha
@@ -80,6 +84,9 @@ class PromotionEnvelope:
                     )
                 if head not in heads:
                     heads.append(head)
+
+        if missing:
+            heads.extend(archived_merge_heads(self.runtime, missing, source_sha, target_sha))
         return heads
 
     def _is_commit_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
@@ -114,6 +121,7 @@ class PromotionEnvelope:
                 source_branch,
                 spec.target_branch,
                 all_specs,
+                source_sha=source_sha,
                 target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
             )
             return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
@@ -137,17 +145,18 @@ class PromotionEnvelope:
         if source_sha is None:
             source_sha = self.runtime.resolve_target_branch_sha(source_branch)
         prior_heads = self._prior_promoted_source_heads(
-            source_branch, target_branch, all_specs, target_sha=target_sha
+            source_branch, target_branch, all_specs, target_sha=target_sha, source_sha=source_sha
         )
-        log_args = [
-            "log",
-            "--format=%s",
-            source_sha,
-            f"^{target_sha}",
-            *(f"^{p}" for p in prior_heads),
-        ]
-        log_proc = self.runtime.run_target_git(log_args, check=False)
-        unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
+        log = ["log", "--format=%s"]
+        unmerged_subjects = self.runtime.run_target_git(
+            [*log, source_sha, f"^{target_sha}", *(f"^{p}" for p in prior_heads)], check=True
+        ).stdout
+        # A later mention cannot restore permissions from a previous wave.
+        prior_subjects = (
+            self.runtime.run_target_git([*log, *prior_heads], check=True).stdout
+            if prior_heads
+            else ""
+        )
 
         candidates = sorted(
             (
@@ -171,7 +180,7 @@ class PromotionEnvelope:
                 if self._is_commit_ancestor(merge_sha, source_sha):
                     unpromoted.append(member)
                 continue
-            if _exact_spec_id_in_text(member.id, unmerged_subjects):
+            if member_subject_matches(member, unmerged_subjects, prior_subjects):
                 unpromoted.append(member)
         return unpromoted
 
@@ -358,7 +367,7 @@ class PromotionCoordinator(PromotionEnvelope):
         audit_base_sha = merge_base_sha
         try:
             for p_head in self._prior_promoted_source_heads(
-                source_branch, target_branch, all_specs, target_sha=target_sha
+                source_branch, target_branch, all_specs, target_sha=target_sha, source_sha=head_sha
             ):
                 if (
                     p_head != head_sha
