@@ -147,6 +147,7 @@ interface BoundaryPausePanelProps {
 }
 
 export function isRemoteBoundaryPause(pause: BoundaryPauseSummary): boolean {
+  if (typeof pause.remote_owned === "boolean") return pause.remote_owned;
   if (!pause.executor_host) return false;
   return !pause.run_id?.trim();
 }
@@ -322,21 +323,17 @@ export function classifyBoundaryApproval(
     run.needs_human_gate === "path_boundary_violation";
   const checkFailed = run.boundary_check?.passed === false;
 
-  if (sameRun && sameBase && run.head_sha && grant.head_sha === run.head_sha) {
-    return {
-      kind: "active_exact",
-      label: "Current Active Grant",
-    };
-  }
-
   if (
     sameRun &&
     sameBase &&
     isLiveRun(run as RunRecord) &&
-    Boolean(run.head_sha && grant.head_sha !== run.head_sha) &&
+    run.head_sha &&
     !isPausedOnBoundary &&
     !checkFailed
   ) {
+    if (grant.head_sha === run.head_sha) {
+      return { kind: "active_exact", label: "Current Active Grant" };
+    }
     return {
       kind: "active_descendant",
       label: "Current Active Grant (Descendant)",

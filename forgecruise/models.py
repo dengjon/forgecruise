@@ -776,6 +776,7 @@ class BoundaryPauseSummary(BaseModel):
     run_id: str
     head_sha: str | None = None
     executor_host: str | None = None
+    remote_owned: bool = False
     waivable: bool
     nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
     offending_paths: list[str] = Field(default_factory=list)

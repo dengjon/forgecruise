@@ -203,6 +203,14 @@ def run_handoff_worktree(
                 raise ValueError(f"Stale boundary approval grant for {spec.id}")
         if spec_sha is not None and spec_sha != digest:
             raise ValueError(f"Stale handoff digest for {spec.id}")
+        # An inspection base can narrow the diff, but cannot narrow publication policy.
+        target_base = runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+        if target_base != base:
+            target_check = runtime.sandbox.check_path_boundaries(
+                worktree_path, target_base, eval_spec, expected_head_sha=head
+            )
+            if not target_check.passed:
+                return target_check
         return runtime.sandbox.check_path_boundaries(
             worktree_path, base, eval_spec, grant=grant, spec_sha=digest, expected_head_sha=head
         )
@@ -680,47 +688,77 @@ def run_request_boundary_approval(
     )
 
 
-def _restore_interrupted_boundary_claim(
-    runtime: EngineRuntime, intent: ControlIntent, marker: str
-) -> None:
-    """Restore only this pending intent's remote transition, including after restart."""
+def boundary_claim_marker(intent: ControlIntent) -> str:
+    return (
+        f"Resuming {intent.spec_id} ({intent.payload['run_id']}) after boundary approval "
+        f"{intent.payload['transition_id']}."
+    )
+
+
+def restore_interrupted_boundary_claim(runtime: EngineRuntime, intent: ControlIntent) -> bool:
+    """Repair a pending transition before eligibility checks. False means defer and retry."""
     channel = runtime.handoff_channel
     if not runtime.handoff_enabled() or channel is None:
-        return
-    run = runtime.store.get_latest_run_for_spec(intent.spec_id)
+        return True
+    run_id = intent.payload.get("run_id")
+    transition = intent.payload.get("transition_id")
+    if not isinstance(run_id, str) or not isinstance(transition, str) or not transition:
+        return True  # A malformed intent could never have published a claim.
     if (
-        run is None
-        or run.id != intent.payload["run_id"]
-        or run.executor_host != runtime.config.resolved_host_id()
-        or run.phase != RunPhase.NEEDS_HUMAN
-        or run.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
-        or run.pause_revision != intent.payload["pause_revision"]
-        or run.head_sha != intent.payload["head_sha"]
+        runtime.store.get_intent(intent.id) != intent
+        or intent.status != ControlIntentStatus.PENDING
     ):
-        return
-    env, oid = channel.get_envelope_with_oid(
-        runtime.channel_project_id(), run.spec_id, pull_first=True
-    )
-    if env is None or env.reason != marker:
-        return
-    dispatch = run.stage == RunStage.DISPATCH
-    channel.publish_envelope(
-        env.model_copy(
-            update={
-                "state": HandoffState.NEEDS_HUMAN,
-                "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
-                "reason": run.status_reason,
-                "error_excerpt": run.status_reason,
-                "updated_at": utc_now_iso(),
-            }
-        ),
-        expected_blob_oid=oid,
-        expected_executor_host=run.executor_host,
-        expected_stage=HandoffStage.DISPATCH if dispatch else HandoffStage.CONVERGE,
-        expected_state=HandoffState.RUNNING if dispatch else HandoffState.CONVERGING,
-        expected_head_sha=run.head_sha,
-        execution_id=run.id,
-    )
+        return False
+    try:
+        env, oid = channel.get_envelope_with_oid(
+            runtime.channel_project_id(), intent.spec_id, pull_first=True
+        )
+        if env is None or env.reason != boundary_claim_marker(intent):
+            return True
+        # SQLite may have moved to another revision, phase or run. Only the exact
+        # owner-host marker and its remote blob can authorize compensation.
+        local_host = runtime.config.resolved_host_id()
+        dispatch = env.stage == HandoffStage.DISPATCH
+        state = HandoffState.RUNNING if dispatch else HandoffState.CONVERGING
+        if (
+            not oid
+            or env.executor_host != local_host
+            or env.spec_id != intent.spec_id
+            or env.head_sha != intent.payload.get("head_sha")
+            or env.state != state
+            or runtime.store.get_intent(intent.id) != intent
+        ):
+            return False
+        run = runtime.store.get_run(run_id)
+        reason = (
+            run.status_reason
+            if run
+            and run.pause_revision == intent.payload.get("pause_revision")
+            and run.status_reason
+            else "Boundary approval interrupted. Recheck the paused run."
+        )
+        channel.publish_envelope(
+            env.model_copy(
+                update={
+                    "state": HandoffState.NEEDS_HUMAN,
+                    "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+                    "reason": reason,
+                    "error_excerpt": reason,
+                    "updated_at": utc_now_iso(),
+                }
+            ),
+            expected_blob_oid=oid,
+            expected_executor_host=local_host,
+            expected_stage=env.stage,
+            expected_state=state,
+            expected_head_sha=env.head_sha,
+            execution_id=run_id,
+        )
+    except HandoffError:
+        # An unacknowledged push may have reached the remote. Keep the durable
+        # pending intent until a later pull proves the marker is gone.
+        return False
+    return True
 
 
 def _claim_boundary_resume_plan(
@@ -770,13 +808,14 @@ def _claim_boundary_resume_plan(
         _fail_intent(f"Invalid boundary approval grant payload: {exc}")
         return None
 
-    marker = f"Resuming {spec.id} ({raw_run_id}) after boundary approval {transition_id}."
+    marker = boundary_claim_marker(intent)
     # PENDING and the remote marker survive a process crash. Repair before revalidation
     # so even a subsequently changed policy cannot strand the remote claim.
     current_intent = runtime.store.get_intent(intent.id)
     if current_intent != intent or intent.status != ControlIntentStatus.PENDING:
         return None
-    _restore_interrupted_boundary_claim(runtime, intent, marker)
+    if not restore_interrupted_boundary_claim(runtime, intent):
+        return None
 
     try:
         if spec.is_promotion:
@@ -873,7 +912,8 @@ def _claim_boundary_resume_plan(
             )
         except HandoffError as exc:
             # A failed push can have an ambiguous outcome if the acknowledgement was lost.
-            _restore_interrupted_boundary_claim(runtime, intent, marker)
+            if not restore_interrupted_boundary_claim(runtime, intent):
+                return None
             _fail_intent(f"fc/state ownership CAS failed before boundary resume: {exc}")
             return None
 
@@ -889,10 +929,11 @@ def _claim_boundary_resume_plan(
     except Exception:
         # Leave the intent pending if SQLite or compensation fails. A later pickup
         # can retry without replaying a committed approval.
-        _restore_interrupted_boundary_claim(runtime, intent, marker)
+        restore_interrupted_boundary_claim(runtime, intent)
         raise
     if claimed is None:
-        _restore_interrupted_boundary_claim(runtime, intent, marker)
+        if not restore_interrupted_boundary_claim(runtime, intent):
+            return None
         _fail_intent(
             f"Atomic CAS failed claiming boundary resume for {live_spec.id} ({latest.id})."
         )

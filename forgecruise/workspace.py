@@ -1364,42 +1364,9 @@ def _lookup_pinned_blob(
     timeout_sec: float = 120.0,
 ) -> tuple[str | None, str | None]:
     """Return `(blob_oid, mode)` for exact `literal_path` at `ref`, or `(None, None)` if absent."""
-    cleaned_ref = ref.strip()
-    if not cleaned_ref or cleaned_ref.startswith("-"):
-        raise WorkspaceError(f"Invalid Git ref for blob lookup: {ref!r}")
-    if _is_unsafe_repo_path(literal_path) or literal_path.endswith("/"):
-        raise WorkspaceError(f"Unsafe literal path for boundary grant: {literal_path!r}")
-    proc = _run_git_hardened(
-        ["ls-tree", "-z", cleaned_ref, "--", literal_path],
-        cwd=worktree_path,
-        git_bin=git_bin,
-        timeout_sec=timeout_sec,
-        filesystem_io=True,
-        literal_pathspecs=True,
-        check=True,
-    )
-    records = [rec for rec in proc.stdout.split("\x00") if rec]
-    if not records:
-        return None, None
-    if len(records) != 1 or "\t" not in records[0]:
-        raise WorkspaceError(
-            f"Unexpected ls-tree response for literal path {literal_path!r} at {cleaned_ref}"
-        )
-    meta, returned_path = records[0].split("\t", 1)
-    if returned_path != literal_path:
-        raise WorkspaceError(
-            f"Literal path mismatch in ls-tree: expected {literal_path!r}, got {returned_path!r}"
-        )
-    parts = meta.split(" ", 2)
-    if len(parts) != 3:
-        raise WorkspaceError(f"Malformed ls-tree metadata: {meta!r}")
-    mode, obj_type, oid = parts
-    if obj_type != "blob" or mode in {"120000", "160000"}:
-        raise WorkspaceError(
-            f"Unsupported Git entry for boundary grant at {literal_path!r} "
-            f"(type={obj_type!r}, mode={mode!r})"
-        )
-    return oid, mode
+    return _lookup_pinned_blobs_batch(
+        worktree_path, ref, [literal_path], git_bin=git_bin, timeout_sec=timeout_sec
+    )[literal_path]
 
 
 def _lookup_pinned_blobs_batch(
@@ -1410,7 +1377,7 @@ def _lookup_pinned_blobs_batch(
     git_bin: str = "git",
     timeout_sec: float = 120.0,
 ) -> dict[str, tuple[str | None, str | None]]:
-    """Batch-lookup `(blob_oid, mode)` for exact literal paths at `ref` in O(1) Git calls."""
+    """Batch-lookup `(blob_oid, mode)` for exact literal paths at `ref`."""
     cleaned_ref = ref.strip()
     if not cleaned_ref or cleaned_ref.startswith("-"):
         raise WorkspaceError(f"Invalid Git ref for blob lookup: {ref!r}")
@@ -1422,9 +1389,15 @@ def _lookup_pinned_blobs_batch(
     if not unique_paths:
         return results
 
-    chunk_size = 500
-    for idx in range(0, len(unique_paths), chunk_size):
-        chunk = unique_paths[idx : idx + chunk_size]
+    # ls-tree expands directory pathspecs when queried alongside descendants.
+    # Separate depths so a file/directory replacement is always an exact lookup.
+    by_depth: dict[int, list[str]] = {}
+    for path in unique_paths:
+        by_depth.setdefault(path.count("/"), []).append(path)
+    chunks = (
+        group[idx : idx + 500] for group in by_depth.values() for idx in range(0, len(group), 500)
+    )
+    for chunk in chunks:
         expected_chunk = set(chunk)
         proc = _run_git_hardened(
             ["ls-tree", "-z", cleaned_ref, "--", *chunk],
@@ -1450,12 +1423,15 @@ def _lookup_pinned_blobs_batch(
             if len(parts) != 3:
                 raise WorkspaceError(f"Malformed ls-tree metadata: {meta!r}")
             mode, obj_type, oid = parts
+            seen.add(returned_path)
+            if (mode, obj_type) == ("040000", "tree"):
+                # No file here. Descendants are independent diff/grant entries.
+                continue
             if obj_type != "blob" or mode in {"120000", "160000"}:
                 raise WorkspaceError(
                     f"Unsupported Git entry for boundary grant at {returned_path!r} "
                     f"(type={obj_type!r}, mode={mode!r})"
                 )
-            seen.add(returned_path)
             results[returned_path] = (oid, mode)
     return results
 
@@ -3970,6 +3946,20 @@ class GitWorktreeSandbox:
         extra_outside: set[str] = set()
         reasons: list[str] = []
 
+        policy = self.boundary_policy
+        integrity_rules = (
+            [*policy.test_paths, *policy.verification_control_paths]
+            if policy.test_integrity_mode != TestIntegrityMode.OFF
+            else []
+        )
+
+        def integrity_path(path: str) -> bool:
+            return any(
+                match_repo_path_rule(path, rule, case_insensitive=True)
+                or match_repo_path_rule(f"{path}/", rule, case_insensitive=True)
+                for rule in integrity_rules
+            )
+
         for raw_rel in raw_paths:
             if not raw_rel or raw_rel == ".":
                 continue
@@ -3992,6 +3982,12 @@ class GitWorktreeSandbox:
                 if link_cf == ".git" or link_cf.startswith(".git/"):
                     extra_protected.add(report_name)
                     reasons.append(f"Symlink {report_name!r} occupies forbidden '.git' path")
+                    break
+                if integrity_path(link_rel):
+                    extra_protected.add(report_name)
+                    reasons.append(
+                        f"Symlink {report_name!r} occupies test or verification path {link_rel!r}"
+                    )
                     break
                 link_is_protected = bool(link_rel) and any(
                     match_repo_path_rule(link_rel, rule, case_insensitive=True)
@@ -4032,6 +4028,12 @@ class GitWorktreeSandbox:
                 if target_cf == ".git" or target_cf.startswith(".git/"):
                     extra_protected.add(report_name)
                     reasons.append(f"Symlink {report_name!r} targets forbidden '.git' path")
+                    break
+                if integrity_path(target_rel):
+                    extra_protected.add(report_name)
+                    reasons.append(
+                        f"Symlink {report_name!r} targets test or verification path {target_rel!r}"
+                    )
                     break
                 is_protected = any(
                     match_repo_path_rule(target_rel, rule, case_insensitive=True)
@@ -5154,7 +5156,14 @@ class GitWorktreeSandbox:
         # Isolate committed verification in a detached checkout so ignored coding inputs
         # never execute and verify outputs (venv/node_modules/build/coverage) never poison
         # the retained worktree across rounds.
-        if (worktree_path / ".git").exists():
+        root = worktree_path.resolve(strict=True)
+        if not (root / ".git").exists() and any(
+            (parent / ".git").exists() for parent in root.parents
+        ):
+            raise WorkspaceError(
+                "Refusing verification in a Git subdirectory. Use the worktree root."
+            )
+        if (root / ".git").exists():
             is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
             has_ignored = bool(self._collect_ignored_porcelain_paths(worktree_path))
             if is_dirty:

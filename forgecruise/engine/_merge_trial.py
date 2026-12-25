@@ -472,6 +472,13 @@ def evaluate_branch_freshness_in_lock(
             in_lock_pr=in_lock_pr,
         )
     if runtime.config.merge_freshness_policy == MergeFreshnessPolicy.TRIAL_MERGE_VERIFY:
+        if reason := runtime.approval_error(spec, run):
+            return BranchFreshnessResult(
+                run=run,
+                cur_target_sha=cur_target_sha,
+                in_lock_pr=in_lock_pr,
+                in_lock_pr_error=reason,
+            )
         run, passed, trial_fail, trial_transient = run_trial_merge_verify(
             runtime,
             spec,

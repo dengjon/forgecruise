@@ -552,11 +552,6 @@ def run_boundary_resumed_spec(
     base_sha = run.base_sha
     guard = SpecImmutabilityGuard(runtime.spec_store, live_spec)
     lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
-    frozen_ledger = (
-        build_issue_ledger(runtime.store.list_findings(run.id, round_num=run.autofix_round - 1))
-        if run.autofix_round > 0
-        else []
-    )
     # A fetched tracking ref is not evidence that the owner approved that revision.
     # Check live PR metadata and the actual remote separately, then push fast-forward only.
     events = runtime.store.list_events_by_types(["run.needs_human"], run_ids=[run.id])
@@ -568,6 +563,23 @@ def run_boundary_resumed_spec(
             and "publication_remote_sha" in ev.payload
         ),
         {},
+    )
+    # A FULL run always resumes with Converge. Dispatch (or an unknown legacy
+    # stage) cannot supply its review baseline. Preserve the consumed round budget.
+    stage = "dispatch" if run.stage == RunStage.DISPATCH else "converge"
+    if run.stage == RunStage.FULL and baseline.get("review_stage") != stage:
+        prev_head_sha = None
+    prior_round = run.autofix_round - 1
+    frozen_ledger = (
+        build_issue_ledger(
+            [
+                item
+                for item in runtime.store.list_findings(run.id, round_num=prior_round)
+                if item.id.startswith(f"{run.id}-{stage}-r{prior_round}-")
+            ]
+        )
+        if prior_round >= 0 and prev_head_sha
+        else []
     )
     existing_pr = runtime.safe_get_pull_request(
         branch_name=run.branch_name, pr_number=run.pr_number, spec_id=spec.id, run_id=run.id

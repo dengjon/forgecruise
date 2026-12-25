@@ -124,9 +124,10 @@ def compute_promotion_envelope_and_digest(
     audit_base_sha: str,
 ) -> tuple[list[SpecContract], SpecContract, str]:
     """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
-    _ = source_sha  # Pinned per-grant via BoundaryApprovalGrant.head_sha + descendant lineage.
     all_specs = coordinator.runtime.spec_store.list_specs(include_archived=True)
-    unpromoted = coordinator.select_unpromoted_members(spec, all_specs)
+    unpromoted = coordinator.select_unpromoted_members(
+        spec, all_specs, source_sha=source_sha, target_sha=target_sha
+    )
     envelope_spec = coordinator.build_promotion_envelope(spec, unpromoted)
     payload = {
         "spec_sha": compute_spec_sha(spec),
@@ -173,7 +174,7 @@ def build_promotion_merge_base_hook(
                 runtime.pause_cb(spec, cur_run, reason, handoff_stage=handoff_stage),
                 cur_b,
             )
-        if n_head == cur_head:
+        if n_head == cur_head and n_base == cur_base:
             return True, cur_base, cur_head, cur_run, cur_b
         live_digest = (
             resolve_promo_digest(n_base, n_head)
@@ -181,7 +182,9 @@ def build_promotion_merge_base_hook(
             else promo_digest
         )
         cur_run = runtime.store.update_run(
-            cur_run.model_copy(update={"base_sha": n_base, "head_sha": n_head})
+            cur_run.model_copy(
+                update={"base_sha": n_base, "head_sha": n_head, "boundary_approval": None}
+            )
         )
         re_b = runtime.sandbox.check_path_boundaries(
             wt_path,

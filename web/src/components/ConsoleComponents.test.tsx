@@ -10,7 +10,7 @@ import type {
 import { HarnessView } from "../views/HarnessView";
 import { RunsView } from "../views/RunsView";
 import { SpecsView } from "../views/SpecsView";
-import { isRemoteBoundaryPause } from "./BoundarySignals";
+import { classifyBoundaryApproval, isRemoteBoundaryPause } from "./BoundarySignals";
 import { SpecDrawer } from "./SpecDrawer";
 import { StacksDagView } from "./StacksDagView";
 
@@ -660,6 +660,7 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       gate_reason: "Diff touched protected path outside authorized_protected_paths.",
       suggested_cli: `forgecruise run approve-boundary FEAT-027 --run-id run-101 --sha ${fullSha}`,
       boundary_pause: {
+        remote_owned: false,
         run_id: "run-101",
         head_sha: fullSha,
         executor_host: "workstation-local",
@@ -703,6 +704,7 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
         dispatch_rounds: 0,
       },
       boundary_pause: {
+        remote_owned: false,
         run_id: "run-102",
         head_sha: fullSha,
         executor_host: "workstation-local",
@@ -744,6 +746,7 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
         dispatch_rounds: 0,
       },
       boundary_pause: {
+        remote_owned: true,
         run_id: "",
         head_sha: fullSha,
         executor_host: "laptop-alice",
@@ -806,6 +809,8 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
     expect(isRemoteBoundaryPause(waivableSpec.boundary_pause!)).toBe(false);
     expect(isRemoteBoundaryPause(nonWaivableSpec.boundary_pause!)).toBe(false);
     expect(isRemoteBoundaryPause(remoteHostSpec.boundary_pause!)).toBe(true);
+    expect(isRemoteBoundaryPause({ ...waivableSpec.boundary_pause!, remote_owned: true })).toBe(true);
+    expect(isRemoteBoundaryPause({ ...remoteHostSpec.boundary_pause!, remote_owned: false })).toBe(false);
 
     rerender(
       <SpecDrawer
@@ -942,6 +947,14 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
         approved_entries: [{ path: "pytest.ini" }],
       },
     };
+
+    for (const phase of ["merged", "aborted", "needs_human"] as const) {
+      expect(classifyBoundaryApproval({ ...detectedRun, phase })?.kind).toBe("historical");
+    }
+    expect(classifyBoundaryApproval({
+      ...detectedRun,
+      boundary_check: { ...detectedRun.boundary_check!, passed: false },
+    })?.kind).toBe("historical");
 
     const activeDescendantRun: RunRecord = {
       ...detectedRun,

@@ -2167,6 +2167,13 @@ class RuntimeStore:
         if limit <= 0:
             return []
         with self._lock:
+            if (
+                self.read_only
+                and not self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_intents'"
+                ).fetchone()
+            ):
+                return []  # Pre-v2 inspection must not migrate the database.
             rows = self._conn.execute(
                 "SELECT * FROM control_intents WHERE status = ? ORDER BY id ASC LIMIT ?",
                 (ControlIntentStatus.PENDING.value, int(limit)),

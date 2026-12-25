@@ -514,9 +514,9 @@ def project_spec_views(
                 local_host_id is not None
                 and boundary_pause.executor_host is not None
                 and boundary_pause.executor_host == local_host_id
-                and bool(boundary_pause.run_id)
             )
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
+            boundary_pause = boundary_pause.model_copy(update={"remote_owned": is_remote_owned})
             if is_remote_owned:
                 # Ownership prose belongs in the pause panel. Retain a single inert
                 # host label for CLI clients only when it is a plain, non-secret hostname.

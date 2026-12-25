@@ -102,14 +102,21 @@ class PromotionEnvelope:
         return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
 
     def select_unpromoted_members(
-        self, spec: SpecContract, all_specs: list[SpecContract]
+        self,
+        spec: SpecContract,
+        all_specs: list[SpecContract],
+        *,
+        source_sha: str | None = None,
+        target_sha: str | None = None,
     ) -> list[SpecContract]:
         """Return ONLY `MERGED` member Specs unmerged on `target..source`."""
         if not spec.promote_from:
             return []
         source_branch, target_branch = spec.promote_from, spec.target_branch
-        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
-        source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+        if target_sha is None:
+            target_sha = self.runtime.resolve_target_branch_sha(target_branch)
+        if source_sha is None:
+            source_sha = self.runtime.resolve_target_branch_sha(source_branch)
         prior_heads = self._prior_promoted_source_heads(source_branch, target_branch, all_specs)
         log_args = [
             "log",

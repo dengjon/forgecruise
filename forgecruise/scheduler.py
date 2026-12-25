@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from forgecruise import __version__
 from forgecruise.config import WorkerRole
+from forgecruise.engine._controls import restore_interrupted_boundary_claim
 from forgecruise.engine._helpers import _normalize_worker_role
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL
 from forgecruise.handoff import ClaimConflictError
@@ -1620,6 +1621,14 @@ class ConcurrentScheduler:
                         (bucket_proj_id, pending_intent.id) == intent_key
                         for (bucket_proj_id, _spec_id), bucket in self._pending_aborts.items()
                         for pending_intent in bucket
+                    ):
+                        continue
+
+                    # Compensate a crashed Git CAS even if this intent is now expired,
+                    # stale, ineligible for this worker, or its Spec has disappeared.
+                    if (
+                        intent.kind == ControlIntentKind.APPROVE_BOUNDARY
+                        and not restore_interrupted_boundary_claim(proj.engine.runtime, intent)
                     ):
                         continue
 

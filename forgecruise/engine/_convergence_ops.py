@@ -498,6 +498,7 @@ def evaluate_round_path_boundary(
         boundary_check=boundary,
         spec_sha=pause_spec_sha,
         prev_head_sha=prev_head_sha,
+        review_stage=cfg.stage,
     )
     return False, paused, boundary, head_sha
 
@@ -826,6 +827,12 @@ def execute_verify_and_ci(
                 current_pr,
                 "",
             )
+        if spec.is_promotion and cfg.verify_with_trial_merge:
+            target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
+            if target_sha != base_sha and (
+                paused := runtime.regate_promotion(spec, run, target_sha)
+            ):
+                return "paused", paused, current_pr, ""
         verify_step = runtime.record_step(
             run.id,
             round_num,
