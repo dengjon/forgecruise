@@ -322,13 +322,24 @@ export function classifyBoundaryApproval(
     run.needs_human_gate === "path_boundary_violation";
   const checkFailed = run.boundary_check?.passed === false;
   const verifiedApproved = run.boundary_check?.verified_approved_paths ?? [];
+  const grantPaths = new Set(
+    (grant.approved_entries ?? []).map((entry) => entry.path),
+  );
+  const offendingSet = new Set([
+    ...(run.boundary_check?.unauthorized_protected ?? []),
+    ...(run.boundary_check?.outside_allowed ?? []),
+  ]);
+  const hasVerifiedApproved = verifiedApproved.some(
+    (path) => grantPaths.has(path) && !offendingSet.has(path),
+  );
+  const isTerminal = run.phase === "merged" || run.phase === "aborted";
 
   if (
     sameRun &&
     sameBase &&
     run.head_sha &&
     grant.head_sha === run.head_sha &&
-    (!checkFailed || verifiedApproved.length > 0)
+    (!checkFailed || hasVerifiedApproved)
   ) {
     return {
       kind: "active_exact",
@@ -336,13 +347,20 @@ export function classifyBoundaryApproval(
     };
   }
 
-  if (
-    sameRun &&
+  const isDescendantRevision = Boolean(
+    run.head_sha && (grant.head_sha !== run.head_sha || !sameBase),
+  );
+  const sameBaseLiveDescendant =
     sameBase &&
     isLiveRun(run as RunRecord) &&
-    Boolean(run.head_sha && grant.head_sha !== run.head_sha) &&
     !isPausedOnBoundary &&
-    !checkFailed
+    !checkFailed;
+  const verifiedActiveDescendant = !isTerminal && hasVerifiedApproved;
+
+  if (
+    sameRun &&
+    isDescendantRevision &&
+    (sameBaseLiveDescendant || verifiedActiveDescendant)
   ) {
     return {
       kind: "active_descendant",

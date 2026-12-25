@@ -70,6 +70,7 @@ class ConvergenceConfig:
     sync_pr_after_local_checks: bool = False
     check_remote_ci: bool = True
     force_push: bool = True
+    force_push_expected_sha: str | None = None
     commit_round0: bool = True
     skip_review: bool = False
     verify_with_trial_merge: bool = False
@@ -98,6 +99,7 @@ class ConvergenceOutcome:
     reviewed_head_sha: str | None = None
     external_merge_pr: PullRequestInfo | None = None
     force_push: bool = True
+    force_push_expected_sha: str | None = None
 
 
 def build_promotion_member_rows(
@@ -618,19 +620,36 @@ def sync_pr_for_round(
         body = cfg.pr_body
     else:
         body = render_pr_body(spec, ctx=pre_ctx, config=runtime.config.pr_report)
+    expected_lease_sha = getattr(cfg, "force_push_expected_sha", None)
     try:
-        pr = runtime.host.ensure_pull_request(
-            spec=spec,
-            branch_name=run.branch_name,
-            target_branch=spec.target_branch,
-            head_sha=head_sha,
-            body=body,
-            force_push=cfg.force_push,
-        )
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(
-                worktree_path, run.branch_name, force=cfg.force_push
+        if expected_lease_sha is not None:
+            if not isinstance(runtime.host, LocalGitAdapter) or runtime.handoff_enabled():
+                runtime.push_branch_with_pinned_lease(
+                    worktree_path,
+                    run.branch_name,
+                    expected_remote_sha=expected_lease_sha,
+                )
+            pr = runtime.host.ensure_pull_request(
+                spec=spec,
+                branch_name=run.branch_name,
+                target_branch=spec.target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=False,
             )
+        else:
+            pr = runtime.host.ensure_pull_request(
+                spec=spec,
+                branch_name=run.branch_name,
+                target_branch=spec.target_branch,
+                head_sha=head_sha,
+                body=body,
+                force_push=cfg.force_push,
+            )
+            if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
+                runtime.push_target_branch_to_origin(
+                    worktree_path, run.branch_name, force=cfg.force_push
+                )
     except Exception as exc:
         runtime.record_step(
             run.id,
@@ -895,7 +914,13 @@ def execute_verify_and_ci(
 
     sync_deferred = bool(getattr(cfg, "sync_pr_after_local_checks", False))
     needs_post_local_sync = (
-        sync_deferred and cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha)
+        sync_deferred
+        and cfg.sync_pr
+        and (
+            current_pr is None
+            or current_pr.head_sha != head_sha
+            or getattr(cfg, "force_push_expected_sha", None) is not None
+        )
     ) or (not cfg.sync_pr and cfg.check_remote_ci and current_pr is None)
     if needs_post_local_sync and cmd_res.succeeded:
         if stop_event is not None and stop_event.is_set():
@@ -1144,6 +1169,7 @@ def build_post_conflict_convergence_cfg(cfg: Any) -> Any:
         **{
             **cfg.__dict__,
             "force_push": False,
+            "force_push_expected_sha": None,
             "sync_pr": True,
             "sync_pr_after_local_checks": True,
             "commit_round0": False,
@@ -1326,7 +1352,11 @@ def sync_pr_pre_review_step(
     """Run pre-review PR sync or metadata refresh; return `('ok'|'conflict'|'failed', pr, run)`."""
     if cfg.sync_pr_after_local_checks:
         return "ok", current_pr, run
-    if cfg.sync_pr and (current_pr is None or current_pr.head_sha != head_sha):
+    if cfg.sync_pr and (
+        current_pr is None
+        or current_pr.head_sha != head_sha
+        or getattr(cfg, "force_push_expected_sha", None) is not None
+    ):
         pr_ok, synced_pr, run = sync_pr_for_round(
             runtime,
             spec=spec,

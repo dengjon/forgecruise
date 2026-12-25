@@ -2553,4 +2553,285 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
         )
         assert live_check.error is not None and "diverged" in live_check.error.lower()
         assert live_check.supersedes_prior_run_head is False
+        assert live_check.superseded_origin_sha is None
         assert _git(origin, "rev-parse", f"refs/heads/{branch2}") == ext_sha
+
+
+def test_boundary_resume_pinned_force_push_blocks_mid_run_external_commits_and_downgrades(
+    tmp_path: Path,
+) -> None:
+    """Pinned --force-with-lease=<ref>:<sha> + post-push downgrade protect external commits."""
+    from forgecruise.engine._controls import inspect_boundary_resume_remote_pr_head
+    from forgecruise.engine._git_ops import TargetGitOps
+    from forgecruise.workspace import GitRepoLocks
+
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    specs_origin = tmp_path / "specs-origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(specs_origin))
+
+    repo = _init_repo(tmp_path / "local-repo")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+
+    specs_repo = tmp_path / "specs-repo"
+    specs_repo.mkdir()
+    _git(specs_repo, "init", "-b", "main")
+    _git(specs_repo, "config", "user.name", "Spec Admin")
+    _git(specs_repo, "config", "user.email", "spec@example.com")
+    _git(specs_repo, "remote", "add", "origin", str(specs_origin))
+    (specs_repo / "README.md").write_text("# specs\n", encoding="utf-8")
+    _git(specs_repo, "add", "README.md")
+    _git(specs_repo, "commit", "-m", "init specs")
+    _git(specs_repo, "push", "-u", "origin", "main")
+
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(origin), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+
+    cfg = ProjectConfig(
+        project_name="pinned-lease-guard",
+        protected_paths=[".github/", ".forgecruise/"],
+        protected_branches=["main"],
+        default_verify_cmd="true",
+        handoff_mode=HandoffMode.GIT_STATE,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        host_id="host-a",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_repo / "specs", repo_root=specs_repo)
+    spec_store.ensure_dirs()
+    spec_disp = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="dispatch-race-ext",
+        title="Pinned lease blocks external commit pushed during Dispatch review",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_disp.id)
+    spec_full = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="full-round1-downgrade",
+        title="Downgraded Round 1+ push blocks external commit pushed after Round 0",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec_full.id)
+    _git(specs_repo, "add", "-A")
+    _git(specs_repo, "commit", "-m", "add specs")
+    _git(specs_repo, "push", "origin", "main")
+
+    with RuntimeStore(tmp_path / "pinned.db") as store:
+        sandbox = GitWorktreeSandbox(
+            repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+        )
+        host = LocalGitAdapter(repo, store)
+        channel = GitStateChannel(specs_repo, single_repo=True)
+        branch_disp = f"fc/{spec_disp.id}-{spec_disp.slug}"
+        branch_full = f"fc/{spec_full.id}-{spec_full.slug}"
+
+        # Track external commit SHAs pushed mid-run
+        ext_shas: dict[str, str] = {}
+
+        class _RaceSimulatingRunner(MockRunner):
+            def __init__(self, scenarios: dict[str, MockScenario]) -> None:
+                super().__init__(scenarios)
+                self.engine_ref: WorkflowEngine | None = None
+
+            def run_review(self, request: ReviewRequest, **kwargs: object) -> ReviewResult:
+                if request.spec.id == spec_disp.id and "disp" not in ext_shas:
+                    # Simulate external commit pushed to origin/<branch_disp> + scheduler fetch
+                    # while Dispatch review is running (before _finalize_dispatch_handoff pushes).
+                    _git(ext_clone, "fetch", "origin")
+                    _git(ext_clone, "checkout", "-B", branch_disp, f"origin/{branch_disp}")
+                    (ext_clone / "app" / "ext_disp.py").write_text("X = 1\n", encoding="utf-8")
+                    _git(ext_clone, "add", "app/ext_disp.py")
+                    _git(ext_clone, "commit", "-m", "feat: external commit during dispatch")
+                    ext_shas["disp"] = _git(ext_clone, "rev-parse", "HEAD")
+                    _git(ext_clone, "push", "origin", branch_disp)
+                    assert self.engine_ref is not None
+                    self.engine_ref.runtime.fetch_target_origin()
+                return super().run_review(request, **kwargs)
+
+            def run_coding(
+                self, request: CodingRequest, lessons: list[Lesson], **kwargs: object
+            ) -> CodingResult:
+                if (
+                    request.spec.id == spec_full.id
+                    and request.round_num >= 1
+                    and "full" not in ext_shas
+                ):
+                    # After Round 0 already replaced R1 with R2 on origin/<branch_full>,
+                    # an external dev pushes onto origin/<branch_full> + scheduler fetches!
+                    _git(ext_clone, "fetch", "origin")
+                    _git(ext_clone, "checkout", "-B", branch_full, f"origin/{branch_full}")
+                    (ext_clone / "app" / "ext_full.py").write_text("Y = 2\n", encoding="utf-8")
+                    _git(ext_clone, "add", "app/ext_full.py")
+                    _git(ext_clone, "commit", "-m", "feat: external commit after round 0")
+                    ext_shas["full"] = _git(ext_clone, "rev-parse", "HEAD")
+                    _git(ext_clone, "push", "origin", branch_full)
+                    assert self.engine_ref is not None
+                    self.engine_ref.runtime.fetch_target_origin()
+                return super().run_coding(request, lessons, **kwargs)
+
+        runner = _RaceSimulatingRunner(
+            {
+                spec_disp.id: MockScenario(
+                    initial_files={
+                        "app/service.py": 'def greet(name: str) -> str:\n    return f"D2 {name}"\n',
+                        ".github/workflows/ci.yml": "name: D2 CI\n",
+                    }
+                ),
+                spec_full.id: MockScenario(
+                    initial_files={
+                        "app/service.py": 'def greet(name: str) -> str:\n    return f"F2 {name}"\n',
+                        ".github/workflows/ci.yml": "name: F2 CI\n",
+                    },
+                    findings_by_round={
+                        0: [
+                            MockFindingSpec(
+                                severity=FindingSeverity.MAJOR,
+                                category="correctness",
+                                file_path="app/service.py",
+                                line=1,
+                                title="Refine greeting wording",
+                                detail="Update greeting text in Round 1 Auto-Fix.",
+                            )
+                        ]
+                    },
+                    autofix_files_by_round={
+                        1: {
+                            "app/service.py": (
+                                'def greet(name: str) -> str:\n    return f"F2-fix {name}"\n'
+                            ),
+                        }
+                    },
+                ),
+            }
+        )
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+            handoff_channel=channel,
+            control_plane_syncer=ControlPlaneSyncer(specs_repo, specs_root=specs_repo / "specs"),
+        )
+        runner.engine_ref = engine
+
+        # --- Case 1: Deferred Dispatch handoff race + concurrent fetch ---
+        wt_d, base_d = sandbox.prepare_worktree(f"{spec_disp.id}-prior", branch_disp, "main")
+        try:
+            (wt_d / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"D1 {name}"\n', encoding="utf-8"
+            )
+            d1_sha = sandbox.commit_all(wt_d, "feat: prior dispatch D1")
+            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
+            store.create_run(
+                RunRecord(
+                    id=store.next_run_id(),
+                    spec_id=spec_disp.id,
+                    phase=RunPhase.ABORTED,
+                    stage=RunStage.DISPATCH,
+                    branch_name=branch_disp,
+                    target_branch="main",
+                    base_sha=base_d,
+                    head_sha=d1_sha,
+                    executor_host="host-a",
+                )
+            )
+        finally:
+            sandbox.cleanup_worktree(wt_d)
+        engine.runtime.fetch_target_origin()
+
+        paused_d2 = engine.tick(spec_id=spec_disp.id, worker_role=WorkerRole.DISPATCH)[0]
+        assert paused_d2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_d2.head_sha is not None and paused_d2.worktree_path is not None
+        check_d = inspect_boundary_resume_remote_pr_head(
+            engine.runtime,
+            spec_disp,
+            paused_d2,
+            wt_path=Path(paused_d2.worktree_path),
+            local_head_sha=paused_d2.head_sha,
+            paused_remote_branch_sha=d1_sha,
+            fetch=False,
+        )
+        assert check_d.error is None
+        assert check_d.supersedes_prior_run_head is True
+        assert check_d.superseded_origin_sha == d1_sha
+
+        engine.request_boundary_approval(
+            spec_disp.id, run_id=paused_d2.id, expected_sha=paused_d2.head_sha
+        )
+        resumed_d2 = engine.tick(spec_id=spec_disp.id, worker_role=WorkerRole.DISPATCH)[0]
+        assert "disp" in ext_shas
+        assert resumed_d2.phase == RunPhase.NEEDS_HUMAN
+        assert resumed_d2.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert _git(origin, "rev-parse", f"refs/heads/{branch_disp}") == ext_shas["disp"]
+
+        # --- Case 2: FULL Round 0 pushes over R1, downgrades, Round 1 blocks external commit ---
+        wt_f, base_f = sandbox.prepare_worktree(f"{spec_full.id}-prior", branch_full, "main")
+        try:
+            (wt_f / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"F1 {name}"\n', encoding="utf-8"
+            )
+            f1_sha = sandbox.commit_all(wt_f, "feat: prior full F1")
+            engine.runtime.push_target_branch_to_origin(wt_f, branch_full, force=False)
+            store.create_run(
+                RunRecord(
+                    id=store.next_run_id(),
+                    spec_id=spec_full.id,
+                    phase=RunPhase.ABORTED,
+                    stage=RunStage.FULL,
+                    branch_name=branch_full,
+                    target_branch="main",
+                    base_sha=base_f,
+                    head_sha=f1_sha,
+                    executor_host="host-a",
+                )
+            )
+        finally:
+            sandbox.cleanup_worktree(wt_f)
+        engine.runtime.fetch_target_origin()
+
+        paused_f2 = engine.tick(spec_id=spec_full.id)[0]
+        assert paused_f2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_f2.head_sha is not None
+        engine.request_boundary_approval(
+            spec_full.id, run_id=paused_f2.id, expected_sha=paused_f2.head_sha
+        )
+        resumed_f2 = engine.tick(spec_id=spec_full.id)[0]
+        assert "full" in ext_shas
+        assert resumed_f2.phase == RunPhase.NEEDS_HUMAN
+        assert resumed_f2.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+        assert _git(origin, "rev-parse", f"refs/heads/{branch_full}") == ext_shas["full"]
+
+        # --- Case 3: Remote host adapter receives exact pinned --force-with-lease=<ref>:<sha> ---
+        captured_cmds: list[list[str]] = []
+
+        class _FakeRemoteHost:
+            push_branch = True
+
+            def _run_git(self, args: list[str], *, check: bool = True) -> None:
+                _ = check
+                captured_cmds.append(list(args))
+
+        git_ops = TargetGitOps(
+            repo_root=repo,
+            sandbox=sandbox,
+            host=_FakeRemoteHost(),  # type: ignore[arg-type]
+            repo_locks=GitRepoLocks(),
+        )
+        git_ops.push_branch_with_pinned_lease(repo, branch_full, expected_remote_sha=f1_sha)
+        assert captured_cmds == [
+            [
+                "push",
+                f"--force-with-lease=refs/heads/{branch_full}:{f1_sha}",
+                "origin",
+                f"refs/heads/{branch_full}:refs/heads/{branch_full}",
+            ]
+        ]

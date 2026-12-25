@@ -174,6 +174,7 @@ def _finalize_dispatch_handoff(
             publish_state=False,
             pr_report_ctx=dispatch_pr_ctx,
             force_push=out.force_push,
+            force_push_expected_sha=out.force_push_expected_sha,
         )
     except Exception as exc:
         runtime.record_step(
@@ -562,7 +563,7 @@ def run_boundary_resumed_spec(
     if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
         return merge_queue.record_external_merge(spec, run, existing_pr)
 
-    allow_superseded_force_push = remote_check.supersedes_prior_run_head
+    superseded_origin_sha = remote_check.superseded_origin_sha
 
     if run.stage == RunStage.DISPATCH:
         d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
@@ -575,7 +576,8 @@ def run_boundary_resumed_spec(
             review_runner=runtime.review_runner,
             sync_pr=False,
             check_remote_ci=False,
-            force_push=allow_superseded_force_push,
+            force_push=False,
+            force_push_expected_sha=superseded_origin_sha,
             commit_round0=False,
             skip_review=False,
             post_review_comments=False,
@@ -620,7 +622,8 @@ def run_boundary_resumed_spec(
         review_runner=review_runner,
         sync_pr=True,
         check_remote_ci=True,
-        force_push=allow_superseded_force_push,
+        force_push=False,
+        force_push_expected_sha=superseded_origin_sha,
         commit_round0=False,
         skip_review=False,
         post_review_comments=True,

@@ -1542,3 +1542,81 @@ def test_ignored_cache_memo_never_bypasses_pycache_or_protected_subpaths_and_cti
         assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_shebang.nonwaivable_reasons
     finally:
         sandbox.cleanup_worktree(wt)
+
+
+def test_boundary_pause_projection_preserves_has_active_approval_after_base_sha_advance() -> None:
+    """Post-conflict/drift grants with grant.base_sha != run.base_sha stay active when verified."""
+    spec = SpecContract(
+        id="FEAT-259",
+        kind=SpecKind.FEAT,
+        slug="post-conflict-active-approval",
+        title="Preserve active boundary approval projection after base_sha advances",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    grant = BoundaryApprovalGrant(
+        run_id="run-post-conflict",
+        base_sha="1" * 40,
+        head_sha="2" * 40,
+        spec_sha="3" * 64,
+        policy_digest="4" * 64,
+        approved_entries=[
+            ApprovedPathBlob(
+                path=".github/workflows/ci.yml",
+                base_blob_oid="5" * 40,
+                base_mode="100644",
+                head_blob_oid="6" * 40,
+                head_mode="100644",
+            )
+        ],
+    )
+    # Conflict/drift merge advanced run.base_sha from 111... to 777..., while ci.yml
+    # remains verified in verified_approved_paths and another path pauses Gate #2.
+    bc_active = PathBoundaryCheck(
+        passed=False,
+        changed_files=[".github/workflows/ci.yml", ".forgecruise/extra.yml"],
+        unauthorized_protected=[".forgecruise/extra.yml"],
+        verified_approved_paths=[".github/workflows/ci.yml"],
+        reason="Touched .forgecruise/extra.yml",
+        waivable=True,
+    )
+    run_active = RunRecord(
+        id="run-post-conflict",
+        spec_id=spec.id,
+        phase=RunPhase.NEEDS_HUMAN,
+        branch_name="fc/FEAT-259",
+        target_branch="main",
+        base_sha="7" * 40,
+        head_sha="8" * 40,
+        needs_human_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+        status_reason=bc_active.reason,
+        boundary_check=bc_active,
+        boundary_approval=grant,
+    )
+    view_active = project_spec_views(
+        [spec],
+        latest_runs_by_spec={spec.id: run_active},
+        run_counts_by_spec={spec.id: 1},
+        spec_updated_by_id={},
+    )[0]
+    assert view_active.boundary_pause is not None
+    assert view_active.boundary_pause.has_active_approval is True
+
+    # Fail closed if `verify_boundary_grant` revoked the grant (`verified_approved_paths == []`)
+    bc_revoked = PathBoundaryCheck(
+        passed=False,
+        changed_files=[".github/workflows/ci.yml"],
+        unauthorized_protected=[".github/workflows/ci.yml"],
+        verified_approved_paths=[],
+        reason="Grant invalidated after target modified approved path",
+        waivable=True,
+    )
+    run_revoked = run_active.model_copy(update={"boundary_check": bc_revoked})
+    view_revoked = project_spec_views(
+        [spec],
+        latest_runs_by_spec={spec.id: run_revoked},
+        run_counts_by_spec={spec.id: 1},
+        spec_updated_by_id={},
+    )[0]
+    assert view_revoked.boundary_pause is not None
+    assert view_revoked.boundary_pause.has_active_approval is False

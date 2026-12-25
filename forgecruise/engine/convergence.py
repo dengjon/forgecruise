@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +116,13 @@ class ConvergenceLoop:
 
         def _fail(paused_run: RunRecord) -> ConvergenceOutcome:
             return ConvergenceOutcome(
-                paused_run, False, head_sha, base_sha, round_num, force_push=cfg.force_push
+                paused_run,
+                False,
+                head_sha,
+                base_sha,
+                round_num,
+                force_push=cfg.force_push,
+                force_push_expected_sha=cfg.force_push_expected_sha,
             )
 
         def _done(
@@ -135,6 +142,7 @@ class ConvergenceLoop:
                 reviewed,
                 ext_merge,
                 cfg.force_push,
+                cfg.force_push_expected_sha,
             )
 
         def _autofix(
@@ -265,6 +273,13 @@ class ConvergenceLoop:
                 coding_notes=notes,
                 cov_warns=cov_warns,
             )
+            if (
+                not cfg.sync_pr_after_local_checks
+                and cfg.sync_pr
+                and pr_status in {"ok", "conflict"}
+                and cfg.force_push_expected_sha is not None
+            ):
+                cfg = replace(cfg, force_push=False, force_push_expected_sha=None)
             if pr_status == "conflict":
                 if _resolve_conflict(current_pr):
                     continue
@@ -362,6 +377,16 @@ class ConvergenceLoop:
                 stop_event=stop_event,
             )
             current_pr = refreshed_pr
+            if (
+                cfg.sync_pr_after_local_checks
+                and cfg.sync_pr
+                and cfg.force_push_expected_sha is not None
+                and (
+                    v_status in {"passed", "conflict", "external_merge"}
+                    or (refreshed_pr is not None and refreshed_pr.head_sha == head_sha)
+                )
+            ):
+                cfg = replace(cfg, force_push=False, force_push_expected_sha=None)
             cov_warns.flush(current_pr)
             if v_status == "paused":
                 return _fail(run)

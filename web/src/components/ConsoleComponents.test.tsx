@@ -1226,4 +1226,113 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       label: "Historical Approval",
     });
   });
+
+  it("classifies active post-conflict/drift grants with advanced base_sha as active_descendant and fails closed when revoked or terminal", () => {
+    const grantBaseSha = "1111111111111111111111111111111111111111";
+    const grantHeadSha = "2222222222222222222222222222222222222222";
+    const advancedBaseSha = "3333333333333333333333333333333333333333";
+    const mergeHeadSha = "4444444444444444444444444444444444444444";
+
+    const basePostConflictRun: RunRecord = {
+      id: "run-post-conflict-ui",
+      spec_id: "FEAT-027",
+      phase: "verifying",
+      needs_human_gate: null,
+      branch_name: "fc/feat-027",
+      target_branch: "main",
+      base_sha: advancedBaseSha,
+      head_sha: mergeHeadSha,
+      autofix_round: 1,
+      max_autofix_rounds: 2,
+      pr_approved: false,
+      coding_ms: 100,
+      review_ms: 50,
+      autofix_ms: 100,
+      verify_ms: 0,
+      stage: "full",
+      status_reason: "Post-conflict verification running",
+      boundary_check: {
+        passed: true,
+        reason: "",
+        audited_by_review: true,
+        waivable: false,
+        verified_approved_paths: [".github/workflows/ci.yml"],
+      },
+      boundary_approval: {
+        run_id: "run-post-conflict-ui",
+        base_sha: grantBaseSha,
+        head_sha: grantHeadSha,
+        spec_sha: "specsha",
+        policy_digest: "poldigest",
+        approved_entries: [{ path: ".github/workflows/ci.yml" }],
+      },
+    };
+
+    // 1. Live verifying post-conflict/drift run cleanly honoring untouched grant
+    expect(classifyBoundaryApproval(basePostConflictRun)).toEqual({
+      kind: "active_descendant",
+      label: "Current Active Grant (Descendant)",
+    });
+
+    // 2. Post-conflict run waiting for PR approval on protected branch
+    expect(
+      classifyBoundaryApproval({
+        ...basePostConflictRun,
+        phase: "needs_human",
+        needs_human_gate: "awaiting_pr_approval",
+      }),
+    ).toEqual({
+      kind: "active_descendant",
+      label: "Current Active Grant (Descendant)",
+    });
+
+    // 3. Post-conflict run paused at Gate #2 on a new unauthorized path while approved path remains verified
+    expect(
+      classifyBoundaryApproval({
+        ...basePostConflictRun,
+        phase: "needs_human",
+        needs_human_gate: "path_boundary_violation",
+        boundary_check: {
+          passed: false,
+          reason: "Touched .forgecruise/extra.yml",
+          audited_by_review: false,
+          waivable: true,
+          unauthorized_protected: [".forgecruise/extra.yml"],
+          verified_approved_paths: [".github/workflows/ci.yml"],
+        },
+      }),
+    ).toEqual({
+      kind: "active_descendant",
+      label: "Current Active Grant (Descendant)",
+    });
+
+    // 4. Fail closed when grant is revoked after base_sha advances
+    expect(
+      classifyBoundaryApproval({
+        ...basePostConflictRun,
+        boundary_check: {
+          passed: false,
+          reason: "Grant invalidated",
+          audited_by_review: false,
+          waivable: true,
+          unauthorized_protected: [".github/workflows/ci.yml"],
+          verified_approved_paths: [],
+        },
+      }),
+    ).toEqual({
+      kind: "historical",
+      label: "Historical Approval",
+    });
+
+    // 5. Terminal merged post-conflict run classifies as historical
+    expect(
+      classifyBoundaryApproval({
+        ...basePostConflictRun,
+        phase: "merged",
+      }),
+    ).toEqual({
+      kind: "historical",
+      label: "Historical Approval",
+    });
+  });
 });

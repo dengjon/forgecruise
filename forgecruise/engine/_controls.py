@@ -339,6 +339,7 @@ class BoundaryResumeRemoteCheck:
     pr: PullRequestInfo | None
     error: str | None
     supersedes_prior_run_head: bool = False
+    superseded_origin_sha: str | None = None
 
 
 def inspect_boundary_resume_remote_pr_head(
@@ -438,6 +439,7 @@ def inspect_boundary_resume_remote_pr_head(
         ),
     ]
     origin_superseded = False
+    superseded_origin_sha: str | None = None
     pr_superseded = False
     for idx, (label, remote_sha) in enumerate(checks):
         if not remote_sha or remote_sha == norm_local:
@@ -453,6 +455,7 @@ def inspect_boundary_resume_remote_pr_head(
         if _is_unchanged_prior_run_head(remote_sha):
             if idx == 0:
                 origin_superseded = True
+                superseded_origin_sha = remote_sha
             else:
                 pr_superseded = True
             continue
@@ -472,6 +475,7 @@ def inspect_boundary_resume_remote_pr_head(
         pr=existing_pr,
         error=None,
         supersedes_prior_run_head=supersedes_prior_run_head,
+        superseded_origin_sha=superseded_origin_sha,
     )
 
 

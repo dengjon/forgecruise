@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,8 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import PullRequestInfo
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox
 from forgecruise.workspace import GitRepoLocks, WorkspaceError
+
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class TargetGitOps:
@@ -117,15 +120,70 @@ class TargetGitOps:
                     )
                 self.run_git(["update-ref", local_ref, remote_sha, previous], check=True)
 
-    def push_branch_to_origin(self, cwd: Path, branch_name: str, *, force: bool = False) -> None:
+    @staticmethod
+    def _validate_pinned_lease_args(branch_name: str, expected_remote_sha: str) -> str:
+        if (
+            not branch_name
+            or branch_name.startswith("-")
+            or ":" in branch_name
+            or any(ch.isspace() for ch in branch_name)
+        ):
+            raise WorkspaceError(f"Invalid branch name for pinned push: {branch_name!r}")
+        cleaned_expected = expected_remote_sha.strip()
+        if not _FULL_HEX_SHA_RE.fullmatch(cleaned_expected):
+            raise WorkspaceError(
+                "Invalid expected_remote_sha for pinned force-with-lease push: "
+                f"{expected_remote_sha!r}"
+            )
+        return cleaned_expected
+
+    def push_branch_to_origin(
+        self,
+        cwd: Path,
+        branch_name: str,
+        *,
+        force: bool = False,
+        expected_remote_sha: str | None = None,
+    ) -> None:
         if not self.has_origin():
             return
         args = ["push"]
-        if force:
+        if expected_remote_sha is not None:
+            cleaned_expected = self._validate_pinned_lease_args(branch_name, expected_remote_sha)
+            args.append(f"--force-with-lease=refs/heads/{branch_name}:{cleaned_expected}")
+        elif force:
             args.append("--force-with-lease")
         args.extend(["origin", f"refs/heads/{branch_name}:refs/heads/{branch_name}"])
         with self.repo_locks.git_admin():
             self.run_git(args, cwd=cwd, check=True, allow_network=True)
+
+    def push_branch_with_pinned_lease(
+        self,
+        cwd: Path,
+        branch_name: str,
+        *,
+        expected_remote_sha: str,
+    ) -> None:
+        """Push `branch_name` once with `--force-with-lease=refs/heads/<branch>:<sha>`."""
+        cleaned_expected = self._validate_pinned_lease_args(branch_name, expected_remote_sha)
+        if isinstance(self.host, LocalGitAdapter):
+            self.push_branch_to_origin(cwd, branch_name, expected_remote_sha=cleaned_expected)
+            return
+        adapter = getattr(self.host, "_delegate", self.host)
+        if not getattr(adapter, "push_branch", True):
+            return
+        host_run_git = getattr(adapter, "_run_git", None) or getattr(adapter, "_exec_git", None)
+        if callable(host_run_git):
+            args = [
+                "push",
+                f"--force-with-lease=refs/heads/{branch_name}:{cleaned_expected}",
+                "origin",
+                f"refs/heads/{branch_name}:refs/heads/{branch_name}",
+            ]
+            with self.repo_locks.git_admin():
+                host_run_git(args, check=True)
+            return
+        self.push_branch_to_origin(cwd, branch_name, expected_remote_sha=cleaned_expected)
 
     def verify_remote_target(self, target_branch: str, expected: str) -> None:
         """Re-fetch the exact target after a trial, without local-ref fallback."""

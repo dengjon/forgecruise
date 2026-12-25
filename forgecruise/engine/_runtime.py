@@ -194,9 +194,35 @@ class EngineRuntime:
         self.git_ops.sync_local_target_branch_from_origin(target_branch)
 
     def push_target_branch_to_origin(
-        self, cwd: Path, branch_name: str, *, force: bool = False
+        self,
+        cwd: Path,
+        branch_name: str,
+        *,
+        force: bool = False,
+        expected_remote_sha: str | None = None,
     ) -> None:
+        if expected_remote_sha is not None:
+            self.git_ops.push_branch_to_origin(
+                cwd,
+                branch_name,
+                force=force,
+                expected_remote_sha=expected_remote_sha,
+            )
+            return
         self.git_ops.push_branch_to_origin(cwd, branch_name, force=force)
+
+    def push_branch_with_pinned_lease(
+        self,
+        cwd: Path,
+        branch_name: str,
+        *,
+        expected_remote_sha: str,
+    ) -> None:
+        self.git_ops.push_branch_with_pinned_lease(
+            cwd,
+            branch_name,
+            expected_remote_sha=expected_remote_sha,
+        )
 
     def resolve_target_branch_sha(self, target_branch: str) -> str:
         return self.git_ops.resolve_target_branch_sha(target_branch)

@@ -181,7 +181,7 @@ def _has_active_boundary_approval(
         return False
     if grant.run_id and grant.run_id != run.id:
         return False
-    if run.base_sha is None or grant.base_sha != run.base_sha:
+    if not run.base_sha or not grant.base_sha:
         return False
     if not bc.verified_approved_paths:
         return False
