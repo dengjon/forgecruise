@@ -8,8 +8,9 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from forgecruise.config import ReviewPolicyConfig
 from forgecruise.models import (
@@ -28,6 +29,7 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
     ReviewScopePolicy,
+    SkepticBatchSummary,
     SkepticExecutionSummary,
     SpecContract,
 )
@@ -103,6 +105,86 @@ _FILTERED_DISPOSITIONS: frozenset[FindingDisposition] = frozenset(
 
 class ReadOnlyReviewViolationError(RuntimeError):
     """Raised when an independent review invocation mutates the isolated worktree."""
+
+
+@dataclass(frozen=True)
+class _JudgeBinding:
+    """Resolved headless Judge binding combining `(runner, model, effort, identity)`."""
+
+    key: tuple[int, str, str | None, str | None]
+    runner: AgentRunner
+    model: str | None
+    effort: ReasoningEffort | None
+    identity: EffectiveRunnerIdentity
+    source: str
+
+
+def _is_target_unavailable_in_council_round(
+    target: BoundCouncilTarget,
+    council_result: CouncilExecutionResult,
+) -> bool:
+    """Return True if `target` failed via peer reassignment in this round and never succeeded."""
+    target_kind = target.member.runner_kind.strip().lower()
+    target_model = (target.member.model or "").strip().lower()
+
+    for seat in council_result.seat_results:
+        if (
+            seat.status != "ok"
+            or seat.review_result is None
+            or seat.review_result.completion_status != ReviewCompletionStatus.COMPLETE
+        ):
+            continue
+        eff_runner = (seat.executed_runner_name or seat.runner_name).strip().lower()
+        eff_model = (
+            (seat.executed_model or "").strip().lower()
+            if (seat.reassigned_from is not None or seat.executed_runner_name is not None)
+            else (seat.requested_model or "").strip().lower()
+        )
+        if eff_runner == target_kind and eff_model == target_model:
+            return False
+
+    for seat in council_result.seat_results:
+        if seat.reassigned_from is None:
+            continue
+        orig_kind = seat.reassigned_from.strip().lower()
+        if orig_kind != target_kind:
+            continue
+        reason_code = (seat.reassign_reason_code or "").strip().lower()
+        if reason_code in {
+            "binary_missing",
+            "runner_unavailable",
+            "auth_failed",
+            "quota_exceeded",
+        }:
+            return True
+        orig_model = (seat.requested_model or "").strip().lower()
+        if orig_model == target_model:
+            return True
+    return False
+
+
+def _evaluate_binding_independence(
+    binding_id: EffectiveRunnerIdentity,
+    contributors: Sequence[EffectiveRunnerIdentity],
+) -> tuple[bool, RunnerRelation]:
+    """Require `heterogeneous_runner` or `heterogeneous_model` against EVERY contributor."""
+    from forgecruise.engine._helpers import classify_runner_identity_relation
+
+    if not contributors:
+        return False, "unknown_default"
+    relations: list[RunnerRelation] = [
+        classify_runner_identity_relation(contrib, binding_id) for contrib in contributors
+    ]
+    non_independent = [
+        rel for rel in relations if rel not in {"heterogeneous_runner", "heterogeneous_model"}
+    ]
+    if non_independent:
+        if "same_model" in non_independent:
+            return False, "same_model"
+        return False, "unknown_default"
+    if all(rel == "heterogeneous_runner" for rel in relations):
+        return True, "heterogeneous_runner"
+    return True, "heterogeneous_model"
 
 
 def _normalize_rel_path(path: str | None) -> str | None:
@@ -620,38 +702,108 @@ def _merge_two_findings(existing: ReviewFinding, incoming: ReviewFinding) -> Rev
     )
 
 
+_ReportKey = tuple[str | None, int | None, str, str]
+
+
+def _report_key(item: ReviewFinding) -> _ReportKey:
+    return _normalize_rel_path(item.file_path), item.line, item.category, item.title
+
+
+def _report_sources(shard_results: Sequence[ReviewResult]) -> dict[_ReportKey, set[int]]:
+    """Attribute direct matches between original reports before one-to-one deduplication."""
+    sources: dict[_ReportKey, set[int]] = defaultdict(set)
+    prior_by_path: dict[str, list[tuple[int, ReviewFinding]]] = defaultdict(list)
+    for shard_idx, result in enumerate(shard_results):
+        for finding in result.findings:
+            key = _report_key(finding)
+            sources[key].add(shard_idx)
+            # Even an exact pair can describe different defects at the same location.
+            # Include both reporters of every plausible match, without propagating
+            # fuzzy matches transitively through unrelated reports.
+            for other_idx, other in prior_by_path[(key[0] or "").lower()]:
+                if _findings_are_duplicates(other, finding):
+                    sources[key].add(other_idx)
+                    sources[_report_key(other)].add(shard_idx)
+        for finding in result.findings:
+            path = (_normalize_rel_path(finding.file_path) or "").lower()
+            prior_by_path[path].append((shard_idx, finding))
+    return sources
+
+
 def merge_and_dedupe_shard_findings(
     shard_results: list[ReviewResult],
     *,
     run_id: str,
     round_num: int,
     wall_duration_ms: int | None = None,
+    source_shards: list[tuple[int, ...]] | None = None,
 ) -> ReviewResult:
-    """Merge and deduplicate findings across parallel shard reviews deterministically."""
-    merged: list[ReviewFinding] = []
-    for result in shard_results:
-        # Match each previous shard finding at most once in this shard.
+    """Merge reports, optionally returning the contributing shard indices in final order."""
+    sources_by_key = _report_sources(shard_results) if source_shards is not None else {}
+    merged: list[tuple[ReviewFinding, set[int]]] = []
+    for shard_idx, result in enumerate(shard_results):
         available = dict(enumerate(merged))
-        for finding in result.findings:
-            matched_idx: int | None = None
-            for idx, existing in available.items():
-                if _findings_are_duplicates(existing, finding):
-                    matched_idx = idx
-                    break
-            if matched_idx is not None:
-                merged[matched_idx] = _merge_two_findings(available.pop(matched_idx), finding)
+        pending = result.findings
+        if source_shards is not None:
+            # Reserve exact Council pairs across the entire seat before either
+            # side of a pair can be consumed by a nearby fuzzy match.
+            exact: dict[_ReportKey, list[int]] = defaultdict(list)
+            for idx in reversed(available):
+                exact[_report_key(available[idx][0])].append(idx)
+            pending = []
+            for finding in result.findings:
+                matches = exact.get(_report_key(finding))
+                if not matches:
+                    pending.append(finding)
+                    continue
+                idx = matches.pop()
+                existing, sources = available.pop(idx)
+                reporters = sources_by_key[_report_key(finding)]
+                merged[idx] = _merge_two_findings(existing, finding), sources | reporters
+
+        for finding in pending:
+            reporters = (
+                sources_by_key[_report_key(finding)] if source_shards is not None else {shard_idx}
+            )
+            matched_idx = next(
+                (
+                    idx
+                    for idx, (item, _) in available.items()
+                    if _findings_are_duplicates(item, finding)
+                ),
+                None,
+            )
+            if matched_idx is None:
+                merged.append((finding, reporters))
             else:
-                merged.append(finding)
+                existing, sources = available.pop(matched_idx)
+                combined = _merge_two_findings(existing, finding)
+                contributors = sources | reporters
+                if source_shards is not None:
+                    # A winning title can borrow the other report's line. Attribute
+                    # each such version before a later merge can replace it, even
+                    # if a matching report is consumed by a different finding.
+                    key = _report_key(combined)
+                    if key not in sources_by_key:
+                        sources_by_key[key] = {
+                            idx
+                            for idx, shard in enumerate(shard_results)
+                            if any(_findings_are_duplicates(combined, f) for f in shard.findings)
+                        }
+                    contributors.update(sources_by_key[key])
+                merged[matched_idx] = combined, contributors
 
     merged.sort(
-        key=lambda item: (
-            -_SEVERITY_RANK[item.severity],
-            (_normalize_rel_path(item.file_path) or "").lower(),
-            item.line if item.line is not None else 0,
-            item.category.strip().lower(),
-            item.title.strip().lower(),
+        key=lambda pair: (
+            -_SEVERITY_RANK[pair[0].severity],
+            (_normalize_rel_path(pair[0].file_path) or "").lower(),
+            pair[0].line if pair[0].line is not None else 0,
+            pair[0].category.strip().lower(),
+            pair[0].title.strip().lower(),
         )
     )
+    if source_shards is not None:
+        source_shards[:] = [tuple(sorted(sources)) for _, sources in merged]
 
     reindexed = [
         item.model_copy(
@@ -661,7 +813,7 @@ def merge_and_dedupe_shard_findings(
                 "round_num": round_num,
             }
         )
-        for idx, item in enumerate(merged, start=1)
+        for idx, (item, _) in enumerate(merged, start=1)
     ]
 
     blocking_count = sum(1 for item in reindexed if item.severity.blocks_merge)
@@ -807,6 +959,15 @@ def _quote_matches_pinned_lines(quote: str, pinned_slice: Sequence[str]) -> bool
             if pinned_lines[offset : offset + span] == quote_lines:
                 return True
     return False
+
+
+def _mode_only_delta_paths(diff_text: str) -> set[str]:
+    """Only a complete mode-only patch can stand in for textual hunks."""
+    return {
+        path
+        for path, chunk in split_unified_diff_by_file(diff_text)
+        if re.fullmatch(r"diff --git [^\n]+\nold mode [0-7]{6}\nnew mode [0-7]{6}\n?", chunk)
+    }
 
 
 def extract_delta_hunk_lines(delta_diff_text: str) -> dict[str, tuple[set[int], set[int]]]:
@@ -1978,13 +2139,14 @@ class ReviewOrchestrator:
         request: ReviewRequest,
         *,
         stop_event: threading.Event | None = None,
+        retry_transient: bool = True,
     ) -> ReviewResult:
-        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        """Invoke the runner with a shared slot and no retries for Council Judge batches."""
         sub_stop = resolve_subprocess_stop_event(stop_event)
 
         # Release the shared agent slot while this individual call backs off.
         wait_event = sub_stop if sub_stop is not None else threading.Event()
-        delays = iter(_REVIEW_RETRY_DELAYS)
+        delays = iter(_REVIEW_RETRY_DELAYS if retry_transient else ())
         while True:
             try:
                 if self.agent_call_semaphore is None:
@@ -2224,6 +2386,660 @@ class ReviewOrchestrator:
                 return True, list(untracked)
         return True, []
 
+    def _build_council_judge_bindings(
+        self,
+        *,
+        spec: SpecContract,
+        active_policy: ReviewPolicyConfig,
+        council_member_targets: Sequence[BoundCouncilTarget],
+        council_result: CouncilExecutionResult | None,
+    ) -> tuple[list[_JudgeBinding], bool]:
+        """Build ordered headless Judge bindings: explicit verifier first, then bound members.
+
+        Returns `(bindings, skipped_mock_only)` where `skipped_mock_only` is True when at least
+        one candidate binding was skipped solely because `mode == "auto"` excludes `MockRunner`.
+        """
+        from forgecruise.ade.orca import OrcaAgentRunner
+        from forgecruise.council import _bind_runner_without_ctor_leakage
+        from forgecruise.engine._helpers import _clean_optional_model, infer_runner_kind
+
+        mode = active_policy.skeptic_verifier_mode
+        bindings: list[_JudgeBinding] = []
+        seen_keys: set[tuple[int, str, str | None, str | None]] = set()
+        saw_mock_skipped = False
+
+        def _is_headless_allowed(
+            runner: Any, declared_kind: str | None = None
+        ) -> tuple[bool, bool]:
+            if runner is None or isinstance(runner, OrcaAgentRunner):
+                return False, False
+            actual_kind = infer_runner_kind(runner).strip().lower()
+            # A preset cannot turn the primary into a peer of a different kind.
+            if actual_kind == "orca" or (
+                declared_kind is not None and actual_kind != declared_kind
+            ):
+                return False, False
+            if mode == "auto" and (isinstance(runner, MockRunner) or actual_kind == "mock"):
+                return False, True
+            return True, False
+
+        has_explicit_verifier = (
+            self.skeptic_verifier_runner is not None
+            or active_policy.skeptic_verifier_runner is not None
+            or active_policy.skeptic_verifier_model is not None
+        )
+        if has_explicit_verifier:
+            verifier_runner = self.skeptic_verifier_runner or self.runner
+            allowed, was_mock = _is_headless_allowed(verifier_runner)
+            saw_mock_skipped = saw_mock_skipped or was_mock
+            if allowed:
+                _rev_id, verifier_id, skeptic_model, skeptic_effort, _rel = (
+                    self._resolve_skeptic_identities(
+                        spec=spec,
+                        policy=active_policy,
+                        verifier_runner=verifier_runner,
+                    )
+                )
+                key = (
+                    id(verifier_runner),
+                    verifier_id.runner_kind.strip().lower(),
+                    _clean_optional_model(skeptic_model),
+                    skeptic_effort.value if skeptic_effort is not None else None,
+                )
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    bindings.append(
+                        _JudgeBinding(
+                            key=key,
+                            runner=verifier_runner,
+                            model=skeptic_model,
+                            effort=skeptic_effort,
+                            identity=verifier_id,
+                            source="explicit_verifier",
+                        )
+                    )
+
+        for target in council_member_targets:
+            if target.runner is None:
+                continue
+            if council_result is not None and _is_target_unavailable_in_council_round(
+                target, council_result
+            ):
+                continue
+            declared_kind = target.member.runner_kind.strip().lower()
+            allowed, was_mock = _is_headless_allowed(target.runner, declared_kind=declared_kind)
+            saw_mock_skipped = saw_mock_skipped or was_mock
+            if not allowed:
+                continue
+            bound_runner = _bind_runner_without_ctor_leakage(target.runner, target.member)
+            clean_model = _clean_optional_model(target.member.model)
+            member_identity = EffectiveRunnerIdentity(
+                runner_kind=declared_kind,
+                requested_model=clean_model,
+                identity_certainty="known" if clean_model is not None else "unknown",
+                source=f"council_member_{target.source}",
+            )
+            key = (
+                id(bound_runner),
+                declared_kind,
+                clean_model,
+                target.member.effort.value if target.member.effort is not None else None,
+            )
+            if key not in seen_keys:
+                seen_keys.add(key)
+                bindings.append(
+                    _JudgeBinding(
+                        key=key,
+                        runner=bound_runner,
+                        model=clean_model,
+                        effort=target.member.effort,
+                        identity=member_identity,
+                        source=f"council_member_{target.source}",
+                    )
+                )
+
+        return bindings, (saw_mock_skipped and not bindings)
+
+    def _run_council_judge_pass(
+        self,
+        grounded_findings: list[ReviewFinding],
+        *,
+        raw_candidates: list[ReviewFinding],
+        grounding_logs: list[str],
+        run_id: str,
+        spec: SpecContract,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        round_num: int,
+        stage: str | None,
+        diff_text: str,
+        changed_files: list[str],
+        prev_head_sha: str | None,
+        use_delta: bool,
+        allow_worktree_head: bool,
+        untracked_files: Sequence[str],
+        effective_review_timeout: int | None,
+        active_policy: ReviewPolicyConfig,
+        stop_event: threading.Event | None,
+        council_result: CouncilExecutionResult | None,
+        council_member_targets: Sequence[BoundCouncilTarget],
+        protected_finding_ids: Collection[str],
+    ) -> tuple[
+        list[ReviewFinding],
+        list[FindingVerificationVerdict],
+        int,
+        list[str],
+        SkepticExecutionSummary | None,
+    ]:
+        """Run per-finding all-contributor heterogeneous Council Judge with batch isolation."""
+        from forgecruise.engine._helpers import (
+            _clean_optional_model,
+            resolve_effective_runner_identity_for_instance,
+        )
+
+        mode = active_policy.skeptic_verifier_mode
+        protected = set(protected_finding_ids)
+        logs = list(grounding_logs)
+
+        if mode == "off":
+            return (
+                grounded_findings,
+                [],
+                0,
+                logs,
+                SkepticExecutionSummary(
+                    mode=mode,
+                    invoked=False,
+                    completed=False,
+                    candidate_count=len(raw_candidates),
+                    confirmed_count=0,
+                    refuted_count=0,
+                    unchanged_confirmed_count=0,
+                    severity_reduced_count=0,
+                    unadjudicated_count=len(raw_candidates),
+                    skip_reason="mode_off",
+                    unadjudicated_finding_ids=[f.id for f in raw_candidates],
+                    unadjudicated_reasons={f.id: "mode_off" for f in raw_candidates},
+                ),
+            )
+
+        candidate_bindings, skipped_mock_only = self._build_council_judge_bindings(
+            spec=spec,
+            active_policy=active_policy,
+            council_member_targets=council_member_targets,
+            council_result=council_result,
+        )
+
+        fallback_reviewer_id = resolve_effective_runner_identity_for_instance(
+            self.runner,
+            requested_model=spec.review_model,
+            source="delta_attack_reviewer" if council_result is None else "spec.review_model",
+        )
+
+        def _contributors_for_finding(finding: ReviewFinding) -> list[EffectiveRunnerIdentity]:
+            if council_result is not None:
+                raw_pairs = (
+                    council_result.contributors_for_findings([finding])
+                    or council_result.executed_reviewer_identities
+                )
+                if raw_pairs:
+                    return [
+                        EffectiveRunnerIdentity(
+                            runner_kind=kind.strip().lower(),
+                            requested_model=_clean_optional_model(model),
+                            identity_certainty=(
+                                "known" if _clean_optional_model(model) is not None else "unknown"
+                            ),
+                            source="council_seat_executed",
+                        )
+                        for kind, model in raw_pairs
+                    ]
+            return [fallback_reviewer_id]
+
+        grouped_bindings: dict[tuple[int, str, str | None, str | None], _JudgeBinding] = {}
+        grouped_items: dict[
+            tuple[int, str, str | None, str | None], list[tuple[ReviewFinding, RunnerRelation]]
+        ] = {}
+        unadjudicated_ids: list[str] = []
+        unadjudicated_reasons: dict[str, str] = {}
+        observed_contributors: list[EffectiveRunnerIdentity] = []
+        observed_reject_relations: list[RunnerRelation] = []
+
+        for finding in raw_candidates:
+            contributors = _contributors_for_finding(finding)
+            for cid in contributors:
+                if cid not in observed_contributors:
+                    observed_contributors.append(cid)
+
+            chosen_binding: _JudgeBinding | None = None
+            chosen_rel: RunnerRelation | None = None
+            reject_rels: list[RunnerRelation] = []
+            for binding in candidate_bindings:
+                ok, rel = _evaluate_binding_independence(binding.identity, contributors)
+                if ok:
+                    chosen_binding = binding
+                    chosen_rel = rel
+                    break
+                reject_rels.append(rel)
+
+            if chosen_binding is None or chosen_rel is None:
+                if skipped_mock_only:
+                    reason = "mock_runner"
+                elif "same_model" in reject_rels:
+                    reason = "same_model"
+                    observed_reject_relations.append("same_model")
+                elif "unknown_default" in reject_rels:
+                    reason = "unknown_default"
+                    observed_reject_relations.append("unknown_default")
+                else:
+                    reason = "no_independent_judge"
+                unadjudicated_ids.append(finding.id)
+                unadjudicated_reasons[finding.id] = reason
+                contrib_desc = ", ".join(
+                    f"{c.runner_kind}/{c.requested_model or 'default'}" for c in contributors
+                )
+                logs.append(
+                    f"[Council Judge] Preserved {finding.id} unadjudicated "
+                    f"(reason={reason}, contributors=[{contrib_desc}])."
+                )
+                continue
+
+            grouped_bindings.setdefault(chosen_binding.key, chosen_binding)
+            grouped_items.setdefault(chosen_binding.key, []).append((finding, chosen_rel))
+
+        uniform_reviewer_id = observed_contributors[0] if len(observed_contributors) == 1 else None
+
+        if not grouped_items:
+            unique_reasons = list(dict.fromkeys(unadjudicated_reasons.values()))
+            skip_reason = unique_reasons[0] if len(unique_reasons) == 1 else "no_independent_judge"
+            skip_relation: RunnerRelation | None = (
+                observed_reject_relations[0]
+                if observed_reject_relations and len(set(observed_reject_relations)) == 1
+                else None
+            )
+            single_candidate_ver_id = (
+                candidate_bindings[0].identity if len(candidate_bindings) == 1 else None
+            )
+            return (
+                grounded_findings,
+                [],
+                0,
+                logs,
+                SkepticExecutionSummary(
+                    mode=mode,
+                    invoked=False,
+                    completed=False,
+                    candidate_count=len(raw_candidates),
+                    confirmed_count=0,
+                    refuted_count=0,
+                    unchanged_confirmed_count=0,
+                    severity_reduced_count=0,
+                    unadjudicated_count=len(unadjudicated_ids),
+                    skip_reason=skip_reason,
+                    relation=skip_relation,
+                    reviewer_identity=uniform_reviewer_id,
+                    verifier_identity=single_candidate_ver_id,
+                    unadjudicated_finding_ids=unadjudicated_ids,
+                    unadjudicated_reasons=unadjudicated_reasons,
+                ),
+            )
+
+        current_findings = list(grounded_findings)
+        all_finding_ids = {item.id for item in current_findings}
+        all_accepted_verdicts: list[FindingVerificationVerdict] = []
+        verdict_rationales: dict[str, str] = {}
+        batch_summaries: list[SkepticBatchSummary] = []
+        total_duration_ms = 0
+        total_unchanged = 0
+        total_reduced = 0
+        total_refuted = 0
+        mode_only_paths = (
+            _mode_only_delta_paths(diff_text) if use_delta and "\nold mode " in diff_text else set()
+        )
+
+        for b_key, routed_pairs in grouped_items.items():
+            binding = grouped_bindings[b_key]
+            batch_candidates = [f for f, _rel in routed_pairs]
+            batch_rels = [rel for _f, rel in routed_pairs]
+            batch_relation: RunnerRelation | None = (
+                batch_rels[0] if len(set(batch_rels)) == 1 else "heterogeneous_model"
+            )
+
+            batch_diff, batch_files, missing_context_ids = _extract_skeptic_context_for_findings(
+                diff_text,
+                batch_candidates,
+                fallback_changed_files=changed_files,
+                sandbox=self.sandbox,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                prev_head_sha=prev_head_sha if use_delta else None,
+                allow_worktree_head=allow_worktree_head,
+            )
+            if use_delta:
+                # A current blob cannot replace a missing incremental hunk, especially
+                # when a fix deletes code introduced after the original base.
+                hunks = extract_delta_hunk_lines(batch_diff)
+                delta_paths = {_normalize_rel_path(path) for path in changed_files}
+                for candidate in batch_candidates:
+                    path = _normalize_rel_path(candidate.file_path)
+                    if path in delta_paths and (
+                        not path or (path not in mode_only_paths and not any(hunks.get(path, ())))
+                    ):
+                        missing_context_ids.add(candidate.id)
+                    for anchor in (candidate.changed_anchor, candidate.impact_anchor):
+                        if anchor is None or anchor.side != "prev":
+                            continue
+                        deleted, _ = hunks.get(anchor.file_path, (set(), set()))
+                        if not any(anchor.start_line <= n <= anchor.end_line for n in deleted):
+                            missing_context_ids.add(candidate.id)
+            if missing_context_ids:
+                for fid in sorted(missing_context_ids):
+                    unadjudicated_ids.append(fid)
+                    unadjudicated_reasons[fid] = "missing_context"
+                logs.append(
+                    "[Council Judge] Preserved "
+                    f"{len(missing_context_ids)} candidate(s) without refutation due to "
+                    f"unavailable file context ({', '.join(sorted(missing_context_ids))})."
+                )
+
+            batch_eligible = [f for f in batch_candidates if f.id not in missing_context_ids]
+            if not batch_eligible:
+                continue
+
+            submitted_ids = [f.id for f in batch_eligible]
+            submitted_id_set = set(submitted_ids)
+            judge_label = (
+                f"{binding.identity.runner_kind}/{binding.identity.requested_model or 'default'}"
+            )
+
+            # Skeptic prompts and their read-only patch files both use diff_text.
+            if use_delta:
+                batch_diff = f"# Incremental delta {prev_head_sha}..{head_sha}\n{batch_diff}"
+            batch_request = ReviewRequest(
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                diff_text=batch_diff,
+                changed_files=batch_files,
+                target_branch=spec.target_branch,
+                include_working_tree=allow_worktree_head,
+                untracked_files=list(untracked_files) if allow_worktree_head else [],
+                review_mode=ReviewMode.SKEPTIC_VERIFY,
+                stage=stage,
+                prev_head_sha=prev_head_sha if use_delta else None,
+                prior_findings=batch_eligible,
+                timeout_sec=effective_review_timeout,
+                model=binding.model,
+                effort=binding.effort,
+            )
+
+            batch_before = self.sandbox.snapshot_worktree_state(worktree_path)
+            batch_exc: Exception | None = None
+            batch_result: ReviewResult | None = None
+            try:
+                batch_result = self._invoke_review(
+                    binding.runner, batch_request, stop_event=stop_event, retry_transient=False
+                )
+            except Exception as exc:
+                batch_exc = exc
+
+            batch_after = self.sandbox.snapshot_worktree_state(worktree_path)
+            if batch_after != batch_before:
+                raise ReadOnlyReviewViolationError(
+                    f"Council Judge ({judge_label}) mutated read-only worktree during round "
+                    f"{round_num} (snapshot {batch_before[:12]} -> {batch_after[:12]})."
+                ) from batch_exc
+
+            if isinstance(batch_exc, ReadOnlyReviewViolationError):
+                raise batch_exc
+            immediate = resolve_subprocess_stop_event(stop_event)
+            if immediate is not None and immediate.is_set():
+                raise RuntimeError("Council Judge review cancelled") from batch_exc
+
+            if batch_exc is not None:
+                safe_err = redact_text(str(batch_exc)) or type(batch_exc).__name__
+                logs.append(
+                    f"[Council Judge ({judge_label})] Fail-safe fallback preserved "
+                    f"{len(batch_eligible)} candidate(s) after error: {safe_err}"
+                )
+                for fid in submitted_ids:
+                    unadjudicated_ids.append(fid)
+                    unadjudicated_reasons[fid] = "batch_error"
+                batch_summaries.append(
+                    SkepticBatchSummary(
+                        verifier_identity=binding.identity,
+                        relation=batch_relation,
+                        submitted_finding_ids=submitted_ids,
+                        completed=False,
+                        unadjudicated_count=len(submitted_ids),
+                        error=safe_err,
+                    )
+                )
+                continue
+
+            if batch_result is None:
+                safe_err = "Judge returned None ReviewResult"
+                logs.append(
+                    f"[Council Judge ({judge_label})] Fail-safe fallback preserved "
+                    f"{len(batch_eligible)} candidate(s): {safe_err}"
+                )
+                for fid in submitted_ids:
+                    unadjudicated_ids.append(fid)
+                    unadjudicated_reasons[fid] = "batch_error"
+                batch_summaries.append(
+                    SkepticBatchSummary(
+                        verifier_identity=binding.identity,
+                        relation=batch_relation,
+                        submitted_finding_ids=submitted_ids,
+                        completed=False,
+                        unadjudicated_count=len(submitted_ids),
+                        error=safe_err,
+                    )
+                )
+                continue
+
+            total_duration_ms += batch_result.duration_ms
+            if batch_result.completion_status != ReviewCompletionStatus.COMPLETE:
+                reason = redact_text(
+                    batch_result.incomplete_reason
+                    or batch_result.summary
+                    or f"status={batch_result.completion_status.value}"
+                )
+                logs.append(
+                    f"[Council Judge ({judge_label})] Fail-safe fallback preserved "
+                    f"{len(batch_eligible)} candidate(s) after non-complete status "
+                    f"({batch_result.completion_status.value}): {reason}"
+                )
+                for fid in submitted_ids:
+                    unadjudicated_ids.append(fid)
+                    unadjudicated_reasons[fid] = "batch_incomplete"
+                batch_summaries.append(
+                    SkepticBatchSummary(
+                        verifier_identity=binding.identity,
+                        relation=batch_relation,
+                        submitted_finding_ids=submitted_ids,
+                        completed=False,
+                        unadjudicated_count=len(submitted_ids),
+                        error=reason,
+                    )
+                )
+                continue
+
+            # Strict batch validation: reject malformed batches with duplicate finding_ids.
+            seen_verdict_ids: set[str] = set()
+            dup_verdict_ids: list[str] = []
+            for raw_v in batch_result.verdicts:
+                fid = raw_v.finding_id.strip()
+                if fid in seen_verdict_ids and fid not in dup_verdict_ids:
+                    dup_verdict_ids.append(fid)
+                seen_verdict_ids.add(fid)
+
+            if dup_verdict_ids:
+                dup_err = (
+                    "Malformed Judge batch rejected: duplicate verdict finding_id(s) "
+                    f"({', '.join(dup_verdict_ids)})."
+                )
+                logs.append(f"[Council Judge ({judge_label})] {dup_err}")
+                for fid in submitted_ids:
+                    unadjudicated_ids.append(fid)
+                    unadjudicated_reasons[fid] = "malformed_batch_duplicate_id"
+                batch_summaries.append(
+                    SkepticBatchSummary(
+                        verifier_identity=binding.identity,
+                        relation=batch_relation,
+                        submitted_finding_ids=submitted_ids,
+                        completed=False,
+                        unadjudicated_count=len(submitted_ids),
+                        error=dup_err,
+                    )
+                )
+                continue
+
+            # Batch isolation: accept ONLY unique verdicts for IDs submitted to THIS batch.
+            accepted_batch_verdicts: list[FindingVerificationVerdict] = []
+            ignored_wrong_batch_ids: list[str] = []
+            for raw_v in batch_result.verdicts:
+                fid = raw_v.finding_id.strip()
+                if fid not in submitted_id_set or fid in protected:
+                    ignored_wrong_batch_ids.append(fid)
+                    continue
+                accepted_batch_verdicts.append(raw_v)
+
+            if ignored_wrong_batch_ids:
+                logs.append(
+                    f"[Council Judge ({judge_label})] Ignored out-of-batch verdict(s) for "
+                    f"finding_id(s): {', '.join(ignored_wrong_batch_ids)}."
+                )
+
+            other_ids = all_finding_ids - submitted_id_set
+            current_findings = apply_skeptic_verdicts(
+                current_findings,
+                accepted_batch_verdicts,
+                protected_finding_ids=other_ids | protected,
+            )
+            all_accepted_verdicts.extend(accepted_batch_verdicts)
+
+            accepted_by_id = {v.finding_id.strip(): v for v in accepted_batch_verdicts}
+            b_unchanged = 0
+            b_reduced = 0
+            b_refuted = 0
+            b_unadjudicated = 0
+            rationale_notes: list[str] = []
+
+            for f_before in batch_eligible:
+                verdict = accepted_by_id.get(f_before.id)
+                if verdict is None:
+                    b_unadjudicated += 1
+                    unadjudicated_ids.append(f_before.id)
+                    unadjudicated_reasons[f_before.id] = "omitted_by_judge"
+                    continue
+                redacted_rat = redact_text(verdict.rationale.strip())
+                verdict_rationales[f_before.id] = redacted_rat
+                if not verdict.confirmed:
+                    b_refuted += 1
+                    outcome_tag = "refuted"
+                elif (
+                    verdict.adjusted_severity is not None
+                    and _SEVERITY_RANK[verdict.adjusted_severity]
+                    < _SEVERITY_RANK[f_before.severity]
+                ):
+                    b_reduced += 1
+                    outcome_tag = (
+                        f"reduced({f_before.severity.value}->{verdict.adjusted_severity.value})"
+                    )
+                else:
+                    b_unchanged += 1
+                    outcome_tag = "confirmed"
+                rationale_notes.append(
+                    f"{f_before.id}={outcome_tag}" + (f": {redacted_rat}" if redacted_rat else "")
+                )
+
+            total_unchanged += b_unchanged
+            total_reduced += b_reduced
+            total_refuted += b_refuted
+
+            batch_summaries.append(
+                SkepticBatchSummary(
+                    verifier_identity=binding.identity,
+                    relation=batch_relation,
+                    submitted_finding_ids=submitted_ids,
+                    completed=True,
+                    unchanged_confirmed_count=b_unchanged,
+                    severity_reduced_count=b_reduced,
+                    refuted_count=b_refuted,
+                    unadjudicated_count=b_unadjudicated,
+                )
+            )
+            batch_body = redact_text(
+                batch_result.output_log.strip() or batch_result.summary.strip()
+            )
+            detail_tail = "; ".join(rationale_notes)
+            log_line = (
+                f"[Council Judge ({judge_label})] "
+                f"{b_unchanged} unchanged confirmed, {b_reduced} severity reduced, "
+                f"{b_refuted} refuted, {b_unadjudicated} unadjudicated"
+            )
+            if detail_tail:
+                log_line = f"{log_line} | {detail_tail}"
+            elif batch_body:
+                log_line = f"{log_line} | {batch_body}"
+            logs.append(log_line)
+
+        if not batch_summaries:
+            unique_reasons = list(dict.fromkeys(unadjudicated_reasons.values()))
+            skip_reason = unique_reasons[0] if len(unique_reasons) == 1 else "missing_context"
+            return (
+                current_findings,
+                [],
+                total_duration_ms,
+                logs,
+                SkepticExecutionSummary(
+                    mode=mode,
+                    invoked=False,
+                    completed=False,
+                    candidate_count=len(raw_candidates),
+                    confirmed_count=0,
+                    refuted_count=0,
+                    unchanged_confirmed_count=0,
+                    severity_reduced_count=0,
+                    unadjudicated_count=len(unadjudicated_ids),
+                    skip_reason=skip_reason,
+                    reviewer_identity=uniform_reviewer_id,
+                    unadjudicated_finding_ids=unadjudicated_ids,
+                    unadjudicated_reasons=unadjudicated_reasons,
+                ),
+            )
+
+        single_batch = len(batch_summaries) == 1
+        summary_verifier_id = batch_summaries[0].verifier_identity if single_batch else None
+        unique_batch_rels = {b.relation for b in batch_summaries}
+        summary_relation = batch_summaries[0].relation if len(unique_batch_rels) == 1 else None
+        summary = SkepticExecutionSummary(
+            mode=mode,
+            invoked=True,
+            completed=all(b.completed for b in batch_summaries),
+            candidate_count=len(raw_candidates),
+            confirmed_count=total_unchanged + total_reduced,
+            refuted_count=total_refuted,
+            unchanged_confirmed_count=total_unchanged,
+            severity_reduced_count=total_reduced,
+            unadjudicated_count=len(unadjudicated_ids),
+            skip_reason=None,
+            relation=summary_relation,
+            reviewer_identity=uniform_reviewer_id,
+            verifier_identity=summary_verifier_id,
+            batches=batch_summaries,
+            unadjudicated_finding_ids=unadjudicated_ids,
+            unadjudicated_reasons=unadjudicated_reasons,
+            verdict_rationales=verdict_rationales,
+        )
+        return current_findings, all_accepted_verdicts, total_duration_ms, logs, summary
+
     def _run_skeptic_pass(
         self,
         findings: list[ReviewFinding],
@@ -2245,6 +3061,9 @@ class ReviewOrchestrator:
         active_policy: ReviewPolicyConfig,
         stop_event: threading.Event | None,
         council_result: CouncilExecutionResult | None = None,
+        council_member_targets: Sequence[BoundCouncilTarget] | None = None,
+        council_judge_mode: bool = False,
+        protected_finding_ids: Collection[str] = (),
     ) -> tuple[
         list[ReviewFinding],
         list[FindingVerificationVerdict],
@@ -2252,7 +3071,7 @@ class ReviewOrchestrator:
         list[str],
         SkepticExecutionSummary | None,
     ]:
-        """Run always-on deterministic grounding followed by eligible Skeptic verification."""
+        """Run always-on deterministic grounding followed by eligible Skeptic/Judge pass."""
         allow_worktree_head = bool(include_working_tree and (not use_delta))
         grounded_findings, grounding_logs = ground_candidate_blocking_findings(
             findings,
@@ -2265,6 +3084,52 @@ class ReviewOrchestrator:
             allow_worktree_head=allow_worktree_head,
         )
 
+        protected = set(protected_finding_ids)
+        mode = active_policy.skeptic_verifier_mode
+        raw_candidates = (
+            [
+                item
+                for item in grounded_findings
+                if item.disposition == FindingDisposition.ACTIVE and item.id not in protected
+            ]
+            if mode == "all"
+            else [
+                item
+                for item in grounded_findings
+                if item.disposition == FindingDisposition.ACTIVE
+                and item.severity.blocks_merge
+                and item.id not in protected
+            ]
+        )
+
+        if council_judge_mode or council_result is not None:
+            if not raw_candidates:
+                return grounded_findings, [], 0, grounding_logs, None
+            return self._run_council_judge_pass(
+                grounded_findings,
+                raw_candidates=raw_candidates,
+                grounding_logs=grounding_logs,
+                run_id=run_id,
+                spec=spec,
+                worktree_path=worktree_path,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                round_num=round_num,
+                stage=stage,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                prev_head_sha=prev_head_sha,
+                use_delta=use_delta,
+                allow_worktree_head=allow_worktree_head,
+                untracked_files=untracked_files,
+                effective_review_timeout=effective_review_timeout,
+                active_policy=active_policy,
+                stop_event=stop_event,
+                council_result=council_result,
+                council_member_targets=tuple(council_member_targets or ()),
+                protected_finding_ids=protected,
+            )
+
         verifier_runner = self.skeptic_verifier_runner or self.runner
         reviewer_id, verifier_id, skeptic_model, skeptic_effort, relation = (
             self._resolve_skeptic_identities(
@@ -2273,50 +3138,6 @@ class ReviewOrchestrator:
                 verifier_runner=verifier_runner,
             )
         )
-
-        mode = active_policy.skeptic_verifier_mode
-        raw_candidates = (
-            [item for item in grounded_findings if item.disposition == FindingDisposition.ACTIVE]
-            if mode == "all"
-            else [
-                item
-                for item in grounded_findings
-                if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
-            ]
-        )
-
-        # In auto mode after Council peer reassignment, require proven independence from ALL
-        # executed contributing seat reviewers before allowing automatic refutation.
-        if (
-            mode == "auto"
-            and raw_candidates
-            and council_result is not None
-            and council_result.reassigned_seats
-        ):
-            from forgecruise.engine._helpers import classify_runner_identity_relation
-
-            contributors = (
-                council_result.contributors_for_findings(raw_candidates)
-                or council_result.executed_reviewer_identities
-            )
-            blocking_rel: RunnerRelation | None = None
-            blocking_identity: EffectiveRunnerIdentity | None = None
-            for contrib_kind, contrib_model in contributors:
-                contrib_id = EffectiveRunnerIdentity(
-                    runner_kind=contrib_kind,
-                    requested_model=contrib_model,
-                    identity_certainty="known" if contrib_model is not None else "unknown",
-                    source="council_seat_executed",
-                )
-                contrib_rel = classify_runner_identity_relation(contrib_id, verifier_id)
-                if contrib_rel not in {"heterogeneous_runner", "heterogeneous_model"} and (
-                    blocking_rel is None or contrib_rel == "same_model"
-                ):
-                    blocking_rel = contrib_rel
-                    blocking_identity = contrib_id
-            if blocking_rel is not None and blocking_identity is not None:
-                relation = blocking_rel
-                reviewer_id = blocking_identity
 
         skeptic_candidates = self._select_skeptic_candidates(
             grounded_findings,
@@ -2501,20 +3322,39 @@ class ReviewOrchestrator:
         updated = apply_skeptic_verdicts(
             grounded_findings,
             verdicts,
-            protected_finding_ids=missing_context_ids,
+            protected_finding_ids=missing_context_ids | protected,
         )
         eligible_ids = {item.id for item in eligible_candidates}
         first_verdict_by_id: dict[str, FindingVerificationVerdict] = {}
         for verdict in verdicts:
             if verdict.finding_id in eligible_ids:
                 first_verdict_by_id.setdefault(verdict.finding_id, verdict)
-        confirmed_count = sum(1 for v in first_verdict_by_id.values() if v.confirmed)
+        unchanged_count = 0
+        reduced_count = 0
+        verdict_rationales: dict[str, str] = {}
+        for cand in eligible_candidates:
+            v = first_verdict_by_id.get(cand.id)
+            if v is None:
+                continue
+            verdict_rationales[cand.id] = redact_text(v.rationale.strip())
+            if v.confirmed:
+                if (
+                    v.adjusted_severity is not None
+                    and _SEVERITY_RANK[v.adjusted_severity] < _SEVERITY_RANK[cand.severity]
+                ):
+                    reduced_count += 1
+                else:
+                    unchanged_count += 1
+        confirmed_count = unchanged_count + reduced_count
         refuted_count = sum(
             1
             for item in updated
             if item.id in eligible_ids
             and item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
         )
+        omitted_ids = [
+            cand.id for cand in eligible_candidates if cand.id not in first_verdict_by_id
+        ]
         skeptic_body = skeptic_result.output_log.strip() or skeptic_result.summary.strip()
         if skeptic_body:
             context_logs.append(f"[Skeptic Verifier] {skeptic_body}")
@@ -2525,10 +3365,16 @@ class ReviewOrchestrator:
             candidate_count=len(eligible_candidates),
             confirmed_count=confirmed_count,
             refuted_count=refuted_count,
+            unchanged_confirmed_count=unchanged_count,
+            severity_reduced_count=reduced_count,
+            unadjudicated_count=len(omitted_ids),
             skip_reason=None,
             relation=relation,
             reviewer_identity=reviewer_id,
             verifier_identity=verifier_id,
+            unadjudicated_finding_ids=omitted_ids,
+            unadjudicated_reasons={fid: "omitted_by_judge" for fid in omitted_ids},
+            verdict_rationales=verdict_rationales,
         )
         return updated, verdicts, skeptic_result.duration_ms, context_logs, completed_summary
 
@@ -2551,6 +3397,8 @@ class ReviewOrchestrator:
         active_policy: ReviewPolicyConfig,
         effective_review_timeout: int | None,
         stop_event: threading.Event | None,
+        council_member_targets: Sequence[BoundCouncilTarget] | None = None,
+        council_judge_mode: bool = False,
     ) -> ReviewResult:
         """Execute Round >= 1 split review: anchored `LEDGER_AUDIT` + isolated `DELTA_ATTACK`."""
         wall_start = time.monotonic()
@@ -2803,7 +3651,7 @@ class ReviewOrchestrator:
             start_index=1,
         )
 
-        # Skeptic verification runs ONLY on newly discovered findings, NEVER on retained ledger!
+        # Skeptic/Judge verification runs ONLY on newly discovered findings, NEVER retained ledger!
         verified_new, skeptic_verdicts, skeptic_ms, skeptic_logs, skeptic_summary = (
             self._run_skeptic_pass(
                 id_assigned_new,
@@ -2814,8 +3662,8 @@ class ReviewOrchestrator:
                 head_sha=head_sha,
                 round_num=round_num,
                 stage=stage,
-                diff_text=diff_text,
-                changed_files=changed_files,
+                diff_text=delta_diff_text if council_judge_mode else diff_text,
+                changed_files=delta_changed_files if council_judge_mode else changed_files,
                 prev_head_sha=prev_head_sha,
                 use_delta=True,
                 include_working_tree=False,
@@ -2823,6 +3671,8 @@ class ReviewOrchestrator:
                 effective_review_timeout=effective_review_timeout,
                 active_policy=active_policy,
                 stop_event=stop_event,
+                council_member_targets=council_member_targets,
+                council_judge_mode=council_judge_mode,
             )
         )
         total_duration_ms += skeptic_ms
@@ -3113,11 +3963,14 @@ class ReviewOrchestrator:
         council_member_targets: Sequence[BoundCouncilTarget] | None = None,
         council_primary_target: BoundCouncilTarget | None = None,
         on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
+        prior_review_verified: bool = False,
     ) -> ReviewResult:
         """Execute a strictly 0-Lessons review round with read-only worktree verification."""
         from forgecruise.council import (
+            BoundCouncilTarget,
             CouncilExecutionResult,
             CouncilIncompleteError,
+            _extract_runner_executable,
             build_engine_seat_spec,
             compute_engine_council_verdict,
             execute_council_seats,
@@ -3178,16 +4031,46 @@ class ReviewOrchestrator:
                 stop_event=stop_event,
             )
 
-        use_blocking_council = (
+        blocking_council_active = (
             stage == "converge"
             and review_mode in (None, ReviewMode.FULL)
             and council_plan is not None
             and council_plan.is_blocking
         )
+        effective_council_targets: tuple[BoundCouncilTarget, ...] = ()
+        if blocking_council_active and council_plan is not None:
+            if council_member_targets is not None:
+                effective_council_targets = tuple(council_member_targets)
+            else:
+                resolver = council_runner_resolver or (lambda _idx, _member: self.runner)
+                built_targets: list[BoundCouncilTarget] = []
+                for idx, member in enumerate(council_plan.members):
+                    resolved_runner = resolver(idx, member)
+                    built_targets.append(
+                        BoundCouncilTarget(
+                            source=member.source,
+                            member_index=idx,
+                            member=member,
+                            runner=resolved_runner,
+                            executable=_extract_runner_executable(resolved_runner),
+                        )
+                    )
+                effective_council_targets = tuple(built_targets)
 
         ledger = build_issue_ledger(prior_findings or [])
-        use_delta = (
-            not use_blocking_council
+        use_council_frozen_delta = (
+            blocking_council_active
+            and review_mode is None
+            and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+            and round_num >= 1
+            and prev_head_sha is not None
+            and prior_findings is not None
+            and prior_review_verified
+        )
+        use_blocking_council = blocking_council_active and not use_council_frozen_delta
+        use_delta = use_council_frozen_delta or (
+            not blocking_council_active
+            and review_mode != ReviewMode.FULL
             and round_num >= 1
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and prev_head_sha is not None
@@ -3215,6 +4098,10 @@ class ReviewOrchestrator:
                 active_policy=active_policy,
                 effective_review_timeout=effective_review_timeout,
                 stop_event=stop_event,
+                council_member_targets=(
+                    effective_council_targets if use_council_frozen_delta else None
+                ),
+                council_judge_mode=use_council_frozen_delta,
             )
 
         effective_mode = ReviewMode.FULL
@@ -3253,11 +4140,6 @@ class ReviewOrchestrator:
             if use_blocking_council:
                 assert council_plan is not None and council_plan.trigger is not None
                 trigger_reason = council_plan.trigger
-                seat_runner_fn = (
-                    None
-                    if council_member_targets is not None
-                    else (council_runner_resolver or (lambda _idx, _member: self.runner))
-                )
 
                 def _check_worktree_integrity() -> str | None:
                     current = self.sandbox.snapshot_worktree_state(worktree_path)
@@ -3289,8 +4171,7 @@ class ReviewOrchestrator:
                         member_model=member.model,
                         member_effort=member.effort,
                     ),
-                    runner_for_member_fn=seat_runner_fn,
-                    member_targets=council_member_targets,
+                    member_targets=effective_council_targets,
                     primary_target=council_primary_target,
                     invoke_fn=self._invoke_review_once,
                     stop_event=stop_event,
@@ -3397,6 +4278,10 @@ class ReviewOrchestrator:
                 active_policy=active_policy,
                 stop_event=stop_event,
                 council_result=council_result,
+                council_member_targets=(
+                    effective_council_targets if use_blocking_council else None
+                ),
+                council_judge_mode=use_blocking_council,
             )
             total_duration_ms += skeptic_ms
             log_parts.extend(skeptic_logs)
@@ -3436,6 +4321,7 @@ class ReviewOrchestrator:
                 CouncilExecutionResult(
                     plan=council_result.plan,
                     seat_results=council_result.seat_results,
+                    contributing_seats=council_result.contributing_seats,
                     findings=list(final_out.findings),
                     merged_result=final_out,
                     verdict=final_verdict,

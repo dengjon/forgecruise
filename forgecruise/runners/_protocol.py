@@ -419,7 +419,7 @@ class _SkepticVerdictSchemaItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     finding_id: str
-    confirmed: bool
+    confirmed: bool = Field(strict=True)
     adjusted_severity: FindingSeverity | None = None
     rationale: str
 
@@ -430,6 +430,13 @@ class _SkepticVerdictSchema(BaseModel):
     summary: str
     verdicts: list[_SkepticVerdictSchemaItem]
     incomplete_reason: str | None = None
+
+
+class _SkepticResponse(_SkepticVerdictSchema):
+    """Accept legacy completion flags without requiring them in the runner output schema."""
+
+    coverage_complete: bool = Field(default=True, strict=True)
+    incomplete: bool = Field(default=False, strict=True)
 
 
 class _LedgerAuditResolutionSchemaItem(BaseModel):
@@ -897,6 +904,12 @@ def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> s
             lines.append(f"  Claimed evidence_trace: {finding.evidence_trace}")
         if finding.spec_clause:
             lines.append(f"  Claimed spec_clause: {finding.spec_clause}")
+        for label, anchor in (
+            ("changed_anchor", finding.changed_anchor),
+            ("impact_anchor", finding.impact_anchor),
+        ):
+            if anchor is not None:
+                lines.append(f"  Claimed {label}: {anchor.model_dump_json()}")
     return "\n".join(lines)
 
 
@@ -1116,13 +1129,34 @@ def build_review_prompt(
 
     if is_skeptic:
         rubric_lines = [
-            "## Adversarial False-Positive Verification Mandate",
+            "## Adversarial False-Positive Verification Mandate (Council Judge)",
             "- Verify every candidate finding's factual premises directly against the actual "
             "code lines in the read-only worktree, checking callers, upstream guards, type "
             "invariants, and explicit Spec Contract clauses.",
+            "- Require a concrete, reachable trigger and real consequence (wrong functional "
+            "output, runtime crash, data corruption/loss, unauthorized disclosure, or "
+            "approval/boundary bypass) for any finding to remain merge-blocking (`blocker` or "
+            "`major`).",
             "- Challenge speculative, unreachable, already-guarded, or out-of-spec claims: "
-            "set `confirmed: false` with concrete file:line or Spec rationale whenever a "
+            "set `confirmed: false` with concrete `file:line` or Spec rationale whenever a "
             "candidate finding is a false positive or mischaracterizes the code.",
+            "- Rebuttable Non-Blocking Presumptions — downgrade to `minor` advisory "
+            '(`confirmed: true`, `adjusted_severity: "minor"`) unless a concrete, reachable '
+            "trigger and real consequence are proven:",
+            "  1. Local-host TOCTOU filesystem race conditions assuming concurrent local write "
+            "access (note: a tracked escaping symlink needs no hostile local writer and remains "
+            "blocking).",
+            "  2. Speculative Markdown/prompt injection via malformed filenames without a proven "
+            "disclosure or execution consequence.",
+            "  3. Hypothetical forced history rollbacks (`git reset --hard`) of protected target "
+            "branches without a concrete breach of an active contract.",
+            '  4. Recursive defensive layering, stylistic preferences, or pure "add a test" '
+            "suggestions without a concrete behavioral regression.",
+            "- Preserve explicit Spec Contract requirements: never refute or downgrade a finding "
+            "that proves a violation of an explicit Spec requirement.",
+            "- Missing reviewer context is NEVER grounds for refutation: if you cannot verify a "
+            "referenced file or caller from the read-only worktree, preserve the finding "
+            "(`confirmed: true`) or report `incomplete_reason` rather than refuting it.",
             "- Confirm genuine defects (`confirmed: true`) only when the claimed failure path "
             "is demonstrably real; optionally set `adjusted_severity` to a strictly lower "
             "severity (`major|minor|nit`) if the real defect is non-blocking or overstated.",
@@ -1525,45 +1559,25 @@ def verdicts_from_structured(
     data: dict[str, Any],
 ) -> tuple[str, list[FindingVerificationVerdict]]:
     """Convert structured skeptic verification JSON mapping into validated verdict models."""
-    summary = str(data.get("summary") or "Skeptic verification completed")
-    raw_verdicts = data.get("verdicts")
-    if not isinstance(raw_verdicts, list):
-        raise RunnerExecutionError("Expected 'verdicts' array in skeptic verification JSON")
+    try:
+        batch = _SkepticResponse.model_validate(data)
+    except ValidationError as exc:
+        raise RunnerExecutionError("Malformed skeptic verification JSON") from exc
 
     verdicts: list[FindingVerificationVerdict] = []
-    for item in raw_verdicts:
-        if not isinstance(item, dict):
-            raise RunnerExecutionError("Expected objects in 'verdicts' array")
-        raw_fid = item.get("finding_id")
-        finding_id = str(raw_fid).strip() if raw_fid is not None else ""
+    for item in batch.verdicts:
+        finding_id = item.finding_id.strip()
         if not finding_id:
-            continue
-
-        raw_confirmed = item.get("confirmed")
-        if isinstance(raw_confirmed, bool):
-            confirmed = raw_confirmed
-        elif isinstance(raw_confirmed, str):
-            confirmed = raw_confirmed.strip().lower() != "false"
-        else:
-            confirmed = True
-
-        raw_adj = item.get("adjusted_severity")
-        adjusted_severity: FindingSeverity | None = None
-        if raw_adj is not None:
-            adj_str = str(raw_adj).strip().lower()
-            if adj_str in FindingSeverity._value2member_map_:
-                adjusted_severity = FindingSeverity(adj_str)
-
-        rationale = str(item.get("rationale") or "").strip()
+            raise RunnerExecutionError("Blank finding_id in skeptic verification JSON")
         verdicts.append(
             FindingVerificationVerdict(
                 finding_id=finding_id,
-                confirmed=confirmed,
-                adjusted_severity=adjusted_severity,
-                rationale=rationale,
+                confirmed=item.confirmed,
+                adjusted_severity=item.adjusted_severity,
+                rationale=item.rationale.strip(),
             )
         )
-    return summary, verdicts
+    return batch.summary, verdicts
 
 
 def ledger_resolutions_from_structured(

@@ -1372,16 +1372,31 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Under active Blocking Council, even FROZEN_DELTA runs Council on Round 0 AND Round 1!
-    assert len(seat_calls) == 4
+    # FEAT-060: Under active Blocking Council + FROZEN_DELTA, Round 0 runs full baseline
+    # Council (2 seats) and Round 1 runs authorized split LEDGER_AUDIT + DELTA_ATTACK!
+    assert len(seat_calls) == 2
     assert all(req.review_mode == ReviewMode.FULL for _name, req in seat_calls)
-    assert len(primary_calls) == 0
+    assert [req.review_mode for req in primary_calls] == [
+        ReviewMode.LEDGER_AUDIT,
+        ReviewMode.DELTA_ATTACK,
+    ]
     council_evs = [
         ev for ev in _run_events(st_unified, run.id) if ev.event_type == "review.council_completed"
     ]
-    assert [ev.payload["round"] for ev in council_evs] == [0, 1]
+    assert [ev.payload["round"] for ev in council_evs] == [0]
+    delta_evs = [
+        ev
+        for ev in _run_events(st_unified, run.id)
+        if ev.event_type == "review.frozen_delta_completed"
+    ]
+    assert [ev.payload["round"] for ev in delta_evs] == [1]
     assert len(posted_comments) == 2
-    assert all("ForgeCruise Council Review (Blocking" in body for body in posted_comments)
+    assert "ForgeCruise Council Review (Blocking" in posted_comments[0]
+    assert "`full_council`" in posted_comments[0]
+    assert "ForgeCruise Frozen-Delta Review (Round 1)" in posted_comments[1]
+    assert "`frozen_delta`" in posted_comments[1]
+    assert "ForgeCruise Council Review" not in posted_comments[1]
+    assert "| Seat |" not in posted_comments[1]
 
     # Companion check: non-protected / council.mode="off" still runs LEDGER_AUDIT + DELTA_ATTACK!
     primary_calls.clear()
@@ -3297,7 +3312,7 @@ def test_unified_promotion_multi_round_council_autofix_both_targets(tmp_path: Pa
             max_autofix_rounds=2,
             promotion_autofix=True,
             review_policy=ReviewPolicyConfig(
-                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                scope_policy=ReviewScopePolicy.FULL,
                 skeptic_verifier_mode="off",
                 promotion_final_audit=True,
                 council=CouncilPolicyConfig(mode="blocking", seats=2),
@@ -3432,7 +3447,7 @@ def test_unified_protected_branch_three_round_delta_lifecycle(tmp_path: Path) ->
         protected_branches=["main"],
         max_autofix_rounds=2,
         review_policy=ReviewPolicyConfig(
-            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
             council=CouncilPolicyConfig(
                 mode="blocking",
@@ -3532,7 +3547,7 @@ def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
         default_verify_cmd="true",
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
-            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
             final_audit_on_truncation=True,
             council=CouncilPolicyConfig(mode="blocking", seats=2),
@@ -3745,7 +3760,7 @@ def test_unified_council_convergence_guards_and_ping_pong_oscillation(tmp_path: 
             protected_branches=["main"],
             max_autofix_rounds=max_autofix_rounds,
             review_policy=ReviewPolicyConfig(
-                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                scope_policy=ReviewScopePolicy.FULL,
                 skeptic_verifier_mode="off",
                 enforce_monotonic_convergence=True,
                 max_stagnant_rounds=max_stagnant_rounds,
@@ -3844,6 +3859,7 @@ def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
         default_verify_cmd="true",
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
             council=CouncilPolicyConfig(mode="blocking", seats=2),
         ),
@@ -3960,6 +3976,7 @@ def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
         default_verify_cmd="true",
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FULL,
             require_evidence_trace=True,
             skeptic_verifier_mode="blocking_only",
             council=CouncilPolicyConfig(mode="blocking", seats=2),
@@ -4037,6 +4054,7 @@ def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
         default_verify_cmd="true",
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
             council=CouncilPolicyConfig(
                 mode="blocking",
@@ -4088,7 +4106,7 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         default_verify_cmd="true",
         protected_branches=["main"],
         review_policy=ReviewPolicyConfig(
-            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            scope_policy=ReviewScopePolicy.FULL,
             skeptic_verifier_mode="off",
             promotion_final_audit=True,
             final_audit_on_truncation=True,

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +14,13 @@ from forgecruise.council import (
     CouncilExecutionPlan,
     CouncilExecutionResult,
     CouncilIncompleteError,
+    CouncilVerdict,
     build_engine_seat_spec,
     compute_council_provenance,
     compute_engine_council_verdict,
     execute_council_seats,
     format_engine_council_comment,
+    format_judge_summary_markdown,
 )
 from forgecruise.engine._helpers import _excerpt
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
@@ -36,6 +38,7 @@ from forgecruise.models import (
     RunPhase,
     RunRecord,
     RunReviewAuditState,
+    SkepticExecutionSummary,
     SpecContract,
     StepKind,
     StepStatus,
@@ -65,6 +68,7 @@ def _emit_council_completed_event(
     stage: str,
     head_sha: str,
     result: CouncilExecutionResult,
+    base_sha: str | None = None,
 ) -> None:
     """Emit redacted `review.council_completed` runtime event for Blocking or Advisory Council."""
     trigger_val = result.plan.trigger.value if result.plan.trigger is not None else None
@@ -96,56 +100,275 @@ def _emit_council_completed_event(
         f"verdict={result.verdict.value} ({succeeded_n}/{result.plan.seats} seat(s) ok"
         f"{reassigned_note}, {blocking_n} blocking, {non_blocking_n} non-blocking)."
     )
+    payload: dict[str, Any] = {
+        "round": round_num,
+        "stage": stage,
+        "mode": result.plan.effective_mode,
+        "review_mode": "full_council",
+        "trigger": trigger_val,
+        "verdict": result.verdict.value,
+        "head_sha": head_sha,
+        "expected_seats": result.plan.seats,
+        "succeeded_seats": succeeded_n,
+        "failed_seats": failed_n,
+        "reassigned_seats": reassigned_n,
+        "degraded_homogeneity": degraded_homogeneity,
+        "unavailable_seat_policy": result.plan.unavailable_seat_policy,
+        "blocking_findings": blocking_n,
+        "non_blocking_findings": non_blocking_n,
+        "plan_digest": result.plan.plan_digest(),
+        "error_summary": redact_text(result.error_summary) if result.error_summary else "",
+        "seats": [
+            {
+                "seat_index": seat.seat_index,
+                "seat_id": seat.charter.seat_id,
+                "runner": seat.runner_name,
+                "model": seat.requested_model,
+                "effort": seat.requested_effort.value if seat.requested_effort else None,
+                "executed_runner": seat.executed_runner_name,
+                "executed_model": seat.executed_model,
+                "executed_effort": (seat.executed_effort.value if seat.executed_effort else None),
+                "reassigned_from": seat.reassigned_from,
+                "reassign_reason_code": seat.reassign_reason_code,
+                "reassign_reason": (
+                    redact_text(seat.reassign_reason) if seat.reassign_reason else None
+                ),
+                "status": seat.status,
+                "duration_ms": seat.duration_ms,
+                "findings": (
+                    len(seat.review_result.findings) if seat.review_result is not None else 0
+                ),
+                "error": redact_text(seat.error) if seat.error else None,
+            }
+            for seat in result.seat_results
+        ],
+    }
+    if base_sha:
+        payload["base_sha"] = base_sha
     runtime.store.append_event(
         "review.council_completed",
         message,
         spec_id=spec.id,
         run_id=run_id,
+        payload=payload,
+    )
+
+
+def _emit_frozen_delta_completed_event(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run_id: str,
+    round_num: int,
+    stage: str,
+    base_sha: str,
+    prev_head_sha: str,
+    head_sha: str,
+    plan: CouncilExecutionPlan,
+    result: ReviewResult,
+) -> None:
+    """Emit redacted `review.frozen_delta_completed` for authorized Round 1+ split delta."""
+    blocking_n = sum(
+        1
+        for item in result.findings
+        if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
+    )
+    non_blocking_n = sum(
+        1
+        for item in result.findings
+        if item.disposition == FindingDisposition.ACTIVE and not item.severity.blocks_merge
+    )
+    complete = result.completion_status == ReviewCompletionStatus.COMPLETE
+    runtime.store.append_event(
+        "review.frozen_delta_completed",
+        redact_text(
+            f"Frozen-delta review finished round {round_num} for {spec.id} "
+            f"({prev_head_sha[:8]}..{head_sha[:8]}): "
+            f"complete={complete}, {blocking_n} blocking, {non_blocking_n} non-blocking."
+        ),
+        spec_id=spec.id,
+        run_id=run_id,
         payload={
             "round": round_num,
             "stage": stage,
-            "mode": result.plan.effective_mode,
-            "trigger": trigger_val,
-            "verdict": result.verdict.value,
+            "review_mode": "frozen_delta",
+            "base_sha": base_sha,
+            "prev_head_sha": prev_head_sha,
             "head_sha": head_sha,
-            "expected_seats": result.plan.seats,
-            "succeeded_seats": succeeded_n,
-            "failed_seats": failed_n,
-            "reassigned_seats": reassigned_n,
-            "degraded_homogeneity": degraded_homogeneity,
-            "unavailable_seat_policy": result.plan.unavailable_seat_policy,
+            "plan_digest": plan.plan_digest(),
+            "complete": complete,
             "blocking_findings": blocking_n,
             "non_blocking_findings": non_blocking_n,
-            "plan_digest": result.plan.plan_digest(),
-            "error_summary": redact_text(result.error_summary) if result.error_summary else "",
-            "seats": [
-                {
-                    "seat_index": seat.seat_index,
-                    "seat_id": seat.charter.seat_id,
-                    "runner": seat.runner_name,
-                    "model": seat.requested_model,
-                    "effort": seat.requested_effort.value if seat.requested_effort else None,
-                    "executed_runner": seat.executed_runner_name,
-                    "executed_model": seat.executed_model,
-                    "executed_effort": (
-                        seat.executed_effort.value if seat.executed_effort else None
-                    ),
-                    "reassigned_from": seat.reassigned_from,
-                    "reassign_reason_code": seat.reassign_reason_code,
-                    "reassign_reason": (
-                        redact_text(seat.reassign_reason) if seat.reassign_reason else None
-                    ),
-                    "status": seat.status,
-                    "duration_ms": seat.duration_ms,
-                    "findings": (
-                        len(seat.review_result.findings) if seat.review_result is not None else 0
-                    ),
-                    "error": redact_text(seat.error) if seat.error else None,
-                }
-                for seat in result.seat_results
-            ],
         },
     )
+
+
+def _verify_prior_council_review_history(
+    runtime: EngineRuntime,
+    *,
+    run_id: str,
+    stage: str,
+    round_num: int,
+    base_sha: str,
+    prev_head_sha: str | None,
+    prior_findings: list[ReviewFinding] | None,
+    council_plan: CouncilExecutionPlan | None,
+) -> bool:
+    """Verify `prev_head_sha` and `prior_findings` against a completed prior Council chain."""
+    if (
+        stage != "converge"
+        or council_plan is None
+        or not council_plan.is_blocking
+        or round_num < 1
+        or not base_sha.strip()
+        or not prev_head_sha
+        or prior_findings is None
+    ):
+        return False
+
+    expected_digest = council_plan.plan_digest()
+    events = runtime.store.list_events_by_types(
+        ["review.council_completed", "review.frozen_delta_completed"],
+        run_ids=[run_id],
+    )
+    if not events:
+        return False
+
+    # A retry replaces its round and invalidates descendants, but can still
+    # validate against the preceding round, even after a failed attempt.
+    completed: dict[int, tuple[str, int]] = {}
+    for ev in events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if payload.get("stage") != stage:
+            continue
+        ev_round = payload.get("round")
+        if type(ev_round) is not int or not 0 <= ev_round < round_num:
+            continue
+        for stale_round in [r for r in completed if r >= ev_round]:
+            del completed[stale_round]
+        if payload.get("plan_digest") != expected_digest or payload.get("base_sha") != base_sha:
+            continue
+        ev_head = payload.get("head_sha")
+        if not isinstance(ev_head, str) or not ev_head.strip():
+            continue
+        count = payload.get("blocking_findings")
+        if type(count) is not int or count < 0:
+            continue
+
+        if ev.event_type == "review.council_completed":
+            expected_verdict = (
+                CouncilVerdict.DO_NOT_MERGE_RECOMMENDED if count else CouncilVerdict.READY_TO_MERGE
+            )
+            if (
+                payload.get("mode") != "blocking"
+                or payload.get("verdict") != expected_verdict.value
+                or payload.get("complete", True) is not True
+            ):
+                continue
+        elif ev.event_type == "review.frozen_delta_completed":
+            parent = completed.get(ev_round - 1)
+            if (
+                payload.get("complete") is not True
+                or parent is None
+                or payload.get("prev_head_sha") != parent[0]
+            ):
+                continue
+        else:
+            continue
+        completed[ev_round] = (ev_head, count)
+
+    prior_round = round_num - 1
+    prior = completed.get(prior_round)
+    if prior is None or prior[0] != prev_head_sha:
+        return False
+    prior_event_blocking = prior[1]
+    stage_prefix = f"{run_id}-{stage}-r{prior_round}-"
+    stage_re = re.compile(rf"^{re.escape(run_id)}-(.+)-r\d+-")
+    persisted_prior: list[ReviewFinding] = []
+    for item in runtime.store.list_findings(run_id, round_num=prior_round):
+        match = stage_re.match(item.id)
+        if match is not None and match.group(1) != stage:
+            continue
+        if match is None or item.id.startswith(stage_prefix):
+            persisted_prior.append(item)
+
+    persisted_ledger = build_issue_ledger(persisted_prior)
+    passed_ledger = build_issue_ledger(prior_findings)
+    if prior_event_blocking != len(persisted_ledger) or len(passed_ledger) != len(persisted_ledger):
+        return False
+
+    # IDs are positional. Compare the stored defect and evidence, excluding transient
+    # anchors, project metadata and derived cross-round presentation fields.
+    def ledger_records(items: list[ReviewFinding]) -> dict[str, dict[str, Any]]:
+        return {
+            item.id: item.model_dump(
+                exclude={
+                    "changed_anchor",
+                    "impact_anchor",
+                    "project_id",
+                    "delta",
+                    "previous_severity",
+                }
+            )
+            for item in items
+        }
+
+    return ledger_records(passed_ledger) == ledger_records(persisted_ledger)
+
+
+def _format_frozen_delta_review_comment(
+    *,
+    round_num: int,
+    base_sha: str,
+    prev_head_sha: str,
+    head_sha: str,
+    summary: str,
+    findings: Sequence[ReviewFinding],
+    is_complete: bool,
+    skeptic_summary: Any | None = None,
+) -> str:
+    """Render an honest Round 1+ Frozen-Delta PR comment without synthetic Council seats/quorum."""
+    active_blocking = [
+        item
+        for item in findings
+        if item.disposition == FindingDisposition.ACTIVE and item.severity.blocks_merge
+    ]
+    non_blocking = [
+        item
+        for item in findings
+        if item.disposition == FindingDisposition.ACTIVE and not item.severity.blocks_merge
+    ]
+    refuted_n = sum(
+        1 for item in findings if item.disposition == FindingDisposition.REFUTED_BY_VERIFIER
+    )
+    status_label = "INCOMPLETE" if not is_complete else ("BLOCKED" if active_blocking else "PASSED")
+    lines: list[str] = [
+        f"## ForgeCruise Frozen-Delta Review (Round {round_num})",
+        "",
+        "- **Review Mode:** `frozen_delta`",
+        f"- **Status:** `{status_label}`",
+        f"- **Refs:** `{prev_head_sha[:12]}..{head_sha[:12]}` (base `{base_sha[:12]}`)",
+        f"- **Reviewed Commit:** `{head_sha}`",
+        (
+            f"- **Findings:** {len(active_blocking)} active blocking, "
+            f"{len(non_blocking)} non-blocking" + (f", {refuted_n} refuted" if refuted_n else "")
+        ),
+        f"- **Summary:** {redact_text(summary)}",
+    ]
+    if active_blocking:
+        lines.extend(["", "### Active Blocking Findings"])
+        for item in active_blocking[:10]:
+            loc = (
+                f"`{item.file_path}:{item.line}`"
+                if item.file_path and item.line is not None
+                else (f"`{item.file_path}`" if item.file_path else "(general)")
+            )
+            lines.append(
+                f"- **[{item.severity.value.upper()}]** `{item.category}` {loc} — **{item.title}**"
+            )
+    lines.extend(format_judge_summary_markdown(skeptic_summary))
+    lines.append("")
+    return redact_text("\n".join(lines))
 
 
 def _resolve_coverage_event_mode(
@@ -224,6 +447,167 @@ class CoverageWarningTracker:
         self.pending.clear()
 
 
+def _skeptic_event_summaries(summary: SkepticExecutionSummary) -> Iterator[SkepticExecutionSummary]:
+    """Harness counts all submitted candidates, but only verdicts from completed calls."""
+    if not summary.batches and len(set(summary.unadjudicated_reasons.values())) <= 1:
+        yield summary
+        return
+
+    submitted: set[str] = set()
+    for batch in summary.batches:
+        ids = batch.submitted_finding_ids
+        submitted.update(ids)
+        reasons = {
+            fid: summary.unadjudicated_reasons[fid]
+            for fid in ids
+            if fid in summary.unadjudicated_reasons
+        }
+        yield SkepticExecutionSummary(
+            mode=summary.mode,
+            invoked=True,
+            completed=batch.completed,
+            candidate_count=len(ids),
+            confirmed_count=batch.unchanged_confirmed_count + batch.severity_reduced_count,
+            unchanged_confirmed_count=batch.unchanged_confirmed_count,
+            severity_reduced_count=batch.severity_reduced_count,
+            refuted_count=batch.refuted_count,
+            unadjudicated_count=batch.unadjudicated_count,
+            relation=batch.relation,
+            reviewer_identity=summary.reviewer_identity,
+            verifier_identity=batch.verifier_identity,
+            batches=[batch],
+            unadjudicated_finding_ids=list(reasons),
+            unadjudicated_reasons=reasons,
+            verdict_rationales={
+                fid: summary.verdict_rationales[fid]
+                for fid in ids
+                if fid in summary.verdict_rationales
+            },
+        )
+
+    skipped: dict[str, list[str]] = {}
+    for fid, reason in summary.unadjudicated_reasons.items():
+        if fid not in submitted:
+            skipped.setdefault(reason, []).append(fid)
+    for reason, skipped_ids in skipped.items():
+        yield SkepticExecutionSummary(
+            mode=summary.mode,
+            skip_reason=reason,
+            candidate_count=len(skipped_ids),
+            unadjudicated_count=len(skipped_ids),
+            unadjudicated_finding_ids=skipped_ids,
+            unadjudicated_reasons=dict.fromkeys(skipped_ids, reason),
+            reviewer_identity=summary.reviewer_identity,
+            verifier_identity=None if submitted else summary.verifier_identity,
+            relation=None if submitted else summary.relation,
+        )
+
+
+def _emit_skeptic_event(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run_id: str,
+    round_num: int,
+    skeptic_summary: SkepticExecutionSummary,
+    verdicts_total: int,
+) -> None:
+    if skeptic_summary.invoked:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_verified",
+            redact_text(
+                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                f"{skeptic_summary.unchanged_confirmed_count} unchanged confirmed, "
+                f"{skeptic_summary.severity_reduced_count} severity reduced, "
+                f"{skeptic_summary.refuted_count} refuted, "
+                f"{skeptic_summary.unadjudicated_count} unadjudicated "
+                f"(candidates={skeptic_summary.candidate_count}, "
+                f"completed={skeptic_summary.completed})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "invoked": True,
+                "completed": skeptic_summary.completed,
+                "candidates": skeptic_summary.candidate_count,
+                "confirmed": skeptic_summary.confirmed_count,
+                "unchanged_confirmed": skeptic_summary.unchanged_confirmed_count,
+                "severity_reduced": skeptic_summary.severity_reduced_count,
+                "refuted": skeptic_summary.refuted_count,
+                "unadjudicated": skeptic_summary.unadjudicated_count,
+                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
+                "unadjudicated_reasons": {
+                    fid: redact_text(reason)
+                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
+                },
+                "verdict_rationales": {
+                    fid: redact_text(rat) for fid, rat in skeptic_summary.verdict_rationales.items()
+                },
+                "batches": [
+                    {
+                        "verifier_runner": batch.verifier_identity.runner_kind,
+                        "verifier_model": batch.verifier_identity.requested_model,
+                        "verifier_certainty": batch.verifier_identity.identity_certainty,
+                        "relation": batch.relation,
+                        "submitted_finding_ids": list(batch.submitted_finding_ids),
+                        "completed": batch.completed,
+                        "unchanged_confirmed": batch.unchanged_confirmed_count,
+                        "severity_reduced": batch.severity_reduced_count,
+                        "refuted": batch.refuted_count,
+                        "unadjudicated": batch.unadjudicated_count,
+                        "error": redact_text(batch.error) if batch.error else None,
+                    }
+                    for batch in skeptic_summary.batches
+                ],
+                "verdicts_total": verdicts_total,
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif skeptic_summary.candidate_count > 0 and skeptic_summary.skip_reason is not None:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_skipped",
+            redact_text(
+                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
+                f"(reason={skeptic_summary.skip_reason}, "
+                f"candidates={skeptic_summary.candidate_count}, "
+                f"unadjudicated={skeptic_summary.unadjudicated_count})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "skip_reason": skeptic_summary.skip_reason,
+                "candidates": skeptic_summary.candidate_count,
+                "unadjudicated": skeptic_summary.unadjudicated_count,
+                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
+                "unadjudicated_reasons": {
+                    fid: redact_text(reason)
+                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
+                },
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+
+
 def run_convergent_review(
     runtime: EngineRuntime,
     *,
@@ -281,9 +665,33 @@ def run_convergent_review(
             stage=stage,
             head_sha=head_sha,
             result=council_res,
+            base_sha=base_sha,
         )
         if on_council_completed is not None:
             on_council_completed(council_res)
+
+    effective_policy = policy or runtime.config.review_policy
+    prior_review_verified = _verify_prior_council_review_history(
+        runtime,
+        run_id=run_id,
+        stage=stage,
+        round_num=round_num,
+        base_sha=base_sha,
+        prev_head_sha=prev_head_sha,
+        prior_findings=prior_findings,
+        council_plan=eff_plan,
+    )
+    used_council_frozen_delta = bool(
+        stage == "converge"
+        and review_mode is None
+        and eff_plan is not None
+        and eff_plan.is_blocking
+        and effective_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+        and round_num >= 1
+        and prev_head_sha is not None
+        and prior_findings is not None
+        and prior_review_verified
+    )
 
     get_head = getattr(runtime.sandbox, "get_head_sha", None)
     inspect_wt = getattr(runtime.sandbox, "inspect_working_tree_changes", None)
@@ -335,71 +743,40 @@ def run_convergent_review(
         council_member_targets=council_member_targets,
         council_primary_target=council_primary_target,
         on_council_completed=_handle_council_completed,
+        prior_review_verified=prior_review_verified,
     )
-    skeptic_summary = result.skeptic_summary
-    if skeptic_summary is not None and skeptic_summary.invoked:
-        rev_id = skeptic_summary.reviewer_identity
-        ver_id = skeptic_summary.verifier_identity
-        runtime.store.append_event(
-            "review.skeptic_verified",
-            (
-                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
-                f"{skeptic_summary.confirmed_count} confirmed, "
-                f"{skeptic_summary.refuted_count} refuted "
-                f"(candidates={skeptic_summary.candidate_count}, "
-                f"completed={skeptic_summary.completed})."
-            ),
-            spec_id=spec.id,
-            run_id=run_id,
-            payload={
-                "round": round_num,
-                "mode": skeptic_summary.mode,
-                "invoked": True,
-                "completed": skeptic_summary.completed,
-                "candidates": skeptic_summary.candidate_count,
-                "confirmed": skeptic_summary.confirmed_count,
-                "refuted": skeptic_summary.refuted_count,
-                "verdicts_total": len(result.verdicts),
-                "relation": skeptic_summary.relation,
-                "reviewer_runner": rev_id.runner_kind if rev_id else None,
-                "reviewer_model": rev_id.requested_model if rev_id else None,
-                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
-                "verifier_runner": ver_id.runner_kind if ver_id else None,
-                "verifier_model": ver_id.requested_model if ver_id else None,
-                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
-            },
-        )
-    elif (
-        skeptic_summary is not None
-        and not skeptic_summary.invoked
-        and skeptic_summary.candidate_count > 0
-        and skeptic_summary.skip_reason is not None
+    if (
+        used_council_frozen_delta
+        and eff_plan is not None
+        and prev_head_sha is not None
+        and result.completion_status == ReviewCompletionStatus.COMPLETE
     ):
-        rev_id = skeptic_summary.reviewer_identity
-        ver_id = skeptic_summary.verifier_identity
-        runtime.store.append_event(
-            "review.skeptic_skipped",
-            (
-                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
-                f"(reason={skeptic_summary.skip_reason}, "
-                f"candidates={skeptic_summary.candidate_count})."
-            ),
-            spec_id=spec.id,
+        _emit_frozen_delta_completed_event(
+            runtime,
+            spec=spec,
             run_id=run_id,
-            payload={
-                "round": round_num,
-                "mode": skeptic_summary.mode,
-                "skip_reason": skeptic_summary.skip_reason,
-                "candidates": skeptic_summary.candidate_count,
-                "relation": skeptic_summary.relation,
-                "reviewer_runner": rev_id.runner_kind if rev_id else None,
-                "reviewer_model": rev_id.requested_model if rev_id else None,
-                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
-                "verifier_runner": ver_id.runner_kind if ver_id else None,
-                "verifier_model": ver_id.requested_model if ver_id else None,
-                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
-            },
+            round_num=round_num,
+            stage=stage,
+            base_sha=base_sha,
+            prev_head_sha=prev_head_sha,
+            head_sha=head_sha,
+            plan=eff_plan,
+            result=result,
         )
+    if result.skeptic_summary is not None:
+        for summary in _skeptic_event_summaries(result.skeptic_summary):
+            _emit_skeptic_event(
+                runtime,
+                spec=spec,
+                run_id=run_id,
+                round_num=round_num,
+                skeptic_summary=summary,
+                verdicts_total=(
+                    summary.confirmed_count + summary.refuted_count
+                    if summary.batches
+                    else len(result.verdicts)
+                ),
+            )
     elif result.verdicts or any(
         f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in result.findings
     ):
@@ -428,12 +805,12 @@ def run_convergent_review(
             },
         )
     if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
-        effective_policy = policy or runtime.config.review_policy
         is_blocking_council = (
             stage == "converge"
             and review_mode in (None, ReviewMode.FULL)
             and eff_plan is not None
             and eff_plan.is_blocking
+            and not used_council_frozen_delta
         )
         effective_mode = _resolve_coverage_event_mode(
             result,
@@ -819,6 +1196,7 @@ def execute_review_step(
                     exc.execution_result,
                     head_sha=head_sha,
                     round_num=round_num,
+                    base_sha=base_sha,
                 ),
                 spec_id=spec.id,
                 run_id=run.id,
@@ -1064,6 +1442,26 @@ def execute_review_step(
                     complete=is_complete,
                     findings=persisted,
                 ),
+                base_sha=base_sha,
+                skeptic_summary=rev_res.skeptic_summary,
+            )
+        elif (
+            stage == "converge"
+            and eff_plan is not None
+            and eff_plan.is_blocking
+            and round_num >= 1
+            and prev_head_sha is not None
+            and runtime.config.review_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
+        ):
+            comment_body = _format_frozen_delta_review_comment(
+                round_num=round_num,
+                base_sha=base_sha,
+                prev_head_sha=prev_head_sha,
+                head_sha=head_sha,
+                summary=combined_summary,
+                findings=persisted,
+                is_complete=is_complete,
+                skeptic_summary=rev_res.skeptic_summary,
             )
         else:
             comment_body = f"[Round {round_num} {review_label}] {combined_summary}"
@@ -1322,6 +1720,7 @@ def execute_advisory_council(
         stage=stage,
         head_sha=head_sha,
         result=final_council_res,
+        base_sha=base_sha,
     )
 
     if (
@@ -1338,6 +1737,7 @@ def execute_advisory_council(
                 round_num=round_num,
                 findings=final_findings,
                 verdict=final_verdict,
+                base_sha=base_sha,
             ),
             spec_id=spec.id,
             run_id=run.id,
