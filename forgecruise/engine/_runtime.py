@@ -64,6 +64,7 @@ from forgecruise.models import (
     NeedsHumanGate,
     PathBoundaryCheck,
     PullRequestInfo,
+    PullRequestState,
     ReasoningEffort,
     RunPhase,
     RunRecord,
@@ -864,6 +865,22 @@ class EngineRuntime:
                 extra_payload["paused_remote_branch_sha"] = (
                     remote_branch_proc.stdout.strip().lower()
                 )
+            from forgecruise.engine._pr_guard import validate_pr_branch_identity
+
+            paused_pr = self.safe_get_pull_request(
+                branch_name=run.branch_name,
+                pr_number=run.pr_number,
+                spec_id=spec.id,
+                run_id=run.id,
+            )
+            if (
+                paused_pr is not None
+                and paused_pr.state == PullRequestState.OPEN
+                and validate_pr_branch_identity(spec, run.branch_name, paused_pr) is None
+                and paused_pr.head_sha
+                and paused_pr.head_sha.strip()
+            ):
+                extra_payload["paused_pr_head_sha"] = paused_pr.head_sha.strip().lower()
         if prev_head_sha is not None:
             extra_payload["prev_head_sha"] = prev_head_sha
         return self.pause_needs_human(

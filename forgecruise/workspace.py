@@ -3124,11 +3124,13 @@ class GitWorktreeSandbox:
             verified_literal_conflict = self._verify_boundary_grant_against_tree(
                 wt,
                 active_merge.target_sha,
+                active_merge.merge_base_sha,
                 tree_oid,
                 active_merge.head_sha,
                 effective_spec_sha,
                 policy_digest,
                 grant,
+                excluded_paths=frozenset(active_merge.conflict_paths),
             )
 
         boundary = evaluate_path_boundaries(
@@ -3374,7 +3376,7 @@ class GitWorktreeSandbox:
     _VENV_PYTHON_NAME_RE: re.Pattern[str] = re.compile(
         r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE
     )
-    _EXECUTABLE_MAGIC_PREFIXES: tuple[bytes, ...] = (
+    _STRONG_EXECUTABLE_MAGIC_PREFIXES: tuple[bytes, ...] = (
         b"#!",
         b"\x7fELF",
         b"\xfe\xed\xfa\xce",
@@ -3382,6 +3384,9 @@ class GitWorktreeSandbox:
         b"\xce\xfa\xed\xfe",
         b"\xcf\xfa\xed\xfe",
         b"\xca\xfe\xba\xbe",
+    )
+    _EXECUTABLE_MAGIC_PREFIXES: tuple[bytes, ...] = (
+        *_STRONG_EXECUTABLE_MAGIC_PREFIXES,
         b"MZ",
     )
     _UNVERIFIED_SYMLINK_PROBE_LIMIT: int = 256
@@ -3402,13 +3407,18 @@ class GitWorktreeSandbox:
         suffix = fpath.suffix.casefold()
         if suffix in cls._DISALLOWED_CACHE_SUFFIXES:
             return True
-        if not suffix and st.st_size >= 2:
+        if st.st_size >= 2:
             try:
                 with open(fpath, "rb") as fh:
                     magic = fh.read(4)
             except OSError:
                 return True
-            if any(magic.startswith(prefix) for prefix in cls._EXECUTABLE_MAGIC_PREFIXES):
+            prefixes = (
+                cls._EXECUTABLE_MAGIC_PREFIXES
+                if not suffix
+                else cls._STRONG_EXECUTABLE_MAGIC_PREFIXES
+            )
+            if any(magic.startswith(prefix) for prefix in prefixes):
                 return True
         return False
 
@@ -3512,6 +3522,7 @@ class GitWorktreeSandbox:
         worktree_path: Path,
         target: Path,
         *,
+        cache_rel: str,
         cache_kind: str,
     ) -> tuple[str | None, bool]:
         """Fast `os.scandir` structural metadata digest + symlink safety validation."""
@@ -3527,6 +3538,13 @@ class GitWorktreeSandbox:
                     entries = sorted(it, key=lambda item: item.name)
                 for entry in entries:
                     rel_inside = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                    full_rel = f"{cache_rel}/{rel_inside}"
+                    if self.protected_paths and any(
+                        match_repo_path_rule(full_rel, rule, case_insensitive=True)
+                        or match_repo_path_rule(f"{full_rel}/", rule, case_insensitive=True)
+                        for rule in self.protected_paths
+                    ):
+                        return None, False
                     st = entry.stat(follow_symlinks=False)
                     if stat.S_ISLNK(st.st_mode):
                         ep = Path(entry.path)
@@ -3540,9 +3558,8 @@ class GitWorktreeSandbox:
                             return None, True
                         link_raw = os.readlink(entry.path)
                         hasher.update(
-                            f"L:{rel_inside}:{st.st_mode}:{st.st_mtime_ns}:{link_raw}\x00".encode(
-                                "utf-8", "surrogateescape"
-                            )
+                            f"L:{rel_inside}:{st.st_mode}:{st.st_mtime_ns}:"
+                            f"{st.st_ctime_ns}:{link_raw}\x00".encode("utf-8", "surrogateescape")
                         )
                     elif stat.S_ISDIR(st.st_mode):
                         hasher.update(
@@ -3554,7 +3571,9 @@ class GitWorktreeSandbox:
                     elif stat.S_ISREG(st.st_mode):
                         hasher.update(
                             f"F:{rel_inside}:{st.st_mode}:{st.st_size}:"
-                            f"{st.st_mtime_ns}:{st.st_ino}\x00".encode("utf-8", "surrogateescape")
+                            f"{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}\x00".encode(
+                                "utf-8", "surrogateescape"
+                            )
                         )
                     else:
                         return None, False
@@ -3599,7 +3618,61 @@ class GitWorktreeSandbox:
             return False
         return False
 
-    def _record_post_verify_caches(self, worktree_path: Path) -> None:
+    def _find_preexisting_untrusted_provenance_caches(self, worktree_path: Path) -> set[str]:
+        """Return existing provenance cache roots lacking valid prior `run_verify` provenance."""
+        try:
+            ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
+        except WorkspaceError:
+            return set()
+        if not ignored_paths:
+            return set()
+        provenance = self._load_trusted_verify_caches(worktree_path)
+        untrusted: set[str] = set()
+        checked: set[str] = set()
+        for raw_ign in ignored_paths:
+            rel = raw_ign.rstrip("/")
+            if not rel or rel == "." or _is_unsafe_repo_path(rel):
+                continue
+            parts = [p for p in rel.split("/") if p not in {"", "."}]
+            cache_idx = next(
+                (idx for idx, part in enumerate(parts) if part in self._PROVENANCE_CACHE_NAMES),
+                None,
+            )
+            if cache_idx is None:
+                continue
+            cache_kind = parts[cache_idx]
+            cache_rel = "/".join(parts[: cache_idx + 1])
+            if cache_rel in checked:
+                continue
+            checked.add(cache_rel)
+            expected = provenance.get(cache_rel)
+            if not expected:
+                untrusted.add(cache_rel)
+                continue
+            cur = worktree_path
+            parent_sym = False
+            for part in parts[: cache_idx + 1]:
+                cur = cur / part
+                try:
+                    if cur.is_symlink():
+                        parent_sym = True
+                        break
+                except OSError:
+                    parent_sym = True
+                    break
+            if parent_sym or not cur.is_dir():
+                untrusted.add(cache_rel)
+                continue
+            live_digest, found_sym = self._scan_provenance_cache_dir(
+                worktree_path, cur, cache_rel=cache_rel, cache_kind=cache_kind
+            )
+            if found_sym or live_digest != expected:
+                untrusted.add(cache_rel)
+        return untrusted
+
+    def _record_post_verify_caches(
+        self, worktree_path: Path, *, skip_cache_rels: set[str] | frozenset[str] = frozenset()
+    ) -> None:
         """Record control-plane provenance for dependency/build caches populated by `run_verify`."""
         try:
             ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
@@ -3610,6 +3683,7 @@ class GitWorktreeSandbox:
 
         provenance = self._load_trusted_verify_caches(worktree_path)
         changed = False
+        seen_roots: set[str] = set()
         for raw_ign in ignored_paths:
             rel = raw_ign.rstrip("/")
             if not rel or rel == "." or _is_unsafe_repo_path(rel):
@@ -3625,6 +3699,9 @@ class GitWorktreeSandbox:
                 continue
             cache_kind = parts[cache_idx]
             cache_rel = "/".join(parts[: cache_idx + 1])
+            if cache_rel in seen_roots or cache_rel in skip_cache_rels:
+                continue
+            seen_roots.add(cache_rel)
             if any(
                 match_repo_path_rule(cache_rel, rule, case_insensitive=True)
                 or match_repo_path_rule(f"{cache_rel}/", rule, case_insensitive=True)
@@ -3645,7 +3722,7 @@ class GitWorktreeSandbox:
             if parent_sym or not cur.is_dir():
                 continue
             digest, found_sym = self._scan_provenance_cache_dir(
-                worktree_path, cur, cache_kind=cache_kind
+                worktree_path, cur, cache_rel=cache_rel, cache_kind=cache_kind
             )
             if digest is not None and not found_sym and provenance.get(cache_rel) != digest:
                 provenance[cache_rel] = digest
@@ -3712,26 +3789,37 @@ class GitWorktreeSandbox:
                     return False, False
 
             gi_str = str(gi_path)
-            stack: list[str] = [str(cache_dir)]
+            clean = True
+            stack: list[tuple[str, str]] = [(str(cache_dir), "")]
             while stack:
-                cur_dir = stack.pop()
+                cur_dir, rel_prefix = stack.pop()
                 with os.scandir(cur_dir) as it:
                     for entry in it:
+                        rel_inside = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                        full_rel = f"{cache_rel}/{rel_inside}"
                         st = entry.stat(follow_symlinks=False)
                         if stat.S_ISLNK(st.st_mode):
                             return False, True
+                        if self.protected_paths and any(
+                            match_repo_path_rule(full_rel, rule, case_insensitive=True)
+                            or match_repo_path_rule(f"{full_rel}/", rule, case_insensitive=True)
+                            for rule in self.protected_paths
+                        ):
+                            clean = False
                         if stat.S_ISDIR(st.st_mode):
-                            stack.append(entry.path)
+                            stack.append((entry.path, rel_inside))
                             continue
                         if not stat.S_ISREG(st.st_mode):
-                            return False, False
+                            clean = False
+                            continue
                         if entry.name == ".gitignore" and entry.path != gi_str:
-                            return False, False
+                            clean = False
+                            continue
                         if self._is_executable_or_script_file(Path(entry.path), st):
-                            return False, False
+                            clean = False
         except OSError:
             return False, False
-        return True, False
+        return clean, False
 
     def _is_clean_tool_cache_gitignore(self, worktree_path: Path, raw_gi_rel: str) -> bool:
         """Return True for untouched pytest/ruff/mypy cache `.gitignore` dirs at any depth."""
@@ -3980,6 +4068,7 @@ class GitWorktreeSandbox:
                 ), False
             if not stat.S_ISDIR(st.st_mode):
                 return False, False
+            clean = True
             stack: list[str] = [str(target)]
             try:
                 while stack:
@@ -3993,14 +4082,15 @@ class GitWorktreeSandbox:
                                 stack.append(entry.path)
                                 continue
                             if not stat.S_ISREG(est.st_mode):
-                                return False, False
+                                clean = False
+                                continue
                             if (est.st_mode & 0o111) != 0 or Path(
                                 entry.path
                             ).suffix.casefold() not in self._PYCACHE_ALLOWED_SUFFIXES:
-                                return False, False
+                                clean = False
             except OSError:
                 return False, False
-            return True, False
+            return clean, False
 
         # Executable dependency & build directories (`.venv`, `node_modules`, `dist`, `build`)
         # MUST have control-plane `run_verify` provenance with matching structural digest.
@@ -4016,7 +4106,7 @@ class GitWorktreeSandbox:
                 )
                 return False, found_escape
             live_digest, found_sym = self._scan_provenance_cache_dir(
-                worktree_path, cache_dir, cache_kind=cache_kind
+                worktree_path, cache_dir, cache_rel=cache_rel, cache_kind=cache_kind
             )
             if found_sym:
                 return False, True
@@ -4377,32 +4467,62 @@ class GitWorktreeSandbox:
     def _verify_boundary_grant_against_tree(
         self,
         worktree_path: Path,
-        base_sha: str,
+        target_sha: str,
+        merge_base_sha: str,
         tree_oid: str,
         head_sha: str,
         spec_sha: str,
         policy_digest: str,
         grant: BoundaryApprovalGrant,
+        *,
+        excluded_paths: frozenset[str] = frozenset(),
     ) -> set[str]:
-        """Verify grant entries against a staged `tree_oid` during conflict validation."""
-        cleaned_base = base_sha.strip()
+        """Verify untouched approved blobs in `grant` against `(target_sha, tree_oid)`.
+
+        During a merge conflict `active_merge.target_sha` cannot equal `grant.base_sha`
+        (which lies on the common history at or before `active_merge.merge_base_sha`).
+        We accept an entry only when:
+        - `grant.base_sha` is an ancestor of `active_merge.merge_base_sha` (hence of both
+          `head_sha` and `target_sha`),
+        - `grant.head_sha` is an ancestor of `active_merge.head_sha`,
+        - `literal_path` is NOT one of `active_merge.conflict_paths`,
+        - `target_sha` still holds the exact approved `(base_blob_oid, base_mode)` (target
+          did not modify the file since `grant.base_sha`), and
+        - `tree_oid` still holds the exact approved `(head_blob_oid, head_mode)`.
+        """
+        cleaned_target = target_sha.strip()
+        cleaned_merge_base = merge_base_sha.strip()
         cleaned_tree = tree_oid.strip()
         cleaned_head = head_sha.strip()
+        cleaned_grant_base = grant.base_sha.strip()
         cleaned_grant_head = grant.head_sha.strip()
         if (
-            not cleaned_base
-            or cleaned_base.startswith("-")
+            not cleaned_target
+            or cleaned_target.startswith("-")
+            or not cleaned_merge_base
+            or cleaned_merge_base.startswith("-")
             or not cleaned_tree
             or cleaned_tree.startswith("-")
             or not cleaned_head
             or cleaned_head.startswith("-")
+            or not cleaned_grant_base
+            or cleaned_grant_base.startswith("-")
             or not cleaned_grant_head
             or cleaned_grant_head.startswith("-")
-            or grant.base_sha != cleaned_base
+            or not spec_sha.strip()
+            or not policy_digest.strip()
             or grant.spec_sha != spec_sha.strip()
             or grant.policy_digest != policy_digest.strip()
         ):
             return set()
+        if cleaned_grant_base != cleaned_merge_base:
+            base_anc = self._run_git(
+                ["merge-base", "--is-ancestor", cleaned_grant_base, cleaned_merge_base],
+                cwd=worktree_path,
+                check=False,
+            )
+            if base_anc.returncode != 0:
+                return set()
         if cleaned_head != cleaned_grant_head:
             anc = self._run_git(
                 ["merge-base", "--is-ancestor", cleaned_grant_head, cleaned_head],
@@ -4414,14 +4534,18 @@ class GitWorktreeSandbox:
         verified: set[str] = set()
         for entry in grant.approved_entries:
             literal_path = entry.path
-            if _is_unsafe_repo_path(literal_path) or literal_path.endswith("/"):
+            if (
+                literal_path in excluded_paths
+                or _is_unsafe_repo_path(literal_path)
+                or literal_path.endswith("/")
+            ):
                 continue
             if entry.base_blob_oid is None and entry.head_blob_oid is None:
                 continue
             try:
-                cur_base_oid, cur_base_mode = _lookup_pinned_blob(
+                cur_target_oid, cur_target_mode = _lookup_pinned_blob(
                     worktree_path,
-                    cleaned_base,
+                    cleaned_target,
                     literal_path,
                     git_bin=self.git_bin,
                     timeout_sec=self.git_timeout_sec,
@@ -4436,8 +4560,8 @@ class GitWorktreeSandbox:
             except WorkspaceError:
                 continue
             if (
-                cur_base_oid == entry.base_blob_oid
-                and cur_base_mode == entry.base_mode
+                cur_target_oid == entry.base_blob_oid
+                and cur_target_mode == entry.base_mode
                 and cur_tree_oid == entry.head_blob_oid
                 and cur_tree_mode == entry.head_mode
             ):
@@ -4511,7 +4635,8 @@ class GitWorktreeSandbox:
             )
 
         untrusted_ignored: list[str] = []
-        cache_check_memo: dict[str, tuple[bool, bool]] = {}
+        dir_cache_memo: dict[str, tuple[bool, bool]] = {}
+        memoizable_dir_caches = self._BENIGN_TOOL_CACHE_DIRS | self._PROVENANCE_CACHE_NAMES
         for raw_ign in ignored_porcelain:
             rel_key = raw_ign.rstrip("/")
             parts_key = [p for p in rel_key.split("/") if p not in {"", "."}]
@@ -4523,14 +4648,51 @@ class GitWorktreeSandbox:
                 ),
                 None,
             )
-            memo_key = "/".join(parts_key[: cache_idx + 1]) if cache_idx is not None else rel_key
-            cached_res = cache_check_memo.get(memo_key)
-            if cached_res is not None:
-                clean_cache, found_sym = cached_res
+            cache_kind = (
+                ".coverage"
+                if (cache_idx is not None and parts_key[cache_idx].startswith(".coverage."))
+                else (parts_key[cache_idx] if cache_idx is not None else None)
+            )
+            memo_key = (
+                "/".join(parts_key[: cache_idx + 1])
+                if (cache_idx is not None and cache_kind in memoizable_dir_caches)
+                else None
+            )
+            # Always evaluate per-`rel` protected_paths and unsafe-path checks outside
+            # any directory-level memoization (allowing only clean `__pycache__` bytecode).
+            per_rel_protected = (
+                bool(rel_key)
+                and cache_kind != "__pycache__"
+                and any(
+                    match_repo_path_rule(rel_key, rule, case_insensitive=True)
+                    or match_repo_path_rule(f"{rel_key}/", rule, case_insensitive=True)
+                    for rule in self.protected_paths
+                )
+            )
+            if memo_key is not None and memo_key in dir_cache_memo:
+                clean_cache, found_sym = dir_cache_memo[memo_key]
+                if (
+                    not rel_key
+                    or rel_key == "."
+                    or _is_unsafe_repo_path(rel_key)
+                    or per_rel_protected
+                ):
+                    clean_cache = False
+                if not found_sym and parts_key:
+                    cur_check = worktree_path
+                    for part in parts_key:
+                        cur_check = cur_check / part
+                        try:
+                            if cur_check.is_symlink():
+                                clean_cache, found_sym = False, True
+                                break
+                        except OSError:
+                            clean_cache = False
+                            break
             else:
                 clean_cache, found_sym = self._is_clean_controlled_cache(worktree_path, raw_ign)
-                if cache_idx is not None:
-                    cache_check_memo[memo_key] = (clean_cache, found_sym)
+                if memo_key is not None and not per_rel_protected:
+                    dir_cache_memo[memo_key] = (clean_cache, found_sym)
             if found_sym:
                 nonwaivable.add(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
             if not clean_cache:
@@ -5598,6 +5760,9 @@ class GitWorktreeSandbox:
                     )
                 cache_overrides[env_key] = str(resolved_sub)
 
+        pre_existing_untrusted_caches = self._find_preexisting_untrusted_provenance_caches(
+            worktree_path
+        )
         max_attempts = 1 + max(0, self.verify_transient_retries)
         start_mono = time.monotonic()
         budget_deadline: float | None = (
@@ -5722,7 +5887,9 @@ class GitWorktreeSandbox:
                     self.verify_semaphore.release()
 
             if not res.cancelled:
-                self._record_post_verify_caches(worktree_path)
+                self._record_post_verify_caches(
+                    worktree_path, skip_cache_rels=pre_existing_untrusted_caches
+                )
 
             total_duration_ms += res.duration_ms
             if res.cancelled:

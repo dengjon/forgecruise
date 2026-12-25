@@ -339,6 +339,7 @@ def check_boundary_resume_remote_pr_head(
     wt_path: Path,
     local_head_sha: str,
     paused_remote_branch_sha: str | None = None,
+    paused_pr_head_sha: str | None = None,
     prev_head_sha: str | None = None,
     fetch: bool = False,
 ) -> tuple[PullRequestInfo | None, str | None]:
@@ -353,23 +354,63 @@ def check_boundary_resume_remote_pr_head(
         run_id=run.id,
     )
     if existing_pr is not None:
-        if identity_err := validate_pr_branch_identity(spec, run.branch_name, existing_pr):
-            return existing_pr, identity_err
-        if existing_pr.state == PullRequestState.MERGED:
-            return existing_pr, None
-        if existing_pr.state != PullRequestState.OPEN:
-            return (
-                existing_pr,
-                f"Cannot resume {spec.id} ({run.id}): PR #{existing_pr.number} is "
-                f"{existing_pr.state.value}.",
-            )
+        if existing_pr.state == PullRequestState.CLOSED and run.pr_number is None:
+            # Ignore historical closed PRs returned by branch-name lookup when this run
+            # has no associated PR yet (`ensure_pull_request` creates a fresh PR cleanly).
+            existing_pr = None
+        else:
+            if identity_err := validate_pr_branch_identity(spec, run.branch_name, existing_pr):
+                return existing_pr, identity_err
+            if existing_pr.state == PullRequestState.MERGED:
+                return existing_pr, None
+            if existing_pr.state != PullRequestState.OPEN:
+                return (
+                    existing_pr,
+                    f"Cannot resume {spec.id} ({run.id}): PR #{existing_pr.number} is "
+                    f"{existing_pr.state.value}.",
+                )
 
     norm_local = local_head_sha.strip().lower()
-    allowed_ancestors: set[str] = set()
+    paused_heads: set[str] = set()
     if paused_remote_branch_sha and paused_remote_branch_sha.strip():
-        allowed_ancestors.add(paused_remote_branch_sha.strip().lower())
+        paused_heads.add(paused_remote_branch_sha.strip().lower())
+    if paused_pr_head_sha and paused_pr_head_sha.strip():
+        paused_heads.add(paused_pr_head_sha.strip().lower())
+    allowed_ancestors: set[str] = set(paused_heads)
     if prev_head_sha and prev_head_sha.strip():
         allowed_ancestors.add(prev_head_sha.strip().lower())
+
+    prior_superseded_shas: set[str] | None = None
+
+    def _is_unchanged_prior_run_head(sha: str) -> bool:
+        nonlocal prior_superseded_shas
+        if run.pr_number is not None or sha not in paused_heads:
+            return False
+        if prior_superseded_shas is None:
+            prior_runs = [
+                r
+                for r in runtime.store.list_runs(spec_id=spec.id)
+                if r.id != run.id and r.branch_name == run.branch_name
+            ]
+            collected: set[str] = set()
+            prior_ids: list[str] = []
+            for pr_run in prior_runs:
+                prior_ids.append(pr_run.id)
+                if pr_run.head_sha and pr_run.head_sha.strip():
+                    collected.add(pr_run.head_sha.strip().lower())
+                if pr_run.boundary_approval and pr_run.boundary_approval.head_sha.strip():
+                    collected.add(pr_run.boundary_approval.head_sha.strip().lower())
+            if prior_ids:
+                for ev in runtime.store.list_events_by_types(
+                    ["run.needs_human", "run.boundary_approved"], run_ids=prior_ids
+                ):
+                    payload = ev.payload if isinstance(ev.payload, dict) else {}
+                    for key in ("head_sha", "prev_head_sha", "paused_pr_head_sha"):
+                        val = payload.get(key)
+                        if isinstance(val, str) and val.strip():
+                            collected.add(val.strip().lower())
+            prior_superseded_shas = collected
+        return sha in prior_superseded_shas
 
     origin_sha = resolve_remote_branch_sha(runtime, run.branch_name)
     pr_head_sha = (
@@ -395,6 +436,8 @@ def check_boundary_resume_remote_pr_head(
             )
             if anc_proc.returncode == 0:
                 continue
+        if _is_unchanged_prior_run_head(remote_sha):
+            continue
         return (
             existing_pr,
             f"Remote {label} head ({remote_sha[:12]}) diverged from paused branch provenance "
@@ -629,6 +672,7 @@ def _validate_boundary_resume_context(
                 f"HEAD ({normalized_sha[:8]})."
             )
         raw_paused_remote = ev_payload.get("paused_remote_branch_sha")
+        raw_paused_pr_head = ev_payload.get("paused_pr_head_sha")
         raw_prev_head = ev_payload.get("prev_head_sha")
         existing_pr, remote_err = check_boundary_resume_remote_pr_head(
             runtime,
@@ -638,6 +682,9 @@ def _validate_boundary_resume_context(
             local_head_sha=normalized_sha,
             paused_remote_branch_sha=(
                 raw_paused_remote if isinstance(raw_paused_remote, str) else None
+            ),
+            paused_pr_head_sha=(
+                raw_paused_pr_head if isinstance(raw_paused_pr_head, str) else None
             ),
             prev_head_sha=(raw_prev_head if isinstance(raw_prev_head, str) else None),
             fetch=False,

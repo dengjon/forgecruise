@@ -295,6 +295,28 @@ def probe_pinned_conflict(
     return runtime.sandbox.probe_merge_tree(target_sha, head_sha)
 
 
+def _mark_nonwaivable_uncommitted(
+    boundary_check: PathBoundaryCheck | None,
+) -> PathBoundaryCheck | None:
+    """Ensure aborted/uncommitted conflict boundary checks fail closed as non-waivable."""
+    if boundary_check is None:
+        return None
+    merged_reasons = sorted(
+        {
+            *boundary_check.nonwaivable_reasons,
+            BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+        },
+        key=lambda item: item.value,
+    )
+    return PathBoundaryCheck.model_validate(
+        {
+            **boundary_check.model_dump(mode="python"),
+            "passed": False,
+            "nonwaivable_reasons": merged_reasons,
+        }
+    )
+
+
 def _pause_or_return_reclaimed(
     runtime: EngineRuntime,
     *,
@@ -497,7 +519,11 @@ def resolve_merge_conflict(
         runtime.record_step(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, pre_boundary.reason
         )
-        return _fail_outcome(pre_boundary.reason, path_violation=True, boundary_check=pre_boundary)
+        return _fail_outcome(
+            pre_boundary.reason,
+            path_violation=True,
+            boundary_check=_mark_nonwaivable_uncommitted(pre_boundary),
+        )
 
     # 5. Durable attempt budget & zero-progress stagnation check (independent of autofix_round).
     try:
@@ -542,7 +568,9 @@ def resolve_merge_conflict(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, active_boundary.reason
         )
         return _fail_outcome(
-            active_boundary.reason, path_violation=True, boundary_check=active_boundary
+            active_boundary.reason,
+            path_violation=True,
+            boundary_check=_mark_nonwaivable_uncommitted(active_boundary),
         )
 
     # 7. Persist durable attempt event BEFORE invoking LLM runner.
@@ -732,7 +760,7 @@ def resolve_merge_conflict(
             return _fail_outcome(
                 stage_res.reason,
                 path_violation=True,
-                boundary_check=stage_res.boundary_check,
+                boundary_check=_mark_nonwaivable_uncommitted(stage_res.boundary_check),
             )
         _emit_result("failed", reason=stage_res.reason, result_tree_sha=stage_res.tree_oid)
         return _fail_outcome(stage_res.reason)

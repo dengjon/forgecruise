@@ -42,6 +42,8 @@ from forgecruise.models import (
     ReviewRequest,
     ReviewResult,
     RunPhase,
+    RunRecord,
+    RunStage,
     SpecContract,
     SpecKind,
 )
@@ -228,7 +230,7 @@ def test_lossless_approve_boundary_idle_duplicate_reconciler_retry_and_re_gate(
             target_branch="feat/boundary-e2e",
             allowed_paths=["app/"],
         )
-        spec_store.mark_ready(spec2.id)
+        spec2 = spec_store.mark_ready(spec2.id)
         runner.register_scenario(
             spec2.id,
             MockScenario(
@@ -2010,9 +2012,7 @@ def test_promotion_grant_becomes_stale_when_target_advances_during_gate4(tmp_pat
         assert err is not None and "stale" in err.lower()
 
         host.approve_pull_request(pr_number=gate4_run.pr_number)
-        pr = host.get_pull_request(
-            branch_name=gate4_run.branch_name, pr_number=gate4_run.pr_number
-        )
+        pr = host.get_pull_request(branch_name=gate4_run.branch_name, pr_number=gate4_run.pr_number)
         assert pr is not None
         outcome = engine.merge_queue.land(promo, gate4_run, pr)
         assert outcome.merged is False
@@ -2094,3 +2094,179 @@ def test_boundary_resume_rejects_divergent_newer_remote_pr_head(tmp_path: Path) 
             assert "diverged" in (resumed_list[0].status_reason or "").lower()
         # Verify origin/<branch> still points strictly to contributor's commit (NOT overwritten!)
         assert _git(origin, "rev-parse", f"refs/heads/{paused.branch_name}") == ext_sha
+
+
+def test_boundary_resume_ignores_historical_closed_pr_and_allows_paused_ancestor_pr_head(
+    temp_repo: Path,
+) -> None:
+    cfg = ProjectConfig(
+        project_name="pr-head-provenance",
+        protected_paths=[".github/", ".forgecruise/"],
+        default_verify_cmd="true",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="closed-and-ancestor-pr",
+        title="Ignore historical closed PR on fresh run and allow paused ancestor PR head",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    with RuntimeStore(runtime_db_path(temp_repo)) as store:
+        sandbox = GitWorktreeSandbox(
+            temp_repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+        )
+        host = LocalGitAdapter(temp_repo, store)
+        runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    initial_files={
+                        "app/service.py": 'def greet(name: str) -> str:\n    return f"Hi {name}"\n',
+                        ".github/workflows/ci.yml": "name: Retried CI\n",
+                    }
+                )
+            }
+        )
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+        )
+
+        # 1. Seed a historical CLOSED PR on the same branch before a fresh run starts.
+        branch_name = f"fc/{spec.id}-{spec.slug}"
+        main_sha = _git(temp_repo, "rev-parse", "main")
+        old_pr = host.ensure_pull_request(
+            spec=spec,
+            branch_name=branch_name,
+            target_branch="main",
+            head_sha=main_sha,
+            body="historical",
+        )
+        host.pr_store.set_local_pr_closed(pr_number=old_pr.number)
+
+        # Fresh run (pr_number=None) pauses at Gate #2 in Round 0.
+        paused = engine.tick(spec_id=spec.id)[0]
+        assert paused.phase == RunPhase.NEEDS_HUMAN
+        assert paused.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused.pr_number is None
+        assert paused.head_sha is not None
+
+        # Approving and resuming MUST succeed despite the historical CLOSED PR!
+        intent = engine.request_boundary_approval(
+            spec.id, run_id=paused.id, expected_sha=paused.head_sha
+        )
+        assert intent.status == ControlIntentStatus.PENDING
+        gate4 = engine.tick(spec_id=spec.id)[0]
+        assert gate4.phase == RunPhase.NEEDS_HUMAN
+        assert gate4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert gate4.pr_number is not None
+        landed = engine.approve_pr(
+            spec.id, expected_run_id=gate4.id, expected_head_sha=gate4.head_sha
+        )
+        assert landed.phase == RunPhase.MERGED
+
+        # 2. Ancestor OPEN PR without origin/<branch> ref (Drift Auto-Fix / Verified Converge):
+        # PR head is at C0, local HEAD advances to C1 (child of M, grandchild of C0) with
+        # prev_head_sha=None (or M), and pause_path records paused_pr_head_sha=C0.
+        spec2 = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="ancestor-pr-head",
+            title="Allow ancestor OPEN PR head recorded at pause time",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec2 = spec_store.mark_ready(spec2.id)
+        branch2 = f"fc/{spec2.id}-{spec2.slug}"
+        wt2, base2 = sandbox.prepare_worktree(spec2.id, branch2, "main")
+        try:
+            (wt2 / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"C0 {name}"\n', encoding="utf-8"
+            )
+            c0 = sandbox.commit_all(wt2, "feat: C0 pushed to PR")
+            open_pr = host.ensure_pull_request(
+                spec=spec2,
+                branch_name=branch2,
+                target_branch="main",
+                head_sha=c0,
+                body="open",
+            )
+
+            # Advance local worktree to M (intermediate) and C1 (protected edit -> Gate #2)
+            (wt2 / "app" / "extra.py").write_text("M = 1\n", encoding="utf-8")
+            m_sha = sandbox.commit_all(wt2, "merge: intermediate M")
+            (wt2 / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+            (wt2 / ".github" / "workflows" / "anc.yml").write_text(
+                "name: Ancestor PR CI\n", encoding="utf-8"
+            )
+            c1 = sandbox.commit_all(wt2, "feat: C1 touches protected workflow")
+            bc = sandbox.check_path_boundaries(wt2, base2, spec2)
+            assert bc.passed is False and bc.waivable is True
+
+            run2 = store.create_run(
+                RunRecord(
+                    id=store.next_run_id(),
+                    spec_id=spec2.id,
+                    phase=RunPhase.AUTO_FIXING,
+                    stage=RunStage.CONVERGE,
+                    branch_name=branch2,
+                    target_branch="main",
+                    worktree_path=str(wt2),
+                    base_sha=base2,
+                    head_sha=c1,
+                    autofix_round=1,
+                    pr_number=open_pr.number,
+                    pr_url=open_pr.url,
+                )
+            )
+            # Pause with prev_head_sha=None (Verified Converge) — must record paused_pr_head_sha=C0
+            paused2 = engine.runtime.pause_path(
+                spec2,
+                run2,
+                bc.reason,
+                boundary_check=bc,
+                prev_head_sha=None,
+            )
+            assert paused2.head_sha == c1
+            # `approve-boundary` MUST succeed cleanly when PR head is still at ancestor C0!
+            intent2 = engine.request_boundary_approval(spec2.id, run_id=paused2.id, expected_sha=c1)
+            assert intent2.status == ControlIntentStatus.PENDING
+
+            # Also verify `prev_head_sha=m_sha` (Drift Auto-Fix) passes live check with C0 PR head!
+            from forgecruise.engine._controls import check_boundary_resume_remote_pr_head
+
+            pr_checked, err = check_boundary_resume_remote_pr_head(
+                engine.runtime,
+                spec2,
+                paused2,
+                wt_path=wt2,
+                local_head_sha=c1,
+                paused_pr_head_sha=c0,
+                prev_head_sha=m_sha,
+                fetch=False,
+            )
+            assert err is None
+            assert pr_checked is not None and pr_checked.number == open_pr.number
+
+            # Closing the bound PR (run2.pr_number is set) MUST still fail closed!
+            host.pr_store.set_local_pr_closed(pr_number=open_pr.number)
+            _, closed_err = check_boundary_resume_remote_pr_head(
+                engine.runtime,
+                spec2,
+                paused2,
+                wt_path=wt2,
+                local_head_sha=c1,
+                paused_pr_head_sha=c0,
+                prev_head_sha=m_sha,
+                fetch=False,
+            )
+            assert closed_err is not None and "closed" in closed_err.lower()
+        finally:
+            sandbox.cleanup_worktree(wt2)

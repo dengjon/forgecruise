@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import stat
@@ -1432,5 +1433,112 @@ def test_run_verify_provenance_for_real_node_modules_and_venv_and_unverified_exe
         assert res_tampered.passed is False
         assert res_tampered.waivable is False
         assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_tampered.nonwaivable_reasons
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+def test_ignored_cache_memo_never_bypasses_pycache_or_protected_subpaths_and_ctime_guards(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    # Replace directory `__pycache__/` rule with file globs so `git status --ignored=matching`
+    # emits individual files (`pkg/__pycache__/a.pyc`, `pkg/__pycache__/z.pyc`, etc.).
+    gi = temp_repo / ".gitignore"
+    gi.write_text(
+        ".forgecruise/state/\n*.pyc\n*.so\n*.js\n*.json\nnode_modules/\n",
+        encoding="utf-8",
+    )
+    _git(temp_repo, "add", ".gitignore")
+    _git(temp_repo, "commit", "-m", "chore: ignore file globs and node_modules")
+
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=[".github/", ".forgecruise/", "dist/secret.json"],
+        state_dir=tmp_path / "state",
+    )
+    spec = SpecContract(
+        id="FEAT-257",
+        slug="cache-memo-ctime-hardening",
+        title="Harden cache memoization, protected subpaths, and ctime provenance",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+
+    wt, base_sha = sandbox.prepare_worktree(spec.id, "fc/FEAT-257", "main")
+    try:
+        # 1. Clean `pkg/__pycache__/a.pyc` MUST NOT memoize away subsequent symlink/exec entries!
+        py_dir = wt / "pkg" / "__pycache__"
+        py_dir.mkdir(parents=True)
+        (py_dir / "a.pyc").write_bytes(b"bytecode")
+        (py_dir / "z.pyc").symlink_to(outside)
+        bad_so = py_dir / "z.so"
+        bad_so.write_bytes(b"\x7fELFstub")
+        bad_so.chmod(0o755)
+
+        res_py = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_py.passed is False
+        assert res_py.waivable is False
+        assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in res_py.nonwaivable_reasons
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_py.nonwaivable_reasons
+
+        # Removing the symlink still catches executable `z.so`!
+        (py_dir / "z.pyc").unlink()
+        res_so = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_so.passed is False
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_so.nonwaivable_reasons
+        shutil.rmtree(wt / "pkg")
+
+        # 2. Trusted `dist/a.js` followed by protected `dist/secret.json` MUST fail closed!
+        v_dist = sandbox.run_verify(
+            wt,
+            "mkdir -p dist && printf 'console.log(1);\\n' > dist/a.js",
+        )
+        assert v_dist.succeeded
+        assert sandbox.check_path_boundaries(wt, base_sha, spec).passed is True
+
+        # Same-size in-place overwrite + `os.utime()` restore MUST fail closed via `st_ctime_ns`!
+        dist_js = wt / "dist" / "a.js"
+        orig_st = os.lstat(dist_js)
+        with open(dist_js, "r+b") as fh:
+            fh.write(b"console.log(9);\n")
+        os.utime(dist_js, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        new_st = os.lstat(dist_js)
+        assert new_st.st_size == orig_st.st_size
+        assert new_st.st_mtime_ns == orig_st.st_mtime_ns
+        assert new_st.st_ino == orig_st.st_ino
+        res_utime = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_utime.passed is False
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_utime.nonwaivable_reasons
+
+        # Re-running verify on a pre-existing tampered cache MUST NOT launder/bless it!
+        assert sandbox.run_verify(wt, "true").succeeded
+        assert sandbox.check_path_boundaries(wt, base_sha, spec).passed is False
+
+        # Cleanly recreate dist/ via run_verify, then add protected `dist/secret.json`
+        shutil.rmtree(wt / "dist")
+        assert sandbox.run_verify(
+            wt,
+            "mkdir -p dist && printf 'console.log(1);\\n' > dist/a.js",
+        ).succeeded
+        assert sandbox.check_path_boundaries(wt, base_sha, spec).passed is True
+        (wt / "dist" / "secret.json").write_text('{"k":"v"}\n', encoding="utf-8")
+        res_prot_sub = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_prot_sub.passed is False
+        assert "dist/secret.json" in res_prot_sub.unauthorized_protected
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_prot_sub.nonwaivable_reasons
+        shutil.rmtree(wt / "dist")
+
+        # 3. Shebang payload with benign suffix inside `.pytest_cache/` fails closed!
+        pc = wt / ".pytest_cache"
+        pc.mkdir()
+        (pc / "CACHEDIR.TAG").write_text(
+            "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+        )
+        (pc / ".gitignore").write_text("*\n", encoding="utf-8")
+        (pc / "payload.dat").write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+        res_shebang = sandbox.check_path_boundaries(wt, base_sha, spec)
+        assert res_shebang.passed is False
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in res_shebang.nonwaivable_reasons
     finally:
         sandbox.cleanup_worktree(wt)

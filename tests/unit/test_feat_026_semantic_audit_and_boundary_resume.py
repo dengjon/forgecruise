@@ -1540,6 +1540,154 @@ def test_conflict_resolution_propagates_boundary_policy_and_file_statuses(
             BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE
             not in outcome.run.boundary_check.nonwaivable_reasons
         )
+        assert (
+            BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE
+            in outcome.run.boundary_check.nonwaivable_reasons
+        )
+        assert outcome.run.boundary_check.waivable is False
+        assert outcome.run.suggested_cli is not None
+        assert "run retry" in outcome.run.suggested_cli
         assert "tests/test_service.py" in outcome.run.boundary_check.unauthorized_protected
     finally:
         sandbox_hard.cleanup_worktree(wt2)
+
+
+def test_conflict_resolution_honors_untouched_approved_grant_and_fails_closed_nonwaivable_on_drift(
+    temp_repo: Path, runtime_store: RuntimeStore
+) -> None:
+    from forgecruise.config import compute_boundary_policy_digest
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+    from forgecruise.engine._conflict_resolve import resolve_merge_conflict
+    from forgecruise.models import BoundaryApprovalGrant, compute_spec_sha
+    from forgecruise.workspace import snapshot_path_blobs
+
+    (temp_repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (temp_repo / ".github" / "workflows" / "ci.yml").write_text("name: CI v1\n", encoding="utf-8")
+    _git(temp_repo, "add", ".github/workflows/ci.yml")
+    _git(temp_repo, "commit", "-m", "chore: seed ci.yml")
+
+    cfg = ProjectConfig(
+        project_name="conflict-grant-check",
+        protected_paths=[".github/", ".forgecruise/"],
+        auto_resolve_conflicts=True,
+        max_conflict_resolve_rounds=2,
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+    )
+    spec_store = FilesystemSpecStore(specs_root_path(temp_repo, cfg), repo_root=temp_repo)
+    spec = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="conflict-grant",
+        title="Conflict resolution with prior boundary grant",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec.id)
+
+    wt, base_b = sandbox.prepare_worktree(spec.id, "fc/conflict-grant", "main")
+    try:
+        (wt / "app" / "service.py").write_text(
+            "def greet():\n    return 'branch'\n", encoding="utf-8"
+        )
+        (wt / ".github" / "workflows" / "ci.yml").write_text("name: CI branch\n", encoding="utf-8")
+        head_h = sandbox.commit_all(wt, "feat: edit app and approved ci.yml")
+
+        grant = BoundaryApprovalGrant(
+            run_id="run-grant-conflict",
+            base_sha=base_b,
+            head_sha=head_h,
+            spec_sha=compute_spec_sha(spec),
+            policy_digest=compute_boundary_policy_digest(cfg.protected_paths, cfg.boundary_policy),
+            approved_entries=snapshot_path_blobs(wt, base_b, head_h, [".github/workflows/ci.yml"]),
+        )
+
+        # 1. Target advances ONLY on app/service.py (.github/workflows/ci.yml untouched in T) ->
+        # `validate_and_stage_conflict_resolution(..., grant=grant)` MUST succeed!
+        (temp_repo / "app" / "service.py").write_text(
+            "def greet():\n    return 'main-1'\n", encoding="utf-8"
+        )
+        _git(temp_repo, "add", "app/service.py")
+        _git(temp_repo, "commit", "-m", "chore: advance main app/service.py")
+        target_t1 = _git(temp_repo, "rev-parse", "main")
+
+        start1 = sandbox.begin_conflict_merge(wt, target_t1, head_h)
+        assert start1.status == "conflict" and start1.active_merge is not None
+        (wt / "app" / "service.py").write_text(
+            "def greet():\n    return 'merged-1'\n", encoding="utf-8"
+        )
+        stage1 = sandbox.validate_and_stage_conflict_resolution(
+            start1.active_merge,
+            spec,
+            grant=grant,
+            spec_sha=compute_spec_sha(spec),
+        )
+        assert stage1.ok is True, stage1.reason
+        assert stage1.boundary_check is not None
+        assert ".github/workflows/ci.yml" in stage1.boundary_check.verified_approved_paths
+        sandbox.abort_conflict_merge(start1.active_merge)
+
+        # 2. Target ALSO edits `.github/workflows/ci.yml` -> grant blob no longer matches T ->
+        # `resolve_merge_conflict` MUST abort and emit a NON-WAIVABLE retry pause!
+        (temp_repo / ".github" / "workflows" / "ci.yml").write_text(
+            "name: CI main v2\n", encoding="utf-8"
+        )
+        _git(temp_repo, "add", ".github/workflows/ci.yml")
+        _git(temp_repo, "commit", "-m", "chore: main edits ci.yml")
+        target_t2 = _git(temp_repo, "rev-parse", "main")
+
+        engine = WorkflowEngine(
+            repo_root=temp_repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=runtime_store,
+            sandbox=sandbox,
+            runner=MockRunner(),
+            host=LocalGitAdapter(temp_repo, runtime_store),
+        )
+        run = runtime_store.create_run(
+            RunRecord(
+                id="run-grant-conflict",
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                branch_name="fc/conflict-grant",
+                target_branch="main",
+                worktree_path=str(wt),
+                base_sha=base_b,
+                head_sha=head_h,
+                boundary_approval=grant,
+            )
+        )
+        outcome = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run,
+            worktree_path=wt,
+            target_sha=target_t2,
+            head_sha=head_h,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, spec, target_repo_root=temp_repo),
+            coding_runner=MockRunner(),
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert outcome.resolved is False
+        assert outcome.run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert outcome.run.boundary_check is not None
+        assert outcome.run.boundary_check.waivable is False
+        assert (
+            BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE
+            in outcome.run.boundary_check.nonwaivable_reasons
+        )
+        assert outcome.run.suggested_cli is not None
+        assert "run retry" in outcome.run.suggested_cli
+    finally:
+        sandbox.cleanup_worktree(wt)

@@ -534,6 +534,8 @@ def run_boundary_resumed_spec(
     pause_payload = lookup_boundary_pause_event_payload(runtime, run) or {}
     raw_paused_remote = pause_payload.get("paused_remote_branch_sha")
     paused_remote_sha = raw_paused_remote if isinstance(raw_paused_remote, str) else None
+    raw_paused_pr_head = pause_payload.get("paused_pr_head_sha")
+    paused_pr_head_sha = raw_paused_pr_head if isinstance(raw_paused_pr_head, str) else None
     live_head = runtime.sandbox.get_head_sha(wt).strip().lower()
     existing_pr, remote_err = check_boundary_resume_remote_pr_head(
         runtime,
@@ -542,6 +544,7 @@ def run_boundary_resumed_spec(
         wt_path=wt,
         local_head_sha=live_head,
         paused_remote_branch_sha=paused_remote_sha,
+        paused_pr_head_sha=paused_pr_head_sha,
         prev_head_sha=prev_head_sha,
         fetch=True,
     )
