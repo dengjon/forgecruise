@@ -708,32 +708,37 @@ def merge_and_dedupe_shard_findings(
     run_id: str,
     round_num: int,
     wall_duration_ms: int | None = None,
+    source_shards: list[tuple[int, ...]] | None = None,
 ) -> ReviewResult:
-    """Merge and deduplicate findings across parallel shard reviews deterministically."""
-    merged: list[ReviewFinding] = []
-    for result in shard_results:
+    """Merge reports, optionally returning the contributing shard indices in final order."""
+    merged: list[tuple[ReviewFinding, list[int]]] = []
+    for shard_idx, result in enumerate(shard_results):
         # Match each previous shard finding at most once in this shard.
         available = dict(enumerate(merged))
         for finding in result.findings:
             matched_idx: int | None = None
-            for idx, existing in available.items():
+            for idx, (existing, _) in available.items():
                 if _findings_are_duplicates(existing, finding):
                     matched_idx = idx
                     break
             if matched_idx is not None:
-                merged[matched_idx] = _merge_two_findings(available.pop(matched_idx), finding)
+                existing, sources = available.pop(matched_idx)
+                sources.append(shard_idx)
+                merged[matched_idx] = _merge_two_findings(existing, finding), sources
             else:
-                merged.append(finding)
+                merged.append((finding, [shard_idx]))
 
     merged.sort(
-        key=lambda item: (
-            -_SEVERITY_RANK[item.severity],
-            (_normalize_rel_path(item.file_path) or "").lower(),
-            item.line if item.line is not None else 0,
-            item.category.strip().lower(),
-            item.title.strip().lower(),
+        key=lambda pair: (
+            -_SEVERITY_RANK[pair[0].severity],
+            (_normalize_rel_path(pair[0].file_path) or "").lower(),
+            pair[0].line if pair[0].line is not None else 0,
+            pair[0].category.strip().lower(),
+            pair[0].title.strip().lower(),
         )
     )
+    if source_shards is not None:
+        source_shards[:] = [tuple(sources) for _, sources in merged]
 
     reindexed = [
         item.model_copy(
@@ -743,7 +748,7 @@ def merge_and_dedupe_shard_findings(
                 "round_num": round_num,
             }
         )
-        for idx, item in enumerate(merged, start=1)
+        for idx, (item, _) in enumerate(merged, start=1)
     ]
 
     blocking_count = sum(1 for item in reindexed if item.severity.blocks_merge)
@@ -2060,13 +2065,14 @@ class ReviewOrchestrator:
         request: ReviewRequest,
         *,
         stop_event: threading.Event | None = None,
+        retry_transient: bool = True,
     ) -> ReviewResult:
-        """Invoke `runner.run_review` bounded by `agent_call_semaphore` when configured."""
+        """Invoke the runner with a shared slot and no retries for Council Judge batches."""
         sub_stop = resolve_subprocess_stop_event(stop_event)
 
         # Release the shared agent slot while this individual call backs off.
         wait_event = sub_stop if sub_stop is not None else threading.Event()
-        delays = iter(_REVIEW_RETRY_DELAYS)
+        delays = iter(_REVIEW_RETRY_DELAYS if retry_transient else ())
         while True:
             try:
                 if self.agent_call_semaphore is None:
@@ -2333,13 +2339,13 @@ class ReviewOrchestrator:
         ) -> tuple[bool, bool]:
             if runner is None or isinstance(runner, OrcaAgentRunner):
                 return False, False
-            kind = (declared_kind or infer_runner_kind(runner)).strip().lower()
             actual_kind = infer_runner_kind(runner).strip().lower()
-            if kind == "orca" or actual_kind == "orca":
-                return False, False
-            if mode == "auto" and (
-                isinstance(runner, MockRunner) or kind == "mock" or actual_kind == "mock"
+            # A preset cannot turn the primary into a peer of a different kind.
+            if actual_kind == "orca" or (
+                declared_kind is not None and actual_kind != declared_kind
             ):
+                return False, False
+            if mode == "auto" and (isinstance(runner, MockRunner) or actual_kind == "mock"):
                 return False, True
             return True, False
 
@@ -2634,6 +2640,21 @@ class ReviewOrchestrator:
                 prev_head_sha=prev_head_sha if use_delta else None,
                 allow_worktree_head=allow_worktree_head,
             )
+            if use_delta:
+                # A current blob cannot replace a missing incremental hunk, especially
+                # when a fix deletes code introduced after the original base.
+                hunks = extract_delta_hunk_lines(batch_diff)
+                delta_paths = {_normalize_rel_path(path) for path in changed_files}
+                for candidate in batch_candidates:
+                    path = _normalize_rel_path(candidate.file_path)
+                    if path in delta_paths and (not path or not any(hunks.get(path, ()))):
+                        missing_context_ids.add(candidate.id)
+                    for anchor in (candidate.changed_anchor, candidate.impact_anchor):
+                        if anchor is None or anchor.side != "prev":
+                            continue
+                        deleted, _ = hunks.get(anchor.file_path, (set(), set()))
+                        if not any(anchor.start_line <= n <= anchor.end_line for n in deleted):
+                            missing_context_ids.add(candidate.id)
             if missing_context_ids:
                 for fid in sorted(missing_context_ids):
                     unadjudicated_ids.append(fid)
@@ -2654,6 +2675,9 @@ class ReviewOrchestrator:
                 f"{binding.identity.runner_kind}/{binding.identity.requested_model or 'default'}"
             )
 
+            # Skeptic prompts and their read-only patch files both use diff_text.
+            if use_delta:
+                batch_diff = f"# Incremental delta {prev_head_sha}..{head_sha}\n{batch_diff}"
             batch_request = ReviewRequest(
                 run_id=run_id,
                 spec=spec,
@@ -2669,8 +2693,6 @@ class ReviewOrchestrator:
                 review_mode=ReviewMode.SKEPTIC_VERIFY,
                 stage=stage,
                 prev_head_sha=prev_head_sha if use_delta else None,
-                delta_diff_text="",
-                delta_changed_files=[],
                 prior_findings=batch_eligible,
                 timeout_sec=effective_review_timeout,
                 model=binding.model,
@@ -2682,7 +2704,7 @@ class ReviewOrchestrator:
             batch_result: ReviewResult | None = None
             try:
                 batch_result = self._invoke_review(
-                    binding.runner, batch_request, stop_event=stop_event
+                    binding.runner, batch_request, stop_event=stop_event, retry_transient=False
                 )
             except Exception as exc:
                 batch_exc = exc
@@ -2694,6 +2716,8 @@ class ReviewOrchestrator:
                     f"{round_num} (snapshot {batch_before[:12]} -> {batch_after[:12]})."
                 ) from batch_exc
 
+            if isinstance(batch_exc, ReadOnlyReviewViolationError):
+                raise batch_exc
             immediate = resolve_subprocess_stop_event(stop_event)
             if immediate is not None and immediate.is_set():
                 raise RuntimeError("Council Judge review cancelled") from batch_exc
@@ -3559,8 +3583,8 @@ class ReviewOrchestrator:
                 head_sha=head_sha,
                 round_num=round_num,
                 stage=stage,
-                diff_text=diff_text,
-                changed_files=changed_files,
+                diff_text=delta_diff_text if council_judge_mode else diff_text,
+                changed_files=delta_changed_files if council_judge_mode else changed_files,
                 prev_head_sha=prev_head_sha,
                 use_delta=True,
                 include_working_tree=False,
@@ -4037,11 +4061,6 @@ class ReviewOrchestrator:
             if use_blocking_council:
                 assert council_plan is not None and council_plan.trigger is not None
                 trigger_reason = council_plan.trigger
-                seat_runner_fn = (
-                    None
-                    if council_member_targets is not None
-                    else (council_runner_resolver or (lambda _idx, _member: self.runner))
-                )
 
                 def _check_worktree_integrity() -> str | None:
                     current = self.sandbox.snapshot_worktree_state(worktree_path)
@@ -4073,8 +4092,7 @@ class ReviewOrchestrator:
                         member_model=member.model,
                         member_effort=member.effort,
                     ),
-                    runner_for_member_fn=seat_runner_fn,
-                    member_targets=council_member_targets,
+                    member_targets=effective_council_targets,
                     primary_target=council_primary_target,
                     invoke_fn=self._invoke_review_once,
                     stop_event=stop_event,
@@ -4224,6 +4242,7 @@ class ReviewOrchestrator:
                 CouncilExecutionResult(
                     plan=council_result.plan,
                     seat_results=council_result.seat_results,
+                    contributing_seats=council_result.contributing_seats,
                     findings=list(final_out.findings),
                     merged_result=final_out,
                     verdict=final_verdict,

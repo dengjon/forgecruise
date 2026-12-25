@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ from forgecruise.models import (
     RunPhase,
     RunRecord,
     RunReviewAuditState,
+    SkepticExecutionSummary,
     SpecContract,
     StepKind,
     StepStatus,
@@ -219,6 +220,7 @@ def _verify_prior_council_review_history(
         or council_plan is None
         or not council_plan.is_blocking
         or round_num < 1
+        or not base_sha.strip()
         or not prev_head_sha
         or prior_findings is None
     ):
@@ -232,49 +234,53 @@ def _verify_prior_council_review_history(
     if not events:
         return False
 
-    has_council_baseline = False
-    completed_by_head: dict[str, tuple[int, int | None]] = {}
+    # Events are chronological. A later attempt supersedes the previous evidence
+    # for that round, including when it failed or used different refs.
+    completed: tuple[int, str, int] | None = None
     for ev in events:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
-        if payload.get("stage") != "converge" or payload.get("plan_digest") != expected_digest:
-            continue
-        ev_base = payload.get("base_sha")
-        if isinstance(ev_base, str) and ev_base and ev_base != base_sha:
+        if payload.get("stage") != stage:
             continue
         ev_round = payload.get("round")
-        if isinstance(ev_round, bool) or not isinstance(ev_round, int):
+        if type(ev_round) is not int or not 0 <= ev_round < round_num:
             continue
-        if ev_round < 0 or ev_round >= round_num:
+        parent, completed = completed, None
+        if payload.get("plan_digest") != expected_digest or payload.get("base_sha") != base_sha:
             continue
         ev_head = payload.get("head_sha")
         if not isinstance(ev_head, str) or not ev_head.strip():
             continue
-        raw_blocking = payload.get("blocking_findings")
-        ev_blocking = (
-            raw_blocking
-            if isinstance(raw_blocking, int) and not isinstance(raw_blocking, bool)
-            else None
-        )
+        count = payload.get("blocking_findings")
+        if type(count) is not int or count < 0:
+            continue
 
         if ev.event_type == "review.council_completed":
-            if payload.get("mode") != "blocking":
+            expected_verdict = (
+                CouncilVerdict.DO_NOT_MERGE_RECOMMENDED if count else CouncilVerdict.READY_TO_MERGE
+            )
+            if (
+                payload.get("mode") != "blocking"
+                or payload.get("verdict") != expected_verdict.value
+                or payload.get("complete", True) is not True
+            ):
                 continue
-            if payload.get("verdict") == CouncilVerdict.INCOMPLETE.value:
-                continue
-            has_council_baseline = True
-            completed_by_head[ev_head.strip()] = (ev_round, ev_blocking)
         elif ev.event_type == "review.frozen_delta_completed":
-            if payload.get("complete") is not True:
+            if (
+                payload.get("complete") is not True
+                or parent is None
+                or ev_round != parent[0] + 1
+                or payload.get("prev_head_sha") != parent[1]
+            ):
                 continue
-            ev_prev = payload.get("prev_head_sha")
-            if not isinstance(ev_prev, str) or ev_prev.strip() not in completed_by_head:
-                continue
-            completed_by_head[ev_head.strip()] = (ev_round, ev_blocking)
+        else:
+            continue
+        completed = (ev_round, ev_head, count)
 
-    if not has_council_baseline or prev_head_sha not in completed_by_head:
+    if completed is None:
         return False
-
-    prior_round, prior_event_blocking = completed_by_head[prev_head_sha]
+    prior_round, prior_head, prior_event_blocking = completed
+    if prior_round != round_num - 1 or prior_head != prev_head_sha:
+        return False
     stage_prefix = f"{run_id}-{stage}-r{prior_round}-"
     stage_re = re.compile(rf"^{re.escape(run_id)}-(.+)-r\d+-")
     persisted_prior: list[ReviewFinding] = []
@@ -286,13 +292,27 @@ def _verify_prior_council_review_history(
             persisted_prior.append(item)
 
     persisted_ledger = build_issue_ledger(persisted_prior)
-    if prior_event_blocking is not None and prior_event_blocking != len(persisted_ledger):
+    passed_ledger = build_issue_ledger(prior_findings)
+    if prior_event_blocking != len(persisted_ledger) or len(passed_ledger) != len(persisted_ledger):
         return False
 
-    passed_ledger = build_issue_ledger(prior_findings)
-    if {item.id for item in passed_ledger} != {item.id for item in persisted_ledger}:
-        return False
-    return not any(item.round_num != prior_round for item in passed_ledger)
+    # IDs are positional. Compare the stored defect and evidence, excluding transient
+    # anchors, project metadata and derived cross-round presentation fields.
+    def ledger_records(items: list[ReviewFinding]) -> dict[str, dict[str, Any]]:
+        return {
+            item.id: item.model_dump(
+                exclude={
+                    "changed_anchor",
+                    "impact_anchor",
+                    "project_id",
+                    "delta",
+                    "previous_severity",
+                }
+            )
+            for item in items
+        }
+
+    return ledger_records(passed_ledger) == ledger_records(persisted_ledger)
 
 
 def _format_frozen_delta_review_comment(
@@ -424,6 +444,167 @@ class CoverageWarningTracker:
                 )
                 self.posted.add(warning_body)
         self.pending.clear()
+
+
+def _skeptic_event_summaries(summary: SkepticExecutionSummary) -> Iterator[SkepticExecutionSummary]:
+    """Harness counts all submitted candidates, but only verdicts from completed calls."""
+    if not summary.batches and len(set(summary.unadjudicated_reasons.values())) <= 1:
+        yield summary
+        return
+
+    submitted: set[str] = set()
+    for batch in summary.batches:
+        ids = batch.submitted_finding_ids
+        submitted.update(ids)
+        reasons = {
+            fid: summary.unadjudicated_reasons[fid]
+            for fid in ids
+            if fid in summary.unadjudicated_reasons
+        }
+        yield SkepticExecutionSummary(
+            mode=summary.mode,
+            invoked=True,
+            completed=batch.completed,
+            candidate_count=len(ids),
+            confirmed_count=batch.unchanged_confirmed_count + batch.severity_reduced_count,
+            unchanged_confirmed_count=batch.unchanged_confirmed_count,
+            severity_reduced_count=batch.severity_reduced_count,
+            refuted_count=batch.refuted_count,
+            unadjudicated_count=batch.unadjudicated_count,
+            relation=batch.relation,
+            reviewer_identity=summary.reviewer_identity,
+            verifier_identity=batch.verifier_identity,
+            batches=[batch],
+            unadjudicated_finding_ids=list(reasons),
+            unadjudicated_reasons=reasons,
+            verdict_rationales={
+                fid: summary.verdict_rationales[fid]
+                for fid in ids
+                if fid in summary.verdict_rationales
+            },
+        )
+
+    skipped: dict[str, list[str]] = {}
+    for fid, reason in summary.unadjudicated_reasons.items():
+        if fid not in submitted:
+            skipped.setdefault(reason, []).append(fid)
+    for reason, skipped_ids in skipped.items():
+        yield SkepticExecutionSummary(
+            mode=summary.mode,
+            skip_reason=reason,
+            candidate_count=len(skipped_ids),
+            unadjudicated_count=len(skipped_ids),
+            unadjudicated_finding_ids=skipped_ids,
+            unadjudicated_reasons=dict.fromkeys(skipped_ids, reason),
+            reviewer_identity=summary.reviewer_identity,
+            verifier_identity=None if submitted else summary.verifier_identity,
+            relation=None if submitted else summary.relation,
+        )
+
+
+def _emit_skeptic_event(
+    runtime: EngineRuntime,
+    *,
+    spec: SpecContract,
+    run_id: str,
+    round_num: int,
+    skeptic_summary: SkepticExecutionSummary,
+    verdicts_total: int,
+) -> None:
+    if skeptic_summary.invoked:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_verified",
+            redact_text(
+                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
+                f"{skeptic_summary.unchanged_confirmed_count} unchanged confirmed, "
+                f"{skeptic_summary.severity_reduced_count} severity reduced, "
+                f"{skeptic_summary.refuted_count} refuted, "
+                f"{skeptic_summary.unadjudicated_count} unadjudicated "
+                f"(candidates={skeptic_summary.candidate_count}, "
+                f"completed={skeptic_summary.completed})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "invoked": True,
+                "completed": skeptic_summary.completed,
+                "candidates": skeptic_summary.candidate_count,
+                "confirmed": skeptic_summary.confirmed_count,
+                "unchanged_confirmed": skeptic_summary.unchanged_confirmed_count,
+                "severity_reduced": skeptic_summary.severity_reduced_count,
+                "refuted": skeptic_summary.refuted_count,
+                "unadjudicated": skeptic_summary.unadjudicated_count,
+                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
+                "unadjudicated_reasons": {
+                    fid: redact_text(reason)
+                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
+                },
+                "verdict_rationales": {
+                    fid: redact_text(rat) for fid, rat in skeptic_summary.verdict_rationales.items()
+                },
+                "batches": [
+                    {
+                        "verifier_runner": batch.verifier_identity.runner_kind,
+                        "verifier_model": batch.verifier_identity.requested_model,
+                        "verifier_certainty": batch.verifier_identity.identity_certainty,
+                        "relation": batch.relation,
+                        "submitted_finding_ids": list(batch.submitted_finding_ids),
+                        "completed": batch.completed,
+                        "unchanged_confirmed": batch.unchanged_confirmed_count,
+                        "severity_reduced": batch.severity_reduced_count,
+                        "refuted": batch.refuted_count,
+                        "unadjudicated": batch.unadjudicated_count,
+                        "error": redact_text(batch.error) if batch.error else None,
+                    }
+                    for batch in skeptic_summary.batches
+                ],
+                "verdicts_total": verdicts_total,
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
+    elif skeptic_summary.candidate_count > 0 and skeptic_summary.skip_reason is not None:
+        rev_id = skeptic_summary.reviewer_identity
+        ver_id = skeptic_summary.verifier_identity
+        runtime.store.append_event(
+            "review.skeptic_skipped",
+            redact_text(
+                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
+                f"(reason={skeptic_summary.skip_reason}, "
+                f"candidates={skeptic_summary.candidate_count}, "
+                f"unadjudicated={skeptic_summary.unadjudicated_count})."
+            ),
+            spec_id=spec.id,
+            run_id=run_id,
+            payload={
+                "round": round_num,
+                "mode": skeptic_summary.mode,
+                "skip_reason": skeptic_summary.skip_reason,
+                "candidates": skeptic_summary.candidate_count,
+                "unadjudicated": skeptic_summary.unadjudicated_count,
+                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
+                "unadjudicated_reasons": {
+                    fid: redact_text(reason)
+                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
+                },
+                "relation": skeptic_summary.relation,
+                "reviewer_runner": rev_id.runner_kind if rev_id else None,
+                "reviewer_model": rev_id.requested_model if rev_id else None,
+                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
+                "verifier_runner": ver_id.runner_kind if ver_id else None,
+                "verifier_model": ver_id.requested_model if ver_id else None,
+                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
+            },
+        )
 
 
 def run_convergent_review(
@@ -581,106 +762,20 @@ def run_convergent_review(
             plan=eff_plan,
             result=result,
         )
-    skeptic_summary = result.skeptic_summary
-    if skeptic_summary is not None and skeptic_summary.invoked:
-        rev_id = skeptic_summary.reviewer_identity
-        ver_id = skeptic_summary.verifier_identity
-        runtime.store.append_event(
-            "review.skeptic_verified",
-            redact_text(
-                f"Skeptic Verifier audited round {round_num} findings for {spec.id}: "
-                f"{skeptic_summary.unchanged_confirmed_count} unchanged confirmed, "
-                f"{skeptic_summary.severity_reduced_count} severity reduced, "
-                f"{skeptic_summary.refuted_count} refuted, "
-                f"{skeptic_summary.unadjudicated_count} unadjudicated "
-                f"(candidates={skeptic_summary.candidate_count}, "
-                f"completed={skeptic_summary.completed})."
-            ),
-            spec_id=spec.id,
-            run_id=run_id,
-            payload={
-                "round": round_num,
-                "mode": skeptic_summary.mode,
-                "invoked": True,
-                "completed": skeptic_summary.completed,
-                "candidates": skeptic_summary.candidate_count,
-                "confirmed": skeptic_summary.confirmed_count,
-                "unchanged_confirmed": skeptic_summary.unchanged_confirmed_count,
-                "severity_reduced": skeptic_summary.severity_reduced_count,
-                "refuted": skeptic_summary.refuted_count,
-                "unadjudicated": skeptic_summary.unadjudicated_count,
-                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
-                "unadjudicated_reasons": {
-                    fid: redact_text(reason)
-                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
-                },
-                "verdict_rationales": {
-                    fid: redact_text(rat) for fid, rat in skeptic_summary.verdict_rationales.items()
-                },
-                "batches": [
-                    {
-                        "verifier_runner": batch.verifier_identity.runner_kind,
-                        "verifier_model": batch.verifier_identity.requested_model,
-                        "verifier_certainty": batch.verifier_identity.identity_certainty,
-                        "relation": batch.relation,
-                        "submitted_finding_ids": list(batch.submitted_finding_ids),
-                        "completed": batch.completed,
-                        "unchanged_confirmed": batch.unchanged_confirmed_count,
-                        "severity_reduced": batch.severity_reduced_count,
-                        "refuted": batch.refuted_count,
-                        "unadjudicated": batch.unadjudicated_count,
-                        "error": redact_text(batch.error) if batch.error else None,
-                    }
-                    for batch in skeptic_summary.batches
-                ],
-                "verdicts_total": len(result.verdicts),
-                "relation": skeptic_summary.relation,
-                "reviewer_runner": rev_id.runner_kind if rev_id else None,
-                "reviewer_model": rev_id.requested_model if rev_id else None,
-                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
-                "verifier_runner": ver_id.runner_kind if ver_id else None,
-                "verifier_model": ver_id.requested_model if ver_id else None,
-                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
-            },
-        )
-    elif (
-        skeptic_summary is not None
-        and not skeptic_summary.invoked
-        and skeptic_summary.candidate_count > 0
-        and skeptic_summary.skip_reason is not None
-    ):
-        rev_id = skeptic_summary.reviewer_identity
-        ver_id = skeptic_summary.verifier_identity
-        runtime.store.append_event(
-            "review.skeptic_skipped",
-            redact_text(
-                f"Skeptic Verifier skipped round {round_num} for {spec.id} "
-                f"(reason={skeptic_summary.skip_reason}, "
-                f"candidates={skeptic_summary.candidate_count}, "
-                f"unadjudicated={skeptic_summary.unadjudicated_count})."
-            ),
-            spec_id=spec.id,
-            run_id=run_id,
-            payload={
-                "round": round_num,
-                "mode": skeptic_summary.mode,
-                "skip_reason": skeptic_summary.skip_reason,
-                "candidates": skeptic_summary.candidate_count,
-                "unadjudicated": skeptic_summary.unadjudicated_count,
-                "unadjudicated_finding_ids": list(skeptic_summary.unadjudicated_finding_ids),
-                "unadjudicated_reasons": {
-                    fid: redact_text(reason)
-                    for fid, reason in skeptic_summary.unadjudicated_reasons.items()
-                },
-                "relation": skeptic_summary.relation,
-                "reviewer_runner": rev_id.runner_kind if rev_id else None,
-                "reviewer_model": rev_id.requested_model if rev_id else None,
-                "reviewer_certainty": rev_id.identity_certainty if rev_id else None,
-                "verifier_runner": ver_id.runner_kind if ver_id else None,
-                "verifier_model": ver_id.requested_model if ver_id else None,
-                "verifier_certainty": ver_id.identity_certainty if ver_id else None,
-            },
-        )
+    if result.skeptic_summary is not None:
+        for summary in _skeptic_event_summaries(result.skeptic_summary):
+            _emit_skeptic_event(
+                runtime,
+                spec=spec,
+                run_id=run_id,
+                round_num=round_num,
+                skeptic_summary=summary,
+                verdicts_total=(
+                    summary.confirmed_count + summary.refuted_count
+                    if summary.batches
+                    else len(result.verdicts)
+                ),
+            )
     elif result.verdicts or any(
         f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in result.findings
     ):

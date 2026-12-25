@@ -419,7 +419,7 @@ class _SkepticVerdictSchemaItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     finding_id: str
-    confirmed: bool
+    confirmed: bool = Field(strict=True)
     adjusted_severity: FindingSeverity | None = None
     rationale: str
 
@@ -897,6 +897,12 @@ def _format_candidate_findings_for_skeptic(candidates: list[ReviewFinding]) -> s
             lines.append(f"  Claimed evidence_trace: {finding.evidence_trace}")
         if finding.spec_clause:
             lines.append(f"  Claimed spec_clause: {finding.spec_clause}")
+        for label, anchor in (
+            ("changed_anchor", finding.changed_anchor),
+            ("impact_anchor", finding.impact_anchor),
+        ):
+            if anchor is not None:
+                lines.append(f"  Claimed {label}: {anchor.model_dump_json()}")
     return "\n".join(lines)
 
 
@@ -1546,45 +1552,25 @@ def verdicts_from_structured(
     data: dict[str, Any],
 ) -> tuple[str, list[FindingVerificationVerdict]]:
     """Convert structured skeptic verification JSON mapping into validated verdict models."""
-    summary = str(data.get("summary") or "Skeptic verification completed")
-    raw_verdicts = data.get("verdicts")
-    if not isinstance(raw_verdicts, list):
-        raise RunnerExecutionError("Expected 'verdicts' array in skeptic verification JSON")
+    try:
+        batch = _SkepticVerdictSchema.model_validate(data)
+    except ValidationError as exc:
+        raise RunnerExecutionError("Malformed skeptic verification JSON") from exc
 
     verdicts: list[FindingVerificationVerdict] = []
-    for item in raw_verdicts:
-        if not isinstance(item, dict):
-            raise RunnerExecutionError("Expected objects in 'verdicts' array")
-        raw_fid = item.get("finding_id")
-        finding_id = str(raw_fid).strip() if raw_fid is not None else ""
+    for item in batch.verdicts:
+        finding_id = item.finding_id.strip()
         if not finding_id:
-            continue
-
-        raw_confirmed = item.get("confirmed")
-        if isinstance(raw_confirmed, bool):
-            confirmed = raw_confirmed
-        elif isinstance(raw_confirmed, str):
-            confirmed = raw_confirmed.strip().lower() != "false"
-        else:
-            confirmed = True
-
-        raw_adj = item.get("adjusted_severity")
-        adjusted_severity: FindingSeverity | None = None
-        if raw_adj is not None:
-            adj_str = str(raw_adj).strip().lower()
-            if adj_str in FindingSeverity._value2member_map_:
-                adjusted_severity = FindingSeverity(adj_str)
-
-        rationale = str(item.get("rationale") or "").strip()
+            raise RunnerExecutionError("Blank finding_id in skeptic verification JSON")
         verdicts.append(
             FindingVerificationVerdict(
                 finding_id=finding_id,
-                confirmed=confirmed,
-                adjusted_severity=adjusted_severity,
-                rationale=rationale,
+                confirmed=item.confirmed,
+                adjusted_severity=item.adjusted_severity,
+                rationale=item.rationale.strip(),
             )
         )
-    return summary, verdicts
+    return batch.summary, verdicts
 
 
 def ledger_resolutions_from_structured(

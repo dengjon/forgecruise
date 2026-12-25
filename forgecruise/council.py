@@ -320,6 +320,7 @@ class CouncilExecutionResult:
     complete: bool
     duration_ms: int
     error_summary: str = ""
+    contributing_seats: tuple[tuple[int, ...], ...] = ()
 
     @property
     def failed_seats(self) -> tuple[CouncilSeatResult, ...]:
@@ -338,8 +339,15 @@ class CouncilExecutionResult:
 
     @property
     def executed_reviewer_identities(self) -> tuple[tuple[str, str | None], ...]:
+        return self._reviewer_identities()
+
+    def _reviewer_identities(
+        self, reporters: set[int] | None = None
+    ) -> tuple[tuple[str, str | None], ...]:
         seen: list[tuple[str, str | None]] = []
         for seat in self.seat_results:
+            if reporters is not None and seat.seat_index not in reporters:
+                continue
             if (
                 seat.status != "ok"
                 or seat.review_result is None
@@ -359,34 +367,26 @@ class CouncilExecutionResult:
         self, findings: Sequence[ReviewFinding]
     ) -> tuple[tuple[str, str | None], ...]:
         """Return executed `(runner_kind, executed_model)` identities contributing to `findings`."""
-        from forgecruise.review import _findings_are_duplicates
+        # Fuzzy matching is not transitive. Follow the actual merge even when a later
+        # report replaced the winner. Grounding and stage ID assignment preserve these fields.
+        if len(self.contributing_seats) != len(self.findings):
+            return self.executed_reviewer_identities if findings else ()
 
-        contributors: list[tuple[str, str | None]] = []
+        def key(item: ReviewFinding) -> tuple[str | None, int | None, str, str]:
+            return item.file_path, item.line, item.category, item.title
+
+        reporters: set[int] = set()
         for finding in findings:
-            matched_any = False
-            for seat in self.seat_results:
-                if (
-                    seat.status != "ok"
-                    or seat.review_result is None
-                    or seat.review_result.completion_status != ReviewCompletionStatus.COMPLETE
-                ):
-                    continue
-                eff_runner = seat_effective_runner_name(seat)
-                if eff_runner is None:
-                    continue
-                if any(
-                    _findings_are_duplicates(finding, raw) for raw in seat.review_result.findings
-                ):
-                    eff_model, _ = seat_effective_model_effort(seat)
-                    pair = (eff_runner, eff_model)
-                    if pair not in contributors:
-                        contributors.append(pair)
-                    matched_any = True
-            if not matched_any:
-                for pair in self.executed_reviewer_identities:
-                    if pair not in contributors:
-                        contributors.append(pair)
-        return tuple(contributors)
+            matches = [
+                indices
+                for merged, indices in zip(self.findings, self.contributing_seats, strict=True)
+                if key(merged) == key(finding)
+            ]
+            if len(matches) != 1 or not matches[0]:
+                return self.executed_reviewer_identities
+            reporters.update(matches[0])
+
+        return self._reviewer_identities(reporters)
 
 
 class CouncilIncompleteError(RuntimeError):
@@ -2081,8 +2081,10 @@ def execute_council_seats(
     )
 
     succeeded_results = [item.review_result for item in valid_seats if item.review_result]
+    source_shards: list[tuple[int, ...]] = []
     merged = merge_and_dedupe_shard_findings(
         succeeded_results,
+        source_shards=source_shards,
         run_id=run_id,
         round_num=round_num,
     )
@@ -2148,6 +2150,9 @@ def execute_council_seats(
     return CouncilExecutionResult(
         plan=plan,
         seat_results=tuple(seat_results),
+        contributing_seats=tuple(
+            tuple(valid_seats[i].seat_index for i in sources) for sources in source_shards
+        ),
         findings=list(merged.findings),
         merged_result=merged,
         verdict=verdict,
