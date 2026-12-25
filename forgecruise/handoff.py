@@ -24,10 +24,12 @@ from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
+    NeedsHumanGate,
     SpecContract,
     SpecStatus,
     compute_spec_sha,
 )
+from forgecruise.projections import redact_handoff_envelope
 from forgecruise.specs import FilesystemSpecStore, SpecNotFoundError
 from forgecruise.workspace import build_sanitized_env
 
@@ -90,6 +92,14 @@ _UNSET: Any = object()
 
 class HandoffError(RuntimeError):
     """Raised when `fc/state` handoff operations or control-plane Git sync fail."""
+
+
+def _envelope_for_write(envelope: HandoffEnvelope) -> HandoffEnvelope:
+    """Never persist a secret or substitute a shared redaction marker for a CAS owner."""
+    safe = redact_handoff_envelope(envelope)
+    if safe.executor_host != envelope.executor_host:
+        raise HandoffError("Sensitive executor_host rejected. Configure a non-secret host_id.")
+    return safe
 
 
 class ClaimConflictError(HandoffError):
@@ -309,6 +319,9 @@ def _can_publish_over(
     expected_spec_sha: str | None = None,
     expected_stage: HandoffStage | None = None,
     expected_state: HandoffState | None = None,
+    expected_gate: NeedsHumanGate | None = None,
+    expected_head_sha: str | None = None,
+    expected_executor_host: str | None = None,
     concurrent_change: bool = False,
 ) -> bool:
     """Strict ownership-enforcing publish predicate without unsafe same-host overwrite."""
@@ -320,6 +333,9 @@ def _can_publish_over(
             or expected_spec_sha is not None
             or expected_stage is not None
             or expected_state is not None
+            or expected_gate is not None
+            or expected_head_sha is not None
+            or expected_executor_host is not None
         )
     if existing.state == HandoffState.MERGED and incoming.state != HandoffState.MERGED:
         return False
@@ -330,6 +346,12 @@ def _can_publish_over(
     if expected_stage is not None and existing.stage != expected_stage:
         return False
     if expected_state is not None and existing.state != expected_state:
+        return False
+    if expected_gate is not None and existing.gate != expected_gate:
+        return False
+    if expected_head_sha is not None and existing.head_sha != expected_head_sha:
+        return False
+    if expected_executor_host is not None and existing.executor_host != expected_executor_host:
         return False
 
     if _is_converge_takeover(existing, incoming):
@@ -1251,6 +1273,7 @@ class GitStateChannel:
         execution_id: str | None = None,
     ) -> HandoffEnvelope:
         """Atomically claim a Spec on `fc/state` using OS-locked ownership-enforcing CAS."""
+        envelope = _envelope_for_write(envelope)
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
         commit_msg = (
             f"fc(state): claim {envelope.spec_id} by {envelope.executor_host} "
@@ -1317,8 +1340,12 @@ class GitStateChannel:
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
+        expected_gate: NeedsHumanGate | None = None,
+        expected_head_sha: str | None = None,
+        expected_executor_host: str | None = None,
     ) -> HandoffEnvelope:
         """Publish an updated envelope to `fc/state` with strict ownership & CAS checks."""
+        envelope = _envelope_for_write(envelope)
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
         commit_msg = (
             f"fc(state): {envelope.spec_id} -> {envelope.stage.value}/{envelope.state.value} "
@@ -1363,6 +1390,9 @@ class GitStateChannel:
                 expected_spec_sha=expected_spec_sha,
                 expected_stage=expected_stage,
                 expected_state=expected_state,
+                expected_gate=expected_gate,
+                expected_head_sha=expected_head_sha,
+                expected_executor_host=expected_executor_host,
                 concurrent_change=concurrent_change,
             ):
                 owner_label = existing.executor_host if existing is not None else "unknown"

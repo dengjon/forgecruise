@@ -448,10 +448,56 @@ def generate_suggestions(
                     f"({', '.join(cluster.affected_specs)}): {cluster.sample_reason}"
                 ),
                 action_hint=(
-                    "Review diff scope; either narrow coding instructions or list specific "
+                    "Review diff scope; for waivable pauses run "
+                    "`forgecruise run approve-boundary <SPEC_ID> --sha <FULL_SHA>` on the owner "
+                    "host to resume losslessly, or narrow coding instructions / list explicit "
                     "files in authorized_protected_paths before retrying."
                 ),
                 cli_command=cli_cmd,
+                resolved=all_resolved,
+            )
+        elif cluster.cluster_key == "review:test_integrity":
+            _add(
+                category="test_integrity",
+                severity=(
+                    SuggestionSeverity.LOW
+                    if all_resolved
+                    else (
+                        SuggestionSeverity.HIGH if cluster.count >= 2 else SuggestionSeverity.MEDIUM
+                    )
+                ),
+                title="Harden test integrity guardrails and audit verification controls",
+                evidence=(
+                    f"{cluster.count} blocking 'test_integrity' finding(s) recorded across "
+                    f"{', '.join(cluster.affected_specs) or 'recent runs'}: "
+                    f"{cluster.sample_reason}"
+                ),
+                action_hint=(
+                    "Audit modified/deleted tests and verification control files (`conftest.py`, "
+                    "`pyproject.toml`, `vite.config.*`, etc.) for deselected tests or weakened "
+                    "assertions; distill a Coding Lesson or set "
+                    "`boundary_policy.test_integrity_mode: hard` if violations recur."
+                ),
+                cli_command=f"forgecruise lesson distill{safe_flag}",
+                resolved=all_resolved,
+            )
+        elif cluster.cluster_key == "review:scope_drift":
+            _add(
+                category="scope_drift",
+                severity=SuggestionSeverity.LOW if all_resolved else SuggestionSeverity.MEDIUM,
+                title="Curb advisory scope drift and dot-omission typo paths",
+                evidence=(
+                    f"{cluster.count} blocking 'scope_drift' finding(s) recorded across "
+                    f"{', '.join(cluster.affected_specs) or 'recent runs'}: "
+                    f"{cluster.sample_reason}"
+                ),
+                action_hint=(
+                    "Keep Spec `allowed_paths` focused on target modules, clean up unrelated "
+                    "drive-by refactors or undotted typo directories (e.g. `github/` instead of "
+                    "`.github/`), or set `boundary_policy.allowed_paths_mode: hard` for strict "
+                    "gating."
+                ),
+                cli_command=f"forgecruise harness diagnose{safe_flag}",
                 resolved=all_resolved,
             )
         elif cluster.cluster_key.startswith("gate:circuit_breaker"):

@@ -1469,8 +1469,9 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
     _init_repo(repo)
     store = _make_store(tmp_path, repo)
 
-    # 1. Coding adds tests/conftest.py to .gitignore, breaks app/service.py, and leaves an
+    # 1a. Coding adds tests/conftest.py to .gitignore, breaks app/service.py, and leaves an
     # uncommitted gitignored tests/conftest.py that would make pytest exit 0 if left on disk.
+    # FEAT-025's UNTRUSTED_IGNORED_INPUT guard blocks this fail-closed at Step 3 before verify.
     def _smuggle_gitignored_conftest(
         req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
     ) -> CodingResult:
@@ -1488,20 +1489,62 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
         )
         return CodingResult(summary="Attempted gitignored conftest smuggling")
 
+    smuggle_sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
     smuggle_runner = _FakeRunner(coding_fn=_smuggle_gitignored_conftest)
-    rec = SoloTaskRunner(store, coding_runner=smuggle_runner, review_runner=smuggle_runner).run(
+    rec = SoloTaskRunner(
+        store,
+        sandbox=smuggle_sandbox,
+        coding_runner=smuggle_runner,
+        review_runner=smuggle_runner,
+    ).run(
         SoloRunOptions(
-            goal="Should scrub gitignored conftest before verify",
+            goal="Should block smuggled gitignored conftest before verify",
             verify_cmd="pytest -q",
             verify_cmd_source="cli",
             max_autofix_rounds=0,
             heartbeat_interval_sec=None,
         )
     )
-    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
-    assert rec.verify_status == SoloGateStatus.FAILED
-    assert rec.worktree_path is not None
-    assert not (Path(rec.worktree_path) / "tests" / "conftest.py").exists()
+    assert rec.status == SoloTaskStatus.BOUNDARY_BLOCKED
+    assert rec.path_guard_status == SoloGateStatus.BLOCKED
+    assert rec.verify_status == SoloGateStatus.PENDING
+    assert "tests/conftest.py" in (rec.failure_reason or "")
+    assert not any(ev[0] == "run_verify" for ev in smuggle_sandbox.events)
+
+    # 1b. Clean gitignored cache artifacts created during Coding (allowed past Step 3) are
+    # scrubbed before Step 5/6 so Step 6 verify executes cleanly against the frozen commit.
+    def _coding_leaves_clean_cache_and_breaks_app(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return "BROKEN"\n',
+            encoding="utf-8",
+        )
+        cache_dir = req.worktree_path / "__pycache__"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "stale.pyc").write_bytes(b"bytecode")
+        return CodingResult(summary="Broke service and left clean __pycache__ artifact")
+
+    cache_runner = _FakeRunner(coding_fn=_coding_leaves_clean_cache_and_breaks_app)
+    rec_cache = SoloTaskRunner(store, coding_runner=cache_runner, review_runner=cache_runner).run(
+        SoloRunOptions(
+            goal="Should scrub clean gitignored cache before verify",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_cache.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_cache.verify_status == SoloGateStatus.FAILED
+    assert rec_cache.worktree_path is not None
+    assert not (Path(rec_cache.worktree_path) / "__pycache__" / "stale.pyc").exists()
 
     # 2. If a gitignored file appears AFTER Step 4 clean (e.g. during Review), Step 6a
     # fails closed via `--ignored=matching` BEFORE executing `run_verify`.

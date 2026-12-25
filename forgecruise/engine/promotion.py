@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import re
 import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
-from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._review_ops import guard_final_audit_before_land
+from forgecruise.engine._planner_rules import promotion_members_ready
+from forgecruise.engine._promotion_ops import (
+    build_promotion_merge_base_hook,
+    compute_promotion_envelope_and_digest,
+    converge_and_land_promotion,
+    resume_promotion_after_boundary_approval,
+)
 from forgecruise.engine._runtime import EngineRuntime
-from forgecruise.engine.convergence import ConvergenceConfig, ConvergenceLoop
+from forgecruise.engine.convergence import ConvergenceLoop
 from forgecruise.engine.merge_queue import MergeQueue
 from forgecruise.handoff import ClaimConflictError
 from forgecruise.models import (
-    BaseSyncStrategy,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
-    NeedsHumanGate,
-    PathBoundaryCheck,
     RunPhase,
     RunRecord,
     RunStage,
@@ -34,18 +37,19 @@ from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
-class PromotionCoordinator:
-    """Drains, audits, reviews, and lands integration branch promotions via shared primitives."""
+class PromotionEnvelope:
+    """Resolve Promotion membership and authorization without constructing a merge queue."""
 
-    def __init__(
-        self, runtime: EngineRuntime, convergence: ConvergenceLoop, merge_queue: MergeQueue
-    ) -> None:
+    def __init__(self, runtime: EngineRuntime) -> None:
         self.runtime = runtime
-        self.convergence = convergence
-        self.merge_queue = merge_queue
 
     def _prior_promoted_source_heads(
-        self, source_branch: str, target_branch: str, all_specs: list[SpecContract]
+        self,
+        source_branch: str,
+        target_branch: str,
+        all_specs: list[SpecContract],
+        *,
+        target_sha: str,
     ) -> list[str]:
         heads: list[str] = []
         for other in all_specs:
@@ -56,35 +60,41 @@ class PromotionCoordinator:
                 or other.status != SpecStatus.MERGED
             ):
                 continue
-            for run in self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED]):
-                if run.head_sha and run.head_sha not in heads:
-                    heads.append(run.head_sha)
+            runs = self.runtime.store.list_runs(spec_id=other.id, phases=[RunPhase.MERGED])
+            if not runs:
+                continue
+            for run in runs:
+                # Never drop an uncertain exclusion: that would restore the old member grants.
+                head = run.head_sha
+                if not head or not re.fullmatch(r"[0-9a-fA-F]{40}", head):
+                    raise WorkspaceError(f"Missing prior Promotion head for {other.id}")
+                # Direct ancestry proves landing even when a host returned only "merged".
+                # A squash needs separate evidence before its head can narrow the audit.
+                if not self._is_commit_ancestor(head, target_sha) and not (
+                    run.merge_sha
+                    and re.fullmatch(r"[0-9a-fA-F]{40}", run.merge_sha)
+                    and self._is_commit_ancestor(run.merge_sha, target_sha)
+                ):
+                    raise WorkspaceError(
+                        f"Cannot confirm prior Promotion {other.id} landed on {target_branch}"
+                    )
+                if head not in heads:
+                    heads.append(head)
         return heads
-
-    def _commit_exists(self, sha: str) -> bool:
-        proc = self.runtime.run_target_git(["rev-parse", "--verify", f"{sha}^{{commit}}"])
-        return proc.returncode == 0
 
     def _is_commit_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool:
         proc = self.runtime.run_target_git(
             ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha], check=False
         )
+        if proc.returncode not in (0, 1):
+            raise WorkspaceError(f"Cannot verify Promotion ancestry: {proc.stderr.strip()}")
         return proc.returncode == 0
 
     def is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:
         """Return True only when all branch members are merged AND unpromoted commits exist."""
-        if not spec.promote_from:
+        if not spec.promote_from or not promotion_members_ready(spec, all_specs):
             return False
         source_branch = spec.promote_from
-        members = [
-            o
-            for o in all_specs
-            if o.id != spec.id
-            and o.target_branch == source_branch
-            and o.status != SpecStatus.CLOSED
-        ]
-        if spec.wait_for_branch_specs and any(m.status != SpecStatus.MERGED for m in members):
-            return False
         if not (
             self.runtime.sandbox.branch_exists(source_branch)
             and self.runtime.sandbox.branch_exists(spec.target_branch)
@@ -98,28 +108,43 @@ class PromotionCoordinator:
             return False
         if commits_ahead <= 0:
             return False
-        source_sha = self.runtime.resolve_target_branch_sha(source_branch)
-        prior_heads = self._prior_promoted_source_heads(
-            source_branch, spec.target_branch, all_specs
-        )
-        return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
+        try:
+            source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+            prior_heads = self._prior_promoted_source_heads(
+                source_branch,
+                spec.target_branch,
+                all_specs,
+                target_sha=self.runtime.resolve_target_branch_sha(spec.target_branch),
+            )
+            return all(not self._is_commit_ancestor(source_sha, p_head) for p_head in prior_heads)
+        except WorkspaceError:
+            return False
 
     def select_unpromoted_members(
-        self, spec: SpecContract, all_specs: list[SpecContract]
+        self,
+        spec: SpecContract,
+        all_specs: list[SpecContract],
+        *,
+        source_sha: str | None = None,
+        target_sha: str | None = None,
     ) -> list[SpecContract]:
         """Return ONLY `MERGED` member Specs unmerged on `target..source`."""
         if not spec.promote_from:
             return []
         source_branch, target_branch = spec.promote_from, spec.target_branch
-        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
-        source_sha = self.runtime.resolve_target_branch_sha(source_branch)
-        prior_heads = self._prior_promoted_source_heads(source_branch, target_branch, all_specs)
+        if target_sha is None:
+            target_sha = self.runtime.resolve_target_branch_sha(target_branch)
+        if source_sha is None:
+            source_sha = self.runtime.resolve_target_branch_sha(source_branch)
+        prior_heads = self._prior_promoted_source_heads(
+            source_branch, target_branch, all_specs, target_sha=target_sha
+        )
         log_args = [
             "log",
             "--format=%s",
             source_sha,
             f"^{target_sha}",
-            *(f"^{p}" for p in prior_heads if self._commit_exists(p)),
+            *(f"^{p}" for p in prior_heads),
         ]
         log_proc = self.runtime.run_target_git(log_args, check=False)
         unmerged_subjects = log_proc.stdout if log_proc.returncode == 0 else ""
@@ -164,6 +189,34 @@ class PromotionCoordinator:
         return spec.model_copy(
             update={"allowed_paths": allowed, "authorized_protected_paths": auth_prot}
         )
+
+    def compute_promotion_envelope_and_digest(
+        self,
+        spec: SpecContract,
+        *,
+        source_sha: str,
+        target_sha: str,
+        audit_base_sha: str,
+    ) -> tuple[list[SpecContract], SpecContract, str]:
+        """Rebuild unmerged-member envelope and compute ref-bound Promotion envelope digest."""
+        return compute_promotion_envelope_and_digest(
+            self,
+            spec,
+            source_sha=source_sha,
+            target_sha=target_sha,
+            audit_base_sha=audit_base_sha,
+        )
+
+
+class PromotionCoordinator(PromotionEnvelope):
+    """Drains, audits, reviews, and lands integration branch promotions via shared primitives."""
+
+    def __init__(
+        self, runtime: EngineRuntime, convergence: ConvergenceLoop, merge_queue: MergeQueue
+    ) -> None:
+        super().__init__(runtime)
+        self.convergence = convergence
+        self.merge_queue = merge_queue
 
     def render_promotion_pr_body(
         self,
@@ -301,139 +354,86 @@ class PromotionCoordinator:
         )
 
         all_specs = self.runtime.spec_store.list_specs(include_archived=True)
-        unpromoted = self.select_unpromoted_members(spec, all_specs)
-        envelope_spec = self.build_promotion_envelope(spec, unpromoted)
-        lessons = self.runtime.lesson_provider(envelope_spec)
+        target_sha = self.runtime.resolve_target_branch_sha(target_branch)
         audit_base_sha = merge_base_sha
-        for p_head in self._prior_promoted_source_heads(source_branch, target_branch, all_specs):
-            if (
-                p_head != head_sha
-                and self._is_commit_ancestor(audit_base_sha, p_head)
-                and self._is_commit_ancestor(p_head, head_sha)
+        try:
+            for p_head in self._prior_promoted_source_heads(
+                source_branch, target_branch, all_specs, target_sha=target_sha
             ):
-                audit_base_sha = p_head
+                if (
+                    p_head != head_sha
+                    and self._is_commit_ancestor(audit_base_sha, p_head)
+                    and self._is_commit_ancestor(p_head, head_sha)
+                ):
+                    audit_base_sha = p_head
+            unpromoted, envelope_spec, promo_digest = self.compute_promotion_envelope_and_digest(
+                spec,
+                source_sha=head_sha,
+                target_sha=target_sha,
+                audit_base_sha=audit_base_sha,
+            )
+        except WorkspaceError as exc:
+            return self.runtime.pause_cb(spec, run, str(exc), handoff_stage=h_stage)
 
-        def _merge_base_hook(
-            cur_base: str, cur_head: str, cur_run: RunRecord, cur_b: PathBoundaryCheck
-        ) -> tuple[bool, str, str, RunRecord, PathBoundaryCheck]:
-            if spec.base_sync_strategy != BaseSyncStrategy.MERGE_BASE:
-                return True, cur_base, cur_head, cur_run, cur_b
-            ok, n_base, n_head = self.runtime.sandbox.merge_target_into_worktree(
-                wt_path, target_branch
-            )
-            if not ok:
-                reason = (
-                    f"Failed to merge {target_branch!r} into {source_branch!r} "
-                    "during base_sync_strategy=merge_base."
-                )
-                return (
-                    False,
-                    cur_base,
-                    cur_head,
-                    self.runtime.pause_cb(spec, cur_run, reason, handoff_stage=h_stage),
-                    cur_b,
-                )
-            if n_head == cur_head and n_base == cur_base:
-                return True, cur_base, cur_head, cur_run, cur_b
-            cur_run = self.runtime.store.update_run(
-                cur_run.model_copy(update={"base_sha": n_base, "head_sha": n_head})
-            )
-            re_b = self.runtime.sandbox.check_path_boundaries(wt_path, n_base, envelope_spec)
-            cur_run = self.runtime.store.update_run(
-                cur_run.model_copy(update={"changed_files": re_b.changed_files})
-            )
-            if not re_b.passed:
-                self.runtime.record_step(
-                    cur_run.id, 0, StepKind.PATH_CHECK, StepStatus.FAILED, re_b.reason
-                )
-                paused = self.runtime.pause_path(spec, cur_run, re_b.reason, handoff_stage=h_stage)
-                return False, n_base, n_head, paused, re_b
-            return True, n_base, n_head, cur_run, re_b
+        if audit_base_sha != merge_base_sha:
+            run = self.runtime.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
 
-        verify_cmd = self.runtime.resolve_verify_cmd(spec, stage="converge")
-        conv_cfg = ConvergenceConfig(
-            stage="converge",
+        def _resolve_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
+            _, live_envelope, live_digest = self.compute_promotion_envelope_and_digest(
+                spec,
+                source_sha=cur_head,
+                target_sha=self.runtime.resolve_target_branch_sha(target_branch),
+                audit_base_sha=cur_base,
+            )
+            return live_envelope, live_digest
+
+        merge_base_hook = build_promotion_merge_base_hook(
+            self.runtime,
+            spec=spec,
+            wt_path=wt_path,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            envelope_spec=envelope_spec,
+            promo_digest=promo_digest,
             handoff_stage=h_stage,
-            max_autofix_rounds=max_rounds,
-            verify_cmd=verify_cmd,
-            coding_runner=self.runtime.converge_runner,
-            review_runner=self.runtime.converge_review_runner,
-            sync_pr=True,
-            check_remote_ci=True,
-            force_push=False,
-            commit_round0=False,
-            skip_review=not spec.integration_review,
-            verify_with_trial_merge=(spec.base_sync_strategy == BaseSyncStrategy.TRIAL_MERGE),
-            allow_autofix=self.runtime.config.promotion_autofix,
-            post_review_comments=True,
-            pr_body_renderer=lambda pr_ctx: self.render_promotion_pr_body(
-                spec, unpromoted, ctx=pr_ctx
-            ),
-            review_label="Holistic Promotion Review",
-            commit_scope="promotion",
+            resolve_promo_envelope=_resolve_promo_envelope,
         )
-        outcome = self.convergence.run(
+        return converge_and_land_promotion(
+            self,
+            runtime=self.runtime,
+            convergence=self.convergence,
+            merge_queue=self.merge_queue,
             spec=spec,
             run=run,
-            worktree_path=wt_path,
-            base_sha=audit_base_sha,
-            cfg=conv_cfg,
-            active_lessons=lessons,
-            immutability_guard=guard,
-            boundary_spec=envelope_spec,
-            pre_commit_hook=_merge_base_hook,
+            wt_path=wt_path,
+            audit_base_sha=audit_base_sha,
+            merge_base_sha=merge_base_sha,
+            unpromoted=unpromoted,
+            envelope_spec=envelope_spec,
+            promo_digest=promo_digest,
+            verify_cmd=self.runtime.resolve_verify_cmd(spec, stage="converge"),
+            max_rounds=max_rounds,
+            guard=guard,
+            pre_commit_hook=merge_base_hook,
             stop_event=stop_event,
         )
-        if not outcome.passed:
-            return outcome.run
-        if outcome.external_merge_pr is not None:
-            return self.merge_queue.record_external_merge(
-                spec, outcome.run, outcome.external_merge_pr
-            )
 
-        assert outcome.pr is not None
-        if identity_error := validate_pr_branch_identity(spec, outcome.run.branch_name, outcome.pr):
-            return self.runtime.pause_cb(
-                spec, outcome.run, identity_error, handoff_stage=HandoffStage.CONVERGE
-            )
-        head = outcome.run.head_sha
-        head_lag = bool(head and outcome.pr.head_sha and outcome.pr.head_sha != head)
-        if head_lag or not self.runtime.is_pr_ready_to_merge(target_branch, outcome.pr):
-            is_prot = self.runtime.config.is_protected_branch(target_branch)
-            reason = (
-                f"All promotion checks and holistic review passed; awaiting human PR "
-                f"approval on protected branch {target_branch!r} (PR #{outcome.pr.number})."
-                if is_prot
-                else f"Waiting for CI checks to pass on {target_branch!r} "
-                f"(PR #{outcome.pr.number}, checks={outcome.pr.checks_status.value})."
-            )
-            cli = (
-                f"forgecruise pr approve {spec.id}{self.runtime.cli_flag}"
-                if is_prot
-                else f"forgecruise run once --spec {spec.id}{self.runtime.cli_flag}"
-            )
-            return self.runtime.pause_needs_human(
-                spec=spec,
-                run=outcome.run,
-                gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
-                reason=reason,
-                suggested_cli=cli,
-                handoff_stage=h_stage,
-            )
-        if paused := guard_final_audit_before_land(
-            self.runtime, spec, outcome.run, outcome.pr.number, h_stage
-        ):
-            return paused
-        land_base = merge_base_sha if outcome.base_sha == audit_base_sha else outcome.base_sha
-        return self.merge_queue.land(
-            spec,
-            outcome.run,
-            outcome.pr,
-            worktree_path=wt_path,
-            base_sha=land_base,
-            verify_cmd=verify_cmd,
-            allow_drift_autofix=False,
-            round_num=outcome.round_num,
-            handoff_stage=h_stage,
+    def resume_promotion_after_boundary_approval(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        *,
+        initial_prev_head_sha: str | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord:
+        """Resume a Promotion Spec cleanly after a Promotion-level `BoundaryApprovalGrant`."""
+        return resume_promotion_after_boundary_approval(
+            self,
+            runtime=self.runtime,
+            convergence=self.convergence,
+            merge_queue=self.merge_queue,
+            spec=spec,
+            run=run,
+            initial_prev_head_sha=initial_prev_head_sha,
             stop_event=stop_event,
-        ).run
+        )

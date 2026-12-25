@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
+    PromotionCheck,
     cached_get_pr,
     collect_active_running_specs,
+    collect_boundary_resume_plans,
+    dispatch_promotion_check,
+    filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
     format_pending_work_item,
     has_branch_promotion_conflict,
@@ -18,9 +23,12 @@ from forgecruise.engine._planner_rules import (
     plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
+    promotion_members_ready,
+    rotate_promotion_candidates,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
+    ControlIntent,
     HandoffEnvelope,
     HandoffState,
     PullRequestInfo,
@@ -31,6 +39,8 @@ from forgecruise.models import (
     SpecContract,
     SpecStatus,
 )
+
+RESUME_AFTER_BOUNDARY_APPROVAL = "resume_after_boundary_approval"
 
 
 @dataclass(frozen=True)
@@ -47,6 +57,8 @@ class WorkPlan:
     head_sha: str | None = None
     resume_verified_head_sha: str | None = None
     allow_resumable_needs_human: bool = False
+    intent_id: int | None = None
+    boundary_intent: ControlIntent | None = None
 
     @property
     def resume_verified_converge(self) -> bool:
@@ -56,16 +68,12 @@ class WorkPlan:
 class WorkPlanner:
     """Plans pending work, enforces `depends_on` & exclusivity, and caches per-tick PR lookups."""
 
-    def __init__(
-        self,
-        runtime: EngineRuntime,
-        *,
-        is_promotion_drained: Callable[[SpecContract, list[SpecContract]], bool],
-    ) -> None:
+    def __init__(self, runtime: EngineRuntime, *, is_promotion_drained: PromotionCheck) -> None:
         self.runtime = runtime
         self._is_promotion_drained = is_promotion_drained
         self._last_plans_by_spec: dict[str, WorkPlan] = {}
         self._claimed_plans_by_run: dict[str, WorkPlan] = {}
+        self._promotion_cursor: int = 0
 
     @staticmethod
     def sort_dispatch_candidates(specs: Sequence[SpecContract]) -> list[SpecContract]:
@@ -172,16 +180,30 @@ class WorkPlanner:
         effective_role: WorkerRole,
         effective_owner: str | None,
         normalized_spec_id: str | None,
+        promotion_check: PromotionCheck | None = None,
     ) -> list[WorkPlan]:
         by_id = {spec.id: spec for spec in specs}
-        plans: list[WorkPlan] = []
-        queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
+        promotion_drained = promotion_check or self._is_promotion_drained
+        plans, queued_ids = collect_boundary_resume_plans(
+            self.runtime,
+            specs=specs,
+            by_id=by_id,
+            envelopes_by_id=envelopes_by_id,
+            effective_role=effective_role,
+            effective_owner=effective_owner,
+            normalized_spec_id=normalized_spec_id,
+            promotion_drained=promotion_drained,
+            action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
+            make_plan=WorkPlan,
+        )
 
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
             for spec in specs:
-                if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
-                    spec, effective_owner
+                if (
+                    spec.id in queued_ids
+                    or (normalized_spec_id and spec.id != normalized_spec_id)
+                    or not _matches_owner(spec, effective_owner)
                 ):
                     continue
                 if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED}:
@@ -216,7 +238,7 @@ class WorkPlanner:
                 latest=self.runtime.store.get_latest_run_for_spec(spec.id),
                 effective_role=effective_role,
                 pr_cache=pr_cache,
-                is_promotion_drained=self._is_promotion_drained,
+                is_promotion_drained=promotion_drained,
                 make_plan=WorkPlan,
             )
             if plan2 is not None:
@@ -251,8 +273,10 @@ class WorkPlanner:
         self,
         *,
         max_slots: int,
+        stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
+        exclude_spec_ids: Collection[str] | None = None,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
     ) -> tuple[list[WorkPlan], list[tuple[str, str]]]:
@@ -284,6 +308,7 @@ class WorkPlanner:
             effective_role=role,
             effective_owner=owner,
             normalized_spec_id=norm_id,
+            promotion_check=promotion_members_ready,
         )
         executable = {
             p.spec.id: p
@@ -291,25 +316,36 @@ class WorkPlanner:
             if p.action not in {"record_external_merge", "complete_merge"}
         }
 
+        active_envelopes = filter_interrupted_boundary_envelopes(
+            self.runtime,
+            executable_plans=list(executable.values()),
+            envelopes=envelopes,
+            in_flight_specs=in_flight_specs,
+            resume_action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
+        )
         running_by_id = collect_active_running_specs(
             self.runtime,
             specs_by_id=specs_by_id,
-            envelopes=envelopes,
+            envelopes=active_envelopes,
             in_flight_specs=in_flight_specs,
         )
 
         running_specs = list(running_by_id.values())
+        excluded_ids = {sid.strip().upper() for sid in (exclude_spec_ids or ()) if sid}
         selected: list[WorkPlan] = []
         deferred: list[tuple[str, str]] = []
-        if norm_id is not None:
-            self._last_plans_by_spec.pop(norm_id, None)
-        else:
-            for sid in specs_by_id:
-                self._last_plans_by_spec.pop(sid, None)
-        for cand in self.sort_dispatch_candidates([p.spec for p in executable.values()]):
+        drained = dispatch_promotion_check(self.runtime, self._is_promotion_drained, stop_event)
+        for sid in [norm_id] if norm_id else specs_by_id:
+            self._last_plans_by_spec.pop(sid, None)
+        ordered_candidates, self._promotion_cursor = rotate_promotion_candidates(
+            self.sort_dispatch_candidates([p.spec for p in executable.values()]),
+            executable,
+            self._promotion_cursor,
+        )
+        for cand in ordered_candidates:
             if len(selected) >= max_slots:
                 break
-            if cand.id in running_by_id:
+            if cand.id in running_by_id or cand.id in excluded_ids:
                 continue
             pool = [*running_specs, *(item.spec for item in selected)]
             if has_branch_promotion_conflict(cand, pool):
@@ -330,6 +366,8 @@ class WorkPlanner:
                     )
                     continue
             plan = executable[cand.id]
+            if plan.action == "promotion" and not drained(cand, specs):
+                continue
             selected.append(plan)
             self._last_plans_by_spec[cand.id] = plan
         return selected, deferred
@@ -353,11 +391,19 @@ class WorkPlanner:
         effective_role: WorkerRole,
         envelopes_by_id: dict[str, HandoffEnvelope] | None = None,
     ) -> RunStage:
+        cached = self.get_cached_plan(spec.id)
+        if cached is not None:
+            latest = self.runtime.store.get_latest_run_for_spec(spec.id)
+            if (
+                cached.spec.id == spec.id
+                and cached.action == RESUME_AFTER_BOUNDARY_APPROVAL
+                and plan_matches_latest_run(cached, latest)
+            ):
+                return cached.stage
         if spec.is_promotion or effective_role == WorkerRole.CONVERGE:
             return RunStage.CONVERGE
         if effective_role == WorkerRole.DISPATCH:
             return RunStage.DISPATCH
-        cached = self.get_cached_plan(spec.id)
         if cached is not None:
             latest = self.runtime.store.get_latest_run_for_spec(spec.id)
             if (

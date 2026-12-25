@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,8 @@ from forgecruise.engine._conflict_resolve import (
 )
 from forgecruise.engine._convergence_ops import (
     AUTOFIX_ROUND_ARG_NAMES,
+    ConvergenceConfig,
+    ConvergenceOutcome,
     build_post_conflict_convergence_cfg,
     check_immutability_and_paths,
     check_review_autofix_gate,
@@ -33,16 +35,14 @@ from forgecruise.engine._review_ops import (
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
-    HandoffStage,
     Lesson,
     PullRequestInfo,
     ReviewFinding,
     ReviewResult,
     RunRecord,
     SpecContract,
+    compute_spec_sha,
 )
-from forgecruise.ports import AgentRunner
-from forgecruise.pr_report import PrReportContext
 from forgecruise.review import normalize_finding_fingerprint
 
 __all__ = [
@@ -52,50 +52,6 @@ __all__ = [
     "ConvergenceOutcome",
     "SpecImmutabilityGuard",
 ]
-
-
-@dataclass(frozen=True)
-class ConvergenceConfig:
-    """Parameterized configuration driving the single shared `ConvergenceLoop`."""
-
-    stage: str
-    handoff_stage: HandoffStage
-    max_autofix_rounds: int
-    verify_cmd: str
-    coding_runner: AgentRunner
-    review_runner: AgentRunner
-    sync_pr: bool = True
-    sync_pr_after_local_checks: bool = False
-    check_remote_ci: bool = True
-    force_push: bool = True
-    commit_round0: bool = True
-    skip_review: bool = False
-    verify_with_trial_merge: bool = False
-    allow_autofix: bool = True
-    skip_initial_local_checks: bool = False
-    post_review_comments: bool = True
-    pr_body: str | None = None
-    pr_body_renderer: Callable[[PrReportContext], str] | None = None
-    review_label: str = "Independent Review"
-    commit_scope: str = "converge"
-    ci_poll_attempts: int = 3
-    ci_poll_sleep_sec: float = 0.25
-
-
-@dataclass(frozen=True)
-class ConvergenceOutcome:
-    """Result of executing `ConvergenceLoop.run()`."""
-
-    run: RunRecord
-    passed: bool
-    head_sha: str
-    base_sha: str
-    round_num: int
-    pr: PullRequestInfo | None = None
-    diff_text: str = ""
-    reviewed_head_sha: str | None = None
-    external_merge_pr: PullRequestInfo | None = None
-    force_push: bool = True
 
 
 class ConvergenceLoop:
@@ -119,6 +75,9 @@ class ConvergenceLoop:
         active_lessons: list[Lesson],
         immutability_guard: SpecImmutabilityGuard,
         boundary_spec: SpecContract | None = None,
+        boundary_spec_sha: str | None = None,
+        boundary_spec_resolver: Callable[[str, str], tuple[SpecContract, str]] | None = None,
+        boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
         initial_pr: PullRequestInfo | None = None,
         initial_round: int = 0,
         initial_prev_head_sha: str | None = None,
@@ -134,6 +93,13 @@ class ConvergenceLoop:
             spec, stage=cfg.stage, review_runner=cfg.review_runner, skip_review=cfg.skip_review
         )
         head_sha = self.runtime.sandbox.get_head_sha(worktree_path)
+
+        def _resolve_spec_sha(cur_base: str, cur_head: str) -> str:
+            if boundary_spec_sha_resolver is not None:
+                return boundary_spec_sha_resolver(cur_base, cur_head)
+            return boundary_spec_sha or compute_spec_sha(spec)
+
+        effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
         prev_head_sha, current_pr = initial_prev_head_sha, initial_pr
         frozen_ledger: list[ReviewFinding] = list(initial_frozen_ledger or [])
         round_counts, round_fps, round_prior_closed = [], [], []
@@ -191,6 +157,7 @@ class ConvergenceLoop:
                 guard=immutability_guard,
                 cfg=cfg,
                 stop_event=stop_event,
+                boundary_spec_sha=effective_spec_sha,
                 zero_change_msg=zero_msg,
                 zero_change_excerpt=zero_excerpt,
             )
@@ -217,30 +184,52 @@ class ConvergenceLoop:
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
             current_pr, skip_local = None, False
-            reentry_state = begin_conflict_reentry_state(reentry_state, prev_head_sha)
+            reentry_state = begin_conflict_reentry_state(
+                reentry_state, prev_head_sha or c_res.previous_head_sha
+            )
             skip_next_commit, first_iter = True, False
             cfg = build_post_conflict_convergence_cfg(cfg)
             return True
 
         while True:
+            if boundary_spec_resolver is not None:
+                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+            else:
+                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            review_baseline = (
+                reentry_state.delta_baseline_head_sha
+                if reentry_state and reentry_state.pending_delta
+                else prev_head_sha
+            )
             if not first_iter:
                 skip_local = False
 
             # 1. Spec immutability + path boundary check BEFORE committing or pushing
-            b_ok, run, boundary = check_immutability_and_paths(
+            b_ok, run, boundary, head_sha = check_immutability_and_paths(
                 self.runtime,
                 self.coding_executor,
                 spec=spec,
                 eval_spec=eval_spec,
+                effective_spec_sha=effective_spec_sha,
                 run=run,
                 worktree_path=worktree_path,
                 base_sha=base_sha,
+                head_sha=head_sha,
                 round_num=round_num,
+                initial_round=initial_round,
+                first_iter=first_iter,
+                skip_next_commit=skip_next_commit,
+                # Persist the oldest outstanding delta baseline in the Gate #2 event.
+                # Resume conservatively replays both passes on the newly approved tree.
+                prev_head_sha=review_baseline,
                 immutability_guard=immutability_guard,
-                handoff_stage=cfg.handoff_stage,
+                cfg=cfg,
+                boundary_spec_resolver=boundary_spec_resolver,
+                boundary_spec_sha_resolver=boundary_spec_sha_resolver,
             )
             if not b_ok:
                 return _fail(run)
+            assert boundary is not None
 
             if first_iter and pre_commit_hook is not None:
                 ok_hook, base_sha, head_sha, run, boundary = pre_commit_hook(
@@ -248,6 +237,10 @@ class ConvergenceLoop:
                 )
                 if not ok_hook:
                     return _fail(run)
+                if boundary_spec_resolver is not None:
+                    eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+                else:
+                    effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             # 2. Commit BEFORE review & verify (NEVER after verify!) + tree-OID guard
             head_sha, paused_tree, last_committed_tree_oid = commit_and_check_stagnation(
@@ -266,6 +259,10 @@ class ConvergenceLoop:
             skip_next_commit = False
             if paused_tree is not None:
                 return _fail(paused_tree)
+            if boundary_spec_resolver is not None:
+                eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+            else:
+                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             last_diff = self.runtime.sandbox.get_diff(worktree_path, base_sha)
             run = self.runtime.store.update_run(run.model_copy(update={"head_sha": head_sha}))
@@ -275,6 +272,8 @@ class ConvergenceLoop:
             pr_status, current_pr, run = sync_pr_pre_review_step(
                 self.runtime,
                 spec=spec,
+                eval_spec=eval_spec,
+                spec_sha=effective_spec_sha,
                 run=run,
                 worktree_path=worktree_path,
                 base_sha=base_sha,
@@ -293,6 +292,8 @@ class ConvergenceLoop:
                 return _fail(run)
             if pr_status == "failed":
                 return _fail(run)
+            if cfg.sync_pr and not cfg.sync_pr_after_local_checks and cfg.force_push:
+                cfg = replace(cfg, expected_remote_sha=head_sha)
             first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)
@@ -325,6 +326,7 @@ class ConvergenceLoop:
                     prev_head_sha=prev_head_sha,
                     frozen_ledger=frozen_ledger,
                     current_pr=current_pr,
+                    boundary_check=boundary,
                     stop_event=stop_event,
                     council_plan=council_plan,
                     coverage_warnings=cov_warns,
@@ -369,6 +371,7 @@ class ConvergenceLoop:
                 self.runtime,
                 spec=spec,
                 eval_spec=eval_spec,
+                spec_sha=effective_spec_sha,
                 run=run,
                 worktree_path=worktree_path,
                 base_sha=base_sha,
@@ -406,6 +409,7 @@ class ConvergenceLoop:
                     skip_local,
                     notes,
                     stop_event,
+                    review_baseline,
                 )
                 return outcome if ok else _fail(run)
 

@@ -185,7 +185,45 @@ class ControlIntentKind(StrEnum):
     ABORT = "abort"
     RETRY = "retry"
     APPROVE_PR = "approve_pr"
+    APPROVE_BOUNDARY = "approve_boundary"
     DRAIN = "drain"
+
+
+class AllowedPathsMode(StrEnum):
+    """Enforcement mode for Spec `allowed_paths` boundaries."""
+
+    HARD = "hard"
+    ADVISORY = "advisory"
+
+
+class TestIntegrityMode(StrEnum):
+    """Governance mode for ordinary test modifications and verification control files."""
+
+    AUDIT = "audit"
+    HARD = "hard"
+    OFF = "off"
+
+
+class FileChangeKind(StrEnum):
+    """Operation-aware Git change classification for a diffed file."""
+
+    ADDED = "added"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+
+
+class BoundaryNonWaivableReason(StrEnum):
+    """Typed security/integrity boundary failures that can never be human-waived."""
+
+    SPEC_TAMPERED = "spec_tampered"
+    SPEC_RESTORE_FAILED = "spec_restore_failed"
+    SYMLINK_ESCAPE = "symlink_escape"
+    UNSAFE_PATH = "unsafe_path"
+    UNSUPPORTED_GIT_ENTRY = "unsupported_git_entry"
+    UNCOMMITTED_OR_INCOMPLETE_TREE = "uncommitted_or_incomplete_tree"
+    UNTRUSTED_IGNORED_INPUT = "untrusted_ignored_input"
+    MISSING_BOUNDARY_EVIDENCE = "missing_boundary_evidence"
+    WORKTREE_NOT_RETAINED = "worktree_not_retained"
 
 
 class ControlIntentStatus(StrEnum):
@@ -681,6 +719,71 @@ class HandoffEnvelope(BaseModel):
         return cleaned or None
 
 
+class ChangedFileStatus(BaseModel):
+    """Operation-aware status classification for one changed repository path."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    change_kind: FileChangeKind
+
+
+class DiffBudgetStats(BaseModel):
+    """Aggregate diff size telemetry compared against configured advisory warning thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    files_changed: int = 0
+    insertions: int = 0
+    deletions: int = 0
+    binary_files: int = 0
+    exceeds_budget: bool = False
+    max_files_warning: int = 25
+    max_lines_warning: int = 1200
+
+
+class ApprovedPathBlob(BaseModel):
+    """Content-addressed literal file snapshot binding a human boundary grant to exact Git blobs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    base_blob_oid: str | None = None
+    base_mode: str | None = None
+    head_blob_oid: str | None = None
+    head_mode: str | None = None
+
+
+class BoundaryApprovalGrant(BaseModel):
+    """Human boundary waiver pinned to exact commits, spec/policy digests, and literal blob OIDs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    base_sha: str
+    head_sha: str
+    spec_sha: str
+    policy_digest: str
+    approved_at: str = Field(default_factory=utc_now_iso)
+    approved_entries: list[ApprovedPathBlob] = Field(default_factory=list)
+
+
+class BoundaryPauseSummary(BaseModel):
+    """Bounded read-only summary of an active Gate #2 boundary pause projected on `SpecView`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    head_sha: str | None = None
+    executor_host: str | None = None
+    remote_owned: bool = False
+    waivable: bool
+    nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
+    offending_paths: list[str] = Field(default_factory=list)
+    offending_count: int = 0
+    has_active_approval: bool = False
+
+
 class SpecView(SpecContract):
     """Enriched read-only Spec projection served to the CLI and Web Console."""
 
@@ -712,6 +815,7 @@ class SpecView(SpecContract):
     is_live: bool = Field(default_factory=lambda: False)
     needs_you: bool = Field(default_factory=lambda: False)
     project_default_branch: str | None = None
+    boundary_pause: BoundaryPauseSummary | None = None
 
 
 class PathBoundaryCheck(BaseModel):
@@ -724,6 +828,25 @@ class PathBoundaryCheck(BaseModel):
     unauthorized_protected: list[str] = Field(default_factory=list)
     outside_allowed: list[str] = Field(default_factory=list)
     reason: str = ""
+    file_statuses: list[ChangedFileStatus] = Field(default_factory=list)
+    advisory_outside_allowed: list[str] = Field(default_factory=list)
+    added_test_files: list[str] = Field(default_factory=list)
+    modified_or_deleted_test_files: list[str] = Field(default_factory=list)
+    verification_control_files: list[str] = Field(default_factory=list)
+    dot_typo_roots: list[str] = Field(default_factory=list)
+    diff_stats: DiffBudgetStats = Field(default_factory=DiffBudgetStats)
+    nonwaivable_reasons: list[BoundaryNonWaivableReason] = Field(default_factory=list)
+    waivable: bool = False
+    audited_by_review: bool = False
+
+    @model_validator(mode="after")
+    def _compute_waivable(self) -> PathBoundaryCheck:
+        self.waivable = bool(
+            (not self.passed)
+            and (not self.nonwaivable_reasons)
+            and (self.unauthorized_protected or self.outside_allowed)
+        )
+        return self
 
 
 class CommandExecutionResult(BaseModel):
@@ -882,6 +1005,9 @@ class RunRecord(BaseModel):
     autofix_ms: int = Field(default=0, ge=0)
     verify_ms: int = Field(default=0, ge=0)
     had_human_intervention: bool = Field(default_factory=lambda: False)
+    boundary_check: PathBoundaryCheck | None = None
+    boundary_approval: BoundaryApprovalGrant | None = None
+    pause_revision: int = Field(default_factory=lambda: 0)
     lease_expires_at: str | None = None
     lease_owner_pid: int | None = None
     started_at: str = Field(default_factory=utc_now_iso)
@@ -981,6 +1107,8 @@ class CodingRequest(BaseModel):
     continuation_context: str = Field(default="")
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    allowed_paths_mode: AllowedPathsMode = Field(default=AllowedPathsMode.HARD)
+    protected_paths: list[str] = Field(default_factory=list)
 
 
 class CodingResult(BaseModel):
@@ -1115,6 +1243,8 @@ class ReviewRequest(BaseModel):
     timeout_sec: int | None = Field(default=None, ge=30, le=7200)
     model: str | None = Field(default=None)
     effort: ReasoningEffort | None = Field(default=None)
+    boundary_check: PathBoundaryCheck | None = Field(default=None)
+    test_integrity_mode: TestIntegrityMode = Field(default=TestIntegrityMode.AUDIT)
 
 
 class ReviewResult(BaseModel):
@@ -1248,6 +1378,14 @@ class ProjectSummary(BaseModel):
     runtime_error: str | None = None
 
 
+def _default_allowed_paths_mode() -> Literal["hard", "advisory", "mixed"]:
+    return "hard"
+
+
+def _default_test_integrity_mode() -> Literal["audit", "hard", "off", "mixed"]:
+    return "audit"
+
+
 class OverviewResponse(BaseModel):
     """Top-level project summary served by `/api/overview`."""
 
@@ -1277,3 +1415,9 @@ class OverviewResponse(BaseModel):
     runtime_warnings: list[str] = Field(default_factory=list)
     handoff_snapshot_at: str | None = None
     handoff_freshness: str | None = None
+    allowed_paths_mode: Literal["hard", "advisory", "mixed"] = Field(
+        default_factory=_default_allowed_paths_mode
+    )
+    test_integrity_mode: Literal["audit", "hard", "off", "mixed"] = Field(
+        default_factory=_default_test_integrity_mode
+    )

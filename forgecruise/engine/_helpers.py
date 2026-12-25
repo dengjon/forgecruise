@@ -32,6 +32,7 @@ from forgecruise.models import (
 )
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox, WorktreeObserver
 from forgecruise.pr_report import PrReportContext, render_structured_pr_body
+from forgecruise.projections import redact_text
 from forgecruise.store import RuntimeStore
 from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
@@ -625,11 +626,12 @@ def safe_report_worktree_status(
     if observer is None or not worktree_path:
         return
     needs_human = bool(needs_attention or status.strip().lower() in {"needs_human", "needs-human"})
+    safe_comment = redact_text(comment) if comment else ""
     with contextlib.suppress(Exception):
         observer.on_worktree_status(
             Path(worktree_path),
             status=status,
-            comment=comment,
+            comment=safe_comment,
             needs_human=needs_human,
         )
 

@@ -5,12 +5,22 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
+import shlex
 import subprocess
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from forgecruise.config import HandoffMode, ProjectConfig, RunnerKind
+from forgecruise.config import (
+    HandoffMode,
+    ProjectConfig,
+    RunnerKind,
+    SandboxKind,
+    compute_boundary_policy_digest,
+)
 from forgecruise.council import (
     BoundCouncilTarget,
     CouncilExecutionPlan,
@@ -26,6 +36,7 @@ from forgecruise.engine._helpers import (
     _excerpt,
     _step_id,
     build_handoff_envelope,
+    call_with_optional_stop_event,
     fetch_remote_ci_log,
     is_pr_ready_to_merge,
     resolve_coding_model_effort,
@@ -42,22 +53,28 @@ from forgecruise.engine._helpers import (
     safe_report_worktree_status,
 )
 from forgecruise.handoff import (
+    _UNSET,
     ArchiveVersionMismatchError,
     ControlPlaneSyncer,
     GitStateChannel,
     HandoffError,
 )
 from forgecruise.models import (
+    BoundaryApprovalGrant,
+    BoundaryNonWaivableReason,
+    CommandExecutionResult,
     EffectiveRunnerIdentity,
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
     MergeStrategy,
     NeedsHumanGate,
+    PathBoundaryCheck,
     PullRequestInfo,
     ReasoningEffort,
     RunPhase,
     RunRecord,
+    RunStage,
     SpecContract,
     SpecStatus,
     StepKind,
@@ -67,10 +84,26 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
+from forgecruise.projections import _sanitize_cli_project_flag, redact_text
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks
+from forgecruise.workspace import (
+    GitRepoLocks,
+    WorkspaceError,
+)
+
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+@dataclass(frozen=True)
+class MergeTrial:
+    """The exact commit audited for a target/source pair, independent of mutable refs."""
+
+    target_sha: str
+    head_sha: str
+    checkout_sha: str
+    envelope_digest: str
 
 
 class EngineRuntime:
@@ -233,6 +266,20 @@ class EngineRuntime:
             + hashlib.sha256(self.resolve_verify_cmd(spec, stage=stage).encode()).hexdigest()
         )
 
+    def boundary_policy_digest(self) -> str:
+        """Return deterministic SHA-256 digest over effective boundary policy settings."""
+        return compute_boundary_policy_digest(
+            self.config.protected_paths, self.config.boundary_policy
+        )
+
+    def is_worktree_retained_on_needs_human(self) -> bool:
+        """Return False when Orca worktree retention on `needs_human` is explicitly disabled."""
+        return not (
+            self.config.sandbox == SandboxKind.ORCA
+            and self.config.orca is not None
+            and not self.config.orca.keep_worktree_on_needs_human
+        )
+
     def resolve_council_plan(
         self,
         spec: SpecContract,
@@ -376,8 +423,17 @@ class EngineRuntime:
         head: str | None,
         stage: str = "converge",
         *,
+        boundary_approval: BoundaryApprovalGrant | None = None,
         council_plan: CouncilExecutionPlan | None = None,
     ) -> str:
+        grant_digest: str | None = None
+        if boundary_approval is not None:
+            grant_canonical = json.dumps(
+                boundary_approval.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            grant_digest = hashlib.sha256(grant_canonical.encode("utf-8")).hexdigest()
         active_plan = (
             council_plan
             if council_plan is not None
@@ -392,9 +448,613 @@ class EngineRuntime:
             self.resolve_review_profile(spec=spec, stage=stage),
             self.config.review_policy.model_dump(mode="json"),
             self.config.protected_paths,
+            self.boundary_policy_digest(),
+            grant_digest,
             active_plan.plan_digest(),
         ]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+    def validate_retained_worktree(self, run: RunRecord) -> Path:
+        """Verify both directions of Git's linked-worktree registration before reuse."""
+        raw_wt = (run.worktree_path or "").strip()
+        if not raw_wt:
+            raise ValueError(f"Missing retained worktree path for {run.id}")
+        wt = Path(raw_wt)
+        if wt.is_symlink() or not wt.exists() or not wt.is_dir():
+            raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        wt_resolved = wt.resolve(strict=True)
+        repo_resolved = self.repo_root.resolve(strict=True)
+        if (
+            wt_resolved == repo_resolved
+            or (wt / ".git").is_symlink()
+            or not (wt / ".git").is_file()
+        ):
+            raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        if run.ade_provider != "orca":
+            expected_resolved = self.sandbox.worktree_path_for(run.spec_id).resolve()
+            if wt_resolved != expected_resolved:
+                raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        common = Path(
+            self.run_target_git(
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=True
+            ).stdout.rstrip("\n")
+        ).resolve(strict=True)
+        admin = Path(
+            self.run_target_git(
+                ["rev-parse", "--absolute-git-dir"], cwd=wt, check=True
+            ).stdout.rstrip("\n")
+        ).resolve(strict=True)
+        gitdir_file = admin / "gitdir"
+        if (
+            admin.parent != common / "worktrees"
+            or gitdir_file.is_symlink()
+            or not gitdir_file.is_file()
+        ):
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}")
+        try:
+            recorded_gitdir = Path(gitdir_file.read_text(encoding="utf-8").rstrip("\n")).resolve(
+                strict=True
+            )
+            wt_common = Path(
+                self.run_target_git(
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    cwd=wt,
+                    check=True,
+                ).stdout.rstrip("\n")
+            ).resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}") from exc
+        if recorded_gitdir != (wt_resolved / ".git") or wt_common != common:
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}")
+        branch = self.run_target_git(["symbolic-ref", "-q", "HEAD"], cwd=wt)
+        if branch.stdout.strip() != f"refs/heads/{run.branch_name}":
+            raise ValueError(f"Worktree branch mismatch for {run.id}")
+        if self.sandbox.get_head_sha(wt) != run.head_sha:
+            raise ValueError(f"Worktree HEAD drifted for {run.id}")
+        if self.run_target_git(
+            ["status", "--porcelain", "--untracked-files=all"], cwd=wt, check=True
+        ).stdout:
+            raise ValueError(f"Retained worktree for {run.id} is not clean")
+        return wt
+
+    def _evaluate_promotion_envelope_without_worktree(
+        self, run: RunRecord, envelope: SpecContract, *, spec_sha: str
+    ) -> PathBoundaryCheck:
+        """Evaluate committed `audit_base_sha..head_sha` diff against live Promotion envelope."""
+        effective_base = run.base_sha
+        assert effective_base and run.head_sha
+        from forgecruise.workspace import GitWorktreeSandbox
+
+        if isinstance(self.sandbox, GitWorktreeSandbox):
+            try:
+                with self.sandbox._verification_checkout(run.head_sha) as checkout:
+                    return self.sandbox.check_path_boundaries(
+                        checkout,
+                        effective_base,
+                        envelope,
+                        expected_head_sha=run.head_sha,
+                        grant=run.boundary_approval,
+                        spec_sha=spec_sha,
+                    )
+            except (WorkspaceError, OSError, ValueError):
+                pass
+        return PathBoundaryCheck(
+            passed=False,
+            reason="Cannot verify pinned Promotion tree",
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+        )
+
+    def _is_prior_squash_base_intact(
+        self, spec: SpecContract, audit_base_sha: str, target_sha: str
+    ) -> bool:
+        """Return True iff `audit_base_sha` is a prior promoted head still landed on target."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        if not spec.promote_from:
+            return False
+        return audit_base_sha in PromotionEnvelope(self)._prior_promoted_source_heads(
+            spec.promote_from,
+            spec.target_branch,
+            self.spec_store.list_specs(include_archived=True),
+            target_sha=target_sha,
+        )
+
+    def verify_merge_trial(
+        self, trial: MergeTrial, verify_cmd: str, *, stop_event: threading.Event | None
+    ) -> CommandExecutionResult:
+        """Use a fresh checkout of the audited tree, never a second branch-based merge."""
+        from forgecruise.workspace import GitWorktreeSandbox
+
+        if not isinstance(self.sandbox, GitWorktreeSandbox):
+            raise WorkspaceError("Pinned merge checkout unavailable")
+        with self.sandbox._verification_checkout(trial.checkout_sha) as checkout:
+            return call_with_optional_stop_event(
+                self.sandbox.run_verify, checkout, verify_cmd, stop_event=stop_event
+            )
+
+    def _snapshot_tree_entries(
+        self, checkout: Path, ref: str, paths: Sequence[str]
+    ) -> dict[str, tuple[str, str]]:
+        """Snapshot exact `(mode, oid)` tree entries for regular files and validated symlinks."""
+        from forgecruise.workspace import _lookup_pinned_blobs_batch
+
+        entries = _lookup_pinned_blobs_batch(
+            checkout, ref, paths, git_bin=self.git_ops._git_bin, allow_symlinks=True
+        )
+        return {
+            path: (mode, oid)
+            for path, (oid, mode) in entries.items()
+            if mode is not None and oid is not None
+        }
+
+    def _verify_promotion_rebase_replay_tree(
+        self, target_sha: str, head_sha: str, expected_tree_oid: str
+    ) -> None:
+        """Verify that `MergeStrategy.REBASE` replays to the exact audited tree."""
+        has_merges = (
+            self.run_target_git(
+                ["rev-list", "--merges", "--count", f"{target_sha}..{head_sha}"],
+                check=True,
+            ).stdout.strip()
+            != "0"
+        )
+        is_ff = (
+            self.run_target_git(
+                ["merge-base", "--is-ancestor", target_sha, head_sha], check=False
+            ).returncode
+            == 0
+        )
+        if is_ff and not has_merges:
+            head_tree = self.run_target_git(
+                ["rev-parse", f"{head_sha}^{{tree}}"], check=True
+            ).stdout.strip()
+            if head_tree != expected_tree_oid:
+                raise WorkspaceError(
+                    "Promotion rebase replay tree differs from the audited merge tree."
+                )
+            return
+
+        commits = [
+            line.strip()
+            for line in self.run_target_git(
+                [
+                    "rev-list",
+                    "--reverse",
+                    "--topo-order",
+                    "--no-merges",
+                    f"{target_sha}..{head_sha}",
+                ],
+                check=True,
+            ).stdout.splitlines()
+            if line.strip()
+        ]
+        if not commits:
+            raise WorkspaceError(
+                "Promotion merge_strategy 'rebase' has no non-merge commits to replay onto "
+                "target_branch."
+            )
+        current_tip = target_sha
+        final_tree = ""
+        for commit_oid in commits:
+            parents_line = self.run_target_git(
+                ["rev-list", "--parents", "-n", "1", commit_oid], check=True
+            ).stdout.strip()
+            parent_tokens = parents_line.split()
+            if len(parent_tokens) >= 2:
+                cmd = [
+                    "merge-tree",
+                    "--write-tree",
+                    f"--merge-base={parent_tokens[1]}",
+                    current_tip,
+                    commit_oid,
+                ]
+            else:
+                cmd = [
+                    "merge-tree",
+                    "--write-tree",
+                    "--allow-unrelated-histories",
+                    current_tip,
+                    commit_oid,
+                ]
+            mt = self.run_target_git(cmd, check=False)
+            if mt.returncode != 0:
+                raise WorkspaceError(
+                    f"Promotion rebase replay conflicts while replaying {commit_oid[:8]} onto "
+                    f"target_branch."
+                )
+            final_tree = mt.stdout.splitlines()[0].strip()
+            current_tip = self.run_target_git(
+                [
+                    "-c",
+                    "user.name=ForgeCruise",
+                    "-c",
+                    "user.email=agent@forgecruise.local",
+                    "commit-tree",
+                    final_tree,
+                    "-p",
+                    current_tip,
+                    "-m",
+                    f"Audit replay {commit_oid[:8]}",
+                ],
+                check=True,
+            ).stdout.strip()
+        if final_tree != expected_tree_oid:
+            raise WorkspaceError(
+                "Promotion rebase replay tree differs from the audited merge tree; linearize "
+                "the promotion branch or use 'merge'/'squash'."
+            )
+
+    def _review_merge_signals(
+        self,
+        run: RunRecord,
+        envelope: SpecContract,
+        checkout: Path,
+        trial: MergeTrial,
+        source: PathBoundaryCheck,
+        merged: PathBoundaryCheck,
+    ) -> None:
+        """Fail closed deterministically if target-relative merge alters review-sensitive files.
+
+        Never runs a synchronous LLM review inside `audit_promotion` (which executes on the
+        scheduler control thread and during `run_approve_pr`). Only Promotions may skip this audit.
+        """
+        if envelope.is_promotion and not envelope.integration_review:
+            return
+        assert run.base_sha
+        paths = sorted(
+            set(
+                merged.added_test_files
+                + merged.modified_or_deleted_test_files
+                + merged.verification_control_files
+                + merged.advisory_outside_allowed
+            )
+        )
+        new_warning = bool(set(merged.dot_typo_roots) - set(source.dot_typo_roots)) or (
+            merged.diff_stats.exceeds_budget and not source.diff_stats.exceeds_budget
+        )
+        if not new_warning:
+            before = self._snapshot_tree_entries(checkout, trial.target_sha, paths)
+            after = self._snapshot_tree_entries(checkout, trial.checkout_sha, paths)
+            if (
+                set(paths) == before.keys() | after.keys()
+                and before == self._snapshot_tree_entries(checkout, run.base_sha, paths)
+                and after == self._snapshot_tree_entries(checkout, trial.head_sha, paths)
+            ):
+                return
+
+        raise WorkspaceError(
+            "Target-relative merge changed review-sensitive test, control, or advisory files; "
+            "retry to re-audit against the updated target branch."
+        )
+
+    def _check_merge_tree(
+        self,
+        run: RunRecord,
+        envelope: SpecContract,
+        target_sha: str,
+        digest: str,
+        source: PathBoundaryCheck,
+    ) -> tuple[PathBoundaryCheck, MergeTrial]:
+        """Audit Git's target-first merge result, including edits relocated by renames."""
+        from forgecruise.workspace import GitWorktreeSandbox
+
+        assert run.head_sha and run.base_sha
+        if not isinstance(self.sandbox, GitWorktreeSandbox):
+            raise WorkspaceError("Pinned merge checkout unavailable")
+        probe = self.sandbox.probe_merge_tree(target_sha, run.head_sha)
+        if probe.status != "clean" or not probe.tree_oid:
+            raise WorkspaceError(
+                probe.error or f"Merge conflicts: {', '.join(probe.conflict_files)}"
+            )
+        # A dangling commit lets the regular checkout guards inspect precisely this
+        # tree without moving a branch or mutating the retained source worktree.
+        merged_sha = self.run_target_git(
+            [
+                "-c",
+                "user.name=ForgeCruise",
+                "-c",
+                "user.email=agent@forgecruise.local",
+                "commit-tree",
+                probe.tree_oid,
+                "-p",
+                target_sha,
+                "-p",
+                run.head_sha,
+                "-m",
+                "Audit pinned merge",
+            ],
+            check=True,
+        ).stdout.strip()
+        with self.sandbox._verification_checkout(merged_sha) as checkout:
+            grant = run.boundary_approval
+            if grant:
+                # The source check bound the grant to the original base. Only reuse
+                # entries whose literal pre/post images also match target..merge.
+                verified = self.sandbox.verify_boundary_grant(
+                    checkout,
+                    run.base_sha,
+                    run.head_sha,
+                    digest,
+                    self.boundary_policy_digest(),
+                    grant,
+                )
+                grant = grant.model_copy(
+                    update={
+                        "base_sha": target_sha,
+                        "approved_entries": [
+                            entry for entry in grant.approved_entries if entry.path in verified
+                        ],
+                    }
+                )
+            merged = self.sandbox.check_path_boundaries(
+                checkout,
+                target_sha,
+                envelope,
+                expected_head_sha=merged_sha,
+                spec_sha=digest,
+                grant=grant,
+            )
+
+            trial = MergeTrial(target_sha, run.head_sha, merged_sha, digest)
+            if merged.passed:
+                self._review_merge_signals(run, envelope, checkout, trial, source, merged)
+            return merged, trial
+
+    def audit_merge_tree(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        target_sha: str,
+        digest: str,
+        live_boundary: PathBoundaryCheck,
+        *,
+        envelope: SpecContract | None = None,
+    ) -> RunRecord | MergeTrial:
+        """Check the exact target-relative tree before verification or landing."""
+        if not run.head_sha:
+            return self.pause_cb(spec, run, "Missing merge authorization inputs")
+        merge_strategy = self.resolve_merge_strategy(spec)
+        try:
+            audit_run = run
+            if not run.base_sha:
+                # Legacy ordinary runs may lack a recorded base. Never infer a grant base.
+                if spec.is_promotion or run.boundary_approval is not None:
+                    raise WorkspaceError("Missing authorized source base")
+                bases = self.run_target_git(
+                    ["merge-base", "--all", target_sha, run.head_sha], check=True
+                ).stdout.splitlines()
+                if len(bases) != 1 or not _FULL_HEX_SHA_RE.fullmatch(bases[0]):
+                    raise WorkspaceError("Missing unique source merge base")
+                audit_run = run.model_copy(update={"base_sha": bases[0]})
+            merged, trial = self._check_merge_tree(
+                audit_run, envelope or spec, target_sha, digest, live_boundary
+            )
+            if merged.passed and merge_strategy == MergeStrategy.REBASE:
+                expected_tree = self.run_target_git(
+                    ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
+                ).stdout.strip()
+                self._verify_promotion_rebase_replay_tree(target_sha, run.head_sha, expected_tree)
+        except (
+            WorkspaceError,
+            OSError,
+            ValueError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            return self.pause_cb(
+                spec,
+                run,
+                f"Cannot audit merge tree: {exc}",
+                handoff_stage=HandoffStage.CONVERGE,
+            )
+        if merged.passed:
+            return trial
+        # The scratch tree is not the retained source. Never offer a source waiver
+        # for paths introduced by Git's automatic conflict/rename resolution.
+        reason = f"Merge violates target-relative boundaries: {merged.reason}"
+        merged = merged.model_copy(
+            update={
+                "waivable": False,
+                "nonwaivable_reasons": merged.nonwaivable_reasons
+                or [BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED],
+            }
+        )
+        return self.pause_path(
+            spec,
+            run.model_copy(update={"boundary_approval": None, "pr_approved": False}),
+            reason,
+            handoff_stage=HandoffStage.CONVERGE,
+            boundary_check=merged,
+            spec_sha=digest,
+        )
+
+    def promotion_envelope_matches(self, run: RunRecord, trial: MergeTrial) -> bool:
+        """Rebuild effective permissions against the same refs immediately before landing."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        current = self.spec_store.get_spec(run.spec_id)
+        if not current.is_promotion or not run.base_sha or run.head_sha != trial.head_sha:
+            return False
+        try:
+            _, _, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+                current,
+                source_sha=trial.head_sha,
+                target_sha=trial.target_sha,
+                audit_base_sha=run.base_sha,
+            )
+        except WorkspaceError:
+            return False
+        return digest == trial.envelope_digest
+
+    def regate_promotion(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        target_sha: str,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> RunRecord | None:
+        if not spec.is_promotion:
+            return None
+        result = self.audit_promotion(spec, run, target_sha, stop_event=stop_event)
+        return result if isinstance(result, RunRecord) else None
+
+    def audit_promotion(
+        self,
+        spec: SpecContract,
+        run: RunRecord,
+        target_sha: str,
+        *,
+        stop_event: threading.Event | None,
+    ) -> RunRecord | MergeTrial:
+        """Return a paused run or the exact candidate authorized by the live member envelope."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        current = self.spec_store.get_spec(spec.id)
+        if not run.head_sha or not run.base_sha or not current.is_promotion:
+            return self.pause_cb(spec, run, "Missing Promotion authorization inputs")
+
+        try:
+            # Reject target branch rollbacks or non-linear history divergence from `run.base_sha`
+            # without attempting to recompute a replacement diff inside `regate_promotion`.
+            if target_sha and target_sha != run.base_sha:
+                anc = self.run_target_git(
+                    ["merge-base", "--is-ancestor", run.base_sha, target_sha], check=False
+                )
+                if anc.returncode != 0 and not self._is_prior_squash_base_intact(
+                    current, run.base_sha, target_sha
+                ):
+                    invalidated = run.model_copy(
+                        update={
+                            "boundary_approval": None,
+                            "pr_approved": False,
+                            "pause_revision": run.pause_revision + 1,
+                        }
+                    )
+                    return self.pause_cb(
+                        current,
+                        invalidated,
+                        "Promotion target branch history moved backward or diverged from audited "
+                        "base_sha; retry to re-audit.",
+                        handoff_stage=HandoffStage.CONVERGE,
+                    )
+
+            _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+                current,
+                source_sha=run.head_sha,
+                target_sha=target_sha,
+                audit_base_sha=run.base_sha,
+            )
+        except WorkspaceError as exc:
+            return self.pause_cb(current, run, str(exc), handoff_stage=HandoffStage.CONVERGE)
+        grant = run.boundary_approval
+        if grant is not None and digest != grant.spec_sha:
+            reason = (
+                "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
+            )
+            invalidated = run.model_copy(
+                update={
+                    "boundary_approval": None,
+                    "pr_approved": False,
+                    "pause_revision": run.pause_revision + 1,
+                }
+            )
+            boundary: PathBoundaryCheck | None = None
+            if run.worktree_path:
+                try:
+                    wt = self.validate_retained_worktree(run)
+                    candidate = self.sandbox.check_path_boundaries(
+                        wt,
+                        run.base_sha,
+                        envelope,
+                        spec_sha=digest,
+                        expected_head_sha=run.head_sha,
+                    )
+                    if not candidate.passed:
+                        boundary = candidate
+                except (ValueError, WorkspaceError, OSError):
+                    boundary = None
+            return self.pause_path(
+                current,
+                invalidated,
+                reason,
+                handoff_stage=HandoffStage.CONVERGE,
+                boundary_check=boundary,
+                spec_sha=digest,
+            )
+
+        # Check source authorization, including exact grant blobs, before auditing the merge.
+        worktree_checked = False
+        live_boundary: PathBoundaryCheck | None = None
+        if run.worktree_path:
+            try:
+                wt = self.validate_retained_worktree(run)
+                live_boundary = self.sandbox.check_path_boundaries(
+                    wt,
+                    run.base_sha,
+                    envelope,
+                    grant=grant,
+                    spec_sha=digest,
+                    expected_head_sha=run.head_sha,
+                )
+                worktree_checked = True
+            except (ValueError, WorkspaceError, OSError):
+                worktree_checked = False
+        if not worktree_checked:
+            live_boundary = self._evaluate_promotion_envelope_without_worktree(
+                run, envelope, spec_sha=digest
+            )
+        if live_boundary is not None and live_boundary.passed:
+            merge_strategy = self.resolve_merge_strategy(current)
+            if (
+                target_sha == run.base_sha
+                and self.run_target_git(
+                    ["merge-base", "--is-ancestor", target_sha, run.head_sha], check=False
+                ).returncode
+                == 0
+            ):
+                if merge_strategy == MergeStrategy.REBASE:
+                    try:
+                        expected_tree = self.run_target_git(
+                            ["rev-parse", f"{run.head_sha}^{{tree}}"], check=True
+                        ).stdout.strip()
+                        self._verify_promotion_rebase_replay_tree(
+                            target_sha, run.head_sha, expected_tree
+                        )
+                    except (
+                        WorkspaceError,
+                        OSError,
+                        ValueError,
+                        subprocess.CalledProcessError,
+                    ) as exc:
+                        return self.pause_cb(
+                            current,
+                            run,
+                            f"Cannot audit Promotion rebase replay: {exc}",
+                            handoff_stage=HandoffStage.CONVERGE,
+                        )
+                return MergeTrial(target_sha, run.head_sha, run.head_sha, digest)
+            return self.audit_merge_tree(
+                current, run, target_sha, digest, live_boundary, envelope=envelope
+            )
+        invalidated = run.model_copy(
+            update={
+                "boundary_approval": None,
+                "pr_approved": False,
+                "pause_revision": run.pause_revision + 1,
+            }
+        )
+        reason = (
+            "Promotion target or member envelope changed and no longer authorizes the "
+            "candidate diff. Fresh Gate #2 authorization required."
+        )
+        return self.pause_path(
+            current,
+            invalidated,
+            reason,
+            handoff_stage=HandoffStage.CONVERGE,
+            boundary_check=live_boundary if worktree_checked else None,
+            spec_sha=digest,
+        )
 
     def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:
         current = self.spec_store.get_spec(spec.id)
@@ -405,7 +1065,10 @@ class EngineRuntime:
         ):
             return "Spec is no longer eligible for approval"
         if not self.store.verification_matches(
-            run.id, self.verification_fingerprint(current, run.head_sha)
+            run.id,
+            self.verification_fingerprint(
+                current, run.head_sha, boundary_approval=run.boundary_approval
+            ),
         ):
             return "Missing or changed verification evidence, retry to review the current Spec"
         return None
@@ -473,6 +1136,7 @@ class EngineRuntime:
         gate: NeedsHumanGate | None = None,
         reason: str = "",
         error_excerpt: str = "",
+        expected_blob_oid: str | None = _UNSET,
     ) -> None:
         if not self.handoff_enabled():
             return
@@ -488,7 +1152,9 @@ class EngineRuntime:
             reason=reason,
             error_excerpt=error_excerpt,
         )
-        self.handoff_channel.publish_envelope(env, execution_id=run.id)
+        self.handoff_channel.publish_envelope(
+            env, execution_id=run.id, expected_blob_oid=expected_blob_oid
+        )
 
     def finalize_archived_spec(
         self,
@@ -664,26 +1330,32 @@ class EngineRuntime:
         suggested_cli: str,
         handoff_stage: HandoffStage | None = None,
         error_excerpt: str = "",
+        boundary_check: PathBoundaryCheck | None = None,
+        extra_event_payload: dict[str, Any] | None = None,
     ) -> RunRecord:
-        paused = self.store.update_run(
-            run.model_copy(
-                update={
-                    "phase": RunPhase.NEEDS_HUMAN,
-                    "needs_human_gate": gate,
-                    "status_reason": reason,
-                    "suggested_cli": suggested_cli,
-                    "had_human_intervention": True,
-                }
-            )
-        )
+        updates: dict[str, Any] = {
+            "phase": RunPhase.NEEDS_HUMAN,
+            "needs_human_gate": gate,
+            "status_reason": reason,
+            "suggested_cli": suggested_cli,
+            "had_human_intervention": True,
+        }
+        if boundary_check is not None:
+            updates["boundary_check"] = boundary_check
+        payload = dict(extra_event_payload or {})
+        paused = self.store.pause_run(run.model_copy(update=updates), payload)
         self.safe_report_worktree_status(
-            paused.worktree_path, status="needs_human", comment=reason, needs_attention=True
+            paused.worktree_path,
+            status="needs_human",
+            comment=redact_text(reason),
+            needs_attention=True,
         )
         if handoff_stage is not None and self.handoff_enabled():
-            with contextlib.suppress(HandoffError):
+            with contextlib.suppress(HandoffError, OSError):
                 self.publish_handoff_state(
                     spec=spec,
                     run=paused,
+                    expected_blob_oid=payload.get("handoff_predecessor", _UNSET),
                     stage=handoff_stage,
                     state=HandoffState.NEEDS_HUMAN,
                     gate=gate,
@@ -691,13 +1363,6 @@ class EngineRuntime:
                     error_excerpt=error_excerpt or reason,
                 )
         self.sync_specs()
-        self.store.append_event(
-            "run.needs_human",
-            reason,
-            spec_id=spec.id,
-            run_id=run.id,
-            payload={"gate": gate.value, "suggested_cli": suggested_cli},
-        )
         return paused
 
     def pause_cb(
@@ -719,6 +1384,41 @@ class EngineRuntime:
             error_excerpt=_excerpt(error_excerpt or reason),
         )
 
+    def should_check_remote_publication(self) -> bool:
+        """Return True iff the host adapter or fc/state handoff publishes branches to `origin`."""
+        from forgecruise.hosts.local import LocalGitAdapter
+
+        return not isinstance(self.host, LocalGitAdapter) or self.handoff_enabled()
+
+    def ls_remote_branch_sha(self, branch_name: str) -> tuple[bool, str | None]:
+        """Return `(ok, sha_or_none)` from authenticated `git ls-remote origin`."""
+        return self.git_ops.ls_remote_branch_sha(branch_name)
+
+    def _publication_baseline(self, run: RunRecord) -> dict[str, Any] | None:
+        """Distinguish an absent branch or PR from unavailable publication evidence."""
+        remote_sha = None
+        if self.should_check_remote_publication() and self.has_target_origin():
+            ok, remote_sha = self.ls_remote_branch_sha(run.branch_name)
+            if not ok:
+                # Retry this read once before making a retained candidate retry-only.
+                ok, remote_sha = self.ls_remote_branch_sha(run.branch_name)
+            if not ok or (remote_sha is not None and not _FULL_HEX_SHA_RE.fullmatch(remote_sha)):
+                return None
+        try:
+            pr = self.host.get_pull_request(branch_name=run.branch_name, pr_number=run.pr_number)
+        except Exception:
+            # Adapter transport and payload decoding failures both leave publication unknown.
+            return None
+        if (run.pr_number is not None and (not pr or pr.number != run.pr_number)) or (
+            pr and not pr.head_sha
+        ):
+            return None
+        return {
+            "publication_remote_sha": remote_sha,
+            "publication_pr_number": pr.number if pr else None,
+            "publication_pr_sha": pr.head_sha if pr else None,
+        }
+
     def pause_path(
         self,
         spec: SpecContract,
@@ -726,15 +1426,110 @@ class EngineRuntime:
         reason: str,
         *,
         handoff_stage: HandoffStage | None = None,
+        boundary_check: PathBoundaryCheck | None = None,
+        spec_sha: str | None = None,
+        prev_head_sha: str | None = None,
+        review_stage: str | None = None,
     ) -> RunRecord:
+        eff_check = (
+            boundary_check
+            if boundary_check is not None
+            else PathBoundaryCheck(
+                passed=False,
+                changed_files=list(run.changed_files),
+                reason=reason,
+                nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            )
+        )
+        if not self.is_worktree_retained_on_needs_human():
+            merged_reasons = sorted(
+                {*eff_check.nonwaivable_reasons, BoundaryNonWaivableReason.WORKTREE_NOT_RETAINED},
+                key=lambda item: item.value,
+            )
+            eff_check = PathBoundaryCheck.model_validate(
+                {
+                    **eff_check.model_dump(mode="python"),
+                    "passed": False,
+                    "nonwaivable_reasons": merged_reasons,
+                }
+            )
+
+        extra_payload: dict[str, Any] = {
+            "spec_sha": spec_sha or compute_spec_sha(spec),
+            "policy_digest": self.boundary_policy_digest(),
+            "base_sha": run.base_sha,
+            "head_sha": run.head_sha,
+            "handoff_mode": self.config.handoff_mode.value,
+            "executor_host": run.executor_host,
+        }
+        if self.handoff_enabled():
+            assert self.handoff_channel is not None
+            handoff_stage = handoff_stage or (
+                HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+            )
+            extra_payload["handoff_stage"] = handoff_stage.value
+            extra_payload["contract_sha"] = compute_spec_sha(spec)
+            # Persist the same CAS condition used by initial publication and startup replay.
+            try:
+                _, extra_payload["handoff_predecessor"] = (
+                    self.handoff_channel.get_envelope_with_oid(self.channel_project_id(), spec.id)
+                )
+            except (HandoffError, OSError):
+                handoff_stage = None
+                reason += " Cannot pin fc/state predecessor. Retry after restoring access."
+
+        if not spec.is_promotion and eff_check.waivable:
+            baseline = self._publication_baseline(run)
+            if baseline is None:
+                reason += " Publication evidence unavailable. Retry after restoring access."
+            else:
+                extra_payload.update(baseline)
+
+        if eff_check.waivable and (
+            (self.handoff_enabled() and "handoff_predecessor" not in extra_payload)
+            or (not spec.is_promotion and "publication_remote_sha" not in extra_payload)
+        ):
+            eff_check = eff_check.model_copy(
+                update={
+                    "waivable": False,
+                    "nonwaivable_reasons": [BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+                    "reason": reason,
+                }
+            )
+        extra_payload["waivable"] = eff_check.waivable
+        extra_payload["nonwaivable_reasons"] = [r.value for r in eff_check.nonwaivable_reasons]
+
+        safe_project_flag = _sanitize_cli_project_flag(self.cli_flag)
+        if eff_check.waivable and run.head_sha and _FULL_HEX_SHA_RE.fullmatch(run.head_sha.strip()):
+            suggested_cli = (
+                f"forgecruise run approve-boundary {shlex.quote(spec.id)} "
+                f"--run-id {shlex.quote(run.id)} "
+                f"--sha {shlex.quote(run.head_sha.strip())}{safe_project_flag}"
+            )
+        else:
+            suggested_cli = self.build_retry_cli(spec.id)
+
+        if spec.is_promotion and spec.promote_from:
+            remote_proc = self.run_target_git(
+                ["rev-parse", "--verify", f"refs/remotes/origin/{spec.promote_from}"],
+                check=False,
+            )
+            if remote_proc.returncode == 0 and remote_proc.stdout.strip():
+                extra_payload["promote_from_remote_sha"] = remote_proc.stdout.strip().lower()
+        if review_stage is not None:
+            extra_payload["review_stage"] = review_stage
+        if prev_head_sha is not None:
+            extra_payload["prev_head_sha"] = prev_head_sha
         return self.pause_needs_human(
             spec=spec,
             run=run,
             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
             reason=reason,
-            suggested_cli=self.build_retry_cli(spec.id),
+            suggested_cli=suggested_cli,
             handoff_stage=handoff_stage,
             error_excerpt=reason,
+            boundary_check=eff_check,
+            extra_event_payload=extra_payload,
         )
 
     def get_review_orchestrator(self, runner: AgentRunner | None = None) -> ReviewOrchestrator:

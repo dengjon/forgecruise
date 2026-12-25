@@ -10,7 +10,6 @@ from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
 from forgecruise.engine._helpers import render_pr_body
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import ClaimConflictError
-from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
@@ -288,25 +287,34 @@ def open_pr_and_build_handoff(
     review_profile: str | None,
     verify_profile: str | None,
     publish_state: bool,
+    force_push: bool = True,
+    expected_remote_sha: str | None = None,
     pr_report_ctx: PrReportContext | None = None,
 ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
     pr_info: PullRequestInfo | None = None
     pr_number: int | None = None
     pr_url: str | None = None
-    if runtime.config.pr_creation_mode == PrCreationMode.LOCAL_BOT:
-        pr_info = runtime.host.ensure_pull_request(
+    create_pr = runtime.config.pr_creation_mode == PrCreationMode.LOCAL_BOT
+    publication_host = runtime.git_ops.publish_candidate(
+        worktree_path,
+        branch_name,
+        head_sha,
+        force=force_push,
+        expected_remote_sha=expected_remote_sha,
+        handoff=runtime.handoff_enabled(),
+        push_only=not create_pr,
+    )
+    if create_pr:
+        pr_info = publication_host.ensure_pull_request(
             spec=spec,
             branch_name=branch_name,
             target_branch=spec.target_branch,
             head_sha=head_sha,
             body=render_pr_body(spec, ctx=pr_report_ctx, config=runtime.config.pr_report),
+            force_push=force_push,
         )
         pr_number, pr_url = pr_info.number, pr_info.url
         runtime.safe_attach_worktree_reference(worktree_path, url=pr_info.url)
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
-    else:
-        runtime.push_target_branch_to_origin(worktree_path, branch_name, force=True)
 
     meta = runtime.safe_get_worktree_metadata(worktree_path)
     envelope = HandoffEnvelope(

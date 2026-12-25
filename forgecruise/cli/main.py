@@ -109,6 +109,7 @@ from forgecruise.projections import (
     redact_ledger_resolution,
     redact_lesson,
     redact_optional_text,
+    redact_path_boundary_check,
     redact_repo_url,
     redact_review_finding,
     redact_run_record,
@@ -1650,30 +1651,114 @@ def cmd_check_paths(
 
     try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
+        if base_sha:
+            resolve_oid = getattr(sandbox, "resolve_commit_oid", None)
+            resolved_base = resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+        else:
+            resolved_base = sandbox.resolve_base_sha(wt_path, spec.target_branch)
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
         return
 
-    payload = {
-        "ok": boundary.passed,
-        "spec_id": spec.id,
-        "worktree": str(wt_path),
-        **boundary.model_dump(mode="json"),
-    }
+    def _redact_json_value(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value)
+        if isinstance(value, list):
+            return [_redact_json_value(item) for item in value]
+        if isinstance(value, dict):
+            return {k: _redact_json_value(v) for k, v in value.items()}
+        return value
+
+    payload = _redact_json_value(
+        {
+            "ok": boundary.passed,
+            "spec_id": spec.id,
+            "worktree": str(wt_path),
+            "allowed_paths_mode": ctx.config.boundary_policy.allowed_paths_mode.value,
+            "test_integrity_mode": ctx.config.boundary_policy.test_integrity_mode.value,
+            **boundary.model_dump(mode="json"),
+        }
+    )
     if json_mode:
         _emit_json(payload)
-    elif boundary.passed:
-        console.print(
-            f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
-            f"({len(boundary.changed_files)} changed file(s))."
-        )
     else:
-        err_console.print(
-            f"[bold red]Path boundary violation[/bold red] for "
-            f"[bold]{rich_escape(spec.id)}[/bold]: {rich_escape(boundary.reason)}"
+        policy_line = (
+            f"Policy: allowed_paths_mode={ctx.config.boundary_policy.allowed_paths_mode.value}, "
+            f"test_integrity_mode={ctx.config.boundary_policy.test_integrity_mode.value}"
         )
+        stats = boundary.diff_stats
+        stats_line = (
+            f"Diff stats: {stats.files_changed} file(s), "
+            f"+{stats.insertions}/-{stats.deletions} lines, "
+            f"{stats.binary_files} binary"
+            + (
+                f" [EXCEEDS BUDGET: >{stats.max_files_warning} files or "
+                f">{stats.max_lines_warning} lines]"
+                if stats.exceeds_budget
+                else ""
+            )
+        )
+        if boundary.passed:
+            console.print(
+                f"[green]Path boundaries clean[/green] for [bold]{rich_escape(spec.id)}[/bold] "
+                f"({len(boundary.changed_files)} changed file(s))."
+            )
+            console.print(f"  {rich_escape(policy_line)}")
+            console.print(f"  {rich_escape(stats_line)}")
+        else:
+            err_console.print(
+                f"[bold red]Path boundary violation[/bold red] for "
+                f"[bold]{rich_escape(spec.id)}[/bold]: "
+                f"{rich_escape(redact_text(boundary.reason))}"
+            )
+            err_console.print(f"  {rich_escape(policy_line)}")
+            err_console.print(f"  {rich_escape(stats_line)}")
+            if boundary.unauthorized_protected:
+                err_console.print(
+                    "  Unauthorized protected paths: "
+                    + rich_escape(redact_text(", ".join(boundary.unauthorized_protected)))
+                )
+            if boundary.outside_allowed:
+                err_console.print(
+                    "  Outside allowed_paths (hard): "
+                    + rich_escape(redact_text(", ".join(boundary.outside_allowed)))
+                )
+            if boundary.nonwaivable_reasons:
+                err_console.print(
+                    "  Non-waivable reasons: "
+                    + rich_escape(", ".join(r.value for r in boundary.nonwaivable_reasons))
+                )
+            else:
+                waive_label = "yes" if boundary.waivable else "no"
+                err_console.print(f"  Waivable: {waive_label}")
+
+        signal_console = console if boundary.passed else err_console
+        if boundary.verification_control_files:
+            signal_console.print(
+                "  [yellow]Verification control files:[/yellow] "
+                + rich_escape(redact_text(", ".join(boundary.verification_control_files)))
+            )
+        if boundary.modified_or_deleted_test_files:
+            signal_console.print(
+                "  [yellow]Modified/deleted test files:[/yellow] "
+                + rich_escape(redact_text(", ".join(boundary.modified_or_deleted_test_files)))
+            )
+        if boundary.added_test_files:
+            signal_console.print(
+                "  Added test files: "
+                + rich_escape(redact_text(", ".join(boundary.added_test_files)))
+            )
+        if boundary.advisory_outside_allowed:
+            signal_console.print(
+                "  [yellow]Advisory outside allowed_paths:[/yellow] "
+                + rich_escape(redact_text(", ".join(boundary.advisory_outside_allowed)))
+            )
+        if boundary.dot_typo_roots:
+            signal_console.print(
+                "  [yellow]Suspected dot-typo roots:[/yellow] "
+                + rich_escape(redact_text(", ".join(boundary.dot_typo_roots)))
+            )
 
     if not boundary.passed:
         raise typer.Exit(code=1)
@@ -1887,6 +1972,8 @@ def cmd_review(
             round_num=round_num,
             diff_text=diff_text,
             changed_files=boundary.changed_files,
+            boundary_check=boundary,
+            test_integrity_mode=cfg.boundary_policy.test_integrity_mode,
             include_working_tree=is_dirty_tree,
         )
     except (
@@ -3415,6 +3502,139 @@ def cmd_run_retry(
         )
 
 
+@run_app.command("approve-boundary")
+def cmd_run_approve_boundary(
+    spec_id: str,
+    sha: Annotated[
+        str,
+        typer.Option(
+            "--sha",
+            help="Exact full 40-character hexadecimal commit SHA to approve.",
+        ),
+    ],
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run-id",
+            help="Optional expected paused Run ID (defaults to latest run).",
+        ),
+    ] = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            min=0.0,
+            max=120.0,
+            help="Optional seconds to poll when enqueued to a live daemon.",
+        ),
+    ] = 0.0,
+    path: RepoPathOpt = None,
+    project: ProjectOpt = None,
+    repo: TargetRepoOpt = None,
+    json_mode: JsonOpt = False,
+) -> None:
+    """Queue a content-addressed Gate #2 boundary approval for atomic worker pickup."""
+    ctx, spec_store, lesson_store = _load_workspace(
+        path, project=project, repo_override=repo, json_mode=json_mode
+    )
+    lock_path = ctx.state_dir / "orchestrator.lock"
+    scope = f"project:{ctx.project_id or ctx.config.project_name}"
+    with ProcessFileLock(
+        lock_path,
+        mode="control",
+        skip_if_locked=True,
+        scope=scope,
+    ) as lock:
+        daemon_locked = False
+        if lock.skipped:
+            holder_mode = _read_lock_holder_mode(lock_path)
+            if holder_mode not in _DAEMON_LOCK_MODES:
+                detail = f" ({lock.holder_details})" if lock.holder_details else ""
+                _fail(
+                    f"Cannot approve boundary for {spec_id.strip().upper()}: {scope} is currently "
+                    f"busy with a non-daemon command{detail}. Wait for it to finish and retry.",
+                    json_mode=json_mode,
+                    exit_code=1,
+                )
+                return
+            daemon_locked = True
+
+        with RuntimeStore(ctx.runtime_db) as store:
+            engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+            try:
+                intent = engine.request_boundary_approval(
+                    spec_id,
+                    run_id=run_id,
+                    expected_sha=sha,
+                )
+            except (
+                sqlite3.Error,
+                SpecNotFoundError,
+                SpecValidationError,
+                ValueError,
+                WorkspaceError,
+                HandoffError,
+            ) as exc:
+                _fail(str(exc), json_mode=json_mode, exit_code=1)
+                return
+
+            if daemon_locked and wait > 0:
+                deadline = time.monotonic() + wait
+                while time.monotonic() < deadline:
+                    current = store.get_intent(intent.id)
+                    if current is not None and current.status != ControlIntentStatus.PENDING:
+                        intent = current
+                        break
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                else:
+                    intent = store.get_intent(intent.id) or intent
+
+    if intent.status == ControlIntentStatus.FAILED:
+        _fail(
+            intent.error
+            or f"Daemon failed to apply approve_boundary intent {intent.id} for {intent.spec_id}.",
+            json_mode=json_mode,
+            exit_code=1,
+        )
+        return
+
+    approved_run_id = intent.payload.get("run_id")
+    approved_sha = intent.payload.get("head_sha")
+    resp: dict[str, Any] = {
+        "ok": True,
+        "accepted": True,
+        "intent_id": intent.id,
+        "kind": intent.kind.value,
+        "spec_id": intent.spec_id,
+        "run_id": approved_run_id,
+        "head_sha": approved_sha,
+        "status": intent.status.value,
+        "completed": intent.status == ControlIntentStatus.APPLIED,
+    }
+    if json_mode:
+        _emit_json(resp)
+    elif intent.status == ControlIntentStatus.APPLIED:
+        console.print(
+            f"[green]Applied boundary approval intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(str(approved_run_id))} at "
+            f"{rich_escape(str(approved_sha)[:8])})."
+        )
+    elif daemon_locked:
+        console.print(
+            f"[cyan]Accepted boundary approval intent #{intent.id}[/cyan] for "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(str(approved_run_id))} at "
+            f"{rich_escape(str(approved_sha)[:8])}; pending daemon pickup)."
+        )
+    else:
+        console.print(
+            f"[green]Queued boundary approval intent #{intent.id}[/green] for "
+            f"{rich_escape(intent.spec_id)} ({rich_escape(str(approved_run_id))} at "
+            f"{rich_escape(str(approved_sha)[:8])}). Run "
+            f"`forgecruise run once --spec {rich_escape(intent.spec_id)}{ctx.cli_project_flag}` "
+            "or start the daemon to resume."
+        )
+
+
 @run_app.command("abort")
 def cmd_run_abort(
     spec_id: str,
@@ -3746,11 +3966,17 @@ def cmd_pr_handoff(
         try:
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                resolved_base_sha = base_sha
+                if base_sha:
+                    resolve_oid = getattr(engine.sandbox, "resolve_commit_oid", None)
+                    resolved_base_sha = (
+                        resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+                    )
                 try:
                     envelope = engine.handoff_worktree(
                         spec,
                         wt_path,
-                        base_sha=base_sha,
+                        base_sha=resolved_base_sha,
                         branch_name=resolved_branch,
                         commit_message=message,
                         coding_ms=coding_ms,
@@ -3779,8 +4005,8 @@ def cmd_pr_handoff(
                             stage=HandoffStage.HANDOFF,
                             state=HandoffState.NEEDS_HUMAN,
                             gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
-                            reason=exc.boundary.reason,
-                            error_excerpt=exc.boundary.reason,
+                            reason=redact_text(exc.boundary.reason),
+                            error_excerpt=redact_text(exc.boundary.reason),
                             branch_name=resolved_branch,
                             dispatch_rounds=rounds,
                             coding_ms=coding_ms,
@@ -3798,7 +4024,7 @@ def cmd_pr_handoff(
                             handoff_publish_error = redact_text(str(pub_exc))
 
                     redacted_reason = redact_text(exc.boundary.reason)
-                    redacted_boundary = exc.boundary.model_copy(update={"reason": redacted_reason})
+                    redacted_boundary = redact_path_boundary_check(exc.boundary)
                     redacted_published = (
                         redact_handoff_envelope(published_envelope)
                         if published_envelope is not None

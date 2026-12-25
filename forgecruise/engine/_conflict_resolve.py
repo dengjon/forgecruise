@@ -31,11 +31,13 @@ from forgecruise.engine._review_ops import (
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
     CodingRequest,
     CodingResult,
     FinalAuditStatus,
     HandoffStage,
     Lesson,
+    PathBoundaryCheck,
     PullRequestInfo,
     ReviewCompletionStatus,
     ReviewFinding,
@@ -298,6 +300,7 @@ def _pause_or_return_reclaimed(
     reason: str,
     handoff_stage: HandoffStage,
     path_violation: bool = False,
+    boundary_check: PathBoundaryCheck | None = None,
     error_excerpt: str = "",
 ) -> RunRecord:
     """Pause `run` safely, or return the already-reclaimed DB row if lease was reclaimed."""
@@ -306,7 +309,9 @@ def _pause_or_return_reclaimed(
         return db_run
     try:
         if path_violation:
-            return runtime.pause_path(spec, run, reason, handoff_stage=handoff_stage)
+            return runtime.pause_path(
+                spec, run, reason, handoff_stage=handoff_stage, boundary_check=boundary_check
+            )
         return runtime.pause_cb(
             spec,
             run,
@@ -405,9 +410,23 @@ def resolve_merge_conflict(
         reason: str,
         *,
         path_violation: bool = False,
+        boundary_check: PathBoundaryCheck | None = None,
         lease_lost: bool = False,
         error_excerpt: str = "",
     ) -> ConflictResolutionOutcome:
+        # The failed merge is never the retained HEAD, even after a clean abort.
+        if path_violation and boundary_check is not None:
+            boundary_check = PathBoundaryCheck.model_validate(
+                {
+                    **boundary_check.model_dump(),
+                    "nonwaivable_reasons": sorted(
+                        {
+                            *boundary_check.nonwaivable_reasons,
+                            BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE,
+                        }
+                    ),
+                }
+            )
         safe_reason = redact_text(reason)
         paused = _pause_or_return_reclaimed(
             runtime,
@@ -416,6 +435,7 @@ def resolve_merge_conflict(
             reason=safe_reason,
             handoff_stage=handoff_stage,
             path_violation=path_violation,
+            boundary_check=boundary_check,
             error_excerpt=redact_text(error_excerpt or safe_reason),
         )
         return ConflictResolutionOutcome(
@@ -467,6 +487,7 @@ def resolve_merge_conflict(
     # 4. Pre-check conflicting files against path boundaries before spending an LLM turn.
     pre_boundary = evaluate_path_boundaries(
         changed_files=list(probe.conflict_files),
+        boundary_policy=runtime.config.boundary_policy,
         protected_paths=list(runtime.config.protected_paths),
         allowed_paths=list(eval_spec.allowed_paths),
         authorized_protected_paths=list(eval_spec.authorized_protected_paths),
@@ -475,7 +496,7 @@ def resolve_merge_conflict(
         runtime.record_step(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, pre_boundary.reason
         )
-        return _fail_outcome(pre_boundary.reason, path_violation=True)
+        return _fail_outcome(pre_boundary.reason, path_violation=True, boundary_check=pre_boundary)
 
     # 5. Durable attempt budget & zero-progress stagnation check (independent of autofix_round).
     try:
@@ -505,6 +526,7 @@ def resolve_merge_conflict(
     # Re-check path boundaries against exact active unmerged paths.
     active_boundary = evaluate_path_boundaries(
         changed_files=list(active_merge.conflict_paths),
+        boundary_policy=runtime.config.boundary_policy,
         protected_paths=list(runtime.config.protected_paths),
         allowed_paths=list(eval_spec.allowed_paths),
         authorized_protected_paths=list(eval_spec.authorized_protected_paths),
@@ -514,7 +536,9 @@ def resolve_merge_conflict(
         runtime.record_step(
             run.id, round_num, StepKind.PATH_CHECK, StepStatus.FAILED, active_boundary.reason
         )
-        return _fail_outcome(active_boundary.reason, path_violation=True)
+        return _fail_outcome(
+            active_boundary.reason, path_violation=True, boundary_check=active_boundary
+        )
 
     # 7. Persist durable attempt event BEFORE invoking LLM runner.
     attempt_id = f"cr-{uuid4().hex[:12]}"
@@ -683,7 +707,9 @@ def resolve_merge_conflict(
                 reason=stage_res.reason,
                 result_tree_sha=stage_res.tree_oid,
             )
-            return _fail_outcome(stage_res.reason, path_violation=True)
+            return _fail_outcome(
+                stage_res.reason, path_violation=True, boundary_check=stage_res.boundary_check
+            )
         _emit_result("failed", reason=stage_res.reason, result_tree_sha=stage_res.tree_oid)
         return _fail_outcome(stage_res.reason)
 
@@ -846,6 +872,7 @@ def dispatch_convergence_review(
     prev_head_sha: str | None,
     frozen_ledger: list[ReviewFinding],
     current_pr: PullRequestInfo | None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None,
     council_plan: Any,
     coverage_warnings: CoverageWarningTracker,
@@ -874,6 +901,7 @@ def dispatch_convergence_review(
             prev_head_sha=prev_head_sha,
             frozen_ledger=frozen_ledger,
             current_pr=review_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -893,6 +921,7 @@ def dispatch_convergence_review(
         prev_head_sha=prev_head_sha,
         frozen_ledger=frozen_ledger,
         current_pr=review_pr,
+        boundary_check=boundary_check,
         stop_event=stop_event,
         council_plan=council_plan,
         coverage_warnings=coverage_warnings,
@@ -957,6 +986,7 @@ def _run_reentry_single_pass(
     prev_head_sha: str | None,
     prior_findings: list[ReviewFinding],
     current_pr: PullRequestInfo | None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None,
     council_plan: Any,
     coverage_warnings: CoverageWarningTracker,
@@ -1012,6 +1042,7 @@ def _run_reentry_single_pass(
             prev_head_sha=prev_head_sha,
             prior_findings=prior_findings,
             runner=cfg.review_runner,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             on_council_completed=council_results.append,
@@ -1159,6 +1190,7 @@ def _run_reentry_single_pass(
                         review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
                         omitted_tier1_files=claim.state.omitted_tier1_files,
                         omitted_tier1_intervals=claim.state.omitted_tier1_intervals,
+                        boundary_check=boundary_check,
                         stop_event=stop_event,
                     )
                 except Exception as exc:
@@ -1321,9 +1353,12 @@ def _run_reentry_single_pass(
         output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
     )
-    run = runtime.store.update_run(
-        run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
-    )
+    run_updates: dict[str, Any] = {"review_ms": run.review_ms + combined_duration_ms}
+    if is_complete and boundary_check is not None:
+        run_updates["boundary_check"] = boundary_check.model_copy(
+            update={"audited_by_review": True}
+        )
+    run = runtime.store.update_run(run.model_copy(update=run_updates))
     if not is_complete:
         diagnostic = (
             combined_incomplete_reason
@@ -1359,6 +1394,7 @@ def execute_conflict_reentry_review(
     prev_head_sha: str | None,
     frozen_ledger: list[ReviewFinding],
     current_pr: PullRequestInfo | None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None,
     council_plan: Any,
     coverage_warnings: CoverageWarningTracker,
@@ -1388,9 +1424,10 @@ def execute_conflict_reentry_review(
             persist_round_num=round_num,
             review_round_num=round_num,
             cfg=cfg,
-            prev_head_sha=None,
+            prev_head_sha=reentry_state.delta_baseline_head_sha or prev_head_sha,
             prior_findings=[],
             current_pr=current_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -1423,6 +1460,7 @@ def execute_conflict_reentry_review(
             prev_head_sha=delta_base,
             prior_findings=frozen_ledger if delta_base is not None else [],
             current_pr=current_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -1457,6 +1495,7 @@ def execute_conflict_reentry_review(
             prev_head_sha=delta_base_for_ledger,
             prior_findings=frozen_ledger,
             current_pr=current_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -1500,6 +1539,7 @@ def execute_conflict_reentry_review(
             prev_head_sha=None,
             prior_findings=[],
             current_pr=current_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -1539,6 +1579,7 @@ def execute_conflict_reentry_review(
             prev_head_sha=None,
             prior_findings=[],
             current_pr=current_pr,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
@@ -1565,6 +1606,7 @@ def execute_conflict_reentry_review(
         prev_head_sha=None,
         prior_findings=[],
         current_pr=current_pr,
+        boundary_check=boundary_check,
         stop_event=stop_event,
         council_plan=council_plan,
         coverage_warnings=coverage_warnings,
@@ -1605,6 +1647,7 @@ def execute_conflict_reentry_review(
         prev_head_sha=reentry_state.delta_baseline_head_sha,
         prior_findings=[],
         current_pr=current_pr,
+        boundary_check=boundary_check,
         stop_event=stop_event,
         council_plan=council_plan,
         coverage_warnings=coverage_warnings,

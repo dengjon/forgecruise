@@ -48,12 +48,12 @@ class GitHostAdapter(Protocol):
 
 ### 3. `WorkspaceSandbox` & `WorktreeObserver`
 
-`WorkspaceSandbox` encapsulates worktree lifecycle (`prepare_worktree`, `cleanup_worktree`), deterministic path boundary & symlink checks (`check_path_boundaries`), hook-disabled commits (`commit_all`), and sanitized verification (`run_verify`). Optional ADE UI projection hooks live in a separate non-fatal `WorktreeObserver` protocol (`report_worktree_status`, `attach_worktree_reference`, `get_worktree_metadata`).
+`WorkspaceSandbox` encapsulates worktree lifecycle (`prepare_worktree`, `cleanup_worktree`), deterministic 4-layer path boundary, operation-aware test integrity, symlink/ignored-input sealing (`check_path_boundaries`, `build_boundary_approval_grant`, `verify_boundary_approval_grant`), hook-disabled commits (`commit_all`), and sanitized verification (`run_verify`). Optional ADE UI projection hooks live in a separate non-fatal `WorktreeObserver` protocol (`report_worktree_status`, `attach_worktree_reference`, `get_worktree_metadata`).
 
 - **Built-in implementations**:
-  - `GitWorktreeSandbox` (`forgecruise/workspace.py`): Hardened Git worktree sandbox enforcing `-c core.hooksPath=/dev/null`, symlink/boundary sealing, and `build_sanitized_env`.
-  - `OrcaWorktreeSandbox` & `OrcaWorktreeObserver` (`forgecruise/ade/orca.py`): Subclass of `GitWorktreeSandbox` creating background Orca-tracked worktrees plus a non-fatal `WorktreeObserver` projecting card status, `--unread` badges on `Needs You` gates, and GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`.
-- Custom sandboxes (such as rootless container or microVM wrappers) should reuse `evaluate_path_boundaries` and `build_sanitized_env` from `forgecruise/workspace.py`.
+  - `GitWorktreeSandbox` (`forgecruise/workspace.py`): Hardened Git worktree sandbox enforcing `-c core.hooksPath=/dev/null`, decoupled `BoundaryPolicyConfig` evaluation, content-addressed `BoundaryApprovalGrant` verification, non-waivable integrity sealing (`BoundaryNonWaivableReason`), and `build_sanitized_env`.
+  - `OrcaWorktreeSandbox` & `OrcaWorktreeObserver` (`forgecruise/ade/orca.py`): Subclass of `GitWorktreeSandbox` creating background Orca-tracked worktrees (propagating `boundary_policy`) plus a non-fatal `WorktreeObserver` projecting card status, `--unread` badges on `Needs You` gates, and GitHub/GitLab/Bitbucket PR/MR URLs via `orca reference add`.
+- Custom sandboxes (such as rootless container or microVM wrappers) should reuse `evaluate_path_boundaries`, `detect_dot_typo_roots`, and `build_sanitized_env` from `forgecruise/workspace.py`.
 
 ### 4. `SpecStore`
 

@@ -234,6 +234,8 @@ class MergeQueue:
                 return MergeOutcome(run=updated, merged=updated.phase == RunPhase.MERGED)
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
+            if fresh.regated_run is not None:
+                return MergeOutcome(run=fresh.regated_run)
             cur_target_sha = fresh.cur_target_sha
             drift_conflict_err = fresh.conflict_err
             drift_conflict_info = fresh.conflict_info
@@ -276,6 +278,13 @@ class MergeQueue:
                     return pause("Target changed during merge verification, retry required")
                 if stop_event is not None and stop_event.is_set():
                     return pause("Landing cancelled")
+                if spec.is_promotion and (
+                    fresh.trial is None
+                    or not self.runtime.promotion_envelope_matches(run, fresh.trial)
+                ):
+                    return pause(
+                        "Promotion member envelope changed during verification. Retry to re-audit."
+                    )
                 run = self.runtime.set_run_phase(run, RunPhase.MERGING)
                 strategy = self.runtime.resolve_merge_strategy(spec)
                 merge_step = self.runtime.record_step(

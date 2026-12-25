@@ -25,6 +25,7 @@ import {
 } from "../utils/format";
 import { MarkdownContent } from "../utils/markdown";
 import { isLiveRun } from "../utils/specPartitions";
+import { BoundaryPausePanel } from "./BoundarySignals";
 import { CopyCommand } from "./CopyCommand";
 import { AdeContextBadges, SpecStageBadge } from "./StageBadges";
 import { StatusBadge } from "./StatusBadge";
@@ -233,7 +234,10 @@ export function SpecDrawer({
         </div>
 
         {/* Human Gate / Remote Dispatch Failure / Suggested CLI Callout */}
-        {(activeSpec.active_gate || activeSpec.suggested_cli || errorExcerpt) && (
+        {(activeSpec.active_gate ||
+          activeSpec.boundary_pause ||
+          activeSpec.suggested_cli ||
+          errorExcerpt) && (
           <div className="mt-4 space-y-2 rounded-md border border-[var(--fc-amber-border)] bg-[var(--fc-amber-bg)] p-3">
             {activeSpec.active_gate ? (
               <div className="text-xs font-medium text-[var(--fc-amber)]">
@@ -245,10 +249,13 @@ export function SpecDrawer({
                 Next CLI action
               </div>
             )}
-            {executorHost ? (
+            {executorHost && !activeSpec.boundary_pause?.executor_host ? (
               <div className="fc-mono text-[11px] text-[var(--fc-text-secondary)]">
                 Executor host: {executorHost}
               </div>
+            ) : null}
+            {activeSpec.boundary_pause ? (
+              <BoundaryPausePanel pause={activeSpec.boundary_pause} />
             ) : null}
             {errorExcerpt ? (
               <pre className="fc-mono m-0 overflow-x-auto whitespace-pre-wrap rounded border border-[var(--fc-rose-border)] bg-[var(--fc-rose-bg)] p-2 text-[11px] text-[var(--fc-rose)]">

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import logging
 import os
 import re
@@ -21,10 +23,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
+    AllowedPathsMode,
     DispatchMode,
     MergeStrategy,
     ReasoningEffort,
     ReviewScopePolicy,
+    TestIntegrityMode,
     validate_git_branch_name,
 )
 
@@ -59,7 +63,7 @@ DEFAULT_USER_WORKSPACE_FILE = "~/.config/forgecruise/workspace"
 PROJECT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 _NESTED_MAPPING_FIELDS: frozenset[str] = frozenset(
-    {"orca", "host_auth", "github_app", "review_policy", "pr_report"}
+    {"orca", "host_auth", "github_app", "review_policy", "pr_report", "boundary_policy"}
 )
 
 _PROJECT_ONLY_FIELDS: frozenset[str] = frozenset(
@@ -568,6 +572,68 @@ class PrReportConfig(BaseModel):
     max_body_bytes: int = Field(default=48 * 1024, ge=4 * 1024, le=60 * 1024)
     refresh_after_convergence: bool = True
     enable_coding_notes: bool = True
+
+
+class BoundaryPolicyConfig(BaseModel):
+    """Declarative boundary governance policy for paths, test integrity, and diff budgets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_paths_mode: AllowedPathsMode = Field(default=AllowedPathsMode.HARD)
+    test_integrity_mode: TestIntegrityMode = Field(default=TestIntegrityMode.AUDIT)
+    test_paths: list[str] = Field(
+        default_factory=lambda: ["tests/", "web/src/**/*.test.*", "**/*.spec.*"]
+    )
+    verification_control_paths: list[str] = Field(
+        default_factory=lambda: [
+            "**/conftest.py",
+            "conftest.py",
+            "pytest.ini",
+            "pyproject.toml",
+            "setup.cfg",
+            "tox.ini",
+            "vite.config.*",
+            "vitest.config.*",
+            "web/vite.config.*",
+            "web/vitest.config.*",
+            "**/testSetup.*",
+            "**/setupTests.*",
+        ]
+    )
+    max_files_warning: int = Field(default=25, ge=1, le=500)
+    max_lines_warning: int = Field(default=1200, ge=50, le=50000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_null_defaults(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return {k: v for k, v in data.items() if not (v is None and k in cls.model_fields)}
+        return data
+
+    @field_validator("test_paths", "verification_control_paths")
+    @classmethod
+    def _validate_policy_paths(cls, values: list[str]) -> list[str]:
+        return [_normalize_rel_prefix(item) for item in values]
+
+
+def compute_boundary_policy_digest(
+    protected_paths: Sequence[str],
+    boundary_policy: BoundaryPolicyConfig,
+) -> str:
+    """Return a deterministic SHA-256 hex digest over effective boundary policy settings."""
+    payload = {
+        "protected_paths": sorted({_normalize_rel_prefix(item) for item in protected_paths}),
+        "allowed_paths_mode": boundary_policy.allowed_paths_mode.value,
+        "test_integrity_mode": boundary_policy.test_integrity_mode.value,
+        "test_paths": sorted({_normalize_rel_prefix(item) for item in boundary_policy.test_paths}),
+        "verification_control_paths": sorted(
+            {_normalize_rel_prefix(item) for item in boundary_policy.verification_control_paths}
+        ),
+        "max_files_warning": boundary_policy.max_files_warning,
+        "max_lines_warning": boundary_policy.max_lines_warning,
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class CouncilMemberConfig(BaseModel):
@@ -1116,6 +1182,7 @@ class ProjectConfig(BaseModel):
     require_checks_on_unprotected: bool = Field(default=False)
     review_policy: ReviewPolicyConfig = Field(default_factory=ReviewPolicyConfig)
     pr_report: PrReportConfig = Field(default_factory=PrReportConfig)
+    boundary_policy: BoundaryPolicyConfig = Field(default_factory=BoundaryPolicyConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -1128,6 +1195,8 @@ class ProjectConfig(BaseModel):
             copied.pop("review_policy")
         if "pr_report" in copied and copied["pr_report"] is None:
             copied.pop("pr_report")
+        if "boundary_policy" in copied and copied["boundary_policy"] is None:
+            copied.pop("boundary_policy")
         if "verify_env_allowlist" in copied and copied["verify_env_allowlist"] is None:
             copied.pop("verify_env_allowlist")
         for effort_key in ("coding_effort", "review_effort", "converge_effort"):
@@ -1477,6 +1546,10 @@ class WorkspaceConfig(BaseModel):
     def pr_report(self) -> PrReportConfig:
         return self.defaults.pr_report
 
+    @property
+    def boundary_policy(self) -> BoundaryPolicyConfig:
+        return self.defaults.boundary_policy
+
     def __getattr__(self, name: str) -> Any:
         if name in _WORKSPACE_DEFAULT_FIELDS:
             return getattr(self.defaults, name)
@@ -1581,6 +1654,19 @@ def _validate_overlay_mapping(
                 PrReportConfig.model_validate(non_null)
             except ValidationError as exc:
                 raise ConfigError(f"Invalid `pr_report` override in {source}: {exc}") from exc
+            cleaned[key] = dict(val)
+        elif key == "boundary_policy":
+            assert isinstance(val, Mapping)
+            sub_unknown = sorted(set(val.keys()) - set(BoundaryPolicyConfig.model_fields))
+            if sub_unknown:
+                raise ConfigError(
+                    f"Unknown key(s) in {source} (boundary_policy): {', '.join(sub_unknown)}"
+                )
+            non_null = {k: v for k, v in val.items() if v is not None}
+            try:
+                BoundaryPolicyConfig.model_validate(non_null)
+            except ValidationError as exc:
+                raise ConfigError(f"Invalid `boundary_policy` override in {source}: {exc}") from exc
             cleaned[key] = dict(val)
         elif key == "host_auth":
             assert isinstance(val, Mapping)

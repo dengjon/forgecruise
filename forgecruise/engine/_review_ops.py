@@ -29,6 +29,7 @@ from forgecruise.models import (
     FinalAuditStatus,
     FindingDisposition,
     HandoffStage,
+    PathBoundaryCheck,
     PullRequestInfo,
     ReviewCompletionStatus,
     ReviewFinding,
@@ -627,6 +628,7 @@ def run_convergent_review(
     review_mode: ReviewMode | None = None,
     omitted_tier1_files: Sequence[str] | None = None,
     omitted_tier1_intervals: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
     council_plan: CouncilExecutionPlan | None = None,
     on_council_completed: Callable[[CouncilExecutionResult], None] | None = None,
@@ -738,6 +740,8 @@ def run_convergent_review(
         include_working_tree=False,
         omitted_tier1_files=omitted_tier1_files,
         omitted_tier1_intervals=omitted_tier1_intervals,
+        boundary_check=boundary_check,
+        test_integrity_mode=runtime.config.boundary_policy.test_integrity_mode,
         stop_event=stop_event,
         council_plan=eff_plan,
         council_member_targets=council_member_targets,
@@ -1122,6 +1126,8 @@ def execute_review_step(
     current_pr: PullRequestInfo | None,
     post_review_comments: bool,
     handoff_stage: HandoffStage,
+    review_mode: ReviewMode | None = None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
     council_plan: CouncilExecutionPlan | None = None,
     coverage_warnings: CoverageWarningTracker | None = None,
@@ -1177,6 +1183,8 @@ def execute_review_step(
             prev_head_sha=prev_head_sha,
             prior_findings=frozen_ledger,
             runner=review_runner,
+            review_mode=review_mode,
+            boundary_check=boundary_check,
             stop_event=stop_event,
             council_plan=eff_plan,
             on_council_completed=council_results.append,
@@ -1311,6 +1319,7 @@ def execute_review_step(
                     review_mode=ReviewMode.FINAL_BLOCKER_AUDIT,
                     omitted_tier1_files=claim.state.omitted_tier1_files,
                     omitted_tier1_intervals=claim.state.omitted_tier1_intervals,
+                    boundary_check=boundary_check,
                     stop_event=stop_event,
                 )
             except Exception as exc:
@@ -1479,9 +1488,12 @@ def execute_review_step(
         output_excerpt=_excerpt(combined_output_log),
         lessons_injected=[],
     )
-    run = runtime.store.update_run(
-        run.model_copy(update={"review_ms": run.review_ms + combined_duration_ms})
-    )
+    run_updates: dict[str, Any] = {"review_ms": run.review_ms + combined_duration_ms}
+    if is_complete and boundary_check is not None:
+        run_updates["boundary_check"] = boundary_check.model_copy(
+            update={"audited_by_review": True}
+        )
+    run = runtime.store.update_run(run.model_copy(update=run_updates))
     if not is_complete:
         diagnostic = (
             combined_incomplete_reason
@@ -1531,6 +1543,7 @@ def execute_review_step_for_cfg(
     prev_head_sha: str | None,
     frozen_ledger: list[ReviewFinding],
     current_pr: PullRequestInfo | None,
+    boundary_check: PathBoundaryCheck | None = None,
     stop_event: threading.Event | None = None,
     council_plan: CouncilExecutionPlan | None = None,
     coverage_warnings: CoverageWarningTracker | None = None,
@@ -1550,11 +1563,13 @@ def execute_review_step_for_cfg(
         stage=cfg.stage,
         review_label=cfg.review_label,
         review_runner=cfg.review_runner,
+        review_mode=ReviewMode.FULL if cfg.full_review_round == round_num else None,
         prev_head_sha=prev_head_sha,
         frozen_ledger=frozen_ledger,
         current_pr=current_pr,
         post_review_comments=cfg.post_review_comments,
         handoff_stage=cfg.handoff_stage,
+        boundary_check=boundary_check,
         stop_event=stop_event,
         council_plan=council_plan,
         coverage_warnings=coverage_warnings,
@@ -1580,6 +1595,7 @@ def execute_advisory_council(
     post_review_comments: bool,
     handoff_stage: HandoffStage,
     stop_event: threading.Event | None = None,
+    prev_head_sha: str | None = None,
 ) -> tuple[str, RunRecord]:
     """Run isolated Advisory Council once per converged candidate without StepKind.REVIEW writes."""
     assert council_plan.trigger is not None
@@ -1647,7 +1663,14 @@ def execute_advisory_council(
             ),
             member_targets=member_targets,
             primary_target=primary_target,
-            invoke_fn=orchestrator._invoke_review_once,
+            invoke_fn=orchestrator.council_invoker(
+                spec=eval_spec,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                boundary_check=run.boundary_check,
+                test_integrity_mode=runtime.config.boundary_policy.test_integrity_mode,
+                prev_head_sha=prev_head_sha,
+            ),
             stop_event=stop_event,
             agent_call_semaphore=runtime.agent_call_semaphore,
             worktree_integrity_check=_check_advisory_integrity,
@@ -1762,6 +1785,7 @@ def maybe_execute_advisory_council(
     council_plan: CouncilExecutionPlan,
     current_pr: PullRequestInfo | None,
     stop_event: threading.Event | None = None,
+    prev_head_sha: str | None = None,
 ) -> tuple[str, RunRecord]:
     """Run Advisory Council when enabled for the converged candidate, else no-op."""
     if not (
@@ -1790,4 +1814,5 @@ def maybe_execute_advisory_council(
         post_review_comments=cfg.post_review_comments,
         handoff_stage=cfg.handoff_stage,
         stop_event=stop_event,
+        prev_head_sha=prev_head_sha,
     )

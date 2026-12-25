@@ -23,9 +23,9 @@ ForgeCruise 的 `Harness` 子系统（[`forgecruise/harness/`](../../forgecruise
 
 `forgecruise harness diagnose` 会对历史运行和审查发现进行确定性聚类：
 
-- **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录的契约，提示工程师收紧需求描述或显式配置 `authorized_protected_paths`；
+- **路径越界簇（`gate:path_boundary_violation`）**：识别反复触碰未授权目录或硬性边界的契约，提示工程师收紧需求描述、使用内容寻址 `forgecruise run approve-boundary` 无损放行或显式配置 `authorized_protected_paths`；
 - **熔断未收敛簇（`gate:circuit_breaker:<stage>`）**：提示将粒度过粗的契约通过 `depends_on` 拆分为小步契约；
-- **高频阻塞审查簇（`review:<category>`）**：当同一类别（如 `security`、`correctness`）阻塞级问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`；
+- **高频阻塞审查簇（`review:<category>`）**：涵盖 `security`、`correctness` 以及语义边界治理产出的 **`test_integrity`**（`test_integrity_mode: audit` 检出的弱化/删除测试断言）与 **`scope_drift`**（`allowed_paths_mode: advisory` 检出的无关范围漂移）两类诊断簇；当同一类别阻塞问题出现 `>= 2` 次时，建议提炼为正式的仓内 `Lesson`。在只读 Web 控制台 `Harness` 视图中，顶部同时展示 `OverviewResponse` 聚合策略徽章（`allowed_paths_mode`：`hard`/`advisory`/`mixed`；`test_integrity_mode`：`audit`/`hard`/`off`/`mixed`），并为 `test_integrity`/`scope_drift` 诊断簇提供安全引用的可复制 CLI 排查命令；
 
 > **安全边界：为什么 Harness 绝不自动改配置或自己发代码 PR？**
 > 自动修改运行策略或自发提交修复 PR 极易引发反馈震荡与权限逃逸。ForgeCruise 坚持让 Harness 扮演**高信噪比只读顾问**——每条 `Suggestion` 都附带确凿证据与可一键复制的 CLI 命令，最终是否采纳始终由工程师拍板。

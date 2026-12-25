@@ -370,16 +370,17 @@ def test_sandbox_bootstrap_env_isolation_and_worktree_pythonpath(
     assert "PYTHONPATH" not in clean_env
     assert "GH_TOKEN" not in clean_env
 
-    # run_verify prepends worktree_path to PYTHONPATH and exposes control-plane dirs
+    # run_verify prepends the active checkout to PYTHONPATH and exposes control-plane dirs
     wt_path, _sha = sandbox.prepare_worktree("FIX-009", "fc/FIX-009-check", "main")
     res = sandbox.run_verify(
         wt_path,
-        'printf "%s|%s|%s" "$PYTHONPATH" "$FORGECRUISE_WORKTREE_DIR" "$FORGECRUISE_STATE_DIR"',
+        'printf "%s|%s|%s|%s" "$PYTHONPATH" "$FORGECRUISE_WORKTREE_DIR" '
+        '"$FORGECRUISE_STATE_DIR" "$(pwd)"',
     )
     assert res.succeeded
-    pp, wt_env, state_env = res.stdout.split("|")
-    assert pp.split(os.pathsep)[0] == str(wt_path)
-    assert wt_env == str(wt_path)
+    pp, wt_env, state_env, cwd_env = res.stdout.split("|")
+    assert pp.split(os.pathsep)[0] == cwd_env
+    assert wt_env == cwd_env
     assert state_env == str(tmp_path / "state")
     sandbox.cleanup_worktree(wt_path)
 

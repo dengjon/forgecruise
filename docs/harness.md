@@ -18,9 +18,11 @@ ForgeCruise's Harness subsystem (`forgecruise/harness/`) provides continuous obs
 
 `cluster_failures()` groups recurring friction points across runs and findings:
 
-- `gate:path_boundary_violation`: Repeated escapes outside `allowed_paths` or unauthorized `protected_paths` touches.
+- `gate:path_boundary_violation`: Repeated escapes outside `allowed_paths`, hard `test_integrity_mode` violations, or unauthorized `protected_paths` touches.
 - `gate:circuit_breaker:<stage>` groups pauses by the last failed step, using `unknown` when none is recorded.
-- `review:<category>`: Recurring `Blocker`/`Major` review categories (such as `security` or `correctness`).
+- `review:<category>`: Recurring `Blocker`/`Major` review categories—including `security`, `correctness`, `test_integrity` (weakened or deleted assertions audited under `test_integrity_mode: audit`), and `scope_drift` (unrelated edits surfaced under `allowed_paths_mode: advisory`).
+
+In the read-only Web Console's `Harness` view, `OverviewResponse` aggregate policy badges (`allowed_paths_mode`: `hard`/`advisory`/`mixed`; `test_integrity_mode`: `audit`/`hard`/`off`/`mixed`) sit above the KPI strip, and `test_integrity` / `scope_drift` diagnostic clusters are highlighted distinctly with shell-quoted inspection CLI commands (`forgecruise spec show ...` or `forgecruise harness diagnose`).
 
 From these clusters and run history, `generate_suggestions()` emits deterministic `Suggestion` records (`SUG-001`, ...) containing concrete evidence, an engineering action hint, resolution state (`resolved`), and an exact copyable CLI command (including `-p <project_id>` in multi-project mode).
 

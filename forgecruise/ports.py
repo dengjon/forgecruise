@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from forgecruise.models import (
+    ApprovedPathBlob,
+    BoundaryApprovalGrant,
+    ChangedFileStatus,
     CodingRequest,
     CodingResult,
     CommandExecutionResult,
@@ -120,9 +123,44 @@ class WorkspaceSandbox(Protocol):
         """Merge `target_branch` into `worktree_path` when ahead; return `(ok, base, head)`."""
 
     def check_path_boundaries(
-        self, worktree_path: Path, base_sha: str, spec: SpecContract
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        spec: SpecContract,
+        *,
+        grant: BoundaryApprovalGrant | None = None,
+        spec_sha: str | None = None,
+        expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
-        """Inspect diff paths against `allowed_paths` and `protected_paths`."""
+        """Inspect diff paths against `allowed_paths`, `protected_paths`, and boundary policy."""
+
+    def detect_dot_typo_roots(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        file_statuses: list[ChangedFileStatus],
+    ) -> list[str]:
+        """Flag newly introduced undotted counterparts of tracked dotted top-level roots."""
+
+    def snapshot_path_blobs(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        paths: list[str],
+    ) -> list[ApprovedPathBlob]:
+        """Snapshot exact literal Git blob OIDs and modes at `base_sha` and `head_sha`."""
+
+    def verify_boundary_grant(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        spec_sha: str,
+        policy_digest: str,
+        grant: BoundaryApprovalGrant,
+    ) -> set[str]:
+        """Return exact literal paths whose Git blobs/modes and commit lineage match `grant`."""
 
     def commit_all(self, worktree_path: Path, message: str) -> str:
         """Stage and commit worktree changes with hooks disabled, returning HEAD SHA."""

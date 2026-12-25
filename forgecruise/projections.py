@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forgecruise.models import (
+    BoundaryNonWaivableReason,
+    BoundaryPauseSummary,
     CodeAnchor,
     HandoffEnvelope,
     HandoffStage,
@@ -20,6 +22,7 @@ from forgecruise.models import (
     LedgerResolutionVerdict,
     Lesson,
     NeedsHumanGate,
+    PathBoundaryCheck,
     ReviewFinding,
     RunDetail,
     RunPhase,
@@ -164,6 +167,95 @@ def _project_review_gate_status(spec: SpecContract) -> SpecContract:
     return spec
 
 
+_MAX_BOUNDARY_PAUSE_PATHS = 20
+_FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _has_active_grant_for_pause(latest_run: RunRecord, all_offending: list[str]) -> bool:
+    """Return True iff the stored grant still has at least one non-offending approved entry."""
+    grant = latest_run.boundary_approval
+    if grant is None:
+        return False
+    if latest_run.base_sha is not None and grant.base_sha != latest_run.base_sha:
+        return False
+    if not grant.approved_entries:
+        return False
+    offending_set = set(all_offending)
+    return any(entry.path not in offending_set for entry in grant.approved_entries)
+
+
+def _build_boundary_pause_summary(
+    *,
+    latest_run: RunRecord | None,
+    use_handoff: bool,
+    envelope: HandoffEnvelope | None,
+) -> BoundaryPauseSummary | None:
+    """Build bounded read-only Gate #2 summary without ever inferring waivable=True from NULL."""
+    if use_handoff and envelope is not None:
+        if (
+            latest_run is not None
+            and latest_run.boundary_check is not None
+            and envelope.head_sha is not None
+            and latest_run.head_sha == envelope.head_sha
+            and latest_run.phase == RunPhase.NEEDS_HUMAN
+            and latest_run.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            and not latest_run.boundary_check.passed
+            and latest_run.executor_host == envelope.executor_host
+        ):
+            bc = latest_run.boundary_check
+            all_offending = sorted({*bc.unauthorized_protected, *bc.outside_allowed})
+            has_approval = _has_active_grant_for_pause(latest_run, all_offending)
+            return BoundaryPauseSummary(
+                run_id=latest_run.id,
+                head_sha=envelope.head_sha,
+                executor_host=envelope.executor_host,
+                waivable=bc.waivable,
+                nonwaivable_reasons=list(bc.nonwaivable_reasons),
+                offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
+                offending_count=len(all_offending),
+                has_active_approval=has_approval,
+            )
+        return BoundaryPauseSummary(
+            run_id="",
+            head_sha=envelope.head_sha,
+            executor_host=envelope.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    if latest_run is None:
+        return None
+
+    local_bc = latest_run.boundary_check
+    if local_bc is None or local_bc.passed:
+        return BoundaryPauseSummary(
+            run_id=latest_run.id,
+            head_sha=latest_run.head_sha,
+            executor_host=latest_run.executor_host,
+            waivable=False,
+            nonwaivable_reasons=[BoundaryNonWaivableReason.MISSING_BOUNDARY_EVIDENCE],
+            offending_paths=[],
+            offending_count=0,
+            has_active_approval=False,
+        )
+
+    all_offending = sorted({*local_bc.unauthorized_protected, *local_bc.outside_allowed})
+    has_approval = _has_active_grant_for_pause(latest_run, all_offending)
+    return BoundaryPauseSummary(
+        run_id=latest_run.id,
+        head_sha=latest_run.head_sha,
+        executor_host=latest_run.executor_host,
+        waivable=local_bc.waivable,
+        nonwaivable_reasons=list(local_bc.nonwaivable_reasons),
+        offending_paths=[redact_text(p) for p in all_offending[:_MAX_BOUNDARY_PAUSE_PATHS]],
+        offending_count=len(all_offending),
+        has_active_approval=has_approval,
+    )
+
+
 def project_spec_views(
     specs: list[SpecContract],
     *,
@@ -174,6 +266,8 @@ def project_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    handoff_mode: str = "none",
+    local_host_id: str | None = None,
 ) -> list[SpecView]:
     """Pure projection joining `specs`, local runs, and remote `fc/state` handoff envelopes."""
     if not specs:
@@ -404,6 +498,57 @@ def project_spec_views(
         if use_handoff and envelope is not None:
             effective_updated_at = pick_newer_iso(effective_updated_at, envelope.updated_at)
 
+        boundary_pause = (
+            _build_boundary_pause_summary(
+                latest_run=latest_run,
+                use_handoff=use_handoff,
+                envelope=envelope,
+            )
+            if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+            else None
+        )
+
+        if active_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION and boundary_pause is not None:
+            is_git_state = str(handoff_mode).strip().lower() != "none"
+            is_local_owner = (not is_git_state and not use_handoff) or (
+                local_host_id is not None
+                and boundary_pause.executor_host is not None
+                and boundary_pause.executor_host == local_host_id
+            )
+            is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
+            boundary_pause = boundary_pause.model_copy(update={"remote_owned": is_remote_owned})
+            if is_remote_owned:
+                # Non-owner hosts must never emit an executable retry command that could
+                # race with the owning host resuming its retained worktree.
+                host = boundary_pause.executor_host or ""
+                safe_host = redact_text(host)
+                host_hint = (
+                    f" {safe_host}"
+                    if safe_host == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
+                    else ""
+                )
+                suggested_cli = (
+                    f"# Run on owner host{host_hint}: "
+                    f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+                )
+            elif (
+                boundary_pause.waivable
+                and boundary_pause.run_id
+                and boundary_pause.head_sha
+                and _FULL_HEX_SHA_RE.fullmatch(boundary_pause.head_sha)
+            ):
+                suggested_cli = (
+                    f"forgecruise run approve-boundary {quoted_spec} "
+                    f"--run-id {shlex.quote(boundary_pause.run_id)} "
+                    f"--sha {shlex.quote(boundary_pause.head_sha)}{safe_project_flag}"
+                )
+            else:
+                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}"
+            if boundary_pause.executor_host is not None:
+                boundary_pause = boundary_pause.model_copy(
+                    update={"executor_host": redact_text(boundary_pause.executor_host)}
+                )
+
         base_payload = spec.model_dump()
         base_payload["status"] = effective_status
         if not include_body:
@@ -433,12 +578,17 @@ def project_spec_views(
                 landed_on_default_branch=landed_on_default_branch,
                 handoff_stage=handoff_stage,
                 handoff_state=handoff_state,
-                executor_host=executor_host,
+                executor_host=redact_optional_text(executor_host),
                 dispatch_error_excerpt=dispatch_error_excerpt,
-                handoff=projected_handoff,
+                handoff=(
+                    redact_handoff_envelope(projected_handoff)
+                    if projected_handoff is not None
+                    else None
+                ),
                 is_live=is_live,
                 needs_you=needs_you,
                 project_default_branch=default_branch,
+                boundary_pause=boundary_pause,
             )
         )
     return views
@@ -452,6 +602,8 @@ def build_spec_views(
     default_branch: str | None = None,
     handoff_envelopes: dict[str, HandoffEnvelope] | None = None,
     include_body: bool = True,
+    handoff_mode: str = "none",
+    local_host_id: str | None = None,
 ) -> list[SpecView]:
     """Load run & spec metadata from `store` and project enriched read-only `SpecView` records."""
     if not specs:
@@ -468,6 +620,8 @@ def build_spec_views(
         default_branch=default_branch,
         handoff_envelopes=handoff_envelopes,
         include_body=include_body,
+        handoff_mode=handoff_mode,
+        local_host_id=local_host_id,
     )
 
 
@@ -538,10 +692,45 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     """Return a copy of `env` with secrets redacted in diagnostic excerpts and reasons."""
     return env.model_copy(
         update={
+            "executor_host": redact_text(env.executor_host),
             "reason": redact_text(env.reason),
             "verify_profile": redact_optional_text(env.verify_profile),
             "error_excerpt": redact_text(env.error_excerpt),
             "pr_url": redact_optional_text(env.pr_url),
+        }
+    )
+
+
+def redact_path_boundary_check(check: PathBoundaryCheck) -> PathBoundaryCheck:
+    """Return a copy of `check` with secrets redacted across reason and path diagnostics."""
+    return check.model_copy(
+        update={
+            "reason": redact_text(check.reason),
+            "changed_files": [redact_text(p) for p in check.changed_files],
+            "unauthorized_protected": [redact_text(p) for p in check.unauthorized_protected],
+            "outside_allowed": [redact_text(p) for p in check.outside_allowed],
+            "advisory_outside_allowed": [redact_text(p) for p in check.advisory_outside_allowed],
+            "added_test_files": [redact_text(p) for p in check.added_test_files],
+            "modified_or_deleted_test_files": [
+                redact_text(p) for p in check.modified_or_deleted_test_files
+            ],
+            "verification_control_files": [
+                redact_text(p) for p in check.verification_control_files
+            ],
+            "dot_typo_roots": [redact_text(p) for p in check.dot_typo_roots],
+            "file_statuses": [
+                st.model_copy(update={"path": redact_text(st.path)}) for st in check.file_statuses
+            ],
+        }
+    )
+
+
+def redact_boundary_pause_summary(pause: BoundaryPauseSummary) -> BoundaryPauseSummary:
+    """Return a copy of `pause` with secrets redacted across host and offending paths."""
+    return pause.model_copy(
+        update={
+            "executor_host": redact_optional_text(pause.executor_host),
+            "offending_paths": [redact_text(p) for p in pause.offending_paths],
         }
     )
 
@@ -551,22 +740,51 @@ def redact_spec_view(view: SpecView) -> SpecView:
     return view.model_copy(
         update={
             "gate_reason": redact_text(view.gate_reason),
+            "suggested_cli": redact_optional_text(view.suggested_cli),
+            "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
             "title": redact_text(view.title),
             "body_markdown": redact_text(view.body_markdown),
             "dispatch_error_excerpt": redact_optional_text(view.dispatch_error_excerpt),
             "pr_url": redact_optional_text(view.pr_url),
             "handoff": redact_handoff_envelope(view.handoff) if view.handoff is not None else None,
+            "boundary_pause": (
+                redact_boundary_pause_summary(view.boundary_pause)
+                if view.boundary_pause is not None
+                else None
+            ),
         }
     )
 
 
+def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
+    grant = run.boundary_approval
+    return {
+        "executor_host": redact_optional_text(run.executor_host),
+        "changed_files": [redact_text(path) for path in run.changed_files],
+        "boundary_approval": grant.model_copy(
+            update={
+                "approved_entries": [
+                    entry.model_copy(update={"path": redact_text(entry.path)})
+                    for entry in grant.approved_entries
+                ]
+            }
+        )
+        if grant
+        else None,
+        "boundary_check": redact_path_boundary_check(run.boundary_check)
+        if run.boundary_check
+        else None,
+    }
+
+
 def redact_run_record(run: RunRecord) -> RunRecord:
-    """Return a copy of `run` with secrets redacted from reason and URL fields."""
+    """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
     return run.model_copy(
         update={
             "status_reason": redact_text(run.status_reason),
             "pr_url": redact_optional_text(run.pr_url),
+            **_redacted_run_fields(run),
         }
     )
 
@@ -626,6 +844,7 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         update={
             "status_reason": redact_text(detail.status_reason),
             "pr_url": redact_optional_text(detail.pr_url),
+            **_redacted_run_fields(detail),
             "steps": steps,
             "findings": findings,
         }
@@ -824,6 +1043,8 @@ def query_project_spec_views(
                 default_branch=effective_cfg.default_branch,
                 handoff_envelopes=resolved_envelopes,
                 include_body=include_body,
+                handoff_mode=effective_cfg.handoff_mode.value,
+                local_host_id=effective_cfg.resolved_host_id(),
             )
         except (sqlite3.Error, ValueError, TypeError, IndexError, KeyError) as exc:
             # JSONDecodeError and Pydantic ValidationError both derive from ValueError.
@@ -840,6 +1061,8 @@ def query_project_spec_views(
             default_branch=effective_cfg.default_branch,
             handoff_envelopes=resolved_envelopes,
             include_body=include_body,
+            handoff_mode=effective_cfg.handoff_mode.value,
+            local_host_id=effective_cfg.resolved_host_id(),
         )
 
     if ctx.project_id is not None:

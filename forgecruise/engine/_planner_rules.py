@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -12,11 +14,14 @@ from forgecruise.engine._conflict_resolve import (
     probe_pinned_conflict,
     replay_conflict_attempts,
 )
+from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
 from forgecruise.models import (
+    ControlIntent,
+    ControlIntentKind,
     DispatchMode,
     HandoffEnvelope,
     HandoffState,
@@ -36,6 +41,48 @@ from forgecruise.workspace import WorkspaceError, paths_may_overlap
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
 )
+
+
+PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
+
+
+def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bool:
+    return bool(spec.promote_from) and (
+        not spec.wait_for_branch_specs
+        or all(
+            member.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            for member in specs
+            if member.id != spec.id and member.target_branch == spec.promote_from
+        )
+    )
+
+
+def dispatch_promotion_check(
+    runtime: EngineRuntime, check: PromotionCheck, stop_event: threading.Event | None
+) -> PromotionCheck:
+    """Bound the total remote refresh time across eligible promotions in this pass."""
+    deadline: float | None = None
+
+    def drained(spec: SpecContract, specs: list[SpecContract]) -> bool:
+        nonlocal deadline
+        if spec.promote_from and runtime.should_check_remote_publication():
+            if deadline is None:
+                deadline = time.monotonic() + PROMOTION_FETCH_TIMEOUT_SEC
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                runtime.git_ops.fetch_promotion_refs(
+                    spec.promote_from,
+                    spec.target_branch,
+                    stop_event=stop_event,
+                    timeout_sec=remaining,
+                )
+            except (WorkspaceError, OSError):
+                return False
+        return check(spec, specs)
+
+    return drained
 
 
 def has_branch_promotion_conflict(
@@ -68,13 +115,23 @@ def has_branch_promotion_conflict(
 def find_path_overlap_conflict(
     runtime: EngineRuntime, candidate: SpecContract, running_specs: Sequence[SpecContract]
 ) -> str | None:
+    """Best-effort coarse-scope overlap check under `path_overlap_policy: defer`.
+
+    Includes `authorized_protected_paths` alongside `allowed_paths`. Under
+    `allowed_paths_mode: advisory`, this acts as best-effort coarse-scope partitioning while
+    `MergeQueue.land()` branch-locked `trial_merge_verify` catches and serializes any rare
+    cross-module overlap safely.
+    """
     if runtime.config.path_overlap_policy != PathOverlapPolicy.DEFER or candidate.is_promotion:
         return None
     for active in running_specs:
         if active.id == candidate.id or active.is_promotion:
             continue
         if active.target_branch == candidate.target_branch and paths_may_overlap(
-            candidate.allowed_paths, active.allowed_paths
+            candidate.allowed_paths,
+            active.allowed_paths,
+            authorized_protected_a=candidate.authorized_protected_paths,
+            authorized_protected_b=active.authorized_protected_paths,
         ):
             return active.id
     return None
@@ -168,6 +225,7 @@ def has_verified_open_pr_for_resume(
         or latest is None
         or latest.phase != RunPhase.ABORTED
         or latest.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or latest.boundary_approval is not None
         or latest.pr_number is None
         or not latest.head_sha
         or not runtime.sandbox.branch_exists(latest.branch_name)
@@ -245,7 +303,7 @@ def plan_ready_phase2(
     latest: RunRecord | None,
     effective_role: WorkerRole,
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
-    is_promotion_drained: Callable[[SpecContract, list[SpecContract]], bool],
+    is_promotion_drained: PromotionCheck,
     make_plan: Callable[..., Any],
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
@@ -262,6 +320,15 @@ def plan_ready_phase2(
     ):
         return None
 
+    if envelope is not None and (
+        envelope.state in {HandoffState.NEEDS_HUMAN, HandoffState.MERGED}
+        or (
+            envelope.state in ACTIVE_CLAIM_STATES
+            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
+        )
+    ):
+        return None
+
     if spec.is_promotion:
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE} and is_promotion_drained(
             spec, specs
@@ -275,14 +342,7 @@ def plan_ready_phase2(
             )
         return None
 
-    if envelope is not None and (
-        envelope.state
-        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
-        or (
-            envelope.state in ACTIVE_CLAIM_STATES
-            and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
-        )
-    ):
+    if envelope is not None and envelope.state == HandoffState.READY_FOR_CONVERGE:
         return None
 
     if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
@@ -321,6 +381,44 @@ def plan_ready_phase2(
         else f"Ready for full autonomous execution ({spec.dispatch_mode.value})."
     )
     return make_plan(spec, action, stage, reason, latest_run=latest, handoff=envelope)
+
+
+def filter_interrupted_boundary_envelopes(
+    runtime: EngineRuntime,
+    *,
+    executable_plans: Sequence[Any],
+    envelopes: dict[str, HandoffEnvelope],
+    in_flight_specs: Sequence[SpecContract] | None,
+    resume_action_name: str,
+) -> dict[str, HandoffEnvelope]:
+    """Exclude self-interrupted remote boundary-resume markers from active-claim blocking."""
+    in_flight_ids = {item.id for item in (in_flight_specs or ())}
+    local_host = runtime.config.resolved_host_id()
+    active_envelopes = dict(envelopes)
+    for plan in executable_plans:
+        if (
+            plan.action != resume_action_name
+            or plan.boundary_intent is None
+            or plan.latest_run is None
+            or plan.spec.id in in_flight_ids
+        ):
+            continue
+        payload = plan.boundary_intent.payload
+        raw_run_id = payload.get("run_id")
+        transition_id = payload.get("transition_id")
+        env_key = plan.spec.id.upper()
+        env = active_envelopes.get(env_key)
+        if (
+            env is not None
+            and isinstance(raw_run_id, str)
+            and isinstance(transition_id, str)
+            and transition_id
+            and env.executor_host == local_host
+            and env.reason
+            == (f"Resuming {plan.spec.id} ({raw_run_id}) after boundary approval {transition_id}.")
+        ):
+            active_envelopes.pop(env_key, None)
+    return active_envelopes
 
 
 def collect_active_running_specs(
@@ -524,6 +622,153 @@ def plan_awaiting_or_paused_phase1(
                         allow_resumable_needs_human=True,
                     )
     return spec.is_promotion, None
+
+
+def plan_boundary_resume(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    *,
+    intent: ControlIntent,
+    latest: RunRecord | None,
+    envelope: HandoffEnvelope | None,
+    deps_merged: bool,
+    effective_role: WorkerRole,
+    action_name: str,
+    make_plan: Callable[..., Any],
+    promotion_drained: bool = True,
+) -> Any | None:
+    """Validate scheduling invariants and plan a pending `APPROVE_BOUNDARY` resume."""
+    if spec.archived or spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}:
+        return None
+    if (spec.spec_review and not spec.spec_approved) or not deps_merged:
+        return None
+    if spec.is_promotion and not promotion_drained:
+        return None
+    if (
+        latest is None
+        or latest.phase != RunPhase.NEEDS_HUMAN
+        or latest.needs_human_gate != NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        or latest.boundary_check is None
+        or not latest.boundary_check.waivable
+        or bool(latest.boundary_check.nonwaivable_reasons)
+        or not latest.head_sha
+    ):
+        return None
+
+    payload = intent.payload
+    raw_rev = payload.get("pause_revision")
+    if (
+        payload.get("run_id") != latest.id
+        or payload.get("head_sha") != latest.head_sha
+        or isinstance(raw_rev, bool)
+        or not isinstance(raw_rev, int)
+        or raw_rev != latest.pause_revision
+    ):
+        return None
+
+    if runtime.handoff_enabled() and latest.executor_host != runtime.config.resolved_host_id():
+        return None
+    if effective_role == WorkerRole.DISPATCH and (
+        spec.is_promotion or latest.stage != RunStage.DISPATCH
+    ):
+        return None
+    if (
+        effective_role == WorkerRole.CONVERGE
+        and not spec.is_promotion
+        and latest.stage != RunStage.CONVERGE
+    ):
+        return None
+
+    return make_plan(
+        spec=spec,
+        action=action_name,
+        stage=latest.stage,
+        reason=(
+            f"Boundary approval queued (intent #{intent.id}) for "
+            f"{latest.id} at {latest.head_sha[:8]}."
+        ),
+        latest_run=latest,
+        handoff=envelope,
+        head_sha=latest.head_sha,
+        allow_resumable_needs_human=True,
+        intent_id=intent.id,
+        boundary_intent=intent,
+    )
+
+
+def rotate_promotion_candidates(
+    ordered_candidates: list[SpecContract],
+    executable: dict[str, Any],
+    cursor: int,
+) -> tuple[list[SpecContract], int]:
+    """Rotate ordinary promotion candidates across passes for bounded refresh fairness."""
+    promo_indices = [
+        idx
+        for idx, item in enumerate(ordered_candidates)
+        if executable[item.id].action == "promotion"
+    ]
+    if len(promo_indices) <= 1:
+        return ordered_candidates, cursor
+    offset = cursor % len(promo_indices)
+    rotated = [ordered_candidates[i] for i in promo_indices[offset:] + promo_indices[:offset]]
+    result = list(ordered_candidates)
+    for pos, spec_item in zip(promo_indices, rotated, strict=True):
+        result[pos] = spec_item
+    return result, (offset + 1) % len(promo_indices)
+
+
+def collect_boundary_resume_plans(
+    runtime: EngineRuntime,
+    *,
+    specs: list[SpecContract],
+    by_id: dict[str, SpecContract],
+    envelopes_by_id: dict[str, HandoffEnvelope],
+    effective_role: WorkerRole,
+    effective_owner: str | None,
+    normalized_spec_id: str | None,
+    promotion_drained: PromotionCheck,
+    action_name: str,
+    make_plan: Callable[..., Any],
+) -> tuple[list[Any], set[str]]:
+    """Collect executable `APPROVE_BOUNDARY` resume plans without starving newer intents."""
+    pending_by_spec: dict[str, list[ControlIntent]] = {}
+    for intent in runtime.store.list_pending_intents(limit=None):
+        if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+            pending_by_spec.setdefault(intent.spec_id, []).append(intent)
+    plans: list[Any] = []
+    queued: set[str] = set()
+    if not pending_by_spec:
+        return plans, queued
+    for spec in specs:
+        if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
+            spec, effective_owner
+        ):
+            continue
+        b_intents = pending_by_spec.get(spec.id.upper())
+        if not b_intents:
+            continue
+        latest_run = runtime.store.get_latest_run_for_spec(spec.id)
+        spec_env = envelopes_by_id.get(spec.id.upper())
+        deps_ok = runtime.are_dependencies_merged(spec, by_id)
+        promo_ok = not spec.is_promotion or promotion_drained(spec, specs)
+        for b_intent in b_intents:
+            b_plan = plan_boundary_resume(
+                runtime,
+                spec,
+                intent=b_intent,
+                latest=latest_run,
+                envelope=spec_env,
+                deps_merged=deps_ok,
+                effective_role=effective_role,
+                action_name=action_name,
+                make_plan=make_plan,
+                promotion_drained=promo_ok,
+            )
+            if b_plan is not None:
+                plans.append(b_plan)
+                queued.add(spec.id)
+                break
+    return plans, queued
 
 
 def format_pending_work_item(plan: Any) -> dict[str, Any]:

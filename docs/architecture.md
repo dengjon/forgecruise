@@ -57,17 +57,17 @@ L0 Solo protects against accidental branch clobbering, Git hook execution, leake
 The orchestration core is decomposed into focused modules under `forgecruise/engine/`, wired consistently through `forgecruise/factory.py`:
 
 - **`workflow.py` (`WorkflowEngine`)**: Top-level execution coordinator for single-repo and multi-project ticks, dispatch/converge loops, and runtime lifecycle hooks.
-- **`planner.py`**: Spec scheduling rules, `depends_on` topological eligibility, `path_overlap_policy` conflict avoidance, and side-effect-free `inspect_pending_work`.
+- **`planner.py`**: Spec scheduling rules, `depends_on` topological eligibility, `path_overlap_policy` conflict avoidance (best-effort coarse-scope concurrency under `allowed_paths_mode: advisory`, accounting for both `allowed_paths` and `authorized_protected_paths`), and side-effect-free `inspect_pending_work`.
 - **`convergence.py`**: Bounded coding/review/autofix convergence loop, progress-aware coding continuations, and backend `ReviewFinding.delta` (`new`, `open`, `recurred`, `fixed`, `escalated`) + `previous_severity` tracking.
-- **`merge_queue.py`**: Per-branch serialized Merge Queue with `trial_merge_verify` freshness checks before landing into advancing target branches.
-- **`promotion.py`**: Integration branch Promotion Spec draining, drift checks (`base_sync_strategy`), and holistic zero-lessons `integration_review`.
+- **`merge_queue.py`**: Per-branch serialized Merge Queue (`MergeQueue.land()`) with `trial_merge_verify` freshness checks guaranteeing landing correctness even when concurrent Specs run under `allowed_paths_mode: advisory`.
+- **`promotion.py`**: Integration branch Promotion Spec draining, drift checks (`base_sync_strategy`), independent boundary re-evaluation (per-Spec `BoundaryApprovalGrant` waivers never auto-carry across Promotion), and holistic zero-lessons `integration_review`.
 - **`reconciler.py`**: Startup crash recovery reconciling interrupted transient runs (`coding`, `in_review`, `auto_fixing`, `verifying`, `merging`).
 - **`_pr_guard.py`**: Shared PR branch-identity, live `head_sha`, and confirmed-merge validation guards used across landing and external-merge recovery.
 - **Shared Cross-Cutting Modules**:
   - `forgecruise/_safe_files.py`: Directory-fd `O_NOFOLLOW` regular-file readers and atomic replacers for checkout-relative mutable files (`spec.md` immutability and `fc/state`).
   - `forgecruise/_supervise.py`: Linux `PR_SET_CHILD_SUBREAPER` subprocess wrapper used by `run_subprocess_bounded` so detached descendants (including grandchildren holding stdout open) terminate cleanly on timeout or `SIGINT`.
-  - `forgecruise/factory.py`: Shared `EngineFactory` assembling runners, hosts, sandboxes, and `WorktreeObserver` instances identically across CLI, daemon, and tests.
-  - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`), uniform secret redaction, and Harness summaries.
+  - `forgecruise/factory.py`: Shared `EngineFactory` assembling runners, hosts, sandboxes (wired with `boundary_policy`), and `WorktreeObserver` instances identically across CLI, daemon, and tests.
+  - `forgecruise/projections.py`: Pure read-only projection layer computing `SpecView` (`needs_you`, `is_live`, `project_default_branch`, bounded fail-closed `boundary_pause`), uniform secret redaction, and Harness summaries.
   - `forgecruise/hosts/_common.py`: Shared HTTP retry, pagination, PR comment metadata, and auth helpers reused by GitHub, GitLab, and Bitbucket Cloud/Server adapters.
   - `forgecruise/runners/_protocol.py`: Shared stdin prompt protocol, sanitized subprocess execution, unified `(model, effort)` mapping, and structured JSON output extraction for `agy` and `codex`.
   - `forgecruise/bot_setup.py`, `forgecruise/doctor.py`, `forgecruise/scaffold.py`, `forgecruise/demo.py`: Focused modules keeping `forgecruise/cli/main.py` thin.
@@ -77,7 +77,7 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 `forgecruise/scheduler.py` unifies single-project (`run once --drain`, `run daemon`) and multi-project (`WorkspaceDaemon` with `--all-projects`) execution:
 
 - **Single-Writer `ProcessFileLock`**: Uses fork-safe `fcntl.flock(LOCK_EX | LOCK_NB)` on `<state_dir>/orchestrator.lock` (never unlinking lock inodes and closing inherited fds in forked children) so only one orchestrator mutates runtime state at a time.
-- **Transactional `control_intents` Queue**: When an orchestrator daemon holds `ProcessFileLock`, CLI control mutations (`run retry`, `run abort`, `pr approve`) enqueue transactional `control_intents` in SQLite WAL; `ConcurrentScheduler` drains them FIFO with expiry, CAS, deduplication, and gate validation.
+- **Transactional `control_intents` Queue**: When an orchestrator daemon holds `ProcessFileLock`, CLI control mutations (`run retry`, `run abort`, `run approve-boundary`, `pr approve`) enqueue transactional `control_intents` in SQLite WAL; `ConcurrentScheduler` drains them FIFO with expiry, CAS, deduplication, and gate validation.
 - **Event-Driven Worker Pool**: Backfills freed concurrency slots immediately on completion callbacks (`wakeup_event`), enforces global and per-project `max_concurrent_runs`, `max_concurrent_verify`, and `max_concurrent_agent_calls` semaphores, and supports two-stage graceful shutdown (`shutdown_grace_sec`).
 
 ## Read-Only `mode=ro` FastAPI & Single-Poller Async SSE
@@ -85,8 +85,8 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 `forgecruise/api/app.py` serves both single-repo and multi-project Team Console modes with strict read-only guarantees:
 
 - **SQLite `mode=ro` Pool**: Opens runtime SQLite connections strictly read-only (`file:...?mode=ro`), making accidental HTTP-layer database writes impossible by construction.
-- **Single-Poller Async SSE Broadcaster (`/api/events`)**: One background poller aggregates SQLite WAL event ledgers and cached `fc/state` handoff snapshots across projects into a bounded ring buffer and fans out to up to `max_clients` subscribers with explicit `epoch:seq` cursors (`since_id`, `epoch`, `Last-Event-ID`).
-- **Clean Watermark & `reset` Contract**: `GET /api/overview` returns `(latest_event_id, event_epoch)` captured before computing the snapshot. The Web Console opens `/api/events?since_id=<watermark>&epoch=<epoch>` once per scope without reconnect loops; on slow-client overflow, evicted history, or epoch mismatch, the broadcaster emits an explicit `event: reset` frame so the client reloads a clean snapshot and resumes from the new watermark.
+- **Single-Poller Async SSE Broadcaster (`/api/events`)**: One background poller aggregates SQLite WAL event ledgers (including `run.boundary_approved`) and cached `fc/state` handoff snapshots across projects into a bounded ring buffer and fans out to up to `max_clients` subscribers with explicit `epoch:seq` cursors (`since_id`, `epoch`, `Last-Event-ID`).
+- **Clean Watermark, Policy Aggregation & `reset` Contract**: `GET /api/overview` returns `(latest_event_id, event_epoch)` captured before computing the snapshot along with aggregate `allowed_paths_mode` (`hard`/`advisory`/`mixed`) and `test_integrity_mode` (`audit`/`hard`/`off`/`mixed`). The Web Console opens `/api/events?since_id=<watermark>&epoch=<epoch>` once per scope without reconnect loops; on slow-client overflow, evicted history, or epoch mismatch, the broadcaster emits an explicit `event: reset` frame so the client reloads a clean snapshot and resumes from the new watermark.
 
 ## Dual Loops (`Dispatch` vs `Converge`) & `flock`-Guarded `fc/state` CAS
 
@@ -111,7 +111,7 @@ The orchestration core is decomposed into focused modules under `forgecruise/eng
 
 1. **Git Hook Disabling**: Every `git` subprocess passes `-c core.hooksPath=/dev/null` so untrusted repository hooks inside a worktree cannot execute arbitrary host scripts.
 2. **Environment Whitelisting**: `build_sanitized_env()` strips host credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AWS_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `GIT_DIR`, `GIT_WORK_TREE`) before invoking `verify_cmd` or Git subprocesses, while setting `GIT_TERMINAL_PROMPT=0`.
-3. **Path-Boundary & Symlink Sealing**: `evaluate_path_boundaries` and `check_path_boundaries` inspect committed, staged, unstaged, and untracked files, canonicalizing paths and blocking symlink escapes, `.git` mutations, and unauthorized `protected_paths` touches before any commit or push.
+3. **Decoupled 4-Layer Boundary Governance & Content-Addressed Grants**: `evaluate_path_boundaries` and `check_path_boundaries` inspect committed, staged, unstaged, and untracked files with operation-aware `FileChangeKind` (`added` / `modified` / `deleted`), separating hard `protected_paths`, `verification_control_paths`, `test_integrity_mode` (`audit`/`hard`/`off`), `allowed_paths_mode` (`hard`/`advisory`), `dot_typo_roots`, and advisory `diff_stats`. They canonicalize paths and fail closed with typed non-waivable `BoundaryNonWaivableReason` codes (`spec_tampered`, `spec_restore_failed`, `symlink_escape`, `unsafe_path`, `unsupported_git_entry`, `uncommitted_or_incomplete_tree`, `untrusted_ignored_input`, `missing_boundary_evidence`, `worktree_not_retained`). Waivable owner-host pauses can resume losslessly via a content-addressed `BoundaryApprovalGrant` pinned to `(run_id, base_sha, head_sha, spec_sha, policy_digest)` and literal per-path blob OIDs + modes (`approved_entries`), failing closed on any subsequent edit to a waived path.
 4. **Control-Plane Verification Only**: Python captures the exact subprocess exit code and duration of `verify_cmd` inside the task worktree. The legacy unsandboxed host PoC execution gate has been cleanly removed so review never executes untrusted agent-generated code on the host.
 
 ## Two-Layer Convergent Review Architecture
