@@ -709,6 +709,27 @@ def _report_key(item: ReviewFinding) -> _ReportKey:
     return _normalize_rel_path(item.file_path), item.line, item.category, item.title
 
 
+def _report_sources(shard_results: Sequence[ReviewResult]) -> dict[_ReportKey, set[int]]:
+    """Attribute direct matches between original reports before one-to-one deduplication."""
+    sources: dict[_ReportKey, set[int]] = defaultdict(set)
+    prior_by_path: dict[str, list[tuple[int, ReviewFinding]]] = defaultdict(list)
+    for shard_idx, result in enumerate(shard_results):
+        for finding in result.findings:
+            key = _report_key(finding)
+            sources[key].add(shard_idx)
+            # Even an exact pair can describe different defects at the same location.
+            # Include both reporters of every plausible match, without propagating
+            # fuzzy matches transitively through unrelated reports.
+            for other_idx, other in prior_by_path[(key[0] or "").lower()]:
+                if _findings_are_duplicates(other, finding):
+                    sources[key].add(other_idx)
+                    sources[_report_key(other)].add(shard_idx)
+        for finding in result.findings:
+            path = (_normalize_rel_path(finding.file_path) or "").lower()
+            prior_by_path[path].append((shard_idx, finding))
+    return sources
+
+
 def merge_and_dedupe_shard_findings(
     shard_results: list[ReviewResult],
     *,
@@ -718,14 +739,7 @@ def merge_and_dedupe_shard_findings(
     source_shards: list[tuple[int, ...]] | None = None,
 ) -> ReviewResult:
     """Merge reports, optionally returning the contributing shard indices in final order."""
-    # Index original reports before a higher-quality fuzzy match can replace
-    # their wording. A later seat can report both versions independently.
-    original_sources: dict[_ReportKey, set[int]] = defaultdict(set)
-    if source_shards is not None:
-        for shard_idx, result in enumerate(shard_results):
-            for finding in result.findings:
-                original_sources[_report_key(finding)].add(shard_idx)
-
+    original_sources = _report_sources(shard_results) if source_shards is not None else {}
     merged: list[tuple[ReviewFinding, set[int]]] = []
     for shard_idx, result in enumerate(shard_results):
         available = dict(enumerate(merged))
@@ -744,32 +758,26 @@ def merge_and_dedupe_shard_findings(
                     continue
                 idx = matches.pop()
                 existing, sources = available.pop(idx)
-                merged[idx] = _merge_two_findings(existing, finding), sources | {shard_idx}
+                reporters = original_sources[_report_key(finding)]
+                merged[idx] = _merge_two_findings(existing, finding), sources | reporters
 
-        # Merge one-to-one, but attribute ambiguous reports in both directions.
-        # Even a consumed fuzzy match can be a co-reporter of another finding.
-        candidates = available.copy() if source_shards is not None else available
         for finding in pending:
-            matched_idx = None
             reporters = (
-                original_sources[_report_key(finding)].copy()
-                if source_shards is not None
-                else {shard_idx}
+                original_sources[_report_key(finding)] if source_shards is not None else {shard_idx}
             )
-            for idx, (existing, sources) in candidates.items():
-                if not _findings_are_duplicates(existing, finding):
-                    continue
-                reporters.update(sources)
-                merged[idx][1].add(shard_idx)
-                if matched_idx is None and idx in available:
-                    matched_idx = idx
-                if source_shards is None:
-                    break
-            if matched_idx is not None:
-                existing, _ = available.pop(matched_idx)
-                merged[matched_idx] = _merge_two_findings(existing, finding), reporters
-            else:
+            matched_idx = next(
+                (
+                    idx
+                    for idx, (item, _) in available.items()
+                    if _findings_are_duplicates(item, finding)
+                ),
+                None,
+            )
+            if matched_idx is None:
                 merged.append((finding, reporters))
+            else:
+                existing, sources = available.pop(matched_idx)
+                merged[matched_idx] = _merge_two_findings(existing, finding), sources | reporters
 
     merged.sort(
         key=lambda pair: (
