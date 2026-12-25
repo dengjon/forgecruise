@@ -179,6 +179,13 @@ def _create_fake_codex_cli(
                     "  --output-schema <FILE>\\n"
                 )
                 return 0
+            if "--sandbox" in argv and "--approve-for-me" in argv:
+                print(
+                    "error: the argument '--sandbox <SANDBOX_MODE>' cannot be used with "
+                    "'--approve-for-me'",
+                    file=sys.stderr,
+                )
+                return 2
 
             # Drain stdin prompt as real Codex CLI does.
             _prompt = sys.stdin.read()

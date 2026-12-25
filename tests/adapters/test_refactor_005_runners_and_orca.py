@@ -90,7 +90,9 @@ if args == ["--version"]:
 if args == ["exec", "--help"]:
     print("--sandbox workspace-write read-only --approve-for-me --ephemeral --ignore-rules")
     sys.exit(0)
-assert "--sandbox" in args and "workspace-write" in args and "--approve-for-me" in args, args
+assert "--approve-for-me" in args and "--sandbox" not in args and "workspace-write" not in args, (
+    args
+)
 assert "--full-auto" not in args, args
 prompt = sys.stdin.read()
 if "FIX-901" in prompt:

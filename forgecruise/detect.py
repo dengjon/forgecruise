@@ -327,7 +327,6 @@ def _probe_codex(resolved_bin: str) -> RunnerCapabilities:
 
     help_text = _strip_ansi(f"{help_res.stdout}\n{help_res.stderr}")
     has_sandbox = _has_cli_token(help_text, "--sandbox")
-    has_workspace_write = _has_cli_token(help_text, "workspace-write")
     has_read_only = _has_cli_token(help_text, "read-only")
     has_approve_for_me = _has_cli_token(help_text, "--approve-for-me")
     has_ephemeral = _has_cli_token(help_text, "--ephemeral")
@@ -336,8 +335,10 @@ def _probe_codex(resolved_bin: str) -> RunnerCapabilities:
 
     errors: list[str] = []
     coding_flags: list[str] = []
-    if has_sandbox and has_workspace_write and has_approve_for_me:
-        coding_flags = ["--sandbox", "workspace-write", "--approve-for-me"]
+    if has_approve_for_me:
+        # On codex-cli 0.178+, `--approve-for-me` implies the `workspace-write` sandbox
+        # and is mutually exclusive with `--sandbox <SANDBOX_MODE>`.
+        coding_flags = ["--approve-for-me"]
         if has_ephemeral:
             coding_flags.append("--ephemeral")
     elif has_full_auto:
@@ -345,7 +346,7 @@ def _probe_codex(resolved_bin: str) -> RunnerCapabilities:
     else:
         errors.append(
             "Unsupported `codex exec` coding flags: `--help` advertises neither "
-            "`--sandbox workspace-write --approve-for-me` nor `--full-auto`."
+            "`--approve-for-me` nor `--full-auto`."
         )
 
     review_flags: list[str] = []
