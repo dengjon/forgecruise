@@ -204,8 +204,17 @@ def run_handoff_worktree(
         if spec_sha is not None and spec_sha != digest:
             raise ValueError(f"Stale handoff digest for {spec.id}")
         # An inspection base can narrow the diff, but cannot narrow publication policy.
-        target_base = runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
-        if target_base != base:
+        target_bases = {runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)}
+        if isinstance(runtime.host, LocalGitAdapter) and runtime.has_target_origin():
+            # The sandbox prefers origin, while local landing uses the local target.
+            # A tracking ref containing HEAD must not hide changes from that target.
+            target = runtime.resolve_target_branch_sha(spec.target_branch)
+            target_bases.add(
+                runtime.run_target_git(
+                    ["merge-base", target, head or "HEAD"], cwd=worktree_path, check=True
+                ).stdout.strip()
+            )
+        for target_base in sorted(target_bases - {base}):
             target_check = runtime.sandbox.check_path_boundaries(
                 worktree_path, target_base, eval_spec, expected_head_sha=head
             )
@@ -788,6 +797,15 @@ def _claim_boundary_resume_plan(
             error=reason,
         )
 
+    # Compensate first, even when admission or grant validation will fail.
+    if (
+        runtime.store.get_intent(intent.id) != intent
+        or intent.status != ControlIntentStatus.PENDING
+    ):
+        return None
+    if not restore_interrupted_boundary_claim(runtime, intent):
+        return None
+
     if (
         not isinstance(raw_run_id, str)
         or not isinstance(raw_sha, str)
@@ -809,14 +827,6 @@ def _claim_boundary_resume_plan(
         return None
 
     marker = boundary_claim_marker(intent)
-    # PENDING and the remote marker survive a process crash. Repair before revalidation
-    # so even a subsequently changed policy cannot strand the remote claim.
-    current_intent = runtime.store.get_intent(intent.id)
-    if current_intent != intent or intent.status != ControlIntentStatus.PENDING:
-        return None
-    if not restore_interrupted_boundary_claim(runtime, intent):
-        return None
-
     try:
         if spec.is_promotion:
             runtime.fetch_target_origin()
@@ -1091,7 +1101,10 @@ def run_approve_pr(
             runtime.sync_local_target_branch_from_origin(spec.target_branch)
         with runtime.repo_locks.merge_branch(spec.target_branch):
             if paused := runtime.regate_promotion(
-                spec, run, runtime.resolve_target_branch_sha(spec.target_branch)
+                spec,
+                run,
+                runtime.resolve_target_branch_sha(spec.target_branch),
+                stop_event=stop_event,
             ):
                 raise ValueError(
                     paused.status_reason

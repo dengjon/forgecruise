@@ -945,6 +945,7 @@ class ConcurrentScheduler:
         )
         self._wakeup_pipe: _WakeupPipe | None = None
         self._in_flight: dict[tuple[str, str], _InFlightEntry] = {}
+        self._admitted_boundary_intents: set[tuple[str, int]] = set()
         self._pending_aborts: dict[tuple[str, str], list[ControlIntent]] = {}
         self._applied_dedupe_keys: set[tuple[str, str, str, str]] = set()
         self._last_fetch_monotonic: float | None = None
@@ -1539,6 +1540,9 @@ class ConcurrentScheduler:
         dispatched = 0
         now_dt = datetime.now(UTC)
 
+        # Dispatch re-reads PENDING intents. Admit only those recovered and
+        # validated in this cycle, including when a project read failed.
+        self._admitted_boundary_intents.clear()
         # Fetch pending intents per project once, processing DRAIN intents before admission intents
         # so a pending DRAIN immediately halts new RETRY/APPROVE_PR work in the same cycle.
         pending_by_project: list[tuple[ScheduledProject, list[ControlIntent]]] = []
@@ -1848,6 +1852,7 @@ class ConcurrentScheduler:
                             continue
                         # Valid pending APPROVE_BOUNDARY intents remain PENDING until atomic
                         # worker pickup via WorkPlanner -> claim_spec_run().
+                        self._admitted_boundary_intents.add(intent_key)
                         continue
 
                     if intent.kind == ControlIntentKind.APPROVE_PR:
@@ -2184,6 +2189,12 @@ class ConcurrentScheduler:
                             )
                             else None
                         )
+                        if (
+                            resumed_boundary_intent is not None
+                            and (proj.project_id, resumed_boundary_intent.id)
+                            not in self._admitted_boundary_intents
+                        ):
+                            continue
                         claim_stage = proj.engine._resolve_claim_stage(
                             candidate,
                             effective_role=effective_role,

@@ -564,11 +564,10 @@ def run_boundary_resumed_spec(
         ),
         {},
     )
-    # A FULL run always resumes with Converge. Dispatch (or an unknown legacy
-    # stage) cannot supply its review baseline. Preserve the consumed round budget.
+    # A Dispatch ledger cannot establish Converge coverage. Its previous commit
+    # still exposes test deletions absent from the cumulative diff.
     stage = "dispatch" if run.stage == RunStage.DISPATCH else "converge"
-    if run.stage == RunStage.FULL and baseline.get("review_stage") != stage:
-        prev_head_sha = None
+    fresh_review = run.stage == RunStage.FULL and baseline.get("review_stage") != stage
     prior_round = run.autofix_round - 1
     frozen_ledger = (
         build_issue_ledger(
@@ -578,7 +577,7 @@ def run_boundary_resumed_spec(
                 if item.id.startswith(f"{run.id}-{stage}-r{prior_round}-")
             ]
         )
-        if prior_round >= 0 and prev_head_sha
+        if not fresh_review and prior_round >= 0 and prev_head_sha
         else []
     )
     existing_pr = runtime.safe_get_pull_request(
@@ -678,6 +677,7 @@ def run_boundary_resumed_spec(
         sync_pr=True,
         force_push=False,
         sync_pr_after_local_checks=post_conflict,
+        full_review_round=run.autofix_round if fresh_review else None,
         check_remote_ci=True,
         commit_round0=False,
         skip_review=False,

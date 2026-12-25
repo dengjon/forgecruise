@@ -1440,7 +1440,7 @@ class RuntimeStore:
 
         with self._write_tx():
             intent_row = self._conn.execute(
-                "SELECT id, kind, spec_id, status FROM control_intents WHERE id = ?",
+                "SELECT id, kind, spec_id, status, payload_json FROM control_intents WHERE id = ?",
                 (int(intent_id),),
             ).fetchone()
             if (
@@ -1450,6 +1450,13 @@ class RuntimeStore:
                 or str(intent_row["spec_id"]).strip().upper() != normalized_spec_id
             ):
                 return None
+
+            # An intent may expire while acquiring fc/state or waiting for the writer.
+            expires_at = json.loads(intent_row["payload_json"]).get("expires_at")
+            if expires_at is not None:
+                expiry = parse_iso_utc(str(expires_at))
+                if expiry is None or expiry <= datetime.now(UTC):
+                    return None
 
             latest_row = self._conn.execute(
                 "SELECT * FROM runs WHERE spec_id = ? ORDER BY rowid DESC LIMIT 1",

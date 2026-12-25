@@ -82,6 +82,7 @@ class ConvergenceConfig:
     commit_scope: str = "converge"
     ci_poll_attempts: int = 3
     ci_poll_sleep_sec: float = 0.25
+    full_review_round: int | None = None
 
 
 @dataclass(frozen=True)
@@ -827,12 +828,13 @@ def execute_verify_and_ci(
                 current_pr,
                 "",
             )
+        trial = None
         if spec.is_promotion and cfg.verify_with_trial_merge:
             target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
-            if target_sha != base_sha and (
-                paused := runtime.regate_promotion(spec, run, target_sha)
-            ):
-                return "paused", paused, current_pr, ""
+            audited = runtime.audit_promotion(spec, run, target_sha, stop_event=stop_event)
+            if isinstance(audited, RunRecord):
+                return "paused", audited, current_pr, ""
+            trial = audited
         verify_step = runtime.record_step(
             run.id,
             round_num,
@@ -841,22 +843,23 @@ def execute_verify_and_ci(
             f"Executing verify_cmd: {verify_cmd}",
             finished=False,
         )
-        cmd_res = (
-            call_with_optional_stop_event(
+        if trial is not None:
+            cmd_res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+        elif cfg.verify_with_trial_merge:
+            cmd_res = call_with_optional_stop_event(
                 runtime.sandbox.run_verify_with_trial_merge,
                 worktree_path,
                 spec.target_branch,
                 verify_cmd,
                 stop_event=stop_event,
             )
-            if cfg.verify_with_trial_merge
-            else call_with_optional_stop_event(
+        else:
+            cmd_res = call_with_optional_stop_event(
                 runtime.sandbox.run_verify,
                 worktree_path,
                 verify_cmd,
                 stop_event=stop_event,
             )
-        )
 
     transient_failure = extract_transient_verify_failure(cmd_res)
     if transient_failure is not None:

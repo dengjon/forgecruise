@@ -15,7 +15,7 @@ from forgecruise.engine._helpers import (
     call_with_optional_stop_event,
 )
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
-from forgecruise.engine._runtime import EngineRuntime
+from forgecruise.engine._runtime import EngineRuntime, PromotionTrial
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
@@ -271,6 +271,7 @@ def run_trial_merge_verify(
     verify_cmd: str,
     round_num: int,
     *,
+    trial: PromotionTrial | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, bool, str, TransientVerifyFailure | None]:
     step = runtime.record_step(
@@ -284,16 +285,19 @@ def run_trial_merge_verify(
         ),
         finished=False,
     )
-    res = _execute_scratch_trial_merge(
-        runtime,
-        spec,
-        run,
-        worktree_path,
-        cur_target_sha,
-        head_sha,
-        verify_cmd,
-        stop_event=stop_event,
-    )
+    if trial is not None:
+        res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+    else:
+        res = _execute_scratch_trial_merge(
+            runtime,
+            spec,
+            run,
+            worktree_path,
+            cur_target_sha,
+            head_sha,
+            verify_cmd,
+            stop_event=stop_event,
+        )
     transient = extract_transient_verify_failure(res)
     if res.succeeded:
         fail_log = ""
@@ -416,12 +420,17 @@ def evaluate_branch_freshness_in_lock(
     assert in_lock_pr is not None
 
     cur_target_sha = runtime.resolve_target_branch_sha(spec.target_branch)
-    if regated := runtime.regate_promotion(spec, run, cur_target_sha):
+    trial = (
+        runtime.audit_promotion(spec, run, cur_target_sha, stop_event=stop_event)
+        if spec.is_promotion
+        else None
+    )
+    if isinstance(trial, RunRecord):
         return BranchFreshnessResult(
-            run=regated,
+            run=trial,
             cur_target_sha=cur_target_sha,
             in_lock_pr=in_lock_pr,
-            regated_run=regated,
+            regated_run=trial,
         )
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
@@ -488,6 +497,7 @@ def evaluate_branch_freshness_in_lock(
             pinned_head_sha,
             verify_cmd,
             step_round,
+            trial=trial,
             stop_event=stop_event,
         )
         if not passed:
