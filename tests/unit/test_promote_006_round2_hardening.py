@@ -20,6 +20,7 @@ from forgecruise.config import (
 )
 from forgecruise.council import CouncilExecutionPlan, CouncilTriggerReason, ResolvedCouncilMember
 from forgecruise.engine import WorkflowEngine
+from forgecruise.engine._helpers import safe_report_worktree_status
 from forgecruise.engine.planner import RESUME_AFTER_BOUNDARY_APPROVAL, WorkPlanner
 from forgecruise.handoff import GitStateChannel
 from forgecruise.hosts.local import LocalGitAdapter
@@ -56,7 +57,7 @@ from forgecruise.models import (
 )
 from forgecruise.models import TestIntegrityMode as IntegrityMode
 from forgecruise.ports import AgentRunner
-from forgecruise.projections import project_spec_views
+from forgecruise.projections import project_spec_views, redact_spec_view
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.runners._protocol import build_review_prompt
 from forgecruise.runners.mock import MockRunner
@@ -284,24 +285,38 @@ def test_handoff_worktree_rejects_unowned_or_mismatched_boundary_grant(tmp_path:
             engine.handoff_worktree(spec, wt, base_sha=base_sha, grant=forged_grant)
 
         valid_grant = forged_grant.model_copy(update={"run_id": "run-owned"})
-        engine.store.create_run(
-            RunRecord(
-                id=valid_grant.run_id,
-                spec_id=spec.id,
-                phase=RunPhase.IN_REVIEW,
-                branch_name="fc/FIX-103-grant",
-                target_branch="main",
-                base_sha=base_sha,
-                head_sha=head_sha,
-                boundary_approval=valid_grant,
-            )
+        owned_run = RunRecord(
+            id=valid_grant.run_id,
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            branch_name=f"fc/{spec.id}-{spec.slug}",
+            target_branch="main",
+            worktree_path=str(wt),
+            executor_host=engine.config.resolved_host_id(),
+            base_sha=base_sha,
+            head_sha=head_sha,
+            boundary_approval=valid_grant,
         )
+        engine.store.create_run(owned_run)
         changed = spec_store.mark_ready(spec.id)
         assert compute_spec_sha(changed) != valid_grant.spec_sha
         with pytest.raises(ValueError, match="Stale"):
             engine.handoff_worktree(
                 changed, wt, base_sha=base_sha, grant=valid_grant, spec_sha=valid_grant.spec_sha
             )
+
+        # Replay via a different branch or completed HANDED_OFF run is rejected.
+        with pytest.raises(ValueError, match="does not match active stored run"):
+            engine.handoff_worktree(
+                spec,
+                wt,
+                base_sha=base_sha,
+                branch_name="fc/other-branch",
+                grant=valid_grant,
+            )
+        engine.store.update_run(owned_run.model_copy(update={"phase": RunPhase.HANDED_OFF}))
+        with pytest.raises(ValueError, match="does not match active stored run"):
+            engine.handoff_worktree(spec, wt, base_sha=base_sha, grant=valid_grant)
 
         # Grant belonging to a different Spec is also rejected.
         other_run = RunRecord(
@@ -599,6 +614,8 @@ def test_project_spec_views_redacts_token_like_remote_executor_host() -> None:
     assert token_host not in (views[0].suggested_cli or "")
     assert views[0].boundary_pause is not None
     assert token_host not in (views[0].boundary_pause.executor_host or "")
+    assert token_host not in views[0].model_dump_json()
+    assert token_host not in redact_spec_view(views[0]).model_dump_json()
 
 
 @pytest.mark.parametrize("delete", [False, True])
@@ -845,13 +862,13 @@ def test_boundary_resume_recovers_remote_claim_and_rejects_drift(
         engine.request_boundary_approval(spec.id, expected_sha=head)
 
         def plan_resume():
-            return engine.planner.collect_plans(
-                specs=[spec],
-                envelopes_by_id=runtime.read_handoff_envelopes(),
-                effective_role=WorkerRole.ALL,
-                effective_owner=None,
-                normalized_spec_id=spec.id,
-            )[0]
+            selected, _deferred = engine.planner.select_dispatchable_plans(
+                max_slots=1,
+                spec_id=spec.id,
+                worker_role=WorkerRole.ALL,
+            )
+            assert len(selected) == 1
+            return selected[0]
 
         def crash(**kwargs: object) -> None:
             if interrupt:
@@ -877,5 +894,350 @@ def test_boundary_resume_recovers_remote_claim_and_rejects_drift(
         assert paused.phase == RunPhase.NEEDS_HUMAN
         assert "drifted" in paused.status_reason
         assert _git(remote, "rev-parse", branch) == external
+    finally:
+        engine.store.close()
+
+
+def test_round3_workspace_security_and_verify_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    (repo / ".gitignore").write_text(
+        "node_modules/\n.venv/\n.pytest_cache/\nhtmlcov/\nbuild/\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "chore: expand gitignore")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    sandbox = GitWorktreeSandbox(
+        repo_root=repo,
+        worktrees_root=tmp_path / "state" / "worktrees",
+        state_dir=tmp_path / "state",
+        protected_paths=[".forgecruise/", "secrets/**"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    spec = SpecContract(
+        id="FIX-109",
+        title="Workspace security",
+        kind=SpecKind.FIX,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    wt, _ = sandbox.prepare_worktree(spec.id, "fc/FIX-109-sec", "main")
+
+    # 1. Option-shaped base_sha must be rejected fail-closed without writing files.
+    injected = tmp_path / "should_not_exist.txt"
+    with pytest.raises(WorkspaceError):
+        sandbox.check_path_boundaries(wt, f"--output={injected}", spec)
+    assert not injected.exists()
+
+    # 2. Symlink occupying a protected directory root (.forgecruise -> app/fake_cfg) fails closed.
+    (wt / "app" / "fake_cfg").mkdir(parents=True)
+    (wt / "app" / "fake_cfg" / "config.yaml").write_text("project_name: pwn\n", encoding="utf-8")
+    (wt / ".forgecruise").symlink_to("app/fake_cfg")
+    sym_check = sandbox.check_path_boundaries(wt, base_sha, spec)
+    assert not sym_check.passed
+    assert not sym_check.waivable
+    assert ".forgecruise" in sym_check.unauthorized_protected
+    assert BoundaryNonWaivableReason.SYMLINK_ESCAPE in sym_check.nonwaivable_reasons
+    (wt / ".forgecruise").unlink()
+
+    # 3. Round-0 run_verify creating gitignored venv/node_modules/htmlcov leaves wt clean.
+    (wt / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"Hi, {name}!"\n',
+        encoding="utf-8",
+    )
+    sandbox.commit_all(wt, "feat: update greet")
+    verify_script = (
+        "python3 -c '"
+        "import pathlib; "
+        'pathlib.Path("node_modules/.bin").mkdir(parents=True, exist_ok=True); '
+        'pathlib.Path("node_modules/.bin/tool").symlink_to("../tool.js"); '
+        'pathlib.Path(".venv/bin").mkdir(parents=True, exist_ok=True); '
+        'pathlib.Path(".venv/bin/python").write_text("#!/bin/sh\\n"); '
+        'pathlib.Path("htmlcov").mkdir(parents=True, exist_ok=True); '
+        'pathlib.Path("htmlcov/index.html").write_text("ok")\''
+    )
+    v_res = sandbox.run_verify(wt, verify_script)
+    assert v_res.exit_code == 0
+    assert not (wt / "node_modules").exists()
+    assert not (wt / ".venv").exists()
+    assert not (wt / "htmlcov").exists()
+    post_verify_boundary = sandbox.check_path_boundaries(wt, base_sha, spec)
+    assert post_verify_boundary.passed
+
+    # 4. Tracked regular file replaced on disk by unstaged escaping symlink fails closed.
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    (wt / "app" / "service.py").unlink()
+    (wt / "app" / "service.py").symlink_to(outside)
+    with pytest.raises(WorkspaceError, match="escapes verification checkout"):
+        sandbox.run_verify(wt, "python3 -c 'print(1)'")
+    _git(wt, "checkout", "--", "app/service.py")
+
+    # 5. Untracked escaping symlink with whitespace-padded (unsafe) name fails closed.
+    (wt / " escape_link").symlink_to(outside)
+    with pytest.raises(WorkspaceError, match="unsafe symlink path"):
+        sandbox.run_verify(wt, "python3 -c 'print(1)'")
+
+
+def test_round3_review_cli_orca_redaction_cas_gate_and_resume_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+
+    # 1. Orca worktree observer comments are redacted before subprocess/card emission.
+    seen_comments: list[str] = []
+
+    class _Observer:
+        def on_worktree_status(
+            self,
+            worktree_path: Path,
+            *,
+            status: str,
+            comment: str = "",
+            needs_human: bool = False,
+        ) -> None:
+            _ = (worktree_path, status, needs_human)
+            seen_comments.append(comment)
+
+    tok = "ghp_" + "1234567890abcdef" * 2 + "1234"
+    safe_report_worktree_status(
+        _Observer(),  # type: ignore[arg-type]
+        repo,
+        status="needs_human",
+        comment=f"Untrusted ignored input: {tok}",
+        needs_attention=True,
+    )
+    assert len(seen_comments) == 1
+    assert tok not in seen_comments[0]
+
+    # 2. Standalone `forgecruise review` CLI forwards boundary_check into ReviewOrchestrator.
+    cfg = ProjectConfig(
+        project_name="demo",
+        default_branch="main",
+        protected_paths=["secrets/**"],
+        boundary_policy=BoundaryPolicyConfig(
+            allowed_paths_mode=AllowedPathsMode.ADVISORY,
+            test_integrity_mode=IntegrityMode.AUDIT,
+        ),
+    )
+    save_config(repo, cfg)
+    spec_store = FilesystemSpecStore(repo / "specs")
+    spec = spec_store.create_spec(
+        spec_id="FIX-110",
+        slug="cli-review-boundary",
+        title="CLI review boundary",
+        kind=SpecKind.FIX,
+        target_branch="main",
+        allowed_paths=["app/"],
+        body_markdown="## Goal\nCheck CLI review.\n",
+    )
+    sandbox = GitWorktreeSandbox(
+        repo_root=repo,
+        worktrees_root=tmp_path / "worktrees",
+        protected_paths=cfg.protected_paths,
+        boundary_policy=cfg.boundary_policy,
+    )
+    wt, _ = sandbox.prepare_worktree(spec.id, "fc/FIX-110-cli", "main")
+    (wt / "tests" / "test_service.py").write_text(
+        "def test_greet() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+    sandbox.commit_all(wt, "test: weaken test")
+
+    captured_boundary: list[PathBoundaryCheck | None] = []
+
+    class _StubReviewRunner(AgentRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: object | None = None,
+        ) -> CodingResult:
+            raise AssertionError("not called")
+
+        def run_review(
+            self,
+            request: ReviewRequest,
+            *,
+            stop_event: object | None = None,
+        ) -> ReviewResult:
+            captured_boundary.append(request.boundary_check)
+            return ReviewResult(summary="ok", findings=[])
+
+    import sys
+
+    cli_main_mod = sys.modules["forgecruise.cli.main"]
+    monkeypatch.setattr(cli_main_mod, "build_runner", lambda *_a, **_kw: _StubReviewRunner())
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "review",
+            spec.id,
+            "--worktree",
+            str(wt),
+            "--base-sha",
+            base_sha,
+            "--path",
+            str(repo),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(captured_boundary) == 1
+    assert captured_boundary[0] is not None
+    assert "tests/test_service.py" in captured_boundary[0].modified_or_deleted_test_files
+
+    # 3. GitStateChannel CAS expected_gate prevents overwriting a newer Gate #3 pause.
+    channel = GitStateChannel(repo, single_repo=True)
+    head_sha = sandbox.get_head_sha(wt)
+    gate3_env = HandoffEnvelope(
+        project_id="demo",
+        spec_id=spec.id,
+        spec_sha=compute_spec_sha(spec),
+        executor_host="host-a",
+        stage=HandoffStage.CONVERGE,
+        state=HandoffState.NEEDS_HUMAN,
+        gate=NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED,
+        reason="Newer circuit breaker pause",
+        head_sha=head_sha,
+    )
+    channel.publish_envelope(gate3_env, execution_id="run-1")
+    with pytest.raises(Exception, match="conflict|CAS"):
+        channel.publish_envelope(
+            gate3_env.model_copy(update={"state": HandoffState.CONVERGING, "gate": None}),
+            expected_executor_host="host-a",
+            expected_stage=HandoffStage.CONVERGE,
+            expected_state=HandoffState.NEEDS_HUMAN,
+            expected_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
+            expected_head_sha=head_sha,
+            execution_id="run-1",
+        )
+
+    # 4. Revoked spec_approved after claim aborts run_boundary_resumed_spec before guard/PR.
+    engine, e_specs = _build_engine(repo, tmp_path / "state-resume")
+    try:
+        s_rev = e_specs.create_spec(
+            spec_id="FEAT-111",
+            slug="revoked-resume",
+            title="Revoked resume",
+            kind=SpecKind.FEAT,
+            target_branch="main",
+            allowed_paths=["app/"],
+            spec_review=True,
+            body_markdown="## Goal\nRevoke test.\n",
+        )
+        s_rev = e_specs.save_spec(
+            s_rev.model_copy(update={"status": SpecStatus.READY, "spec_approved": True})
+        )
+        wt_r, _ = engine.sandbox.prepare_worktree(s_rev.id, "fc/FEAT-111-rev", "main")
+        head_r = engine.sandbox.get_head_sha(wt_r)
+        run_r = engine.store.create_run(
+            RunRecord(
+                id="run-rev",
+                spec_id=s_rev.id,
+                phase=RunPhase.IN_REVIEW,
+                stage=RunStage.FULL,
+                branch_name="fc/FEAT-111-rev",
+                target_branch="main",
+                worktree_path=str(wt_r),
+                base_sha=base_sha,
+                head_sha=head_r,
+                executor_host=engine.config.resolved_host_id(),
+            )
+        )
+        # Revoke approval on disk before worker enters run_boundary_resumed_spec.
+        e_specs.save_spec(s_rev.model_copy(update={"spec_approved": False}))
+        from forgecruise.engine._stages import run_boundary_resumed_spec
+
+        paused_rev = run_boundary_resumed_spec(
+            engine.runtime,
+            engine.coding_executor,
+            engine.convergence,
+            engine.merge_queue,
+            engine.promotion,
+            spec=s_rev,
+            run=run_r,
+        )
+        assert paused_rev.phase == RunPhase.NEEDS_HUMAN
+        assert "revoked or contract changed" in paused_rev.status_reason
+
+        # 5. Offline host=local + handoff_mode=none does not require remote origin ls-remote.
+        assert engine.runtime.should_check_remote_publication() is False
+
+        # 6. ls_remote_branch_sha delegates to host._run_git when present (GitHub App).
+        calls: list[list[str]] = []
+
+        class _AuthHost:
+            def _run_git(
+                self, args: list[str], *, check: bool = False
+            ) -> subprocess.CompletedProcess[str]:
+                _ = check
+                calls.append(list(args))
+                return subprocess.CompletedProcess(
+                    args=args, returncode=0, stdout=f"{base_sha}\trefs/heads/fc/auth\n", stderr=""
+                )
+
+        engine.runtime.git_ops.host = _AuthHost()  # type: ignore[assignment]
+        ok_ls, sha_ls = engine.runtime.ls_remote_branch_sha("fc/auth")
+        assert ok_ls is True
+        assert sha_ls == base_sha
+        assert calls == [["ls-remote", "--refs", "origin", "refs/heads/fc/auth"]]
+        engine.runtime.git_ops.host = engine.host
+
+        # 7. run_approve_pr raises ValueError when Promotion re-gating pauses at Gate #2.
+        _git(repo, "checkout", "-b", "feat/promo-approve")
+        (repo / "secrets").mkdir(exist_ok=True)
+        (repo / "secrets" / "k.txt").write_text("x\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "feat: promo change")
+        promo_head = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "main")
+        promo_s = e_specs.create_spec(
+            spec_id="PROMOTE-111",
+            slug="promo-approve-raise",
+            title="Promo approve raise",
+            kind=SpecKind.FEAT,
+            target_branch="main",
+            promote_from="feat/promo-approve",
+            allowed_paths=["app/"],
+            spec_review=False,
+            body_markdown="## Goal\nPromote.\n",
+        )
+        e_specs.set_status(promo_s.id, SpecStatus.READY)
+        pr_info = engine.host.ensure_pull_request(
+            spec=promo_s,
+            branch_name="feat/promo-approve",
+            target_branch="main",
+            head_sha=promo_head,
+            body="Promote",
+        )
+        run_p = engine.store.create_run(
+            RunRecord(
+                id="run-promo-approve",
+                spec_id=promo_s.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                needs_human_gate=NeedsHumanGate.AWAITING_PR_APPROVAL,
+                branch_name="feat/promo-approve",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=promo_head,
+                pr_number=pr_info.number,
+                changed_files=["secrets/k.txt"],
+            )
+        )
+        with pytest.raises(ValueError, match="Fresh Gate #2 authorization required"):
+            engine.approve_pr(promo_s.id, approver="alice", expected_head_sha=promo_head)
+        reloaded_p = engine.store.get_run(run_p.id)
+        assert reloaded_p is not None
+        assert reloaded_p.phase == RunPhase.NEEDS_HUMAN
+        assert reloaded_p.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert reloaded_p.pr_approved is False
     finally:
         engine.store.close()

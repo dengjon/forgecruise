@@ -71,6 +71,19 @@ class TargetGitOps:
         proc = self.run_git(["remote", "get-url", "origin"], check=False)
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
+    def ls_remote_branch_sha(self, branch_name: str) -> tuple[bool, str | None]:
+        """Query `origin` for `refs/heads/<branch_name>` using authenticated host transport."""
+        ref = f"refs/heads/{branch_name}"
+        host_git = getattr(self.host, "_run_git", None)
+        if callable(host_git):
+            proc = host_git(["ls-remote", "--refs", "origin", ref], check=False)
+        else:
+            proc = self.run_git(["ls-remote", "--refs", "origin", ref], check=False)
+        if proc.returncode != 0:
+            return False, None
+        out = proc.stdout.strip()
+        return True, (out.split()[0] if out else None)
+
     def fetch_origin(self) -> None:
         if not self.has_origin():
             return

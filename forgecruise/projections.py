@@ -567,9 +567,13 @@ def project_spec_views(
                 landed_on_default_branch=landed_on_default_branch,
                 handoff_stage=handoff_stage,
                 handoff_state=handoff_state,
-                executor_host=executor_host,
+                executor_host=redact_optional_text(executor_host),
                 dispatch_error_excerpt=dispatch_error_excerpt,
-                handoff=projected_handoff,
+                handoff=(
+                    redact_handoff_envelope(projected_handoff)
+                    if projected_handoff is not None
+                    else None
+                ),
                 is_live=is_live,
                 needs_you=needs_you,
                 project_default_branch=default_branch,
@@ -677,6 +681,7 @@ def redact_handoff_envelope(env: HandoffEnvelope) -> HandoffEnvelope:
     """Return a copy of `env` with secrets redacted in diagnostic excerpts and reasons."""
     return env.model_copy(
         update={
+            "executor_host": redact_text(env.executor_host),
             "reason": redact_text(env.reason),
             "verify_profile": redact_optional_text(env.verify_profile),
             "error_excerpt": redact_text(env.error_excerpt),
@@ -724,6 +729,8 @@ def redact_spec_view(view: SpecView) -> SpecView:
     return view.model_copy(
         update={
             "gate_reason": redact_text(view.gate_reason),
+            "suggested_cli": redact_optional_text(view.suggested_cli),
+            "executor_host": redact_optional_text(view.executor_host),
             "verify_cmd": redact_optional_text(view.verify_cmd),
             "title": redact_text(view.title),
             "body_markdown": redact_text(view.body_markdown),

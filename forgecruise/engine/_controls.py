@@ -142,14 +142,37 @@ def run_handoff_worktree(
     grant: BoundaryApprovalGrant | None = None,
     spec_sha: str | None = None,
 ) -> HandoffEnvelope:
-    base = base_sha or runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    if base_sha:
+        resolve_oid = getattr(runtime.sandbox, "resolve_commit_oid", None)
+        base = resolve_oid(worktree_path, base_sha) if callable(resolve_oid) else base_sha
+    else:
+        base = runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)
+    resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
     if grant is not None:
+        latest_run = runtime.store.get_latest_run_for_spec(spec.id)
         owning_run = runtime.store.get_run(grant.run_id)
+        try:
+            wt_resolved = worktree_path.resolve(strict=True)
+            owning_wt_resolved = (
+                Path(owning_run.worktree_path).resolve(strict=True)
+                if owning_run is not None and owning_run.worktree_path
+                else None
+            )
+        except OSError:
+            wt_resolved = None
+            owning_wt_resolved = None
         if (
             owning_run is None
+            or latest_run is None
+            or owning_run.id != latest_run.id
             or owning_run.spec_id != spec.id
             or owning_run.boundary_approval != grant
-            or owning_run.phase in {RunPhase.ABORTED, RunPhase.MERGED}
+            or owning_run.phase in {RunPhase.ABORTED, RunPhase.MERGED, RunPhase.HANDED_OFF}
+            or owning_run.executor_host != runtime.config.resolved_host_id()
+            or owning_run.branch_name != resolved_branch
+            or wt_resolved is None
+            or owning_wt_resolved is None
+            or wt_resolved != owning_wt_resolved
             or grant.base_sha != base
         ):
             raise ValueError(
@@ -348,7 +371,7 @@ def _validate_boundary_resume_context(
     run_id: str | None,
     expected_sha: str,
     pull_handoff: bool = False,
-) -> tuple[SpecContract, RunRecord, Path, SpecContract, str, str, list[str]]:
+) -> tuple[SpecContract, RunRecord, Path, SpecContract, str, str, list[str], str | None]:
     """Fail-closed validation of a waivable Gate #2 pause prior to queuing or resuming."""
     normalized_sha = expected_sha.strip().lower()
     if not _FULL_HEX_SHA_RE.fullmatch(normalized_sha):
@@ -412,11 +435,12 @@ def _validate_boundary_resume_context(
             f"Boundary approval & resume are owner-host-only: run {latest.id} belongs to "
             f"{latest.executor_host!r}, not local host {local_host!r}."
         )
+    env_blob_oid: str | None = None
     if runtime.config.handoff_mode == HandoffMode.GIT_STATE:
         if not runtime.handoff_enabled():
             raise ValueError(f"Missing fc/state channel for {spec.id}")
         assert runtime.handoff_channel is not None
-        env = runtime.handoff_channel.get_envelope(
+        env, env_blob_oid = runtime.handoff_channel.get_envelope_with_oid(
             runtime.channel_project_id(), spec.id, pull_first=pull_handoff
         )
         if env is None:
@@ -562,6 +586,7 @@ def _validate_boundary_resume_context(
         effective_spec_sha,
         policy_digest,
         required_grant_paths,
+        env_blob_oid,
     )
 
 
@@ -575,15 +600,22 @@ def run_request_boundary_approval(
     requester: str | None = None,
 ) -> ControlIntent:
     """Validate Gate #2 pause, snapshot literal blobs, and enqueue `APPROVE_BOUNDARY` intent."""
-    spec, latest, wt_path, _eval_spec, effective_spec_sha, policy_digest, offending_paths = (
-        _validate_boundary_resume_context(
-            runtime,
-            promotion,
-            spec_id,
-            run_id=run_id,
-            expected_sha=expected_sha,
-            pull_handoff=False,
-        )
+    (
+        spec,
+        latest,
+        wt_path,
+        _eval_spec,
+        effective_spec_sha,
+        policy_digest,
+        offending_paths,
+        _env_blob_oid,
+    ) = _validate_boundary_resume_context(
+        runtime,
+        promotion,
+        spec_id,
+        run_id=run_id,
+        expected_sha=expected_sha,
+        pull_handoff=False,
     )
     assert latest.base_sha is not None
     normalized_sha = expected_sha.strip().lower()
@@ -736,6 +768,7 @@ def _claim_boundary_resume_plan(
             effective_spec_sha,
             policy_digest,
             offending_paths,
+            env_blob_oid,
         ) = _validate_boundary_resume_context(
             runtime,
             promotion,
@@ -805,10 +838,12 @@ def _claim_boundary_resume_plan(
         try:
             runtime.handoff_channel.publish_envelope(
                 resume_env,
+                expected_blob_oid=env_blob_oid,
                 expected_executor_host=local_host,
                 expected_owner=live_spec.owner,
                 expected_stage=published_handoff_stage,
                 expected_state=HandoffState.NEEDS_HUMAN,
+                expected_gate=NeedsHumanGate.PATH_BOUNDARY_VIOLATION,
                 expected_spec_sha=raw_contract_spec_sha,
                 expected_head_sha=normalized_sha,
                 execution_id=latest.id,
@@ -992,7 +1027,13 @@ def run_approve_pr(
             if paused := runtime.regate_promotion(
                 spec, run, runtime.resolve_target_branch_sha(spec.target_branch)
             ):
-                return paused
+                raise ValueError(
+                    paused.status_reason
+                    or (
+                        "Promotion target or member envelope changed. "
+                        "Fresh Gate #2 authorization required."
+                    )
+                )
     if reason := runtime.approval_error(spec, run):
         runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)

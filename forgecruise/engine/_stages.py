@@ -27,6 +27,7 @@ from forgecruise.models import (
     RunRecord,
     RunStage,
     SpecContract,
+    SpecStatus,
     StepKind,
     StepStatus,
     compute_spec_sha,
@@ -501,31 +502,55 @@ def run_boundary_resumed_spec(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Resume a Gate #2 boundary-approved run directly into `ConvergenceLoop` (no re-coding)."""
+    h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
+    try:
+        live_spec = runtime.spec_store.get_spec(spec.id)
+    except Exception as exc:
+        return runtime.pause_cb(
+            spec,
+            run,
+            f"Cannot resume boundary approval: failed to load Spec {spec.id}: {exc}",
+            handoff_stage=h_stage,
+        )
+    if (
+        live_spec.archived
+        or live_spec.status in {SpecStatus.MERGED, SpecStatus.CLOSED, SpecStatus.DRAFT}
+        or (live_spec.spec_review and not live_spec.spec_approved)
+        or compute_spec_sha(live_spec) != compute_spec_sha(spec)
+    ):
+        return runtime.pause_cb(
+            spec,
+            run,
+            f"Cannot resume boundary approval for {spec.id}: Spec approval was revoked or "
+            "contract changed after claim.",
+            handoff_stage=h_stage,
+        )
     try:
         runtime.validate_retained_worktree(run)
     except (ValueError, OSError, RuntimeError) as exc:
-        return runtime.pause_cb(spec, run, f"Cannot resume boundary approval: {exc}")
+        return runtime.pause_cb(
+            spec, run, f"Cannot resume boundary approval: {exc}", handoff_stage=h_stage
+        )
     prev_head_sha = _lookup_paused_prev_head_sha(runtime, run)
-    if spec.is_promotion:
+    if live_spec.is_promotion:
         return promotion.resume_promotion_after_boundary_approval(
-            spec,
+            live_spec,
             run,
             initial_prev_head_sha=prev_head_sha,
             stop_event=stop_event,
         )
 
     if not run.worktree_path or not run.base_sha:
-        h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
         return runtime.pause_cb(
-            spec,
+            live_spec,
             run,
-            f"Cannot resume {spec.id} ({run.id}): missing retained worktree or base_sha.",
+            f"Cannot resume {live_spec.id} ({run.id}): missing retained worktree or base_sha.",
             handoff_stage=h_stage,
         )
 
     wt = Path(run.worktree_path)
     base_sha = run.base_sha
-    guard = SpecImmutabilityGuard(runtime.spec_store, spec)
+    guard = SpecImmutabilityGuard(runtime.spec_store, live_spec)
     lessons = list(active_lessons) if active_lessons is not None else runtime.lesson_provider(spec)
     frozen_ledger = (
         build_issue_ledger(runtime.store.list_findings(run.id, round_num=run.autofix_round - 1))
@@ -548,13 +573,9 @@ def run_boundary_resumed_spec(
         branch_name=run.branch_name, pr_number=run.pr_number, spec_id=spec.id, run_id=run.id
     )
     remote_sha = None
-    if runtime.has_target_origin():
-        remote = runtime.run_target_git(
-            ["ls-remote", "--refs", "origin", f"refs/heads/{run.branch_name}"]
-        )
-        remote_sha = remote.stdout.split()[0] if remote.stdout.strip() else None
-        if remote.returncode:
-            remote_sha = "unavailable"
+    if runtime.should_check_remote_publication() and runtime.has_target_origin():
+        ls_ok, ls_sha = runtime.ls_remote_branch_sha(run.branch_name)
+        remote_sha = ls_sha if ls_ok else "unavailable"
     if (
         not baseline
         or baseline.get("publication_remote_sha") != remote_sha

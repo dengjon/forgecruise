@@ -11,6 +11,7 @@ from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
     cached_get_pr,
     collect_active_running_specs,
+    filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
     format_pending_work_item,
     has_branch_promotion_conflict,
@@ -332,10 +333,17 @@ class WorkPlanner:
             if p.action not in {"record_external_merge", "complete_merge"}
         }
 
+        active_envelopes = filter_interrupted_boundary_envelopes(
+            self.runtime,
+            executable_plans=list(executable.values()),
+            envelopes=envelopes,
+            in_flight_specs=in_flight_specs,
+            resume_action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
+        )
         running_by_id = collect_active_running_specs(
             self.runtime,
             specs_by_id=specs_by_id,
-            envelopes=envelopes,
+            envelopes=active_envelopes,
             in_flight_specs=in_flight_specs,
         )
 

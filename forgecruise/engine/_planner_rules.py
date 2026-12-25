@@ -335,6 +335,44 @@ def plan_ready_phase2(
     return make_plan(spec, action, stage, reason, latest_run=latest, handoff=envelope)
 
 
+def filter_interrupted_boundary_envelopes(
+    runtime: EngineRuntime,
+    *,
+    executable_plans: Sequence[Any],
+    envelopes: dict[str, HandoffEnvelope],
+    in_flight_specs: Sequence[SpecContract] | None,
+    resume_action_name: str,
+) -> dict[str, HandoffEnvelope]:
+    """Exclude self-interrupted remote boundary-resume markers from active-claim blocking."""
+    in_flight_ids = {item.id for item in (in_flight_specs or ())}
+    local_host = runtime.config.resolved_host_id()
+    active_envelopes = dict(envelopes)
+    for plan in executable_plans:
+        if (
+            plan.action != resume_action_name
+            or plan.boundary_intent is None
+            or plan.latest_run is None
+            or plan.spec.id in in_flight_ids
+        ):
+            continue
+        payload = plan.boundary_intent.payload
+        raw_run_id = payload.get("run_id")
+        transition_id = payload.get("transition_id")
+        env_key = plan.spec.id.upper()
+        env = active_envelopes.get(env_key)
+        if (
+            env is not None
+            and isinstance(raw_run_id, str)
+            and isinstance(transition_id, str)
+            and transition_id
+            and env.executor_host == local_host
+            and env.reason
+            == (f"Resuming {plan.spec.id} ({raw_run_id}) after boundary approval {transition_id}.")
+        ):
+            active_envelopes.pop(env_key, None)
+    return active_envelopes
+
+
 def collect_active_running_specs(
     runtime: EngineRuntime,
     *,

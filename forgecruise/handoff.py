@@ -24,6 +24,7 @@ from forgecruise.models import (
     HandoffEnvelope,
     HandoffStage,
     HandoffState,
+    NeedsHumanGate,
     SpecContract,
     SpecStatus,
     compute_spec_sha,
@@ -310,6 +311,7 @@ def _can_publish_over(
     expected_spec_sha: str | None = None,
     expected_stage: HandoffStage | None = None,
     expected_state: HandoffState | None = None,
+    expected_gate: NeedsHumanGate | None = None,
     expected_head_sha: str | None = None,
     expected_executor_host: str | None = None,
     concurrent_change: bool = False,
@@ -323,6 +325,7 @@ def _can_publish_over(
             or expected_spec_sha is not None
             or expected_stage is not None
             or expected_state is not None
+            or expected_gate is not None
             or expected_head_sha is not None
             or expected_executor_host is not None
         )
@@ -335,6 +338,8 @@ def _can_publish_over(
     if expected_stage is not None and existing.stage != expected_stage:
         return False
     if expected_state is not None and existing.state != expected_state:
+        return False
+    if expected_gate is not None and existing.gate != expected_gate:
         return False
     if expected_head_sha is not None and existing.head_sha != expected_head_sha:
         return False
@@ -1326,6 +1331,7 @@ class GitStateChannel:
         expected_spec_sha: str | None = None,
         expected_stage: HandoffStage | None = None,
         expected_state: HandoffState | None = None,
+        expected_gate: NeedsHumanGate | None = None,
         expected_head_sha: str | None = None,
         expected_executor_host: str | None = None,
     ) -> HandoffEnvelope:
@@ -1375,6 +1381,7 @@ class GitStateChannel:
                 expected_spec_sha=expected_spec_sha,
                 expected_stage=expected_stage,
                 expected_state=expected_state,
+                expected_gate=expected_gate,
                 expected_head_sha=expected_head_sha,
                 expected_executor_host=expected_executor_host,
                 concurrent_change=concurrent_change,

@@ -79,7 +79,7 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner, GitHostAdapter, WorkspaceSandbox, WorktreeObserver
-from forgecruise.projections import _sanitize_cli_project_flag
+from forgecruise.projections import _sanitize_cli_project_flag, redact_text
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
@@ -901,7 +901,10 @@ class EngineRuntime:
             updates["boundary_check"] = boundary_check
         paused = self.store.update_run(run.model_copy(update=updates))
         self.safe_report_worktree_status(
-            paused.worktree_path, status="needs_human", comment=reason, needs_attention=True
+            paused.worktree_path,
+            status="needs_human",
+            comment=redact_text(reason),
+            needs_attention=True,
         )
         if handoff_stage is not None and self.handoff_enabled():
             with contextlib.suppress(HandoffError):
@@ -949,6 +952,16 @@ class EngineRuntime:
             handoff_stage=handoff_stage,
             error_excerpt=_excerpt(error_excerpt or reason),
         )
+
+    def should_check_remote_publication(self) -> bool:
+        """Return True iff the host adapter or fc/state handoff publishes branches to `origin`."""
+        from forgecruise.hosts.local import LocalGitAdapter
+
+        return not isinstance(self.host, LocalGitAdapter) or self.handoff_enabled()
+
+    def ls_remote_branch_sha(self, branch_name: str) -> tuple[bool, str | None]:
+        """Return `(ok, sha_or_none)` from authenticated `git ls-remote origin`."""
+        return self.git_ops.ls_remote_branch_sha(branch_name)
 
     def pause_path(
         self,
@@ -1006,12 +1019,15 @@ class EngineRuntime:
         }
         if not spec.is_promotion and eff_check.waivable:
             # Freeze the publication baseline before a fetch can advance tracking refs.
-            remote = self.run_target_git(
-                ["rev-parse", "--verify", f"refs/remotes/origin/{run.branch_name}"]
-            )
-            extra_payload["publication_remote_sha"] = (
-                remote.stdout.strip() if remote.returncode == 0 else None
-            )
+            if self.should_check_remote_publication() and self.has_target_origin():
+                remote = self.run_target_git(
+                    ["rev-parse", "--verify", f"refs/remotes/origin/{run.branch_name}"]
+                )
+                extra_payload["publication_remote_sha"] = (
+                    remote.stdout.strip() if remote.returncode == 0 else None
+                )
+            else:
+                extra_payload["publication_remote_sha"] = None
             pr = self.safe_get_pull_request(
                 branch_name=run.branch_name,
                 pr_number=run.pr_number,

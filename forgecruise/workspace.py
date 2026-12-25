@@ -1400,6 +1400,64 @@ def _lookup_pinned_blob(
     return oid, mode
 
 
+def _lookup_pinned_blobs_batch(
+    worktree_path: Path,
+    ref: str,
+    literal_paths: Sequence[str],
+    *,
+    git_bin: str = "git",
+    timeout_sec: float = 120.0,
+) -> dict[str, tuple[str | None, str | None]]:
+    """Batch-lookup `(blob_oid, mode)` for exact literal paths at `ref` in O(1) Git calls."""
+    cleaned_ref = ref.strip()
+    if not cleaned_ref or cleaned_ref.startswith("-"):
+        raise WorkspaceError(f"Invalid Git ref for blob lookup: {ref!r}")
+    unique_paths = sorted(set(literal_paths))
+    for literal_path in unique_paths:
+        if _is_unsafe_repo_path(literal_path) or literal_path.endswith("/"):
+            raise WorkspaceError(f"Unsafe literal path for boundary grant: {literal_path!r}")
+    results: dict[str, tuple[str | None, str | None]] = {p: (None, None) for p in unique_paths}
+    if not unique_paths:
+        return results
+
+    chunk_size = 500
+    for idx in range(0, len(unique_paths), chunk_size):
+        chunk = unique_paths[idx : idx + chunk_size]
+        expected_chunk = set(chunk)
+        proc = _run_git_hardened(
+            ["ls-tree", "-z", cleaned_ref, "--", *chunk],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            timeout_sec=timeout_sec,
+            filesystem_io=True,
+            literal_pathspecs=True,
+            check=True,
+        )
+        seen: set[str] = set()
+        for rec in proc.stdout.split("\x00"):
+            if not rec:
+                continue
+            if "\t" not in rec:
+                raise WorkspaceError(f"Malformed ls-tree record at {cleaned_ref}: {rec!r}")
+            meta, returned_path = rec.split("\t", 1)
+            if returned_path not in expected_chunk or returned_path in seen:
+                raise WorkspaceError(
+                    f"Unexpected ls-tree path {returned_path!r} for literal batch at {cleaned_ref}"
+                )
+            parts = meta.split(" ", 2)
+            if len(parts) != 3:
+                raise WorkspaceError(f"Malformed ls-tree metadata: {meta!r}")
+            mode, obj_type, oid = parts
+            if obj_type != "blob" or mode in {"120000", "160000"}:
+                raise WorkspaceError(
+                    f"Unsupported Git entry for boundary grant at {returned_path!r} "
+                    f"(type={obj_type!r}, mode={mode!r})"
+                )
+            seen.add(returned_path)
+            results[returned_path] = (oid, mode)
+    return results
+
+
 def snapshot_path_blobs(
     worktree_path: Path,
     base_sha: str,
@@ -1410,22 +1468,17 @@ def snapshot_path_blobs(
     timeout_sec: float = 120.0,
 ) -> list[ApprovedPathBlob]:
     """Snapshot exact literal Git blob OIDs and file modes at `base_sha` and `head_sha`."""
+    unique_paths = sorted(set(paths))
+    base_map = _lookup_pinned_blobs_batch(
+        worktree_path, base_sha, unique_paths, git_bin=git_bin, timeout_sec=timeout_sec
+    )
+    head_map = _lookup_pinned_blobs_batch(
+        worktree_path, head_sha, unique_paths, git_bin=git_bin, timeout_sec=timeout_sec
+    )
     entries: list[ApprovedPathBlob] = []
-    for literal_path in sorted(set(paths)):
-        base_oid, base_mode = _lookup_pinned_blob(
-            worktree_path,
-            base_sha,
-            literal_path,
-            git_bin=git_bin,
-            timeout_sec=timeout_sec,
-        )
-        head_oid, head_mode = _lookup_pinned_blob(
-            worktree_path,
-            head_sha,
-            literal_path,
-            git_bin=git_bin,
-            timeout_sec=timeout_sec,
-        )
+    for literal_path in unique_paths:
+        base_oid, base_mode = base_map[literal_path]
+        head_oid, head_mode = head_map[literal_path]
         entries.append(
             ApprovedPathBlob(
                 path=literal_path,
@@ -1483,37 +1536,64 @@ def verify_boundary_grant(
         if anc.returncode != 0:
             return set()
 
-    verified: set[str] = set()
-    for entry in grant.approved_entries:
-        literal_path = entry.path
-        if _is_unsafe_repo_path(literal_path) or literal_path.endswith("/"):
-            continue
-        if entry.base_blob_oid is None and entry.head_blob_oid is None:
-            continue
-        try:
-            cur_base_oid, cur_base_mode = _lookup_pinned_blob(
-                worktree_path,
-                cleaned_base,
-                literal_path,
-                git_bin=git_bin,
-                timeout_sec=timeout_sec,
-            )
-            cur_head_oid, cur_head_mode = _lookup_pinned_blob(
-                worktree_path,
-                cleaned_head,
-                literal_path,
-                git_bin=git_bin,
-                timeout_sec=timeout_sec,
-            )
-        except WorkspaceError:
-            continue
+    eligible_entries = [
+        entry
+        for entry in grant.approved_entries
+        if not (_is_unsafe_repo_path(entry.path) or entry.path.endswith("/"))
+        and not (entry.base_blob_oid is None and entry.head_blob_oid is None)
+    ]
+    if not eligible_entries:
+        return set()
+
+    paths = [entry.path for entry in eligible_entries]
+    try:
+        base_map = _lookup_pinned_blobs_batch(
+            worktree_path, cleaned_base, paths, git_bin=git_bin, timeout_sec=timeout_sec
+        )
+        head_map = _lookup_pinned_blobs_batch(
+            worktree_path, cleaned_head, paths, git_bin=git_bin, timeout_sec=timeout_sec
+        )
+    except WorkspaceError:
+        # Fall back to per-entry lookup so one invalid/non-blob path does not abort other entries.
+        verified: set[str] = set()
+        for entry in eligible_entries:
+            try:
+                cur_base_oid, cur_base_mode = _lookup_pinned_blob(
+                    worktree_path,
+                    cleaned_base,
+                    entry.path,
+                    git_bin=git_bin,
+                    timeout_sec=timeout_sec,
+                )
+                cur_head_oid, cur_head_mode = _lookup_pinned_blob(
+                    worktree_path,
+                    cleaned_head,
+                    entry.path,
+                    git_bin=git_bin,
+                    timeout_sec=timeout_sec,
+                )
+            except WorkspaceError:
+                continue
+            if (
+                cur_base_oid == entry.base_blob_oid
+                and cur_base_mode == entry.base_mode
+                and cur_head_oid == entry.head_blob_oid
+                and cur_head_mode == entry.head_mode
+            ):
+                verified.add(entry.path)
+        return verified
+
+    verified = set()
+    for entry in eligible_entries:
+        cur_base_oid, cur_base_mode = base_map[entry.path]
+        cur_head_oid, cur_head_mode = head_map[entry.path]
         if (
             cur_base_oid == entry.base_blob_oid
             and cur_base_mode == entry.base_mode
             and cur_head_oid == entry.head_blob_oid
             and cur_head_mode == entry.head_mode
         ):
-            verified.add(literal_path)
+            verified.add(entry.path)
     return verified
 
 
@@ -3316,7 +3396,8 @@ class GitWorktreeSandbox:
                         return False
                 for fname in filenames:
                     fpath = dir_p / fname
-                    if fpath.is_symlink():
+                    f_st = os.lstat(fpath)
+                    if stat.S_ISLNK(f_st.st_mode) or not stat.S_ISREG(f_st.st_mode):
                         return False
                     if fname == ".gitignore" and fpath != gi_path:
                         return False
@@ -3484,6 +3565,12 @@ class GitWorktreeSandbox:
         self, worktree_path: Path, rev_args: list[str]
     ) -> list[_RawDiffRecord]:
         """Run ONE shared hook-disabled `--raw --no-renames --no-abbrev -z` inventory query."""
+        validated_args: list[str] = []
+        for idx, arg in enumerate(rev_args):
+            if idx == 0 and arg == "--cached":
+                validated_args.append(arg)
+            else:
+                validated_args.append(self._validate_pinned_rev(arg, label="diff revision"))
         raw_proc = self._run_git(
             [
                 "diff",
@@ -3493,7 +3580,7 @@ class GitWorktreeSandbox:
                 "--ignore-submodules=none",
                 "--no-abbrev",
                 "-z",
-                *rev_args,
+                *validated_args,
                 "--",
             ],
             cwd=worktree_path,
@@ -3557,7 +3644,6 @@ class GitWorktreeSandbox:
         if not stat.S_ISDIR(st.st_mode):
             return False, False
 
-        root_gi_path: Path | None = None
         if len(parts) == 1 and cache_kind in self._BENIGN_TOOL_CACHE_DIRS:
             candidate_gi = target / ".gitignore"
             if os.path.lexists(candidate_gi):
@@ -3566,7 +3652,8 @@ class GitWorktreeSandbox:
                 ):
                     has_sym = candidate_gi.is_symlink()
                     return False, has_sym
-                root_gi_path = candidate_gi
+                # `_is_clean_tool_cache_gitignore` already walked and validated the entire dir.
+                return True, False
 
         found_symlink = False
         try:
@@ -3584,7 +3671,7 @@ class GitWorktreeSandbox:
                         return False, True
                     if not stat.S_ISREG(f_st.st_mode):
                         return False, False
-                    if fname == ".gitignore" and fpath != root_gi_path:
+                    if fname == ".gitignore":
                         return False, False
                     suffix = fpath.suffix.casefold()
                     if cache_kind == "__pycache__":
@@ -3882,6 +3969,28 @@ class GitWorktreeSandbox:
                     is_sym = False
                 if not is_sym:
                     continue
+                link_rel = _normalize_repo_rel_path(cur.relative_to(worktree_path).as_posix())
+                link_cf = link_rel.casefold()
+                if link_cf == ".git" or link_cf.startswith(".git/"):
+                    extra_protected.add(report_name)
+                    reasons.append(f"Symlink {report_name!r} occupies forbidden '.git' path")
+                    break
+                link_is_protected = bool(link_rel) and any(
+                    match_repo_path_rule(link_rel, rule, case_insensitive=True)
+                    or match_repo_path_rule(f"{link_rel}/", rule, case_insensitive=True)
+                    for rule in self.protected_paths
+                )
+                link_is_authorized = bool(link_rel) and any(
+                    match_repo_path_rule(link_rel, rule)
+                    or match_repo_path_rule(f"{link_rel}/", rule)
+                    for rule in spec.authorized_protected_paths
+                )
+                if link_is_protected and not link_is_authorized:
+                    extra_protected.add(report_name)
+                    reasons.append(
+                        f"Symlink {report_name!r} occupies unauthorized protected path {link_rel!r}"
+                    )
+                    break
                 try:
                     resolved_target = cur.resolve(strict=False)
                 except (RuntimeError, OSError) as exc:
@@ -3949,6 +4058,7 @@ class GitWorktreeSandbox:
         expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against layered boundary policy, security guards, and grants."""
+        base_sha = self._validate_pinned_rev(base_sha, label="base_sha")
         working_records = self._collect_raw_diff_records(worktree_path, [base_sha])
         cached_records = self._collect_raw_diff_records(worktree_path, ["--cached", base_sha])
         head_records = self._collect_raw_diff_records(worktree_path, [base_sha, "HEAD"])
@@ -4163,18 +4273,25 @@ class GitWorktreeSandbox:
             nonwaivable_reasons=sorted(nonwaivable, key=lambda r: r.value),
         )
         # Literal grants support regular file blobs only, including on the deletion side.
-        if base_check.waivable:
-            offending = set(base_check.unauthorized_protected) | set(base_check.outside_allowed)
-            if any(
+        offending = (
+            set(base_check.unauthorized_protected)
+            | set(base_check.outside_allowed)
+            | extra_protected
+            | extra_outside
+        )
+        if offending and (
+            any(
                 rec.display_path in offending and "120000" in (rec.old_mode, rec.new_mode)
                 for rec in (*working_records, *cached_records, *head_records)
-            ) or any(
+            )
+            or any(
                 _display_path(_normalize_repo_rel_path(path) or path) in offending
                 and (worktree_path / path).is_symlink()
                 for path in raw_untracked
-            ):
-                nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
-                extra_reasons.append("Literal boundary approval does not support symlinks")
+            )
+        ):
+            nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+            extra_reasons.append("Literal boundary approval does not support symlinks")
         if not extra_protected and not extra_outside and not extra_reasons:
             return base_check
 
@@ -4904,8 +5021,18 @@ class GitWorktreeSandbox:
             return None
         return proc.stdout.splitlines()
 
+    def _is_ephemeral_verification_checkout(self, worktree_path: Path) -> bool:
+        """Return True iff `worktree_path` is already an ephemeral scratch verification dir."""
+        base_state_dir = self.state_dir or self.worktrees_root.parent
+        scratch_root = (base_state_dir / "trial-merge-scratch").resolve()
+        try:
+            resolved = worktree_path.resolve(strict=True)
+        except OSError:
+            return False
+        return resolved.parent == scratch_root
+
     def _assert_checkout_symlinks_contained(self, checkout_path: Path) -> None:
-        """Fail closed if any tracked or untracked symlink escapes `checkout_path`."""
+        """Fail closed if any tracked, typechanged, or untracked symlink escapes `checkout_path`."""
         resolved_root = checkout_path.resolve(strict=True)
         index_proc = self._run_git(
             ["ls-files", "-s", "-z"],
@@ -4920,6 +5047,30 @@ class GitWorktreeSandbox:
             if fields and fields[0] == "120000" and raw_path:
                 symlink_paths.append(raw_path)
 
+        # Catch tracked regular files replaced on disk by unstaged symlinks (typechange).
+        wt_diff = self._run_git(
+            [
+                "diff",
+                "--no-color",
+                "--raw",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-abbrev",
+                "-z",
+                "--",
+            ],
+            cwd=checkout_path,
+        )
+        for rec in _parse_raw_diff_z(wt_diff.stdout):
+            if rec.status_code == "T" or rec.new_mode == "120000":
+                symlink_paths.append(rec.raw_path)
+            else:
+                try:
+                    if (checkout_path / rec.raw_path).is_symlink():
+                        symlink_paths.append(rec.raw_path)
+                except OSError:
+                    symlink_paths.append(rec.raw_path)
+
         untracked_paths = self._split_nul_paths(
             self._run_git(
                 ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -4927,7 +5078,7 @@ class GitWorktreeSandbox:
             ).stdout
         )
         for raw_path in untracked_paths:
-            if not raw_path or _is_unsafe_repo_path(raw_path):
+            if not raw_path:
                 continue
             try:
                 if (checkout_path / raw_path).is_symlink():
@@ -4979,12 +5130,14 @@ class GitWorktreeSandbox:
         cache_dir: Path | None = None,
     ) -> CommandExecutionResult:
         """Execute `verify_cmd` in `worktree_path` with sanitized env, cache isolation & retry."""
-        # Cache classification permits retention, never execution. Provision dependencies
-        # via verify_cmd on a detached candidate if any ignored inputs are present.
+        # Isolate committed verification in a detached checkout so ignored coding inputs
+        # never execute and verify outputs (venv/node_modules/build/coverage) never poison
+        # the retained worktree across rounds.
         if (worktree_path / ".git").exists():
-            if self._collect_ignored_porcelain_paths(worktree_path):
-                is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
-                if is_dirty:
+            is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
+            has_ignored = bool(self._collect_ignored_porcelain_paths(worktree_path))
+            if is_dirty:
+                if has_ignored:
                     return CommandExecutionResult(
                         command=verify_cmd,
                         exit_code=1,
@@ -4995,11 +5148,19 @@ class GitWorktreeSandbox:
                         ),
                         duration_ms=0,
                     )
-                with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
-                    return self._run_verify_command(
-                        clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
-                    )
-            self._assert_checkout_symlinks_contained(worktree_path)
+                self._assert_checkout_symlinks_contained(worktree_path)
+                return self._run_verify_command(
+                    worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                )
+            if not has_ignored and self._is_ephemeral_verification_checkout(worktree_path):
+                self._assert_checkout_symlinks_contained(worktree_path)
+                return self._run_verify_command(
+                    worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                )
+            with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
+                return self._run_verify_command(
+                    clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                )
         return self._run_verify_command(
             worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
         )

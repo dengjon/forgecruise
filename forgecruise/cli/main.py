@@ -1651,7 +1651,11 @@ def cmd_check_paths(
 
     try:
         sandbox = build_sandbox(ctx)
-        resolved_base = base_sha or sandbox.resolve_base_sha(wt_path, spec.target_branch)
+        if base_sha:
+            resolve_oid = getattr(sandbox, "resolve_commit_oid", None)
+            resolved_base = resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+        else:
+            resolved_base = sandbox.resolve_base_sha(wt_path, spec.target_branch)
         boundary = sandbox.check_path_boundaries(wt_path, resolved_base, spec)
     except (WorkspaceError, GitHostError) as exc:
         _fail(str(exc), json_mode=json_mode, exit_code=1)
@@ -1968,6 +1972,8 @@ def cmd_review(
             round_num=round_num,
             diff_text=diff_text,
             changed_files=boundary.changed_files,
+            boundary_check=boundary,
+            test_integrity_mode=cfg.boundary_policy.test_integrity_mode,
             include_working_tree=is_dirty_tree,
         )
     except (
@@ -3960,11 +3966,17 @@ def cmd_pr_handoff(
         try:
             with RuntimeStore(ctx.runtime_db) as store:
                 engine = build_engine(ctx, spec_store, lesson_store, store, ensure_repo=False)
+                resolved_base_sha = base_sha
+                if base_sha:
+                    resolve_oid = getattr(engine.sandbox, "resolve_commit_oid", None)
+                    resolved_base_sha = (
+                        resolve_oid(wt_path, base_sha) if callable(resolve_oid) else base_sha
+                    )
                 try:
                     envelope = engine.handoff_worktree(
                         spec,
                         wt_path,
-                        base_sha=base_sha,
+                        base_sha=resolved_base_sha,
                         branch_name=resolved_branch,
                         commit_message=message,
                         coding_ms=coding_ms,
