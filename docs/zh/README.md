@@ -1,6 +1,22 @@
-# ForgeCruise 工程师手册：第一性原理与架构导览
+# ForgeCruise 工程师手册：第一性原理与渐进式架构导览
 
-欢迎阅读 **ForgeCruise** 中文工程师导览。本目录专为研发团队提供从第一性原理出发的架构取舍解析、日常实战工作流与源码导航，配套单文件零外部依赖的离线可视化交互展板 [`docs/showcase.html`](../showcase.html)（支持在任意断网环境直接双击打开）。
+欢迎阅读 **ForgeCruise** 中文工程师导览。本目录专为研发团队提供从第一性原理出发的架构取舍解析、**L0 零配置 Solo → L1–L4 团队控制面**渐进式工作流与源码导航，配套单文件零外部依赖的离线可视化交互展板 [`docs/showcase.html`](../showcase.html)（支持在任意断网环境直接双击打开）。
+
+---
+
+## 零、渐进式分层演进（`L0` → `L1–L4`）
+
+ForgeCruise 让开发者先以零配置文件门槛在任意本地 Git 仓库起步，再按团队规模平滑演进到契约驱动与多仓协作：
+
+| 层级 | 适用场景 | 核心命令 | 状态存储位置 |
+| --- | --- | --- | --- |
+| **L0 — 零配置 Solo 核心** | 单人在任意本地 Git 仓库即时执行受保护任务，零仓库文件污染 | `forgecruise do`、`tasks`、`diff`、`merge`、`drop` | 仓库外部（`~/.local/state/forgecruise/repos/<key>/`，可用 `FORGECRUISE_SOLO_STATE_DIR` 覆盖） |
+| **L1–L2 — 单仓 Spec 与质量门控** | Git 版本化 `Spec` 契约、四个 `Needs You` 门控、仓内经验与 PR 收敛 | `forgecruise init`、`spec new/ready`、`run once/daemon`、`pr approve` | `.forgecruise/config.yaml` + `specs/` + SQLite WAL |
+| **L3–L4 — 多仓控制面与团队控制台** | 独立 `engineering-specs` 控制面仓、跨机 `fc/state` 分阶段交接、只读三视图 SSE 控制台 | `forgecruise workspace init`、`project add`、`run daemon --all-projects`、`serve` | 独立控制面仓库 + 分项目 SQLite WAL |
+
+> **诚实边界说明**：
+> - **同 UID 安全边界**：L0 Solo 在隔离 `git worktree` 中禁用 Git Hook（`-c core.hooksPath=/dev/null`）、清洗密钥环境变量与宿主机工具链缓存（`CARGO_HOME`、`GOPATH`、`RUSTUP_HOME`）、拦截测试篡改与可编辑安装导入遮蔽，但 `verify_cmd` 与执行器仍运行在当前本地 OS 用户 UID 下（非虚拟机/无根容器）；所有仓库来源的验证命令及自动审批执行器（`agy`）均受显式 **Trust Gate** 把关。
+> - **真实执行器前提**：合入代码需安装并登录真实无头执行器（`codex` 0.178+ 或 `agy`）；`--agent mock` 仅用于离线演练与测试，产出的 `SIMULATED` 回执会被 `forgecruise merge` 严格拒绝。请参考实战手册中的 [真实执行器烟雾基准检查清单](workflow-guide.md) 评估真实模型耗时，切勿将 mock 测试速度等同于真实模型收敛时间。
 
 ---
 

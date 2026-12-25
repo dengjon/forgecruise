@@ -1,10 +1,59 @@
-# 实战工作流手册：编写 Spec 与处理四个 Needs You 节点
+# 实战工作流手册：零配置 Solo（L0）与统一 Spec 契约（L1–L4）
 
-本文档面向日常使用 ForgeCruise 交付代码的工程师，梳理从初始化项目、编写契约到合入归档的标准操作闭环。
+本文档面向日常使用 ForgeCruise 交付代码的工程师，按渐进式路径梳理从 **L0 零配置本地 Solo** 到 **L1–L2 单仓 Spec** 与 **L3–L4 多仓控制面** 的标准操作闭环。
 
 ---
 
-## 一、快速上手：单仓模式与多项目控制面模式
+## 零、L0 零配置 Solo 快速上手（零仓内配置文件）
+
+在任意已有至少一次提交的本地 Git 仓库中，无需运行 `forgecruise init`，也无需创建 `.forgecruise/` 或 `specs/`，直接执行五条核心动词：
+
+```bash
+# 1. 在隔离 worktree 中执行编码 -> 冻结提交 -> 路径/测试防篡改守卫 -> 0-Lessons 独立审查 -> 冻结验证
+forgecruise do "为游标解析补充空字符串边界校验，并新增独立单元测试"
+
+# 2. 对账中断任务并查看当前仓库的 Solo 任务列表（加 --all 查看已合入/已丢弃任务）
+forgecruise tasks
+
+# 3. 检视精确锚定 base_sha..head_sha 的完整补丁或统计摘要
+forgecruise diff SOLO-001 --stat
+
+# 4. 零漂移快速前推合入本地分支（必须显式指定任务 ID；拒绝 SIMULATED 与任何漂移/冲突）
+forgecruise merge SOLO-001
+
+# 5. 或安全丢弃未合入任务的 worktree、临时分支与独立缓存（若存在手动未提交改动需加 --force）
+forgecruise drop SOLO-001
+```
+
+### L0 核心安全契约与防假绿机制
+
+1. **仓外版本化状态与跨 worktree 锁域**：全部任务回执（`schema_version: 1`）、信任记录（`trust.json`）、锁文件（`repo.lock` 与 `locks/<ID>.lock`）、隔离 `worktrees/` 及独立 `caches/` 均保存在 `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/`（`0o700` 目录、`0o600` 原子写文件，支持 `FORGECRUISE_SOLO_STATE_DIR` 覆盖）。主仓库与关联 `git worktree` 自动共享同一 `git_common_dir` 锁域，禁止在活跃锁持有期间丢弃或合入任务。
+2. **显式 Trust Gate 与同 UID 边界**：仓库内自动探测的验证命令（如 `pyproject.toml`、`package.json`、`Makefile`）及自动审批执行器（`agy`）在交互终端会通过 `stderr` 明确展示来源、命令与模型提供方并询问 `[y]es / [a]lways / [N]o`；在非 TTY/CI 或 `--json` 模式下默认 **fail-closed**，必须显式传入 `--trust-repo` 或匹配已持久化的 `trust.json` 指纹。同时请牢记：验证命令仍在本地同 UID 下执行，批准前务必核对命令内容。
+3. **`--allow` 与 `--authorize-protected` 严格分离 + 操作感知测试防篡改守卫**：
+   - `--allow <path>` 仅收敛允许修改的业务范围，**绝不**绕过 `protected_paths`（默认 `.github/`、`.forgecruise/`）；修改受保护路径必须显式传入 `--authorize-protected <path>`。
+   - 新增测试文件（Git 状态 `A`）默认放行并单独记录在 `added_test_files`；修改/删除既有测试文件或改动验证控制文件（`pyproject.toml`、`pytest.ini`、`conftest.py`、`package.json`、`Makefile`、`vitest.config.*`、`jest.config.*` 等）会立即阻断为 `TEST_TAMPER_BLOCKED`，且**绝不执行**被篡改的验证脚本。
+   - 对 Python 验证命令启用 `check_python_import_shadowing` 前置校验，阻止 `.venv` 可编辑安装指向主仓导致误报“假绿”。
+4. **零漂移 `ff-only` 合入与两阶段崩溃恢复**：
+   - `do` 严格从本地 `refs/heads/<base_branch>` 尖端拉出分支（即使本地已超前 `origin`），`merge` 仅本地快进且绝不私自推送 `origin`。
+   - 遇到主分支前进（漂移）、切换分支或 detached HEAD、主工作区存在暂存/未暂存改动、未跟踪文件或 `.gitignore` 忽略文件碰撞（`--no-overwrite-ignore`）、或存在 `MERGE_HEAD`/`REBASE_HEAD` 时，全部 fail-closed 拒绝合入，逐字节保全主工作区并保留隔离 worktree。
+   - 遇到 `SIGINT` 时通过进程组与 Linux subreaper（`_supervise.py`）清理所有后台孙进程并释放单任务 `flock`；若在 `git merge --ff-only` 推进本地分支后、清理 worktree 前发生崩溃，下次运行 `forgecruise tasks` 会依据 Git 祖先事实对账为 `MERGED`（`cleanup_pending=true`），再次执行 `forgecruise merge <ID>` 即可幂等完成清理。
+
+### 真实执行器烟雾基准检查清单（`codex` 0.178+ / `agy`）
+
+切勿将离线 `--agent mock` 或 fake-CLI 确定性测试的耗时当作真实模型收敛时间。在升级本地真实执行器或验证新仓库时，按以下清单实测并记录真实指标：
+
+1. **能力探测与环境健康**：确认 `codex --version`、`codex exec --help`（具备 `--sandbox workspace-write --approve-for-me` 与 `--sandbox read-only`）或 `agy --version` / `agy --help`，并运行 `forgecruise doctor --json`。
+2. **有界真实任务实测（编码 + 独立审查 + 真实测试）**：
+   ```bash
+   forgecruise do "新增一个纯函数工具并补充覆盖正常与边界输入的全新单元测试" \
+     --agent codex --trust-repo --json
+   ```
+   如实记录端到端 `duration_ms`、`review_rounds`、`autofix_rounds`、`added_test_files`、`touched_existing_test_files` 与最终 `status`；若同时评测 `agy`，先验证非 TTY 缺失 `--trust-repo` 时正确返回 `trust_required`，再单独记录 `agy` 的真实耗时与收敛表现。
+3. **合入与零残留复核**：运行 `forgecruise diff <ID> --stat` 与 `forgecruise merge <ID> --json`，确认主仓 `git status --porcelain == ""`、`git worktree list` 仅剩主工作区且未向纯净目标仓写入 `.forgecruise/`。
+
+---
+
+## 一、进阶上手：单仓 Spec 模式（L1–L2）与多项目控制面模式（L3–L4）
 
 ### 方式 A：单仓快速上手（适合单一业务仓库）
 

@@ -126,7 +126,16 @@ def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
     assert "Updated forgecruise/specs.py" in coding_res.summary
 
     coding_argv, coding_env, coding_stdin = captured_calls[0]
-    assert coding_argv[1:] == ["exec", "--json", "--full-auto", "--", "-"]
+    assert coding_argv[1:] == [
+        "exec",
+        "--json",
+        "--sandbox",
+        "workspace-write",
+        "--approve-for-me",
+        "--ephemeral",
+        "--",
+        "-",
+    ]
     # Prompt goes strictly over stdin, never argv
     assert "LES-001" not in " ".join(coding_argv)
     assert "LES-001" in coding_stdin
@@ -155,7 +164,16 @@ def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
     assert review_res.findings[0].severity == FindingSeverity.BLOCKER
 
     review_argv, review_env, review_stdin = captured_calls[1]
-    assert review_argv[1:] == ["exec", "--json", "--sandbox", "read-only", "--", "-"]
+    assert review_argv[1:] == [
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+        "--",
+        "-",
+    ]
     assert "LES-001" not in review_stdin
     assert "Active Engineering Lessons" not in review_stdin
     assert "GH_TOKEN" not in review_env
@@ -183,7 +201,7 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
 
     def fake_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured_argvs.append(list(argv))
-        if "--sandbox" in argv:
+        if "--sandbox" in argv and "read-only" in argv:
             jsonl = json.dumps(
                 {"type": "message", "text": json.dumps({"summary": "clean", "findings": []})}
             )
@@ -224,7 +242,10 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
     assert captured_argvs[-1][1:] == [
         "exec",
         "--json",
-        "--full-auto",
+        "--sandbox",
+        "workspace-write",
+        "--approve-for-me",
+        "--ephemeral",
         "-m",
         "gpt-5-codex",
         "-c",
@@ -242,6 +263,8 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
         "--json",
         "--sandbox",
         "read-only",
+        "--ephemeral",
+        "--ignore-rules",
         "-m",
         "o3-mini",
         "-c",
@@ -491,7 +514,7 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
         **_kwargs: Any,
     ) -> subprocess.CompletedProcess[str]:
         observed_timeouts.append(timeout)
-        if "--sandbox" in argv:
+        if "--sandbox" in argv and "read-only" in argv:
             jsonl = json.dumps(
                 {"type": "message", "text": json.dumps({"summary": "ok", "findings": []})}
             )
@@ -527,6 +550,11 @@ def test_codex_runner_decoupled_timeouts_and_process_group_killpg(tmp_path: Path
     fake_codex = tmp_path / "fake_codex.sh"
     fake_codex.write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi\n'
+        'if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then\n'
+        '  echo "--sandbox workspace-write read-only --approve-for-me --ephemeral --ignore-rules"\n'
+        "  exit 0\n"
+        "fi\n"
         f"{sys.executable} -c 'import time; time.sleep(30)' &\n"
         f"echo $! > {child_pid_file}\n"
         "echo 'partial progress before hang'\n"
@@ -1213,3 +1241,184 @@ def test_agy_transient_failure_status(tmp_path: Path) -> None:
         AntigravityRunner(runner_fn=run)._invoke(
             ["agy"], prompt="test", cwd=tmp_path, timeout_sec=30
         )
+
+
+def _write_fake_codex_cli(
+    path: Path,
+    *,
+    version: str,
+    help_text: str,
+    argv_log: Path,
+) -> Path:
+    body = f"""#!{sys.executable}
+import json, pathlib, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print({version!r})
+    sys.exit(0)
+if args == ["exec", "--help"]:
+    print({help_text!r})
+    sys.exit(0)
+
+log_path = pathlib.Path({str(argv_log)!r})
+entries = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
+entries.append(args)
+log_path.write_text(json.dumps(entries), encoding="utf-8")
+
+_ = sys.stdin.read()
+if "read-only" in args:
+    verdict = {{"summary": "Clean review.", "findings": []}}
+    item = {{"type": "agent_message", "text": json.dumps(verdict)}}
+    event = {{"type": "item.completed", "item": item}}
+else:
+    event = {{"type": "item.completed", "item": {{"type": "agent_message", "text": "Coded ok."}}}}
+print(json.dumps(event))
+"""
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path) -> None:
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    spec = _sample_spec()
+    coding_req = CodingRequest(
+        run_id="run-cap",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+    )
+    review_req = ReviewRequest(
+        run_id="run-cap",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="--- a/forgecruise/specs.py\n+++ b/forgecruise/specs.py\n@@ -1 +1 @@\n-x\n+y\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+
+    # 1. Codex 0.178+ prefers workspace-write/approve-for-me/ephemeral and read-only/ignore-rules
+    modern_log = tmp_path / "modern_argv.json"
+    modern_cli = _write_fake_codex_cli(
+        tmp_path / "codex_0_178.py",
+        version="codex-cli 0.178.0",
+        help_text=(
+            "Options:\n"
+            "  -s, --sandbox <MODE> [possible values: read-only, workspace-write]\n"
+            "      --approve-for-me\n"
+            "      --ephemeral\n"
+            "      --ignore-rules\n"
+            "      --output-schema <FILE>\n"
+        ),
+        argv_log=modern_log,
+    )
+    modern_runner = CodexRunner(
+        codex_bin=str(modern_cli),
+        model="gpt-5.4",
+        effort=ReasoningEffort.HIGH,
+    )
+    assert modern_runner.requires_explicit_consent is False
+    coding_res = modern_runner.run_coding(coding_req, [])
+    assert coding_res.summary == "Coded ok."
+    review_res = modern_runner.run_review(review_req)
+    assert review_res.passed is True
+
+    modern_calls = json.loads(modern_log.read_text(encoding="utf-8"))
+    assert modern_calls[0] == [
+        "exec",
+        "--json",
+        "--sandbox",
+        "workspace-write",
+        "--approve-for-me",
+        "--ephemeral",
+        "-m",
+        "gpt-5.4",
+        "-c",
+        "model_reasoning_effort=high",
+        "--",
+        "-",
+    ]
+    assert "--full-auto" not in modern_calls[0]
+    assert modern_calls[1][:6] == [
+        "exec",
+        "--json",
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+    assert "--output-schema" in modern_calls[1]
+    assert modern_calls[1][-6:] == [
+        "-m",
+        "gpt-5.4",
+        "-c",
+        "model_reasoning_effort=high",
+        "--",
+        "-",
+    ]
+
+    # 2. Legacy Codex falls back to --full-auto ONLY when --help explicitly advertises it
+    legacy_log = tmp_path / "legacy_argv.json"
+    legacy_cli = _write_fake_codex_cli(
+        tmp_path / "codex_legacy.py",
+        version="codex-cli 0.112.0",
+        help_text="Options:\n  --full-auto\n  --sandbox <MODE> (read-only, workspace-write)\n",
+        argv_log=legacy_log,
+    )
+    legacy_runner = CodexRunner(codex_bin=str(legacy_cli))
+    legacy_runner.run_coding(coding_req, [])
+    legacy_runner.run_review(review_req)
+    legacy_calls = json.loads(legacy_log.read_text(encoding="utf-8"))
+    assert legacy_calls[0] == ["exec", "--json", "--full-auto", "--", "-"]
+    assert legacy_calls[1] == ["exec", "--json", "--sandbox", "read-only", "--", "-"]
+
+    # 3. Codex without read-only review sandbox fails closed on review, succeeds on coding
+    no_ro_log = tmp_path / "no_ro_argv.json"
+    no_ro_cli = _write_fake_codex_cli(
+        tmp_path / "codex_no_ro.py",
+        version="codex-cli 0.105.0",
+        help_text="Options:\n  --full-auto\n  --json\n",
+        argv_log=no_ro_log,
+    )
+    no_ro_runner = CodexRunner(codex_bin=str(no_ro_cli))
+    no_ro_runner.run_coding(coding_req, [])
+    with pytest.raises(RunnerExecutionError, match="read-only"):
+        no_ro_runner.run_review(review_req)
+
+    # 4. Unsupported --help fails fast with actionable RunnerExecutionError (never spawns exec)
+    unsupported_log = tmp_path / "unsupported_argv.json"
+    unsupported_cli = _write_fake_codex_cli(
+        tmp_path / "codex_unsupported.py",
+        version="codex-cli 0.999.0",
+        help_text="Options:\n  --json\n  --model <MODEL>\n",
+        argv_log=unsupported_log,
+    )
+    unsupported_runner = CodexRunner(codex_bin=str(unsupported_cli))
+    with pytest.raises(RunnerExecutionError, match="coding flags"):
+        unsupported_runner.run_coding(coding_req, [])
+    with pytest.raises(RunnerExecutionError, match="read-only"):
+        unsupported_runner.run_review(review_req)
+    assert not unsupported_log.exists()
+
+
+def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_diff(
+    tmp_path: Path,
+) -> None:
+    spec = _sample_spec()
+    req = ReviewRequest(
+        run_id="run-noshell",
+        spec=spec,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="--- a/forgecruise/specs.py\n+++ b/forgecruise/specs.py\n@@ -1 +1 @@\n-a\n+b\n",
+        changed_files=["forgecruise/specs.py"],
+    )
+    prompt = build_review_prompt(req, allow_shell_inspection=False)
+    assert "control plane supplies the complete/sharded diff" in prompt
+    assert "shell/Bash commands disabled" in prompt
+    assert "git diff" not in prompt

@@ -16,6 +16,7 @@ from forgecruise.config import (
     WorkspaceContext,
     WorkspaceMode,
 )
+from forgecruise.detect import RunnerCapabilities
 from forgecruise.engine import WorkflowEngine
 from forgecruise.engine._helpers import (
     default_headless_review_kind,
@@ -78,6 +79,11 @@ def build_sandbox(
             project_id=ctx.project_id,
             include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
             prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+            verify_env_allowlist=cfg.verify_env_allowlist,
+            verify_proxy_url=cfg.verify_proxy_url,
+            verify_cache_dir=cfg.verify_cache_dir,
+            verify_transient_retries=cfg.verify_transient_retries,
+            verify_total_budget_sec=cfg.verify_total_budget_sec,
             author_name=resolved_author_name,
             author_email=resolved_author_email,
         )
@@ -96,6 +102,11 @@ def build_sandbox(
         project_id=ctx.project_id,
         include_engine_python=(ctx.mode == WorkspaceMode.SINGLE_REPO),
         prepend_worktree_pythonpath=cfg.prepend_worktree_pythonpath,
+        verify_env_allowlist=cfg.verify_env_allowlist,
+        verify_proxy_url=cfg.verify_proxy_url,
+        verify_cache_dir=cfg.verify_cache_dir,
+        verify_transient_retries=cfg.verify_transient_retries,
+        verify_total_budget_sec=cfg.verify_total_budget_sec,
         author_name=resolved_author_name,
         author_email=resolved_author_email,
         repo_locks=repo_locks,
@@ -124,8 +135,28 @@ def build_runner(
     review_timeout_sec: int | None = None,
     orca_config: OrcaConfig | None = None,
     sandbox: WorkspaceSandbox | None = None,
+    capabilities: RunnerCapabilities | None = None,
+    explicit_consent: bool = True,
+    allow_shell_inspection: bool = True,
 ) -> AgentRunner:
-    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`."""
+    """Construct an `AgentRunner` wired with unified runner-agnostic `(model, effort)`.
+
+    Never falls back implicitly to `MockRunner` or switches providers silently, and
+    gates auto-approving providers (`antigravity`) behind `explicit_consent`.
+    """
+    requested_kind = (
+        runner_kind.value if isinstance(runner_kind, RunnerKind) else str(runner_kind).strip()
+    )
+    if capabilities is not None:
+        cap_runner = capabilities.runner.strip().lower()
+        if cap_runner == "agy":
+            cap_runner = RunnerKind.ANTIGRAVITY.value
+        if cap_runner != requested_kind.lower():
+            raise ConfigError(
+                f"Runner capability mismatch: requested {requested_kind!r} "
+                f"but capabilities belong to {capabilities.runner!r}"
+            )
+
     if runner_kind == RunnerKind.ORCA:
         return OrcaAgentRunner(
             orca_config=orca_config or OrcaConfig(),
@@ -136,20 +167,40 @@ def build_runner(
             sandbox=sandbox if isinstance(sandbox, OrcaWorktreeSandbox) else None,
         )
     if runner_kind == RunnerKind.ANTIGRAVITY:
+        if not explicit_consent:
+            raise ConfigError(
+                "Runner 'antigravity' requires explicit user consent because it uses "
+                "non-interactive auto-approval (`--dangerously-skip-permissions`)."
+            )
         return AntigravityRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
     if runner_kind == RunnerKind.CODEX:
+        if (
+            capabilities is not None
+            and capabilities.requires_explicit_consent
+            and not explicit_consent
+        ):
+            raise ConfigError(f"Runner {requested_kind!r} requires explicit user consent.")
         return CodexRunner(
             model=model,
             effort=effort,
             coding_timeout_sec=coding_timeout_sec,
             review_timeout_sec=review_timeout_sec,
+            capabilities=capabilities,
+            allow_shell_inspection=allow_shell_inspection,
         )
-    return MockRunner()
+    if runner_kind == RunnerKind.MOCK:
+        return MockRunner()
+    raise ConfigError(
+        f"Unsupported runner kind {runner_kind!r}; refusing implicit fallback to mock "
+        "or another provider."
+    )
 
 
 def build_host(
@@ -229,6 +280,29 @@ def _build_stage_runner(
             sandbox=sandbox,
         )
     return None
+
+
+def build_council_member_runners(cfg: ProjectConfig) -> list[AgentRunner] | None:
+    """Build independent runner instances per configured `review_policy.council.members` entry."""
+    members = cfg.review_policy.council.members
+    if not members:
+        return None
+    runners: list[AgentRunner] = []
+    for member in members:
+        if member.runner not in (RunnerKind.ANTIGRAVITY, RunnerKind.CODEX):
+            raise ConfigError(
+                f"Invalid Council member runner {member.runner.value!r}: "
+                "Council requires headless `antigravity` or `codex`."
+            )
+        runners.append(
+            build_runner(
+                member.runner,
+                model=member.model,
+                effort=member.effort,
+                review_timeout_sec=cfg.review_timeout_sec,
+            )
+        )
+    return runners
 
 
 def build_engine(
@@ -360,6 +434,8 @@ def build_engine(
             sandbox=sandbox,
         )
 
+    council_member_runners = build_council_member_runners(cfg)
+
     handoff_channel: GitStateChannel | None = None
     control_plane_syncer: ControlPlaneSyncer | None = None
     if cfg.handoff_mode == HandoffMode.GIT_STATE:
@@ -385,6 +461,7 @@ def build_engine(
         skeptic_verifier_runner=skeptic_verifier_runner,
         review_runner=review_runner,
         converge_runner=converge_runner,
+        council_member_runners=council_member_runners,
         handoff_channel=handoff_channel,
         control_plane_syncer=control_plane_syncer,
         project_id=ctx.project_id or cfg.project_name,
@@ -401,5 +478,6 @@ class EngineFactory:
     build_sandbox = staticmethod(build_sandbox)
     build_worktree_observer = staticmethod(build_worktree_observer)
     build_runner = staticmethod(build_runner)
+    build_council_member_runners = staticmethod(build_council_member_runners)
     build_host = staticmethod(build_host)
     build_engine = staticmethod(build_engine)

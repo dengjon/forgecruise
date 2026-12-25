@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -824,6 +824,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
         prepend_worktree_pythonpath: bool = False,
         git_bin: str = "git",
         verify_timeout_sec: int = 300,
+        verify_env_allowlist: Sequence[str] | None = None,
+        verify_proxy_url: str | None = None,
+        verify_cache_dir: str | None = None,
+        verify_transient_retries: int = 0,
+        verify_total_budget_sec: int | None = None,
+        verify_retry_backoff_sec: float = 2.0,
         author_name: str = "ForgeCruise Agent",
         author_email: str = "agent@forgecruise.local",
     ) -> None:
@@ -838,6 +844,12 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             prepend_worktree_pythonpath=prepend_worktree_pythonpath,
             git_bin=git_bin,
             verify_timeout_sec=verify_timeout_sec,
+            verify_env_allowlist=verify_env_allowlist,
+            verify_proxy_url=verify_proxy_url,
+            verify_cache_dir=verify_cache_dir,
+            verify_transient_retries=verify_transient_retries,
+            verify_total_budget_sec=verify_total_budget_sec,
+            verify_retry_backoff_sec=verify_retry_backoff_sec,
             author_name=author_name,
             author_email=author_email,
         )

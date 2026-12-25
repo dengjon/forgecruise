@@ -2189,3 +2189,301 @@ def test_pr_report_config_defaults_layered_overrides_and_validation(
     )
     with pytest.raises(ConfigError, match="bogus_flag"):
         load_workspace_project_context(ws_root, "svc", env={})
+
+
+def test_verify_env_and_retry_config_validation_and_source_layering(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Verify policy defaults, bounds, allowlist, local-only source guards, and key-only errors."""
+    from pydantic import ValidationError
+
+    # 1. Safe defaults
+    cfg = ProjectConfig()
+    assert cfg.verify_env_allowlist == []
+    assert cfg.verify_transient_retries == 0
+    assert cfg.verify_total_budget_sec is None
+    assert cfg.verify_proxy_url is None
+    assert cfg.verify_cache_dir is None
+
+    # 2. Retry bounds 0..3 and budget bounds
+    for ok_retries in (0, 1, 2, 3):
+        assert ProjectConfig(verify_transient_retries=ok_retries).verify_transient_retries == (
+            ok_retries
+        )
+    for bad_retries in (-1, 4, True):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_transient_retries=bad_retries)  # type: ignore[arg-type]
+
+    assert ProjectConfig(verify_total_budget_sec=120).verify_total_budget_sec == 120
+    for bad_budget in (0, -5, True):
+        with pytest.raises(ValidationError):
+            ProjectConfig(verify_total_budget_sec=bad_budget)  # type: ignore[arg-type]
+
+    # 3. Allowlist accepts exact 8 keys (deduplicated) and rejects any other key
+    valid_allow = ProjectConfig(
+        verify_env_allowlist=[
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "npm_config_cache",
+            "npm_config_prefer_offline",
+            "HTTP_PROXY",
+        ]
+    )
+    assert len(valid_allow.verify_env_allowlist) == 8
+    for forbidden in ("LD_PRELOAD", "NODE_OPTIONS", "NPM_TOKEN", "PATH", "HOME", "GH_TOKEN"):
+        with pytest.raises(ConfigError, match=forbidden):
+            ProjectConfig(verify_env_allowlist=[forbidden])
+
+    # 4. Key-only error messages on invalid proxy URL or cache dir (never leak values/credentials)
+    for bad_proxy_val in (
+        "http://user:topsecret99@127.0.0.1:10808",
+        "http://[topsecret99]:8080",
+        "http://topsecret99[bad:8080",
+        "http://host\u2100topsecret99:8080",
+    ):
+        with pytest.raises(ConfigError) as proxy_exc:
+            ProjectConfig(verify_proxy_url=bad_proxy_val)
+        assert "verify_proxy_url" in str(proxy_exc.value)
+        assert "topsecret99" not in str(proxy_exc.value)
+        assert "127.0.0.1" not in str(proxy_exc.value)
+        assert bad_proxy_val not in str(proxy_exc.value)
+
+    with pytest.raises(ConfigError) as cache_exc:
+        ProjectConfig(verify_cache_dir="../relative_secret_cache")
+    assert "verify_cache_dir" in str(cache_exc.value)
+    assert "relative_secret_cache" not in str(cache_exc.value)
+
+    # 5. Single-repo config.yaml rejects local-only proxy/cache keys; local.yaml accepts them
+    single_repo = tmp_path / "single-repo"
+    single_repo.mkdir()
+    bad_single_cfg = single_repo / ".forgecruise" / "config.yaml"
+    bad_single_cfg.parent.mkdir(parents=True, exist_ok=True)
+    bad_single_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "verify_proxy_url": "http://127.0.0.1:10808",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_proxy_url") as single_exc:
+        load_config(single_repo)
+    assert "10808" not in str(single_exc.value)
+
+    bad_single_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "demo",
+                "verify_env_allowlist": ["HTTP_PROXY", "npm_config_cache"],
+                "verify_transient_retries": 1,
+                "verify_total_budget_sec": 450,
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(single_repo).write_text(
+        yaml.safe_dump(
+            {
+                "verify_proxy_url": "http://127.0.0.1:10808",
+                "verify_cache_dir": "/var/cache/fc-npm",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_single = load_config(single_repo, env={})
+    assert loaded_single.verify_env_allowlist == ["HTTP_PROXY", "npm_config_cache"]
+    assert loaded_single.verify_transient_retries == 1
+    assert loaded_single.verify_total_budget_sec == 450
+    assert loaded_single.verify_proxy_url == "http://127.0.0.1:10808"
+    assert loaded_single.verify_cache_dir == "/var/cache/fc-npm"
+
+    # 6. Multi-project workspace.yaml & project config.yaml reject local-only fields
+    ws_root = tmp_path / "ws-verify"
+    ws_cfg = WorkspaceConfig(
+        verify_env_allowlist=["HTTP_PROXY", "HTTPS_PROXY"],
+        verify_transient_retries=1,
+        verify_total_budget_sec=600,
+    )
+    save_workspace_config(ws_root, ws_cfg)
+    proj_dir = project_dir_path(ws_root, ws_cfg, "web")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_cache_dir": "/var/cache/forbidden-in-shared",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="verify_cache_dir") as proj_exc:
+        load_workspace_project_context(ws_root, "web", env={})
+    assert "forbidden-in-shared" not in str(proj_exc.value)
+
+    with pytest.raises(ConfigError, match="verify_proxy_url"):
+        WorkspaceConfig.model_validate({"verify_proxy_url": "http://127.0.0.1:10808"})
+    with pytest.raises(ConfigError, match="verify_cache_dir"):
+        WorkspaceConfig.model_validate({"defaults": {"verify_cache_dir": "/var/cache/npm"}})
+
+    # 7. Valid layered resolution: workspace -> project -> local global -> local projects.<id>
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "web",
+                "repo_path": str(temp_repo),
+                "verify_env_allowlist": [
+                    "HTTP_PROXY",
+                    "npm_config_cache",
+                    "npm_config_prefer_offline",
+                ],
+                "verify_transient_retries": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    local_overrides_path(ws_root).write_text(
+        yaml.safe_dump(
+            {
+                "verify_proxy_url": "http://127.0.0.1:10808",
+                "verify_cache_dir": "/var/cache/global-npm",
+                "projects": {
+                    "web": {
+                        "verify_cache_dir": "/var/cache/web-npm",
+                        "verify_total_budget_sec": 420,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_layered = load_workspace_project_context(ws_root, "web", env={})
+    assert ctx_layered.config.verify_env_allowlist == [
+        "HTTP_PROXY",
+        "npm_config_cache",
+        "npm_config_prefer_offline",
+    ]
+    assert ctx_layered.config.verify_transient_retries == 2
+    assert ctx_layered.config.verify_total_budget_sec == 420
+    assert ctx_layered.config.verify_proxy_url == "http://127.0.0.1:10808"
+    assert ctx_layered.config.verify_cache_dir == "/var/cache/web-npm"
+
+    # Invalid proxy URL in local.yaml reports key name only (including urlsplit ValueError cases)
+    for bad_local_proxy in (
+        "http://user:pw_leak_test@127.0.0.1:8080",
+        "http://[pw_leak_test]:8080",
+        "http://pw_leak_test[bad:8080",
+    ):
+        local_overrides_path(ws_root).write_text(
+            yaml.safe_dump({"verify_proxy_url": bad_local_proxy}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigError) as local_bad_exc:
+            load_workspace_project_context(ws_root, "web", env={})
+        assert "verify_proxy_url" in str(local_bad_exc.value)
+        assert "pw_leak_test" not in str(local_bad_exc.value)
+        assert bad_local_proxy not in str(local_bad_exc.value)
+
+
+def test_auto_resolve_conflicts_config_validation_and_promotion_exclusion(
+    tmp_path: Path, temp_repo: Path
+) -> None:
+    """Validate `auto_resolve_conflicts` / `max_conflict_resolve_rounds` & promotion exclusion."""
+    from forgecruise.engine._conflict_resolve import (
+        is_conflict_auto_resolve_eligible,
+        is_promotion_spec,
+    )
+    from forgecruise.models import SpecContract
+    from pydantic import ValidationError
+
+    # Defaults on ProjectConfig & WorkspaceConfig
+    default_cfg = ProjectConfig()
+    assert default_cfg.auto_resolve_conflicts is True
+    assert default_cfg.max_conflict_resolve_rounds == 2
+
+    ws_cfg = WorkspaceConfig(auto_resolve_conflicts=False, max_conflict_resolve_rounds=3)
+    assert ws_cfg.auto_resolve_conflicts is False
+    assert ws_cfg.max_conflict_resolve_rounds == 3
+
+    # Range & bool rejection
+    for bad_rounds in (-1, 4, True, False):
+        with pytest.raises((ValidationError, ValueError)):
+            ProjectConfig(max_conflict_resolve_rounds=bad_rounds)  # type: ignore[arg-type]
+
+    for valid_rounds in (0, 1, 2, 3):
+        cfg_ok = ProjectConfig(max_conflict_resolve_rounds=valid_rounds)
+        assert cfg_ok.max_conflict_resolve_rounds == valid_rounds
+
+    # Layered resolution via workspace.yaml -> project config.yaml -> local.yaml
+    ws_root = tmp_path / "ws-conflict-cfg"
+    save_workspace_config(
+        ws_root, WorkspaceConfig(auto_resolve_conflicts=True, max_conflict_resolve_rounds=3)
+    )
+    proj_dir = project_dir_path(ws_root, ws_cfg, "core")
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    project_config_path(proj_dir).write_text(
+        yaml.safe_dump(
+            {
+                "project_name": "core",
+                "repo_path": str(temp_repo),
+                "max_conflict_resolve_rounds": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx = load_workspace_project_context(ws_root, "core", env={})
+    assert ctx.config.auto_resolve_conflicts is True
+    assert ctx.config.max_conflict_resolve_rounds == 1
+
+    # Unconditional exclusion of semantic promotions, PROMOTE-* specs, and empty allowed_paths
+    regular_spec = SpecContract(
+        id="FEAT-058",
+        slug="auto-resolve",
+        title="Regular feature",
+        kind=SpecKind.FEAT,
+        allowed_paths=["app/"],
+    )
+    empty_allowed_spec = regular_spec.model_copy(update={"allowed_paths": []})
+    semantic_promo = SpecContract(
+        id="FEAT-099",
+        slug="semantic-promo",
+        title="Semantic promotion without PROMOTE prefix",
+        kind=SpecKind.FEAT,
+        promote_from="feat/integration",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    prefix_promo = SpecContract(
+        id="PROMOTE-010",
+        slug="prefix-promo",
+        title="PROMOTE prefix spec",
+        kind=SpecKind.FEAT,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    assert is_promotion_spec(regular_spec) is False
+    assert is_promotion_spec(semantic_promo) is True
+    assert is_promotion_spec(prefix_promo) is True
+
+    assert is_conflict_auto_resolve_eligible(default_cfg, regular_spec) is True
+    assert is_conflict_auto_resolve_eligible(default_cfg, empty_allowed_spec) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, semantic_promo) is False
+    assert is_conflict_auto_resolve_eligible(default_cfg, prefix_promo) is False
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"auto_resolve_conflicts": False}), regular_spec
+        )
+        is False
+    )
+    assert (
+        is_conflict_auto_resolve_eligible(
+            default_cfg.model_copy(update={"max_conflict_resolve_rounds": 0}), regular_spec
+        )
+        is False
+    )

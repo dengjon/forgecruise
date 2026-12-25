@@ -6,6 +6,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
+from forgecruise.engine._conflict_resolve import (
+    is_conflict_auto_resolve_eligible,
+    is_promotion_spec,
+    probe_pinned_conflict,
+    replay_conflict_attempts,
+)
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
@@ -26,7 +32,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
-from forgecruise.workspace import paths_may_overlap
+from forgecruise.workspace import WorkspaceError, paths_may_overlap
 
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
@@ -183,13 +189,17 @@ def has_verified_open_pr_for_resume(
     if (
         pr is None
         or pr.state != PullRequestState.OPEN
-        or not pr.mergeable
         or validate_pr_branch_identity(spec, latest.branch_name, pr)
     ):
         return None
     live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
     if not live_sha or live_sha != latest.head_sha:
         return None
+    pr_head_synced = not pr.head_sha or pr.head_sha == live_sha
+    if not pr.mergeable:
+        if not pr_head_synced or not is_conflict_auto_resolve_eligible(runtime.config, spec):
+            return None
+        return pr, live_sha, False
     round_steps = [
         s for s in runtime.store.list_steps(latest.id) if s.round_num == latest.autofix_round
     ]
@@ -347,6 +357,19 @@ def collect_active_running_specs(
     return running_by_id
 
 
+def _is_strict_ancestor(runtime: EngineRuntime, ancestor_sha: str, descendant_sha: str) -> bool:
+    """Return True iff `ancestor_sha` is a strict Git ancestor of `descendant_sha`."""
+    anc = ancestor_sha.strip()
+    desc = descendant_sha.strip()
+    if not anc or not desc or anc == desc or anc.startswith("-") or desc.startswith("-"):
+        return False
+    try:
+        proc = runtime.run_target_git(["merge-base", "--is-ancestor", anc, desc], check=False)
+    except (WorkspaceError, OSError):
+        return False
+    return proc.returncode == 0
+
+
 def plan_awaiting_or_paused_phase1(
     runtime: EngineRuntime,
     spec: SpecContract,
@@ -389,6 +412,26 @@ def plan_awaiting_or_paused_phase1(
             if pr.state == PullRequestState.OPEN and latest.head_sha
             else None
         )
+        # Wait when host PR head lags behind `latest.head_sha`:
+        # - non-LocalGit hosts: `live_sha == pr.head_sha` is a strict ancestor of `latest.head_sha`
+        # - LocalGit hosts: `live_sha == latest.head_sha` while `pr.head_sha != latest.head_sha`
+        if (
+            pr.state == PullRequestState.OPEN
+            and latest.head_sha
+            and (
+                (
+                    live_sha
+                    and live_sha != latest.head_sha
+                    and _is_strict_ancestor(runtime, live_sha, latest.head_sha)
+                )
+                or (
+                    pr.head_sha
+                    and pr.head_sha != latest.head_sha
+                    and (not live_sha or live_sha == latest.head_sha)
+                )
+            )
+        ):
+            return True, None
         if live_sha and latest.head_sha and live_sha != latest.head_sha:
             if spec.is_promotion:
                 return True, None
@@ -411,6 +454,39 @@ def plan_awaiting_or_paused_phase1(
             return True, make_plan(
                 spec, "complete_merge", RunStage.CONVERGE, msg, pr, latest, envelope, pr.head_sha
             )
+        if (
+            pr.state == PullRequestState.OPEN
+            and not pr.mergeable
+            and not is_promotion_spec(spec)
+            and is_conflict_auto_resolve_eligible(runtime.config, spec)
+            and latest.head_sha
+        ):
+            prior_attempts = replay_conflict_attempts(
+                runtime, spec_id=spec.id, branch_name=latest.branch_name
+            )
+            if len(prior_attempts) < runtime.config.max_conflict_resolve_rounds:
+                probe = probe_pinned_conflict(
+                    runtime,
+                    target_branch=spec.target_branch,
+                    head_sha=latest.head_sha,
+                    fetch=not runtime.store.read_only,
+                )
+                if probe.status == "conflict":
+                    msg = (
+                        f"PR #{pr.number} has a verified merge conflict with "
+                        f"{spec.target_branch!r}; routing to workspace-backed Converge."
+                    )
+                    return True, make_plan(
+                        spec,
+                        "converge",
+                        RunStage.CONVERGE,
+                        msg,
+                        pr,
+                        latest,
+                        envelope,
+                        latest.head_sha,
+                        allow_resumable_needs_human=True,
+                    )
         return True, None
 
     if latest and latest.phase == RunPhase.NEEDS_HUMAN and latest.pr_number is not None:
@@ -439,7 +515,11 @@ def plan_awaiting_or_paused_phase1(
                 and latest.head_sha
             ):
                 live_sha = runtime.resolve_live_pr_head_sha(latest.branch_name, pr)
-                if live_sha and live_sha != latest.head_sha:
+                if (
+                    live_sha
+                    and live_sha != latest.head_sha
+                    and not _is_strict_ancestor(runtime, live_sha, latest.head_sha)
+                ):
                     msg = (
                         f"Detected manual push on PR #{pr.number} "
                         f"({latest.head_sha[:8]} -> {live_sha[:8]})."

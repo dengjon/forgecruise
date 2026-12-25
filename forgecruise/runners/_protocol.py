@@ -842,6 +842,13 @@ def build_review_prompt_with_telemetry(
             f"- Changed files: `{changed_str}`",
         ]
 
+    if not allow_shell_inspection:
+        header_lines.append(
+            "- Review Environment: Read-only sandbox with shell/Bash commands disabled. "
+            "The control plane supplies the complete/sharded diff below; rely on the "
+            "provided diff and read-only file-view tools without invoking shell commands."
+        )
+
     if is_skeptic:
         rubric_lines = [
             "## Adversarial False-Positive Verification Mandate",
@@ -1082,8 +1089,9 @@ def build_review_prompt_with_telemetry(
         else:
             lines.append(
                 f"[Diff truncated: omitted {diff_omitted} of {total_diff_bytes} UTF-8 bytes. "
-                "Shell commands are disabled in this review environment; inspect omitted "
-                "files using read-only file-view tools in the worktree.]"
+                "Shell commands are disabled in this review environment; rely on the "
+                "control-plane-supplied diff above and inspect omitted files using "
+                "read-only file-view tools in the worktree.]"
             )
     lines.extend(["", *footer_lines])
     return "\n".join(lines), telemetry

@@ -7,18 +7,48 @@
 </p>
 
 <p align="center">
+  <a href="#zero-config-solo-quickstart-l0"><strong>Solo Quickstart</strong></a> &nbsp;·&nbsp;
   <a href="#system-architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
   <a href="#autonomous-execution-lifecycle"><strong>Lifecycle &amp; Gates</strong></a> &nbsp;·&nbsp;
   <a href="#read-only-engineering-console--offline-showcase"><strong>Web Console</strong></a> &nbsp;·&nbsp;
   <a href="docs/showcase.html"><strong>Offline Showcase</strong></a> &nbsp;·&nbsp;
-  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#quickstart"><strong>Full Quickstart (L1–L4)</strong></a> &nbsp;·&nbsp;
   <a href="docs/overview.md"><strong>Docs (EN)</strong></a> &nbsp;·&nbsp;
   <a href="docs/zh/README.md"><strong>Guide (ZH)</strong></a>
 </p>
 
 ---
 
-**ForgeCruise** is a self-hosted, multi-host autonomous software engineering engine built on **Python 3.12** and a read-only **React 19 + TypeScript** console supporting **GitHub**, **GitLab**, and **Bitbucket (Cloud & Server)**. Engineers author a concise Markdown + YAML `Spec` contract under `specs/active/<ID>-<slug>/spec.md` and mark it `ready`. ForgeCruise claims an isolated Git worktree, drives a Coding Agent (with configurable timeouts and progress-aware coding continuation) to open or update a Pull Request, dispatches an epistemically isolated Independent Reviewer, runs bounded Auto-Fix rounds, verifies path boundaries and test commands deterministically, and lands the Pull Request cleanly.
+**ForgeCruise** is a self-hosted autonomous software engineering engine built on **Python 3.12** and a read-only **React 19 + TypeScript** console. Start with **Zero-Config Solo (`L0`)** in any existing local Git repository—zero `.forgecruise/` config files, zero repo pollution, isolated worktree execution, 0-Lessons independent review, frozen-commit verification, and fail-closed `ff-only` landing—and scale progressively to **Single-Repo Spec Workflows (`L1–L2`)** and **Multi-Repo Control Planes & Read-Only Team Consoles (`L3–L4`)** across **GitHub**, **GitLab**, and **Bitbucket (Cloud & Server)**.
+
+## Zero-Config Solo Quickstart (L0)
+
+Requirements: **Python 3.12+**, **Git 2.38+**, and a real local coding runner (**Codex CLI `0.178+`** (`codex`) or **Antigravity CLI** (`agy`) authenticated on your machine).
+
+```bash
+# Install ForgeCruise into an isolated virtual environment
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+# Run a verified, isolated task inside any existing Git repo (zero repo config required)
+forgecruise do "Add input validation to the cursor parser and cover edge cases with a new unit test"
+forgecruise tasks                 # Reconcile and inspect active solo tasks
+forgecruise diff SOLO-001 --stat  # Inspect pinned base_sha..head_sha patch
+forgecruise merge SOLO-001        # Fail-closed, zero-drift ff-only landing onto your local branch
+forgecruise drop SOLO-001         # Or safely discard worktree, temp branch, and task cache
+```
+
+> **Honest Trust & Execution Boundaries**:
+> - **Same-UID Boundary**: L0 Solo isolates Git worktrees, disables Git hooks (`-c core.hooksPath=/dev/null`), scrubs sensitive credentials (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GH_TOKEN`, etc.) and host toolchain overrides (`CARGO_HOME`, `GOPATH`, `RUSTUP_HOME`), and stores all state outside the repository (`~/.local/state/forgecruise/repos/<key>/`, overridable via `FORGECRUISE_SOLO_STATE_DIR`). Verification commands still execute under your local OS user UID—an explicit **Trust Gate** prompts on TTY (and fails closed in non-TTY/CI without `--trust-repo`) before running repo-sourced verify commands or auto-approving providers (`agy`).
+> - **Real Runner vs. Mock**: `--agent mock` is strictly for offline dry-runs and CI; mock runs are marked `SIMULATED` and are rejected by `forgecruise merge`. Real convergence latency depends on your model, prompt scope, and test suite—see the [Real-Runner Smoke Benchmark Checklist](docs/workflow.md#real-runner-smoke-benchmark-protocol) rather than relying on synthetic timings.
+
+### Progressive Layering (`L0` -> `L1–L4`)
+
+| Layer | Scope | Entry Commands | State Location |
+| --- | --- | --- | --- |
+| **L0 — Zero-Config Solo** | One developer, any local Git repo, zero repo files | `forgecruise do`, `tasks`, `diff`, `merge`, `drop` | Out-of-repo (`~/.local/state/forgecruise/repos/<key>/`) |
+| **L1–L2 — Single-Repo Spec & Quality** | Versioned `Spec` contracts, 4 `Needs You` gates, lessons, PRs | `forgecruise init`, `spec new/ready`, `run once/daemon`, `pr approve` | `.forgecruise/config.yaml` + `specs/` + SQLite WAL |
+| **L3–L4 — Multi-Repo Control Plane & Team Console** | External `engineering-specs` workspace, split-stage `fc/state` handoff, read-only SSE console | `forgecruise workspace init`, `project add`, `run daemon --all-projects`, `serve` | Dedicated control-plane repo + per-project SQLite WAL |
 
 ## First-Principles Invariants
 
@@ -79,7 +109,7 @@ ForgeCruise ships with a precision **3-view read-only Web Engineering Console** 
 
 ## Quickstart
 
-Requirements: **Python 3.12+**, **Git 2.38+**, and **Node.js 22+** (for building the Web Console). Optional: GitHub CLI (`gh`) and Codex CLI (`codex`) for live GitHub and LLM execution.
+**L1–L4 (Web Console, Single-Repo Specs & Multi-Repo Control Plane)** — Requirements: **Python 3.12+**, **Git 2.38+**, and **Node.js 22+** (for building the Web Console). Optional: GitHub CLI (`gh`) and Codex CLI (`codex` 0.178+) or Antigravity CLI (`agy`) for live GitHub and LLM execution.
 
 ```bash
 # 1. Install ForgeCruise in an isolated virtual environment
@@ -96,7 +126,7 @@ forgecruise serve --demo-workspace
 
 Open `http://127.0.0.1:8787` to inspect **Specs**, **Runs**, and **Harness** live with automatic SSE updates and Light/Dark themes.
 
-### Run Inside Your Own Repository (Single-Repo Mode)
+### Run Inside Your Own Repository (L1–L2 Single-Repo Spec Workflow)
 
 ```bash
 forgecruise init
@@ -108,7 +138,7 @@ forgecruise pr approve FIX-001
 forgecruise harness diagnose
 ```
 
-### Run From a Dedicated Multi-Repo Control Plane (Out-of-Repo Mode)
+### Run From a Dedicated Multi-Repo Control Plane (L3–L4 Out-of-Repo Mode)
 
 To keep target repositories 100% free of operational specs and deployment configs, initialize a dedicated control-plane repository (for example, `engineering-specs`). `forgecruise workspace init` scaffolds `.forgecruise/workspace.yaml`, `.gitignore` rules (`.forgecruise/state/`, `.forgecruise/local.yaml`, `*.pem`), and starter `README.md` / `AGENTS.md` (opt out with `--no-docs`):
 

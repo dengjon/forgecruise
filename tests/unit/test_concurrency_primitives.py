@@ -33,7 +33,13 @@ from forgecruise.repos import RepoManager
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks, GitWorktreeSandbox, paths_may_overlap
+from forgecruise.workspace import (
+    GitRepoLocks,
+    GitWorktreeSandbox,
+    TransientVerifyFailure,
+    extract_transient_verify_failure,
+    paths_may_overlap,
+)
 
 
 def test_claim_and_create_run_concurrent_barrier_contention(tmp_path: Path) -> None:
@@ -613,3 +619,324 @@ def test_review_orchestrator_agent_call_semaphore_bounds_sharded_and_skeptic(
     assert seen_modes.count(ReviewMode.SHARD) >= 2
     assert ReviewMode.SKEPTIC_VERIFY in seen_modes
     assert res.passed is True  # Skeptic verifier refuted -> downgraded
+
+
+def _write_verify_script(tmp_path: Path, name: str, body: str) -> str:
+    script = tmp_path / name
+    script.write_text(body, encoding="utf-8")
+    return f"python3 {script}"
+
+
+def test_run_verify_single_layer_transient_retry_classification_and_duration(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Single-layer retry in `run_verify()` retries transient failures and never non-transient."""
+    sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.02,
+    )
+    wt, _base = sandbox.prepare_worktree("FIX-301", "fc/FIX-301-retry", "main")
+
+    # 1. Transient failure on attempt 1 -> passes on attempt 2, accumulating duration_ms
+    counter = tmp_path / "attempt_counter.txt"
+    retry_to_pass_cmd = _write_verify_script(
+        tmp_path,
+        "retry_to_pass.py",
+        (
+            "import pathlib, sys, time\n"
+            f"p = pathlib.Path({str(counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "time.sleep(0.03)\n"
+            "if n == 1:\n"
+            '    sys.stderr.write("npm error code ERR_SSL_BAD_RECORD_TYPE\\n"\n'
+            '                     "npm error request to https://registry.npmjs.org/a failed\\n")\n'
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    res_pass = sandbox.run_verify(wt, retry_to_pass_cmd)
+    assert res_pass.succeeded is True
+    assert int(counter.read_text()) == 2
+    assert res_pass.duration_ms >= 50
+    assert extract_transient_verify_failure(res_pass) is None
+
+    # 2. Single-layer guarantee through run_verify_with_trial_merge: 1 retry -> 2 attempts, NEVER 4
+    # Advance main so trial-merge creates a scratch worktree
+    (temp_repo / "README.md").write_text("main advanced\n", encoding="utf-8")
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "add", "README.md"],
+        cwd=temp_repo,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@test.local",
+            "commit",
+            "-m",
+            "advance main",
+        ],
+        cwd=temp_repo,
+        check=True,
+    )
+    tm_counter = tmp_path / "tm_counter.txt"
+    always_transient_cmd = _write_verify_script(
+        tmp_path,
+        "always_transient.py",
+        (
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(tm_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            'sys.stderr.write("npm error code ECONNRESET\\nnpm error network socket hang up\\n")\n'
+            "sys.exit(1)\n"
+        ),
+    )
+    res_tm = sandbox.run_verify_with_trial_merge(wt, "main", always_transient_cmd)
+    assert res_tm.succeeded is False
+    assert int(tm_counter.read_text()) == 2
+    assert extract_transient_verify_failure(res_tm) == TransientVerifyFailure(
+        reason_code="ECONNRESET",
+        attempts=2,
+        max_attempts=2,
+    )
+
+    # 3. Non-transient, mixed, TLS cert error, and standalone exit 124 NEVER retry
+    non_retry_cases = [
+        (
+            "assertion_mentioning_econnreset",
+            "FAILED tests/test_net.py::test_x - AssertionError: got ECONNRESET",
+            1,
+        ),
+        (
+            "mixed_failure",
+            "npm error code ECONNRESET\nFAILED tests/test_app.py::test_y\n1 failed",
+            1,
+        ),
+        (
+            "cert_verify_error_leaf",
+            "npm error code UNABLE_TO_VERIFY_LEAF_SIGNATURE\nnpm error fetch failed",
+            1,
+        ),
+        (
+            "cert_verify_error_expired",
+            (
+                "npm error code CERT_HAS_EXPIRED\n"
+                "npm error request to https://registry.npmjs.org/x failed"
+            ),
+            1,
+        ),
+        (
+            "standalone_exit_124",
+            "npm error code ETIMEDOUT\nnpm error request to https://registry.npmjs.org/x failed",
+            124,
+        ),
+    ]
+    for label, stderr_text, code in non_retry_cases:
+        cfile = tmp_path / f"no_retry_{label}.txt"
+        cmd = _write_verify_script(
+            tmp_path,
+            f"no_retry_{label}.py",
+            (
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({str(cfile)!r})\n"
+                "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+                "p.write_text(str(n))\n"
+                f"sys.stderr.write({stderr_text!r})\n"
+                f"sys.exit({code})\n"
+            ),
+        )
+        res_nr = sandbox.run_verify(wt, cmd)
+        assert res_nr.exit_code == code
+        assert int(cfile.read_text()) == 1, f"Case {label} must not retry"
+        assert extract_transient_verify_failure(res_nr) is None
+
+    # 4. Real timeout never retries and preserves distinct timed_out vs cancelled outcome
+    timeout_sandbox = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_timeout_sec=1,
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=0.02,
+    )
+    to_counter = tmp_path / "timeout_counter.txt"
+    to_cmd = _write_verify_script(
+        tmp_path,
+        "real_timeout.py",
+        (
+            "import pathlib, time\n"
+            f"p = pathlib.Path({str(to_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "time.sleep(5)\n"
+        ),
+    )
+    res_to = timeout_sandbox.run_verify(wt, to_cmd)
+    assert res_to.exit_code == 124
+    assert "timed out" in res_to.stderr.lower()
+    assert int(to_counter.read_text()) == 1
+    assert getattr(res_to, "timed_out", False) is True
+    assert getattr(res_to, "cancelled", False) is False
+    assert extract_transient_verify_failure(res_to) is None
+
+
+def test_run_verify_backoff_releases_semaphore_honors_stop_event_and_budget(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Backoff releases verify_semaphore, stop_event cancels cleanly, and budget caps retries."""
+    sem = threading.Semaphore(1)
+    sandbox_a = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=sem,
+        verify_transient_retries=1,
+        verify_retry_backoff_sec=0.35,
+    )
+    sandbox_b = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_semaphore=sem,
+        verify_transient_retries=0,
+    )
+    wt_a, _ = sandbox_a.prepare_worktree("FIX-302", "fc/FIX-302-sem-a", "main")
+    wt_b, _ = sandbox_b.prepare_worktree("FIX-303", "fc/FIX-303-sem-b", "main")
+
+    # 1. Semaphore released during Run A's backoff so Run B finishes before Run A's attempt 2
+    attempt_log = tmp_path / "sem_order.log"
+    a_first_done = threading.Event()
+    a_counter = tmp_path / "a_count.txt"
+    cmd_a = _write_verify_script(
+        tmp_path,
+        "sem_a.py",
+        (
+            "import pathlib, sys\n"
+            f"c = pathlib.Path({str(a_counter)!r})\n"
+            f"log = pathlib.Path({str(attempt_log)!r})\n"
+            "n = int(c.read_text()) + 1 if c.exists() else 1\n"
+            "c.write_text(str(n))\n"
+            'with log.open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(f"A-{n}\\n")\n'
+            "if n == 1:\n"
+            '    sys.stderr.write("npm error code ERR_SSL_BAD_RECORD_TYPE\\n")\n'
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n"
+        ),
+    )
+    cmd_b = _write_verify_script(
+        tmp_path,
+        "sem_b.py",
+        (
+            "import pathlib\n"
+            f"log = pathlib.Path({str(attempt_log)!r})\n"
+            'with log.open("a", encoding="utf-8") as fh:\n'
+            '    fh.write("B-1\\n")\n'
+        ),
+    )
+
+    res_holder: dict[str, Any] = {}
+
+    def _run_a() -> None:
+        res_holder["a"] = sandbox_a.run_verify(wt_a, cmd_a)
+
+    t_a = threading.Thread(target=_run_a)
+    t_a.start()
+    # Wait until A-1 has written to attempt_log (A is now entering backoff and releasing sem)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if attempt_log.exists() and "A-1" in attempt_log.read_text():
+            a_first_done.set()
+            break
+        time.sleep(0.01)
+    assert a_first_done.is_set()
+
+    res_b = sandbox_b.run_verify(wt_b, cmd_b)
+    t_a.join(timeout=10.0)
+    assert not t_a.is_alive()
+    assert res_b.succeeded is True
+    assert res_holder["a"].succeeded is True
+    lines = attempt_log.read_text().splitlines()
+    assert lines == ["A-1", "B-1", "A-2"]
+
+    # 2. stop_event cancels backoff immediately with zero extra attempts
+    stop_ev = threading.Event()
+    cancel_counter = tmp_path / "cancel_count.txt"
+    sandbox_cancel = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_transient_retries=2,
+        verify_retry_backoff_sec=5.0,
+    )
+    cancel_cmd = _write_verify_script(
+        tmp_path,
+        "cancel_backoff.py",
+        (
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(cancel_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            'sys.stderr.write("npm error code EAI_AGAIN\\n")\n'
+            "sys.exit(1)\n"
+        ),
+    )
+    cancel_res_holder: list[Any] = []
+
+    def _run_cancel() -> None:
+        cancel_res_holder.append(sandbox_cancel.run_verify(wt_a, cancel_cmd, stop_event=stop_ev))
+
+    t_cancel = threading.Thread(target=_run_cancel)
+    t_cancel.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not cancel_counter.exists():
+        time.sleep(0.01)
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    stop_ev.set()
+    t_cancel.join(timeout=3.0)
+    assert not t_cancel.is_alive()
+    assert time.monotonic() - t0 < 1.5
+    assert int(cancel_counter.read_text()) == 1
+    assert cancel_res_holder[0].exit_code == 143
+    assert getattr(cancel_res_holder[0], "cancelled", False) is True
+    assert getattr(cancel_res_holder[0], "timed_out", False) is False
+    assert extract_transient_verify_failure(cancel_res_holder[0]) is None
+
+    # 3. Monotonic total budget cutoff prevents starting attempt 2 when remaining budget <= backoff
+    budget_counter = tmp_path / "budget_count.txt"
+    sandbox_budget = GitWorktreeSandbox(
+        temp_repo,
+        protected_paths=["tests/"],
+        verify_transient_retries=3,
+        verify_total_budget_sec=1,
+        verify_retry_backoff_sec=0.6,
+    )
+    budget_cmd = _write_verify_script(
+        tmp_path,
+        "budget_cutoff.py",
+        (
+            "import pathlib, sys, time\n"
+            f"p = pathlib.Path({str(budget_counter)!r})\n"
+            "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+            "p.write_text(str(n))\n"
+            "time.sleep(0.5)\n"
+            'sys.stderr.write("npm error code ENOTFOUND\\n")\n'
+            "sys.exit(1)\n"
+        ),
+    )
+    t_start = time.monotonic()
+    res_budget = sandbox_budget.run_verify(wt_a, budget_cmd)
+    elapsed = time.monotonic() - t_start
+    assert elapsed < 2.0
+    assert int(budget_counter.read_text()) == 1
+    assert extract_transient_verify_failure(res_budget) == TransientVerifyFailure(
+        reason_code="ENOTFOUND",
+        attempts=1,
+        max_attempts=4,
+    )

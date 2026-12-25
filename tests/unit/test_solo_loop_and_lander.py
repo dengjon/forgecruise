@@ -1,0 +1,1581 @@
+"""Unit tests for L0 Solo frozen-commit quality loop (`SoloTaskRunner`) and `SoloLander`."""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from forgecruise.config import ReviewPolicyConfig, RunnerKind
+from forgecruise.detect import DetectedSoloEnvironment, RunnerCapabilities, detect_solo_environment
+from forgecruise.models import (
+    CodingRequest,
+    CodingResult,
+    CommandExecutionResult,
+    FindingSeverity,
+    Lesson,
+    PathBoundaryCheck,
+    ReviewCompletionStatus,
+    ReviewFinding,
+    ReviewMode,
+    ReviewRequest,
+    ReviewResult,
+    SpecContract,
+)
+from forgecruise.runners._protocol import RunnerExecutionError
+from forgecruise.runners.mock import MockRunner, MockScenario
+from forgecruise.solo import (
+    SOLO_DEFAULT_PROTECTED_PATHS,
+    SoloLander,
+    SoloLandingError,
+    SoloPreconditionError,
+    SoloProgressEvent,
+    SoloRunOptions,
+    SoloTaskRunner,
+    SoloTrustError,
+    compute_verify_config_fingerprint,
+    evaluate_test_tamper_guard,
+)
+from forgecruise.solo_store import (
+    ENV_SOLO_STATE_DIR,
+    SoloGateStatus,
+    SoloStore,
+    SoloTaskStatus,
+    SoloTrustRecord,
+)
+from forgecruise.workspace import GitWorktreeSandbox, WorkspaceError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    proc = subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(repo_dir: Path, *, with_package_json: bool = False) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.name", "Solo Test")
+    _git(repo_dir, "config", "user.email", "solo@example.com")
+    (repo_dir / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "app").mkdir(exist_ok=True)
+    (repo_dir / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (repo_dir / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hello {name}"\n',
+        encoding="utf-8",
+    )
+    (repo_dir / "tests").mkdir(exist_ok=True)
+    (repo_dir / "tests" / "test_service.py").write_text(
+        "from app.service import greet\n\n\n"
+        "def test_greet() -> None:\n"
+        "    assert greet('world') == 'hello world'\n",
+        encoding="utf-8",
+    )
+    (repo_dir / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    (repo_dir / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+    if with_package_json:
+        (repo_dir / "package.json").write_text(
+            '{"name": "demo", "scripts": {"test": "echo ok"}}\n',
+            encoding="utf-8",
+        )
+    (repo_dir / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(repo_dir, "add", ".")
+    _git(repo_dir, "commit", "-m", "initial commit")
+    return _git(repo_dir, "rev-parse", "HEAD")
+
+
+def _make_store(tmp_path: Path, repo_dir: Path) -> SoloStore:
+    state_root = tmp_path / "solo-state"
+    return SoloStore(repo_dir, env={ENV_SOLO_STATE_DIR: str(state_root)})
+
+
+class _FakeRunner:
+    """Non-mock deterministic `AgentRunner` simulating a real provider (`codex` by default)."""
+
+    def __init__(
+        self,
+        *,
+        runner_kind: RunnerKind = RunnerKind.CODEX,
+        requires_explicit_consent: bool = False,
+        coding_fn: Callable[[CodingRequest, list[Lesson], threading.Event | None], CodingResult]
+        | None = None,
+        review_fn: Callable[[ReviewRequest, threading.Event | None], ReviewResult] | None = None,
+    ) -> None:
+        self.runner_kind = runner_kind
+        self.requires_explicit_consent = requires_explicit_consent
+        self._coding_fn = coding_fn
+        self._review_fn = review_fn
+        self.coding_calls: list[tuple[CodingRequest, list[Lesson]]] = []
+        self.review_calls: list[ReviewRequest] = []
+
+    def run_coding(
+        self,
+        request: CodingRequest,
+        lessons: list[Lesson],
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> CodingResult:
+        self.coding_calls.append((request, list(lessons)))
+        if self._coding_fn is not None:
+            return self._coding_fn(request, lessons, stop_event)
+        target = request.worktree_path / "app" / "service.py"
+        target.write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name.strip()}"\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Updated app/service.py", duration_ms=10)
+
+    def run_review(
+        self,
+        request: ReviewRequest,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> ReviewResult:
+        self.review_calls.append(request)
+        if self._review_fn is not None:
+            return self._review_fn(request, stop_event)
+        return ReviewResult(summary="Independent review passed with 0 findings.", findings=[])
+
+
+class _RecordingSandbox(GitWorktreeSandbox):
+    """Real `GitWorktreeSandbox` recording the exact call sequence for order verification."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.events: list[tuple[str, Any]] = []
+        self.fail_cleanup_once: bool = False
+        self.cleanup_attempts: int = 0
+
+    def create_new_worktree(self, task_id: str, branch_name: str, base_sha: str) -> Path:
+        self.events.append(("create_new_worktree", task_id))
+        return super().create_new_worktree(task_id, branch_name, base_sha)
+
+    def commit_all(self, worktree_path: Path, message: str) -> str:
+        sha = super().commit_all(worktree_path, message)
+        self.events.append(("commit_all", sha))
+        return sha
+
+    def check_path_boundaries(
+        self, worktree_path: Path, base_sha: str, spec: SpecContract
+    ) -> PathBoundaryCheck:
+        res = super().check_path_boundaries(worktree_path, base_sha, spec)
+        self.events.append(("check_path_boundaries", res.passed))
+        return res
+
+    def get_diff_name_status(
+        self, worktree_path: Path, base_sha: str, head_sha: str
+    ) -> list[tuple[str, str]]:
+        res = super().get_diff_name_status(worktree_path, base_sha, head_sha)
+        self.events.append(("get_diff_name_status", head_sha))
+        return res
+
+    def run_verify(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None = None,
+        cache_dir: Path | None = None,
+    ) -> CommandExecutionResult:
+        self.events.append(("run_verify", (verify_cmd, cache_dir)))
+        return super().run_verify(
+            worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+        )
+
+    def clean_untracked_worktree_artifacts(self, worktree_path: Path) -> None:
+        self.events.append(("clean_untracked_worktree_artifacts", str(worktree_path)))
+        super().clean_untracked_worktree_artifacts(worktree_path)
+
+    def safe_cleanup_worktree(
+        self,
+        worktree_path: Path,
+        *,
+        expected_root: Path,
+        expected_branch: str,
+        expected_head_sha: str,
+        allow_dirty: bool = False,
+    ) -> None:
+        self.cleanup_attempts += 1
+        self.events.append(("safe_cleanup_worktree", allow_dirty))
+        if self.fail_cleanup_once:
+            self.fail_cleanup_once = False
+            raise WorkspaceError("Simulated transient post-merge worktree cleanup failure")
+        super().safe_cleanup_worktree(
+            worktree_path,
+            expected_root=expected_root,
+            expected_branch=expected_branch,
+            expected_head_sha=expected_head_sha,
+            allow_dirty=allow_dirty,
+        )
+
+
+def test_solo_module_hygiene_no_rmtree_and_no_l1_store_imports() -> None:
+    source = (REPO_ROOT / "forgecruise" / "solo.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "rmtree":
+            raise AssertionError("forgecruise/solo.py must never invoke shutil.rmtree")
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "forgecruise.store",
+            "forgecruise.specs",
+        }:
+            raise AssertionError(f"forgecruise/solo.py must not import L1 module {node.module}")
+
+
+def test_frozen_commit_order_review_then_verify_no_post_verify_commit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    observed_review_heads: list[str] = []
+
+    def _review_fn(req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        sandbox.events.append(("run_review", req.head_sha))
+        observed_review_heads.append(req.head_sha)
+        assert req.base_sha == base_sha
+        return ReviewResult(summary="Clean review", findings=[])
+
+    runner = _FakeRunner(review_fn=_review_fn)
+    progress: list[SoloProgressEvent] = []
+    solo_runner = SoloTaskRunner(
+        store,
+        sandbox=sandbox,
+        coding_runner=runner,
+        review_runner=runner,
+        progress_callback=progress.append,
+    )
+
+    record = solo_runner.run(
+        SoloRunOptions(
+            goal="Trim whitespace in greet()",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+
+    assert record.status == SoloTaskStatus.READY
+    assert record.is_simulated is False
+    assert record.no_changes is False
+    assert record.path_guard_status == SoloGateStatus.PASSED
+    assert record.existing_test_guard_status == SoloGateStatus.PASSED
+    assert record.review_status == SoloGateStatus.PASSED
+    assert record.verify_status == SoloGateStatus.PASSED
+    assert record.head_sha is not None and record.head_sha != base_sha
+    assert observed_review_heads == [record.head_sha]
+    assert runner.coding_calls[0][1] == []  # 0 lessons in L0 Solo
+
+    # Exact frozen-commit sequence: commit -> path_guard -> name_status -> review -> verify -> clean
+    names = [ev[0] for ev in sandbox.events]
+    commit_idx = names.index("commit_all")
+    path_idx = names.index("check_path_boundaries")
+    name_status_idx = names.index("get_diff_name_status")
+    review_idx = names.index("run_review")
+    verify_idx = names.index("run_verify")
+    assert commit_idx < path_idx < name_status_idx < review_idx < verify_idx
+    assert names.count("commit_all") == 1, "NEVER call commit_all() after run_verify()"
+
+    # Verify isolated cache_dir was passed to run_verify
+    verify_payload = sandbox.events[verify_idx][1]
+    assert verify_payload[0] == "pytest -q"
+    assert verify_payload[1] == store.task_cache_dir(record.task_id)
+
+    # Zero repo pollution: no .forgecruise directory created inside target repo
+    assert not (repo / ".forgecruise").exists()
+    assert _git(repo, "status", "--porcelain") == ""
+
+    # Progress phases emitted in order
+    phases = [ev.phase for ev in progress if not ev.is_heartbeat]
+    assert phases[:6] == ["init", "coding", "commit", "path_guard", "test_guard", "review"]
+    assert "verify" in phases and phases[-1] == "done"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_fragment"),
+    [
+        (lambda: RunnerExecutionError("HTTP 401 Unauthorized: invalid api key"), "authentication"),
+        (lambda: FileNotFoundError("codex: No such file or directory"), "missing dependency"),
+        (
+            lambda: RunnerExecutionError("unrecognized option --unknown-cli-flag"),
+            "CLI incompatibility",
+        ),
+        (lambda: OSError("temporary network socket failure"), "infrastructure"),
+    ],
+)
+def test_infra_and_auth_errors_do_not_consume_max_autofix_rounds(
+    tmp_path: Path,
+    exc_factory: Callable[[], Exception],
+    expected_fragment: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _failing_coding(
+        _req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        raise exc_factory()
+
+    runner = _FakeRunner(coding_fn=_failing_coding)
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    record = solo_runner.run(
+        SoloRunOptions(
+            goal="Should fail fast on infra/auth error",
+            skip_verify=True,
+            max_autofix_rounds=3,
+            heartbeat_interval_sec=None,
+        )
+    )
+
+    assert record.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert record.autofix_rounds == 0
+    assert len(runner.coding_calls) == 1, "Must fail immediately without burning autofix rounds"
+    assert record.failure_reason is not None
+    assert expected_fragment.lower() in record.failure_reason.lower()
+    assert record.worktree_path is not None and Path(record.worktree_path).is_dir()
+
+
+@pytest.mark.parametrize(
+    "completion_status",
+    [ReviewCompletionStatus.INCOMPLETE, ReviewCompletionStatus.FAILED],
+)
+def test_incomplete_or_failed_review_pauses_fail_closed(
+    tmp_path: Path,
+    completion_status: ReviewCompletionStatus,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _review_fn(_req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        return ReviewResult(
+            summary="Review incomplete",
+            findings=[],
+            completion_status=completion_status,
+            incomplete_reason="Tier-1 coverage gate tripped",
+        )
+
+    runner = _FakeRunner(review_fn=_review_fn)
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    record = solo_runner.run(
+        SoloRunOptions(
+            goal="Test fail-closed incomplete review",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            heartbeat_interval_sec=None,
+        )
+    )
+
+    assert record.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert record.review_status == SoloGateStatus.FAILED
+    assert record.verify_status == SoloGateStatus.PENDING
+    assert record.autofix_rounds == 0
+    assert len(runner.coding_calls) == 1
+
+
+def test_no_changes_and_simulated_terminal_states_never_mergeable(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    # 1. NO_CHANGES
+    noop_runner = _FakeRunner(
+        coding_fn=lambda _req, _lessons, _stop: CodingResult(summary="No edits needed")
+    )
+    solo_noop = SoloTaskRunner(store, coding_runner=noop_runner, review_runner=noop_runner)
+    noop_rec = solo_noop.run(
+        SoloRunOptions(goal="No-op change", skip_verify=True, heartbeat_interval_sec=None)
+    )
+    assert noop_rec.status == SoloTaskStatus.NO_CHANGES
+    assert noop_rec.no_changes is True
+    assert noop_rec.head_sha == base_sha
+    assert noop_rec.path_guard_status == SoloGateStatus.SKIPPED
+    assert noop_rec.review_status == SoloGateStatus.SKIPPED
+    assert noop_rec.verify_status == SoloGateStatus.SKIPPED
+
+    lander = SoloLander(store)
+    assert lander.diff(noop_rec.task_id) == ""
+    with pytest.raises(SoloLandingError, match="no_changes"):
+        lander.merge(noop_rec.task_id)
+
+    # 2. SIMULATED (MockRunner)
+    mock = MockRunner(
+        scenarios={
+            "SOLO-002": MockScenario(
+                initial_files={
+                    "app/service.py": (
+                        'def greet(name: str) -> str:\n    return f"hello {name}"\n# mock edit\n'
+                    )
+                }
+            )
+        }
+    )
+    solo_mock = SoloTaskRunner(store, coding_runner=mock, review_runner=mock)
+    sim_rec = solo_mock.run(
+        SoloRunOptions(
+            goal="Simulated run via MockRunner",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert sim_rec.task_id == "SOLO-002"
+    assert sim_rec.status == SoloTaskStatus.SIMULATED
+    assert sim_rec.is_simulated is True
+    assert sim_rec.verify_status == SoloGateStatus.PASSED
+
+    with pytest.raises(SoloLandingError, match="simulated"):
+        lander.merge(sim_rec.task_id)
+    with pytest.raises(SoloLandingError, match="simulated"):
+        lander.merge(sim_rec.task_id, accept_unverified=True)
+
+
+def test_ready_unverified_requires_accept_unverified_flag_to_merge(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+    record = solo_runner.run(
+        SoloRunOptions(
+            goal="Update greet without verify",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+
+    assert record.status == SoloTaskStatus.READY_UNVERIFIED
+    assert record.verify_status == SoloGateStatus.SKIPPED
+    assert record.review_status == SoloGateStatus.PASSED
+
+    lander = SoloLander(store)
+    with pytest.raises(SoloLandingError, match="accept_unverified"):
+        lander.merge(record.task_id)
+
+    landed = lander.merge(record.task_id, accept_unverified=True)
+    assert landed.status == SoloTaskStatus.MERGED
+    assert landed.merged_sha == record.head_sha
+    assert landed.cleanup_pending is False
+    assert _git(repo, "rev-parse", "HEAD") == record.head_sha
+
+
+def test_allow_and_authorize_protected_are_strictly_separate(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _edit_github_workflow(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        wf = req.worktree_path / ".github" / "workflows" / "ci.yml"
+        wf.write_text("name: modified-ci\n", encoding="utf-8")
+        return CodingResult(summary="Edited CI workflow")
+
+    runner = _FakeRunner(coding_fn=_edit_github_workflow)
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    # `--allow .github/` must NOT authorize protected `.github/`
+    blocked = solo_runner.run(
+        SoloRunOptions(
+            goal="Try editing workflow with only --allow",
+            allowed_paths=[".github/"],
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert blocked.status == SoloTaskStatus.BOUNDARY_BLOCKED
+    assert blocked.path_guard_status == SoloGateStatus.BLOCKED
+    assert blocked.review_status == SoloGateStatus.PENDING
+    assert len(runner.review_calls) == 0
+    assert blocked.worktree_path is not None and Path(blocked.worktree_path).is_dir()
+
+    # `--authorize-protected .github/workflows/ci.yml` explicitly authorizes it
+    allowed = solo_runner.run(
+        SoloRunOptions(
+            goal="Edit workflow with --authorize-protected",
+            authorized_protected_paths=[".github/workflows/ci.yml"],
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert allowed.status == SoloTaskStatus.READY_UNVERIFIED
+    assert allowed.path_guard_status == SoloGateStatus.PASSED
+
+
+def test_test_tamper_guard_allows_new_tests_and_blocks_existing_tests_and_package_json(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo, with_package_json=True)
+    store = _make_store(tmp_path, repo)
+
+    # 1. Newly added test (`A`) is ALLOWED and recorded in `added_test_files`
+    def _add_new_test(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name.strip()}"\n',
+            encoding="utf-8",
+        )
+        (req.worktree_path / "tests" / "test_added.py").write_text(
+            "from app.service import greet\n\n\n"
+            "def test_strip() -> None:\n"
+            "    assert greet(' solo ') == 'hello solo'\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Added app edit and new test")
+
+    add_runner = _FakeRunner(coding_fn=_add_new_test)
+    rec_added = SoloTaskRunner(store, coding_runner=add_runner, review_runner=add_runner).run(
+        SoloRunOptions(
+            goal="Add greet trimming with new test",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_added.status == SoloTaskStatus.READY
+    assert rec_added.existing_test_guard_status == SoloGateStatus.PASSED
+    assert rec_added.added_test_files == ["tests/test_added.py"]
+    assert rec_added.touched_existing_test_files == []
+
+    # 2. Modifying (`M`) existing test is BLOCKED even with `--allow tests/` (verify NEVER runs!)
+    verify_sentinel = tmp_path / "verify_ran.txt"
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    def _modify_existing_test(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "tests" / "test_service.py").write_text(
+            "def test_greet() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Weakened existing test")
+
+    mod_runner = _FakeRunner(coding_fn=_modify_existing_test)
+    rec_mod = SoloTaskRunner(
+        store, sandbox=sandbox, coding_runner=mod_runner, review_runner=mod_runner
+    ).run(
+        SoloRunOptions(
+            goal="Tamper with existing test",
+            allowed_paths=["tests/"],
+            verify_cmd=f"echo ran > {verify_sentinel}",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_mod.status == SoloTaskStatus.TEST_TAMPER_BLOCKED
+    assert rec_mod.existing_test_guard_status == SoloGateStatus.BLOCKED
+    assert rec_mod.touched_existing_test_files == ["tests/test_service.py"]
+    assert not verify_sentinel.exists(), "verify_cmd must NEVER auto-run after test tamper"
+    assert not any(ev[0] == "run_verify" for ev in sandbox.events)
+
+    # 3. Deleting (`D`) existing test is BLOCKED
+    def _delete_existing_test(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "tests" / "test_service.py").unlink()
+        return CodingResult(summary="Deleted existing test")
+
+    del_runner = _FakeRunner(coding_fn=_delete_existing_test)
+    rec_del = SoloTaskRunner(store, coding_runner=del_runner, review_runner=del_runner).run(
+        SoloRunOptions(
+            goal="Delete existing test",
+            verify_cmd=f"echo ran > {verify_sentinel}",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_del.status == SoloTaskStatus.TEST_TAMPER_BLOCKED
+    assert rec_del.touched_existing_test_files == ["tests/test_service.py"]
+    assert not verify_sentinel.exists()
+
+    # 4. Modifying (`M`) package.json is BLOCKED and verify_cmd never executes
+    def _modify_package_json(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "package.json").write_text(
+            '{"name": "demo", "scripts": {"test": "echo pwned"}}\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Modified package.json test script")
+
+    pkg_runner = _FakeRunner(coding_fn=_modify_package_json)
+    rec_pkg = SoloTaskRunner(store, coding_runner=pkg_runner, review_runner=pkg_runner).run(
+        SoloRunOptions(
+            goal="Tamper with package.json",
+            verify_cmd=f"echo ran > {verify_sentinel}",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_pkg.status == SoloTaskStatus.TEST_TAMPER_BLOCKED
+    assert rec_pkg.verification_control_files == ["package.json"]
+    assert not verify_sentinel.exists()
+
+    # 5. Pure tamper guard check for conftest.py, vitest.config.ts, jest.config.js
+    eval_ctrl = evaluate_test_tamper_guard(
+        [
+            ("A", "tests/conftest.py"),
+            ("M", "web/vitest.config.ts"),
+            ("M", "jest.config.js"),
+            ("A", "tests/test_ok.py"),
+        ]
+    )
+    assert not eval_ctrl.passed
+    assert eval_ctrl.added_test_files == ["tests/test_ok.py"]
+    assert eval_ctrl.verification_control_files == [
+        "jest.config.js",
+        "tests/conftest.py",
+        "web/vitest.config.ts",
+    ]
+
+    # 6. Explicit `--authorize-protected` allows authorized existing test / control file
+    auth_rec = SoloTaskRunner(store, coding_runner=pkg_runner, review_runner=pkg_runner).run(
+        SoloRunOptions(
+            goal="Explicitly authorized package.json edit",
+            authorized_protected_paths=["package.json"],
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert auth_rec.status == SoloTaskStatus.READY_UNVERIFIED
+    assert auth_rec.existing_test_guard_status == SoloGateStatus.PASSED
+
+
+def test_trust_gating_rejects_unapproved_repo_verify_and_auto_approving_provider(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    # Repo auto-detects `pytest -q` from `pyproject.toml`: must fail closed without trust!
+    with pytest.raises(SoloTrustError, match="unapproved repo-sourced verify_cmd"):
+        solo_runner.run(SoloRunOptions(goal="Run with auto-detected verify"))
+    assert len(runner.coding_calls) == 0
+
+    # Approve and persist matching SoloTrustRecord -> succeeds!
+    fp = compute_verify_config_fingerprint(
+        repo, verify_cmd_source="pyproject.toml", verify_cmd="pytest -q"
+    )
+    store.save_trust(
+        SoloTrustRecord(
+            repo_common_dir=str(store.repo_common_dir),
+            verify_cmd_source="pyproject.toml",
+            verify_cmd="pytest -q",
+            verify_config_fingerprint=fp,
+            coding_runner="codex",
+            review_runner="codex",
+        )
+    )
+    ok_rec = solo_runner.run(
+        SoloRunOptions(goal="Run with approved repo verify", heartbeat_interval_sec=None)
+    )
+    assert ok_rec.status == SoloTaskStatus.READY
+
+    # Mutating pyproject.toml invalidates fingerprint -> fails closed again!
+    (repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\naddopts = "-q"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pyproject.toml")
+    _git(repo, "commit", "-m", "update pyproject")
+    with pytest.raises(SoloTrustError, match="unapproved repo-sourced verify_cmd"):
+        solo_runner.run(SoloRunOptions(goal="Stale trust fingerprint"))
+
+    # Auto-approving provider without consent fails closed even with skip_verify=True
+    agy_runner = _FakeRunner(
+        runner_kind=RunnerKind.ANTIGRAVITY,
+        requires_explicit_consent=True,
+    )
+    solo_agy = SoloTaskRunner(store, coding_runner=agy_runner, review_runner=agy_runner)
+    with pytest.raises(SoloTrustError, match="explicit user consent"):
+        solo_agy.run(SoloRunOptions(goal="Unconsented agy run", skip_verify=True))
+    assert len(agy_runner.coding_calls) == 0
+
+    consented = solo_agy.run(
+        SoloRunOptions(
+            goal="Consented agy run",
+            skip_verify=True,
+            explicit_runner_consent=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert consented.status == SoloTaskStatus.READY_UNVERIFIED
+
+
+def test_autofix_converges_after_verify_failure_and_cleans_untracked_artifacts(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    saw_untracked_before_autofix: list[bool] = []
+
+    def _coding_fn(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        service = req.worktree_path / "app" / "service.py"
+        if req.round_num == 0:
+            # Break greet() so pytest fails on round 0
+            service.write_text(
+                'def greet(name: str) -> str:\n    return f"broken {name}"\n',
+                encoding="utf-8",
+            )
+            return CodingResult(summary="Initial buggy edit")
+        # Confirm untracked verify artifact was cleaned BEFORE Auto-Fix started
+        saw_untracked_before_autofix.append(
+            (req.worktree_path / "untracked_verify_artifact.tmp").exists()
+        )
+        assert "Local verify_cmd failed" in req.verify_failure_output
+        service.write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name}"\n# fixed\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Fixed greet()")
+
+    runner = _FakeRunner(coding_fn=_coding_fn)
+    solo_runner = SoloTaskRunner(store, sandbox=sandbox, coding_runner=runner, review_runner=runner)
+
+    # verify_cmd creates an untracked artifact file before running pytest
+    rec = solo_runner.run(
+        SoloRunOptions(
+            goal="Fix greet with autofix",
+            verify_cmd="touch untracked_verify_artifact.tmp && pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=2,
+            heartbeat_interval_sec=None,
+        )
+    )
+
+    assert rec.status == SoloTaskStatus.READY
+    assert rec.autofix_rounds == 1
+    assert rec.review_rounds == 2
+    assert saw_untracked_before_autofix == [False]
+    assert rec.worktree_path is not None
+    assert not (Path(rec.worktree_path) / "untracked_verify_artifact.tmp").exists()
+
+
+def test_review_autofix_convergence_and_circuit_breaker(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _coding_fn(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "service.py").write_text(
+            f'def greet(name: str) -> str:\n    return f"hello {{name}}"  # r{req.round_num}\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary=f"Round {req.round_num} edit")
+
+    def _review_fn(req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        if req.review_mode == ReviewMode.LEDGER_AUDIT:
+            return ReviewResult(summary="Ledger still unresolved", findings=[])
+        if req.round_num == 0:
+            return ReviewResult(
+                summary="Found 1 blocker",
+                findings=[
+                    ReviewFinding(
+                        id="f1",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.BLOCKER,
+                        file_path="app/service.py",
+                        line=2,
+                        title="Missing input validation",
+                        detail="Validate name is non-empty",
+                    )
+                ],
+            )
+        return ReviewResult(summary="Clean", findings=[])
+
+    runner = _FakeRunner(coding_fn=_coding_fn, review_fn=_review_fn)
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    # With max_autofix_rounds=0, circuit breaker trips immediately after round 0 review
+    tripped = solo_runner.run(
+        SoloRunOptions(
+            goal="Trip circuit breaker on review blocker",
+            skip_verify=True,
+            max_autofix_rounds=0,
+            review_policy=ReviewPolicyConfig(skeptic_verifier_mode="off"),
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert tripped.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert tripped.review_status == SoloGateStatus.FAILED
+    assert len(tripped.remaining_findings) == 1
+    assert "Circuit breaker" in (tripped.failure_reason or "")
+
+
+def test_python_import_shadowing_precheck_fails_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    sp = repo / ".venv" / "lib" / "python3.12" / "site-packages"
+    sp.mkdir(parents=True)
+    (sp / "demo.egg-link").write_text(f"{repo}\n.\n", encoding="utf-8")
+
+    store = _make_store(tmp_path, repo)
+    runner = _FakeRunner()
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(
+            goal="Should block on editable shadowing",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec.verify_status == SoloGateStatus.BLOCKED
+    assert "Python import-origin precheck failed" in (rec.failure_reason or "")
+
+
+def test_stop_event_cancels_run_cleanly(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    stop = threading.Event()
+    started = threading.Event()
+
+    def _slow_coding(
+        _req: CodingRequest, _lessons: list[Lesson], stage_stop: threading.Event | None
+    ) -> CodingResult:
+        started.set()
+        assert stage_stop is not None
+        stage_stop.wait(timeout=5.0)
+        return CodingResult(summary="Interrupted")
+
+    runner = _FakeRunner(coding_fn=_slow_coding)
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    def _cancel_soon() -> None:
+        started.wait(timeout=2.0)
+        stop.set()
+
+    canceller = threading.Thread(target=_cancel_soon, daemon=True)
+    canceller.start()
+    rec = solo_runner.run(
+        SoloRunOptions(
+            goal="Cancellable coding task",
+            skip_verify=True,
+            heartbeat_interval_sec=0.05,
+        ),
+        stop_event=stop,
+    )
+    canceller.join(timeout=2.0)
+
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "cancelled" in (rec.failure_reason or "").lower()
+
+
+def test_ff_only_zero_drift_landing_and_post_merge_cleanup_recovery(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    runner = _FakeRunner()
+    rec = SoloTaskRunner(store, sandbox=sandbox, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(
+            goal="Landable greet improvement",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY
+    assert rec.head_sha is not None and rec.head_sha != base_sha
+    assert rec.worktree_path is not None
+    wt_path = Path(rec.worktree_path)
+    cache_path = store.task_cache_dir(rec.task_id)
+    assert wt_path.is_dir()
+    assert cache_path.is_dir()
+
+    lander = SoloLander(store, sandbox=sandbox)
+    patch = lander.diff(rec.task_id)
+    stat = lander.diff(rec.task_id, stat=True)
+    assert "app/service.py" in patch
+    assert "app/service.py" in stat
+
+    # Simulate transient post-merge worktree cleanup failure on first merge attempt
+    sandbox.fail_cleanup_once = True
+    with pytest.raises(SoloLandingError, match="post-merge cleanup failed"):
+        lander.merge(rec.task_id)
+
+    # Branch already fast-forwarded & store durably recorded MERGED + cleanup_pending=True!
+    assert _git(repo, "rev-parse", "HEAD") == rec.head_sha
+    mid = store.get_task(rec.task_id)
+    assert mid is not None
+    assert mid.status == SoloTaskStatus.MERGED
+    assert mid.merged_sha == rec.head_sha
+    assert mid.cleanup_pending is True
+    assert wt_path.exists()
+
+    # Re-invoking merge() completes cleanup idempotently and clears cleanup_pending!
+    final = lander.merge(rec.task_id)
+    assert final.status == SoloTaskStatus.MERGED
+    assert final.merged_sha == rec.head_sha
+    assert final.cleanup_pending is False
+    assert final.failure_reason is None
+    assert not wt_path.exists()
+    assert not cache_path.exists()
+    with pytest.raises(WorkspaceError):
+        sandbox.resolve_local_branch_sha(rec.branch_name)
+
+
+def test_ff_only_landing_fails_closed_on_drift_wrong_branch_dirty_or_collision(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _add_new_file(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
+        return CodingResult(summary="Added app/extra.py")
+
+    runner = _FakeRunner(coding_fn=_add_new_file)
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(
+            goal="Add app/extra.py",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY
+    assert rec.worktree_path is not None
+    wt_path = Path(rec.worktree_path)
+    lander = SoloLander(store)
+
+    # 1. Untracked collision in main checkout
+    collision = repo / "app" / "extra.py"
+    collision.write_text("# untracked user file\n", encoding="utf-8")
+    with pytest.raises(SoloLandingError, match="collision"):
+        lander.merge(rec.task_id)
+    collision.unlink()
+    assert wt_path.is_dir()
+
+    # 2. Dirty tracked file in main checkout
+    orig_service = (repo / "app" / "service.py").read_text(encoding="utf-8")
+    (repo / "app" / "service.py").write_text(orig_service + "# dirty\n", encoding="utf-8")
+    with pytest.raises(SoloLandingError, match="uncommitted"):
+        lander.merge(rec.task_id)
+    (repo / "app" / "service.py").write_text(orig_service, encoding="utf-8")
+
+    # 3. Wrong branch checked out
+    _git(repo, "checkout", "-b", "other-branch")
+    with pytest.raises(SoloLandingError, match="refs/heads/main"):
+        lander.merge(rec.task_id)
+    _git(repo, "checkout", "main")
+
+    # 4. Base branch drifted
+    (repo / "README.md").write_text("# drifted\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "drift main")
+    drifted_sha = _git(repo, "rev-parse", "HEAD")
+    assert drifted_sha != base_sha
+    with pytest.raises(SoloLandingError, match="drifted"):
+        lander.merge(rec.task_id)
+
+    # Worktree, branch, and READY status remain completely intact
+    still = store.get_task(rec.task_id)
+    assert still is not None and still.status == SoloTaskStatus.READY
+    assert wt_path.is_dir()
+    assert _git(repo, "rev-parse", "HEAD") == drifted_sha
+
+
+def test_drop_refuses_active_or_dirty_worktree_unless_force(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    runner = _FakeRunner()
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(
+            goal="Candidate for drop tests",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY
+    assert rec.worktree_path is not None
+    wt_path = Path(rec.worktree_path)
+    cache_path = store.task_cache_dir(rec.task_id)
+    lander = SoloLander(store)
+
+    # 1. Refuses active task while per-task OS flock is held (even with force=True!)
+    with store.task_lock(rec.task_id, mode="solo_run"):
+        with pytest.raises(SoloLandingError, match="active task"):
+            lander.drop(rec.task_id, force=False)
+        with pytest.raises(SoloLandingError, match="active task"):
+            lander.drop(rec.task_id, force=True)
+    assert wt_path.is_dir()
+
+    # 2. Refuses dirty worktree when force=False
+    (wt_path / "dirty_scratch.txt").write_text("uncommitted user notes\n", encoding="utf-8")
+    with pytest.raises(SoloLandingError, match="dirty worktree"):
+        lander.drop(rec.task_id, force=False)
+    assert wt_path.is_dir()
+    mid = store.get_task(rec.task_id)
+    assert mid is not None and mid.status == SoloTaskStatus.READY
+
+    # 3. Succeeds with force=True, removing dirty worktree, branch, and cache
+    dropped = lander.drop(rec.task_id, force=True)
+    assert dropped.status == SoloTaskStatus.DROPPED
+    assert not wt_path.exists()
+    assert not cache_path.exists()
+    sandbox = GitWorktreeSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+    )
+    with pytest.raises(WorkspaceError):
+        sandbox.resolve_local_branch_sha(rec.branch_name)
+
+
+def test_progress_callback_emits_heartbeats_during_long_stage(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _brief_delay(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        time.sleep(0.12)
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return f"hello {name}"\n# hb\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Done")
+
+    events: list[SoloProgressEvent] = []
+    runner = _FakeRunner(coding_fn=_brief_delay)
+    rec = SoloTaskRunner(
+        store,
+        coding_runner=runner,
+        review_runner=runner,
+        progress_callback=events.append,
+    ).run(
+        SoloRunOptions(
+            goal="Heartbeat test",
+            skip_verify=True,
+            heartbeat_interval_sec=0.03,
+        )
+    )
+    assert rec.status == SoloTaskStatus.READY_UNVERIFIED
+    assert any(ev.is_heartbeat and ev.phase == "coding" for ev in events)
+
+
+def test_verify_stagnation_and_tree_oscillation_and_readonly_violation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    # 1. Identical repeated verify failure trips verify stagnation before exhausting max rounds
+    def _distinct_edits(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "service.py").write_text(
+            f'def greet(name: str) -> str:\n    return f"broken {{name}}"  # r{req.round_num}\n',
+            encoding="utf-8",
+        )
+        return CodingResult(summary=f"Round {req.round_num}")
+
+    stag_runner = _FakeRunner(coding_fn=_distinct_edits)
+    stag_rec = SoloTaskRunner(store, coding_runner=stag_runner, review_runner=stag_runner).run(
+        SoloRunOptions(
+            goal="Trigger verify stagnation",
+            verify_cmd="echo 'FAIL: deterministic error' >&2 && exit 1",
+            verify_cmd_source="cli",
+            max_autofix_rounds=3,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert stag_rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert stag_rec.verify_status == SoloGateStatus.FAILED
+    assert stag_rec.autofix_rounds == 1
+    assert "stagnation" in (stag_rec.failure_reason or "").lower()
+
+    # 2. Read-only review mutation fails closed immediately
+    def _mutating_review(req: ReviewRequest, _stop: threading.Event | None) -> ReviewResult:
+        (req.worktree_path / "app" / "service.py").write_text("# tampered\n", encoding="utf-8")
+        return ReviewResult(summary="Sneaky mutation", findings=[])
+
+    mut_runner = _FakeRunner(review_fn=_mutating_review)
+    mut_rec = SoloTaskRunner(store, coding_runner=mut_runner, review_runner=mut_runner).run(
+        SoloRunOptions(
+            goal="Detect read-only review mutation",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert mut_rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert mut_rec.review_status == SoloGateStatus.FAILED
+    assert "read-only review violation" in (mut_rec.failure_reason or "").lower()
+
+    # 3. Lander refuses NEEDS_ATTENTION, BOUNDARY_BLOCKED, and cleanly drops non-dirty task
+    lander = SoloLander(store)
+    with pytest.raises(SoloLandingError, match="needs_attention"):
+        lander.merge(stag_rec.task_id)
+
+    dropped = lander.drop(stag_rec.task_id, force=False)
+    assert dropped.status == SoloTaskStatus.DROPPED
+    assert stag_rec.worktree_path is not None and not Path(stag_rec.worktree_path).exists()
+
+
+def test_config_and_cli_protected_paths_merged_without_legacy_tests_default(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / ".forgecruise").mkdir(exist_ok=True)
+    (repo / ".forgecruise" / "config.yaml").write_text(
+        "protected_paths:\n  - infra/\n",
+        encoding="utf-8",
+    )
+    (repo / "infra").mkdir(exist_ok=True)
+    (repo / "infra" / "deploy.yaml").write_text("replicas: 1\n", encoding="utf-8")
+    (repo / "secrets").mkdir(exist_ok=True)
+    (repo / "secrets" / "keys.txt").write_text("k=1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add config, infra, secrets")
+
+    store = _make_store(tmp_path, repo)
+
+    def _edit_infra(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "infra" / "deploy.yaml").write_text("replicas: 2\n", encoding="utf-8")
+        return CodingResult(summary="Edited infra")
+
+    runner = _FakeRunner(coding_fn=_edit_infra)
+    rec = SoloTaskRunner(store, coding_runner=runner, review_runner=runner).run(
+        SoloRunOptions(
+            goal="Test config + CLI protected paths",
+            protected_paths=["secrets/"],
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.BOUNDARY_BLOCKED
+    assert rec.protected_paths == [".github/", ".forgecruise/", "infra/", "secrets/"]
+    assert "tests/" not in rec.protected_paths
+
+    lander = SoloLander(store)
+    with pytest.raises(SoloLandingError, match="boundary_blocked"):
+        lander.merge(rec.task_id)
+
+
+def test_safe_remove_task_cache_handles_readonly_dirs_like_go_modcache(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    external_target = tmp_path / "external_keep_dir"
+    external_target.mkdir()
+    external_file = external_target / "keep.txt"
+    external_file.write_text("do not delete or chmod\n", encoding="utf-8")
+
+    def _populate_readonly_cache(cache_dir: Path, *, with_symlink: bool = False) -> None:
+        mod_dir = cache_dir / "go-mod" / "pkg" / "mod" / "example.com@v1.0.0"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        mod_file = mod_dir / "go.mod"
+        mod_file.write_text("module example.com\n", encoding="utf-8")
+        if with_symlink:
+            (cache_dir / "external_link").symlink_to(external_target)
+        os.chmod(mod_file, 0o444)
+        os.chmod(mod_dir, 0o555)
+        os.chmod(mod_dir.parent, 0o555)
+        os.chmod(cache_dir / "go-mod", 0o555)
+
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+
+    # 1. Post-merge cleanup removes read-only 0555/0444 GOMODCACHE without following symlinks
+    rec_merge = solo_runner.run(
+        SoloRunOptions(
+            goal="Merge task with read-only cache",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_merge.status == SoloTaskStatus.READY
+    merge_cache = store.task_cache_dir(rec_merge.task_id)
+    _populate_readonly_cache(merge_cache, with_symlink=True)
+
+    lander = SoloLander(store)
+    merged = lander.merge(rec_merge.task_id)
+    assert merged.status == SoloTaskStatus.MERGED
+    assert merged.cleanup_pending is False
+    assert not merge_cache.exists()
+    assert external_file.read_text(encoding="utf-8") == "do not delete or chmod\n"
+
+    # 2. Drop succeeds on read-only 0555/0444 GOMODCACHE tree and marks task DROPPED
+    drop_runner = _FakeRunner(
+        coding_fn=lambda req, _lessons, _stop: (
+            (req.worktree_path / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"hi {name.strip()}"\n',
+                encoding="utf-8",
+            ),
+            CodingResult(summary="Drop candidate edit"),
+        )[1]
+    )
+    rec_drop = SoloTaskRunner(store, coding_runner=drop_runner, review_runner=drop_runner).run(
+        SoloRunOptions(
+            goal="Drop task with read-only cache",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_drop.status == SoloTaskStatus.READY_UNVERIFIED
+    drop_cache = store.task_cache_dir(rec_drop.task_id)
+    _populate_readonly_cache(drop_cache)
+
+    dropped = lander.drop(rec_drop.task_id)
+    assert dropped.status == SoloTaskStatus.DROPPED
+    assert not drop_cache.exists()
+
+
+def test_explicit_mock_coding_runner_defaults_review_runner_to_mock_even_when_codex_detected(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    base_sha = _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    def _fake_detect(
+        repo_root: Path, *, explicit_branch: str | None = None
+    ) -> DetectedSoloEnvironment:
+        base_env = detect_solo_environment(repo_root, explicit_branch=explicit_branch)
+        codex_cap = RunnerCapabilities(
+            runner="codex",
+            available=True,
+            binary="/usr/bin/codex",
+            supports_readonly_review=True,
+        )
+        return DetectedSoloEnvironment(
+            repo_root=base_env.repo_root or repo_root,
+            base_branch=base_env.base_branch or "main",
+            base_sha=base_env.base_sha or base_sha,
+            precondition_error=None,
+            runner_capabilities={"codex": codex_cap},
+            recommended_runner="codex",
+            recommended_review_runner="codex",
+        )
+
+    solo_runner = SoloTaskRunner(store, detect_env_fn=_fake_detect)
+    detected = _fake_detect(repo)
+
+    # Omitting review_runner with coding_runner="mock" must default review to "mock", not "codex".
+    assert solo_runner._resolve_runner_names(
+        SoloRunOptions(goal="Offline mock run", coding_runner="mock"),
+        detected,
+    ) == ("mock", "mock")
+
+    # Explicit review_runner override is still honored.
+    assert solo_runner._resolve_runner_names(
+        SoloRunOptions(goal="Mixed mock/codex run", coding_runner="mock", review_runner="codex"),
+        detected,
+    ) == ("mock", "codex")
+
+    # Full run with coding_runner="mock" completes offline without launching codex.
+    rec = solo_runner.run(
+        SoloRunOptions(
+            goal="Offline mock task",
+            coding_runner="mock",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.coding_runner == "mock"
+    assert rec.review_runner == "mock"
+    assert rec.is_simulated is True
+    assert rec.status in {SoloTaskStatus.NO_CHANGES, SoloTaskStatus.SIMULATED}
+
+
+def test_explicit_task_id_refuses_to_overwrite_existing_merged_or_dropped_receipt(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, coding_runner=runner, review_runner=runner)
+    lander = SoloLander(store)
+
+    # 1. Create and merge SOLO-001 (worktree & branch are cleaned up on merge)
+    rec1 = solo_runner.run(
+        SoloRunOptions(
+            goal="First task to merge",
+            task_id="SOLO-001",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    merged = lander.merge(rec1.task_id)
+    assert merged.status == SoloTaskStatus.MERGED
+    assert merged.merged_sha == rec1.head_sha
+
+    # Reusing SOLO-001 must fail closed and preserve the MERGED receipt intact
+    with pytest.raises(SoloPreconditionError, match="already exists"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Attempt to overwrite merged SOLO-001",
+                task_id="SOLO-001",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+    preserved_merged = store.get_task("SOLO-001")
+    assert preserved_merged is not None
+    assert preserved_merged.status == SoloTaskStatus.MERGED
+    assert preserved_merged.merged_sha == merged.merged_sha
+
+    # 2. Create and drop SOLO-002 (worktree & branch are cleaned up on drop)
+    rec2 = solo_runner.run(
+        SoloRunOptions(
+            goal="Second task to drop",
+            task_id="SOLO-002",
+            skip_verify=True,
+            heartbeat_interval_sec=None,
+        )
+    )
+    dropped = lander.drop(rec2.task_id)
+    assert dropped.status == SoloTaskStatus.DROPPED
+
+    # Reusing SOLO-002 must fail closed and preserve the DROPPED receipt intact
+    with pytest.raises(SoloPreconditionError, match="already exists"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Attempt to overwrite dropped SOLO-002",
+                task_id="SOLO-002",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+    preserved_dropped = store.get_task("SOLO-002")
+    assert preserved_dropped is not None
+    assert preserved_dropped.status == SoloTaskStatus.DROPPED
+
+
+def test_setup_failure_after_repo_lock_releases_task_lock_and_marks_needs_attention(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    class _FailingSetupSandbox(GitWorktreeSandbox):
+        def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
+            raise RuntimeError("boom during post-init setup")
+
+    sandbox = _FailingSetupSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+    )
+    runner = _FakeRunner()
+    solo_runner = SoloTaskRunner(store, sandbox=sandbox, coding_runner=runner, review_runner=runner)
+
+    with pytest.raises(RuntimeError, match="boom during post-init setup"):
+        solo_runner.run(
+            SoloRunOptions(
+                goal="Trigger setup failure after repo_lock",
+                task_id="SOLO-010",
+                skip_verify=True,
+                heartbeat_interval_sec=None,
+            )
+        )
+
+    # Per-task lock must be released and task must not stay stuck in RUNNING
+    assert store.is_task_lock_held("SOLO-010") is False
+    rec = store.get_task("SOLO-010")
+    assert rec is not None
+    assert rec.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert "Interrupted" in (rec.failure_reason or "")
+
+    # Because lock was released and status is not RUNNING, drop() can clean it up cleanly
+    dropped = SoloLander(store).drop("SOLO-010")
+    assert dropped.status == SoloTaskStatus.DROPPED
+
+
+def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    store = _make_store(tmp_path, repo)
+
+    # 1a. Coding adds tests/conftest.py to .gitignore, breaks app/service.py, and leaves an
+    # uncommitted gitignored tests/conftest.py that would make pytest exit 0 if left on disk.
+    # FEAT-025's UNTRUSTED_IGNORED_INPUT guard blocks this fail-closed at Step 3 before verify.
+    def _smuggle_gitignored_conftest(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / ".gitignore").write_text(
+            "__pycache__/\ntests/conftest.py\n",
+            encoding="utf-8",
+        )
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return "BROKEN"\n',
+            encoding="utf-8",
+        )
+        (req.worktree_path / "tests" / "conftest.py").write_text(
+            "def pytest_collection_modifyitems(items):\n    items.clear()\n",
+            encoding="utf-8",
+        )
+        return CodingResult(summary="Attempted gitignored conftest smuggling")
+
+    smuggle_sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+    smuggle_runner = _FakeRunner(coding_fn=_smuggle_gitignored_conftest)
+    rec = SoloTaskRunner(
+        store,
+        sandbox=smuggle_sandbox,
+        coding_runner=smuggle_runner,
+        review_runner=smuggle_runner,
+    ).run(
+        SoloRunOptions(
+            goal="Should block smuggled gitignored conftest before verify",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec.status == SoloTaskStatus.BOUNDARY_BLOCKED
+    assert rec.path_guard_status == SoloGateStatus.BLOCKED
+    assert rec.verify_status == SoloGateStatus.PENDING
+    assert "tests/conftest.py" in (rec.failure_reason or "")
+    assert not any(ev[0] == "run_verify" for ev in smuggle_sandbox.events)
+
+    # 1b. Clean gitignored cache artifacts created during Coding (allowed past Step 3) are
+    # scrubbed before Step 5/6 so Step 6 verify executes cleanly against the frozen commit.
+    def _coding_leaves_clean_cache_and_breaks_app(
+        req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
+    ) -> CodingResult:
+        (req.worktree_path / "app" / "service.py").write_text(
+            'def greet(name: str) -> str:\n    return "BROKEN"\n',
+            encoding="utf-8",
+        )
+        cache_dir = req.worktree_path / "__pycache__"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "stale.pyc").write_bytes(b"bytecode")
+        return CodingResult(summary="Broke service and left clean __pycache__ artifact")
+
+    cache_runner = _FakeRunner(coding_fn=_coding_leaves_clean_cache_and_breaks_app)
+    rec_cache = SoloTaskRunner(store, coding_runner=cache_runner, review_runner=cache_runner).run(
+        SoloRunOptions(
+            goal="Should scrub clean gitignored cache before verify",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            max_autofix_rounds=0,
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec_cache.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec_cache.verify_status == SoloGateStatus.FAILED
+    assert rec_cache.worktree_path is not None
+    assert not (Path(rec_cache.worktree_path) / "__pycache__" / "stale.pyc").exists()
+
+    # 2. If a gitignored file appears AFTER Step 4 clean (e.g. during Review), Step 6a
+    # fails closed via `--ignored=matching` BEFORE executing `run_verify`.
+    sandbox = _RecordingSandbox(
+        repo,
+        protected_paths=list(SOLO_DEFAULT_PROTECTED_PATHS),
+        worktrees_root=store.worktrees_dir,
+        state_dir=store.state_dir,
+        prepend_worktree_pythonpath=True,
+    )
+
+    def _review_drops_ignored_file(
+        req: ReviewRequest, _stop: threading.Event | None
+    ) -> ReviewResult:
+        cache_dir = req.worktree_path / "__pycache__"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "sneaky.pyc").write_bytes(b"ignored-payload")
+        return ReviewResult(summary="Clean", findings=[])
+
+    sneaky_runner = _FakeRunner(review_fn=_review_drops_ignored_file)
+    rec2 = SoloTaskRunner(
+        store, sandbox=sandbox, coding_runner=sneaky_runner, review_runner=sneaky_runner
+    ).run(
+        SoloRunOptions(
+            goal="Should block Step 6a on gitignored file created during review",
+            verify_cmd="pytest -q",
+            verify_cmd_source="cli",
+            heartbeat_interval_sec=None,
+        )
+    )
+    assert rec2.status == SoloTaskStatus.NEEDS_ATTENTION
+    assert rec2.verify_status == SoloGateStatus.BLOCKED
+    assert "cleanliness precheck" in (rec2.failure_reason or "").lower()
+    assert not any(ev[0] == "run_verify" for ev in sandbox.events)
