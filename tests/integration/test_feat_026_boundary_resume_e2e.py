@@ -179,6 +179,24 @@ def test_lossless_approve_boundary_idle_duplicate_reconciler_retry_and_re_gate(
         assert len(runner.coding_calls) == 1
         assert spec_path.read_bytes() == original_spec_bytes
 
+        # Even a clean substitute with the exact branch and SHA is not this linked worktree.
+        assert paused.worktree_path
+        wt = Path(paused.worktree_path)
+        saved = wt.with_name("saved-retained")
+        wt.rename(saved)
+        try:
+            wt.symlink_to(saved, target_is_directory=True)
+            with pytest.raises(ValueError, match="retained worktree root"):
+                engine.request_boundary_approval(spec.id, expected_sha=paused.head_sha)
+            wt.unlink()
+            _git(temp_repo, "clone", "--branch", paused.branch_name, str(temp_repo), str(wt))
+            assert _git(wt, "rev-parse", "HEAD") == paused.head_sha
+            with pytest.raises(ValueError, match="retained worktree root"):
+                engine.request_boundary_approval(spec.id, expected_sha=paused.head_sha)
+            wt.rename(wt.with_name("substitute"))
+        finally:
+            saved.rename(wt)
+
         # 2. Short SHA rejected fail-closed.
         with pytest.raises(ValueError, match="full 40-character"):
             engine.request_boundary_approval(spec.id, expected_sha=paused.head_sha[:12])
@@ -947,8 +965,11 @@ def test_second_round_gate2_boundary_approval_preserves_prior_grant_union(
         ]
 
 
-def test_full_stage_boundary_resume_uses_converge_runners_when_split(temp_repo: Path) -> None:
-    """Resuming a FULL run after Gate #2 uses converge_runner and converge_review_runner."""
+@pytest.mark.parametrize("dispatch_cmd", ["true", "false"])
+def test_full_stage_boundary_resume_uses_converge_runners_when_split(
+    temp_repo: Path, dispatch_cmd: str
+) -> None:
+    """Resume the interrupted Dispatch pass before allowing Converge to run."""
     cfg = load_config(temp_repo).model_copy(
         update={
             "protected_paths": [".github/", ".forgecruise/"],
@@ -958,6 +979,9 @@ def test_full_stage_boundary_resume_uses_converge_runners_when_split(temp_repo: 
                 test_integrity_mode=IntegrityMode.AUDIT,
             ),
             "default_verify_cmd": "python3 -c 'print(1)'",
+            "dispatch_verify_cmd": dispatch_cmd,
+            "converge_verify_cmd": "true",
+            "max_dispatch_autofix_rounds": 0,
         }
     )
     save_config(temp_repo, cfg)
@@ -1045,10 +1069,14 @@ def test_full_stage_boundary_resume_uses_converge_runners_when_split(temp_repo: 
         engine.request_boundary_approval(spec.id, run_id=paused.id, expected_sha=paused.head_sha)
         merged = engine.tick(spec_id=spec.id)[0]
         assert merged.id == paused.id
-        assert merged.phase == RunPhase.MERGED
-        # Resumed FULL stage="converge" used converge runners, never dispatch runners!
         assert len(dispatch_runner.coding_calls) == 1
-        assert len(dispatch_reviewer.review_calls) == 0
+        assert len(dispatch_reviewer.review_calls) == 1
+        if dispatch_cmd == "false":
+            assert merged.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            assert not converge_reviewer.review_calls
+            assert merged.pr_number is None
+            return
+        assert merged.phase == RunPhase.MERGED
         assert len(converge_reviewer.review_calls) >= 2
         assert len(converge_runner.coding_calls) == 1
 
@@ -1950,7 +1978,10 @@ def test_missing_or_incomplete_pause_evidence_and_handoff_disable_bypass_rejecte
             )
 
 
-def test_promotion_grant_becomes_stale_when_target_advances_during_gate4(tmp_path: Path) -> None:
+@pytest.mark.parametrize("remote_only", [False, True])
+def test_promotion_grant_becomes_stale_when_target_advances_during_gate4(
+    tmp_path: Path, remote_only: bool
+) -> None:
     repo = _init_repo(tmp_path / "promo-stale")
     _git(repo, "checkout", "-b", "feat/promo-stale")
     (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
@@ -2002,6 +2033,34 @@ def test_promotion_grant_becomes_stale_when_target_advances_during_gate4(tmp_pat
         assert gate4_run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
         assert gate4_run.boundary_approval is not None
         assert gate4_run.pr_number is not None
+
+        if remote_only:
+            origin = tmp_path / "origin.git"
+            _git(tmp_path, "clone", "--bare", str(repo), str(origin))
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "fetch", "origin")
+            peer = tmp_path / "peer"
+            _git(tmp_path, "clone", str(origin), str(peer))
+            _git(
+                peer,
+                "-c",
+                "user.name=Peer",
+                "-c",
+                "user.email=peer@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "advance remote main",
+            )
+            _git(peer, "push", "origin", "main")
+            assert _git(repo, "rev-parse", "origin/main") != _git(peer, "rev-parse", "main")
+            with pytest.raises(ValueError, match="stale"):
+                engine.approve_pr(promo.id)
+            live = host.get_pull_request(
+                branch_name=gate4_run.branch_name, pr_number=gate4_run.pr_number
+            )
+            assert live is not None and not live.approved
+            return
 
         # Advance main cleanly during Gate #4 -> target-bound promotion digest is now stale!
         (repo / "README.md").write_text("main advanced\n", encoding="utf-8")
@@ -2376,16 +2435,7 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
             (wt1 / "app" / "service.py").write_text(
                 'def greet(name: str) -> str:\n    return f"R1 {name}"\n', encoding="utf-8"
             )
-            r1_sha = sandbox.commit_all(wt1, "feat: prior run R1")
-            engine.runtime.push_target_branch_to_origin(wt1, branch1, force=False)
-            pr1 = host.ensure_pull_request(
-                spec=spec1,
-                branch_name=branch1,
-                target_branch="main",
-                head_sha=r1_sha,
-                body="prior run PR",
-            )
-            store.create_run(
+            prior = store.create_run(
                 RunRecord(
                     id=store.next_run_id(),
                     spec_id=spec1.id,
@@ -2394,12 +2444,24 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
                     branch_name=branch1,
                     target_branch="main",
                     base_sha=base1,
-                    head_sha=r1_sha,
-                    pr_number=pr1.number,
-                    pr_url=pr1.url,
                     executor_host="host-a",
                 )
             )
+            r1_sha = engine.runtime.commit_candidate(prior, wt1, "feat: prior run R1")
+            engine.runtime.push_target_branch_to_origin(wt1, branch1, force=False)
+            pr1 = host.ensure_pull_request(
+                spec=spec1,
+                branch_name=branch1,
+                target_branch="main",
+                head_sha=r1_sha,
+                body="prior run PR",
+            )
+            store.update_run(
+                prior.model_copy(
+                    update={"head_sha": r1_sha, "pr_number": pr1.number, "pr_url": pr1.url}
+                )
+            )
+            engine.runtime.record_branch_publication(prior, r1_sha)
         finally:
             sandbox.cleanup_worktree(wt1)
         engine.runtime.fetch_target_origin()
@@ -2451,9 +2513,7 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
             (wt_d / "app" / "service.py").write_text(
                 'def greet(name: str) -> str:\n    return f"D1 {name}"\n', encoding="utf-8"
             )
-            d1_sha = sandbox.commit_all(wt_d, "feat: prior dispatch D1")
-            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
-            store.create_run(
+            prior = store.create_run(
                 RunRecord(
                     id=store.next_run_id(),
                     spec_id=spec_disp.id,
@@ -2462,10 +2522,12 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
                     branch_name=branch_disp,
                     target_branch="main",
                     base_sha=base_d,
-                    head_sha=d1_sha,
                     executor_host="host-a",
                 )
             )
+            d1_sha = engine.runtime.commit_candidate(prior, wt_d, "feat: prior dispatch D1")
+            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
+            engine.runtime.record_branch_publication(prior, d1_sha)
         finally:
             sandbox.cleanup_worktree(wt_d)
         engine.runtime.fetch_target_origin()
@@ -2499,20 +2561,28 @@ def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior
             head_sha=ext_sha,
             body="PR with external commit",
         )
-        # Simulate prior Run 1 that paused at Gate #2 while external commit EXT was on the PR.
-        prior_r1 = store.create_run(
+        # A previous Converge run observed EXT without authoring or publishing it.
+        observed = store.create_run(
             RunRecord(
                 id=store.next_run_id(),
                 spec_id=spec2.id,
                 phase=RunPhase.ABORTED,
-                stage=RunStage.FULL,
+                stage=RunStage.CONVERGE,
                 branch_name=branch2,
                 target_branch="main",
                 base_sha=base1,
-                head_sha=r1_sha,  # ForgeCruise-authored SHA != ext_sha
+                head_sha=ext_sha,
                 pr_number=ext_pr.number,
                 pr_url=ext_pr.url,
                 executor_host="host-a",
+            )
+        )
+        engine.runtime.record_branch_publication(observed, ext_sha)
+        assert not store.list_events_by_types(["run.branch_published"], run_ids=[observed.id])
+
+        prior_r1 = store.create_run(
+            observed.model_copy(
+                update={"id": store.next_run_id(), "stage": RunStage.FULL, "head_sha": r1_sha}
             )
         )
         store.append_event(
@@ -2729,9 +2799,7 @@ def test_boundary_resume_pinned_force_push_blocks_mid_run_external_commits_and_d
             (wt_d / "app" / "service.py").write_text(
                 'def greet(name: str) -> str:\n    return f"D1 {name}"\n', encoding="utf-8"
             )
-            d1_sha = sandbox.commit_all(wt_d, "feat: prior dispatch D1")
-            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
-            store.create_run(
+            prior = store.create_run(
                 RunRecord(
                     id=store.next_run_id(),
                     spec_id=spec_disp.id,
@@ -2740,10 +2808,12 @@ def test_boundary_resume_pinned_force_push_blocks_mid_run_external_commits_and_d
                     branch_name=branch_disp,
                     target_branch="main",
                     base_sha=base_d,
-                    head_sha=d1_sha,
                     executor_host="host-a",
                 )
             )
+            d1_sha = engine.runtime.commit_candidate(prior, wt_d, "feat: prior dispatch D1")
+            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
+            engine.runtime.record_branch_publication(prior, d1_sha)
         finally:
             sandbox.cleanup_worktree(wt_d)
         engine.runtime.fetch_target_origin()
@@ -2779,9 +2849,7 @@ def test_boundary_resume_pinned_force_push_blocks_mid_run_external_commits_and_d
             (wt_f / "app" / "service.py").write_text(
                 'def greet(name: str) -> str:\n    return f"F1 {name}"\n', encoding="utf-8"
             )
-            f1_sha = sandbox.commit_all(wt_f, "feat: prior full F1")
-            engine.runtime.push_target_branch_to_origin(wt_f, branch_full, force=False)
-            store.create_run(
+            prior = store.create_run(
                 RunRecord(
                     id=store.next_run_id(),
                     spec_id=spec_full.id,
@@ -2790,10 +2858,12 @@ def test_boundary_resume_pinned_force_push_blocks_mid_run_external_commits_and_d
                     branch_name=branch_full,
                     target_branch="main",
                     base_sha=base_f,
-                    head_sha=f1_sha,
                     executor_host="host-a",
                 )
             )
+            f1_sha = engine.runtime.commit_candidate(prior, wt_f, "feat: prior full F1")
+            engine.runtime.push_target_branch_to_origin(wt_f, branch_full, force=False)
+            engine.runtime.record_branch_publication(prior, f1_sha)
         finally:
             sandbox.cleanup_worktree(wt_f)
         engine.runtime.fetch_target_origin()

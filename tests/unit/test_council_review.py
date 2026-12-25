@@ -4069,7 +4069,7 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         execute_conflict_reentry_review,
     )
     from forgecruise.engine._review_ops import CoverageWarningTracker
-    from forgecruise.models import FindingDelta
+    from forgecruise.models import FindingDelta, PathBoundaryCheck
 
     repo = _init_repo(tmp_path)
     posted_comments: list[str] = []
@@ -4217,8 +4217,10 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
                 stage="converge",
             )
         cov = CoverageWarningTracker(engine.runtime, spec.id, run.id, True)
+        boundary = PathBoundaryCheck(passed=True, advisory_outside_allowed=["app/m.py"])
         out = execute_conflict_reentry_review(
             engine.runtime,
+            boundary_check=boundary,
             reentry_state=state,
             spec=spec,
             eval_spec=spec,
@@ -4241,6 +4243,8 @@ def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_p
         assert out.reentry_state is None
         assert out.prev_head_sha == new_head
         assert out.prior_closed is False
+        assert all(c.boundary_check == boundary for c in rec.review_calls)
+        assert out.run.boundary_check is not None and out.run.boundary_check.audited_by_review
         # Exactly 1 Blocking Council pass (2 seats, all FULL, 0 delta / 0 FINAL_BLOCKER_AUDIT)
         assert len(rec.review_calls) == 2
         assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)

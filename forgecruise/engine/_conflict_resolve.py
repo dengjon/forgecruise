@@ -1483,6 +1483,7 @@ def execute_conflict_reentry_review(
             stop_event=stop_event,
             council_plan=council_plan,
             coverage_warnings=coverage_warnings,
+            boundary_check=boundary_check,
             prior_results=[],
             allow_final_audit=False,
             persist_findings=True,

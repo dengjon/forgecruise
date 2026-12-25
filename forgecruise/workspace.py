@@ -1575,7 +1575,7 @@ def evaluate_path_boundaries(
     norm_to_raw_keys: dict[str, set[str]] = {}
 
     for item in changed_files:
-        if not item.strip():
+        if not item:
             continue
         is_amb = _ambiguous_path(item)
         is_unsafe = _is_unsafe_repo_path(item)
@@ -3373,7 +3373,6 @@ class GitWorktreeSandbox:
             ".coverage",
         }
     )
-    _PYCACHE_ALLOWED_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo"})
     _MAX_UNTRACKED_LINECOUNT_BYTES: int = 2 * 1024 * 1024
     _CACHEDIR_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
     _DISALLOWED_CACHE_SUFFIXES: frozenset[str] = frozenset(
@@ -4064,8 +4063,8 @@ class GitWorktreeSandbox:
         cache_kind = ".coverage" if raw_cache_part.startswith(".coverage.") else raw_cache_part
         cache_rel = "/".join(parts[: matching_cache_idx + 1])
 
-        # Enforce protected_paths exclusion (allowing only clean Python bytecode __pycache__)
-        if cache_kind != "__pycache__" and any(
+        # A cache name never exempts an ignored protected input.
+        if any(
             match_repo_path_rule(rel, rule, case_insensitive=True)
             or match_repo_path_rule(f"{rel}/", rule, case_insensitive=True)
             or match_repo_path_rule(cache_rel, rule, case_insensitive=True)
@@ -4092,39 +4091,11 @@ class GitWorktreeSandbox:
                 return False, False
             return (not self._is_executable_or_script_file(target, st)), False
 
-        # Python bytecode cache (`__pycache__`)
+        # Python can execute non-executable bytecode. Verification uses a private cache.
         if cache_kind == "__pycache__":
-            if stat.S_ISREG(st.st_mode):
-                return (
-                    (st.st_mode & 0o111) == 0
-                    and target.suffix.casefold() in self._PYCACHE_ALLOWED_SUFFIXES
-                ), False
-            if not stat.S_ISDIR(st.st_mode):
-                return False, False
-            clean = True
-            stack: list[str] = [str(target)]
-            try:
-                while stack:
-                    cur_dir = stack.pop()
-                    with os.scandir(cur_dir) as it:
-                        for entry in it:
-                            est = entry.stat(follow_symlinks=False)
-                            if stat.S_ISLNK(est.st_mode):
-                                return False, True
-                            if stat.S_ISDIR(est.st_mode):
-                                stack.append(entry.path)
-                                continue
-                            if not stat.S_ISREG(est.st_mode):
-                                clean = False
-                                continue
-                            if (est.st_mode & 0o111) != 0 or Path(
-                                entry.path
-                            ).suffix.casefold() not in self._PYCACHE_ALLOWED_SUFFIXES:
-                                clean = False
-            except OSError:
-                return False, False
-            return clean, False
-
+            return False, target.is_dir() and self._probe_unverified_dir_for_escaping_symlink(
+                worktree_path, target
+            )
         # Executable dependency & build directories (`.venv`, `node_modules`, `dist`, `build`)
         # MUST have control-plane `run_verify` provenance with matching structural digest.
         if cache_kind in self._PROVENANCE_CACHE_NAMES:
@@ -4628,6 +4599,7 @@ class GitWorktreeSandbox:
                 for item in (
                     *(rec.raw_path for rec in working_records),
                     *(rec.raw_path for rec in cached_records),
+                    *(rec.raw_path for rec in head_records),
                     *raw_untracked,
                 )
                 if item and item != "."
@@ -4692,15 +4664,11 @@ class GitWorktreeSandbox:
                 else None
             )
             # Always evaluate per-`rel` protected_paths and unsafe-path checks outside
-            # any directory-level memoization (allowing only clean `__pycache__` bytecode).
-            per_rel_protected = (
-                bool(rel_key)
-                and cache_kind != "__pycache__"
-                and any(
-                    match_repo_path_rule(rel_key, rule, case_insensitive=True)
-                    or match_repo_path_rule(f"{rel_key}/", rule, case_insensitive=True)
-                    for rule in self.protected_paths
-                )
+            # any directory-level memoization.
+            per_rel_protected = bool(rel_key) and any(
+                match_repo_path_rule(rel_key, rule, case_insensitive=True)
+                or match_repo_path_rule(f"{rel_key}/", rule, case_insensitive=True)
+                for rule in self.protected_paths
             )
             if memo_key is not None and memo_key in dir_cache_memo:
                 clean_cache, found_sym = dir_cache_memo[memo_key]
@@ -4755,6 +4723,13 @@ class GitWorktreeSandbox:
             status_by_raw[rec.raw_path] = _status_code_to_change_kind(rec.status_code)
         for rec in cached_records:
             status_by_raw.setdefault(rec.raw_path, _status_code_to_change_kind(rec.status_code))
+        for rec in head_records:
+            if rec.raw_path not in status_by_raw:
+                nonwaivable.add(BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE)
+                extra_reasons.append(
+                    f"Committed change masked by local edits at {rec.display_path!r}"
+                )
+                status_by_raw[rec.raw_path] = _status_code_to_change_kind(rec.status_code)
         for raw_item in (*raw_untracked, *hidden_gitignores, *raw_newly_ignored):
             if raw_item and raw_item != ".":
                 status_by_raw.setdefault(raw_item, FileChangeKind.ADDED)
@@ -4908,6 +4883,20 @@ class GitWorktreeSandbox:
             diff_stats=diff_stats,
             nonwaivable_reasons=sorted(nonwaivable, key=lambda r: r.value),
         )
+        # Literal grants require regular files at both endpoints. A permitted link
+        # needs no grant, but an offending one cannot be approved.
+        violations = set(base_check.unauthorized_protected) | set(base_check.outside_allowed)
+        link_paths = {
+            rec.display_path
+            for rec in (*head_records, *cached_records, *working_records)
+            if "120000" in (rec.old_mode, rec.new_mode)
+        }
+        link_paths.update(
+            _display_path(path) for path in raw_untracked if (worktree_path / path).is_symlink()
+        )
+        for path in sorted(violations & link_paths):
+            nonwaivable.add(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+            extra_reasons.append(f"Cannot grant approval for symlink {path!r}")
         if not extra_protected and not extra_outside and not extra_reasons:
             return base_check
 
@@ -5901,6 +5890,7 @@ class GitWorktreeSandbox:
                     )
                     if cache_overrides:
                         env.update(cache_overrides)
+                    env["PYTHONPYCACHEPREFIX"] = str(Path(isolated_home) / "pycache")
                     if self.prepend_worktree_pythonpath:
                         existing_pp = env.get("PYTHONPATH", "").strip()
                         env["PYTHONPATH"] = (

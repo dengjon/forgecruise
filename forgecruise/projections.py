@@ -524,6 +524,7 @@ def project_spec_views(
             )
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             if is_remote_owned:
+                boundary_pause = boundary_pause.model_copy(update={"waivable": False, "run_id": ""})
                 remote_host = boundary_pause.executor_host or "owner-host"
                 remote_note = (
                     f"Remote pause on {remote_host} (approve-boundary is owner-host-only; "

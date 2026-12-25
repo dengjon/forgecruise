@@ -1268,6 +1268,17 @@ describe("Boundary governance & integrity telemetry across SpecDrawer, SpecsView
       },
     };
 
+    for (const phase of ["merged", "aborted"] as const) {
+      expect(
+        classifyBoundaryApproval({
+          ...basePostConflictRun,
+          phase,
+          head_sha: grantHeadSha,
+          base_sha: grantBaseSha,
+        }),
+      ).toEqual({ kind: "historical", label: "Historical Approval" });
+    }
+
     // 1. Live verifying post-conflict/drift run cleanly honoring untouched grant
     expect(classifyBoundaryApproval(basePostConflictRun)).toEqual({
       kind: "active_descendant",

@@ -335,6 +335,7 @@ export function classifyBoundaryApproval(
   const isTerminal = run.phase === "merged" || run.phase === "aborted";
 
   if (
+    !isTerminal &&
     sameRun &&
     sameBase &&
     run.head_sha &&

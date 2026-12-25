@@ -1517,8 +1517,11 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
     assert "tests/conftest.py" in (rec.failure_reason or "")
     assert not any(ev[0] == "run_verify" for ev in smuggle_sandbox.events)
 
-    # 1b. Clean gitignored cache artifacts created during Coding (allowed past Step 3) are
-    # scrubbed before Step 5/6 so Step 6 verify executes cleanly against the frozen commit.
+    # 1b. Use inert coverage data to exercise pre-verify scrubbing. Python bytecode
+    # now fails the earlier path guard even without filesystem execute permission.
+    (repo / ".gitignore").write_text("__pycache__/\n.coverage\n")
+    _git(repo, "commit", "-am", "ignore coverage data")
+
     def _coding_leaves_clean_cache_and_breaks_app(
         req: CodingRequest, _lessons: list[Lesson], _stop: threading.Event | None
     ) -> CodingResult:
@@ -1526,10 +1529,8 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
             'def greet(name: str) -> str:\n    return "BROKEN"\n',
             encoding="utf-8",
         )
-        cache_dir = req.worktree_path / "__pycache__"
-        cache_dir.mkdir(exist_ok=True)
-        (cache_dir / "stale.pyc").write_bytes(b"bytecode")
-        return CodingResult(summary="Broke service and left clean __pycache__ artifact")
+        (req.worktree_path / ".coverage").write_bytes(b"coverage data")
+        return CodingResult(summary="Broke service and left ignored coverage data")
 
     cache_runner = _FakeRunner(coding_fn=_coding_leaves_clean_cache_and_breaks_app)
     rec_cache = SoloTaskRunner(store, coding_runner=cache_runner, review_runner=cache_runner).run(
@@ -1544,7 +1545,7 @@ def test_gitignored_files_cannot_bypass_guards_and_influence_run_verify(tmp_path
     assert rec_cache.status == SoloTaskStatus.NEEDS_ATTENTION
     assert rec_cache.verify_status == SoloGateStatus.FAILED
     assert rec_cache.worktree_path is not None
-    assert not (Path(rec_cache.worktree_path) / "__pycache__" / "stale.pyc").exists()
+    assert not (Path(rec_cache.worktree_path) / ".coverage").exists()
 
     # 2. If a gitignored file appears AFTER Step 4 clean (e.g. during Review), Step 6a
     # fails closed via `--ignored=matching` BEFORE executing `run_verify`.

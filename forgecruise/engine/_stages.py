@@ -192,6 +192,8 @@ def _finalize_dispatch_handoff(
             error_excerpt=str(exc),
         )
 
+    if pr_info is None or pr_info.head_sha == head_sha:
+        runtime.record_branch_publication(run, head_sha)
     if pr_info is not None:
         runtime.record_step(
             run.id,
@@ -328,6 +330,21 @@ def run_dispatch_stage(
     )
 
 
+def _full_profiles_match(runtime: EngineRuntime, spec: SpecContract) -> bool:
+    d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
+    c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
+    d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
+    c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
+    return (
+        runtime.resolve_verify_cmd(spec, stage="dispatch")
+        == runtime.resolve_verify_cmd(spec, stage="converge")
+        and d_rev_prof == c_rev_prof
+        and d_code_prof == c_code_prof
+        and runtime.converge_runner is runtime.runner
+        and runtime.converge_review_runner is runtime.review_runner
+    )
+
+
 def run_full_stage(
     runtime: EngineRuntime,
     coding_executor: CodingExecutor,
@@ -355,17 +372,7 @@ def run_full_stage(
 
     d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
-    d_rev_prof = runtime.resolve_review_profile(stage="dispatch", spec=spec)
-    c_rev_prof = runtime.resolve_review_profile(stage="converge", spec=spec)
-    d_code_prof = runtime.resolve_coding_model_effort(spec, stage="dispatch")
-    c_code_prof = runtime.resolve_coding_model_effort(spec, stage="converge")
-    profiles_match = (
-        d_cmd == c_cmd
-        and d_rev_prof == c_rev_prof
-        and d_code_prof == c_code_prof
-        and runtime.converge_runner is runtime.runner
-        and runtime.converge_review_runner is runtime.review_runner
-    )
+    profiles_match = _full_profiles_match(runtime, spec)
 
     skip_review = bool(spec.is_promotion and not spec.integration_review)
     if profiles_match:
@@ -565,11 +572,19 @@ def run_boundary_resumed_spec(
 
     superseded_origin_sha = remote_check.superseded_origin_sha
 
-    if run.stage == RunStage.DISPATCH:
+    # Older pauses lack substage evidence. Repeat Dispatch when profiles differ
+    # rather than allowing an unverified FULL run to skip straight to Converge.
+    interrupted_stage = pause_payload.get("interrupted_stage")
+    resume_full_dispatch = run.stage == RunStage.FULL and (
+        interrupted_stage == "dispatch"
+        or (interrupted_stage is None and not _full_profiles_match(runtime, spec))
+    )
+    initial_round = run.autofix_round
+    if run.stage == RunStage.DISPATCH or resume_full_dispatch:
         d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
         conv_cfg = ConvergenceConfig(
             stage="dispatch",
-            handoff_stage=HandoffStage.DISPATCH,
+            handoff_stage=h_stage,
             max_autofix_rounds=runtime.config.max_dispatch_autofix_rounds,
             verify_cmd=d_cmd,
             coding_runner=runtime.runner,
@@ -599,20 +614,24 @@ def run_boundary_resumed_spec(
         )
         if not out.passed:
             return out.run
-        return _finalize_dispatch_handoff(
-            runtime,
-            coding_executor,
-            spec=spec,
-            wt=wt,
-            out=out,
-            d_cmd=d_cmd,
-        )
+        if not resume_full_dispatch:
+            return _finalize_dispatch_handoff(
+                runtime,
+                coding_executor,
+                spec=spec,
+                wt=wt,
+                out=out,
+                d_cmd=d_cmd,
+            )
+        # Start the second pass with a fresh review ledger, as in run_full_stage.
+        run, base_sha, initial_round = out.run, out.base_sha, out.round_num
+        prev_head_sha, frozen_ledger = None, []
 
     # RunStage.FULL or RunStage.CONVERGE
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     coding_runner = runtime.converge_runner
     review_runner = runtime.converge_review_runner
-    commit_scope = "converge" if run.stage == RunStage.CONVERGE else "full"
+    commit_scope = "converge" if run.stage == RunStage.CONVERGE or resume_full_dispatch else "full"
     conv_cfg = ConvergenceConfig(
         stage="converge",
         handoff_stage=HandoffStage.CONVERGE,
@@ -638,7 +657,7 @@ def run_boundary_resumed_spec(
         active_lessons=lessons,
         immutability_guard=guard,
         initial_pr=existing_pr,
-        initial_round=run.autofix_round,
+        initial_round=initial_round,
         initial_prev_head_sha=prev_head_sha,
         initial_frozen_ledger=frozen_ledger,
         stop_event=stop_event,

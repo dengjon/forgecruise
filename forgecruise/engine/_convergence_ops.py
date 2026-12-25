@@ -472,7 +472,7 @@ def evaluate_round_path_boundary(
                     f"feedback (round {round_num})"
                 )
             )
-            head_sha = runtime.sandbox.commit_all(worktree_path, pause_msg)
+            head_sha = runtime.commit_candidate(run, worktree_path, pause_msg)
         else:
             head_sha = runtime.sandbox.get_head_sha(worktree_path)
         if boundary_spec_sha_resolver is not None:
@@ -501,6 +501,7 @@ def evaluate_round_path_boundary(
         handoff_stage=cfg.handoff_stage,
         boundary_check=boundary,
         spec_sha=pause_spec_sha,
+        interrupted_stage=cfg.stage,
         prev_head_sha=prev_head_sha,
     )
     return False, paused, boundary, head_sha
@@ -600,6 +601,7 @@ def sync_pr_for_round(
                 handoff_stage=cfg.handoff_stage,
                 boundary_check=recheck,
                 spec_sha=effective_spec_sha,
+                interrupted_stage=cfg.stage,
             ),
         )
     pre_ctx = build_pre_review_pr_context(
@@ -685,6 +687,8 @@ def sync_pr_for_round(
         if polled is not None:
             pr = polled
 
+    if pr.head_sha == head_sha:
+        runtime.record_branch_publication(run, head_sha)
     head_synced = not pr.head_sha or pr.head_sha == head_sha
     # Never treat stale host `mergeable=False` as a conflict when `pr.head_sha != head_sha`.
     step_passed = pr.mergeable or not head_synced
@@ -838,6 +842,7 @@ def execute_verify_and_ci(
                     handoff_stage=cfg.handoff_stage,
                     boundary_check=recheck,
                     spec_sha=effective_spec_sha,
+                    interrupted_stage=cfg.stage,
                 ),
                 current_pr,
                 "",
@@ -1242,6 +1247,7 @@ def commit_round_changes(
     runtime: EngineRuntime,
     *,
     spec: SpecContract,
+    run: RunRecord,
     worktree_path: Path,
     round_num: int,
     initial_round: int,
@@ -1255,7 +1261,7 @@ def commit_round_changes(
             f"fix: address {cfg.commit_scope} review and verification feedback (round {round_num})"
         )
         msg = f"{spec.kind.value}: {spec.title} ({spec.id})" if round_num == 0 else fix_msg
-        return runtime.sandbox.commit_all(worktree_path, msg)
+        return runtime.commit_candidate(run, worktree_path, msg)
     return runtime.sandbox.get_head_sha(worktree_path)
 
 
@@ -1277,6 +1283,7 @@ def commit_and_check_stagnation(
     head_sha = commit_round_changes(
         runtime,
         spec=spec,
+        run=run,
         worktree_path=worktree_path,
         round_num=round_num,
         initial_round=initial_round,

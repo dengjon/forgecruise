@@ -85,7 +85,7 @@ from forgecruise.projections import _sanitize_cli_project_flag
 from forgecruise.review import ReviewOrchestrator
 from forgecruise.specs import FilesystemSpecStore
 from forgecruise.store import RuntimeStore
-from forgecruise.workspace import GitRepoLocks
+from forgecruise.workspace import GitRepoLocks, WorkspaceError
 
 _FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -196,6 +196,32 @@ class EngineRuntime:
 
     def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         self.git_ops.sync_local_target_branch_from_origin(target_branch)
+
+    def commit_candidate(self, run: RunRecord, worktree: Path, message: str) -> str:
+        before = self.sandbox.get_head_sha(worktree)
+        head = self.sandbox.commit_all(worktree, message)
+        if head != before:
+            self.store.append_event(
+                "run.candidate_committed",
+                f"Committed candidate {head} on {run.branch_name}.",
+                spec_id=run.spec_id,
+                run_id=run.id,
+                payload={"branch": run.branch_name, "head_sha": head},
+            )
+        return head
+
+    def record_branch_publication(self, run: RunRecord, head: str) -> None:
+        """Only an engine-created and published commit may be superseded on retry."""
+        events = self.store.list_events_by_types(["run.candidate_committed"], run_ids=[run.id])
+        payload = {"branch": run.branch_name, "head_sha": head}
+        if any(event.payload == payload for event in events):
+            self.store.append_event(
+                "run.branch_published",
+                f"Published candidate {head} on {run.branch_name}.",
+                spec_id=run.spec_id,
+                run_id=run.id,
+                payload=payload,
+            )
 
     def push_target_branch_to_origin(
         self,
@@ -546,6 +572,11 @@ class EngineRuntime:
                 if target_sha is not None and target_sha.strip()
                 else self.resolve_target_branch_sha(current.target_branch).strip().lower()
             )
+            if not (target_sha and target_sha.strip()):
+                try:
+                    self.git_ops.verify_remote_target(current.target_branch, live_target_sha)
+                except WorkspaceError:
+                    return "Promotion approval is stale or the remote target could not be verified."
             _unpromoted, _envelope_spec, live_promo_digest = (
                 compute_promotion_envelope_and_digest_for_runtime(
                     self,
@@ -889,6 +920,7 @@ class EngineRuntime:
         boundary_check: PathBoundaryCheck | None = None,
         spec_sha: str | None = None,
         prev_head_sha: str | None = None,
+        interrupted_stage: str | None = None,
     ) -> RunRecord:
         eff_check = (
             boundary_check
@@ -929,6 +961,8 @@ class EngineRuntime:
             "base_sha": run.base_sha,
             "head_sha": run.head_sha,
             "waivable": eff_check.waivable,
+            "worktree_path": run.worktree_path,
+            "interrupted_stage": interrupted_stage,
             "nonwaivable_reasons": [r.value for r in eff_check.nonwaivable_reasons],
             "handoff_mode": self.config.handoff_mode.value,
             "handoff_enabled": self.handoff_enabled(),

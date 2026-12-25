@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from forgecruise.config import WorkerRole
+from forgecruise.config import SandboxKind, WorkerRole
 from forgecruise.engine._convergence_ops import build_pr_report_context
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
@@ -405,24 +405,17 @@ def inspect_boundary_resume_remote_pr_head(
                 for r in runtime.store.list_runs(spec_id=spec.id)
                 if r.id != run.id and r.branch_name == run.branch_name
             ]
-            collected: set[str] = set()
-            prior_ids: list[str] = []
-            for pr_run in prior_runs:
-                prior_ids.append(pr_run.id)
-                if pr_run.head_sha and pr_run.head_sha.strip():
-                    collected.add(pr_run.head_sha.strip().lower())
-                if pr_run.boundary_approval and pr_run.boundary_approval.head_sha.strip():
-                    collected.add(pr_run.boundary_approval.head_sha.strip().lower())
-            if prior_ids:
-                for ev in runtime.store.list_events_by_types(
-                    ["run.needs_human", "run.boundary_approved"], run_ids=prior_ids
+            # A prior run can observe a contributor's head without ever publishing it.
+            prior_superseded_shas = set()
+            if prior_runs:
+                for event in runtime.store.list_events_by_types(
+                    ["run.branch_published"], run_ids=[r.id for r in prior_runs]
                 ):
-                    payload = ev.payload if isinstance(ev.payload, dict) else {}
-                    for key in ("head_sha", "prev_head_sha"):
-                        val = payload.get(key)
-                        if isinstance(val, str) and val.strip():
-                            collected.add(val.strip().lower())
-            prior_superseded_shas = collected
+                    published = event.payload.get("head_sha")
+                    if event.payload.get("branch") == run.branch_name and isinstance(
+                        published, str
+                    ):
+                        prior_superseded_shas.add(published.lower())
         return sha in prior_superseded_shas
 
     origin_sha = resolve_remote_branch_sha(runtime, run.branch_name)
@@ -670,6 +663,42 @@ def _validate_boundary_resume_context(
     if wt_path.resolve() == runtime.repo_root.resolve():
         raise ValueError(
             f"Refusing boundary approval against primary repository checkout ({wt_path})."
+        )
+
+    # The branch and SHA alone also match a clone substituted at the retained path.
+    marker = wt_path / ".git"
+    expected_root = (
+        ev_payload.get("worktree_path")
+        if runtime.config.sandbox == SandboxKind.ORCA
+        else str(runtime.sandbox.worktree_path_for(spec.id))
+    )
+    if (
+        wt_path.absolute() != wt_path.resolve()
+        or marker.is_symlink()
+        or not marker.is_file()
+        or str(wt_path) != expected_root
+    ):
+        raise ValueError(f"Invalid retained worktree root for {spec.id}: {wt_path}")
+    common = runtime.run_target_git(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=True
+    )
+    linked = runtime.run_target_git(["rev-parse", "--absolute-git-dir"], cwd=wt_path, check=False)
+    linked_common = runtime.run_target_git(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt_path, check=False
+    )
+    git_dir = Path(linked.stdout.strip()).resolve()
+    backlink = git_dir / "gitdir"
+    if (
+        linked.returncode != 0
+        or linked_common.returncode != 0
+        or linked_common.stdout != common.stdout
+        or git_dir.parent != Path(common.stdout.strip()).resolve() / "worktrees"
+        or backlink.is_symlink()
+        or not backlink.is_file()
+        or Path(backlink.read_text().rstrip("\n")) != marker.resolve()
+    ):
+        raise ValueError(
+            f"Retained worktree is not registered with the target repository: {wt_path}"
         )
 
     branch_proc = runtime.run_target_git(

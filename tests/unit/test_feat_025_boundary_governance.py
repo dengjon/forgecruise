@@ -658,6 +658,79 @@ def test_fail_closed_nonwaivable_reasons_symlink_t_gitlink_and_unchanged_gitigno
 # ---------------------------------------------------------------------------
 
 
+def test_git_inventory_retains_whitespace_masked_head_and_ungrantable_links(
+    temp_repo: Path,
+) -> None:
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=["protected/"])
+    spec = SpecContract(
+        id="FIX-250",
+        slug="inventory",
+        title="Check Git inventory",
+        kind=SpecKind.FIX,
+        allowed_paths=["app/"],
+    )
+    protected = temp_repo / "protected"
+    protected.mkdir()
+    (protected / "data").write_text("original")
+    (protected / "old").symlink_to("../app/service.py")
+    _git(temp_repo, "add", "protected")
+    _git(temp_repo, "commit", "-m", "seed protected file and link")
+    wt, base = sandbox.prepare_worktree(spec.id, "fc/inventory", "main")
+    try:
+        (wt / "   ").write_text("outside")
+        for committed in (False, True):
+            if committed:
+                sandbox.commit_all(wt, "add whitespace path")
+            check = sandbox.check_path_boundaries(wt, base, spec)
+            assert "   " in check.changed_files and not check.waivable
+            assert BoundaryNonWaivableReason.UNSAFE_PATH in check.nonwaivable_reasons
+
+        base = sandbox.get_head_sha(wt)
+        (wt / "protected/data").write_text("changed")
+        sandbox.commit_all(wt, "change protected data")
+        _git(wt, "restore", "--source", base, "--staged", "--worktree", "protected/data")
+        check = sandbox.check_path_boundaries(wt, base, spec)
+        assert "protected/data" in check.unauthorized_protected
+        assert BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE in check.nonwaivable_reasons
+        assert not check.passed and not check.waivable
+        _git(wt, "restore", "--source", "HEAD", "--staged", "--worktree", "protected/data")
+
+        for name in ("new", "old"):
+            base = sandbox.get_head_sha(wt)
+            link = wt / "protected" / name
+            if name == "new":
+                link.symlink_to("../app/service.py")
+            else:
+                link.unlink()
+            sandbox.commit_all(wt, "change protected link")
+            check = sandbox.check_path_boundaries(wt, base, spec)
+            assert f"protected/{name}" in check.unauthorized_protected
+            assert BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY in check.nonwaivable_reasons
+            assert not check.waivable
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
+@pytest.mark.parametrize("protected", [[], ["app/"]])
+def test_ignored_bytecode_is_rejected_and_verify_uses_an_isolated_cache(
+    temp_repo: Path, protected: list[str]
+) -> None:
+    sandbox = GitWorktreeSandbox(temp_repo, protected_paths=protected)
+    spec = SpecContract(id="FIX-251", slug="cache", title="Reject bytecode", kind=SpecKind.FIX)
+    wt, base = sandbox.prepare_worktree(spec.id, "fc/cache", "main")
+    try:
+        cache = wt / "app/__pycache__"
+        assert sandbox.run_verify(wt, "python3 -c 'import app.service'").succeeded
+        assert not cache.exists()
+        cache.mkdir()
+        (cache / "service.cpython-312.pyc").write_bytes(b"untrusted")
+        check = sandbox.check_path_boundaries(wt, base, spec)
+        assert not check.passed and not check.waivable
+        assert BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT in check.nonwaivable_reasons
+    finally:
+        sandbox.cleanup_worktree(wt)
+
+
 def test_detect_dot_typo_roots_and_diff_budget_stats(temp_repo: Path) -> None:
     # Commit tracked `.github/`, `.forgecruise/`, and pre-existing `forgecruise/`
     (temp_repo / ".github" / "workflows").mkdir(parents=True)
@@ -1041,6 +1114,7 @@ def test_handoff_boundary_pause_projection_fails_closed_on_stale_or_foreign_run(
             run_counts_by_spec={"FEAT-254": 1},
             spec_updated_by_id={},
             handoff_envelopes={"FEAT-254": env},
+            local_host_id="host-remote",
         )
         assert len(views) == 1
         return views[0]
