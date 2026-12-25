@@ -408,21 +408,40 @@ def _is_local_execution_host(item: Mapping[str, Any], *, targeting_local: bool) 
         return True
     if item.get("isRemote") is True or item.get("remote") is True:
         return False
-    raw_host = item.get("hostId")
-    if raw_host is None:
-        raw_host = item.get("host_id")
-    if raw_host is None:
-        host_field = item.get("host")
-        if isinstance(host_field, Mapping):
-            raw_host = host_field.get("id") or host_field.get("kind")
-        elif isinstance(host_field, str):
-            raw_host = host_field
-    if raw_host is None:
+
+    candidates: list[Any] = []
+    for key in ("hostId", "host_id"):
+        if item.get(key) is not None:
+            candidates.append(item.get(key))
+    host_field = item.get("host")
+    if isinstance(host_field, Mapping):
+        nested_host = host_field.get("id") or host_field.get("kind")
+        if nested_host is not None:
+            candidates.append(nested_host)
+    elif host_field is not None:
+        candidates.append(host_field)
+    identity = item.get("identity")
+    if isinstance(identity, Mapping):
+        exec_host = identity.get("executionHostId") or identity.get("hostId")
+        if exec_host is not None:
+            candidates.append(exec_host)
+
+    if not candidates:
         return True
-    if isinstance(raw_host, str):
+    for raw_host in candidates:
+        if not isinstance(raw_host, str):
+            return False
         cleaned = raw_host.strip().lower()
-        return not cleaned or cleaned in {"local", "localhost"}
-    return False
+        if cleaned and cleaned not in {"local", "localhost"}:
+            return False
+    return True
+
+
+def _is_main_worktree_item(item: Mapping[str, Any]) -> bool:
+    if item.get("isMainWorktree") is True:
+        return True
+    git_meta = item.get("git")
+    return isinstance(git_meta, Mapping) and git_meta.get("isMainWorktree") is True
 
 
 def _check_worktree_list_coverage(
@@ -482,7 +501,13 @@ def _check_worktree_list_coverage(
                     return (
                         f"Orca `worktree list` hostScope mode={mode!r} omits local execution host"
                     )
-                for omitted_key in ("omitted", "omittedHosts", "excludedHosts", "missingHosts"):
+                for omitted_key in (
+                    "omitted",
+                    "omittedHosts",
+                    "omittedHostIds",
+                    "excludedHosts",
+                    "missingHosts",
+                ):
                     omitted = host_scope.get(omitted_key)
                     if isinstance(omitted, list) and any(
                         isinstance(h, str) and h.strip().lower() in {"local", "localhost"}
@@ -492,7 +517,18 @@ def _check_worktree_list_coverage(
                             f"Orca `worktree list` hostScope omits local host "
                             f"({omitted_key}={omitted!r})"
                         )
-                for inc_key in ("included", "includedHosts", "hosts"):
+                omitted_selectors = host_scope.get("omittedHostSelectors")
+                if isinstance(omitted_selectors, list) and any(
+                    isinstance(entry, Mapping)
+                    and isinstance(entry.get("hostId"), str)
+                    and entry["hostId"].strip().lower() in {"local", "localhost"}
+                    for entry in omitted_selectors
+                ):
+                    return (
+                        "Orca `worktree list` hostScope omits local host "
+                        f"(omittedHostSelectors={omitted_selectors!r})"
+                    )
+                for inc_key in ("included", "includedHosts", "hosts", "hostIds"):
                     included = host_scope.get(inc_key)
                     if isinstance(included, list) and included:
                         inc_norm = {
@@ -739,6 +775,10 @@ def _extract_agent_read_text(
         or payload.get("limited")
         or result.get("truncated")
         or payload.get("truncated")
+        or result.get("hasMore")
+        or result.get("has_more")
+        or payload.get("hasMore")
+        or payload.get("has_more")
     )
 
     for list_key in ("entries", "messages", "turns", "history"):
@@ -797,8 +837,8 @@ def _extract_agent_read_text(
                     start_idx = 0
                 else:
                     return ""
-            elif matched_prompt_idx >= 0:
-                start_idx = matched_prompt_idx + 1
+            elif prior_entry_count == 0:
+                start_idx = target_user_idx + 1 if target_user_idx >= 0 else 0
             else:
                 return ""
         else:
@@ -1478,7 +1518,11 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
 
         tokens = _expected_spec_tokens(spec_id, branch_name)
         if tokens:
-            item_name = str(item.get("name") or "").strip() if isinstance(item, Mapping) else ""
+            item_name = (
+                str(item.get("name") or item.get("displayName") or "").strip()
+                if isinstance(item, Mapping)
+                else ""
+            )
             if item_name:
                 return _label_matches_spec_tokens(item_name, tokens)
             if _label_matches_spec_tokens(resolved_path.name, tokens):
@@ -1502,6 +1546,8 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
             )
         if not _is_local_execution_host(wt_item, targeting_local=self._targeting_local_runtime()):
             raise WorkspaceError(f"Orca `worktree create` returned non-local worktree {wt_ref!r}.")
+        if _is_main_worktree_item(wt_item):
+            raise WorkspaceError("Orca returned the primary checkout")
         if not wt_path.is_dir():
             raise WorkspaceError(
                 f"Orca `worktree create` returned missing worktree directory: {wt_path}"
@@ -1580,7 +1626,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                     f"Orca worktree {clean_id!r} ({resolved_candidate}) is not on the local "
                     "execution host; refusing to reuse."
                 )
-            if resolved_candidate == main_root:
+            if resolved_candidate == main_root or _is_main_worktree_item(item):
                 raise WorkspaceError(
                     f"Orca worktree {clean_id!r} points to the primary checkout {main_root}; "
                     "refusing to reuse or modify."
@@ -2058,7 +2104,7 @@ class OrcaWorktreeSandbox(GitWorktreeSandbox):
                 with self._orca_state_lock:
                     self._worktree_refs.pop(resolved, None)
 
-            if worktree_path.exists():
+            if worktree_path.exists() or worktree_path.is_symlink():
                 super().cleanup_worktree(worktree_path)
             else:
                 self._run_git(["worktree", "prune"], check=False)

@@ -1669,6 +1669,172 @@ def test_orca_worktree_list_truncated_and_host_scope_fail_closed(temp_repo: Path
     with pytest.raises(WorkspaceError, match="hostScope"):
         sandbox.prepare_worktree("FIX-010", "fc/FIX-010-scope2", "main")
 
+    # Live Orca 1.4.320 hostScope schema (`hostIds`, `omittedHostIds`, `omittedHostSelectors`)
+    list_response = {
+        "ok": True,
+        "result": {
+            "worktrees": [],
+            "hostScope": {
+                "hostIds": ["runtime:remote-1"],
+                "omittedHostIds": ["local"],
+                "omittedHostSelectors": [
+                    {"hostId": "local", "selector": "--environment local"},
+                ],
+            },
+            "truncated": False,
+        },
+    }
+    with pytest.raises(WorkspaceError, match="omittedHostIds"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-scope3", "main")
+
+    list_response = {
+        "ok": True,
+        "result": {
+            "worktrees": [],
+            "hostScope": {
+                "hostIds": ["runtime:remote-1"],
+            },
+            "truncated": False,
+        },
+    }
+    with pytest.raises(WorkspaceError, match="hostIds"):
+        sandbox.prepare_worktree("FIX-010", "fc/FIX-010-scope4", "main")
+
+
+def test_orca_14_live_worktree_display_name_identity_host_and_limited_unconfirmed_guard(
+    temp_repo: Path, tmp_path: Path
+) -> None:
+    """Verify live Orca 1.4.320 `displayName`, `identity.executionHostId`, and limited read."""
+    from forgecruise.ade.orca import _extract_agent_read_text
+
+    orca_wt_root = tmp_path / "orca-live-wt"
+    orca_wt_root.mkdir()
+    owned_wt = orca_wt_root / "swift-otter"
+    _git(temp_repo, "worktree", "add", "-b", "fc/FIX-015-live", str(owned_wt), "main")
+
+    list_items: list[dict[str, Any]] = []
+
+    def fake_orca(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = argv[1:3]
+        if sub == ["repo", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {"repos": [{"id": "repo-1", "path": str(temp_repo.resolve())}]},
+                    }
+                ),
+                stderr="",
+            )
+        if sub == ["worktree", "list"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "worktrees": list_items,
+                            "hostScope": {
+                                "hostIds": ["local"],
+                                "omittedHostIds": ["runtime:paired-1"],
+                            },
+                            "truncated": False,
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected Orca command: {argv}")
+
+    client = OrcaCLIClient(
+        cli_bin="orca-ide",
+        runner_fn=fake_orca,
+        platform="linux",
+        which_fn=lambda name: f"/opt/orca/bin/{name}",
+        max_retries=0,
+    )
+
+    # 1. `displayName` matches spec token while `hostIds` includes `local` -> verified reuse
+    list_items = [
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "hostId": "local",
+            "identity": {"executionHostId": "local"},
+            "path": str(owned_wt),
+            "branch": "refs/heads/fc/FIX-015-live",
+            "displayName": "FIX-015",
+            "isMainWorktree": False,
+        }
+    ]
+    sandbox = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    wt_path, _ = sandbox.prepare_worktree("FIX-015", "fc/FIX-015-live", "main")
+    assert wt_path.resolve() == owned_wt.resolve()
+
+    # 2. Non-local `identity.executionHostId` fails closed even if `hostId` is omitted
+    list_items = [
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "identity": {"executionHostId": "runtime:remote-1"},
+            "path": str(owned_wt),
+            "branch": "refs/heads/fc/FIX-015-live",
+            "displayName": "FIX-015",
+        }
+    ]
+    sandbox2 = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    with pytest.raises(WorkspaceError, match="local execution host"):
+        sandbox2.prepare_worktree("FIX-015", "fc/FIX-015-live", "main")
+
+    # 3. `isMainWorktree: true` fails closed even if path differs from repo_root
+    list_items = [
+        {
+            "id": f"repo-1::{owned_wt}",
+            "repoId": "repo-1",
+            "hostId": "local",
+            "path": str(owned_wt),
+            "branch": "refs/heads/fc/FIX-015-live",
+            "displayName": "FIX-015",
+            "isMainWorktree": True,
+        }
+    ]
+    sandbox3 = OrcaWorktreeSandbox(temp_repo, protected_paths=["tests/"], client=client)
+    with pytest.raises(WorkspaceError, match="primary checkout"):
+        sandbox3.prepare_worktree("FIX-015", "fc/FIX-015-live", "main")
+
+    # 4. Limited transcript on an unconfirmed turn with prior entries must NOT leak repeated prompt
+    repeated_payload = {
+        "ok": True,
+        "result": {
+            "limited": True,
+            "entries": [
+                {"role": "user", "text": "Fix the bug"},
+                {"role": "assistant", "text": "Stale reply from earlier turn"},
+            ],
+        },
+    }
+    assert (
+        _extract_agent_read_text(
+            repeated_payload,
+            prior_entry_count=20,
+            turn_confirmed=False,
+            prompt_text="Fix the bug",
+        )
+        == ""
+    )
+    assert (
+        _extract_agent_read_text(
+            repeated_payload,
+            prior_entry_count=20,
+            turn_confirmed=True,
+            prompt_text="Fix the bug",
+        )
+        == "Stale reply from earlier turn"
+    )
+
 
 def test_orca_worktree_create_branch_flag_and_older_cli_fallback(
     temp_repo: Path, tmp_path: Path
