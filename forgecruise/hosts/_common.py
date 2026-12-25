@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import email.utils
 import json
 import os
 import re
 import subprocess
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -605,23 +602,6 @@ def run_host_git(
     return proc
 
 
-_HOST_GIT_LIMITS: contextvars.ContextVar[tuple[float | None, threading.Event | None]] = (
-    contextvars.ContextVar("_HOST_GIT_LIMITS", default=(None, None))
-)
-
-
-@contextlib.contextmanager
-def bounded_host_git(
-    *, timeout_sec: float | None = None, stop_event: threading.Event | None = None
-) -> Iterator[None]:
-    """Scope a tighter timeout and cooperative stop_event onto `run_host_git` calls."""
-    token = _HOST_GIT_LIMITS.set((timeout_sec, stop_event))
-    try:
-        yield
-    finally:
-        _HOST_GIT_LIMITS.reset(token)
-
-
 def _invoke_git_subprocess(
     exec_fn: SubprocessFn,
     cmd: list[str],
@@ -631,30 +611,6 @@ def _invoke_git_subprocess(
     timeout_sec: int,
     secrets: Iterable[str],
 ) -> subprocess.CompletedProcess[str]:
-    override_timeout, stop_event = _HOST_GIT_LIMITS.get()
-    eff_timeout: float = (
-        min(float(timeout_sec), override_timeout)
-        if override_timeout is not None
-        else float(timeout_sec)
-    )
-    if stop_event is not None and stop_event.is_set():
-        raise GitHostError("Git command cancelled")
-    if exec_fn is subprocess.run and (override_timeout is not None or stop_event is not None):
-        from forgecruise.workspace import run_subprocess_bounded
-
-        bounded = run_subprocess_bounded(
-            cmd,
-            cwd=cwd,
-            env=env,
-            timeout_sec=max(0.05, eff_timeout),
-            stop_event=stop_event,
-        )
-        if bounded.cancelled:
-            raise GitHostError("Git command cancelled")
-        if bounded.timed_out:
-            detail = scrub_secrets(f"Git command timed out after {eff_timeout:.2f}s", secrets)
-            raise GitHostError(detail)
-        return subprocess.CompletedProcess(cmd, bounded.returncode, bounded.stdout, bounded.stderr)
     try:
         return exec_fn(
             cmd,
@@ -662,11 +618,11 @@ def _invoke_git_subprocess(
             env=env,
             capture_output=True,
             text=True,
-            timeout=eff_timeout,
+            timeout=timeout_sec,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        detail = scrub_secrets(f"Git command timed out after {eff_timeout}s", secrets)
+        detail = scrub_secrets(f"Git command timed out after {timeout_sec}s", secrets)
         raise GitHostError(detail) from exc
 
 

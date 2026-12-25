@@ -11,7 +11,7 @@ from pathlib import Path
 
 from forgecruise.handoff import _git_subprocess_env
 from forgecruise.hosts import BitbucketAdapter, GitHostError, GitHubCLIAdapter, GitLabAdapter
-from forgecruise.hosts._common import bounded_host_git, check_branch_arg
+from forgecruise.hosts._common import check_branch_arg
 from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter
 from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
 from forgecruise.hosts.local import LocalGitAdapter
@@ -141,12 +141,52 @@ class TargetGitOps:
             if stop_event is not None and stop_event.is_set():
                 return 1, "", True
             if use_adapter_transport:
+                aborted_flag = False
+                bounded_host = copy(host)
+                orig_runner = getattr(bounded_host, "_runner_fn", None)
+
+                def _bounded_runner(
+                    run_cmd: list[str],
+                    *,
+                    cwd: Path | None = None,
+                    env: dict[str, str] | None = None,
+                    capture_output: bool = True,
+                    text: bool = True,
+                    timeout: float | None = None,
+                    check: bool = False,
+                ) -> subprocess.CompletedProcess[str]:
+                    nonlocal aborted_flag
+                    _ = (capture_output, text, check)
+                    eff_timeout = (
+                        min(float(timeout), budget_sec) if timeout is not None else budget_sec
+                    )
+                    res = run_subprocess_bounded(
+                        run_cmd,
+                        cwd=cwd or self.repo_root,
+                        env=env,
+                        timeout_sec=max(0.05, eff_timeout),
+                        stop_event=stop_event,
+                    )
+                    if res.cancelled or res.timed_out:
+                        aborted_flag = True
+                        raise subprocess.TimeoutExpired(run_cmd, eff_timeout)
+                    return subprocess.CompletedProcess(
+                        run_cmd, res.returncode, res.stdout, res.stderr
+                    )
+
+                if orig_runner is None and hasattr(bounded_host, "_runner_fn"):
+                    bounded_host._runner_fn = _bounded_runner
+                transport = getattr(bounded_host, "_exec_git", None) or getattr(
+                    bounded_host, "_run_git", None
+                )
+                assert callable(transport)
                 try:
-                    with bounded_host_git(timeout_sec=budget_sec, stop_event=stop_event):
-                        proc = self._remote_git(fetch_args, check=False)
+                    proc = transport(fetch_args, check=False)
                 except (GitHostError, WorkspaceError, OSError) as exc:
+                    if aborted_flag or (stop_event is not None and stop_event.is_set()):
+                        return 1, "", True
                     raise WorkspaceError(f"Promotion fetch failed: {exc}") from exc
-                if stop_event is not None and stop_event.is_set():
+                if aborted_flag or (stop_event is not None and stop_event.is_set()):
                     return 1, "", True
                 return proc.returncode, proc.stderr, False
             res = run_subprocess_bounded(
