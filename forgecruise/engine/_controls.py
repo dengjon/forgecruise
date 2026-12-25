@@ -880,7 +880,7 @@ def _claim_boundary_resume_plan(
 
     marker = boundary_claim_marker(intent)
     try:
-        if spec.is_promotion and spec.promote_from:
+        if spec.is_promotion and spec.promote_from and runtime.should_check_remote_publication():
             try:
                 runtime.git_ops.fetch_promotion_refs(
                     spec.promote_from, spec.target_branch, stop_event=stop_event

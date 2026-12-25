@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,6 +73,7 @@ class WorkPlanner:
         self._is_promotion_drained = is_promotion_drained
         self._last_plans_by_spec: dict[str, WorkPlan] = {}
         self._claimed_plans_by_run: dict[str, WorkPlan] = {}
+        self._promotion_cursor: int = 0
 
     @staticmethod
     def sort_dispatch_candidates(specs: Sequence[SpecContract]) -> list[SpecContract]:
@@ -302,6 +303,7 @@ class WorkPlanner:
         stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
+        exclude_spec_ids: Collection[str] | None = None,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
     ) -> tuple[list[WorkPlan], list[tuple[str, str]]]:
@@ -356,15 +358,32 @@ class WorkPlanner:
         )
 
         running_specs = list(running_by_id.values())
+        excluded_ids = {sid.strip().upper() for sid in (exclude_spec_ids or ()) if sid}
         selected: list[WorkPlan] = []
         deferred: list[tuple[str, str]] = []
         drained = dispatch_promotion_check(self.runtime, self._is_promotion_drained, stop_event)
         for sid in [norm_id] if norm_id else specs_by_id:
             self._last_plans_by_spec.pop(sid, None)
-        for cand in self.sort_dispatch_candidates([p.spec for p in executable.values()]):
+        ordered_candidates = self.sort_dispatch_candidates([p.spec for p in executable.values()])
+        # Rotate ordinary promotion candidates across passes so earlier 0-ahead
+        # promotions cannot permanently monopolize the bounded remote refresh budget.
+        promo_indices = [
+            idx
+            for idx, item in enumerate(ordered_candidates)
+            if executable[item.id].action == "promotion"
+        ]
+        if len(promo_indices) > 1:
+            offset = self._promotion_cursor % len(promo_indices)
+            rotated = [
+                ordered_candidates[i] for i in promo_indices[offset:] + promo_indices[:offset]
+            ]
+            for pos, spec_item in zip(promo_indices, rotated, strict=True):
+                ordered_candidates[pos] = spec_item
+            self._promotion_cursor = (offset + 1) % len(promo_indices)
+        for cand in ordered_candidates:
             if len(selected) >= max_slots:
                 break
-            if cand.id in running_by_id:
+            if cand.id in running_by_id or cand.id in excluded_ids:
                 continue
             pool = [*running_specs, *(item.spec for item in selected)]
             if has_branch_promotion_conflict(cand, pool):

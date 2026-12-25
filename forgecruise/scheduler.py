@@ -2112,10 +2112,12 @@ class ConcurrentScheduler:
             return 0
 
         exhausted_projects: set[str] = set()
+        unclaimable_by_project: dict[str, set[str]] = {}
         while free_global > 0 and len(exhausted_projects) < len(ordered_projects):
             if self._is_stop_requested() or self._is_drain_requested():
                 break
             dispatched_this_pass = 0
+            excluded_this_pass = False
             for proj in ordered_projects:
                 if free_global <= 0 or self._is_stop_requested() or self._is_drain_requested():
                     break
@@ -2157,6 +2159,7 @@ class ConcurrentScheduler:
                         max_slots=slot_request,
                         spec_id=proj.spec_id,
                         in_flight_specs=in_flight_specs,
+                        exclude_spec_ids=unclaimable_by_project.get(proj.project_id, ()),
                         worker_role=effective_role,
                         owner_filter=effective_owner,
                     )
@@ -2176,6 +2179,7 @@ class ConcurrentScheduler:
                 try:
                     envelopes = proj.engine._read_handoff_envelopes(pull_first=False)
                     claimed_any = False
+                    newly_excluded = False
                     for candidate in selected:
                         if (
                             free_global <= 0
@@ -2218,6 +2222,11 @@ class ConcurrentScheduler:
                                     and updated_intent.status == ControlIntentStatus.FAILED
                                 ):
                                     self._intents_failed += 1
+                            unclaimable = unclaimable_by_project.setdefault(proj.project_id, set())
+                            if candidate.id not in unclaimable:
+                                unclaimable.add(candidate.id)
+                                newly_excluded = True
+                                excluded_this_pass = True
                             continue
                         run_record, active_lessons = claim_result
                         if resumed_boundary_intent is not None:
@@ -2261,9 +2270,9 @@ class ConcurrentScheduler:
                     )
                     exhausted_projects.add(proj.project_id)
                     continue
-                if not claimed_any:
+                if not claimed_any and not newly_excluded:
                     exhausted_projects.add(proj.project_id)
-            if dispatched_this_pass == 0:
+            if dispatched_this_pass == 0 and not excluded_this_pass:
                 break
         return dispatched
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+import time
 from copy import copy
 from pathlib import Path
 
@@ -82,6 +83,27 @@ class TargetGitOps:
             *args,
         ]
 
+    def _prune_conflicting_origin_tracking_refs(self, branches: tuple[str, ...]) -> bool:
+        """Delete stale local `refs/remotes/origin/*` refs causing D/F namespace conflicts."""
+        proc = self.run_git(
+            ["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        existing = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        targets = [f"refs/remotes/origin/{b}" for b in branches]
+        removed = False
+        for ref in existing:
+            if any(
+                (ref != target and (ref.startswith(f"{target}/") or target.startswith(f"{ref}/")))
+                for target in targets
+            ):
+                del_proc = self.run_git(["update-ref", "-d", ref], check=False)
+                if del_proc.returncode == 0:
+                    removed = True
+        return removed
+
     def fetch_promotion_refs(
         self,
         source: str,
@@ -110,6 +132,7 @@ class TargetGitOps:
                 *refs,
             ]
         )
+        deadline = time.monotonic() + timeout_sec
         with self.repo_locks.git_admin(blocking=False):
             result = run_subprocess_bounded(
                 cmd,
@@ -118,6 +141,29 @@ class TargetGitOps:
                 timeout_sec=timeout_sec,
                 stop_event=stop_event,
             )
+            remaining = deadline - time.monotonic()
+            if (
+                remaining > 0
+                and not result.cancelled
+                and not result.timed_out
+                and result.returncode != 0
+                and any(
+                    marker in result.stderr
+                    for marker in (
+                        "cannot lock ref",
+                        "exists; cannot create",
+                        "some local refs could not be updated",
+                    )
+                )
+                and self._prune_conflicting_origin_tracking_refs((source, target))
+            ):
+                result = run_subprocess_bounded(
+                    cmd,
+                    cwd=self.repo_root,
+                    env=_git_subprocess_env({"LC_ALL": "C"}),
+                    timeout_sec=remaining,
+                    stop_event=stop_event,
+                )
         if result.cancelled or result.timed_out:
             raise WorkspaceError("Promotion fetch cancelled or timed out")
         if result.returncode:

@@ -281,6 +281,7 @@ class WorkflowEngine:
         stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
+        exclude_spec_ids: Collection[str] | None = None,
         worker_role: WorkerRole | str | None = None,
         owner_filter: str | None = None,
     ) -> tuple[list[SpecContract], list[tuple[str, str]]]:
@@ -289,6 +290,7 @@ class WorkflowEngine:
             stop_event=stop_event,
             spec_id=spec_id,
             in_flight_specs=in_flight_specs,
+            exclude_spec_ids=exclude_spec_ids,
             worker_role=worker_role,
             owner_filter=owner_filter,
         )
