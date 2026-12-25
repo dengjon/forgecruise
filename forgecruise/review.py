@@ -557,7 +557,12 @@ def _build_delta_boundary_check(
                 else:
                     mod_del_tests.add(path)
 
+    cum_evaluated: set[str] = set()
     if cumulative_boundary is not None:
+        for item in cumulative_boundary.changed_files:
+            norm_item = _normalize_rel_path(item)
+            if norm_item:
+                cum_evaluated.add(norm_item)
         delta_set = set(delta_paths)
         for item in cumulative_boundary.advisory_outside_allowed:
             norm_item = _normalize_rel_path(item)
@@ -566,6 +571,8 @@ def _build_delta_boundary_check(
 
     if spec.allowed_paths and boundary_policy.allowed_paths_mode == AllowedPathsMode.ADVISORY:
         for path in delta_paths:
+            if path in cum_evaluated:
+                continue
             in_allowed = any(match_repo_path_rule(path, rule) for rule in spec.allowed_paths)
             in_auth = any(
                 match_repo_path_rule(path, rule) for rule in spec.authorized_protected_paths

@@ -27,6 +27,7 @@ from forgecruise.models import (
     StepKind,
     StepStatus,
 )
+from forgecruise.projections import redact_text
 from forgecruise.workspace import (
     GitWorktreeSandbox,
     TransientVerifyFailure,
@@ -286,7 +287,16 @@ def run_trial_merge_verify(
         finished=False,
     )
     if trial is not None:
-        res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+        try:
+            res = runtime.verify_promotion_trial(trial, verify_cmd, stop_event=stop_event)
+        except (WorkspaceError, OSError, ValueError) as exc:
+            res = CommandExecutionResult(
+                command=verify_cmd,
+                exit_code=1,
+                stdout="",
+                stderr=redact_text(str(exc)),
+                duration_ms=0,
+            )
     else:
         res = _execute_scratch_trial_merge(
             runtime,

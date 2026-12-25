@@ -351,14 +351,14 @@ class PromotionCoordinator(PromotionEnvelope):
         if audit_base_sha != merge_base_sha:
             run = self.runtime.store.update_run(run.model_copy(update={"base_sha": audit_base_sha}))
 
-        def _resolve_promo_digest(cur_base: str, cur_head: str) -> str:
-            _, _, live_digest = self.compute_promotion_envelope_and_digest(
+        def _resolve_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
+            _, live_envelope, live_digest = self.compute_promotion_envelope_and_digest(
                 spec,
                 source_sha=cur_head,
                 target_sha=self.runtime.resolve_target_branch_sha(target_branch),
                 audit_base_sha=cur_base,
             )
-            return live_digest
+            return live_envelope, live_digest
 
         merge_base_hook = build_promotion_merge_base_hook(
             self.runtime,
@@ -369,7 +369,7 @@ class PromotionCoordinator(PromotionEnvelope):
             envelope_spec=envelope_spec,
             promo_digest=promo_digest,
             handoff_stage=h_stage,
-            resolve_promo_digest=_resolve_promo_digest,
+            resolve_promo_envelope=_resolve_promo_envelope,
         )
         return converge_and_land_promotion(
             self,

@@ -5165,9 +5165,21 @@ class GitWorktreeSandbox:
             )
         if (root / ".git").exists():
             is_dirty, _untracked = self.inspect_working_tree_changes(worktree_path)
-            has_ignored = bool(self._collect_ignored_porcelain_paths(worktree_path))
+            ignored_paths = self._collect_ignored_porcelain_paths(worktree_path)
+            has_ignored = bool(ignored_paths)
             if is_dirty:
-                if has_ignored:
+                benign_caches = frozenset(
+                    {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+                )
+                non_cache_ignored = [
+                    p
+                    for p in ignored_paths
+                    if not (
+                        self._is_clean_controlled_cache(worktree_path, p)[0]
+                        and any(part in benign_caches for part in p.rstrip("/").split("/"))
+                    )
+                ]
+                if non_cache_ignored:
                     return CommandExecutionResult(
                         command=verify_cmd,
                         exit_code=1,

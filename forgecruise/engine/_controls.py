@@ -743,6 +743,45 @@ def restore_interrupted_boundary_claim(runtime: EngineRuntime, intent: ControlIn
         ):
             return False
         run = runtime.store.get_run(run_id)
+        if run is not None and run.phase == RunPhase.ABORTED:
+            channel.clear_envelope(
+                runtime.channel_project_id(),
+                intent.spec_id,
+                expected_blob_oid=oid,
+                expected_host=local_host,
+                execution_id=run_id,
+                expected_stage=env.stage,
+                expected_state=state,
+            )
+            return True
+        if run is not None and run.phase in {RunPhase.MERGED, RunPhase.HANDED_OFF}:
+            terminal_state = (
+                HandoffState.MERGED
+                if run.phase == RunPhase.MERGED
+                else HandoffState.READY_FOR_CONVERGE
+            )
+            terminal_reason = (
+                run.status_reason
+                or f"Superseded interrupted boundary approval for terminal run {run_id}."
+            )
+            channel.publish_envelope(
+                env.model_copy(
+                    update={
+                        "state": terminal_state,
+                        "gate": None,
+                        "reason": terminal_reason,
+                        "error_excerpt": terminal_reason,
+                        "updated_at": utc_now_iso(),
+                    }
+                ),
+                expected_blob_oid=oid,
+                expected_executor_host=local_host,
+                expected_stage=env.stage,
+                expected_state=state,
+                expected_head_sha=env.head_sha,
+                execution_id=run_id,
+            )
+            return True
         reason = (
             run.status_reason
             if run

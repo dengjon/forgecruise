@@ -434,6 +434,7 @@ def evaluate_round_path_boundary(
     prev_head_sha: str | None,
     cfg: Any,
     skip_next_commit: bool = False,
+    boundary_spec_resolver: Callable[[str, str], tuple[SpecContract, str]] | None = None,
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck, str]:
     """Run Step-1 PathGuard, committing locally on waivable pauses for exact-SHA approval."""
@@ -473,12 +474,15 @@ def evaluate_round_path_boundary(
             head_sha = runtime.sandbox.commit_all(worktree_path, pause_msg)
         else:
             head_sha = runtime.sandbox.get_head_sha(worktree_path)
-        if boundary_spec_sha_resolver is not None:
+        pause_eval_spec = eval_spec
+        if boundary_spec_resolver is not None:
+            pause_eval_spec, pause_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+        elif boundary_spec_sha_resolver is not None:
             pause_spec_sha = boundary_spec_sha_resolver(base_sha, head_sha)
         boundary = runtime.sandbox.check_path_boundaries(
             worktree_path,
             base_sha,
-            eval_spec,
+            pause_eval_spec,
             grant=run.boundary_approval,
             spec_sha=pause_spec_sha,
         )
@@ -491,6 +495,8 @@ def evaluate_round_path_boundary(
                 }
             )
         )
+        if boundary.passed:
+            return True, run, boundary, head_sha
     paused = runtime.pause_path(
         spec,
         run,
@@ -1183,6 +1189,7 @@ def check_immutability_and_paths(
     prev_head_sha: str | None,
     immutability_guard: Any,
     cfg: Any,
+    boundary_spec_resolver: Callable[[str, str], tuple[SpecContract, str]] | None = None,
     boundary_spec_sha_resolver: Callable[[str, str], str] | None = None,
 ) -> tuple[bool, RunRecord, PathBoundaryCheck | None, str]:
     """Run `SpecImmutabilityGuard` + path boundary check before committing or pushing."""
@@ -1218,6 +1225,7 @@ def check_immutability_and_paths(
         skip_next_commit=skip_next_commit,
         prev_head_sha=prev_head_sha,
         cfg=cfg,
+        boundary_spec_resolver=boundary_spec_resolver,
         boundary_spec_sha_resolver=boundary_spec_sha_resolver,
     )
 

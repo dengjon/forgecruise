@@ -223,6 +223,7 @@ class ConvergenceLoop:
                 prev_head_sha=review_baseline,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
+                boundary_spec_resolver=boundary_spec_resolver,
                 boundary_spec_sha_resolver=boundary_spec_sha_resolver,
             )
             if not b_ok:
@@ -235,7 +236,10 @@ class ConvergenceLoop:
                 )
                 if not ok_hook:
                     return _fail(run)
-                effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+                if boundary_spec_resolver is not None:
+                    eval_spec, effective_spec_sha = boundary_spec_resolver(base_sha, head_sha)
+                else:
+                    effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
 
             # 2. Commit BEFORE review & verify (NEVER after verify!) + tree-OID guard
             head_sha, paused_tree, last_committed_tree_oid = commit_and_check_stagnation(

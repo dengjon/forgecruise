@@ -153,6 +153,7 @@ def build_promotion_merge_base_hook(
     promo_digest: str,
     handoff_stage: HandoffStage,
     resolve_promo_digest: Callable[[str, str], str] | None = None,
+    resolve_promo_envelope: Callable[[str, str], tuple[SpecContract, str]] | None = None,
 ) -> object:
     """Return pre-commit `merge_base` synchronization hook for `PromotionCoordinator`."""
 
@@ -176,11 +177,15 @@ def build_promotion_merge_base_hook(
             )
         if n_head == cur_head and n_base == cur_base:
             return True, cur_base, cur_head, cur_run, cur_b
-        live_digest = (
-            resolve_promo_digest(n_base, n_head)
-            if resolve_promo_digest is not None
-            else promo_digest
-        )
+        if resolve_promo_envelope is not None:
+            live_envelope, live_digest = resolve_promo_envelope(n_base, n_head)
+        else:
+            live_envelope = envelope_spec
+            live_digest = (
+                resolve_promo_digest(n_base, n_head)
+                if resolve_promo_digest is not None
+                else promo_digest
+            )
         cur_run = runtime.store.update_run(
             cur_run.model_copy(
                 update={"base_sha": n_base, "head_sha": n_head, "boundary_approval": None}
@@ -189,7 +194,7 @@ def build_promotion_merge_base_hook(
         re_b = runtime.sandbox.check_path_boundaries(
             wt_path,
             n_base,
-            envelope_spec,
+            live_envelope,
             grant=cur_run.boundary_approval,
             spec_sha=live_digest,
         )
@@ -418,15 +423,15 @@ def resume_promotion_after_boundary_approval(
         else []
     )
 
-    def _resolve_promo_digest(cur_base: str, cur_head: str) -> str:
-        _, _, live_digest = compute_promotion_envelope_and_digest(
+    def _resolve_promo_envelope(cur_base: str, cur_head: str) -> tuple[SpecContract, str]:
+        _, live_envelope, live_digest = compute_promotion_envelope_and_digest(
             coordinator,
             spec,
             source_sha=cur_head,
             target_sha=runtime.resolve_target_branch_sha(spec.target_branch),
             audit_base_sha=cur_base,
         )
-        return live_digest
+        return live_envelope, live_digest
 
     merge_base_hook = build_promotion_merge_base_hook(
         runtime,
@@ -437,7 +442,7 @@ def resume_promotion_after_boundary_approval(
         envelope_spec=envelope_spec,
         promo_digest=promo_digest,
         handoff_stage=HandoffStage.CONVERGE,
-        resolve_promo_digest=_resolve_promo_digest,
+        resolve_promo_envelope=_resolve_promo_envelope,
     )
     return converge_and_land_promotion(
         coordinator,

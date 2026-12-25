@@ -186,10 +186,12 @@ class WorkPlanner:
         queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
 
-        pending_boundary_by_spec: dict[str, ControlIntent] = {}
+        pending_boundary_by_spec: dict[str, list[ControlIntent]] = {}
         for pending_intent in self.runtime.store.list_pending_intents():
             if pending_intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
-                pending_boundary_by_spec.setdefault(pending_intent.spec_id, pending_intent)
+                pending_boundary_by_spec.setdefault(pending_intent.spec_id, []).append(
+                    pending_intent
+                )
 
         if pending_boundary_by_spec:
             for spec in specs:
@@ -197,26 +199,30 @@ class WorkPlanner:
                     spec, effective_owner
                 ):
                     continue
-                b_intent = pending_boundary_by_spec.get(spec.id.upper())
-                if b_intent is None:
+                b_intents = pending_boundary_by_spec.get(spec.id.upper())
+                if not b_intents:
                     continue
-                b_plan = plan_boundary_resume(
-                    self.runtime,
-                    spec,
-                    intent=b_intent,
-                    latest=self.runtime.store.get_latest_run_for_spec(spec.id),
-                    envelope=envelopes_by_id.get(spec.id.upper()),
-                    deps_merged=self.runtime.are_dependencies_merged(spec, by_id),
-                    effective_role=effective_role,
-                    action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
-                    make_plan=WorkPlan,
-                    promotion_drained=(
-                        not spec.is_promotion or self._is_promotion_drained(spec, specs)
-                    ),
-                )
-                if b_plan is not None:
-                    plans.append(b_plan)
-                    queued_ids.add(spec.id)
+                latest_run = self.runtime.store.get_latest_run_for_spec(spec.id)
+                spec_env = envelopes_by_id.get(spec.id.upper())
+                deps_ok = self.runtime.are_dependencies_merged(spec, by_id)
+                promo_drained = not spec.is_promotion or self._is_promotion_drained(spec, specs)
+                for b_intent in b_intents:
+                    b_plan = plan_boundary_resume(
+                        self.runtime,
+                        spec,
+                        intent=b_intent,
+                        latest=latest_run,
+                        envelope=spec_env,
+                        deps_merged=deps_ok,
+                        effective_role=effective_role,
+                        action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
+                        make_plan=WorkPlan,
+                        promotion_drained=promo_drained,
+                    )
+                    if b_plan is not None:
+                        plans.append(b_plan)
+                        queued_ids.add(spec.id)
+                        break
 
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
             for spec in specs:
