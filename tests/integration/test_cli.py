@@ -3227,3 +3227,180 @@ def test_cli_run_drain_daemon_status_and_db_backup_end_to_end(
     )
     assert bad_sidecar.exit_code == 1
     assert "sidecar" in json.loads(bad_sidecar.stdout)["error"]
+
+
+def test_cli_doctor_surfaces_probed_runner_capabilities_and_readiness(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor --json` and table mode surface probed Codex/Agy capabilities cleanly."""
+    import os
+
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-caps-repo")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.178.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print(\n"
+        "        '--sandbox workspace-write read-only --approve-for-me '\n"
+        "        '--ephemeral --ignore-rules'\n"
+        "    )\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.4 [beta]')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="caps-demo",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+        ),
+    )
+
+    doc_json = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert doc_json.exit_code == 0, doc_json.stdout
+    data = json.loads(doc_json.stdout)
+    assert data["ok"] is True
+    caps = data["runner_capabilities"]
+    assert set(caps.keys()) == {"codex", "antigravity"}
+    assert caps["codex"]["binary"] == str(fake_codex.resolve())
+    assert caps["codex"]["version"] == "codex-cli 0.178.0"
+    assert caps["codex"]["available"] is True
+    assert caps["codex"]["coding_flags"] == [
+        "--sandbox",
+        "workspace-write",
+        "--approve-for-me",
+        "--ephemeral",
+    ]
+    assert caps["codex"]["review_flags"] == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+    assert caps["codex"]["supports_readonly_review"] is True
+    assert caps["codex"]["requires_explicit_consent"] is False
+    assert caps["codex"]["error"] is None
+
+    assert caps["antigravity"]["binary"] == str(fake_agy.resolve())
+    assert caps["antigravity"]["version"] == "1.6.4 [beta]"
+    assert caps["antigravity"]["available"] is True
+    assert caps["antigravity"]["supports_readonly_review"] is True
+    assert caps["antigravity"]["requires_explicit_consent"] is True
+
+    doc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "180"})
+    assert doc_table.exit_code == 0, doc_table.stdout
+    assert "codex-cli 0.178.0" in doc_table.stdout
+    assert "explicit-consent" in doc_table.stdout
+
+    # Unsupported Codex flags fail doctor cleanly (exit 1) with redacted capability error
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('codex-cli 0.999.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['exec', '--help']:\n"
+        "    print('ghp_SecretTokenInHelp1234567890 --json')\n"
+        "    sys.exit(2)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    bad_doc = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert bad_doc.exit_code == 1, bad_doc.stdout
+    assert "ghp_SecretTokenInHelp1234567890" not in bad_doc.stdout
+    bad_data = json.loads(bad_doc.stdout)
+    assert bad_data["ok"] is False
+    assert bad_data["runner_capabilities"]["codex"]["available"] is False
+    assert bad_data["runner_capabilities"]["codex"]["error"] is not None
+    assert "[REDACTED]" in bad_data["runner_capabilities"]["codex"]["error"]
+
+
+def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+) -> None:
+    """Progressive `--help` groups L0/L1-L2/L3-L4 cleanly while keeping `review` intact."""
+    from forgecruise.workspace import GitWorktreeSandbox
+
+    help_res = cli_runner.invoke(app, ["--help"], env={"COLUMNS": "140"})
+    assert help_res.exit_code == 0, help_res.stdout
+    for panel in (
+        "Core Solo (Zero-Config)",
+        "Spec & Quality Workflow (L1–L2)",
+        "Multi-Project & Team (L3–L4)",
+    ):
+        assert panel in help_res.stdout
+
+    repo = git_repo_factory(tmp_path / "review-regression-repo")
+    p_args = ["--path", str(repo)]
+    assert cli_runner.invoke(app, ["init", *p_args, "--json"]).exit_code == 0
+
+    spec_res = cli_runner.invoke(
+        app,
+        [
+            "spec",
+            "new",
+            "fix",
+            "keep-review-contract",
+            "--allowed-path",
+            "app/",
+            *p_args,
+            "--json",
+        ],
+    )
+    assert spec_res.exit_code == 0, spec_res.stdout
+    spec_id = json.loads(spec_res.stdout)["id"]
+
+    sandbox = GitWorktreeSandbox(repo, protected_paths=[])
+    wt_dir, _base_sha = sandbox.prepare_worktree(spec_id, f"fc/{spec_id}-regression", "main")
+    (wt_dir / "app" / "service.py").write_text(
+        'def greet(name: str) -> str:\n    return f"hi {name}"\n',
+        encoding="utf-8",
+    )
+    sandbox.commit_all(wt_dir, "fix: update greeting")
+
+    rev_res = cli_runner.invoke(
+        app,
+        ["review", spec_id, "--worktree", str(wt_dir), *p_args, "--json"],
+    )
+    assert rev_res.exit_code == 0, rev_res.stdout
+    rev_data = json.loads(rev_res.stdout)
+    assert rev_data["ok"] is True
+    assert rev_data["passed"] is True
+    assert rev_data["spec_id"] == spec_id
+    assert rev_data["round"] == 0
+    assert rev_data["completion_status"] == "complete"
+    assert rev_data["worktree"] == str(wt_dir.resolve())

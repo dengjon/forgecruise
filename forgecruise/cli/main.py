@@ -35,6 +35,7 @@ from forgecruise.bot_setup import (
     run_bot_setup,
     run_bot_verify,
 )
+from forgecruise.cli.solo import PANEL_CORE_SOLO, register_solo_commands
 from forgecruise.config import (
     ENV_OWNER,
     ENV_WORKER_ROLE,
@@ -168,16 +169,22 @@ db_app = typer.Typer(
     no_args_is_help=True,
 )
 
-app.add_typer(workspace_app, name="workspace")
-app.add_typer(project_app, name="project")
-app.add_typer(spec_app, name="spec")
-app.add_typer(check_app, name="check")
-app.add_typer(run_app, name="run")
-app.add_typer(pr_app, name="pr")
-app.add_typer(harness_app, name="harness")
-app.add_typer(lesson_app, name="lesson")
-app.add_typer(bot_app, name="bot")
-app.add_typer(db_app, name="db")
+PANEL_SPEC_QUALITY = "Spec & Quality Workflow (L1–L2)"
+PANEL_MULTI_TEAM = "Multi-Project & Team (L3–L4)"
+
+register_solo_commands(app, help_panel=PANEL_CORE_SOLO)
+
+app.add_typer(spec_app, name="spec", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(check_app, name="check", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(run_app, name="run", rich_help_panel=PANEL_SPEC_QUALITY)
+app.add_typer(pr_app, name="pr", rich_help_panel=PANEL_SPEC_QUALITY)
+
+app.add_typer(workspace_app, name="workspace", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(project_app, name="project", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(harness_app, name="harness", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(lesson_app, name="lesson", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(bot_app, name="bot", rich_help_panel=PANEL_MULTI_TEAM)
+app.add_typer(db_app, name="db", rich_help_panel=PANEL_MULTI_TEAM)
 
 console = Console()
 err_console = Console(stderr=True)
@@ -337,7 +344,7 @@ class VerifyStage(StrEnum):
 # ----------------------------------------------------------------------
 
 
-@app.command("init")
+@app.command("init", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_init(
     path: RepoPathOpt = None,
     project_name: Annotated[str | None, typer.Option("--name")] = None,
@@ -381,7 +388,7 @@ def cmd_init(
         )
 
 
-@app.command("doctor")
+@app.command("doctor", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_doctor(
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
@@ -411,7 +418,7 @@ def cmd_doctor(
         raise typer.Exit(code=result.exit_code)
 
 
-@app.command("serve")
+@app.command("serve", rich_help_panel=PANEL_MULTI_TEAM)
 def cmd_serve(
     path: RepoPathOpt = None,
     project: ProjectOpt = None,
@@ -1672,7 +1679,7 @@ def cmd_check_paths(
         raise typer.Exit(code=1)
 
 
-@app.command("verify")
+@app.command("verify", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_verify(
     spec_id: str,
     worktree: Annotated[
@@ -1747,7 +1754,7 @@ def cmd_verify(
         raise typer.Exit(code=1)
 
 
-@app.command("review")
+@app.command("review", rich_help_panel=PANEL_SPEC_QUALITY)
 def cmd_review(
     spec_id: str,
     worktree: Annotated[

@@ -1,6 +1,19 @@
 # Overview & First Principles
 
-ForgeCruise is a self-hosted, multi-host autonomous software engineering engine (supporting GitHub, GitLab, and Bitbucket Cloud & Server) designed around a clear division of responsibility: **engineers define intent, architectural boundaries, and merge sign-off; autonomous agents handle isolated coding, independent review, bounded repair, and deterministic verification.**
+ForgeCruise is a self-hosted, multi-host autonomous software engineering engine (supporting local Git solo runs plus GitHub, GitLab, and Bitbucket Cloud & Server) designed around a clear division of responsibility: **engineers define intent, architectural boundaries, and merge sign-off; autonomous agents handle isolated coding, independent review, bounded repair, and deterministic verification.**
+
+## Progressive Layering (`L0` -> `L1–L4`)
+
+ForgeCruise layers capabilities progressively so you pay zero ceremony upfront and adopt team governance only when needed:
+
+1. **L0 — Zero-Config Solo Core (`do`, `tasks`, `diff`, `merge`, `drop`)**:
+   Run directly inside any existing Git repository with zero `.forgecruise/` config files and zero working-tree pollution. Out-of-repo versioned state lives under `~/.local/state/forgecruise/repos/<sha256(git_common_dir)[:16]>/` (`FORGECRUISE_SOLO_STATE_DIR`). Every task executes a frozen-commit quality loop (Coding -> Commit -> PathGuard -> Existing-Test & Verification-Control Guard -> 0-Lessons Independent Review -> Frozen Verify) and lands strictly via fail-closed, zero-drift `git merge --ff-only --no-overwrite-ignore`.
+   - **Honest Same-UID Boundary**: L0 Solo hardens Git hooks, credentials, caches, and path guards, but `verify_cmd` still runs under the local OS user UID; an explicit Trust Gate prevents unapproved repo-sourced commands or auto-approving providers (`agy`) from executing silently.
+   - **Real-Runner Prerequisite**: Landing requires a real coding runner (`codex` 0.178+ or `agy`); `--agent mock` marks receipts `SIMULATED` and is rejected by `merge`.
+2. **L1–L2 — Single-Repo Spec & Quality Workflow**:
+   Add `.forgecruise/config.yaml` and Git-tracked `specs/` contracts (`1 Spec = 1 Worktree = 1 PR`), four `Needs You` human gates, Git-tracked coding lessons (`specs/lessons/`), and PR/CI convergence.
+3. **L3–L4 — Multi-Repo Control Plane & Read-Only Team Console**:
+   Manage multiple repositories from a dedicated `engineering-specs` control-plane repo (`WorkspaceDaemon`, split-stage `fc/state` handoff across laptops and shared hosts, Promotion Specs, and the read-only 3-view Web Engineering Console).
 
 ## Core Mental Model
 
@@ -27,7 +40,7 @@ ForgeCruise is a self-hosted, multi-host autonomous software engineering engine 
 
 ForgeCruise intentionally omits heavyweight distributed machinery that adds operational friction without improving code quality:
 
-- **Flat Python package (`forgecruise/`)**: Direct `1:1` mapping between repository paths and `import forgecruise.*`, with the decomposed orchestration core in `forgecruise/engine/` (`workflow.py`, `planner.py`, `convergence.py`, `merge_queue.py`, `promotion.py`, `reconciler.py`) and shared wiring in `forgecruise/factory.py` and `forgecruise/projections.py`.
+- **Flat Python package (`forgecruise/`)**: Direct `1:1` mapping between repository paths and `import forgecruise.*`, with the L0 Solo modules (`detect.py`, `solo_store.py`, `solo.py`, `cli/solo.py`), the decomposed L1–L4 orchestration core in `forgecruise/engine/` (`workflow.py`, `planner.py`, `convergence.py`, `merge_queue.py`, `promotion.py`, `reconciler.py`, `_pr_guard.py`), process/file safety helpers (`_safe_files.py`, `_supervise.py`), and shared wiring in `forgecruise/factory.py` and `forgecruise/projections.py`.
 - **Per-project single-writer SQLite WAL + `flock`-guarded Git `fc/state` handoff**: Deterministic local crash recovery, transactional `control_intents`, and `flock`-guarded optimistic Git CAS claims + ephemeral-worktree archival (zero `--autostash`) instead of external databases or message brokers.
 - **Hardened isolated worktree verification & unified stage `(model, effort)` controls**: Path guards (with symlink and worktree-escape sealing) and `verify_cmd` run directly inside the task's isolated `git worktree` with hooks disabled and sensitive environment variables scrubbed. Long coding runs honor configurable `coding_timeout_sec` (default `1800s`), `review_timeout_sec` (default `900s`), and `max_coding_continuations` (default `2`), while unified `(model, effort)` stage settings (`coding_model`/`coding_effort`, `review_model`/`review_effort`, `converge_model`/`converge_effort`, `skeptic_verifier_model`/`skeptic_verifier_effort`) map uniformly to `agy`, `codex`, and `orca`.
 - **Extensible Port Hooks & Multi-Host Adapters**: Thin typed adapters over GitHub (`gh`), GitLab REST, Bitbucket Cloud/Server REST (sharing `forgecruise/hosts/_common.py`), and offline `LocalGitAdapter`, plus a clean `WorktreeObserver` protocol (`OrcaWorktreeObserver`) and Coding-only `OrcaAgentRunner` for optional external ADE integrations.

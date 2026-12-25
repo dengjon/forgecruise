@@ -40,6 +40,9 @@ class WorkspaceSandbox(Protocol):
     def resolve_branch_sha(self, branch: str) -> str:
         """Resolve `origin/<branch>` or local `<branch>` tip SHA."""
 
+    def resolve_local_branch_sha(self, branch: str) -> str:
+        """Resolve strictly local `refs/heads/<branch>` tip SHA (never `origin/<branch>`)."""
+
     def worktree_path_for(self, spec_id: str) -> Path:
         """Return the canonical isolated worktree directory path for `spec_id`."""
 
@@ -47,6 +50,9 @@ class WorkspaceSandbox(Protocol):
         self, spec_id: str, branch_name: str, target_branch: str
     ) -> tuple[Path, str]:
         """Create or reset an isolated worktree branched from `target_branch`."""
+
+    def create_new_worktree(self, task_id: str, branch_name: str, base_sha: str) -> Path:
+        """Create a new isolated worktree via `-b` (never `-B`), failing closed on conflicts."""
 
     def checkout_existing_branch(
         self, spec_id: str, branch_name: str, target_branch: str
@@ -105,6 +111,9 @@ class WorkspaceSandbox(Protocol):
     def is_ancestor(self, ancestor_sha: str, target_branch: str) -> bool:
         """Return True if `ancestor_sha` is an ancestor of `target_branch`."""
 
+    def is_local_ancestor(self, ancestor_sha: str, base_branch: str) -> bool:
+        """Return True if `ancestor_sha` is an ancestor of local `refs/heads/<base_branch>`."""
+
     def merge_target_into_worktree(
         self, worktree_path: Path, target_branch: str
     ) -> tuple[bool, str, str]:
@@ -133,6 +142,43 @@ class WorkspaceSandbox(Protocol):
         to_sha: str | None = None,
     ) -> list[DiffManifestEntry]:
         """Return pinned hook-disabled `--no-renames -z` diff manifest entries."""
+
+    def get_diff_name_status(
+        self, worktree_path: Path, base_sha: str, head_sha: str
+    ) -> list[tuple[str, str]]:
+        """Return pinned `(status, path)` pairs from `diff --name-status --no-renames -z`."""
+
+    def get_patch_between(
+        self,
+        worktree_path: Path,
+        base_sha: str,
+        head_sha: str,
+        *,
+        stat: bool = False,
+    ) -> str:
+        """Return deterministic binary/full-index patch (or `--stat`) for `base_sha..head_sha`."""
+
+    def clean_untracked_worktree_artifacts(self, worktree_path: Path) -> None:
+        """Safely remove untracked verify artifacts without touching tracked files or hooks."""
+
+    def check_local_ff_landing_preconditions(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        branch_name: str,
+        expected_head_sha: str,
+    ) -> tuple[bool, str]:
+        """Verify zero-drift, clean-tree, zero-collision preconditions for local ff-only landing."""
+
+    def execute_local_ff_merge(
+        self,
+        *,
+        base_branch: str,
+        expected_base_sha: str,
+        expected_head_sha: str,
+    ) -> str:
+        """Execute fail-closed `merge --ff-only --no-overwrite-ignore` under per-branch lock."""
 
     def snapshot_worktree_state(self, worktree_path: Path) -> str:
         """Return deterministic SHA-256 digest of HEAD, status, and working-tree diff."""
@@ -169,6 +215,20 @@ class WorkspaceSandbox(Protocol):
 
     def cleanup_worktree(self, worktree_path: Path) -> None:
         """Remove an isolated worktree directory cleanly."""
+
+    def safe_cleanup_worktree(
+        self,
+        worktree_path: Path,
+        *,
+        expected_root: Path,
+        expected_branch: str,
+        expected_head_sha: str,
+        allow_dirty: bool = False,
+    ) -> None:
+        """Verify direct-child registration, branch, and state before `git worktree remove`."""
+
+    def delete_local_branch(self, branch_name: str, *, force: bool = False) -> None:
+        """Delete local `branch_name` under `repo_locks.git_admin()` (`-d` unless `force=True`)."""
 
 
 @runtime_checkable
