@@ -232,6 +232,21 @@ def is_deterministic_protocol_error(detail: str, *, code: str | None = None) -> 
     return bool(_DETERMINISTIC_PROTOCOL_RE.search(detail))
 
 
+def is_deterministic_runner_failure(detail: str, *, code: str | None = None) -> bool:
+    """Return True when `detail`/`code` identifies a deterministic non-availability failure.
+
+    Covers protocol/parse/schema/cancel errors plus non-model `invalid_request_error` and
+    `permission denied` failures so auxiliary stderr warnings cannot reclassify them.
+    """
+    norm_code = (code or "").strip().lower()
+    lowered = detail.lower()
+    if is_deterministic_protocol_error(lowered, code=norm_code):
+        return True
+    if norm_code == "invalid_request_error" or "invalid_request_error" in lowered:
+        return True
+    return bool(norm_code == "permission_denied" or re.search(r"\bpermission denied\b", lowered))
+
+
 def _is_model_unavailable(detail: str, *, norm_code: str) -> bool:
     if norm_code in _MODEL_UNAVAILABLE_CODES:
         return True
@@ -291,7 +306,7 @@ def invocation_error(message: str, *, code: str | None = None) -> RunnerExecutio
     if auth_or_quota is not None:
         return RunnerUnavailableError(message, reason_code=auth_or_quota)
 
-    if re.search(r"\bpermission denied\b", lowered):
+    if norm_code == "permission_denied" or re.search(r"\bpermission denied\b", lowered):
         return RunnerExecutionError(message)
 
     if _is_transient_signal(lowered, norm_code=norm_code):

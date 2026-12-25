@@ -1672,16 +1672,18 @@ def test_non_complete_seat_status_yields_incomplete_verdict(
 def test_local_script_slot_alignment_peer_rescue_and_distinct_bins(
     tmp_path: Path, missing_slot: int
 ) -> None:
-    """Missing first/middle/last slot preserves slot alignment and rescues under peer_runner."""
+    """Missing first/middle/last slot preserves multi-slot alignment and rescues via peer_runner."""
     members_cfg = [
         CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Model-A"),
-        CouncilMemberConfig(runner=RunnerKind.CODEX, model="Model-C"),
         CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Model-B"),
     ]
-    missing_kind = members_cfg[missing_slot].runner.value
-    present_bins = {"git", "gh"} | ({"codex"} if missing_kind == "antigravity" else {"agy"})
+    members_cfg.insert(
+        missing_slot,
+        CouncilMemberConfig(runner=RunnerKind.CODEX, model="Model-C"),
+    )
+    present_bins = {"git", "gh", "agy"}
 
-    seen_calls: list[tuple[str, str, str | None]] = []
+    seen_by_seat: dict[int, tuple[str, str, str | None]] = {}
     lock = threading.Lock()
 
     def _factory(
@@ -1692,15 +1694,16 @@ def test_local_script_slot_alignment_peer_rescue_and_distinct_bins(
         model: str | None = None,
         effort: Any = None,
     ) -> Any:
-        _ = (timeout_sec, effort)
+        _ = (timeout_sec, model, effort)
 
         class _SlotRunner:
             def __init__(self) -> None:
                 self.runner_name = runner_name
 
             def run_review(self, req: ReviewRequest) -> ReviewResult:
+                seat_num = int(req.run_id.split("-seat-")[1].split("-")[0])
                 with lock:
-                    seen_calls.append((runner_name, bin_path, req.model))
+                    seen_by_seat[seat_num] = (runner_name, bin_path, req.model)
                 return ReviewResult(summary="ok", findings=[], duration_ms=10)
 
         return _SlotRunner()
@@ -1729,15 +1732,17 @@ def test_local_script_slot_alignment_peer_rescue_and_distinct_bins(
     assert "`READY_TO_MERGE`" in report
     assert "filled from" in report
     assert "degraded homogeneity" in report
-    assert len(seen_calls) == 3
-    if missing_kind == "codex":
-        assert all(name == "antigravity" and b == "/usr/bin/agy" for name, b, _ in seen_calls)
-        assert {m for _, _, m in seen_calls} == {"Model-A", "Model-B"}
-    else:
-        assert all(
-            name == "codex" and b == "/usr/bin/codex" and m == "Model-C"
-            for name, b, m in seen_calls
-        )
+
+    expected_by_seat: dict[int, tuple[str, str, str | None]] = {}
+    for slot_idx, member in enumerate(members_cfg):
+        seat_num = slot_idx + 1
+        if slot_idx == missing_slot:
+            # Missing CODEX slot is rescued by the first healthy configured ANTIGRAVITY peer
+            expected_by_seat[seat_num] = ("antigravity", "/usr/bin/agy", "Model-A")
+        else:
+            # Surviving ANTIGRAVITY slots keep their exact declared model and seat slot
+            expected_by_seat[seat_num] = ("antigravity", "/usr/bin/agy", member.model)
+    assert seen_by_seat == expected_by_seat
 
 
 def test_local_script_cli_member_override_fail_closed_and_max_parallel_cap(tmp_path: Path) -> None:

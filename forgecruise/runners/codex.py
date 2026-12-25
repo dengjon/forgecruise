@@ -47,7 +47,7 @@ from forgecruise.runners._protocol import (
     classify_spawn_os_error,
     format_timeout_partial_output,
     invocation_error,
-    is_deterministic_protocol_error,
+    is_deterministic_runner_failure,
     is_executable_missing_or_unexecutable,
     parse_ledger_audit_json,
     parse_review_json,
@@ -488,7 +488,7 @@ class CodexRunner:
             if (
                 type(primary_err) is RunnerExecutionError
                 and stderr_clean
-                and not is_deterministic_protocol_error(formatted, code=err_code)
+                and not is_deterministic_runner_failure(formatted, code=err_code)
             ):
                 stderr_err = invocation_error(f"codex exec failed: {stderr_clean}")
                 if isinstance(stderr_err, RunnerAvailabilityError):

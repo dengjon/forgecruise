@@ -1511,6 +1511,56 @@ def test_codex_structured_jsonl_failure_classification_and_stderr_masking(tmp_pa
     assert res_rec.passed is True
     assert res_rec.summary == "Recovered clean."
 
+    # 4. Deterministic stdout invalid_request_error / permission denied MUST NOT be overridden
+    #    by startup stderr model-metadata warnings into ModelUnavailableError
+    deterministic_events = [
+        {"code": "invalid_request_error", "message": "Invalid parameter: reasoning_effort"},
+        {"message": "invalid_request_error: bad schema"},
+        {"message": "permission denied reading /workspace/secret"},
+        {"code": "permission_denied", "message": "sandbox blocked file open"},
+    ]
+    for err_obj in deterministic_events:
+        stdout_det = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "t-det"}),
+                json.dumps({"type": "turn.failed", "error": err_obj}),
+            ]
+        )
+        run_det = Mock(
+            return_value=subprocess.CompletedProcess(
+                ["codex"], 1, stdout=stdout_det, stderr=stderr_meta
+            )
+        )
+        with pytest.raises(RunnerExecutionError) as err_det:
+            CodexRunner(runner_fn=run_det).run_review(req)
+        assert type(err_det.value) is RunnerExecutionError, (
+            f"Expected plain RunnerExecutionError for {err_obj!r}, got {type(err_det.value)}"
+        )
+
+    # 5. Model-unavailable message paired with invalid_request_error still classifies properly
+    stdout_model_invalid_req = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t-mod"}),
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "code": "invalid_request_error",
+                        "message": "The 'gpt-6.3-astra' model is not supported for this account.",
+                    },
+                }
+            ),
+        ]
+    )
+    run_mod_req = Mock(
+        return_value=subprocess.CompletedProcess(
+            ["codex"], 1, stdout=stdout_model_invalid_req, stderr=stderr_meta
+        )
+    )
+    with pytest.raises(ModelUnavailableError) as err_mod_req:
+        CodexRunner(runner_fn=run_mod_req).run_review(req)
+    assert err_mod_req.value.reason_code == "model_unavailable"
+
 
 def test_invocation_error_precedence_and_false_positive_guards(tmp_path: Path) -> None:
     """Contextual error markers avoid false positives and keep quota/protocol precedence."""
