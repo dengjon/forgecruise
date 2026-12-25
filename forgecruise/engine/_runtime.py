@@ -71,7 +71,6 @@ from forgecruise.models import (
     PathBoundaryCheck,
     PullRequestInfo,
     ReasoningEffort,
-    ReviewMode,
     RunPhase,
     RunRecord,
     SpecContract,
@@ -581,6 +580,124 @@ class EngineRuntime:
                 self.sandbox.run_verify, checkout, verify_cmd, stop_event=stop_event
             )
 
+    def _snapshot_tree_entries(
+        self, checkout: Path, ref: str, paths: Sequence[str]
+    ) -> dict[str, tuple[str, str]]:
+        """Snapshot exact `(mode, oid)` tree entries for regular files and validated symlinks."""
+        if not paths:
+            return {}
+        proc = self.run_target_git(
+            ["ls-tree", "-z", "--full-tree", ref, "--", *paths],
+            cwd=checkout,
+            check=True,
+        )
+        entries: dict[str, tuple[str, str]] = {}
+        for record in proc.stdout.split("\0"):
+            if not record or "\t" not in record:
+                continue
+            meta, rel = record.split("\t", 1)
+            parts = meta.split()
+            if len(parts) >= 3:
+                entries[rel] = (parts[0], parts[2])
+        return entries
+
+    def _verify_promotion_rebase_replay_tree(
+        self, target_sha: str, head_sha: str, expected_tree_oid: str
+    ) -> None:
+        """Verify that `MergeStrategy.REBASE` replays to the exact audited tree."""
+        has_merges = (
+            self.run_target_git(
+                ["rev-list", "--merges", "--count", f"{target_sha}..{head_sha}"],
+                check=True,
+            ).stdout.strip()
+            != "0"
+        )
+        is_ff = (
+            self.run_target_git(
+                ["merge-base", "--is-ancestor", target_sha, head_sha], check=False
+            ).returncode
+            == 0
+        )
+        if is_ff and not has_merges:
+            head_tree = self.run_target_git(
+                ["rev-parse", f"{head_sha}^{{tree}}"], check=True
+            ).stdout.strip()
+            if head_tree != expected_tree_oid:
+                raise WorkspaceError(
+                    "Promotion rebase replay tree differs from the audited merge tree."
+                )
+            return
+
+        commits = [
+            line.strip()
+            for line in self.run_target_git(
+                [
+                    "rev-list",
+                    "--reverse",
+                    "--topo-order",
+                    "--no-merges",
+                    f"{target_sha}..{head_sha}",
+                ],
+                check=True,
+            ).stdout.splitlines()
+            if line.strip()
+        ]
+        if not commits:
+            raise WorkspaceError(
+                "Promotion merge_strategy 'rebase' has no non-merge commits to replay onto "
+                "target_branch."
+            )
+        current_tip = target_sha
+        final_tree = ""
+        for commit_oid in commits:
+            parents_line = self.run_target_git(
+                ["rev-list", "--parents", "-n", "1", commit_oid], check=True
+            ).stdout.strip()
+            parent_tokens = parents_line.split()
+            if len(parent_tokens) >= 2:
+                cmd = [
+                    "merge-tree",
+                    "--write-tree",
+                    f"--merge-base={parent_tokens[1]}",
+                    current_tip,
+                    commit_oid,
+                ]
+            else:
+                cmd = [
+                    "merge-tree",
+                    "--write-tree",
+                    "--allow-unrelated-histories",
+                    current_tip,
+                    commit_oid,
+                ]
+            mt = self.run_target_git(cmd, check=False)
+            if mt.returncode != 0:
+                raise WorkspaceError(
+                    f"Promotion rebase replay conflicts while replaying {commit_oid[:8]} onto "
+                    f"target_branch."
+                )
+            final_tree = mt.stdout.splitlines()[0].strip()
+            current_tip = self.run_target_git(
+                [
+                    "-c",
+                    "user.name=ForgeCruise",
+                    "-c",
+                    "user.email=agent@forgecruise.local",
+                    "commit-tree",
+                    final_tree,
+                    "-p",
+                    current_tip,
+                    "-m",
+                    f"Audit replay {commit_oid[:8]}",
+                ],
+                check=True,
+            ).stdout.strip()
+        if final_tree != expected_tree_oid:
+            raise WorkspaceError(
+                "Promotion rebase replay tree differs from the audited merge tree; linearize "
+                "the promotion branch or use 'merge'/'squash'."
+            )
+
     def _review_merge_signals(
         self,
         run: RunRecord,
@@ -589,11 +706,14 @@ class EngineRuntime:
         trial: PromotionTrial,
         source: PathBoundaryCheck,
         merged: PathBoundaryCheck,
-        stop_event: threading.Event | None,
     ) -> None:
-        """A source review covers only identical operations on identical path images."""
-        from forgecruise.engine._review_ops import run_convergent_review
+        """Fail closed deterministically if target-relative merge alters review-sensitive files.
 
+        Never runs a synchronous LLM review inside `audit_promotion` (which executes on the
+        scheduler control thread and during `run_approve_pr`). Honors `integration_review=False`.
+        """
+        if not envelope.integration_review:
+            return
         assert run.base_sha
         paths = sorted(
             set(
@@ -608,48 +728,21 @@ class EngineRuntime:
         )
         if not new_warning and (
             not paths
-            or self.sandbox.snapshot_path_blobs(checkout, run.base_sha, trial.head_sha, paths)
-            == self.sandbox.snapshot_path_blobs(
-                checkout, trial.target_sha, trial.checkout_sha, paths
+            or (
+                self._snapshot_tree_entries(checkout, run.base_sha, paths),
+                self._snapshot_tree_entries(checkout, trial.head_sha, paths),
+            )
+            == (
+                self._snapshot_tree_entries(checkout, trial.target_sha, paths),
+                self._snapshot_tree_entries(checkout, trial.checkout_sha, paths),
             )
         ):
             return
 
-        # Keep target-relative findings separate from the source's frozen ledger.
-        try:
-            result = run_convergent_review(
-                self,
-                run_id=run.id,
-                spec=envelope,
-                worktree_path=checkout,
-                base_sha=trial.target_sha,
-                head_sha=trial.checkout_sha,
-                round_num=run.autofix_round,
-                diff_text=self.sandbox.get_diff(checkout, trial.target_sha),
-                changed_files=merged.changed_files,
-                stage="converge",
-                runner=self.converge_review_runner,
-                review_mode=ReviewMode.FULL,
-                boundary_check=merged,
-                stop_event=stop_event,
-            )
-        except Exception as exc:
-            raise WorkspaceError(f"Target-relative review failed: {redact_text(str(exc))}") from exc
-        self.store.append_event(
-            "review.promotion_merge",
-            redact_text(result.summary),
-            spec_id=run.spec_id,
-            run_id=run.id,
-            payload={
-                "target_sha": trial.target_sha,
-                "head_sha": trial.head_sha,
-                "merge_sha": trial.checkout_sha,
-                "passed": result.passed,
-            },
+        raise WorkspaceError(
+            "Target-relative merge changed review-sensitive test, control, or advisory files; "
+            "retry to re-audit against the updated target branch."
         )
-        if not result.passed:
-            detail = result.incomplete_reason or result.summary
-            raise WorkspaceError(f"Target-relative review did not pass: {redact_text(detail)}")
 
     def _check_promotion_merge_tree(
         self,
@@ -658,7 +751,6 @@ class EngineRuntime:
         target_sha: str,
         digest: str,
         source: PathBoundaryCheck,
-        stop_event: threading.Event | None,
     ) -> tuple[PathBoundaryCheck, PromotionTrial]:
         """Audit Git's target-first merge result, including edits relocated by renames."""
         from forgecruise.workspace import GitWorktreeSandbox
@@ -722,9 +814,7 @@ class EngineRuntime:
 
             trial = PromotionTrial(target_sha, run.head_sha, merged_sha)
             if merged.passed:
-                self._review_merge_signals(
-                    run, envelope, checkout, trial, source, merged, stop_event
-                )
+                self._review_merge_signals(run, envelope, checkout, trial, source, merged)
             return merged, trial
 
     def regate_promotion(
@@ -843,6 +933,7 @@ class EngineRuntime:
                 run, envelope, spec_sha=digest
             )
         if live_boundary is not None and live_boundary.passed:
+            merge_strategy = self.resolve_merge_strategy(current)
             if (
                 target_sha == run.base_sha
                 and self.run_target_git(
@@ -850,12 +941,44 @@ class EngineRuntime:
                 ).returncode
                 == 0
             ):
+                if merge_strategy == MergeStrategy.REBASE:
+                    try:
+                        expected_tree = self.run_target_git(
+                            ["rev-parse", f"{run.head_sha}^{{tree}}"], check=True
+                        ).stdout.strip()
+                        self._verify_promotion_rebase_replay_tree(
+                            target_sha, run.head_sha, expected_tree
+                        )
+                    except (
+                        WorkspaceError,
+                        OSError,
+                        ValueError,
+                        subprocess.CalledProcessError,
+                    ) as exc:
+                        return self.pause_cb(
+                            current,
+                            run,
+                            f"Cannot audit Promotion rebase replay: {exc}",
+                            handoff_stage=HandoffStage.CONVERGE,
+                        )
                 return PromotionTrial(target_sha, run.head_sha, run.head_sha)
             try:
                 merged, trial = self._check_promotion_merge_tree(
-                    run, envelope, target_sha, digest, live_boundary, stop_event
+                    run, envelope, target_sha, digest, live_boundary
                 )
-            except (WorkspaceError, OSError, ValueError) as exc:
+                if merged.passed and merge_strategy == MergeStrategy.REBASE:
+                    expected_tree = self.run_target_git(
+                        ["rev-parse", f"{trial.checkout_sha}^{{tree}}"], check=True
+                    ).stdout.strip()
+                    self._verify_promotion_rebase_replay_tree(
+                        target_sha, run.head_sha, expected_tree
+                    )
+            except (
+                WorkspaceError,
+                OSError,
+                ValueError,
+                subprocess.CalledProcessError,
+            ) as exc:
                 return self.pause_cb(
                     current,
                     run,

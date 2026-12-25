@@ -205,9 +205,9 @@ def run_handoff_worktree(
             raise ValueError(f"Stale handoff digest for {spec.id}")
         # An inspection base can narrow the diff, but cannot narrow publication policy.
         target_bases = {runtime.sandbox.resolve_base_sha(worktree_path, spec.target_branch)}
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.has_target_origin():
-            # The sandbox prefers origin, while local landing uses the local target.
-            # A tracking ref containing HEAD must not hide changes from that target.
+        if isinstance(runtime.host, LocalGitAdapter):
+            # The sandbox prefers origin (or a retained remote-tracking ref even without a
+            # configured remote URL), while local landing uses the local target branch.
             target = runtime.resolve_target_branch_sha(spec.target_branch)
             target_bases.add(
                 runtime.run_target_git(
@@ -688,6 +688,7 @@ def run_request_boundary_approval(
             "grant": grant.model_dump(mode="json"),
             # Durable correlation for recovery if the process exits between Git CAS and COMMIT.
             "transition_id": uuid4().hex,
+            "handoff_required": runtime.handoff_enabled(),
         },
         project_id=runtime.project_id,
         expected_run_id=latest.id,
@@ -707,8 +708,11 @@ def boundary_claim_marker(intent: ControlIntent) -> str:
 def restore_interrupted_boundary_claim(runtime: EngineRuntime, intent: ControlIntent) -> bool:
     """Repair a pending transition before eligibility checks. False means defer and retry."""
     channel = runtime.handoff_channel
+    handoff_required = bool(intent.payload.get("handoff_required"))
     if not runtime.handoff_enabled() or channel is None:
-        return True
+        # Preserve pending recovery if the intent originally published a git_state claim
+        # and the process restarted with handoff_mode=none before compensation confirmed.
+        return not handoff_required
     run_id = intent.payload.get("run_id")
     transition = intent.payload.get("transition_id")
     if not isinstance(run_id, str) or not isinstance(transition, str) or not transition:
@@ -1116,6 +1120,29 @@ def run_approve_pr(
     if reason := runtime.approval_error(spec, run):
         runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)
+    if spec.is_promotion:
+        # Re-confirm live PR identity and head right before host approval.
+        rechecked_pr = runtime.safe_get_pull_request(
+            branch_name=run.branch_name, pr_number=run.pr_number, spec_id=spec.id, run_id=run.id
+        )
+        if (
+            rechecked_pr is None
+            or rechecked_pr.number != run.pr_number
+            or rechecked_pr.state != PullRequestState.OPEN
+        ):
+            raise ValueError(f"Cannot confirm open PR #{run.pr_number}")
+        if recheck_reason := validate_pr_branch_identity(spec, run.branch_name, rechecked_pr):
+            runtime.pause_cb(spec, run, recheck_reason)
+            raise ValueError(recheck_reason)
+        if (
+            pinned_sha
+            and runtime.resolve_live_pr_head_sha(run.branch_name, rechecked_pr) != pinned_sha
+        ):
+            recheck_reason = (
+                f"PR #{run.pr_number} live head_sha differs from reviewed head_sha {pinned_sha}"
+            )
+            runtime.pause_cb(spec, run, recheck_reason)
+            raise ValueError(recheck_reason)
     if immediate is not None and immediate.is_set():
         raise ValueError("Approval cancelled")
     pr = runtime.host.approve_pull_request(pr_number=run.pr_number, approver=approver)
