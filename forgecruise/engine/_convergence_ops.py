@@ -514,6 +514,7 @@ def finalize_passed_convergence(
     skip_local: bool,
     coding_notes: CodingPrNotes | None,
     stop_event: threading.Event | None,
+    prev_head_sha: str | None = None,
 ) -> tuple[bool, RunRecord]:
     """Run optional Advisory Council, record verification fingerprint, and refresh PR body."""
     adv_status, run = maybe_execute_advisory_council(
@@ -532,6 +533,7 @@ def finalize_passed_convergence(
         council_plan,
         outcome.pr,
         stop_event,
+        prev_head_sha,
     )
     if adv_status == "paused":
         return False, run
@@ -575,6 +577,7 @@ def sync_pr_for_round(
         base_sha,
         eval_spec or spec,
         grant=run.boundary_approval,
+        expected_head_sha=head_sha,
         spec_sha=effective_spec_sha,
     )
     if not recheck.passed:
@@ -803,6 +806,7 @@ def execute_verify_and_ci(
             base_sha,
             eval_spec,
             grant=run.boundary_approval,
+            expected_head_sha=head_sha,
             spec_sha=effective_spec_sha,
         )
         if not recheck.passed:

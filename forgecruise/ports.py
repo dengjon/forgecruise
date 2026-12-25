@@ -130,6 +130,7 @@ class WorkspaceSandbox(Protocol):
         *,
         grant: BoundaryApprovalGrant | None = None,
         spec_sha: str | None = None,
+        expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against `allowed_paths`, `protected_paths`, and boundary policy."""
 

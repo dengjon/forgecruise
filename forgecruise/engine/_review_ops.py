@@ -1194,6 +1194,7 @@ def execute_advisory_council(
     post_review_comments: bool,
     handoff_stage: HandoffStage,
     stop_event: threading.Event | None = None,
+    prev_head_sha: str | None = None,
 ) -> tuple[str, RunRecord]:
     """Run isolated Advisory Council once per converged candidate without StepKind.REVIEW writes."""
     assert council_plan.trigger is not None
@@ -1261,7 +1262,14 @@ def execute_advisory_council(
             ),
             member_targets=member_targets,
             primary_target=primary_target,
-            invoke_fn=orchestrator._invoke_review_once,
+            invoke_fn=orchestrator.council_invoker(
+                spec=eval_spec,
+                worktree_path=worktree_path,
+                head_sha=head_sha,
+                boundary_check=run.boundary_check,
+                test_integrity_mode=runtime.config.boundary_policy.test_integrity_mode,
+                prev_head_sha=prev_head_sha,
+            ),
             stop_event=stop_event,
             agent_call_semaphore=runtime.agent_call_semaphore,
             worktree_integrity_check=_check_advisory_integrity,
@@ -1374,6 +1382,7 @@ def maybe_execute_advisory_council(
     council_plan: CouncilExecutionPlan,
     current_pr: PullRequestInfo | None,
     stop_event: threading.Event | None = None,
+    prev_head_sha: str | None = None,
 ) -> tuple[str, RunRecord]:
     """Run Advisory Council when enabled for the converged candidate, else no-op."""
     if not (
@@ -1402,4 +1411,5 @@ def maybe_execute_advisory_council(
         post_review_comments=cfg.post_review_comments,
         handoff_stage=cfg.handoff_stage,
         stop_event=stop_event,
+        prev_head_sha=prev_head_sha,
     )

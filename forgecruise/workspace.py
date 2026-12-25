@@ -1171,7 +1171,12 @@ def _display_path(path: str) -> str:
 
 
 def _ambiguous_path(path: str) -> bool:
-    return path != path.strip() or "\\" in path or path != _display_path(path)
+    return (
+        path != path.strip()
+        or "\\" in path
+        or path != _display_path(path)
+        or not unicodedata.is_normalized("NFC", path)
+    )
 
 
 def _is_unsafe_repo_path(path: str) -> bool:
@@ -1630,6 +1635,8 @@ def evaluate_path_boundaries(
     ordered_nonwaivable = sorted(merged_nonwaivable, key=lambda r: r.value)
 
     reasons: list[str] = []
+    if BoundaryNonWaivableReason.SPEC_TAMPERED in merged_nonwaivable:
+        reasons.append("Candidate modifies the active Spec contract")
     if unauthorized_protected:
         joined = ", ".join(unauthorized_protected)
         reasons.append(f"Touched protected_paths without authorization: {joined}")
@@ -2791,6 +2798,20 @@ class GitWorktreeSandbox:
             ),
         )
 
+    def _contract_violations(
+        self, spec: SpecContract, paths: Sequence[str]
+    ) -> list[BoundaryNonWaivableReason]:
+        """An active contract cannot authorize its own replacement in a candidate tree."""
+        if spec.file_path:
+            contract = Path(spec.file_path)
+            if contract.is_absolute():
+                if not contract.is_relative_to(self.repo_root):
+                    return []
+                contract = contract.relative_to(self.repo_root)
+            if contract.as_posix() in paths:
+                return [BoundaryNonWaivableReason.SPEC_TAMPERED]
+        return []
+
     def validate_and_stage_conflict_resolution(
         self,
         active_merge: ActiveConflictMerge,
@@ -2843,6 +2864,8 @@ class GitWorktreeSandbox:
         if untracked:
             untracked_boundary = evaluate_path_boundaries(
                 changed_files=untracked,
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=self._contract_violations(spec, untracked),
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
@@ -2895,6 +2918,8 @@ class GitWorktreeSandbox:
         if touched_non_conflict:
             boundary = evaluate_path_boundaries(
                 changed_files=touched_non_conflict,
+                boundary_policy=self.boundary_policy,
+                nonwaivable_reasons=self._contract_violations(spec, touched_non_conflict),
                 protected_paths=self.protected_paths,
                 allowed_paths=spec.allowed_paths,
                 authorized_protected_paths=spec.authorized_protected_paths,
@@ -3007,30 +3032,6 @@ class GitWorktreeSandbox:
             return ConflictStageResult(ok=False, reason="git write-tree returned empty tree OID.")
 
         # Two-sided `--no-renames -z` boundary check for `T -> W`.
-        raw_t_to_w = self._split_nul_paths(
-            self._run_git(
-                [
-                    "diff-tree",
-                    "-r",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    active_merge.target_sha,
-                    tree_oid,
-                ],
-                cwd=wt,
-                check=True,
-            ).stdout
-        )
-        boundary = evaluate_path_boundaries(
-            changed_files=raw_t_to_w,
-            protected_paths=self.protected_paths,
-            allowed_paths=spec.allowed_paths,
-            authorized_protected_paths=spec.authorized_protected_paths,
-        )
-        sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(wt, raw_t_to_w, spec)
-
-        # Also inspect staged tree modes (`T -> W`) for masked Git symlinks.
         raw_tree_diff = self._run_git(
             [
                 "diff-tree",
@@ -3045,14 +3046,36 @@ class GitWorktreeSandbox:
             cwd=wt,
             check=True,
         ).stdout
-        diff_records = self._split_nul_paths(raw_tree_diff)
-        for meta, path in zip(diff_records[::2], diff_records[1::2], strict=True):
-            fields = meta.lstrip(":").split()
-            if len(fields) >= 4 and fields[1] == "120000":
+        records = _parse_raw_diff_z(raw_tree_diff)
+        paths = [rec.raw_path for rec in records]
+        violations = self._contract_violations(spec, paths)
+        if any(
+            rec.status_code not in {"A", "M", "D"} or "160000" in (rec.old_mode, rec.new_mode)
+            for rec in records
+        ):
+            violations.append(BoundaryNonWaivableReason.UNSUPPORTED_GIT_ENTRY)
+        boundary = evaluate_path_boundaries(
+            changed_files=paths,
+            file_statuses=[
+                ChangedFileStatus(
+                    path=rec.raw_path, change_kind=_status_code_to_change_kind(rec.status_code)
+                )
+                for rec in records
+            ],
+            boundary_policy=self.boundary_policy,
+            nonwaivable_reasons=violations,
+            protected_paths=self.protected_paths,
+            allowed_paths=spec.allowed_paths,
+            authorized_protected_paths=spec.authorized_protected_paths,
+        )
+        sym_prot, sym_out, sym_reasons = self._validate_symlink_boundaries(wt, paths, spec)
+        for rec in records:
+            if rec.new_mode == "120000":
+                path = rec.raw_path
                 target = wt / path
                 if target.is_symlink():
                     blob = self._run_git(
-                        ["cat-file", "blob", fields[3]], cwd=wt, filesystem_io=True
+                        ["cat-file", "blob", rec.new_oid], cwd=wt, filesystem_io=True
                     )
                     if blob.stdout == os.readlink(target):
                         continue
@@ -3063,12 +3086,17 @@ class GitWorktreeSandbox:
             merged_prot = sorted({*boundary.unauthorized_protected, *sym_prot})
             merged_out = sorted({*boundary.outside_allowed, *sym_out})
             reasons = [r for r in (boundary.reason, *sym_reasons) if r]
-            full_boundary = PathBoundaryCheck(
-                passed=False,
-                changed_files=boundary.changed_files,
-                unauthorized_protected=merged_prot,
-                outside_allowed=merged_out,
-                reason="; ".join(reasons),
+            if sym_prot or sym_out or sym_reasons:
+                violations.append(BoundaryNonWaivableReason.SYMLINK_ESCAPE)
+            full_boundary = PathBoundaryCheck.model_validate(
+                {
+                    **boundary.model_dump(),
+                    "passed": False,
+                    "unauthorized_protected": merged_prot,
+                    "outside_allowed": merged_out,
+                    "nonwaivable_reasons": sorted(set(boundary.nonwaivable_reasons + violations)),
+                    "reason": "; ".join(reasons),
+                }
             )
             return ConflictStageResult(
                 ok=False,
@@ -3556,6 +3584,7 @@ class GitWorktreeSandbox:
         """Collect raw NUL-delimited changed, untracked, and hidden `.gitignore` paths."""
         working_records = self._collect_raw_diff_records(worktree_path, [base_sha])
         cached_records = self._collect_raw_diff_records(worktree_path, ["--cached", base_sha])
+        head_records = self._collect_raw_diff_records(worktree_path, [base_sha, "HEAD"])
         untracked = self._split_nul_paths(
             self._run_git(
                 ["ls-files", "--others", "--exclude-standard", "-z"],
@@ -3566,6 +3595,7 @@ class GitWorktreeSandbox:
             {
                 item
                 for item in (
+                    *(rec.raw_path for rec in head_records),
                     *(rec.raw_path for rec in working_records),
                     *(rec.raw_path for rec in cached_records),
                     *untracked,
@@ -3869,6 +3899,7 @@ class GitWorktreeSandbox:
         *,
         grant: BoundaryApprovalGrant | None = None,
         spec_sha: str | None = None,
+        expected_head_sha: str | None = None,
     ) -> PathBoundaryCheck:
         """Inspect diff paths against layered boundary policy, security guards, and grants."""
         working_records = self._collect_raw_diff_records(worktree_path, [base_sha])
@@ -3885,6 +3916,7 @@ class GitWorktreeSandbox:
             {
                 item
                 for item in (
+                    *(rec.raw_path for rec in head_records),
                     *(rec.raw_path for rec in working_records),
                     *(rec.raw_path for rec in cached_records),
                     *raw_untracked,
@@ -3904,6 +3936,17 @@ class GitWorktreeSandbox:
         extra_outside: set[str] = set()
         extra_reasons: list[str] = []
 
+        if expected_head_sha is not None and (
+            self.get_head_sha(worktree_path) != expected_head_sha
+            or raw_untracked
+            or self._collect_raw_diff_records(worktree_path, ["HEAD"])
+            or self._collect_raw_diff_records(worktree_path, ["--cached", "HEAD"])
+        ):
+            nonwaivable.add(BoundaryNonWaivableReason.UNCOMMITTED_OR_INCOMPLETE_TREE)
+            extra_reasons.append(
+                "Candidate HEAD, index and worktree do not match the pinned commit"
+            )
+        nonwaivable.update(self._contract_violations(spec, raw_changed))
         if raw_newly_ignored:
             nonwaivable.add(BoundaryNonWaivableReason.UNTRUSTED_IGNORED_INPUT)
             suspicious_ignored: list[str] = []
@@ -3954,7 +3997,7 @@ class GitWorktreeSandbox:
         status_by_key: dict[str, FileChangeKind] = {}
         for rec in working_records:
             status_by_key[rec.display_path] = _status_code_to_change_kind(rec.status_code)
-        for rec in cached_records:
+        for rec in (*cached_records, *head_records):
             status_by_key.setdefault(rec.display_path, _status_code_to_change_kind(rec.status_code))
         for raw_item in (*raw_untracked, *hidden_gitignores, *raw_newly_ignored):
             if raw_item and raw_item != ".":
@@ -4797,6 +4840,27 @@ class GitWorktreeSandbox:
         cache_dir: Path | None = None,
     ) -> CommandExecutionResult:
         """Execute `verify_cmd` in `worktree_path` with sanitized env, cache isolation & retry."""
+        # Cache classification permits retention, never execution. Provision dependencies
+        # via verify_cmd on a detached candidate if any ignored inputs are present.
+        if (worktree_path / ".git").exists() and self._collect_ignored_porcelain_paths(
+            worktree_path
+        ):
+            with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
+                return self._run_verify_command(
+                    clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                )
+        return self._run_verify_command(
+            worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+        )
+
+    def _run_verify_command(
+        self,
+        worktree_path: Path,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        cache_dir: Path | None,
+    ) -> CommandExecutionResult:
         from forgecruise.detect import strip_host_toolchain_env
 
         extra_env: dict[str, str] = {
@@ -5157,17 +5221,7 @@ class GitWorktreeSandbox:
         if anc.returncode == 0:
             return self._invoke_run_verify(worktree_path, verify_cmd, stop_event=stop_event)
 
-        base_state_dir = self.state_dir or self.worktrees_root.parent
-        scratch_root = base_state_dir / "trial-merge-scratch"
-        scratch_root.mkdir(parents=True, exist_ok=True)
-        scratch_dir = scratch_root / uuid4().hex
-
-        try:
-            with self.repo_locks.git_admin():
-                self._run_git(
-                    ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
-                    check=True,
-                )
+        with self._verification_checkout(head_sha) as scratch_dir:
             merge_proc = self._run_git(
                 [
                     "-c",
@@ -5193,6 +5247,22 @@ class GitWorktreeSandbox:
                     duration_ms=0,
                 )
             return self._invoke_run_verify(scratch_dir, verify_cmd, stop_event=stop_event)
+
+    @contextmanager
+    def _verification_checkout(self, head_sha: str) -> Iterator[Path]:
+        """Check out only committed inputs, never copying ignored dependencies from Coding."""
+        base_state_dir = self.state_dir or self.worktrees_root.parent
+        scratch_root = base_state_dir / "trial-merge-scratch"
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        scratch_dir = scratch_root / uuid4().hex
+
+        try:
+            with self.repo_locks.git_admin():
+                self._run_git(
+                    ["worktree", "add", "--detach", "--", str(scratch_dir), head_sha],
+                    check=True,
+                )
+            yield scratch_dir
         finally:
             with self.repo_locks.git_admin():
                 if scratch_dir.exists():

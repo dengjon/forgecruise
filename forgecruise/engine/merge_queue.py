@@ -235,6 +235,8 @@ class MergeQueue:
             if fresh.in_lock_pr_error is not None:
                 return pause(fresh.in_lock_pr_error)
             cur_target_sha = fresh.cur_target_sha
+            if regated := self.runtime.regate_promotion(spec, run, cur_target_sha):
+                return MergeOutcome(run=regated)
             drift_conflict_err = fresh.conflict_err
             drift_conflict_info = fresh.conflict_info
             drift_failure = fresh.verify_failure

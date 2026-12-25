@@ -2156,6 +2156,78 @@ class ReviewOrchestrator:
         self.review_timeout_sec = review_timeout_sec
         self.agent_call_semaphore = agent_call_semaphore
 
+    def council_invoker(
+        self,
+        *,
+        spec: SpecContract,
+        worktree_path: Path,
+        head_sha: str,
+        boundary_check: PathBoundaryCheck | None,
+        test_integrity_mode: TestIntegrityMode,
+        prev_head_sha: str | None,
+        delivered: threading.Event | None = None,
+    ) -> Callable[..., ReviewResult]:
+        """Bind identical engine evidence to every seat, including retries and failover."""
+        delta = (
+            self._resolve_pinned_manifest(
+                worktree_path=worktree_path, from_sha=prev_head_sha, to_sha=head_sha
+            )
+            if prev_head_sha
+            else []
+        )
+        evidence = boundary_check
+        if delta:
+            incremental = _build_delta_boundary_check(
+                spec=spec,
+                delta_manifest=delta,
+                delta_changed_files=[],
+                cumulative_boundary=boundary_check,
+                boundary_policy=self._resolve_boundary_policy(),
+                test_integrity_mode=test_integrity_mode,
+            )
+            assert incremental is not None
+            # Full Council scope must also cover tests added then weakened or removed.
+            if evidence is None:
+                evidence = incremental
+            else:
+                evidence = evidence.model_copy(
+                    update={
+                        "modified_or_deleted_test_files": sorted(
+                            set(evidence.modified_or_deleted_test_files)
+                            | set(incremental.modified_or_deleted_test_files)
+                        ),
+                        "verification_control_files": incremental.verification_control_files,
+                        "advisory_outside_allowed": sorted(
+                            set(evidence.advisory_outside_allowed)
+                            | set(incremental.advisory_outside_allowed)
+                        ),
+                    }
+                )
+
+        def invoke(
+            runner: AgentRunner,
+            request: ReviewRequest,
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> ReviewResult:
+            bound = request.model_copy(
+                update={
+                    "boundary_check": evidence.model_copy(deep=True)
+                    if evidence is not None
+                    else None,
+                    "test_integrity_mode": test_integrity_mode,
+                    "prev_head_sha": prev_head_sha,
+                    "delta_diff_manifest": list(delta),
+                    "delta_changed_files": [entry.path for entry in delta],
+                }
+            )
+            result = self._invoke_review_once(runner, bound, stop_event=stop_event)
+            if delivered is not None and bound.boundary_check is not None:
+                delivered.set()
+            return result
+
+        return invoke
+
     def _invoke_review_once(
         self,
         runner: AgentRunner,
@@ -3534,6 +3606,7 @@ class ReviewOrchestrator:
                         )
                     return None
 
+                delivered = threading.Event()
                 council_result = execute_council_seats(
                     plan=council_plan,
                     run_id=run_id,
@@ -3558,12 +3631,26 @@ class ReviewOrchestrator:
                     runner_for_member_fn=seat_runner_fn,
                     member_targets=council_member_targets,
                     primary_target=council_primary_target,
-                    invoke_fn=self._invoke_review_once,
+                    invoke_fn=self.council_invoker(
+                        spec=spec,
+                        worktree_path=worktree_path,
+                        head_sha=head_sha,
+                        boundary_check=effective_boundary,
+                        test_integrity_mode=effective_test_integrity_mode,
+                        prev_head_sha=prev_head_sha,
+                        delivered=delivered,
+                    ),
                     stop_event=stop_event,
                     agent_call_semaphore=self.agent_call_semaphore,
                     worktree_integrity_check=_check_worktree_integrity,
                     transient_retry_delays=_REVIEW_RETRY_DELAYS,
                 )
+                if (
+                    council_result.complete
+                    and effective_boundary is not None
+                    and not delivered.is_set()
+                ):
+                    raise RuntimeError("Council completed without delivering boundary evidence")
                 raw_result = council_result.merged_result
             else:
                 request = ReviewRequest(

@@ -510,12 +510,11 @@ def project_spec_views(
             )
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             if is_remote_owned:
-                remote_host = boundary_pause.executor_host or "owner-host"
-                suggested_cli = (
-                    f"Remote pause on {remote_host} (approve-boundary is owner-host-only; "
-                    f"approve on {remote_host} or run "
-                    f"forgecruise run retry {quoted_spec}{safe_project_flag})"
-                )
+                # Ownership prose belongs in the pause panel. Retain a single inert
+                # host label for CLI clients only when it is a plain hostname.
+                host = boundary_pause.executor_host or ""
+                label = f" # {host}" if re.fullmatch(r"[A-Za-z0-9_.-]+", host) else ""
+                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}{label}"
             elif (
                 boundary_pause.waivable
                 and boundary_pause.run_id
@@ -731,17 +730,33 @@ def redact_spec_view(view: SpecView) -> SpecView:
     )
 
 
+def _redacted_run_paths(run: RunRecord) -> dict[str, Any]:
+    grant = run.boundary_approval
+    return {
+        "changed_files": [redact_text(path) for path in run.changed_files],
+        "boundary_approval": grant.model_copy(
+            update={
+                "approved_entries": [
+                    entry.model_copy(update={"path": redact_text(entry.path)})
+                    for entry in grant.approved_entries
+                ]
+            }
+        )
+        if grant
+        else None,
+        "boundary_check": redact_path_boundary_check(run.boundary_check)
+        if run.boundary_check
+        else None,
+    }
+
+
 def redact_run_record(run: RunRecord) -> RunRecord:
     """Return a copy of `run` with secrets redacted from reason, boundary, and URL fields."""
     return run.model_copy(
         update={
             "status_reason": redact_text(run.status_reason),
             "pr_url": redact_optional_text(run.pr_url),
-            "boundary_check": (
-                redact_path_boundary_check(run.boundary_check)
-                if run.boundary_check is not None
-                else None
-            ),
+            **_redacted_run_paths(run),
         }
     )
 
@@ -801,11 +816,7 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         update={
             "status_reason": redact_text(detail.status_reason),
             "pr_url": redact_optional_text(detail.pr_url),
-            "boundary_check": (
-                redact_path_boundary_check(detail.boundary_check)
-                if detail.boundary_check is not None
-                else None
-            ),
+            **_redacted_run_paths(detail),
             "steps": steps,
             "findings": findings,
         }

@@ -153,6 +153,16 @@ def run_handoff_worktree(
         raise PathBoundaryViolationError(boundary)
     msg = commit_message or f"{spec.kind.value}: {spec.title} ({spec.id})"
     head = runtime.sandbox.commit_all(worktree_path, msg)
+    committed = runtime.sandbox.check_path_boundaries(
+        worktree_path,
+        base,
+        spec,
+        grant=grant,
+        spec_sha=spec_sha or compute_spec_sha(spec),
+        expected_head_sha=head,
+    )
+    if not committed.passed:
+        raise PathBoundaryViolationError(committed)
     resolved_branch = branch_name or f"fc/{spec.id}-{spec.slug}"
     diff_text = runtime.sandbox.get_diff(worktree_path, base)
     local_review_passed = bool(reviewed_head_sha and reviewed_head_sha.strip() == head)
@@ -397,37 +407,7 @@ def _validate_boundary_resume_context(
 
     if not latest.worktree_path:
         raise ValueError(f"Paused run {latest.id} ({spec.id}) has no retained worktree_path.")
-    wt_path = Path(latest.worktree_path)
-    if not wt_path.is_dir():
-        raise ValueError(
-            f"Retained worktree for {spec.id} ({latest.id}) does not exist at {wt_path}."
-        )
-    if wt_path.resolve() == runtime.repo_root.resolve():
-        raise ValueError(
-            f"Refusing boundary approval against primary repository checkout ({wt_path})."
-        )
-
-    branch_proc = runtime.run_target_git(
-        ["symbolic-ref", "--short", "-q", "HEAD"], cwd=wt_path, check=False
-    )
-    current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
-    if current_branch != latest.branch_name:
-        raise ValueError(
-            f"Worktree branch mismatch for {spec.id} ({latest.id}): "
-            f"expected {latest.branch_name!r}, found {current_branch!r}."
-        )
-    live_head = runtime.sandbox.get_head_sha(wt_path).strip().lower()
-    if live_head != normalized_sha:
-        raise ValueError(
-            f"Worktree HEAD drifted for {spec.id} ({latest.id}): "
-            f"expected {normalized_sha}, worktree HEAD is {live_head}."
-        )
-    dirty_proc = runtime.run_target_git(["status", "--porcelain"], cwd=wt_path, check=False)
-    if dirty_proc.returncode != 0 or dirty_proc.stdout.strip():
-        raise ValueError(
-            f"Retained worktree for {spec.id} ({latest.id}) is not clean; "
-            "refusing boundary approval over uncommitted edits."
-        )
+    wt_path = runtime.validate_retained_worktree(latest)
 
     policy_digest = runtime.boundary_policy_digest()
     if spec.is_promotion:
@@ -474,27 +454,27 @@ def _validate_boundary_resume_context(
         if ev_payload.get("gate") != NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value:
             continue
         paused_spec_sha = ev_payload.get("spec_sha")
-        if (
-            isinstance(paused_spec_sha, str)
-            and paused_spec_sha
-            and paused_spec_sha != effective_spec_sha
-        ):
+        if ev_payload.get("head_sha") != latest.head_sha:
+            raise ValueError(f"Missing or stale Gate #2 HEAD evidence for {latest.id}")
+        if paused_spec_sha != effective_spec_sha:
             raise ValueError(
                 f"Spec contract or Promotion envelope drifted since Gate #2 pause on {spec.id} "
                 f"({latest.id}); retry instead."
             )
         paused_policy = ev_payload.get("policy_digest")
-        if isinstance(paused_policy, str) and paused_policy and paused_policy != policy_digest:
+        if paused_policy != policy_digest:
             raise ValueError(
                 f"Boundary policy changed since Gate #2 pause on {spec.id} ({latest.id}); "
                 "retry to re-evaluate under the updated policy."
             )
         paused_base = ev_payload.get("base_sha")
-        if isinstance(paused_base, str) and paused_base and paused_base != latest.base_sha:
+        if paused_base != latest.base_sha:
             raise ValueError(
                 f"Base SHA mismatch since Gate #2 pause on {spec.id} ({latest.id}); retry instead."
             )
         break
+    else:
+        raise ValueError(f"Missing Gate #2 pause evidence for {latest.id}. Retry instead.")
 
     live_check = runtime.sandbox.check_path_boundaries(
         wt_path,
@@ -935,6 +915,14 @@ def run_approve_pr(
     immediate = resolve_subprocess_stop_event(stop_event)
     if immediate is not None and immediate.is_set():
         raise ValueError("Approval cancelled")
+    if spec.is_promotion and run.boundary_approval is not None:
+        if runtime.has_target_origin():
+            runtime.fetch_target_origin()
+        with runtime.repo_locks.merge_branch(spec.target_branch):
+            if paused := runtime.regate_promotion(
+                spec, run, runtime.resolve_target_branch_sha(spec.target_branch)
+            ):
+                return paused
     if reason := runtime.approval_error(spec, run):
         runtime.pause_cb(spec, run, reason)
         raise ValueError(reason)

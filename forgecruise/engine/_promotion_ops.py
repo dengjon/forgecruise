@@ -31,7 +31,7 @@ from forgecruise.models import (
 from forgecruise.review import build_issue_ledger
 
 if TYPE_CHECKING:
-    from forgecruise.engine.promotion import PromotionCoordinator
+    from forgecruise.engine.promotion import PromotionCoordinator, PromotionEnvelope
 
 
 def resolve_remote_branch_sha(runtime: EngineRuntime, branch: str) -> str | None:
@@ -116,7 +116,7 @@ def check_promotion_source_drift(
 
 
 def compute_promotion_envelope_and_digest(
-    coordinator: PromotionCoordinator,
+    coordinator: PromotionEnvelope,
     spec: SpecContract,
     *,
     source_sha: str,

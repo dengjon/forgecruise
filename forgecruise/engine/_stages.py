@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from forgecruise.config import WorkerRole
 from forgecruise.engine._coding import CodingExecutor, SpecImmutabilityGuard
+from forgecruise.engine._conflict_resolve import has_committed_conflict_resolution
 from forgecruise.engine._converge_stage import run_converge_stage
 from forgecruise.engine._convergence_ops import build_post_convergence_pr_context
 from forgecruise.engine._drift import land_or_gate_with_drift_autofix
@@ -115,6 +116,7 @@ def _finalize_dispatch_handoff(
         out.base_sha,
         spec,
         grant=run.boundary_approval,
+        expected_head_sha=head_sha,
         spec_sha=spec_sha,
     )
     if not recheck.passed:
@@ -496,6 +498,10 @@ def run_boundary_resumed_spec(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Resume a Gate #2 boundary-approved run directly into `ConvergenceLoop` (no re-coding)."""
+    try:
+        runtime.validate_retained_worktree(run)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return runtime.pause_cb(spec, run, f"Cannot resume boundary approval: {exc}")
     prev_head_sha = _lookup_paused_prev_head_sha(runtime, run)
     if spec.is_promotion:
         return promotion.resume_promotion_after_boundary_approval(
@@ -576,6 +582,9 @@ def run_boundary_resumed_spec(
         )
 
     # RunStage.FULL or RunStage.CONVERGE
+    post_conflict = has_committed_conflict_resolution(
+        runtime, spec_id=spec.id, branch_name=run.branch_name
+    )
     c_cmd = runtime.resolve_verify_cmd(spec, stage="converge")
     coding_runner = runtime.converge_runner
     review_runner = runtime.converge_review_runner
@@ -588,6 +597,8 @@ def run_boundary_resumed_spec(
         coding_runner=coding_runner,
         review_runner=review_runner,
         sync_pr=True,
+        force_push=not post_conflict,
+        sync_pr_after_local_checks=post_conflict,
         check_remote_ci=True,
         commit_round0=False,
         skip_review=False,
@@ -605,6 +616,7 @@ def run_boundary_resumed_spec(
         initial_pr=existing_pr,
         initial_round=run.autofix_round,
         initial_prev_head_sha=prev_head_sha,
+        conflict_reentry_full_and_delta=post_conflict,
         initial_frozen_ledger=frozen_ledger,
         stop_event=stop_event,
     )

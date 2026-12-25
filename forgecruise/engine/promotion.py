@@ -35,15 +35,11 @@ from forgecruise.specs import _exact_spec_id_in_text
 from forgecruise.workspace import WorkspaceError
 
 
-class PromotionCoordinator:
-    """Drains, audits, reviews, and lands integration branch promotions via shared primitives."""
+class PromotionEnvelope:
+    """Resolve Promotion membership and authorization without constructing a merge queue."""
 
-    def __init__(
-        self, runtime: EngineRuntime, convergence: ConvergenceLoop, merge_queue: MergeQueue
-    ) -> None:
+    def __init__(self, runtime: EngineRuntime) -> None:
         self.runtime = runtime
-        self.convergence = convergence
-        self.merge_queue = merge_queue
 
     def _prior_promoted_source_heads(
         self, source_branch: str, target_branch: str, all_specs: list[SpecContract]
@@ -182,6 +178,17 @@ class PromotionCoordinator:
             target_sha=target_sha,
             audit_base_sha=audit_base_sha,
         )
+
+
+class PromotionCoordinator(PromotionEnvelope):
+    """Drains, audits, reviews, and lands integration branch promotions via shared primitives."""
+
+    def __init__(
+        self, runtime: EngineRuntime, convergence: ConvergenceLoop, merge_queue: MergeQueue
+    ) -> None:
+        super().__init__(runtime)
+        self.convergence = convergence
+        self.merge_queue = merge_queue
 
     def render_promotion_pr_body(
         self,

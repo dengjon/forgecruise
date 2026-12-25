@@ -182,13 +182,20 @@ class ConvergenceLoop:
                 return False
             run, base_sha, head_sha = c_res.run, c_res.base_sha, c_res.head_sha
             current_pr, skip_local = None, False
-            reentry_state = begin_conflict_reentry_state(reentry_state, prev_head_sha)
+            reentry_state = begin_conflict_reentry_state(
+                reentry_state, prev_head_sha or c_res.previous_head_sha
+            )
             skip_next_commit, first_iter = True, False
             cfg = build_post_conflict_convergence_cfg(cfg)
             return True
 
         while True:
             effective_spec_sha = _resolve_spec_sha(base_sha, head_sha)
+            review_baseline = (
+                reentry_state.delta_baseline_head_sha
+                if reentry_state and reentry_state.pending_delta
+                else prev_head_sha
+            )
             if not first_iter:
                 skip_local = False
 
@@ -207,7 +214,9 @@ class ConvergenceLoop:
                 initial_round=initial_round,
                 first_iter=first_iter,
                 skip_next_commit=skip_next_commit,
-                prev_head_sha=prev_head_sha,
+                # Persist the oldest outstanding delta baseline in the Gate #2 event.
+                # Resume conservatively replays both passes on the newly approved tree.
+                prev_head_sha=review_baseline,
                 immutability_guard=immutability_guard,
                 cfg=cfg,
                 boundary_spec_sha_resolver=boundary_spec_sha_resolver,
@@ -386,6 +395,7 @@ class ConvergenceLoop:
                     skip_local,
                     notes,
                     stop_event,
+                    review_baseline,
                 )
                 return outcome if ok else _fail(run)
 

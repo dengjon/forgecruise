@@ -436,6 +436,93 @@ class EngineRuntime:
         ]
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
+    def validate_retained_worktree(self, run: RunRecord) -> Path:
+        """Verify both directions of Git's linked-worktree registration before reuse."""
+        wt = Path(run.worktree_path or "")
+        expected = self.sandbox.worktree_path_for(run.spec_id).absolute()
+        if (
+            not wt.is_dir()
+            or wt.absolute() != expected
+            or wt.resolve() != expected
+            or wt.resolve() == self.repo_root.resolve()
+            or (wt / ".git").is_symlink()
+        ):
+            raise ValueError(f"Invalid managed worktree for {run.id}: {wt}")
+        common = Path(
+            self.run_target_git(
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=True
+            ).stdout.rstrip("\n")
+        ).resolve()
+        admin = Path(
+            self.run_target_git(
+                ["rev-parse", "--absolute-git-dir"], cwd=wt, check=True
+            ).stdout.rstrip("\n")
+        ).resolve()
+        if (
+            admin.parent != common / "worktrees"
+            or (admin / "gitdir").is_symlink()
+            or (admin / "gitdir").read_text().rstrip("\n") != str(wt / ".git")
+            or self.run_target_git(
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt, check=True
+            ).stdout.rstrip("\n")
+            != str(common)
+        ):
+            raise ValueError(f"Worktree is not registered to the managed repository: {wt}")
+        branch = self.run_target_git(["symbolic-ref", "-q", "HEAD"], cwd=wt)
+        if branch.stdout.strip() != f"refs/heads/{run.branch_name}":
+            raise ValueError(f"Worktree branch mismatch for {run.id}")
+        if self.sandbox.get_head_sha(wt) != run.head_sha:
+            raise ValueError(f"Worktree HEAD drifted for {run.id}")
+        if self.run_target_git(
+            ["status", "--porcelain", "--untracked-files=all"], cwd=wt, check=True
+        ).stdout:
+            raise ValueError(f"Retained worktree for {run.id} is not clean")
+        return wt
+
+    def regate_promotion(
+        self, spec: SpecContract, run: RunRecord, target_sha: str
+    ) -> RunRecord | None:
+        """Re-evaluate a grant against the live member envelope before host writes."""
+        from forgecruise.engine.promotion import PromotionEnvelope
+
+        grant = run.boundary_approval
+        if not spec.is_promotion or grant is None:
+            return None
+        current = self.spec_store.get_spec(spec.id)
+        if not run.head_sha or not run.base_sha or not current.is_promotion:
+            return self.pause_cb(spec, run, "Missing Promotion authorization inputs")
+        _, envelope, digest = PromotionEnvelope(self).compute_promotion_envelope_and_digest(
+            current, source_sha=run.head_sha, target_sha=target_sha, audit_base_sha=run.base_sha
+        )
+        if digest == grant.spec_sha:
+            return None
+        reason = (
+            "Promotion target or member envelope changed. Fresh Gate #2 authorization required."
+        )
+        invalidated = run.model_copy(
+            update={
+                "boundary_approval": None,
+                "pr_approved": False,
+                "pause_revision": run.pause_revision + 1,
+            }
+        )
+        boundary = None
+        if run.worktree_path:
+            wt = self.validate_retained_worktree(run)
+            boundary = self.sandbox.check_path_boundaries(
+                wt, run.base_sha, envelope, spec_sha=digest
+            )
+            if boundary.passed:
+                boundary = None
+        return self.pause_path(
+            current,
+            invalidated,
+            reason,
+            handoff_stage=HandoffStage.CONVERGE,
+            boundary_check=boundary,
+            spec_sha=digest,
+        )
+
     def approval_error(self, spec: SpecContract, run: RunRecord) -> str | None:
         current = self.spec_store.get_spec(spec.id)
         if (
