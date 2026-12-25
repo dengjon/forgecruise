@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from functools import cache
 from typing import Any
 
 from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
@@ -37,6 +38,28 @@ from forgecruise.workspace import WorkspaceError, paths_may_overlap
 ACTIVE_CLAIM_STATES = frozenset(
     {HandoffState.CLAIMING, HandoffState.RUNNING, HandoffState.CONVERGING}
 )
+
+
+PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
+
+
+def dispatch_promotion_check(runtime: EngineRuntime, check: PromotionCheck) -> PromotionCheck:
+    """Refresh once per dispatch pass, leaving pending-work inspection read-only."""
+
+    @cache
+    def refs_available() -> bool:
+        # Execution's fetch is unreachable if stale refs hide a previous external merge.
+        if runtime.should_check_remote_publication():
+            try:
+                runtime.fetch_target_origin()
+            except (WorkspaceError, OSError):
+                return False
+        return True
+
+    def drained(spec: SpecContract, specs: list[SpecContract]) -> bool:
+        return refs_available() and check(spec, specs)
+
+    return drained
 
 
 def has_branch_promotion_conflict(
@@ -257,7 +280,7 @@ def plan_ready_phase2(
     latest: RunRecord | None,
     effective_role: WorkerRole,
     pr_cache: dict[tuple[str, int | None], PullRequestInfo | None],
-    is_promotion_drained: Callable[[SpecContract, list[SpecContract]], bool],
+    is_promotion_drained: PromotionCheck,
     make_plan: Callable[..., Any],
 ) -> Any | None:
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""

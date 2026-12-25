@@ -59,7 +59,6 @@ from forgecruise.handoff import (
     GitStateChannel,
     HandoffError,
 )
-from forgecruise.hosts import GitHostError
 from forgecruise.models import (
     BoundaryApprovalGrant,
     BoundaryNonWaivableReason,
@@ -1407,7 +1406,8 @@ class EngineRuntime:
                 return None
         try:
             pr = self.host.get_pull_request(branch_name=run.branch_name, pr_number=run.pr_number)
-        except (GitHostError, WorkspaceError, OSError):
+        except Exception:
+            # Adapter transport and payload decoding failures both leave publication unknown.
             return None
         if (run.pr_number is not None and (not pr or pr.number != run.pr_number)) or (
             pr and not pr.head_sha

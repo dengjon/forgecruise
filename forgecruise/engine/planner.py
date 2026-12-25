@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from forgecruise.config import WorkerRole
 from forgecruise.engine._helpers import _matches_owner, _normalize_worker_role
 from forgecruise.engine._planner_rules import (
+    PromotionCheck,
     cached_get_pr,
     collect_active_running_specs,
+    dispatch_promotion_check,
     filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
     format_pending_work_item,
@@ -64,12 +66,7 @@ class WorkPlan:
 class WorkPlanner:
     """Plans pending work, enforces `depends_on` & exclusivity, and caches per-tick PR lookups."""
 
-    def __init__(
-        self,
-        runtime: EngineRuntime,
-        *,
-        is_promotion_drained: Callable[[SpecContract, list[SpecContract]], bool],
-    ) -> None:
+    def __init__(self, runtime: EngineRuntime, *, is_promotion_drained: PromotionCheck) -> None:
         self.runtime = runtime
         self._is_promotion_drained = is_promotion_drained
         self._last_plans_by_spec: dict[str, WorkPlan] = {}
@@ -180,11 +177,13 @@ class WorkPlanner:
         effective_role: WorkerRole,
         effective_owner: str | None,
         normalized_spec_id: str | None,
+        promotion_check: PromotionCheck | None = None,
     ) -> list[WorkPlan]:
         by_id = {spec.id: spec for spec in specs}
         plans: list[WorkPlan] = []
         queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
+        promotion_drained = promotion_check or self._is_promotion_drained
 
         pending_boundary_by_spec: dict[str, list[ControlIntent]] = {}
         for pending_intent in self.runtime.store.list_pending_intents(limit=None):
@@ -205,7 +204,7 @@ class WorkPlanner:
                 latest_run = self.runtime.store.get_latest_run_for_spec(spec.id)
                 spec_env = envelopes_by_id.get(spec.id.upper())
                 deps_ok = self.runtime.are_dependencies_merged(spec, by_id)
-                promo_drained = not spec.is_promotion or self._is_promotion_drained(spec, specs)
+                promo_drained = not spec.is_promotion or promotion_drained(spec, specs)
                 for b_intent in b_intents:
                     b_plan = plan_boundary_resume(
                         self.runtime,
@@ -264,7 +263,7 @@ class WorkPlanner:
                 latest=self.runtime.store.get_latest_run_for_spec(spec.id),
                 effective_role=effective_role,
                 pr_cache=pr_cache,
-                is_promotion_drained=self._is_promotion_drained,
+                is_promotion_drained=promotion_drained,
                 make_plan=WorkPlan,
             )
             if plan2 is not None:
@@ -332,6 +331,7 @@ class WorkPlanner:
             effective_role=role,
             effective_owner=owner,
             normalized_spec_id=norm_id,
+            promotion_check=dispatch_promotion_check(self.runtime, self._is_promotion_drained),
         )
         executable = {
             p.spec.id: p
