@@ -278,7 +278,8 @@ class PromotionCoordinator(PromotionEnvelope):
                     self.runtime.store.update_run(claimed_run.model_copy(update=upd))
                 raise
 
-        self.runtime.fetch_target_origin()
+        if self.runtime.should_check_remote_publication():
+            self.runtime.fetch_target_origin()
         if self.runtime.handoff_enabled():
             self.runtime.sync_local_target_branch_from_origin(target_branch)
 

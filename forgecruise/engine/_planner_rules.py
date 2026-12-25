@@ -14,7 +14,7 @@ from forgecruise.engine._conflict_resolve import (
     probe_pinned_conflict,
     replay_conflict_attempts,
 )
-from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
+from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC, PromotionAuthError
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
@@ -56,8 +56,43 @@ def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bo
     )
 
 
+def rotate_promotions(ordered: list[SpecContract], promotion_ids: set[str], cursor: int) -> int:
+    """Share the bounded refresh budget across passes without reordering ordinary work."""
+    positions = [i for i, spec in enumerate(ordered) if spec.id in promotion_ids]
+    if len(positions) < 2:
+        return cursor
+    offset = cursor % len(positions)
+    rotated = [ordered[i] for i in positions[offset:] + positions[:offset]]
+    for pos, spec in zip(positions, rotated, strict=True):
+        ordered[pos] = spec
+    return (offset + 1) % len(positions)
+
+
+def dispatch_conflict_reason(
+    runtime: EngineRuntime,
+    candidate: SpecContract,
+    pool: Sequence[SpecContract],
+    *,
+    check_paths: bool,
+) -> str | None:
+    if has_branch_promotion_conflict(candidate, pool):
+        label = candidate.promote_from or candidate.target_branch
+        return f"Deferred due to Promotion branch exclusivity on {label!r}."
+    if check_paths:
+        overlap = find_path_overlap_conflict(runtime, candidate, pool)
+        if overlap is not None:
+            return (
+                f"Deferred due to allowed_paths overlap with active Spec "
+                f"{overlap} on {candidate.target_branch!r}."
+            )
+    return None
+
+
 def dispatch_promotion_check(
-    runtime: EngineRuntime, check: PromotionCheck, stop_event: threading.Event | None
+    runtime: EngineRuntime,
+    check: PromotionCheck,
+    stop_event: threading.Event | None,
+    deferred: list[tuple[str, str]],
 ) -> PromotionCheck:
     """Bound the total remote refresh time across eligible promotions in this pass."""
     deadline: float | None = None
@@ -77,6 +112,9 @@ def dispatch_promotion_check(
                     stop_event=stop_event,
                     timeout_sec=remaining,
                 )
+            except PromotionAuthError as exc:
+                deferred.append((spec.id, str(exc)))
+                return False
             except (WorkspaceError, OSError):
                 return False
         return check(spec, specs)

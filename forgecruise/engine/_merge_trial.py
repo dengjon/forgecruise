@@ -20,6 +20,7 @@ from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import (
     CheckStatus,
     CommandExecutionResult,
+    MergeStrategy,
     PathBoundaryCheck,
     PullRequestInfo,
     PullRequestState,
@@ -448,11 +449,12 @@ def evaluate_branch_freshness_in_lock(
     target_unchanged = is_target_unchanged(
         runtime, base_sha or run.base_sha, cur_target_sha, run.branch_name, pinned_head_sha
     )
-    if (
-        target_unchanged
-        and in_lock_pr.mergeable
-        and (spec.is_promotion or cur_target_sha == run.base_sha)
-    ):
+    # Even on an unchanged base, rebase drops merge commits and their resolutions.
+    needs_tree_audit = not spec.is_promotion and (
+        cur_target_sha != run.base_sha
+        or runtime.resolve_merge_strategy(spec) == MergeStrategy.REBASE
+    )
+    if target_unchanged and in_lock_pr.mergeable and not needs_tree_audit:
         return BranchFreshnessResult(
             run=run,
             trial=trial,
@@ -490,7 +492,7 @@ def evaluate_branch_freshness_in_lock(
                 ),
             ),
         )
-    if not spec.is_promotion and in_lock_pr.mergeable and cur_target_sha != run.base_sha:
+    if needs_tree_audit and in_lock_pr.mergeable:
         current = runtime.spec_store.get_spec(spec.id)
         trial = runtime.audit_merge_tree(
             current,

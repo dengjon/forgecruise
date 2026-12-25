@@ -222,6 +222,11 @@ class EngineRuntime:
         return self.git_ops.resolve_target_branch_sha(target_branch)
 
     def resolve_live_pr_head_sha(self, branch_name: str, pr: PullRequestInfo) -> str | None:
+        if not self.should_check_remote_publication():
+            try:
+                return self.sandbox.resolve_local_branch_sha(branch_name)
+            except WorkspaceError:
+                return None
         return self.git_ops.resolve_live_pr_head_sha(branch_name, pr)
 
     def safe_get_pull_request(

@@ -518,16 +518,14 @@ def project_spec_views(
             is_remote_owned = (is_git_state or use_handoff) and not is_local_owner
             boundary_pause = boundary_pause.model_copy(update={"remote_owned": is_remote_owned})
             if is_remote_owned:
-                # Ownership prose belongs in the pause panel. Retain a single inert
-                # host label for CLI clients only when it is a plain, non-secret hostname.
+                # Keep guidance inert even if a client offers copy-to-shell.
                 host = boundary_pause.executor_host or ""
-                safe_host = redact_text(host)
                 label = (
-                    f" # {safe_host}"
-                    if safe_host == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
+                    f" ({host})"
+                    if redact_text(host) == host and re.fullmatch(r"[A-Za-z0-9_.-]+", host)
                     else ""
                 )
-                suggested_cli = f"forgecruise run retry {quoted_spec}{safe_project_flag}{label}"
+                suggested_cli = f"# Resolve this boundary pause on the owner host{label}."
             elif (
                 boundary_pause.waivable
                 and boundary_pause.run_id

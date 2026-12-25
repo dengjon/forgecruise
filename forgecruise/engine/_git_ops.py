@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
+from concurrent.futures import Future
 from copy import copy
 from pathlib import Path
 
 from forgecruise.handoff import _git_subprocess_env
 from forgecruise.hosts import BitbucketAdapter, GitHostError, GitHubCLIAdapter, GitLabAdapter
-from forgecruise.hosts._common import check_branch_arg
+from forgecruise.hosts._common import SubprocessFn, check_branch_arg
 from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter
 from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
 from forgecruise.hosts.local import LocalGitAdapter
@@ -24,6 +26,10 @@ PROMOTION_FETCH_TIMEOUT_SEC = 5.0
 
 class PromotionRefMissing(WorkspaceError):
     """Origin definitively reported a missing source or target."""
+
+
+class PromotionAuthError(WorkspaceError):
+    """The configured adapter could not authenticate a promotion refresh."""
 
 
 class TargetGitOps:
@@ -41,6 +47,7 @@ class TargetGitOps:
         self.sandbox = sandbox
         self.host = host
         self.repo_locks = repo_locks
+        self._promotion_transport: threading.Thread | None = None
         self._git_bin = getattr(sandbox, "git_bin", None) or shutil.which("git") or "/usr/bin/git"
 
     def run_git(
@@ -119,67 +126,148 @@ class TargetGitOps:
         for branch in (source, target):
             check_branch_arg(branch)
             refs.append(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
-        cmd = self._remote_command(
-            [
-                "fetch",
-                "--atomic",
-                "--no-prune",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--no-write-fetch-head",
-                "--refmap=",
-                "origin",
-                *refs,
-            ]
-        )
+        args = [
+            "fetch",
+            "--atomic",
+            "--no-prune",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+            *refs,
+        ]
         deadline = time.monotonic() + timeout_sec
-        with self.repo_locks.git_admin(blocking=False):
+
+        def bounded(
+            cmd: list[str], *, cwd: Path, env: Mapping[str, str], **_: object
+        ) -> subprocess.CompletedProcess[str]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WorkspaceError("Promotion fetch timed out")
             result = run_subprocess_bounded(
                 cmd,
-                cwd=self.repo_root,
-                env=_git_subprocess_env({"LC_ALL": "C"}),
-                timeout_sec=timeout_sec,
+                cwd=cwd,
+                env={**env, "LC_ALL": "C"},
+                timeout_sec=remaining,
                 stop_event=stop_event,
             )
-            remaining = deadline - time.monotonic()
-            if (
-                remaining > 0
-                and not result.cancelled
-                and not result.timed_out
-                and result.returncode != 0
-                and any(
-                    marker in result.stderr
+            if result.cancelled or result.timed_out:
+                raise WorkspaceError("Promotion fetch cancelled or timed out")
+            return subprocess.CompletedProcess(cmd, result.returncode, result.stdout, result.stderr)
+
+        with self.repo_locks.git_admin(blocking=False):
+            for attempt in range(2):
+                try:
+                    result = self._promotion_fetch(args, bounded, deadline, stop_event)
+                except GitHostError as exc:
+                    raise PromotionAuthError(
+                        "Promotion fetch failed. Check the Git host adapter credentials."
+                    ) from exc
+                if not result.returncode:
+                    return
+                for branch in (source, target):
+                    missing = f"fatal: couldn't find remote ref refs/heads/{branch}"
+                    if missing in result.stderr.splitlines():
+                        raise PromotionRefMissing(missing)
+                # Never persist raw Git diagnostics containing credentials or remote URLs.
+                if any(
+                    marker in result.stderr.lower()
                     for marker in (
-                        "cannot lock ref",
-                        "exists; cannot create",
-                        "some local refs could not be updated",
+                        "authentication failed",
+                        "could not read username",
+                        "permission denied (publickey",
+                        "returned error: 401",
+                        "returned error: 403",
+                        "access denied",
+                        "repository not found",
                     )
-                )
-                and self._prune_conflicting_origin_tracking_refs((source, target))
-            ):
-                result = run_subprocess_bounded(
-                    cmd,
-                    cwd=self.repo_root,
-                    env=_git_subprocess_env({"LC_ALL": "C"}),
-                    timeout_sec=remaining,
-                    stop_event=stop_event,
-                )
-        if result.cancelled or result.timed_out:
-            raise WorkspaceError("Promotion fetch cancelled or timed out")
-        if result.returncode:
-            for branch in (source, target):
-                missing = f"fatal: couldn't find remote ref refs/heads/{branch}"
-                if missing in result.stderr.splitlines():
-                    raise PromotionRefMissing(missing)
-            raise WorkspaceError(f"Promotion fetch failed: {result.stderr.strip()}")
+                ):
+                    raise PromotionAuthError(
+                        "Promotion fetch denied. Check origin and the Git host adapter credentials."
+                    )
+                if not (
+                    attempt == 0
+                    and time.monotonic() < deadline
+                    and any(
+                        marker in result.stderr
+                        for marker in (
+                            "cannot lock ref",
+                            "exists; cannot create",
+                            "some local refs could not be updated",
+                        )
+                    )
+                    and self._prune_conflicting_origin_tracking_refs((source, target))
+                ):
+                    raise WorkspaceError(f"Promotion fetch failed (exit {result.returncode})")
+
+    def _promotion_fetch(
+        self,
+        args: list[str],
+        runner: SubprocessFn,
+        deadline: float,
+        stop_event: threading.Event | None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Bound GitHub App token minting as well as the Git process, under git_admin."""
+        if not isinstance(self.host, GitHubCLIAdapter) or self.host.token_provider is None:
+            return self._remote_git(args, check=False, runner=runner)
+
+        # The provider may block in HTTP or on its cache lock. Allow at most one
+        # outstanding request, and never start Git after the caller has left.
+        if self._promotion_transport is not None and self._promotion_transport.is_alive():
+            raise WorkspaceError("Promotion authentication still in progress")
+        result: Future[subprocess.CompletedProcess[str]] = Future()
+
+        def start_git(*argv: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if not result.set_running_or_notify_cancel():
+                raise WorkspaceError("Promotion fetch cancelled")
+            return runner(*argv, **kwargs)
+
+        def fetch() -> None:
+            try:
+                proc = self._remote_git(args, check=False, runner=start_git)
+            except Exception as exc:
+                if not result.cancelled() and (
+                    result.running() or result.set_running_or_notify_cancel()
+                ):
+                    result.set_exception(exc)
+            else:
+                result.set_result(proc)
+
+        worker = self._promotion_transport = threading.Thread(target=fetch, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (stop_event is not None and stop_event.is_set()):
+                if result.cancel():
+                    raise WorkspaceError("Promotion fetch cancelled or timed out")
+                # Git started first. Keep the lock until process-group cleanup finishes.
+                worker.join()
+                break
+            worker.join(timeout=min(remaining, 0.05))
+        return result.result()
 
     def has_origin(self) -> bool:
         proc = self.run_git(["remote", "get-url", "origin"], check=False)
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
-    def _remote_git(self, args: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+    def _remote_git(
+        self, args: list[str], *, check: bool, runner: SubprocessFn | None = None
+    ) -> subprocess.CompletedProcess[str]:
         """Use the same credentials as the adapter's push, including Bitbucket's facade."""
         host = self.host.delegate if isinstance(self.host, BitbucketAdapter) else self.host
+        if runner is not None:
+            if not isinstance(
+                host,
+                (GitHubCLIAdapter, GitLabAdapter, BitbucketServerAdapter, BitbucketCloudAdapter),
+            ):
+                return runner(
+                    self._remote_command(args), cwd=self.repo_root, env=_git_subprocess_env()
+                )
+            # Keep adapter credential helpers and askpass lifetime, replacing only
+            # process execution on a private copy so concurrent pushes are unaffected.
+            host = copy(host)
+            host._runner_fn = runner
         if not isinstance(host, LocalGitAdapter):
             transport = getattr(host, "_exec_git", None) or getattr(host, "_run_git", None)
             if callable(transport):
@@ -267,7 +355,10 @@ class TargetGitOps:
         if not self.has_origin():
             return
         with self.repo_locks.git_admin():
-            self.run_git(["fetch", "origin", "--prune"], check=True, allow_network=True)
+            try:
+                self._remote_git(["fetch", "origin", "--prune"], check=True)
+            except GitHostError as exc:
+                raise WorkspaceError(str(exc)) from exc
 
     def sync_local_target_branch_from_origin(self, target_branch: str) -> None:
         if not self.has_origin():
@@ -325,11 +416,12 @@ class TargetGitOps:
             return
         with self.repo_locks.git_admin():
             ref = f"refs/remotes/origin/{target_branch}"
-            self.run_git(
-                ["fetch", "origin", f"+refs/heads/{target_branch}:{ref}"],
-                check=True,
-                allow_network=True,
-            )
+            try:
+                self._remote_git(
+                    ["fetch", "origin", f"+refs/heads/{target_branch}:{ref}"], check=True
+                )
+            except GitHostError as exc:
+                raise WorkspaceError(str(exc)) from exc
             if self.run_git(["rev-parse", "--verify", ref], check=True).stdout.strip() != expected:
                 raise WorkspaceError("Remote target changed during merge verification")
 

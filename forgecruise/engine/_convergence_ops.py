@@ -1494,7 +1494,13 @@ def check_tree_oid_stagnation(
 ) -> tuple[RunRecord | None, str]:
     """Check `HEAD^{tree}` against prior rounds to block empty/tree-equivalent or A->B->A loops."""
     current_tree_oid = runtime.sandbox.get_tree_oid(worktree_path, "HEAD")
-    if round_num > initial_round:
+    # A waivable Auto-Fix is committed before the pause, but first reaches
+    # this guard on resume. A second stage may legitimately reuse the same round.
+    resumed_repeat = (
+        run.boundary_approval is not None
+        and seen_tree_oids.get(current_tree_oid, round_num) < round_num
+    )
+    if round_num > initial_round or resumed_repeat:
         if last_committed_tree_oid is not None and current_tree_oid == last_committed_tree_oid:
             msg = (
                 f"Convergence guard tripped: Auto-Fix round {round_num} produced an empty or "

@@ -88,8 +88,15 @@ def check_promotion_source_drift(
                 f"(expected {normalized_head}, live {live_source_sha})."
             )
 
-    live_remote_sha = resolve_remote_branch_sha(runtime, spec.promote_from)
-    if paused_remote_source_sha is not None:
+    # A checkout already stale at pause is unsafe even for a local adapter.
+    # Subsequent tracking-ref changes only matter when publishing to origin.
+    remote_publication = runtime.should_check_remote_publication()
+    live_remote_sha = (
+        resolve_remote_branch_sha(runtime, spec.promote_from)
+        if remote_publication
+        else paused_remote_source_sha
+    )
+    if remote_publication and paused_remote_source_sha is not None:
         pinned_remote = paused_remote_source_sha.strip().lower()
         if live_remote_sha is None:
             return (
@@ -371,7 +378,8 @@ def resume_promotion_after_boundary_approval(
             handoff_stage=HandoffStage.CONVERGE,
         )
     wt_path = Path(run.worktree_path)
-    runtime.fetch_target_origin()
+    if runtime.should_check_remote_publication():
+        runtime.fetch_target_origin()
     if runtime.handoff_enabled():
         runtime.sync_local_target_branch_from_origin(spec.target_branch)
     live_head = runtime.sandbox.get_head_sha(wt_path)

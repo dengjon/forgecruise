@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from forgecruise.config import HandoffMode, WorkerRole
 from forgecruise.engine._convergence_ops import build_pr_report_context
-from forgecruise.engine._git_ops import PromotionRefMissing
+from forgecruise.engine._git_ops import PromotionAuthError, PromotionRefMissing
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
     _matches_owner,
@@ -885,7 +885,7 @@ def _claim_boundary_resume_plan(
                 runtime.git_ops.fetch_promotion_refs(
                     spec.promote_from, spec.target_branch, stop_event=stop_event
                 )
-            except PromotionRefMissing as exc:
+            except (PromotionRefMissing, PromotionAuthError) as exc:
                 _fail_intent(str(exc))
                 return None
             except (WorkspaceError, OSError):
@@ -1251,6 +1251,37 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
     latest = runtime.store.get_latest_run_for_spec(spec.id)
     if latest is not None and latest.phase == RunPhase.MERGED:
         raise ValueError(f"Cannot retry Spec {spec.id}: latest run {latest.id} is already merged.")
+    # Fail before discarding the retained worktree if another host or a
+    # resumed execution owns the claim. Pin the pause across the read/clear race.
+    if runtime.config.handoff_mode == HandoffMode.GIT_STATE:
+        channel = runtime.handoff_channel
+        if channel is None:
+            raise ValueError(f"Missing fc/state channel for {spec.id}")
+        project = runtime.channel_project_id()
+        env, oid = channel.get_envelope_with_oid(project, spec.id, pull_first=True)
+        if env is not None:
+            host = runtime.config.resolved_host_id()
+            if (
+                not oid
+                or env.executor_host != host
+                or latest is None
+                or (latest.phase, env.state)
+                not in {
+                    (RunPhase.NEEDS_HUMAN, HandoffState.NEEDS_HUMAN),
+                    (RunPhase.HANDED_OFF, HandoffState.READY_FOR_CONVERGE),
+                }
+            ):
+                raise ValueError(f"Cannot retry {spec.id}: no matching fc/state pause on {host}.")
+            channel.clear_envelope(
+                project,
+                spec.id,
+                expected_blob_oid=oid,
+                expected_host=host,
+                expected_owner=env.owner,
+                expected_state=env.state,
+                expected_stage=env.stage,
+                execution_id=latest.id,
+            )
     if latest is not None and latest.phase in {RunPhase.NEEDS_HUMAN, RunPhase.HANDED_OFF}:
         if latest.worktree_path:
             runtime.sandbox.cleanup_worktree(Path(latest.worktree_path))
@@ -1263,10 +1294,6 @@ def run_retry_spec(runtime: EngineRuntime, spec_id: str) -> SpecContract:
                 }
             )
         )
-    if runtime.handoff_enabled():
-        assert runtime.handoff_channel is not None
-        with contextlib.suppress(HandoffError):
-            runtime.handoff_channel.clear_envelope(runtime.channel_project_id(), spec.id)
     updated = (
         runtime.spec_store.set_status(spec.id, SpecStatus.READY)
         if spec.status != SpecStatus.READY
