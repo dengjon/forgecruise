@@ -21,6 +21,7 @@ from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.handoff import _is_envelope_expired
 from forgecruise.models import (
     ControlIntent,
+    ControlIntentKind,
     DispatchMode,
     HandoffEnvelope,
     HandoffState,
@@ -693,6 +694,81 @@ def plan_boundary_resume(
         intent_id=intent.id,
         boundary_intent=intent,
     )
+
+
+def rotate_promotion_candidates(
+    ordered_candidates: list[SpecContract],
+    executable: dict[str, Any],
+    cursor: int,
+) -> tuple[list[SpecContract], int]:
+    """Rotate ordinary promotion candidates across passes for bounded refresh fairness."""
+    promo_indices = [
+        idx
+        for idx, item in enumerate(ordered_candidates)
+        if executable[item.id].action == "promotion"
+    ]
+    if len(promo_indices) <= 1:
+        return ordered_candidates, cursor
+    offset = cursor % len(promo_indices)
+    rotated = [ordered_candidates[i] for i in promo_indices[offset:] + promo_indices[:offset]]
+    result = list(ordered_candidates)
+    for pos, spec_item in zip(promo_indices, rotated, strict=True):
+        result[pos] = spec_item
+    return result, (offset + 1) % len(promo_indices)
+
+
+def collect_boundary_resume_plans(
+    runtime: EngineRuntime,
+    *,
+    specs: list[SpecContract],
+    by_id: dict[str, SpecContract],
+    envelopes_by_id: dict[str, HandoffEnvelope],
+    effective_role: WorkerRole,
+    effective_owner: str | None,
+    normalized_spec_id: str | None,
+    promotion_drained: PromotionCheck,
+    action_name: str,
+    make_plan: Callable[..., Any],
+) -> tuple[list[Any], set[str]]:
+    """Collect executable `APPROVE_BOUNDARY` resume plans without starving newer intents."""
+    pending_by_spec: dict[str, list[ControlIntent]] = {}
+    for intent in runtime.store.list_pending_intents(limit=None):
+        if intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
+            pending_by_spec.setdefault(intent.spec_id, []).append(intent)
+    plans: list[Any] = []
+    queued: set[str] = set()
+    if not pending_by_spec:
+        return plans, queued
+    for spec in specs:
+        if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
+            spec, effective_owner
+        ):
+            continue
+        b_intents = pending_by_spec.get(spec.id.upper())
+        if not b_intents:
+            continue
+        latest_run = runtime.store.get_latest_run_for_spec(spec.id)
+        spec_env = envelopes_by_id.get(spec.id.upper())
+        deps_ok = runtime.are_dependencies_merged(spec, by_id)
+        promo_ok = not spec.is_promotion or promotion_drained(spec, specs)
+        for b_intent in b_intents:
+            b_plan = plan_boundary_resume(
+                runtime,
+                spec,
+                intent=b_intent,
+                latest=latest_run,
+                envelope=spec_env,
+                deps_merged=deps_ok,
+                effective_role=effective_role,
+                action_name=action_name,
+                make_plan=make_plan,
+                promotion_drained=promo_ok,
+            )
+            if b_plan is not None:
+                plans.append(b_plan)
+                queued.add(spec.id)
+                break
+    return plans, queued
 
 
 def format_pending_work_item(plan: Any) -> dict[str, Any]:

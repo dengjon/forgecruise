@@ -13,22 +13,22 @@ from forgecruise.engine._planner_rules import (
     PromotionCheck,
     cached_get_pr,
     collect_active_running_specs,
+    collect_boundary_resume_plans,
     dispatch_promotion_check,
     filter_interrupted_boundary_envelopes,
     find_path_overlap_conflict,
     format_pending_work_item,
     has_branch_promotion_conflict,
     plan_awaiting_or_paused_phase1,
-    plan_boundary_resume,
     plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
     promotion_members_ready,
+    rotate_promotion_candidates,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
     ControlIntent,
-    ControlIntentKind,
     HandoffEnvelope,
     HandoffState,
     PullRequestInfo,
@@ -183,47 +183,20 @@ class WorkPlanner:
         promotion_check: PromotionCheck | None = None,
     ) -> list[WorkPlan]:
         by_id = {spec.id: spec for spec in specs}
-        plans: list[WorkPlan] = []
-        queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
         promotion_drained = promotion_check or self._is_promotion_drained
-        pending_boundary_by_spec: dict[str, list[ControlIntent]] = {}
-        for pending_intent in self.runtime.store.list_pending_intents(limit=None):
-            if pending_intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
-                pending_boundary_by_spec.setdefault(pending_intent.spec_id, []).append(
-                    pending_intent
-                )
-
-        if pending_boundary_by_spec:
-            for spec in specs:
-                if (normalized_spec_id and spec.id != normalized_spec_id) or not _matches_owner(
-                    spec, effective_owner
-                ):
-                    continue
-                b_intents = pending_boundary_by_spec.get(spec.id.upper())
-                if not b_intents:
-                    continue
-                latest_run = self.runtime.store.get_latest_run_for_spec(spec.id)
-                spec_env = envelopes_by_id.get(spec.id.upper())
-                deps_ok = self.runtime.are_dependencies_merged(spec, by_id)
-                promo_drained = not spec.is_promotion or promotion_drained(spec, specs)
-                for b_intent in b_intents:
-                    b_plan = plan_boundary_resume(
-                        self.runtime,
-                        spec,
-                        intent=b_intent,
-                        latest=latest_run,
-                        envelope=spec_env,
-                        deps_merged=deps_ok,
-                        effective_role=effective_role,
-                        action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
-                        make_plan=WorkPlan,
-                        promotion_drained=promo_drained,
-                    )
-                    if b_plan is not None:
-                        plans.append(b_plan)
-                        queued_ids.add(spec.id)
-                        break
+        plans, queued_ids = collect_boundary_resume_plans(
+            self.runtime,
+            specs=specs,
+            by_id=by_id,
+            envelopes_by_id=envelopes_by_id,
+            effective_role=effective_role,
+            effective_owner=effective_owner,
+            normalized_spec_id=normalized_spec_id,
+            promotion_drained=promotion_drained,
+            action_name=RESUME_AFTER_BOUNDARY_APPROVAL,
+            make_plan=WorkPlan,
+        )
 
         if effective_role in {WorkerRole.ALL, WorkerRole.CONVERGE}:
             for spec in specs:
@@ -364,22 +337,11 @@ class WorkPlanner:
         drained = dispatch_promotion_check(self.runtime, self._is_promotion_drained, stop_event)
         for sid in [norm_id] if norm_id else specs_by_id:
             self._last_plans_by_spec.pop(sid, None)
-        ordered_candidates = self.sort_dispatch_candidates([p.spec for p in executable.values()])
-        # Rotate ordinary promotion candidates across passes so earlier 0-ahead
-        # promotions cannot permanently monopolize the bounded remote refresh budget.
-        promo_indices = [
-            idx
-            for idx, item in enumerate(ordered_candidates)
-            if executable[item.id].action == "promotion"
-        ]
-        if len(promo_indices) > 1:
-            offset = self._promotion_cursor % len(promo_indices)
-            rotated = [
-                ordered_candidates[i] for i in promo_indices[offset:] + promo_indices[:offset]
-            ]
-            for pos, spec_item in zip(promo_indices, rotated, strict=True):
-                ordered_candidates[pos] = spec_item
-            self._promotion_cursor = (offset + 1) % len(promo_indices)
+        ordered_candidates, self._promotion_cursor = rotate_promotion_candidates(
+            self.sort_dispatch_candidates([p.spec for p in executable.values()]),
+            executable,
+            self._promotion_cursor,
+        )
         for cand in ordered_candidates:
             if len(selected) >= max_slots:
                 break
