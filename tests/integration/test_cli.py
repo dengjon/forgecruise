@@ -3454,8 +3454,6 @@ def test_cli_doctor_surfaces_probed_runner_capabilities_and_readiness(
     assert caps["codex"]["version"] == "codex-cli 0.178.0"
     assert caps["codex"]["available"] is True
     assert caps["codex"]["coding_flags"] == [
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
     ]

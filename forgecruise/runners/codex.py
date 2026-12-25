@@ -377,7 +377,7 @@ class CodexRunner:
                 runner=RunnerKind.CODEX.value,
                 binary=self.codex_bin,
                 available=True,
-                coding_flags=["--sandbox", "workspace-write", "--approve-for-me", "--ephemeral"],
+                coding_flags=["--approve-for-me", "--ephemeral"],
                 review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
                 supports_readonly_review=True,
                 requires_explicit_consent=False,
@@ -394,7 +394,7 @@ class CodexRunner:
         if not caps.available or not caps.coding_flags:
             detail = caps.error or (
                 f"Codex binary {self.codex_bin!r} does not advertise supported non-interactive "
-                "coding flags (`--sandbox workspace-write --approve-for-me` or `--full-auto`)."
+                "coding flags (`--approve-for-me` or `--full-auto`)."
             )
             raise RunnerExecutionError(
                 f"Codex coding mode unavailable for {self.codex_bin!r}: {detail}"

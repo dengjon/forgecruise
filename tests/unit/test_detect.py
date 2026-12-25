@@ -238,7 +238,10 @@ def test_probe_codex_modern_0_178_flags_and_sanitized_subprocess_env(
     assert caps.binary == str(fake_codex.resolve())
     assert caps.version == "codex-cli 0.178.0"
     assert caps.available is True
-    assert caps.coding_flags == ["--sandbox", "workspace-write", "--approve-for-me", "--ephemeral"]
+    assert caps.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert "--sandbox" not in caps.coding_flags
+    assert "workspace-write" not in caps.coding_flags
+    assert "--dangerously-bypass-approvals-and-sandbox" not in caps.coding_flags
     assert caps.review_flags == ["--sandbox", "read-only", "--ephemeral", "--ignore-rules"]
     assert caps.supports_readonly_review is True
     assert caps.requires_explicit_consent is False
@@ -303,7 +306,97 @@ def test_probe_codex_fails_fast_on_unsupported_help_flags(tmp_path: Path) -> Non
     assert caps.supports_readonly_review is False
     assert caps.error is not None
     assert "coding flags" in caps.error.lower()
+    assert "--approve-for-me" in caps.error
+    assert "--full-auto" in caps.error
+    assert "--sandbox workspace-write --approve-for-me" not in caps.error
     assert "read-only" in caps.error.lower()
+
+
+def test_probe_codex_0_178_never_combines_sandbox_and_approve_for_me(tmp_path: Path) -> None:
+    """Regression test for FIX-013: codex-cli 0.178+ rejects `--sandbox` + `--approve-for-me`."""
+    modern_with_ephemeral = _make_fake_cli(
+        tmp_path / "codex-0-178-ephemeral",
+        version_output="codex-cli 0.178.0",
+        help_args=["exec", "--help"],
+        help_output=textwrap.dedent(
+            """
+            Usage: codex exec [OPTIONS] [PROMPT]
+
+            Options:
+              -s, --sandbox <SANDBOX_MODE>
+                      Select the sandbox policy to use when executing model-generated shell
+                      commands
+                      [possible values: read-only, workspace-write, danger-full-access]
+
+                  --approve-for-me
+                      Route approval requests through automatic review using the
+                      workspace-write sandbox
+
+                  --dangerously-bypass-approvals-and-sandbox
+                      Skip all confirmation prompts and execute commands without sandboxing.
+
+                  --ephemeral
+                      Run without persisting session files to disk
+
+                  --ignore-rules
+                      Do not load user or project execpolicy `.rules` files
+            """
+        ),
+    )
+    caps_eph = probe_runner_capabilities(RunnerKind.CODEX, binary=str(modern_with_ephemeral))
+    assert caps_eph.available is True
+    assert caps_eph.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert not (
+        "--sandbox" in caps_eph.coding_flags and "--approve-for-me" in caps_eph.coding_flags
+    )
+    assert "--dangerously-bypass-approvals-and-sandbox" not in caps_eph.coding_flags
+    assert caps_eph.review_flags == ["--sandbox", "read-only", "--ephemeral", "--ignore-rules"]
+    assert caps_eph.supports_readonly_review is True
+    assert caps_eph.error is None
+
+    modern_no_ephemeral = _make_fake_cli(
+        tmp_path / "codex-0-178-no-ephemeral",
+        version_output="codex-cli 0.178.0",
+        help_args=["exec", "--help"],
+        help_output=textwrap.dedent(
+            """
+            Usage: codex exec [OPTIONS] [PROMPT]
+            Options:
+              -s, --sandbox <SANDBOX_MODE>
+                      [possible values: read-only, workspace-write]
+                  --approve-for-me
+                      Route approval requests through automatic review using the
+                      workspace-write sandbox
+            """
+        ),
+    )
+    caps_no_eph = probe_runner_capabilities(RunnerKind.CODEX, binary=str(modern_no_ephemeral))
+    assert caps_no_eph.available is True
+    assert caps_no_eph.coding_flags == ["--approve-for-me"]
+    assert "--sandbox" not in caps_no_eph.coding_flags
+    assert caps_no_eph.review_flags == ["--sandbox", "read-only"]
+    assert caps_no_eph.supports_readonly_review is True
+    assert caps_no_eph.error is None
+
+    legacy_full_auto = _make_fake_cli(
+        tmp_path / "codex-legacy-fallback",
+        version_output="codex-cli 0.112.0",
+        help_args=["exec", "--help"],
+        help_output=textwrap.dedent(
+            """
+            Usage: codex exec [OPTIONS]
+            Options:
+                  --full-auto
+              -s, --sandbox <MODE> [possible values: read-only, workspace-write]
+            """
+        ),
+    )
+    caps_legacy = probe_runner_capabilities(RunnerKind.CODEX, binary=str(legacy_full_auto))
+    assert caps_legacy.available is True
+    assert caps_legacy.coding_flags == ["--full-auto"]
+    assert caps_legacy.review_flags == ["--sandbox", "read-only"]
+    assert caps_legacy.supports_readonly_review is True
+    assert caps_legacy.error is None
 
 
 def test_probe_codex_fails_closed_when_readonly_review_sandbox_unavailable(tmp_path: Path) -> None:

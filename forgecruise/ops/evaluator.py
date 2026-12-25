@@ -268,7 +268,7 @@ class SubprocessHarnessEvaluator:
                 runner=RunnerKind.CODEX.value,
                 binary=self.binary,
                 available=True,
-                coding_flags=["--sandbox", "workspace-write", "--approve-for-me", "--ephemeral"],
+                coding_flags=["--approve-for-me", "--ephemeral"],
                 review_flags=["--sandbox", "read-only", "--ephemeral", "--ignore-rules"],
                 supports_readonly_review=True,
                 requires_explicit_consent=False,

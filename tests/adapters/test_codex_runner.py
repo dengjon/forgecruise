@@ -132,13 +132,12 @@ def test_codex_runner_stdin_protocol_lessons_isolation_and_proxy_env(
     assert coding_argv[1:] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "--",
         "-",
     ]
+    assert "--sandbox" not in coding_argv
     # Prompt goes strictly over stdin, never argv
     assert "LES-001" not in " ".join(coding_argv)
     assert "LES-001" in coding_stdin
@@ -245,8 +244,6 @@ def test_codex_runner_model_and_effort_propagation(tmp_path: Path) -> None:
     assert captured_argvs[-1][1:] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "-m",
@@ -1263,6 +1260,12 @@ if args == ["--version"]:
 if args == ["exec", "--help"]:
     print({help_text!r})
     sys.exit(0)
+if "--sandbox" in args and "--approve-for-me" in args:
+    print(
+        "error: the argument '--sandbox <SANDBOX_MODE>' cannot be used with '--approve-for-me'",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 log_path = pathlib.Path({str(argv_log)!r})
 entries = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else []
@@ -1304,7 +1307,8 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
         changed_files=["forgecruise/specs.py"],
     )
 
-    # 1. Codex 0.178+ prefers workspace-write/approve-for-me/ephemeral and read-only/ignore-rules
+    # 1. Codex 0.178+ prefers --approve-for-me (implies workspace-write) + --ephemeral
+    #    and read-only/ignore-rules, never combining --sandbox with --approve-for-me.
     modern_log = tmp_path / "modern_argv.json"
     modern_cli = _write_fake_codex_cli(
         tmp_path / "codex_0_178.py",
@@ -1334,8 +1338,6 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
     assert modern_calls[0] == [
         "exec",
         "--json",
-        "--sandbox",
-        "workspace-write",
         "--approve-for-me",
         "--ephemeral",
         "-m",
@@ -1345,6 +1347,8 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
         "--",
         "-",
     ]
+    assert "--sandbox" not in modern_calls[0]
+    assert "workspace-write" not in modern_calls[0]
     assert "--full-auto" not in modern_calls[0]
     assert modern_calls[1][:6] == [
         "exec",
@@ -1406,6 +1410,31 @@ def test_codex_runner_capability_probe_0_178_legacy_and_fail_fast(tmp_path: Path
     with pytest.raises(RunnerExecutionError, match="read-only"):
         unsupported_runner.run_review(review_req)
     assert not unsupported_log.exists()
+
+    # 5. Injected-runner default capabilities match detect.py (no conflicting --sandbox pair)
+    from forgecruise.ops.evaluator import SubprocessHarnessEvaluator
+
+    def _noop_runner(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    stub_runner_caps = CodexRunner(codex_bin="codex", runner_fn=_noop_runner).probe_capabilities()
+    stub_eval_caps = SubprocessHarnessEvaluator(
+        runner_kind="codex", runner_fn=_noop_runner
+    ).probe_capabilities()
+    assert stub_runner_caps.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert stub_eval_caps.coding_flags == ["--approve-for-me", "--ephemeral"]
+    assert stub_runner_caps.review_flags == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
+    assert stub_eval_caps.review_flags == [
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-rules",
+    ]
 
 
 def test_review_prompt_without_shell_states_control_plane_diff_and_omits_git_diff(
