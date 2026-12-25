@@ -17,6 +17,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from forgecruise._yaml import safe_load_yaml
 from forgecruise.models import (
     DispatchMode,
     MergeStrategy,
@@ -1833,7 +1834,7 @@ def _read_yaml_mapping(file_path: Path, *, required: bool = True) -> dict[str, A
             raise ConfigError(f"Configuration file not found at {file_path}.")
         return {}
     try:
-        raw_data: Any = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+        raw_data: Any = safe_load_yaml(file_path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {file_path}: {exc}") from exc
 

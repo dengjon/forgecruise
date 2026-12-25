@@ -18,6 +18,7 @@ from uuid import uuid4
 import yaml
 from pydantic import ValidationError
 
+from forgecruise._yaml import safe_load_yaml
 from forgecruise.config import SpecIdStrategy
 from forgecruise.models import (
     BaseSyncStrategy,
@@ -139,7 +140,7 @@ def parse_spec_markdown(
     yaml_block, body = _split_frontmatter(raw, label=label)
 
     try:
-        loaded: Any = yaml.safe_load(yaml_block)
+        loaded: Any = safe_load_yaml(yaml_block)
     except yaml.YAMLError as exc:
         raise SpecValidationError(f"Invalid YAML frontmatter in {label}: {exc}") from exc
 
@@ -300,7 +301,7 @@ class FilesystemSpecStore:
         try:
             raw = spec_file.read_text(encoding="utf-8")
             yaml_block, _body = _split_frontmatter(raw, label=self._rel_path(spec_file))
-            loaded: Any = yaml.safe_load(yaml_block)
+            loaded: Any = safe_load_yaml(yaml_block)
         except (OSError, SpecValidationError, yaml.YAMLError):
             return None
         if not isinstance(loaded, dict):

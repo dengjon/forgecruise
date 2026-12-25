@@ -1688,3 +1688,822 @@ def test_harness_api_and_cli_diagnose_parity_with_skeptic_denominators_and_opena
     assert api_payload["telemetry"]["skeptic_skipped_same_model"] == 3
     assert api_payload["telemetry"]["false_positive_filter_rate"] == 0.5
     assert any("heterogeneous review_runner" in s["title"] for s in api_payload["suggestions"])
+
+
+def test_sse_poll_once_idle_fast_path_lower_tip_recovery_and_window_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Verify idle 0-scan fast path, same-inode lower-tip resets, store swaps, and window edge."""
+    import sqlite3
+    from unittest.mock import patch
+
+    from forgecruise.api.app import _RESET_SENTINEL
+    from forgecruise.config import ProjectConfig, save_config
+
+    def _reset_events_in_place(db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            with conn:
+                conn.execute("DELETE FROM events;")
+                conn.execute("DELETE FROM sqlite_sequence WHERE name = 'events';")
+        finally:
+            conn.close()
+
+    # 1. Empty startup sets _init_done; idle 0 -> 0 and N -> N polls skip list_specs & list_events
+    repo = tmp_path / "sse-fast-path-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="fast-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_store.create_spec(kind=SpecKind.FIX, slug="idle-check", owner="alice")
+
+    db_file = runtime_db_path(repo)
+    with RuntimeStore(db_file):
+        pass  # Create schema with 0 events
+
+    app = create_app(repo, web_dist_dir=tmp_path / "no-dist", max_buffer=3)
+    rt = app.state.runtime
+    orig_list_specs = FilesystemSpecStore.list_specs
+    orig_list_events = RuntimeStore.list_events
+    scan_calls = 0
+    event_query_calls = 0
+
+    def _count_list_specs(self: FilesystemSpecStore, *args: object, **kwargs: object) -> object:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_list_specs(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _count_list_events(self: RuntimeStore, *args: object, **kwargs: object) -> object:
+        nonlocal event_query_calls
+        event_query_calls += 1
+        return orig_list_events(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    try:
+        with (
+            patch.object(FilesystemSpecStore, "list_specs", _count_list_specs),
+            patch.object(RuntimeStore, "list_events", _count_list_events),
+        ):
+            assert rt._init_done.is_set() is False
+            assert rt.poll_once() == []
+            assert rt._initialized is True
+            assert rt._init_done.is_set() is True
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+            initial_epoch = rt.epoch
+            assert rt.poll_once() == []
+            assert rt.poll_once() == []
+            assert rt.epoch == initial_epoch
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+        # 2. Same-handle / same-inode lower-tip regression: 5 -> 0 -> 1 and 5 -> 2
+        with RuntimeStore(db_file) as writer:
+            for idx in range(1, 6):
+                writer.append_event(
+                    "run.step",
+                    f"Initial {idx}",
+                    spec_id="FIX-001",
+                    payload={"owner": "alice"},
+                )
+
+        # Replay window is 3 so initial seed of 5 trims to [3, 4, 5], tip=5
+        seeded = rt.poll_once()
+        assert [ev.id for ev in seeded] == [3, 4, 5]
+        proj_key = "fast-demo"
+        inode_before = db_file.stat().st_ino
+        store_before = rt._polled_stores[proj_key]()
+        assert store_before is not None
+
+        # Idle 5 -> 5 poll skips list_specs and list_events and preserves epoch
+        epoch_after_seed = rt.epoch
+        scan_calls = 0
+        event_query_calls = 0
+        with (
+            patch.object(FilesystemSpecStore, "list_specs", _count_list_specs),
+            patch.object(RuntimeStore, "list_events", _count_list_events),
+        ):
+            assert rt.poll_once() == []
+            assert rt.epoch == epoch_after_seed
+            assert scan_calls == 0
+            assert event_query_calls == 0
+
+        async def _verify_lower_tip_and_window() -> None:
+            loop = asyncio.get_running_loop()
+            transport = httpx.ASGITransport(app=app)
+            with patch.object(rt, "start_poller"):
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://testserver"
+                ) as client:
+                    # Register a live client before 5 -> 0 reset
+                    tok1, sub1, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_after_seed,
+                        cursor_seq=5,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        _reset_events_in_place(db_file)
+                        assert db_file.stat().st_ino == inode_before
+
+                        nonlocal event_query_calls
+                        event_query_calls = 0
+                        with patch.object(RuntimeStore, "list_events", _count_list_events):
+                            emitted_zero = rt.poll_once()
+                        assert emitted_zero == []
+                        assert event_query_calls == 0
+                        assert rt._polled_stores[proj_key]() is store_before
+                        assert rt._last_raw_id[proj_key] == 0
+                        epoch_after_zero = rt.epoch
+                        assert epoch_after_zero != epoch_after_seed
+
+                        # Live client receives reset sentinel
+                        await asyncio.sleep(0)
+                        assert sub1.queue.get_nowait() is _RESET_SENTINEL
+
+                        # Stale-epoch reconnect gets epoch_mismatch reset
+                        async with client.stream(
+                            "GET",
+                            "/api/events",
+                            params={"since_id": 5, "max_events": 1},
+                            headers={"Last-Event-ID": f"{epoch_after_seed}:5"},
+                        ) as resp_stale:
+                            stale_body = (await resp_stale.aread()).decode("utf-8")
+                        assert "event: reset" in stale_body
+                        assert '"reason":"epoch_mismatch"' in stale_body
+                    finally:
+                        rt.unregister_client(tok1)
+
+                    # 0 -> 1: newly seeded raw ID=1 re-emits with monotonic SSE ID=6
+                    with RuntimeStore(db_file) as writer:
+                        ev1 = writer.append_event(
+                            "run.step",
+                            "Post-reset 1",
+                            spec_id="FIX-001",
+                            payload={"owner": "alice"},
+                        )
+                        assert ev1.id == 1
+                    emitted_one = rt.poll_once()
+                    assert [ev.id for ev in emitted_one] == [6]
+                    assert emitted_one[0].message == "Post-reset 1"
+                    assert rt._last_raw_id[proj_key] == 1
+
+                    # Advance raw tip from 1 -> 5 (batch of 3 then 1 to stay inside max_buffer=3)
+                    with RuntimeStore(db_file) as writer:
+                        for idx in range(2, 5):
+                            writer.append_event(
+                                "run.step",
+                                f"Fill {idx}",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                    epoch_before_exact_window = rt.epoch
+                    # Exact replay window boundary: tip - last_id == 3 == max_buffer -> NO reset!
+                    tok_win, sub_win, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_exact_window,
+                        cursor_seq=6,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        emitted_win = rt.poll_once()
+                        assert [ev.id for ev in emitted_win] == [7, 8, 9]
+                        assert rt.epoch == epoch_before_exact_window
+                        await asyncio.sleep(0)
+                        received_win = [sub_win.queue.get_nowait().event.id for _ in range(3)]
+                        assert received_win == [7, 8, 9]
+                    finally:
+                        rt.unregister_client(tok_win)
+
+                    with RuntimeStore(db_file) as writer:
+                        writer.append_event(
+                            "run.step", "Fill 5", spec_id="FIX-001", payload={"owner": "alice"}
+                        )
+                    assert [ev.id for ev in rt.poll_once()] == [10]
+                    assert rt._last_raw_id[proj_key] == 5
+
+                    # Overflow replay window boundary: tip - last_id == 4 == max_buffer + 1 -> RESET
+                    epoch_before_overflow = rt.epoch
+                    tok_ovf, sub_ovf, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_overflow,
+                        cursor_seq=10,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        with RuntimeStore(db_file) as writer:
+                            for idx in range(6, 10):
+                                writer.append_event(
+                                    "run.step",
+                                    f"Overflow {idx}",
+                                    spec_id="FIX-001",
+                                    payload={"owner": "alice"},
+                                )
+                        emitted_ovf = rt.poll_once()
+                        assert rt.epoch != epoch_before_overflow
+                        assert [ev.message for ev in emitted_ovf] == [
+                            "Overflow 7",
+                            "Overflow 8",
+                            "Overflow 9",
+                        ]
+                        assert [ev.id for ev in emitted_ovf] == [11, 12, 13]
+                        await asyncio.sleep(0)
+                        assert sub_ovf.queue.get_nowait() is _RESET_SENTINEL
+                    finally:
+                        rt.unregister_client(tok_ovf)
+
+                    # Direct lower-tip regression: 9 -> 2 on same inode/handle
+                    epoch_before_9_to_2 = rt.epoch
+                    tok2, sub2, *_ = rt.register_client(
+                        loop=loop,
+                        client_epoch=epoch_before_9_to_2,
+                        cursor_seq=13,
+                        malformed_cursor=False,
+                    )
+                    try:
+                        _reset_events_in_place(db_file)
+                        assert db_file.stat().st_ino == inode_before
+                        with RuntimeStore(db_file) as writer:
+                            e_a = writer.append_event(
+                                "run.step",
+                                "Reborn 1",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                            e_b = writer.append_event(
+                                "run.step",
+                                "Reborn 2",
+                                spec_id="FIX-001",
+                                payload={"owner": "alice"},
+                            )
+                            assert (e_a.id, e_b.id) == (1, 2)
+                        emitted_reborn = rt.poll_once()
+                        assert rt._polled_stores[proj_key]() is store_before
+                        assert rt.epoch != epoch_before_9_to_2
+                        assert [ev.id for ev in emitted_reborn] == [14, 15]
+                        assert [ev.message for ev in emitted_reborn] == ["Reborn 1", "Reborn 2"]
+                        await asyncio.sleep(0)
+                        assert sub2.queue.get_nowait() is _RESET_SENTINEL
+
+                        async with client.stream(
+                            "GET",
+                            "/api/events",
+                            params={"since_id": 13, "max_events": 1},
+                            headers={"Last-Event-ID": f"{epoch_before_9_to_2}:13"},
+                        ) as resp_stale2:
+                            stale_body2 = (await resp_stale2.aread()).decode("utf-8")
+                        assert "event: reset" in stale_body2
+                        assert '"reason":"epoch_mismatch"' in stale_body2
+                    finally:
+                        rt.unregister_client(tok2)
+
+        asyncio.run(_verify_lower_tip_and_window())
+    finally:
+        rt.close()
+
+    # 3. Workspace mode two-project lower-tip regression preserves globally monotonic SSE IDs
+    ws = tmp_path / "ws-lower-tip"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    for pid in ("alpha", "beta"):
+        r_dir = tmp_path / f"ws-repo-{pid}"
+        r_dir.mkdir()
+        p_dir = ws / "projects" / pid
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"project_name": pid, "repo_path": str(r_dir), "default_branch": "main"}
+            ),
+            encoding="utf-8",
+        )
+    ctx_a = load_workspace_project_context(ws, "alpha")
+    ctx_b = load_workspace_project_context(ws, "beta")
+    with RuntimeStore(ctx_a.runtime_db) as st_a, RuntimeStore(ctx_b.runtime_db) as st_b:
+        for idx in range(1, 6):
+            st_a.append_event("run.step", f"A{idx}", payload={"owner": "alice"})
+        for idx in range(1, 3):
+            st_b.append_event("run.step", f"B{idx}", payload={"owner": "bob"})
+
+    ws_app = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    rt_ws = ws_app.state.runtime
+    try:
+        seeded_ws = rt_ws.poll_once()
+        assert [ev.id for ev in seeded_ws] == [1, 2, 3, 4, 5, 6, 7]
+        epoch_ws_1 = rt_ws.epoch
+        inode_a = ctx_a.runtime_db.stat().st_ino
+
+        async def _verify_ws_lower_tip() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_ws, "start_poller"):
+                tok, sub, *_ = rt_ws.register_client(
+                    loop=loop, client_epoch=epoch_ws_1, cursor_seq=7, malformed_cursor=False
+                )
+                try:
+                    _reset_events_in_place(ctx_a.runtime_db)
+                    assert ctx_a.runtime_db.stat().st_ino == inode_a
+                    with (
+                        RuntimeStore(ctx_a.runtime_db) as st_a,
+                        RuntimeStore(ctx_b.runtime_db) as st_b,
+                    ):
+                        st_a.append_event("run.step", "A-reborn-1", payload={"owner": "alice"})
+                        st_a.append_event("run.step", "A-reborn-2", payload={"owner": "alice"})
+                        st_b.append_event("run.step", "B-next-3", payload={"owner": "bob"})
+
+                    emitted_ws = rt_ws.poll_once()
+                    assert rt_ws.epoch != epoch_ws_1
+                    assert [ev.id for ev in emitted_ws] == [8, 9, 10]
+                    assert {ev.message for ev in emitted_ws} == {
+                        "A-reborn-1",
+                        "A-reborn-2",
+                        "B-next-3",
+                    }
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_ws.unregister_client(tok)
+
+        asyncio.run(_verify_ws_lower_tip())
+    finally:
+        rt_ws.close()
+
+    # 4. Store object swap at equal tip (5 -> 5) AND zero tip (0 -> 0) triggers reset
+    swap_repo = tmp_path / "swap-repo"
+    swap_repo.mkdir()
+    save_config(swap_repo, ProjectConfig(project_name="swap-demo", default_branch="main"))
+    FilesystemSpecStore(swap_repo / "specs", repo_root=swap_repo).ensure_dirs()
+
+    db_eq_1 = tmp_path / "eq1.db"
+    db_eq_2 = tmp_path / "eq2.db"
+    for db_p, prefix in ((db_eq_1, "S1"), (db_eq_2, "S2")):
+        with RuntimeStore(db_p) as w:
+            for idx in range(1, 6):
+                w.append_event("run.step", f"{prefix}-{idx}", payload={"owner": "alice"})
+
+    ro_eq_1 = RuntimeStore(db_eq_1, read_only=True)
+    ro_eq_2 = RuntimeStore(db_eq_2, read_only=True)
+    app_eq = create_app(swap_repo, store=ro_eq_1, web_dist_dir=tmp_path / "no-dist")
+    rt_eq = app_eq.state.runtime
+    try:
+        assert [ev.id for ev in rt_eq.poll_once()] == [1, 2, 3, 4, 5]
+        epoch_eq_1 = rt_eq.epoch
+
+        async def _verify_equal_tip_swap() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_eq, "start_poller"):
+                tok, sub, *_ = rt_eq.register_client(
+                    loop=loop, client_epoch=epoch_eq_1, cursor_seq=5, malformed_cursor=False
+                )
+                try:
+                    rt_eq.store_pool._injected_ro["swap-demo"] = ro_eq_2
+                    emitted_swapped = rt_eq.poll_once()
+                    assert rt_eq.epoch != epoch_eq_1
+                    assert [ev.id for ev in emitted_swapped] == [6, 7, 8, 9, 10]
+                    assert [ev.message for ev in emitted_swapped] == [
+                        "S2-1",
+                        "S2-2",
+                        "S2-3",
+                        "S2-4",
+                        "S2-5",
+                    ]
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_eq.unregister_client(tok)
+
+        asyncio.run(_verify_equal_tip_swap())
+    finally:
+        rt_eq.close()
+        ro_eq_1.close()
+        ro_eq_2.close()
+
+    db_zero_1 = tmp_path / "z1.db"
+    db_zero_2 = tmp_path / "z2.db"
+    with RuntimeStore(db_zero_1), RuntimeStore(db_zero_2):
+        pass
+    ro_z1 = RuntimeStore(db_zero_1, read_only=True)
+    ro_z2 = RuntimeStore(db_zero_2, read_only=True)
+    app_z = create_app(swap_repo, store=ro_z1, web_dist_dir=tmp_path / "no-dist")
+    rt_z = app_z.state.runtime
+    try:
+        assert rt_z.poll_once() == []
+        epoch_z1 = rt_z.epoch
+
+        async def _verify_zero_tip_swap() -> None:
+            loop = asyncio.get_running_loop()
+            with patch.object(rt_z, "start_poller"):
+                tok, sub, *_ = rt_z.register_client(
+                    loop=loop, client_epoch=epoch_z1, cursor_seq=0, malformed_cursor=False
+                )
+                try:
+                    nonlocal event_query_calls
+                    event_query_calls = 0
+                    rt_z.store_pool._injected_ro["swap-demo"] = ro_z2
+                    with patch.object(RuntimeStore, "list_events", _count_list_events):
+                        assert rt_z.poll_once() == []
+                    assert event_query_calls == 0
+                    assert rt_z.epoch != epoch_z1
+                    await asyncio.sleep(0)
+                    assert sub.queue.get_nowait() is _RESET_SENTINEL
+                finally:
+                    rt_z.unregister_client(tok)
+
+        asyncio.run(_verify_zero_tip_swap())
+    finally:
+        rt_z.close()
+        ro_z1.close()
+        ro_z2.close()
+
+
+def test_sse_lazy_spec_owner_resolution_counts_attribution_and_handoff(tmp_path: Path) -> None:
+    """Verify lazy single-tick spec_owners scanning, exact ?owner= rules, and handoff sharing."""
+    from unittest.mock import patch
+
+    from forgecruise.config import ProjectConfig, save_config
+    from forgecruise.projections import HandoffSnapshotResult
+
+    repo = tmp_path / "lazy-owner-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="owner-demo", default_branch="main"))
+    spec_store = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    spec_store.ensure_dirs()
+    spec_alice = spec_store.create_spec(
+        kind=SpecKind.FIX, slug="owned-by-alice", owner="alice", allowed_paths=["app/"]
+    )
+    db_file = runtime_db_path(repo)
+    with RuntimeStore(db_file):
+        pass
+
+    orig_list_specs = FilesystemSpecStore.list_specs
+    scan_calls = 0
+
+    def _count_list_specs(self: FilesystemSpecStore, *args: object, **kwargs: object) -> object:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_list_specs(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    app = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    rt = app.state.runtime
+    try:
+        rt.poll_once()
+
+        with patch.object(FilesystemSpecStore, "list_specs", _count_list_specs):
+            # 1. Explicit string owner (including empty string "") -> 0 list_specs calls
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "Owned alice",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+                w.append_event(
+                    "run.step",
+                    "Explicit empty owner",
+                    spec_id=spec_alice.id,
+                    payload={"owner": ""},
+                )
+            scan_calls = 0
+            emitted_str = rt.poll_once()
+            assert scan_calls == 0
+            assert len(emitted_str) == 2
+
+            async def _read_sse_events(params: dict[str, object]) -> str:
+                transport = httpx.ASGITransport(app=app)
+                async with (
+                    httpx.AsyncClient(transport=transport, base_url="http://testserver") as client,
+                    client.stream("GET", "/api/events", params=params) as resp,
+                ):
+                    assert resp.status_code == 200
+                    return (await resp.aread()).decode("utf-8")
+
+            # `?owner=alice` matches "Owned alice", NOT "Explicit empty owner"
+            alice_stream = asyncio.run(
+                _read_sse_events({"since_id": 0, "owner": "alice", "max_events": 1})
+            )
+            assert "Owned alice" in alice_stream
+            assert "Explicit empty owner" not in alice_stream
+
+            # Verify buffered owner attribution directly for negative filter parity
+            buffered_by_msg = {b.event.message: b for b in rt._events}
+            assert buffered_by_msg["Owned alice"].owner == "alice"
+            assert buffered_by_msg["Explicit empty owner"].owner == ""
+
+            # 2. Missing spec_id with missing owner -> 0 list_specs calls
+            with RuntimeStore(db_file) as w:
+                w.append_event("daemon.heartbeat", "No spec id", spec_id=None, payload={})
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 0
+            assert rt._events[-1].owner is None
+
+            # 3. Multiple missing/non-string owner events in one batch -> exactly 1 list_specs call
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Missing owner 1", spec_id=spec_alice.id, payload={})
+                w.append_event(
+                    "run.step", "Non-string owner 2", spec_id=spec_alice.id, payload={"owner": 123}
+                )
+                w.append_event(
+                    "run.step", "Null owner 3", spec_id=spec_alice.id, payload={"owner": None}
+                )
+            scan_calls = 0
+            emitted_batch = rt.poll_once()
+            assert scan_calls == 1
+            assert len(emitted_batch) == 3
+            for msg in ("Missing owner 1", "Non-string owner 2", "Null owner 3"):
+                assert next(b.owner for b in rt._events if b.event.message == msg) == "alice"
+
+            # 4. Shared scan across WAL + handoff in same tick
+            env_unowned = HandoffEnvelope(
+                project_id="owner-demo",
+                spec_id=spec_alice.id,
+                spec_sha=compute_spec_sha(spec_alice),
+                owner=None,
+                executor_host="host-a",
+                stage=HandoffStage.DISPATCH,
+                state=HandoffState.READY_FOR_CONVERGE,
+                reason="Unowned handoff 1",
+            )
+            env_owned = env_unowned.model_copy(
+                update={"owner": "alice", "reason": "Owned handoff 2"}
+            )
+
+            # 4a. Unowned WAL + unowned handoff -> 1 total scan
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "WAL unowned + handoff", spec_id=spec_alice.id)
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_unowned},
+                    snapshot_at=env_unowned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                emitted_shared = rt.poll_once()
+            assert scan_calls == 1
+            assert len(emitted_shared) == 2
+            assert rt._events[-1].event.event_type == "handoff.updated"
+            assert rt._events[-1].owner == "alice"
+
+            # 4b. Owned WAL + ownerless handoff -> 1 total scan
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "WAL owned + unowned handoff",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_unowned},
+                    snapshot_at=env_unowned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                rt.poll_once()
+            assert scan_calls == 1
+
+            # 4c. Owned WAL + owned handoff -> 0 scans
+            with RuntimeStore(db_file) as w:
+                w.append_event(
+                    "run.step",
+                    "WAL owned + owned handoff",
+                    spec_id=spec_alice.id,
+                    payload={"owner": "alice"},
+                )
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={spec_alice.id: env_owned},
+                    snapshot_at=env_owned.updated_at,
+                    freshness="local_ref",
+                ),
+            ):
+                emitted_both_owned = rt.poll_once()
+            assert scan_calls == 0
+            assert len(emitted_both_owned) == 2
+
+            # 5. unavailable -> empty handoff transition retains cached owner with 0 scans
+            scan_calls = 0
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={}, snapshot_at=None, freshness="unavailable"
+                ),
+            ):
+                assert rt.poll_once() == []
+            assert scan_calls == 0
+
+            with patch(
+                "forgecruise.api.app.load_handoff_envelopes_readonly",
+                return_value=HandoffSnapshotResult(
+                    envelopes={}, snapshot_at=None, freshness="empty"
+                ),
+            ):
+                vanished_evs = rt.poll_once()
+            assert scan_calls == 0
+            assert len(vanished_evs) == 1
+            assert vanished_evs[0].event_type == "handoff.updated"
+            assert vanished_evs[0].payload.get("cleared") is True
+            assert vanished_evs[0].payload.get("owner") == "alice"
+            assert rt._events[-1].owner == "alice"
+
+            # 6. Edited & deleted spec.md owners reflect accurately across consecutive ticks
+            spec_store.save_spec(spec_alice.model_copy(update={"owner": "bob"}))
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "After owner edit", spec_id=spec_alice.id)
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner == "bob"
+
+            spec_store.resolve_spec_path(spec_alice).unlink()
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "After spec delete", spec_id=spec_alice.id)
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner is None
+
+            # 7. Empty specs/ and corrupt spec.md sentinel: at most 1 attempted scan per tick
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Empty specs 1", spec_id="FIX-001")
+                w.append_event("run.step", "Empty specs 2", spec_id="FIX-002")
+                w.append_event("run.step", "Empty specs 3", spec_id="FIX-003")
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+
+            corrupt_dir = spec_store.active_dir / "FIX-999-corrupt"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "spec.md").write_text("---\nid: [broken\n---\n", encoding="utf-8")
+            with RuntimeStore(db_file) as w:
+                w.append_event("run.step", "Corrupt specs 1", spec_id="FIX-001")
+                w.append_event("run.step", "Corrupt specs 2", spec_id="FIX-002")
+            scan_calls = 0
+            rt.poll_once()
+            assert scan_calls == 1
+            assert rt._events[-1].owner is None
+    finally:
+        rt.close()
+
+    # 8. Duplicate spec IDs across two workspace projects resolve per-project without bleed
+    ws = tmp_path / "dup-spec-id-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    for pid, owner_name in (("alpha", "alice"), ("beta", "bob")):
+        r_dir = tmp_path / f"dup-repo-{pid}"
+        r_dir.mkdir()
+        p_dir = ws / "projects" / pid
+        p_dir.mkdir(parents=True)
+        (p_dir / "config.yaml").write_text(
+            yaml.safe_dump(
+                {"project_name": pid, "repo_path": str(r_dir), "default_branch": "main"}
+            ),
+            encoding="utf-8",
+        )
+        ctx = load_workspace_project_context(ws, pid)
+        s_store = FilesystemSpecStore(ctx.specs_root, repo_root=ctx.control_root)
+        s_store.ensure_dirs()
+        created = s_store.create_spec(
+            kind=SpecKind.FIX, slug=f"{pid}-shared-id", spec_id="FIX-001", owner=owner_name
+        )
+        assert created.id == "FIX-001"
+        with RuntimeStore(ctx.runtime_db) as st:
+            st.append_event("run.step", f"Event from {pid}", spec_id="FIX-001")
+
+    ws_app = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    rt_ws = ws_app.state.runtime
+    try:
+        scan_calls = 0
+        with patch.object(FilesystemSpecStore, "list_specs", _count_list_specs):
+            rt_ws.poll_once()
+        assert scan_calls == 2
+
+        async def _verify_workspace_owner_isolation() -> None:
+            transport = httpx.ASGITransport(app=ws_app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                async with client.stream(
+                    "GET", "/api/events", params={"since_id": 0, "owner": "alice", "max_events": 1}
+                ) as resp_a:
+                    body_a = (await resp_a.aread()).decode("utf-8")
+                async with client.stream(
+                    "GET", "/api/events", params={"since_id": 0, "owner": "bob", "max_events": 1}
+                ) as resp_b:
+                    body_b = (await resp_b.aread()).decode("utf-8")
+            assert "Event from alpha" in body_a
+            assert "Event from beta" not in body_a
+            assert "Event from beta" in body_b
+            assert "Event from alpha" not in body_b
+
+        asyncio.run(_verify_workspace_owner_isolation())
+    finally:
+        rt_ws.close()
+
+
+def test_sse_default_poll_interval_watermark_wait_cap_and_factory_overrides(
+    tmp_path: Path,
+) -> None:
+    """Verify 0.5s steady cadence, 0.15s capped watermark wait, and factory overrides/clamping."""
+    import threading
+    from unittest.mock import patch
+
+    from forgecruise.api.app import DEFAULT_SSE_INIT_WAIT_SEC, DEFAULT_SSE_POLL_INTERVAL_SEC
+    from forgecruise.config import ProjectConfig, save_config
+
+    assert DEFAULT_SSE_POLL_INTERVAL_SEC == 0.5
+    assert DEFAULT_SSE_INIT_WAIT_SEC == 0.15
+
+    repo = tmp_path / "cadence-repo"
+    repo.mkdir()
+    save_config(repo, ProjectConfig(project_name="cadence-demo", default_branch="main"))
+    FilesystemSpecStore(repo / "specs", repo_root=repo).ensure_dirs()
+
+    # 1. Blocked default-interval poller caps watermark() wait at DEFAULT_SSE_INIT_WAIT_SEC (0.15s)
+    entered_default = threading.Event()
+    release_default = threading.Event()
+
+    def _block_default() -> None:
+        entered_default.set()
+        release_default.wait(timeout=5.0)
+
+    app_default = create_app(repo, web_dist_dir=tmp_path / "no-dist")
+    rt_default = app_default.state.runtime
+    assert rt_default.poll_interval_sec == 0.5
+    rt_default.poll_hook = _block_default
+    try:
+        rt_default.start_poller(from_lifespan=True)
+        assert entered_default.wait(timeout=2.0)
+        captured_timeouts: list[float | None] = []
+
+        def _spy_wait(timeout: float | None = None) -> bool:
+            captured_timeouts.append(timeout)
+            return False
+
+        with patch.object(rt_default._init_done, "wait", side_effect=_spy_wait):
+            wm_id, wm_epoch = rt_default.watermark()
+        assert wm_id == 0
+        assert wm_epoch == rt_default.epoch
+        assert captured_timeouts == [DEFAULT_SSE_INIT_WAIT_SEC]
+    finally:
+        release_default.set()
+        rt_default.close()
+
+    # 2. Smaller explicit poll_interval_sec (0.05s) is honored by watermark()
+    entered_fast = threading.Event()
+    release_fast = threading.Event()
+
+    def _block_fast() -> None:
+        entered_fast.set()
+        release_fast.wait(timeout=5.0)
+
+    app_fast = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.05)
+    rt_fast = app_fast.state.runtime
+    assert rt_fast.poll_interval_sec == 0.05
+    rt_fast.poll_hook = _block_fast
+    try:
+        rt_fast.start_poller(from_lifespan=True)
+        assert entered_fast.wait(timeout=2.0)
+        fast_timeouts: list[float | None] = []
+
+        def _spy_fast_wait(timeout: float | None = None) -> bool:
+            fast_timeouts.append(timeout)
+            return False
+
+        with patch.object(rt_fast._init_done, "wait", side_effect=_spy_fast_wait):
+            rt_fast.watermark()
+        assert fast_timeouts == [0.05]
+    finally:
+        release_fast.set()
+        rt_fast.close()
+
+    # 3. create_app & create_workspace_app pass poll_interval_sec overrides & clamp tiny values
+    app_custom = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.25)
+    app_clamped = create_app(repo, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.001)
+    try:
+        assert app_custom.state.runtime.poll_interval_sec == 0.25
+        assert app_clamped.state.runtime.poll_interval_sec == 0.01
+    finally:
+        app_custom.state.runtime.close()
+        app_clamped.state.runtime.close()
+
+    ws = tmp_path / "cadence-ws"
+    ws.mkdir()
+    save_workspace_config(ws, WorkspaceConfig(runner=RunnerKind.MOCK, host=HostKind.LOCAL))
+    ws_default = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist")
+    ws_custom = create_workspace_app(ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.25)
+    ws_clamped = create_workspace_app(
+        ws, web_dist_dir=tmp_path / "no-dist", poll_interval_sec=0.001
+    )
+    try:
+        assert ws_default.state.runtime.poll_interval_sec == 0.5
+        assert ws_custom.state.runtime.poll_interval_sec == 0.25
+        assert ws_clamped.state.runtime.poll_interval_sec == 0.01
+    finally:
+        ws_default.state.runtime.close()
+        ws_custom.state.runtime.close()
+        ws_clamped.state.runtime.close()
