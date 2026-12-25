@@ -37,6 +37,7 @@ from forgecruise.models import (
     SpecContract,
 )
 from forgecruise.ports import AgentRunner, WorkspaceSandbox
+from forgecruise.projections import redact_text
 from forgecruise.runners._protocol import (
     RunnerExecutionError,
     TransientRunnerError,
@@ -5469,9 +5470,17 @@ class ReviewOrchestrator:
                 stop_event=stop_event,
             )
 
+        use_blocking_council = (
+            stage == "converge"
+            and review_mode in (None, ReviewMode.FULL)
+            and council_plan is not None
+            and council_plan.is_blocking
+        )
+
         ledger = build_issue_ledger(prior_findings or [])
         use_delta = (
-            round_num >= 1
+            not use_blocking_council
+            and round_num >= 1
             and active_policy.scope_policy == ReviewScopePolicy.FROZEN_DELTA
             and prev_head_sha is not None
         )
@@ -5510,36 +5519,34 @@ class ReviewOrchestrator:
                 worktree_path, prev_head_sha, head_sha
             )
 
-        use_blocking_council = (
-            stage == "converge"
-            and council_plan is not None
-            and council_plan.is_active
-            and council_plan.effective_mode == "blocking"
-            and effective_mode == ReviewMode.FULL
-        )
-
-        plan: DiffShardPlan | None = None
-        if not use_blocking_council:
-            target_diff = delta_diff_text if use_delta else diff_text
-            if use_delta:
-                assert prev_head_sha is not None
-                manifest_from = prev_head_sha
-                manifest_to: str | None = head_sha
-            else:
-                manifest_from = base_sha
-                get_head = getattr(self.sandbox, "get_head_sha", None)
-                manifest_to = (
-                    None
-                    if (callable(get_head) and get_head(worktree_path) == head_sha)
-                    else head_sha
-                )
-
-            pinned_manifest = self._resolve_pinned_manifest(
-                worktree_path=worktree_path,
-                from_sha=manifest_from,
-                to_sha=manifest_to,
-                diff_text=target_diff,
+        target_diff = delta_diff_text if use_delta else diff_text
+        if use_delta:
+            assert prev_head_sha is not None
+            manifest_from = prev_head_sha
+            manifest_to: str | None = head_sha
+        else:
+            manifest_from = base_sha
+            get_head = getattr(self.sandbox, "get_head_sha", None)
+            manifest_to = (
+                None if (callable(get_head) and get_head(worktree_path) == head_sha) else head_sha
             )
+
+        pinned_manifest = self._resolve_pinned_manifest(
+            worktree_path=worktree_path,
+            from_sha=manifest_from,
+            to_sha=manifest_to,
+            diff_text=target_diff,
+        )
+        if use_blocking_council:
+            plan = plan_priority_diff_shards(
+                diff_text,
+                manifest=pinned_manifest,
+                max_shard_bytes=active_policy.shard_diff_threshold_bytes,
+                max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
+                max_shards=1,
+                shard_large_diffs=False,
+            )
+        else:
             plan = plan_priority_diff_shards(
                 target_diff,
                 manifest=pinned_manifest,
@@ -5550,14 +5557,14 @@ class ReviewOrchestrator:
                     active_policy.shard_large_diffs and effective_mode == ReviewMode.FULL
                 ),
             )
-            if plan.inventory_mismatch_reason is not None:
-                return ReviewResult(
-                    summary=plan.inventory_mismatch_reason,
-                    findings=[],
-                    completion_status=ReviewCompletionStatus.INCOMPLETE,
-                    incomplete_reason=plan.inventory_mismatch_reason,
-                    wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
-                )
+        if plan.inventory_mismatch_reason is not None:
+            return ReviewResult(
+                summary=plan.inventory_mismatch_reason,
+                findings=[],
+                completion_status=ReviewCompletionStatus.INCOMPLETE,
+                incomplete_reason=plan.inventory_mismatch_reason,
+                wall_duration_ms=int((time.monotonic() - wall_start) * 1000),
+            )
 
         before_snapshot = self.sandbox.snapshot_worktree_state(worktree_path)
         review_exc: Exception | None = None
@@ -5574,6 +5581,7 @@ class ReviewOrchestrator:
                     if council_member_targets is not None
                     else (council_runner_resolver or (lambda _idx, _member: self.runner))
                 )
+                council_diff_text = plan.shards[0].shard.diff_text if plan.shards else diff_text
 
                 def _check_worktree_integrity() -> str | None:
                     current = self.sandbox.snapshot_worktree_state(worktree_path)
@@ -5591,7 +5599,7 @@ class ReviewOrchestrator:
                     worktree_path=worktree_path,
                     base_sha=base_sha,
                     head_sha=head_sha,
-                    diff_text=diff_text,
+                    diff_text=council_diff_text,
                     changed_files=changed_files,
                     timeout_sec=effective_review_timeout,
                     build_seat_spec_fn=lambda charter, member: build_engine_seat_spec(
@@ -5609,10 +5617,10 @@ class ReviewOrchestrator:
                     agent_call_semaphore=self.agent_call_semaphore,
                     worktree_integrity_check=_check_worktree_integrity,
                     transient_retry_delays=_REVIEW_RETRY_DELAYS,
+                    max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
                 )
                 raw_result = council_result.merged_result
             else:
-                assert plan is not None
                 raw_result, coverage_report, recovery_shards_run = (
                     self._execute_planned_review_pass(
                         plan=plan,
@@ -5653,6 +5661,29 @@ class ReviewOrchestrator:
                 execution_result=council_result,
             )
         assert raw_result is not None
+
+        if use_blocking_council and council_result is not None:
+            covered_by_file: dict[str, list[tuple[int, int]]] = defaultdict(list)
+            if plan.shards:
+                max_seat_omitted = max(
+                    (
+                        max(0, seat.review_result.truncated_bytes)
+                        for seat in council_result.seat_results
+                        if seat.status == "ok" and seat.review_result is not None
+                    ),
+                    default=0,
+                )
+                _record_delivered_spans(
+                    covered_by_file,
+                    planned_shard=plan.shards[0],
+                    max_inline_diff_bytes=active_policy.max_inline_diff_bytes,
+                    runner_result=(
+                        ReviewResult(summary="", truncated_bytes=max_seat_omitted)
+                        if max_seat_omitted > 0
+                        else None
+                    ),
+                )
+            coverage_report = compute_diff_coverage_report(plan.eligible_files, covered_by_file)
 
         if use_delta:
             scoped_findings = enforce_frozen_delta_scope(
@@ -5734,9 +5765,15 @@ class ReviewOrchestrator:
             final_out = annotated.model_copy(update={"wall_duration_ms": wall_ms})
 
         if use_blocking_council and council_result is not None and on_council_completed is not None:
+            final_complete = final_out.completion_status == ReviewCompletionStatus.COMPLETE
             final_verdict = compute_engine_council_verdict(
-                complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                complete=final_complete,
                 findings=final_out.findings,
+            )
+            final_error_summary = (
+                ""
+                if final_complete
+                else redact_text(final_out.incomplete_reason or final_out.summary)
             )
             on_council_completed(
                 CouncilExecutionResult(
@@ -5745,9 +5782,9 @@ class ReviewOrchestrator:
                     findings=list(final_out.findings),
                     merged_result=final_out,
                     verdict=final_verdict,
-                    complete=final_out.completion_status == ReviewCompletionStatus.COMPLETE,
+                    complete=final_complete,
                     duration_ms=final_out.duration_ms,
-                    error_summary="",
+                    error_summary=final_error_summary,
                 )
             )
 
