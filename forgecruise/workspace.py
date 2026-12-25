@@ -3909,7 +3909,9 @@ class GitWorktreeSandbox:
             if target.is_symlink():
                 hasher.update(os.readlink(target).encode("utf-8", errors="surrogateescape"))
             elif target.is_file():
-                hasher.update(target.read_bytes())
+                with target.open("rb") as fh:
+                    while chunk := fh.read(65536):
+                        hasher.update(chunk)
             hasher.update(b"\0")
         return hasher.hexdigest()
 
