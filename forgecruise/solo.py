@@ -529,6 +529,71 @@ def _local_branch_exists(sandbox: WorkspaceSandbox, branch_name: str) -> bool:
         return False
 
 
+def _check_worktree_branch_attached(
+    sandbox: WorkspaceSandbox,
+    worktree_path: Path,
+    branch_name: str,
+) -> tuple[bool, str]:
+    """Verify `worktree_path` is symbolically attached to `refs/heads/<branch_name>`."""
+    expected_ref = f"refs/heads/{branch_name}"
+    if isinstance(sandbox, GitWorktreeSandbox):
+        try:
+            actual_ref = sandbox.get_symbolic_head_ref(worktree_path)
+        except (WorkspaceError, OSError) as exc:
+            return (
+                False,
+                f"Failed to inspect worktree symbolic HEAD for {expected_ref!r}: {exc}",
+            )
+        if actual_ref is None:
+            return (
+                False,
+                f"Worktree HEAD is detached; expected symbolic branch {expected_ref!r}.",
+            )
+        if actual_ref != expected_ref:
+            return (
+                False,
+                f"Worktree switched to {actual_ref!r}; expected symbolic branch {expected_ref!r}.",
+            )
+    return True, ""
+
+
+def _check_candidate_commit_integrity(
+    sandbox: WorkspaceSandbox,
+    worktree_path: Path,
+    *,
+    branch_name: str,
+    base_sha: str,
+    expected_head_sha: str | None = None,
+) -> tuple[bool, str]:
+    """Verify symbolic branch attachment, branch tip SHA match, and `base_sha` ancestry."""
+    attached_ok, attached_reason = _check_worktree_branch_attached(
+        sandbox, worktree_path, branch_name
+    )
+    if not attached_ok:
+        return False, attached_reason
+
+    try:
+        actual_branch_sha = sandbox.resolve_local_branch_sha(branch_name)
+    except (WorkspaceError, OSError) as exc:
+        return (
+            False,
+            f"Candidate branch {branch_name!r} could not be resolved: {exc}",
+        )
+    if expected_head_sha is not None and actual_branch_sha != expected_head_sha:
+        return (
+            False,
+            f"Candidate branch {branch_name!r} points to {actual_branch_sha[:12]}, "
+            f"expected committed HEAD {expected_head_sha[:12]}.",
+        )
+    if not sandbox.is_local_ancestor(base_sha, branch_name):
+        return (
+            False,
+            f"Candidate history rewrite detected: base commit {base_sha[:12]} is no longer "
+            f"an ancestor of {branch_name!r} ({actual_branch_sha[:12]}).",
+        )
+    return True, ""
+
+
 def _ensure_owner_rwx_dir(path: Path) -> None:
     """Restore owner `rwx` permissions on a non-symlink directory (e.g. Go `GOMODCACHE`)."""
     st = os.lstat(path)
@@ -1304,6 +1369,27 @@ class SoloTaskRunner:
                 if is_autofix:
                     completed_autofix_rounds = round_num
 
+                pre_commit_ok, pre_commit_reason = _check_candidate_commit_integrity(
+                    sandbox,
+                    worktree_path,
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                )
+                if not pre_commit_ok:
+                    return _finish(
+                        record.model_copy(
+                            update={
+                                "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                "head_sha": head_sha,
+                                "review_rounds": review_rounds,
+                                "autofix_rounds": completed_autofix_rounds,
+                                "failure_reason": (
+                                    f"Refusing to commit candidate snapshot: {pre_commit_reason}"
+                                ),
+                            }
+                        )
+                    )
+
                 if (
                     is_autofix
                     and before_autofix_snapshot is not None
@@ -1340,6 +1426,27 @@ class SoloTaskRunner:
                     else f"fix: address solo feedback ({task_id} round {round_num})"
                 )
                 new_head_sha = sandbox.commit_all(worktree_path, commit_msg)
+                post_commit_ok, post_commit_reason = _check_candidate_commit_integrity(
+                    sandbox,
+                    worktree_path,
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                    expected_head_sha=new_head_sha,
+                )
+                if not post_commit_ok:
+                    return _finish(
+                        record.model_copy(
+                            update={
+                                "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                "head_sha": head_sha,
+                                "review_rounds": review_rounds,
+                                "autofix_rounds": completed_autofix_rounds,
+                                "failure_reason": (
+                                    f"Candidate commit integrity check failed: {post_commit_reason}"
+                                ),
+                            }
+                        )
+                    )
                 current_tree_oid = sandbox.get_tree_oid(worktree_path, "HEAD")
 
                 if round_num == 0 and (
@@ -1770,6 +1877,26 @@ class SoloTaskRunner:
                 # Step 6: Verify (frozen head_sha, isolated cache, NEVER commit!)
                 # -----------------------------------------------------------
                 if verify_cmd is None:
+                    ready_ok, ready_reason = _check_candidate_commit_integrity(
+                        sandbox,
+                        worktree_path,
+                        branch_name=branch_name,
+                        base_sha=base_sha,
+                        expected_head_sha=head_sha,
+                    )
+                    if not ready_ok:
+                        return _finish(
+                            record.model_copy(
+                                update={
+                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                    "verify_status": SoloGateStatus.SKIPPED,
+                                    "failure_reason": (
+                                        "Worktree branch integrity check failed before completion: "
+                                        f"{ready_reason}"
+                                    ),
+                                }
+                            )
+                        )
                     terminal_status = (
                         SoloTaskStatus.SIMULATED
                         if is_simulated
@@ -1786,6 +1913,26 @@ class SoloTaskRunner:
                     )
 
                 # 6a. Worktree cleanliness & frozen HEAD precheck
+                pre_verify_ok, pre_verify_reason = _check_candidate_commit_integrity(
+                    sandbox,
+                    worktree_path,
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                    expected_head_sha=head_sha,
+                )
+                if not pre_verify_ok:
+                    return _finish(
+                        record.model_copy(
+                            update={
+                                "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                "verify_status": SoloGateStatus.BLOCKED,
+                                "failure_reason": (
+                                    f"Worktree cleanliness precheck failed before verify on "
+                                    f"{head_sha[:12]}: {pre_verify_reason}"
+                                ),
+                            }
+                        )
+                    )
                 actual_head = sandbox.get_head_sha(worktree_path)
                 actual_snap = sandbox.snapshot_worktree_state(worktree_path)
                 if (
@@ -1896,6 +2043,26 @@ class SoloTaskRunner:
                 if cmd_res.succeeded and not verify_cancelled and not verify_timed_out_now:
                     # Clean untracked verify artifacts without EVER calling commit_all().
                     sandbox.clean_untracked_worktree_artifacts(worktree_path)
+                    post_verify_ok, post_verify_reason = _check_candidate_commit_integrity(
+                        sandbox,
+                        worktree_path,
+                        branch_name=branch_name,
+                        base_sha=base_sha,
+                        expected_head_sha=head_sha,
+                    )
+                    if not post_verify_ok:
+                        return _finish(
+                            record.model_copy(
+                                update={
+                                    "status": SoloTaskStatus.NEEDS_ATTENTION,
+                                    "verify_status": SoloGateStatus.FAILED,
+                                    "failure_reason": (
+                                        "Verification mutated worktree branch or HEAD: "
+                                        f"{post_verify_reason} Refusing to mark candidate ready."
+                                    ),
+                                }
+                            )
+                        )
                     post_head = sandbox.get_head_sha(worktree_path)
                     post_snap = sandbox.snapshot_worktree_state(worktree_path)
                     if post_head != head_sha or post_snap != committed_snapshot:

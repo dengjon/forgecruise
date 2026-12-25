@@ -4020,6 +4020,19 @@ class GitWorktreeSandbox:
         """Return full HEAD commit SHA inside `worktree_path`."""
         return self._run_git(["rev-parse", "HEAD"], cwd=worktree_path).stdout.strip()
 
+    def get_symbolic_head_ref(self, worktree_path: Path) -> str | None:
+        """Return symbolic `HEAD` ref (e.g. `refs/heads/<branch>`) in `worktree_path`, or None."""
+        if not os.path.lexists(worktree_path / ".git"):
+            return None
+        proc = self._run_git(
+            ["symbolic-ref", "--quiet", "HEAD"],
+            cwd=worktree_path,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip() or None
+
     def get_tree_oid(self, worktree_path: Path, ref: str = "HEAD") -> str:
         """Return full Git tree OID for `ref` inside `worktree_path` (hook-disabled)."""
         cleaned_ref = ref.strip()
