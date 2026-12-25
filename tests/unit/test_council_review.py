@@ -101,7 +101,7 @@ def _git(repo: Path, *args: str) -> str:
 
 def _init_repo(tmp_path: Path, *, branches: tuple[str, ...] = ()) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "user.email", "test@example.com")
@@ -800,7 +800,7 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     assert run1.phase == RunPhase.MERGED
     assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
     assert (
-        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 1
+        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 0
     )
     evs1 = [ev for ev in _run_events(store, run1.id) if ev.event_type == "review.council_completed"]
     assert len(evs1) == 1
@@ -827,11 +827,47 @@ def test_promotion_non_protected_protected_dedupe_and_flags(tmp_path: Path) -> N
     assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
     assert len([c for c in rec.review_calls if c.review_mode == ReviewMode.FULL]) == 3
     assert (
-        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 1
+        len([c for c in rec.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT]) == 0
     )
     evs2 = [ev for ev in _run_events(store, run2.id) if ev.event_type == "review.council_completed"]
     assert len(evs2) == 1
     assert evs2[0].payload["trigger"] == CouncilTriggerReason.PROTECTED_PROMOTION.value
+
+    # 2b. Companion: Promotion with council.mode="off" or "advisory" still runs FINAL_BLOCKER_AUDIT
+    for idx, non_block_mode in enumerate(("off", "advisory"), start=1):
+        bname_nb = f"feat/wave_nb_{idx}"
+        _git(repo, "checkout", "-b", bname_nb, "main")
+        (repo / "app" / f"wave_nb_{idx}.py").write_text(f"WAVE_NB = {idx}\n", encoding="utf-8")
+        _git(repo, "add", f"app/wave_nb_{idx}.py")
+        _git(repo, "commit", "-m", f"feat: wave_nb_{idx}")
+        _git(repo, "checkout", "main")
+
+        rec_nb = _RecordingReviewRunner()
+        cfg_nb = cfg.model_copy(
+            update={
+                "review_policy": ReviewPolicyConfig(
+                    skeptic_verifier_mode="off",
+                    council=CouncilPolicyConfig(mode=non_block_mode, seats=2),
+                )
+            }
+        )
+        eng_nb, ss_nb, _st_nb, _sb_nb, _h_nb = _make_engine(
+            repo, config=cfg_nb, runner=rec_nb, review_runner=rec_nb
+        )
+        p_nb = ss_nb.create_promotion_spec(
+            promote_from=bname_nb,
+            target_branch="main",
+            spec_id=f"PROMOTE-00{idx + 2}",
+            wait_for_branch_specs=False,
+        )
+        p_nb = ss_nb.save_spec(p_nb.model_copy(update={"status": SpecStatus.READY}))
+        r_nb = eng_nb.execute_promotion(p_nb)
+        assert r_nb.phase == RunPhase.NEEDS_HUMAN
+        assert r_nb.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert (
+            len([c for c in rec_nb.review_calls if c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT])
+            == 1
+        )
 
     # 3. integration_review=False skips BOTH blocking & advisory Council
     for idx, mode in enumerate(("blocking", "advisory"), start=3):
@@ -1159,10 +1195,14 @@ def test_drift_autofix_uses_delta_verify_and_external_merge_skips_advisory(tmp_p
         initial_prev_head_sha=prev_head,
     )
     assert out.passed
-    # Drift re-entry with prev_head_sha uses split delta review (1 primary DELTA_ATTACK call,
-    # NOT 3 Council seats; empty ledger skips LEDGER_AUDIT)
-    assert len(rec.review_calls) == 1
-    assert rec.review_calls[0].review_mode == ReviewMode.DELTA_ATTACK
+    # Drift re-entry on protected branch with Blocking Council runs 3 full Council seats
+    # and zero ordinary DELTA_ATTACK / LEDGER_AUDIT calls.
+    assert len(rec.review_calls) == 3
+    assert all(call.review_mode == ReviewMode.FULL for call in rec.review_calls)
+    assert not any(
+        call.review_mode in {ReviewMode.DELTA_ATTACK, ReviewMode.LEDGER_AUDIT}
+        for call in rec.review_calls
+    )
 
     # External merge skips Advisory Council
     class _ExternallyMergedHost(LocalGitAdapter):
@@ -1301,20 +1341,97 @@ def test_round0_council_autofix_round1_delta_and_full_scope_multi_round(tmp_path
             ),
         ),
     )
-    engine, spec_store, store, _sandbox, _host = _make_engine(
+    posted_comments: list[str] = []
+
+    class _CommentHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            posted_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    st_unified = RuntimeStore(repo / ".forgecruise" / "state" / "unified_r1.db")
+    host_unified = _CommentHost(repo, st_unified)
+    ss_unified = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    sb_unified = GitWorktreeSandbox(
         repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=repo / ".forgecruise" / "state" / "worktrees",
+        state_dir=repo / ".forgecruise" / "state",
+    )
+    engine = WorkflowEngine(
+        repo_root=repo,
         config=cfg,
+        spec_store=ss_unified,
+        store=st_unified,
+        sandbox=sb_unified,
         runner=primary,
         review_runner=primary,
         council_member_runners=[seat_a, seat_b],
+        host=host_unified,
     )
-    spec = _ready_spec(spec_store, spec_id="FEAT-130", target_branch="main")
+    spec = _ready_spec(ss_unified, spec_id="FEAT-130", target_branch="main")
     run = engine.execute_spec(spec)
     assert run.phase == RunPhase.NEEDS_HUMAN
     assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
-    # Round 0 ran 2 Council seats -> AutoFix -> Round 1 ran split delta on primary reviewer!
-    assert len(seat_calls) == 2
+    # Under active Blocking Council, even FROZEN_DELTA runs Council on Round 0 AND Round 1!
+    assert len(seat_calls) == 4
+    assert all(req.review_mode == ReviewMode.FULL for _name, req in seat_calls)
+    assert len(primary_calls) == 0
+    council_evs = [
+        ev for ev in _run_events(st_unified, run.id) if ev.event_type == "review.council_completed"
+    ]
+    assert [ev.payload["round"] for ev in council_evs] == [0, 1]
+    assert len(posted_comments) == 2
+    assert all("ForgeCruise Council Review (Blocking" in body for body in posted_comments)
+
+    # Companion check: non-protected / council.mode="off" still runs LEDGER_AUDIT + DELTA_ATTACK!
+    primary_calls.clear()
+    seat_calls.clear()
+    off_round0_called = False
+
+    def _primary_off_review(req: ReviewRequest, stop: Any) -> ReviewResult:
+        nonlocal off_round0_called
+        if req.round_num == 0 and not off_round0_called:
+            off_round0_called = True
+            primary_calls.append(req)
+            return ReviewResult(
+                summary="round 0 bug",
+                findings=[
+                    ReviewFinding(
+                        id="off-f1",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Needs fix on round 0",
+                        detail="Fix round 0.",
+                        evidence_trace="app/change_r0.py:1",
+                    )
+                ],
+                duration_ms=10,
+            )
+        return _primary_review(req, stop)
+
+    primary_off = _RecordingReviewRunner(name="primary_off", on_review=_primary_off_review)
+    cfg_off = cfg.model_copy(
+        update={
+            "review_policy": cfg.review_policy.model_copy(
+                update={"council": CouncilPolicyConfig(mode="off")}
+            )
+        }
+    )
+    eng_off, ss_off, _st_off, _sb_off, _h_off = _make_engine(
+        repo,
+        config=cfg_off,
+        runner=primary_off,
+        review_runner=primary_off,
+    )
+    spec_off = _ready_spec(ss_off, spec_id="FEAT-132", slug="council-off", target_branch="main")
+    run_off = eng_off.execute_spec(spec_off)
+    assert run_off.phase == RunPhase.NEEDS_HUMAN
     assert [req.review_mode for req in primary_calls] == [
+        ReviewMode.FULL,
         ReviewMode.LEDGER_AUDIT,
         ReviewMode.DELTA_ATTACK,
     ]
@@ -1603,7 +1720,7 @@ def test_semaphore_no_deadlock_transient_retry_release_and_immediate_cancellatio
             base_sha=base_sha,
             head_sha=head_sha,
             round_num=0,
-            diff_text="diff",
+            diff_text=sb_c.get_diff(wt, base_sha),
             changed_files=["app/c.py"],
             stage="converge",
             council_plan=plan,
@@ -1653,7 +1770,7 @@ def test_read_only_worktree_mutation_overrides_ordinary_seat_errors(tmp_path: Pa
             base_sha=base_sha,
             head_sha=head_sha,
             round_num=0,
-            diff_text="diff",
+            diff_text=sandbox.get_diff(wt, base_sha),
             changed_files=["app/ro.py"],
             stage="converge",
             council_plan=plan,
@@ -3118,3 +3235,1627 @@ def test_seat_cumulative_wall_duration_covers_retries_and_backoff(tmp_path: Path
     assert attempts == 2
     # Must reflect attempt 1 (30ms) + backoff (50ms) + attempt 2, NOT just final duration_ms (5ms)
     assert res.seat_results[0].duration_ms >= 65
+
+
+# ======================================================================
+# 5. FEAT-059: Unified Blocking Council <-> Auto-Fix Convergence Loop
+# ======================================================================
+
+
+def test_unified_promotion_multi_round_council_autofix_both_targets(tmp_path: Path) -> None:
+    """Promotion Specs targeting non-protected and protected branches run Council on every round."""
+    repo = _init_repo(tmp_path, branches=("test/basic_func_v0.0.1",))
+
+    for idx, (target_branch, expected_phase, expected_gate) in enumerate(
+        [
+            ("test/basic_func_v0.0.1", RunPhase.MERGED, None),
+            ("main", RunPhase.NEEDS_HUMAN, NeedsHumanGate.AWAITING_PR_APPROVAL),
+        ],
+        start=1,
+    ):
+        source_branch = f"feat/promo-multi-{idx}"
+        _git(repo, "checkout", "-b", source_branch, target_branch)
+        (repo / "app" / f"promo_{idx}.py").write_text(f"PROMO = {idx}\n", encoding="utf-8")
+        _git(repo, "add", f"app/promo_{idx}.py")
+        _git(repo, "commit", "-m", f"feat: promo {idx}")
+        _git(repo, "checkout", "main")
+
+        posted_comments: list[str] = []
+
+        class _PromoCommentHost(LocalGitAdapter):
+            def __init__(self, *args: Any, sink: list[str], **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._sink = sink
+
+            def post_comment(self, *, pr_number: int, body: str) -> None:
+                self._sink.append(body)
+                super().post_comment(pr_number=pr_number, body=body)
+
+        def _promo_findings(req: ReviewRequest, *, _idx: int = idx) -> list[ReviewFinding]:
+            if req.round_num == 0 and "correctness" in req.run_id:
+                return [
+                    ReviewFinding(
+                        id=f"promo-r0-{_idx}",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path=f"app/promo_{_idx}.py",
+                        line=1,
+                        title=f"Promotion blocker {_idx}",
+                        detail="Needs autofix before promotion.",
+                        evidence_trace=f"app/promo_{_idx}.py:1",
+                    )
+                ]
+            return []
+
+        rec = _RecordingReviewRunner(findings_fn=_promo_findings)
+        cfg = ProjectConfig(
+            host=HostKind.LOCAL,
+            default_verify_cmd="true",
+            protected_branches=["main"],
+            max_autofix_rounds=2,
+            promotion_autofix=True,
+            review_policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                skeptic_verifier_mode="off",
+                promotion_final_audit=True,
+                council=CouncilPolicyConfig(mode="blocking", seats=2),
+            ),
+        )
+        st = RuntimeStore(repo / ".forgecruise" / "state" / f"promo_multi_{idx}.db")
+        host = _PromoCommentHost(repo, st, sink=posted_comments)
+        ss = FilesystemSpecStore(repo / "specs", repo_root=repo)
+        sb = GitWorktreeSandbox(
+            repo,
+            protected_paths=cfg.protected_paths,
+            worktrees_root=repo / ".forgecruise" / "state" / f"wt_promo_{idx}",
+            state_dir=repo / ".forgecruise" / "state",
+        )
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=ss,
+            store=st,
+            sandbox=sb,
+            runner=rec,
+            review_runner=rec,
+            host=host,
+        )
+        promo = ss.create_promotion_spec(
+            promote_from=source_branch,
+            target_branch=target_branch,
+            spec_id=f"PROMOTE-50{idx}",
+            wait_for_branch_specs=False,
+        )
+        promo = ss.save_spec(promo.model_copy(update={"status": SpecStatus.READY}))
+        run = engine.execute_promotion(promo)
+        assert run.phase == expected_phase
+        assert run.needs_human_gate == expected_gate
+
+        # 2 rounds x 2 seats = 4 FULL Council calls; 0 ordinary delta or FINAL_BLOCKER_AUDIT calls
+        assert len(rec.review_calls) == 4
+        assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+        assert not any(
+            c.review_mode
+            in {
+                ReviewMode.LEDGER_AUDIT,
+                ReviewMode.DELTA_ATTACK,
+                ReviewMode.DELTA_VERIFY,
+                ReviewMode.FINAL_BLOCKER_AUDIT,
+            }
+            for c in rec.review_calls
+        )
+        evs = [ev for ev in _run_events(st, run.id) if ev.event_type == "review.council_completed"]
+        assert [ev.payload["round"] for ev in evs] == [0, 1]
+        assert len(posted_comments) == 2
+        assert all("ForgeCruise Council Review (Blocking" in c for c in posted_comments)
+
+
+def test_unified_protected_branch_three_round_delta_lifecycle(tmp_path: Path) -> None:
+    """Protected-branch 3-round Council-Fix tracks OPEN -> RECURRED/FIXED -> FIXED cleanly."""
+    from forgecruise.models import FindingDelta
+
+    repo = _init_repo(tmp_path)
+    primary_calls: list[ReviewRequest] = []
+    seat_calls: list[ReviewRequest] = []
+
+    def _primary_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        primary_calls.append(req)
+        return ReviewResult(summary="unexpected primary", findings=[], duration_ms=5)
+
+    def _seat_a_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        seat_calls.append(req)
+        if req.round_num == 0:
+            return ReviewResult(
+                summary="two blockers",
+                findings=[
+                    ReviewFinding(
+                        id="r0-a",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.BLOCKER,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Null pointer in handler",
+                        detail="Handler dereferences None.",
+                        evidence_trace="app/change_r0.py:1",
+                    ),
+                    ReviewFinding(
+                        id="r0-b",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="security",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Unchecked input path",
+                        detail="Missing path validation.",
+                        evidence_trace="app/change_r0.py:1",
+                    ),
+                ],
+                duration_ms=10,
+            )
+        if req.round_num == 1:
+            return ReviewResult(
+                summary="one remaining blocker",
+                findings=[
+                    ReviewFinding(
+                        id="r1-a",
+                        run_id=req.run_id,
+                        round_num=1,
+                        severity=FindingSeverity.BLOCKER,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Null pointer in handler",
+                        detail="Handler still dereferences None.",
+                        evidence_trace="app/change_r0.py:1",
+                    )
+                ],
+                duration_ms=10,
+            )
+        return ReviewResult(summary="all clear", findings=[], duration_ms=10)
+
+    def _seat_b_review(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        seat_calls.append(req)
+        return ReviewResult(summary="seat_b clean", findings=[], duration_ms=10)
+
+    primary = _RecordingReviewRunner(name="primary", on_review=_primary_review)
+    seat_a = _RecordingReviewRunner(name="seat_a", on_review=_seat_a_review)
+    seat_b = _RecordingReviewRunner(name="seat_b", on_review=_seat_b_review)
+
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        max_autofix_rounds=2,
+        review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(
+                mode="blocking",
+                seats=2,
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="astra-6.3"),
+                ],
+            ),
+        ),
+    )
+    engine, spec_store, store, _sandbox, _host = _make_engine(
+        repo,
+        config=cfg,
+        runner=primary,
+        review_runner=primary,
+        council_member_runners=[seat_a, seat_b],
+    )
+    spec = _ready_spec(spec_store, spec_id="FEAT-501", slug="three-round", target_branch="main")
+    run = engine.execute_spec(spec)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(primary_calls) == 0
+    assert len(seat_calls) == 6
+    assert all(req.review_mode == ReviewMode.FULL for req in seat_calls)
+
+    council_evs = [
+        ev for ev in _run_events(store, run.id) if ev.event_type == "review.council_completed"
+    ]
+    assert [ev.payload["round"] for ev in council_evs] == [0, 1, 2]
+
+    all_findings = store.list_findings(run.id)
+    r0_by_title = {f.title: f for f in all_findings if f.round_num == 0}
+    r1_by_title = {f.title: f for f in all_findings if f.round_num == 1}
+    assert r0_by_title["Unchecked input path"].delta == FindingDelta.FIXED
+    assert r0_by_title["Null pointer in handler"].delta == FindingDelta.OPEN
+    assert r1_by_title["Null pointer in handler"].delta == FindingDelta.FIXED
+    assert [f for f in all_findings if f.round_num == 2] == []
+
+
+def test_blocking_council_diff_budget_tier1_prioritization_and_coverage_gate(
+    tmp_path: Path,
+) -> None:
+    """Council propagates diff budget, prioritizes Tier-1, gates coverage, and guards heads."""
+    repo = _init_repo(tmp_path)
+
+    # Sub-case A: Tier-1 fits after prioritization while eligible Tier-2 is clipped;
+    # Round 0 -> AutoFix -> Round 1 both report review.coverage_truncated with mode == FULL.
+    class _Tier1AndTier2Runner(_RecordingReviewRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            _ = stop_event
+            self.coding_calls.append((request, list(lessons)))
+            (request.worktree_path / "app" / "small.py").write_text(
+                f"SMALL_VAL = {request.round_num}\n", encoding="utf-8"
+            )
+            doc_dir = request.worktree_path / "docs"
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            big_doc = "\n".join(
+                f"Section {request.round_num}.{i:04d}: {'x' * 75}" for i in range(300)
+            )
+            (doc_dir / "big_guide.md").write_text(big_doc + "\n", encoding="utf-8")
+            return CodingResult(summary=f"coded r{request.round_num}", duration_ms=10)
+
+    def _r0_blocker_only(req: ReviewRequest) -> list[ReviewFinding]:
+        if req.round_num == 0 and "correctness" in req.run_id:
+            return [
+                ReviewFinding(
+                    id="cov-r0",
+                    run_id=req.run_id,
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    file_path="app/small.py",
+                    line=1,
+                    title="Round 0 small issue",
+                    detail="Fix small.",
+                    evidence_trace="app/small.py:1",
+                )
+            ]
+        return []
+
+    rec_a = _Tier1AndTier2Runner(findings_fn=_r0_blocker_only)
+    cfg_a = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            skeptic_verifier_mode="off",
+            max_inline_diff_bytes=16 * 1024,
+            fail_closed_on_tier1_truncation=True,
+            final_audit_on_truncation=True,
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    eng_a, ss_a, st_a, _sb_a, _h_a = _make_engine(
+        repo, config=cfg_a, runner=rec_a, review_runner=rec_a
+    )
+    spec_a = _ready_spec(
+        ss_a,
+        spec_id="FEAT-510",
+        slug="tier1-priority",
+        target_branch="main",
+        allowed_paths=["app/", "docs/"],
+    )
+    run_a = eng_a.execute_spec(spec_a)
+    assert run_a.phase == RunPhase.NEEDS_HUMAN
+    assert run_a.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    # Every Council seat received configured max_inline_diff_bytes AND Tier-1 diff came first
+    assert len(rec_a.review_calls) == 4
+    assert all(req.max_inline_diff_bytes == 16 * 1024 for req in rec_a.review_calls)
+    for req in rec_a.review_calls:
+        idx_t1 = req.diff_text.find("app/small.py")
+        idx_t3 = req.diff_text.find("docs/big_guide.md")
+        assert 0 <= idx_t1 < idx_t3
+    cov_evs_a = [
+        ev for ev in _run_events(st_a, run_a.id) if ev.event_type == "review.coverage_truncated"
+    ]
+    assert [ev.payload["round"] for ev in cov_evs_a] == [0, 1]
+    assert all(ev.payload["mode"] == ReviewMode.FULL.value for ev in cov_evs_a)
+    assert all(ev.payload["tier1_truncated_bytes"] == 0 for ev in cov_evs_a)
+    assert all(ev.payload["truncated_bytes"] > 0 for ev in cov_evs_a)
+    assert all(ev.payload["fail_closed"] is False for ev in cov_evs_a)
+
+    # Sub-case B & C: Oversized Tier-1 diff under fail_closed_on_tier1_truncation=True vs False
+    class _BigTier1Runner(_RecordingReviewRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            _ = stop_event
+            self.coding_calls.append((request, list(lessons)))
+            big_src = "\n".join(f"LINE_{i:04d} = '{'a' * 70}'" for i in range(300))
+            (request.worktree_path / "app" / "big_tier1.py").write_text(
+                big_src + "\n", encoding="utf-8"
+            )
+            return CodingResult(summary="coded big tier1", duration_ms=10)
+
+    for fail_closed, spec_id in ((True, "FEAT-511"), (False, "FEAT-512")):
+        posted: list[str] = []
+
+        class _CovHost(LocalGitAdapter):
+            def __init__(self, *args: Any, sink: list[str], **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._sink = sink
+
+            def post_comment(self, *, pr_number: int, body: str) -> None:
+                self._sink.append(body)
+                super().post_comment(pr_number=pr_number, body=body)
+
+        rec_t1 = _BigTier1Runner()
+        cfg_t1 = ProjectConfig(
+            host=HostKind.LOCAL,
+            default_verify_cmd="true",
+            protected_branches=["main"],
+            review_policy=ReviewPolicyConfig(
+                skeptic_verifier_mode="off",
+                max_inline_diff_bytes=16 * 1024,
+                fail_closed_on_tier1_truncation=fail_closed,
+                final_audit_on_truncation=True,
+                council=CouncilPolicyConfig(mode="blocking", seats=2),
+            ),
+        )
+        st_t1 = RuntimeStore(repo / ".forgecruise" / "state" / f"cov_{spec_id}.db")
+        host_t1 = _CovHost(repo, st_t1, sink=posted)
+        ss_t1 = FilesystemSpecStore(repo / "specs", repo_root=repo)
+        sb_t1 = GitWorktreeSandbox(
+            repo,
+            protected_paths=cfg_t1.protected_paths,
+            worktrees_root=repo / ".forgecruise" / "state" / f"wt_{spec_id}",
+            state_dir=repo / ".forgecruise" / "state",
+        )
+        eng_t1 = WorkflowEngine(
+            repo_root=repo,
+            config=cfg_t1,
+            spec_store=ss_t1,
+            store=st_t1,
+            sandbox=sb_t1,
+            runner=rec_t1,
+            review_runner=rec_t1,
+            host=host_t1,
+        )
+        spec_t1 = _ready_spec(ss_t1, spec_id=spec_id, slug=spec_id.lower(), target_branch="main")
+        run_t1 = eng_t1.execute_spec(spec_t1)
+        evs_t1 = _run_events(st_t1, run_t1.id)
+        council_ev = next(ev for ev in evs_t1 if ev.event_type == "review.council_completed")
+        cov_ev = next(ev for ev in evs_t1 if ev.event_type == "review.coverage_truncated")
+        assert cov_ev.payload["mode"] == ReviewMode.FULL.value
+        assert cov_ev.payload["tier1_truncated_bytes"] > 0
+        # Zero FINAL_BLOCKER_AUDIT calls in either mode!
+        assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in rec_t1.review_calls)
+        assert len(posted) == 1
+        assert "> **Coverage Warning:**" in posted[0]
+        if fail_closed:
+            assert run_t1.phase == RunPhase.NEEDS_HUMAN
+            assert run_t1.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+            assert council_ev.payload["verdict"] == CouncilVerdict.INCOMPLETE.value
+            assert council_ev.payload["error_summary"] != ""
+            assert "Fail-closed Tier-1 coverage gate tripped" in council_ev.payload["error_summary"]
+            assert "> **Incomplete:**" in posted[0]
+        else:
+            assert run_t1.phase == RunPhase.NEEDS_HUMAN
+            assert run_t1.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+            assert council_ev.payload["verdict"] == CouncilVerdict.READY_TO_MERGE.value
+            assert "> **Incomplete:**" not in posted[0]
+
+    # Sub-case D: Lagging PR head suppresses Council comment even outside sync_pr_after_local_checks
+    lag_comments: list[str] = []
+
+    class _LaggingPrHost(LocalGitAdapter):
+        def ensure_pull_request(self, *args: Any, **kwargs: Any) -> PullRequestInfo:
+            pr = super().ensure_pull_request(*args, **kwargs)
+            return pr.model_copy(update={"head_sha": "0" * 40})
+
+        def get_pull_request(
+            self, *, branch_name: str, pr_number: int | None = None
+        ) -> PullRequestInfo | None:
+            pr = super().get_pull_request(branch_name=branch_name, pr_number=pr_number)
+            return pr.model_copy(update={"head_sha": "0" * 40}) if pr is not None else None
+
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            lag_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    rec_lag = _RecordingReviewRunner()
+    cfg_lag = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    st_lag = RuntimeStore(repo / ".forgecruise" / "state" / "lag_comment.db")
+    host_lag = _LaggingPrHost(repo, st_lag)
+    ss_lag = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    sb_lag = GitWorktreeSandbox(
+        repo,
+        protected_paths=cfg_lag.protected_paths,
+        worktrees_root=repo / ".forgecruise" / "state" / "wt_lag",
+        state_dir=repo / ".forgecruise" / "state",
+    )
+    eng_lag = WorkflowEngine(
+        repo_root=repo,
+        config=cfg_lag,
+        spec_store=ss_lag,
+        store=st_lag,
+        sandbox=sb_lag,
+        runner=rec_lag,
+        review_runner=rec_lag,
+        host=host_lag,
+    )
+    spec_lag = _ready_spec(ss_lag, spec_id="FEAT-513", slug="lag-head", target_branch="main")
+    run_lag = eng_lag.execute_spec(spec_lag)
+    assert run_lag.phase == RunPhase.NEEDS_HUMAN
+    assert lag_comments == []
+
+
+def test_unified_council_convergence_guards_and_ping_pong_oscillation(tmp_path: Path) -> None:
+    """Verify identical-set, stagnation, ping-pong [A,B]->[C]->[A], and max_autofix_rounds."""
+    from forgecruise.models import FindingDelta
+
+    def _mk_finding(run_id: str, rnd: int, tag: str) -> ReviewFinding:
+        return ReviewFinding(
+            id=f"{tag}-{rnd}",
+            run_id=run_id,
+            round_num=rnd,
+            severity=FindingSeverity.MAJOR,
+            category="correctness",
+            file_path="app/core.py",
+            line=1,
+            title=f"Defect {tag}",
+            detail=f"Detail for {tag}.",
+            evidence_trace="app/core.py:1",
+        )
+
+    def _run_script(
+        script: dict[int, list[str]],
+        *,
+        spec_id: str,
+        max_autofix_rounds: int = 3,
+        max_stagnant_rounds: int = 1,
+    ) -> tuple[RunRecord, _RecordingReviewRunner, RuntimeStore]:
+        repo = _init_repo(tmp_path / spec_id)
+
+        def _findings_fn(req: ReviewRequest) -> list[ReviewFinding]:
+            if "correctness" not in req.run_id:
+                return []
+            tags = script.get(req.round_num, [])
+            return [_mk_finding(req.run_id, req.round_num, t) for t in tags]
+
+        rec = _RecordingReviewRunner(findings_fn=_findings_fn)
+        cfg = ProjectConfig(
+            host=HostKind.LOCAL,
+            default_verify_cmd="true",
+            protected_branches=["main"],
+            max_autofix_rounds=max_autofix_rounds,
+            review_policy=ReviewPolicyConfig(
+                scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+                skeptic_verifier_mode="off",
+                enforce_monotonic_convergence=True,
+                max_stagnant_rounds=max_stagnant_rounds,
+                council=CouncilPolicyConfig(mode="blocking", seats=2),
+            ),
+        )
+        engine, spec_store, store, _sb, _h = _make_engine(
+            repo, config=cfg, runner=rec, review_runner=rec
+        )
+        spec = _ready_spec(spec_store, spec_id=spec_id, slug=spec_id.lower(), target_branch="main")
+        return engine.execute_spec(spec), rec, store
+
+    # 1. Identical-set [A] -> [A] trips immediately
+    r_ident, rec_ident, _ = _run_script({0: ["A"], 1: ["A"]}, spec_id="FEAT-520")
+    assert r_ident.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "identical blocking finding set" in (r_ident.status_reason or "")
+    assert len(rec_ident.review_calls) == 4  # 2 rounds x 2 seats
+
+    # 2. Non-decreasing [A] -> [B] trips at max_stagnant_rounds=1 (prior_ledger_closed=False!)
+    r_stag1, rec_stag1, _ = _run_script(
+        {0: ["A"], 1: ["B"], 2: []}, spec_id="FEAT-521", max_stagnant_rounds=1
+    )
+    assert r_stag1.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert len(rec_stag1.review_calls) == 4
+
+    # 3. Non-decreasing [A] -> [B] -> [] advances and passes when max_stagnant_rounds=2
+    r_stag2, rec_stag2, _ = _run_script(
+        {0: ["A"], 1: ["B"], 2: []}, spec_id="FEAT-522", max_stagnant_rounds=2
+    )
+    assert r_stag2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec_stag2.review_calls) == 6
+
+    # 4. Distinct ping-pong oscillation [A, B] -> [C] -> [A] (2 -> 1 -> 1; A recurs!)
+    r_pp, rec_pp, st_pp = _run_script(
+        {0: ["A", "B"], 1: ["C"], 2: ["A"]},
+        spec_id="FEAT-523",
+        max_autofix_rounds=3,
+        max_stagnant_rounds=2,
+    )
+    assert r_pp.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "ping-pong oscillation" in (r_pp.status_reason or "")
+    assert len(rec_pp.review_calls) == 6  # Rounds 0, 1, 2
+    r2_findings = [f for f in st_pp.list_findings(r_pp.id) if f.round_num == 2]
+    assert len(r2_findings) == 1
+    assert r2_findings[0].delta == FindingDelta.RECURRED
+
+    # 5. max_autofix_rounds exhaustion stays on Council with 0 ordinary review fallbacks
+    r_exh, rec_exh, _ = _run_script(
+        {0: ["A", "B"], 1: ["C"]},
+        spec_id="FEAT-524",
+        max_autofix_rounds=1,
+        max_stagnant_rounds=1,
+    )
+    assert r_exh.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert len(rec_exh.review_calls) == 4
+    assert all(c.review_mode == ReviewMode.FULL for c in rec_exh.review_calls)
+
+
+def test_unified_council_round1_safety_failover_integrity_skeptic_and_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 1 preserves redaction, integrity, Skeptic + evidence, and fresh failover registry."""
+    from forgecruise.runners._protocol import ModelUnavailableError
+
+    # 1. Round 1 partial-seat failure -> redacted INCOMPLETE + CIRCUIT_BREAKER_TRIPPED
+    repo1 = _init_repo(tmp_path / "r1_fail")
+    secret_tok = "ghp_" + ("q" * 24)
+
+    def _r1_seat_crash(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if req.round_num == 0 and "correctness" in req.run_id:
+            return ReviewResult(
+                summary="r0 blocker",
+                findings=[
+                    ReviewFinding(
+                        id="f-r0",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Round 0 blocker",
+                        detail="Fix me.",
+                        evidence_trace="app/change_r0.py:1",
+                    )
+                ],
+                duration_ms=10,
+            )
+        if req.round_num == 1 and "security_invariants" in req.run_id:
+            raise RuntimeError(f"round 1 crash token={secret_tok}")
+        return ReviewResult(summary="ok", findings=[], duration_ms=10)
+
+    rec1 = _RecordingReviewRunner(on_review=_r1_seat_crash)
+    cfg1 = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    eng1, ss1, st1, _sb1, _h1 = _make_engine(repo1, config=cfg1, runner=rec1, review_runner=rec1)
+    run1 = eng1.execute_spec(_ready_spec(ss1, spec_id="FEAT-530", target_branch="main"))
+    assert run1.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert secret_tok not in (run1.status_reason or "")
+    evs1 = [ev for ev in _run_events(st1, run1.id) if ev.event_type == "review.council_completed"]
+    assert [ev.payload["round"] for ev in evs1] == [0, 1]
+    assert evs1[1].payload["verdict"] == CouncilVerdict.INCOMPLETE.value
+    assert secret_tok not in json.dumps(evs1[1].payload)
+
+    # 2. Round 1 worktree mutation -> ReadOnlyReviewViolationError (fail-closed pause)
+    repo2 = _init_repo(tmp_path / "r1_mutate")
+
+    def _r1_mutate(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if req.round_num == 0 and "correctness" in req.run_id:
+            return ReviewResult(
+                summary="r0 blocker",
+                findings=[
+                    ReviewFinding(
+                        id="f-m0",
+                        run_id=req.run_id,
+                        round_num=0,
+                        severity=FindingSeverity.MAJOR,
+                        category="correctness",
+                        file_path="app/change_r0.py",
+                        line=1,
+                        title="Round 0 blocker",
+                        detail="Fix me.",
+                        evidence_trace="app/change_r0.py:1",
+                    )
+                ],
+                duration_ms=10,
+            )
+        if req.round_num == 1 and "security_invariants" in req.run_id:
+            (req.worktree_path / "dirty_r1.tmp").write_text("bad\n", encoding="utf-8")
+        return ReviewResult(summary="ok", findings=[], duration_ms=10)
+
+    rec2 = _RecordingReviewRunner(on_review=_r1_mutate)
+    eng2, ss2, _st2, _sb2, _h2 = _make_engine(repo2, config=cfg1, runner=rec2, review_runner=rec2)
+    run2 = eng2.execute_spec(_ready_spec(ss2, spec_id="FEAT-531", target_branch="main"))
+    assert run2.needs_human_gate == NeedsHumanGate.CIRCUIT_BREAKER_TRIPPED
+    assert "mutated read-only worktree" in (run2.status_reason or "")
+
+    # 3. Round 1 Skeptic Verifier + enforce_evidence_requirement
+    repo3 = _init_repo(tmp_path / "r1_skeptic")
+
+    def _r0_and_r1_findings(req: ReviewRequest) -> list[ReviewFinding]:
+        if "correctness" not in req.run_id:
+            return []
+        if req.round_num == 0:
+            return [
+                ReviewFinding(
+                    id="sk-r0",
+                    run_id=req.run_id,
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    file_path="app/change_r0.py",
+                    line=1,
+                    title="Real Round 0 defect",
+                    detail="Must fix.",
+                    evidence_trace="app/change_r0.py:1",
+                )
+            ]
+        return [
+            ReviewFinding(
+                id="sk-r1-no-ev",
+                run_id=req.run_id,
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                file_path="app/change_r1.py",
+                line=None,
+                title="Speculative Round 1 finding",
+                detail="No trace.",
+                evidence_trace="",
+            ),
+            ReviewFinding(
+                id="sk-r1-fp",
+                run_id=req.run_id,
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                file_path="app/change_r1.py",
+                line=1,
+                title="False positive Round 1",
+                detail="Verify me.",
+                evidence_trace="app/change_r1.py:1",
+            ),
+        ]
+
+    class _RoundAwareSkeptic:
+        def run_coding(self, *args: Any, **kwargs: Any) -> CodingResult:
+            raise AssertionError("not used")
+
+        def run_review(self, request: ReviewRequest, **_kw: Any) -> ReviewResult:
+            assert request.review_mode == ReviewMode.SKEPTIC_VERIFY
+            verdicts = [
+                FindingVerificationVerdict(
+                    finding_id=f.id,
+                    confirmed=(request.round_num == 0),
+                    rationale="Confirmed r0" if request.round_num == 0 else "Refuted r1",
+                )
+                for f in request.prior_findings
+            ]
+            return ReviewResult(summary="verified", findings=[], verdicts=verdicts, duration_ms=5)
+
+    rec3 = _RecordingReviewRunner(findings_fn=_r0_and_r1_findings)
+    cfg3 = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            require_evidence_trace=True,
+            skeptic_verifier_mode="blocking_only",
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    eng3, ss3, st3, _sb3, _h3 = _make_engine(
+        repo3,
+        config=cfg3,
+        runner=rec3,
+        review_runner=rec3,
+        skeptic_verifier_runner=_RoundAwareSkeptic(),
+    )
+    run3 = eng3.execute_spec(_ready_spec(ss3, spec_id="FEAT-532", target_branch="main"))
+    assert run3.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    r1_findings = [f for f in st3.list_findings(run3.id) if f.round_num == 1]
+    assert any(f.disposition == FindingDisposition.REFUTED_BY_VERIFIER for f in r1_findings)
+    assert any(
+        f.title == "Speculative Round 1 finding" and not f.severity.blocks_merge
+        for f in r1_findings
+    )
+
+    # 4. Fresh per-round unavailability registry (FIX-011): Codex fails over r0, recovers r1
+    repo4 = _init_repo(tmp_path / "r1_fresh_registry")
+    monkeypatch.setattr("forgecruise.council.DEFAULT_MODEL_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr("forgecruise.council._check_real_runner_binary", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "forgecruise.council._preflight_peer_target_ready", lambda *_a, **_kw: (True, "", "")
+    )
+
+    codex_rounds_seen: list[int] = []
+
+    def _codex_fail_r0_only(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if "change_r1.py" not in input:
+            codex_rounds_seen.append(0)
+            raise ModelUnavailableError("model not found on round 0")
+        codex_rounds_seen.append(1)
+        return _fake_codex_proc(argv)
+
+    def _agy_r0_blocker_then_clean(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        prompt = json.loads(input)["message"]["content"]
+        findings = []
+        if "change_r1.py" not in prompt and "correctness" in prompt.lower():
+            findings = [
+                {
+                    "severity": "major",
+                    "category": "correctness",
+                    "file_path": "app/change_r0.py",
+                    "line": 1,
+                    "title": "Round 0 bug",
+                    "detail": "Fix round 0.",
+                    "evidence_trace": "app/change_r0.py:1",
+                }
+            ]
+        envelope = {
+            "status": "SUCCESS",
+            "response": json.dumps({"summary": "agy done", "findings": findings}),
+            "structured_output": {"summary": "agy done", "findings": findings},
+        }
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"event": "result", "result": envelope}) + "\n", stderr=""
+        )
+
+    agy_m = AntigravityRunner(
+        agy_bin="/usr/bin/agy", model="Gemini Neon", runner_fn=_agy_r0_blocker_then_clean
+    )
+    codex_m = CodexRunner(
+        codex_bin="/usr/bin/codex", model="gpt-6.3-astra", runner_fn=_codex_fail_r0_only
+    )
+    cfg4 = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(
+                mode="blocking",
+                seats=2,
+                unavailable_seat_policy="peer_runner",
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                ],
+            ),
+        ),
+    )
+    coding4 = _RecordingReviewRunner()
+    eng4, ss4, st4, _sb4, _h4 = _make_engine(
+        repo4,
+        config=cfg4,
+        runner=coding4,
+        review_runner=codex_m,
+        council_member_runners=[agy_m, codex_m],
+    )
+    run4 = eng4.execute_spec(_ready_spec(ss4, spec_id="FEAT-533", target_branch="main"))
+    assert run4.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    evs4 = [ev for ev in _run_events(st4, run4.id) if ev.event_type == "review.council_completed"]
+    assert [ev.payload["round"] for ev in evs4] == [0, 1]
+    assert evs4[0].payload["reassigned_seats"] == 1
+    assert evs4[1].payload["reassigned_seats"] == 0
+    assert 1 in codex_rounds_seen
+
+
+def test_blocking_council_conflict_reentry_all_four_states_and_persistence(tmp_path: Path) -> None:
+    """All 4 conflict re-entry shapes collapse to 1 full Blocking Council pass with persistence."""
+    from forgecruise.engine._conflict_resolve import (
+        ConflictReentryReviewState,
+        execute_conflict_reentry_review,
+    )
+    from forgecruise.engine._review_ops import CoverageWarningTracker
+    from forgecruise.models import FindingDelta
+
+    repo = _init_repo(tmp_path)
+    posted_comments: list[str] = []
+
+    class _ReentryHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            posted_comments.append(body)
+            super().post_comment(pr_number=pr_number, body=body)
+
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            scope_policy=ReviewScopePolicy.FROZEN_DELTA,
+            skeptic_verifier_mode="off",
+            promotion_final_audit=True,
+            final_audit_on_truncation=True,
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    rec = _RecordingReviewRunner()
+    st = RuntimeStore(repo / ".forgecruise" / "state" / "reentry.db")
+    host = _ReentryHost(repo, st)
+    ss = FilesystemSpecStore(repo / "specs", repo_root=repo)
+    sb = GitWorktreeSandbox(
+        repo,
+        protected_paths=cfg.protected_paths,
+        worktrees_root=repo / ".forgecruise" / "state" / "wt_reentry",
+        state_dir=repo / ".forgecruise" / "state",
+    )
+    engine = WorkflowEngine(
+        repo_root=repo,
+        config=cfg,
+        spec_store=ss,
+        store=st,
+        sandbox=sb,
+        runner=rec,
+        review_runner=rec,
+        host=host,
+    )
+    spec = _ready_spec(ss, spec_id="FEAT-540", slug="reentry-matrix", target_branch="main")
+    wt, base_sha = sb.prepare_worktree(spec.id, "fc/FEAT-540-reentry", "main")
+    (wt / "app" / "m.py").write_text("M = 1\n", encoding="utf-8")
+    old_head = sb.commit_all(wt, "feat: initial")
+    (wt / "app" / "m.py").write_text("M = 2\n", encoding="utf-8")
+    new_head = sb.commit_all(wt, "merge: resolved conflict")
+    diff_text = sb.get_diff(wt, base_sha)
+    plan = engine.runtime.resolve_council_plan(spec, stage="converge", review_runner=rec)
+    pr = host.ensure_pull_request(
+        spec=spec,
+        branch_name="fc/FEAT-540-reentry",
+        target_branch="main",
+        head_sha=new_head,
+        body="pr",
+    )
+
+    conv_cfg = ConvergenceConfig(
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        max_autofix_rounds=2,
+        verify_cmd="true",
+        coding_runner=rec,
+        review_runner=rec,
+        sync_pr=True,
+        sync_pr_after_local_checks=False,
+        post_review_comments=True,
+    )
+
+    # Test all 4 states cleanly: (1) full only, (2) full+delta empty ledger,
+    # (3) full+delta with non-empty frozen_ledger (verifying prior-round findings become FIXED!),
+    # (4) pending_full=False, pending_delta=True (_conflict_resolve.py:1363)
+    states = [
+        ("case1", ConflictReentryReviewState(pending_full=True, pending_delta=False), []),
+        (
+            "case2",
+            ConflictReentryReviewState(
+                pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
+            ),
+            [],
+        ),
+        (
+            "case3",
+            ConflictReentryReviewState(
+                pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
+            ),
+            [
+                ReviewFinding(
+                    id="run-case3-converge-r0-f1",
+                    run_id="run-case3",
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    file_path="app/m.py",
+                    line=1,
+                    title="Prior round blocker",
+                    detail="Must be marked FIXED when clean re-entry persists.",
+                    evidence_trace="app/m.py:1",
+                )
+            ],
+        ),
+        (
+            "case4",
+            ConflictReentryReviewState(
+                pending_full=False, pending_delta=True, delta_baseline_head_sha=old_head
+            ),
+            [],
+        ),
+    ]
+    for label, state, ledger in states:
+        rec.review_calls.clear()
+        posted_comments.clear()
+        run = st.create_run(
+            RunRecord(
+                id=f"run-{label}",
+                spec_id=spec.id,
+                phase=RunPhase.IN_REVIEW,
+                stage=RunStage.CONVERGE,
+                branch_name="fc/FEAT-540-reentry",
+                target_branch="main",
+                base_sha=base_sha,
+                head_sha=new_head,
+            )
+        )
+        if ledger:
+            persist_annotated_findings(engine.runtime, run.id, 0, ledger, stage="converge")
+            # Also seed stale surplus round-1 findings to verify same-round replacement
+            persist_annotated_findings(
+                engine.runtime,
+                run.id,
+                1,
+                [
+                    ReviewFinding(
+                        id=f"{run.id}-converge-r1-f1",
+                        run_id=run.id,
+                        round_num=1,
+                        severity=FindingSeverity.MINOR,
+                        category="style",
+                        file_path="app/m.py",
+                        line=1,
+                        title="Stale round 1 note",
+                        detail="Should be removed on clean replacement.",
+                    )
+                ],
+                stage="converge",
+            )
+        cov = CoverageWarningTracker(engine.runtime, spec.id, run.id, True)
+        out = execute_conflict_reentry_review(
+            engine.runtime,
+            reentry_state=state,
+            spec=spec,
+            eval_spec=spec,
+            run=run,
+            worktree_path=wt,
+            base_sha=base_sha,
+            head_sha=new_head,
+            last_diff=diff_text,
+            changed_files=["app/m.py"],
+            round_num=1,
+            cfg=conv_cfg,
+            prev_head_sha=old_head,
+            frozen_ledger=ledger,
+            current_pr=pr,
+            stop_event=None,
+            council_plan=plan,
+            coverage_warnings=cov,
+        )
+        assert out.status == "passed"
+        assert out.reentry_state is None
+        assert out.prev_head_sha == new_head
+        assert out.prior_closed is False
+        # Exactly 1 Blocking Council pass (2 seats, all FULL, 0 delta / 0 FINAL_BLOCKER_AUDIT)
+        assert len(rec.review_calls) == 2
+        assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+        assert len(posted_comments) == 1
+        if ledger:
+            r0_persisted = st.list_findings(run.id, round_num=0)
+            assert len(r0_persisted) == 1
+            assert r0_persisted[0].delta == FindingDelta.FIXED
+            assert st.list_findings(run.id, round_num=1) == []
+
+    # Paused-then-resumed reentry_state preserves reentry_state & prev_head_sha,
+    # and lagging/unpushed PR suppresses comments.
+    pause_once = True
+
+    def _pause_then_pass(req: ReviewRequest, _stop: Any) -> ReviewResult:
+        if pause_once and "security_invariants" in req.run_id:
+            raise RuntimeError("transient outage")
+        return ReviewResult(summary="ok", findings=[], duration_ms=5)
+
+    rec_pause = _RecordingReviewRunner(on_review=_pause_then_pass)
+    cfg_lag = ConvergenceConfig(
+        **{**conv_cfg.__dict__, "review_runner": rec_pause, "sync_pr_after_local_checks": True}
+    )
+    run_p = st.create_run(
+        RunRecord(
+            id="run-pause-resume",
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            stage=RunStage.CONVERGE,
+            branch_name="fc/FEAT-540-reentry",
+            target_branch="main",
+            base_sha=base_sha,
+            head_sha=new_head,
+        )
+    )
+    state_p = ConflictReentryReviewState(
+        pending_full=True, pending_delta=True, delta_baseline_head_sha=old_head
+    )
+    posted_comments.clear()
+    lagging_pr = pr.model_copy(update={"head_sha": old_head})
+    cov_p = CoverageWarningTracker(engine.runtime, spec.id, run_p.id, True)
+    out_paused = execute_conflict_reentry_review(
+        engine.runtime,
+        reentry_state=state_p,
+        spec=spec,
+        eval_spec=spec,
+        run=run_p,
+        worktree_path=wt,
+        base_sha=base_sha,
+        head_sha=new_head,
+        last_diff=diff_text,
+        changed_files=["app/m.py"],
+        round_num=1,
+        cfg=cfg_lag,
+        prev_head_sha=old_head,
+        frozen_ledger=[],
+        current_pr=lagging_pr,
+        stop_event=None,
+        council_plan=plan,
+        coverage_warnings=cov_p,
+    )
+    assert out_paused.status == "paused"
+    assert out_paused.reentry_state == state_p
+    assert out_paused.prev_head_sha == old_head
+    assert posted_comments == []
+
+    pause_once = False
+    out_resumed = execute_conflict_reentry_review(
+        engine.runtime,
+        reentry_state=state_p,
+        spec=spec,
+        eval_spec=spec,
+        run=run_p,
+        worktree_path=wt,
+        base_sha=base_sha,
+        head_sha=new_head,
+        last_diff=diff_text,
+        changed_files=["app/m.py"],
+        round_num=1,
+        cfg=cfg_lag,
+        prev_head_sha=old_head,
+        frozen_ledger=[],
+        current_pr=lagging_pr,
+        stop_event=None,
+        council_plan=plan,
+        coverage_warnings=cov_p,
+    )
+    assert out_resumed.status == "passed"
+    assert out_resumed.reentry_state is None
+    assert posted_comments == []  # lagging PR head still suppressed!
+
+    # Failed conflict re-entry continues in the unified Council-Fix loop (AutoFix -> r1 Council)
+    def _fail_r0_pass_r1(req: ReviewRequest) -> list[ReviewFinding]:
+        if req.round_num == 0 and "correctness" in req.run_id:
+            return [
+                ReviewFinding(
+                    id="re-fail",
+                    run_id=req.run_id,
+                    round_num=0,
+                    severity=FindingSeverity.MAJOR,
+                    category="correctness",
+                    file_path="app/m.py",
+                    line=1,
+                    title="Conflict resolution bug",
+                    detail="Broken merge resolution.",
+                    evidence_trace="app/m.py:1",
+                )
+            ]
+        return []
+
+    rec_loop = _RecordingReviewRunner(findings_fn=_fail_r0_pass_r1)
+    from forgecruise.engine._coding import SpecImmutabilityGuard
+
+    run_loop = st.create_run(
+        RunRecord(
+            id="run-reentry-loop",
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            stage=RunStage.CONVERGE,
+            branch_name="fc/FEAT-540-reentry",
+            target_branch="main",
+            base_sha=base_sha,
+            head_sha=new_head,
+        )
+    )
+    loop_cfg = ConvergenceConfig(
+        stage="converge",
+        handoff_stage=HandoffStage.CONVERGE,
+        max_autofix_rounds=2,
+        verify_cmd="true",
+        coding_runner=rec_loop,
+        review_runner=rec_loop,
+        sync_pr=True,
+        sync_pr_after_local_checks=True,
+        commit_round0=False,
+        post_review_comments=True,
+    )
+    loop_out = engine.convergence.run(
+        spec=spec,
+        run=run_loop,
+        worktree_path=wt,
+        base_sha=base_sha,
+        cfg=loop_cfg,
+        active_lessons=[],
+        immutability_guard=SpecImmutabilityGuard(ss, spec),
+        initial_pr=None,
+        initial_prev_head_sha=old_head,
+        conflict_reentry_full_and_delta=True,
+    )
+    assert loop_out.passed
+    # Round 0 conflict re-entry (2 seats) -> AutoFix -> Round 1 Council (2 seats) = 4 FULL calls
+    assert len(rec_loop.review_calls) == 4
+    assert all(c.review_mode == ReviewMode.FULL for c in rec_loop.review_calls)
+
+
+def test_authenticated_resume_validation_audit_states_and_newest_source_run(
+    tmp_path: Path,
+) -> None:
+    """Direct converge_spec resume requires unified verification and clean newest audit state."""
+    from forgecruise.models import FinalAuditStatus
+
+    repo = _init_repo(tmp_path)
+    rec = _RecordingReviewRunner()
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    engine, spec_store, store, sandbox, host = _make_engine(
+        repo, config=cfg, runner=rec, review_runner=rec
+    )
+    spec = _ready_spec(spec_store, spec_id="FEAT-550", slug="auth-resume", target_branch="main")
+    branch = f"fc/{spec.id}-{spec.slug}"
+    wt, base_sha = sandbox.prepare_worktree(spec.id, branch, "main")
+    (wt / "app" / "res.py").write_text("RES = 1\n", encoding="utf-8")
+    head_sha = sandbox.commit_all(wt, "feat: resume target")
+    pr = host.ensure_pull_request(
+        spec=spec, branch_name=branch, target_branch="main", head_sha=head_sha, body="pr"
+    )
+
+    # 1. Unverified SHA (no prior run) -> refuses skip and runs fresh Blocking Council!
+    rec.review_calls.clear()
+    r_unver = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
+    assert r_unver.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec.review_calls) == 2
+    assert all(c.review_mode == ReviewMode.FULL for c in rec.review_calls)
+
+    # 2. Pre-upgrade / non-matching fingerprint on newest source run -> refuses skip!
+    stale_fp_run = store.create_run(
+        RunRecord(
+            id=store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.CONVERGE,
+            branch_name=branch,
+            target_branch="main",
+            pr_number=pr.number,
+            pr_url=pr.url,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+    )
+    store.record_verification(stale_fp_run.id, "legacy-pre-upgrade-fingerprint")
+    rec.review_calls.clear()
+    r_pre = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
+    assert r_pre.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec.review_calls) == 2
+
+    # 3. Valid unified source run exists, THEN newer run has RUNNING / INCOMPLETE / PENDING
+    #    audit state -> MUST refuse skip and NEVER fall back to older green r_pre!
+    plan = engine.runtime.resolve_council_plan(spec, stage="converge", review_runner=rec)
+    expected_fp = engine.runtime.verification_fingerprint(
+        spec, head_sha, stage="converge", council_plan=plan
+    )
+    for bad_status in (
+        FinalAuditStatus.RUNNING,
+        FinalAuditStatus.INCOMPLETE,
+        FinalAuditStatus.PENDING,
+    ):
+        # Seed an older green run right before the bad run to prove no fallback to older green!
+        older_green = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                stage=RunStage.CONVERGE,
+                branch_name=branch,
+                target_branch="main",
+                pr_number=pr.number,
+                pr_url=pr.url,
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+        )
+        store.record_verification(older_green.id, expected_fp)
+
+        newer_bad = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=spec.id,
+                phase=RunPhase.NEEDS_HUMAN,
+                stage=RunStage.CONVERGE,
+                branch_name=branch,
+                target_branch="main",
+                pr_number=pr.number,
+                pr_url=pr.url,
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+        )
+        store.record_verification(newer_bad.id, expected_fp)
+        if bad_status == FinalAuditStatus.RUNNING:
+            store.claim_final_audit(
+                newer_bad.id, head_sha=head_sha, base_sha=base_sha, policy_digest="p0"
+            )
+        elif bad_status == FinalAuditStatus.INCOMPLETE:
+            claim = store.claim_final_audit(
+                newer_bad.id, head_sha=head_sha, base_sha=base_sha, policy_digest="p0"
+            )
+            store.complete_final_audit(
+                newer_bad.id,
+                status=FinalAuditStatus.INCOMPLETE,
+                expected_revision=claim.revision,
+            )
+        else:
+            # Persist explicit PENDING status in SQLite
+            with store._write_tx():
+                store._conn.execute(
+                    "INSERT OR REPLACE INTO run_review_audit_state "
+                    "(run_id, final_audit_status, updated_at) VALUES (?, ?, ?)",
+                    (newer_bad.id, FinalAuditStatus.PENDING.value, "2026-12-25T00:00:00Z"),
+                )
+
+        rec.review_calls.clear()
+        r_bad = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
+        assert r_bad.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+        assert len(rec.review_calls) == 2
+
+    # 4. Stale COMPLETED WITHOUT unified evidence -> refuses skip
+    stale_no_ev = store.create_run(
+        RunRecord(
+            id=store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.CONVERGE,
+            branch_name=branch,
+            target_branch="main",
+            pr_number=pr.number,
+            pr_url=pr.url,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+    )
+    c_no = store.claim_final_audit(
+        stale_no_ev.id, head_sha="0" * 40, base_sha="1" * 40, policy_digest="old"
+    )
+    store.complete_final_audit(
+        stale_no_ev.id, status=FinalAuditStatus.COMPLETED, expected_revision=c_no.revision
+    )
+    rec.review_calls.clear()
+    r_stale_no = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
+    assert len(rec.review_calls) == 2
+    assert r_stale_no.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+
+    # 5. Stale COMPLETED WITH valid unified evidence on newest source run -> skips cleanly!
+    stale_with_ev = store.create_run(
+        RunRecord(
+            id=store.next_run_id(),
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.CONVERGE,
+            branch_name=branch,
+            target_branch="main",
+            pr_number=pr.number,
+            pr_url=pr.url,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+    )
+    c_yes = store.claim_final_audit(
+        stale_with_ev.id, head_sha="0" * 40, base_sha="1" * 40, policy_digest="old"
+    )
+    store.complete_final_audit(
+        stale_with_ev.id, status=FinalAuditStatus.COMPLETED, expected_revision=c_yes.revision
+    )
+    store.record_verification(stale_with_ev.id, expected_fp)
+    rec.review_calls.clear()
+    r_stale_yes = engine.converge_spec(spec, pr=pr, resume_verified_head_sha=head_sha)
+    assert r_stale_yes.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec.review_calls) == 0
+
+    # 6. Non-Blocking resume behavior preserved (council.mode="off")
+    rec_off = _RecordingReviewRunner()
+    cfg_off = cfg.model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_mode="off",
+                council=CouncilPolicyConfig(mode="off"),
+            )
+        }
+    )
+    eng_off, ss_off, st_off, sb_off, h_off = _make_engine(
+        repo, config=cfg_off, runner=rec_off, review_runner=rec_off
+    )
+    spec_off = _ready_spec(ss_off, spec_id="FEAT-551", slug="off-resume", target_branch="main")
+    b_off = f"fc/{spec_off.id}-{spec_off.slug}"
+    wt_off, _base_off = sb_off.prepare_worktree(spec_off.id, b_off, "main")
+    (wt_off / "app" / "off.py").write_text("OFF = 1\n", encoding="utf-8")
+    sha_off = sb_off.commit_all(wt_off, "feat: off resume")
+    pr_off = h_off.ensure_pull_request(
+        spec=spec_off, branch_name=b_off, target_branch="main", head_sha=sha_off, body="pr"
+    )
+    # No prior bad audit -> non-Blocking direct resume skips cleanly
+    r_off_ok = eng_off.converge_spec(spec_off, pr=pr_off, resume_verified_head_sha=sha_off)
+    assert r_off_ok.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec_off.review_calls) == 0
+    # Prior source run with PENDING audit -> non-Blocking direct resume refuses skip
+    with st_off._write_tx():
+        st_off._conn.execute(
+            "INSERT OR REPLACE INTO run_review_audit_state "
+            "(run_id, final_audit_status, updated_at) VALUES (?, ?, ?)",
+            (r_off_ok.id, FinalAuditStatus.PENDING.value, "2026-12-25T00:00:00Z"),
+        )
+    r_off_pend = eng_off.converge_spec(spec_off, pr=pr_off, resume_verified_head_sha=sha_off)
+    assert r_off_pend.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert len(rec_off.review_calls) == 1
+
+
+def test_two_pass_dispatch_truncation_no_final_audit_and_stage_isolated_deltas(
+    tmp_path: Path,
+) -> None:
+    """Two-pass dispatch->converge skips converge FINAL_BLOCKER_AUDIT and isolates stage deltas."""
+    from forgecruise.models import FindingDelta
+
+    repo = _init_repo(tmp_path)
+
+    class _BigTwoPassRunner(_RecordingReviewRunner):
+        def run_coding(
+            self,
+            request: CodingRequest,
+            lessons: list[Lesson],
+            *,
+            stop_event: threading.Event | None = None,
+        ) -> CodingResult:
+            _ = stop_event
+            self.coding_calls.append((request, list(lessons)))
+            big_src = "\n".join(
+                f"TP_{request.round_num}_{i:04d} = '{'z' * 65}'" for i in range(300)
+            )
+            (request.worktree_path / "app" / "twopass.py").write_text(
+                big_src + "\n", encoding="utf-8"
+            )
+            return CodingResult(summary=f"coded r{request.round_num}", duration_ms=10)
+
+    rec = _BigTwoPassRunner()
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        dispatch_verify_cmd="true",
+        converge_verify_cmd="true && true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            shard_large_diffs=False,
+            max_inline_diff_bytes=16 * 1024,
+            fail_closed_on_tier1_truncation=False,
+            final_audit_on_truncation=True,
+            council=CouncilPolicyConfig(mode="blocking", seats=2),
+        ),
+    )
+    engine, spec_store, store, _sandbox, _host = _make_engine(
+        repo, config=cfg, runner=rec, review_runner=rec
+    )
+    spec = _ready_spec(spec_store, spec_id="FEAT-560", slug="two-pass-iso", target_branch="main")
+    spec = spec_store.save_spec(spec.model_copy(update={"verify_cmd": None}))
+    run = engine.execute_spec(spec)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    assert run.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    # Dispatch ran FINAL_BLOCKER_AUDIT on truncation (non-Council), but Converge Blocking Council
+    # NEVER dispatched FINAL_BLOCKER_AUDIT!
+    converge_calls = [c for c in rec.review_calls if c.stage == "converge" or "seat-" in c.run_id]
+    assert not any(c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT for c in converge_calls)
+    assert any(
+        c.stage == "dispatch" and c.review_mode == ReviewMode.FINAL_BLOCKER_AUDIT
+        for c in rec.review_calls
+    )
+    assert store.get_review_audit_state(run.id).had_tier1_truncation is True
+
+    # Stage-isolated delta persistence: dispatch and converge sharing round_num=0 and round_num=1
+    run_iso = store.create_run(
+        RunRecord(
+            id="run-stage-iso",
+            spec_id=spec.id,
+            phase=RunPhase.IN_REVIEW,
+            stage=RunStage.FULL,
+            branch_name="fc/FEAT-560-iso",
+            target_branch="main",
+            head_sha="a" * 40,
+        )
+    )
+    persist_annotated_findings(
+        engine.runtime,
+        run_iso.id,
+        0,
+        [
+            ReviewFinding(
+                id="d-r0",
+                run_id=run_iso.id,
+                round_num=0,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                file_path="app/twopass.py",
+                line=1,
+                title="Shared title across stages",
+                detail="Dispatch r0.",
+            )
+        ],
+        stage="dispatch",
+    )
+    persist_annotated_findings(
+        engine.runtime,
+        run_iso.id,
+        1,
+        [
+            ReviewFinding(
+                id="d-r1",
+                run_id=run_iso.id,
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                file_path="app/twopass.py",
+                line=1,
+                title="Shared title across stages",
+                detail="Dispatch r1.",
+            )
+        ],
+        stage="dispatch",
+    )
+    # Converge starts at round_num=1 with the same title -> MUST be OPEN (not RECURRED),
+    # and MUST NOT mutate dispatch's r0/r1 deltas!
+    conv_r1 = persist_annotated_findings(
+        engine.runtime,
+        run_iso.id,
+        1,
+        [
+            ReviewFinding(
+                id="c-r1",
+                run_id=run_iso.id,
+                round_num=1,
+                severity=FindingSeverity.MAJOR,
+                category="correctness",
+                file_path="app/twopass.py",
+                line=1,
+                title="Shared title across stages",
+                detail="Converge r1.",
+            )
+        ],
+        stage="converge",
+    )
+    assert len(conv_r1) == 1
+    assert conv_r1[0].delta == FindingDelta.OPEN
+
+    # Converge round 2 clean marks converge r1 FIXED without touching dispatch rows!
+    persist_annotated_findings(engine.runtime, run_iso.id, 2, [], stage="converge")
+    stored = {f.id: f for f in store.list_findings(run_iso.id)}
+    assert stored["run-stage-iso-dispatch-r0-f1"].delta == FindingDelta.OPEN
+    assert stored["run-stage-iso-dispatch-r1-f1"].delta == FindingDelta.RECURRED
+    assert stored["run-stage-iso-converge-r1-f1"].delta == FindingDelta.FIXED
+
+
+def test_plan_digest_unified_council_loop_and_advisory_untouched(tmp_path: Path) -> None:
+    """Blocking Council plan_digest includes unified_council_loop; Advisory/inactive unchanged."""
+    import hashlib
+
+    member = ResolvedCouncilMember(
+        runner_kind="codex", model="astra-6.3", effort=ReasoningEffort.HIGH, source="configured"
+    )
+    blocking_plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=2,
+        members=(member,),
+    )
+    advisory_plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="advisory",
+        seats=2,
+        max_parallel_seats=2,
+        members=(member,),
+    )
+    inactive_plan = CouncilExecutionPlan(
+        trigger=None, effective_mode="off", seats=0, max_parallel_seats=1, members=()
+    )
+
+    assert blocking_plan.is_blocking is True
+    assert advisory_plan.is_blocking is False
+    assert inactive_plan.is_blocking is False
+
+    def _legacy_digest(plan: CouncilExecutionPlan) -> str:
+        if not plan.is_active:
+            payload: dict[str, Any] = {"active": False}
+        else:
+            payload = {
+                "active": True,
+                "trigger": plan.trigger.value if plan.trigger is not None else None,
+                "effective_mode": plan.effective_mode,
+                "seats": plan.seats,
+                "unavailable_seat_policy": plan.unavailable_seat_policy,
+                "assignments": [
+                    {
+                        "seat_index": idx + 1,
+                        "seat_id": charter.seat_id,
+                        "runner": mem.runner_kind,
+                        "model": mem.model,
+                        "effort": mem.effort.value if mem.effort is not None else None,
+                    }
+                    for idx, (charter, mem) in enumerate(plan.seat_assignments())
+                ],
+            }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    # Blocking digest differs from legacy pre-upgrade digest (includes unified_council_loop: True)
+    assert blocking_plan.plan_digest() != _legacy_digest(blocking_plan)
+    # Advisory and inactive digests are 100% unchanged!
+    assert advisory_plan.plan_digest() == _legacy_digest(advisory_plan)
+    assert inactive_plan.plan_digest() == _legacy_digest(inactive_plan)
+
+    # Pre-upgrade verification fails closed on approval_error(); dispatch/converge parity holds
+    repo = _init_repo(tmp_path)
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        protected_branches=["main"],
+        review_policy=ReviewPolicyConfig(
+            council=CouncilPolicyConfig(
+                mode="blocking",
+                seats=2,
+                members=[
+                    CouncilMemberConfig(
+                        runner=RunnerKind.CODEX, model="astra-6.3", effort=ReasoningEffort.HIGH
+                    )
+                ],
+            )
+        ),
+    )
+    engine, spec_store, store, _sb, _h = _make_engine(repo, config=cfg)
+    spec = _ready_spec(spec_store, spec_id="FEAT-570", slug="digest-upgrade", target_branch="main")
+    assert engine.runtime.resolve_review_profile(
+        stage="dispatch", spec=spec
+    ) == engine.runtime.resolve_review_profile(stage="converge", spec=spec)
+
+    run = store.create_run(
+        RunRecord(
+            id="run-legacy-upgrade",
+            spec_id=spec.id,
+            phase=RunPhase.NEEDS_HUMAN,
+            stage=RunStage.CONVERGE,
+            branch_name="fc/FEAT-570-digest-upgrade",
+            target_branch="main",
+            head_sha="a" * 40,
+        )
+    )
+    # Recording a legacy pre-upgrade fingerprint fails approval_error()
+    legacy_fields = [
+        engine.runtime.verification_fingerprint(spec, run.head_sha, stage="converge"),
+    ]
+    store.record_verification(run.id, _legacy_digest(blocking_plan))
+    assert engine.runtime.approval_error(spec, run) is not None
+    # Recording the current unified fingerprint passes approval_error()
+    store.record_verification(run.id, legacy_fields[0])
+    assert engine.runtime.approval_error(spec, run) is None
