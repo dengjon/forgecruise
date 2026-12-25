@@ -6,6 +6,7 @@ import contextlib
 import re
 import threading
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -331,7 +332,16 @@ def lookup_boundary_pause_event_payload(
     return None
 
 
-def check_boundary_resume_remote_pr_head(
+@dataclass(frozen=True)
+class BoundaryResumeRemoteCheck:
+    """Result of validating live remote PR / `origin/<branch>` head on Gate #2 resume."""
+
+    pr: PullRequestInfo | None
+    error: str | None
+    supersedes_prior_run_head: bool = False
+
+
+def inspect_boundary_resume_remote_pr_head(
     runtime: EngineRuntime,
     spec: SpecContract,
     run: RunRecord,
@@ -342,7 +352,7 @@ def check_boundary_resume_remote_pr_head(
     paused_pr_head_sha: str | None = None,
     prev_head_sha: str | None = None,
     fetch: bool = False,
-) -> tuple[PullRequestInfo | None, str | None]:
+) -> BoundaryResumeRemoteCheck:
     """Validate live remote PR / `origin/<branch>` head against paused branch provenance."""
     if fetch and (not isinstance(runtime.host, LocalGitAdapter) or runtime.has_target_origin()):
         runtime.fetch_target_origin()
@@ -360,14 +370,16 @@ def check_boundary_resume_remote_pr_head(
             existing_pr = None
         else:
             if identity_err := validate_pr_branch_identity(spec, run.branch_name, existing_pr):
-                return existing_pr, identity_err
+                return BoundaryResumeRemoteCheck(pr=existing_pr, error=identity_err)
             if existing_pr.state == PullRequestState.MERGED:
-                return existing_pr, None
+                return BoundaryResumeRemoteCheck(pr=existing_pr, error=None)
             if existing_pr.state != PullRequestState.OPEN:
-                return (
-                    existing_pr,
-                    f"Cannot resume {spec.id} ({run.id}): PR #{existing_pr.number} is "
-                    f"{existing_pr.state.value}.",
+                return BoundaryResumeRemoteCheck(
+                    pr=existing_pr,
+                    error=(
+                        f"Cannot resume {spec.id} ({run.id}): PR #{existing_pr.number} is "
+                        f"{existing_pr.state.value}."
+                    ),
                 )
 
     norm_local = local_head_sha.strip().lower()
@@ -405,7 +417,7 @@ def check_boundary_resume_remote_pr_head(
                     ["run.needs_human", "run.boundary_approved"], run_ids=prior_ids
                 ):
                     payload = ev.payload if isinstance(ev.payload, dict) else {}
-                    for key in ("head_sha", "prev_head_sha", "paused_pr_head_sha"):
+                    for key in ("head_sha", "prev_head_sha"):
                         val = payload.get(key)
                         if isinstance(val, str) and val.strip():
                             collected.add(val.strip().lower())
@@ -425,7 +437,9 @@ def check_boundary_resume_remote_pr_head(
             pr_head_sha,
         ),
     ]
-    for label, remote_sha in checks:
+    origin_superseded = False
+    pr_superseded = False
+    for idx, (label, remote_sha) in enumerate(checks):
         if not remote_sha or remote_sha == norm_local:
             continue
         if remote_sha in allowed_ancestors:
@@ -437,15 +451,55 @@ def check_boundary_resume_remote_pr_head(
             if anc_proc.returncode == 0:
                 continue
         if _is_unchanged_prior_run_head(remote_sha):
+            if idx == 0:
+                origin_superseded = True
+            else:
+                pr_superseded = True
             continue
-        return (
-            existing_pr,
-            f"Remote {label} head ({remote_sha[:12]}) diverged from paused branch provenance "
-            f"(local HEAD {norm_local[:12]}); refusing to overwrite remote commits on "
-            "boundary resume.",
+        return BoundaryResumeRemoteCheck(
+            pr=existing_pr,
+            error=(
+                f"Remote {label} head ({remote_sha[:12]}) diverged from paused branch provenance "
+                f"(local HEAD {norm_local[:12]}); refusing to overwrite remote commits on "
+                "boundary resume."
+            ),
         )
 
-    return existing_pr, None
+    supersedes_prior_run_head = origin_superseded or (
+        origin_sha is None and not runtime.has_target_origin() and pr_superseded
+    )
+    return BoundaryResumeRemoteCheck(
+        pr=existing_pr,
+        error=None,
+        supersedes_prior_run_head=supersedes_prior_run_head,
+    )
+
+
+def check_boundary_resume_remote_pr_head(
+    runtime: EngineRuntime,
+    spec: SpecContract,
+    run: RunRecord,
+    *,
+    wt_path: Path,
+    local_head_sha: str,
+    paused_remote_branch_sha: str | None = None,
+    paused_pr_head_sha: str | None = None,
+    prev_head_sha: str | None = None,
+    fetch: bool = False,
+) -> tuple[PullRequestInfo | None, str | None]:
+    """Validate live remote PR / `origin/<branch>` head against paused branch provenance."""
+    result = inspect_boundary_resume_remote_pr_head(
+        runtime,
+        spec,
+        run,
+        wt_path=wt_path,
+        local_head_sha=local_head_sha,
+        paused_remote_branch_sha=paused_remote_branch_sha,
+        paused_pr_head_sha=paused_pr_head_sha,
+        prev_head_sha=prev_head_sha,
+        fetch=fetch,
+    )
+    return result.pr, result.error
 
 
 def _validate_boundary_resume_context(

@@ -527,7 +527,7 @@ def run_boundary_resumed_spec(
     )
     h_stage = HandoffStage.DISPATCH if run.stage == RunStage.DISPATCH else HandoffStage.CONVERGE
     from forgecruise.engine._controls import (
-        check_boundary_resume_remote_pr_head,
+        inspect_boundary_resume_remote_pr_head,
         lookup_boundary_pause_event_payload,
     )
 
@@ -537,7 +537,7 @@ def run_boundary_resumed_spec(
     raw_paused_pr_head = pause_payload.get("paused_pr_head_sha")
     paused_pr_head_sha = raw_paused_pr_head if isinstance(raw_paused_pr_head, str) else None
     live_head = runtime.sandbox.get_head_sha(wt).strip().lower()
-    existing_pr, remote_err = check_boundary_resume_remote_pr_head(
+    remote_check = inspect_boundary_resume_remote_pr_head(
         runtime,
         spec,
         run,
@@ -548,6 +548,7 @@ def run_boundary_resumed_spec(
         prev_head_sha=prev_head_sha,
         fetch=True,
     )
+    existing_pr, remote_err = remote_check.pr, remote_check.error
     if remote_err is not None:
         invalidated = runtime.store.update_run(run.model_copy(update={"boundary_approval": None}))
         runtime.record_step(
@@ -561,6 +562,8 @@ def run_boundary_resumed_spec(
     if existing_pr is not None and existing_pr.state == PullRequestState.MERGED:
         return merge_queue.record_external_merge(spec, run, existing_pr)
 
+    allow_superseded_force_push = remote_check.supersedes_prior_run_head
+
     if run.stage == RunStage.DISPATCH:
         d_cmd = runtime.resolve_verify_cmd(spec, stage="dispatch")
         conv_cfg = ConvergenceConfig(
@@ -572,7 +575,7 @@ def run_boundary_resumed_spec(
             review_runner=runtime.review_runner,
             sync_pr=False,
             check_remote_ci=False,
-            force_push=False,
+            force_push=allow_superseded_force_push,
             commit_round0=False,
             skip_review=False,
             post_review_comments=False,
@@ -617,7 +620,7 @@ def run_boundary_resumed_spec(
         review_runner=review_runner,
         sync_pr=True,
         check_remote_ci=True,
-        force_push=False,
+        force_push=allow_superseded_force_push,
         commit_round0=False,
         skip_review=False,
         post_review_comments=True,
@@ -656,6 +659,6 @@ def run_boundary_resumed_spec(
         verify_cmd=c_cmd,
         active_lessons=lessons,
         immutability_guard=guard,
-        no_force_push=not out.force_push,
+        no_force_push=True,
         stop_event=stop_event,
     )

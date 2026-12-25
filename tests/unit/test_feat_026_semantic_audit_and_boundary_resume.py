@@ -1609,7 +1609,8 @@ def test_conflict_resolution_honors_untouched_approved_grant_and_fails_closed_no
         )
 
         # 1. Target advances ONLY on app/service.py (.github/workflows/ci.yml untouched in T) ->
-        # `validate_and_stage_conflict_resolution(..., grant=grant)` MUST succeed!
+        # full `resolve_merge_conflict` commits 2-parent merge M=[H, T1], updates run.base_sha=T1,
+        # and post-conflict `check_path_boundaries` + `ConvergenceLoop` MUST still honor `grant`!
         (temp_repo / "app" / "service.py").write_text(
             "def greet():\n    return 'main-1'\n", encoding="utf-8"
         )
@@ -1617,30 +1618,21 @@ def test_conflict_resolution_honors_untouched_approved_grant_and_fails_closed_no
         _git(temp_repo, "commit", "-m", "chore: advance main app/service.py")
         target_t1 = _git(temp_repo, "rev-parse", "main")
 
-        start1 = sandbox.begin_conflict_merge(wt, target_t1, head_h)
-        assert start1.status == "conflict" and start1.active_merge is not None
-        (wt / "app" / "service.py").write_text(
-            "def greet():\n    return 'merged-1'\n", encoding="utf-8"
-        )
-        stage1 = sandbox.validate_and_stage_conflict_resolution(
-            start1.active_merge,
-            spec,
-            grant=grant,
-            spec_sha=compute_spec_sha(spec),
-        )
-        assert stage1.ok is True, stage1.reason
-        assert stage1.boundary_check is not None
-        assert ".github/workflows/ci.yml" in stage1.boundary_check.verified_approved_paths
-        sandbox.abort_conflict_merge(start1.active_merge)
+        from forgecruise.engine.convergence import ConvergenceConfig
+        from forgecruise.workspace import verify_boundary_grant
 
-        # 2. Target ALSO edits `.github/workflows/ci.yml` -> grant blob no longer matches T ->
-        # `resolve_merge_conflict` MUST abort and emit a NON-WAIVABLE retry pause!
-        (temp_repo / ".github" / "workflows" / "ci.yml").write_text(
-            "name: CI main v2\n", encoding="utf-8"
+        # Unmerged descendant target T1 MUST NOT verify against H before merge!
+        assert (
+            verify_boundary_grant(
+                wt,
+                target_t1,
+                head_h,
+                compute_spec_sha(spec),
+                grant.policy_digest,
+                grant,
+            )
+            == set()
         )
-        _git(temp_repo, "add", ".github/workflows/ci.yml")
-        _git(temp_repo, "commit", "-m", "chore: main edits ci.yml")
-        target_t2 = _git(temp_repo, "rev-parse", "main")
 
         engine = WorkflowEngine(
             repo_root=temp_repo,
@@ -1651,6 +1643,116 @@ def test_conflict_resolution_honors_untouched_approved_grant_and_fails_closed_no
             runner=MockRunner(),
             host=LocalGitAdapter(temp_repo, runtime_store),
         )
+        run1 = runtime_store.create_run(
+            RunRecord(
+                id="run-grant-conflict-ok",
+                spec_id=spec.id,
+                phase=RunPhase.VERIFYING,
+                branch_name="fc/conflict-grant",
+                target_branch="main",
+                worktree_path=str(wt),
+                base_sha=base_b,
+                head_sha=head_h,
+                boundary_approval=grant,
+            )
+        )
+        conflict_runner = MockRunner(
+            {
+                spec.id: MockScenario(
+                    autofix_files_by_round={
+                        1: {"app/service.py": "def greet():\n    return 'merged-1'\n"}
+                    }
+                )
+            }
+        )
+        outcome1 = resolve_merge_conflict(
+            engine.runtime,
+            spec=spec,
+            eval_spec=spec,
+            run=run1,
+            worktree_path=wt,
+            target_sha=target_t1,
+            head_sha=head_h,
+            round_num=0,
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, spec, target_repo_root=temp_repo),
+            coding_runner=conflict_runner,
+            stage="converge",
+            handoff_stage=HandoffStage.CONVERGE,
+        )
+        assert outcome1.resolved is True, outcome1.reason
+        assert outcome1.base_sha == target_t1
+        assert outcome1.run.base_sha == target_t1
+        assert outcome1.run.boundary_approval is not None
+        assert outcome1.run.boundary_approval.base_sha == base_b
+
+        # Post-conflict `check_path_boundaries` against advanced base_sha=T1 MUST pass!
+        post_bc = sandbox.check_path_boundaries(
+            wt,
+            outcome1.base_sha,
+            spec,
+            grant=outcome1.run.boundary_approval,
+            spec_sha=compute_spec_sha(spec),
+        )
+        assert post_bc.passed is True, post_bc.reason
+        assert ".github/workflows/ci.yml" in post_bc.verified_approved_paths
+
+        # Post-conflict `ConvergenceLoop` iteration MUST pass cleanly (no Gate #2 re-pause)!
+        conv_out = engine.convergence.run(
+            spec=spec,
+            run=outcome1.run,
+            worktree_path=wt,
+            base_sha=outcome1.base_sha,
+            cfg=ConvergenceConfig(
+                stage="converge",
+                handoff_stage=HandoffStage.CONVERGE,
+                max_autofix_rounds=1,
+                verify_cmd="true",
+                coding_runner=MockRunner(),
+                review_runner=MockRunner(),
+                sync_pr=True,
+                sync_pr_after_local_checks=True,
+                check_remote_ci=False,
+                force_push=False,
+                commit_round0=False,
+                post_review_comments=False,
+            ),
+            active_lessons=[],
+            immutability_guard=SpecImmutabilityGuard(spec_store, spec, target_repo_root=temp_repo),
+            initial_round=0,
+            initial_prev_head_sha=outcome1.previous_head_sha,
+            conflict_reentry_full_and_delta=True,
+        )
+        assert conv_out.passed is True, conv_out.run.status_reason
+
+        # A subsequent edit to the approved protected file after M MUST revoke the grant!
+        (wt / ".github" / "workflows" / "ci.yml").write_text(
+            "name: CI post-conflict tampered\n", encoding="utf-8"
+        )
+        tampered_head = sandbox.commit_all(wt, "chore: modify approved ci.yml after merge")
+        assert (
+            verify_boundary_grant(
+                wt,
+                outcome1.base_sha,
+                tampered_head,
+                compute_spec_sha(spec),
+                grant.policy_digest,
+                grant,
+            )
+            == set()
+        )
+        # Rewind wt back to head_h for part 2 below.
+        _git(wt, "reset", "--hard", head_h)
+
+        # 2. Target ALSO edits `.github/workflows/ci.yml` -> grant blob no longer matches T ->
+        # `resolve_merge_conflict` MUST abort and emit a NON-WAIVABLE retry pause!
+        (temp_repo / ".github" / "workflows" / "ci.yml").write_text(
+            "name: CI main v2\n", encoding="utf-8"
+        )
+        _git(temp_repo, "add", ".github/workflows/ci.yml")
+        _git(temp_repo, "commit", "-m", "chore: main edits ci.yml")
+        target_t2 = _git(temp_repo, "rev-parse", "main")
+
         run = runtime_store.create_run(
             RunRecord(
                 id="run-grant-conflict",

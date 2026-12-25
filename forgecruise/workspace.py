@@ -1453,12 +1453,15 @@ def verify_boundary_grant(
     """Return ONLY exact literal paths whose blobs, modes, and commit lineage match `grant`."""
     cleaned_base = base_sha.strip()
     cleaned_head = head_sha.strip()
+    cleaned_grant_base = grant.base_sha.strip()
     cleaned_grant_head = grant.head_sha.strip()
     if (
         not cleaned_base
         or cleaned_base.startswith("-")
         or not cleaned_head
         or cleaned_head.startswith("-")
+        or not cleaned_grant_base
+        or cleaned_grant_base.startswith("-")
         or not cleaned_grant_head
         or cleaned_grant_head.startswith("-")
         or not spec_sha.strip()
@@ -1466,11 +1469,7 @@ def verify_boundary_grant(
     ):
         return set()
 
-    if (
-        grant.base_sha != cleaned_base
-        or grant.spec_sha != spec_sha.strip()
-        or grant.policy_digest != policy_digest.strip()
-    ):
+    if grant.spec_sha != spec_sha.strip() or grant.policy_digest != policy_digest.strip():
         return set()
 
     if cleaned_head != cleaned_grant_head:
@@ -1482,6 +1481,40 @@ def verify_boundary_grant(
             check=False,
         )
         if anc.returncode != 0:
+            return set()
+
+    if cleaned_grant_base != cleaned_base:
+        # Accept an advanced base_sha (e.g. post-conflict 2-parent merge commit M=[H, T]
+        # or drift target merge) ONLY when grant.base_sha is a common ancestor of both
+        # grant.head_sha and cleaned_base, and cleaned_base itself is merged into cleaned_head.
+        # Exact blob/mode verification below still fails closed if cleaned_base modified the path.
+        if cleaned_grant_base != cleaned_grant_head:
+            grant_anc = _run_git_hardened(
+                ["merge-base", "--is-ancestor", cleaned_grant_base, cleaned_grant_head],
+                cwd=worktree_path,
+                git_bin=git_bin,
+                timeout_sec=timeout_sec,
+                check=False,
+            )
+            if grant_anc.returncode != 0:
+                return set()
+        base_anc = _run_git_hardened(
+            ["merge-base", "--is-ancestor", cleaned_grant_base, cleaned_base],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            timeout_sec=timeout_sec,
+            check=False,
+        )
+        if base_anc.returncode != 0:
+            return set()
+        merged_anc = _run_git_hardened(
+            ["merge-base", "--is-ancestor", cleaned_base, cleaned_head],
+            cwd=worktree_path,
+            git_bin=git_bin,
+            timeout_sec=timeout_sec,
+            check=False,
+        )
+        if merged_anc.returncode != 0:
             return set()
 
     verified: set[str] = set()

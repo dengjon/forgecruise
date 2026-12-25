@@ -2270,3 +2270,287 @@ def test_boundary_resume_ignores_historical_closed_pr_and_allows_paused_ancestor
             assert closed_err is not None and "closed" in closed_err.lower()
         finally:
             sandbox.cleanup_worktree(wt2)
+
+
+def test_boundary_resume_pushes_over_superseded_prior_run_head_and_rejects_prior_external_pr_head(
+    tmp_path: Path,
+) -> None:
+    """Superseded prior-run resume uses --force-with-lease; external PR commits never bypass."""
+    from forgecruise.engine._controls import inspect_boundary_resume_remote_pr_head
+
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    specs_origin = tmp_path / "specs-origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(specs_origin))
+
+    repo = _init_repo(tmp_path / "local-repo")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "-u", "origin", "main")
+
+    specs_repo = tmp_path / "specs-repo"
+    specs_repo.mkdir()
+    _git(specs_repo, "init", "-b", "main")
+    _git(specs_repo, "config", "user.name", "Spec Admin")
+    _git(specs_repo, "config", "user.email", "spec@example.com")
+    _git(specs_repo, "remote", "add", "origin", str(specs_origin))
+    (specs_repo / "README.md").write_text("# specs\n", encoding="utf-8")
+    _git(specs_repo, "add", "README.md")
+    _git(specs_repo, "commit", "-m", "init specs")
+    _git(specs_repo, "push", "-u", "origin", "main")
+
+    ext_clone = tmp_path / "ext-clone"
+    _git(tmp_path, "clone", str(origin), str(ext_clone))
+    _git(ext_clone, "config", "user.name", "External Dev")
+    _git(ext_clone, "config", "user.email", "ext@example.com")
+
+    cfg = ProjectConfig(
+        project_name="superseded-push-and-ext-guard",
+        protected_paths=[".github/", ".forgecruise/"],
+        protected_branches=["main"],
+        default_verify_cmd="true",
+        handoff_mode=HandoffMode.GIT_STATE,
+        pr_creation_mode=PrCreationMode.LOCAL_BOT,
+        host_id="host-a",
+        boundary_policy=BoundaryPolicyConfig(allowed_paths_mode=AllowedPathsMode.ADVISORY),
+    )
+    spec_store = FilesystemSpecStore(specs_repo / "specs", repo_root=specs_repo)
+    spec_store.ensure_dirs()
+    spec1 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="superseded-retry",
+        title="Push retried boundary-resumed run over superseded prior run head",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec1.id)
+    spec2 = spec_store.create_spec(
+        kind=SpecKind.FIX,
+        slug="external-pr-not-superseded",
+        title="Reject prior paused_pr_head_sha from external contributor",
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    spec_store.mark_ready(spec2.id)
+    _git(specs_repo, "add", "-A")
+    _git(specs_repo, "commit", "-m", "add specs")
+    _git(specs_repo, "push", "origin", "main")
+
+    with RuntimeStore(tmp_path / "superseded.db") as store:
+        sandbox = GitWorktreeSandbox(
+            repo, protected_paths=cfg.protected_paths, boundary_policy=cfg.boundary_policy
+        )
+        host = LocalGitAdapter(repo, store)
+        channel = GitStateChannel(specs_repo, single_repo=True)
+        runner = MockRunner(
+            {
+                spec1.id: MockScenario(
+                    initial_files={
+                        "app/service.py": 'def greet(name: str) -> str:\n    return f"R2 {name}"\n',
+                        ".github/workflows/ci.yml": "name: R2 CI\n",
+                    }
+                ),
+                spec2.id: MockScenario(
+                    initial_files={
+                        "app/service.py": 'def greet(name: str) -> str:\n    return f"S2 {name}"\n',
+                        ".github/workflows/ci.yml": "name: S2 CI\n",
+                    }
+                ),
+            }
+        )
+        engine = WorkflowEngine(
+            repo_root=repo,
+            config=cfg,
+            spec_store=spec_store,
+            store=store,
+            sandbox=sandbox,
+            runner=runner,
+            host=host,
+            handoff_channel=channel,
+            control_plane_syncer=ControlPlaneSyncer(specs_repo, specs_root=specs_repo / "specs"),
+        )
+
+        # --- Part 1: Superseded prior-run head R1 on origin/<branch> -> R2 pushes cleanly ---
+        branch1 = f"fc/{spec1.id}-{spec1.slug}"
+        wt1, base1 = sandbox.prepare_worktree(f"{spec1.id}-prior", branch1, "main")
+        try:
+            (wt1 / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"R1 {name}"\n', encoding="utf-8"
+            )
+            r1_sha = sandbox.commit_all(wt1, "feat: prior run R1")
+            engine.runtime.push_target_branch_to_origin(wt1, branch1, force=False)
+            pr1 = host.ensure_pull_request(
+                spec=spec1,
+                branch_name=branch1,
+                target_branch="main",
+                head_sha=r1_sha,
+                body="prior run PR",
+            )
+            store.create_run(
+                RunRecord(
+                    id=store.next_run_id(),
+                    spec_id=spec1.id,
+                    phase=RunPhase.ABORTED,
+                    stage=RunStage.FULL,
+                    branch_name=branch1,
+                    target_branch="main",
+                    base_sha=base1,
+                    head_sha=r1_sha,
+                    pr_number=pr1.number,
+                    pr_url=pr1.url,
+                    executor_host="host-a",
+                )
+            )
+        finally:
+            sandbox.cleanup_worktree(wt1)
+        engine.runtime.fetch_target_origin()
+        assert _git(origin, "rev-parse", f"refs/heads/{branch1}") == r1_sha
+
+        # Fresh Run 2 (pr_number=None) starts from main, commits divergent R2, pauses at Gate #2.
+        paused_r2 = engine.tick(spec_id=spec1.id)[0]
+        assert paused_r2.phase == RunPhase.NEEDS_HUMAN
+        assert paused_r2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_r2.pr_number is None
+        assert paused_r2.head_sha is not None and paused_r2.head_sha != r1_sha
+        r2_sha = paused_r2.head_sha
+
+        # Approve & resume Run 2: MUST push R2 over superseded R1 via --force-with-lease!
+        intent1 = engine.request_boundary_approval(
+            spec1.id, run_id=paused_r2.id, expected_sha=r2_sha
+        )
+        assert intent1.status == ControlIntentStatus.PENDING
+        resumed_r2 = engine.tick(spec_id=spec1.id)[0]
+        assert resumed_r2.id == paused_r2.id
+        assert resumed_r2.phase == RunPhase.NEEDS_HUMAN
+        assert resumed_r2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL, (
+            resumed_r2.status_reason
+        )
+        assert _git(origin, "rev-parse", f"refs/heads/{branch1}") == r2_sha
+
+        # Also test Dispatch stage boundary resume over superseded prior-run head!
+        # Rewind origin/<branch1> back to r1_sha isn't needed; test a fresh Dispatch spec directly.
+        spec_disp = spec_store.create_spec(
+            kind=SpecKind.FIX,
+            slug="superseded-dispatch",
+            title="Dispatch boundary resume pushes over superseded prior run head",
+            target_branch="main",
+            allowed_paths=["app/"],
+        )
+        spec_store.mark_ready(spec_disp.id)
+        _git(specs_repo, "add", "-A")
+        _git(specs_repo, "commit", "-m", "add dispatch spec")
+        _git(specs_repo, "push", "origin", "main")
+        runner.scenarios[spec_disp.id] = MockScenario(
+            initial_files={
+                "app/service.py": 'def greet(name: str) -> str:\n    return f"D2 {name}"\n',
+                ".github/workflows/ci.yml": "name: D2 CI\n",
+            }
+        )
+        branch_disp = f"fc/{spec_disp.id}-{spec_disp.slug}"
+        wt_d, base_d = sandbox.prepare_worktree(f"{spec_disp.id}-prior", branch_disp, "main")
+        try:
+            (wt_d / "app" / "service.py").write_text(
+                'def greet(name: str) -> str:\n    return f"D1 {name}"\n', encoding="utf-8"
+            )
+            d1_sha = sandbox.commit_all(wt_d, "feat: prior dispatch D1")
+            engine.runtime.push_target_branch_to_origin(wt_d, branch_disp, force=False)
+            store.create_run(
+                RunRecord(
+                    id=store.next_run_id(),
+                    spec_id=spec_disp.id,
+                    phase=RunPhase.ABORTED,
+                    stage=RunStage.DISPATCH,
+                    branch_name=branch_disp,
+                    target_branch="main",
+                    base_sha=base_d,
+                    head_sha=d1_sha,
+                    executor_host="host-a",
+                )
+            )
+        finally:
+            sandbox.cleanup_worktree(wt_d)
+        engine.runtime.fetch_target_origin()
+
+        paused_d2 = engine.tick(spec_id=spec_disp.id, worker_role=WorkerRole.DISPATCH)[0]
+        assert paused_d2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_d2.head_sha is not None and paused_d2.head_sha != d1_sha
+        d2_sha = paused_d2.head_sha
+        engine.request_boundary_approval(spec_disp.id, run_id=paused_d2.id, expected_sha=d2_sha)
+        handed_off = engine.tick(spec_id=spec_disp.id, worker_role=WorkerRole.DISPATCH)[0]
+        assert handed_off.id == paused_d2.id
+        assert handed_off.phase == RunPhase.HANDED_OFF, handed_off.status_reason
+        assert _git(origin, "rev-parse", f"refs/heads/{branch_disp}") == d2_sha
+
+        # --- Part 2: External contributor commit recorded in Run 1's paused_pr_head_sha MUST NOT
+        #             bypass divergent-remote-head protection on retried Run 2! ---
+        branch2 = f"fc/{spec2.id}-{spec2.slug}"
+        _git(ext_clone, "fetch", "origin")
+        _git(ext_clone, "checkout", "-b", branch2, "origin/main")
+        (ext_clone / "app" / "ext_contrib.py").write_text("EXT = True\n", encoding="utf-8")
+        _git(ext_clone, "add", "app/ext_contrib.py")
+        _git(ext_clone, "commit", "-m", "feat: external contributor commit on PR")
+        ext_sha = _git(ext_clone, "rev-parse", "HEAD")
+        _git(ext_clone, "push", "-u", "origin", branch2)
+        engine.runtime.fetch_target_origin()
+
+        ext_pr = host.ensure_pull_request(
+            spec=spec2,
+            branch_name=branch2,
+            target_branch="main",
+            head_sha=ext_sha,
+            body="PR with external commit",
+        )
+        # Simulate prior Run 1 that paused at Gate #2 while external commit EXT was on the PR.
+        prior_r1 = store.create_run(
+            RunRecord(
+                id=store.next_run_id(),
+                spec_id=spec2.id,
+                phase=RunPhase.ABORTED,
+                stage=RunStage.FULL,
+                branch_name=branch2,
+                target_branch="main",
+                base_sha=base1,
+                head_sha=r1_sha,  # ForgeCruise-authored SHA != ext_sha
+                pr_number=ext_pr.number,
+                pr_url=ext_pr.url,
+                executor_host="host-a",
+            )
+        )
+        store.append_event(
+            "run.needs_human",
+            "Prior run paused while external contributor commit was on PR",
+            spec_id=spec2.id,
+            run_id=prior_r1.id,
+            payload={
+                "gate": NeedsHumanGate.PATH_BOUNDARY_VIOLATION.value,
+                "pause_revision": 1,
+                "head_sha": r1_sha,
+                "paused_pr_head_sha": ext_sha,
+                "paused_remote_branch_sha": ext_sha,
+            },
+        )
+
+        # Fresh Run 2 (pr_number=None) pauses at Gate #2 while origin & PR are still at EXT.
+        paused_s2 = engine.tick(spec_id=spec2.id)[0]
+        assert paused_s2.phase == RunPhase.NEEDS_HUMAN
+        assert paused_s2.needs_human_gate == NeedsHumanGate.PATH_BOUNDARY_VIOLATION
+        assert paused_s2.pr_number is None
+        assert paused_s2.head_sha is not None and paused_s2.worktree_path is not None
+
+        # MUST reject approve-boundary and live check because EXT was not ForgeCruise-authored!
+        with pytest.raises(ValueError, match="diverged"):
+            engine.request_boundary_approval(
+                spec2.id, run_id=paused_s2.id, expected_sha=paused_s2.head_sha
+            )
+        live_check = inspect_boundary_resume_remote_pr_head(
+            engine.runtime,
+            spec2,
+            paused_s2,
+            wt_path=Path(paused_s2.worktree_path),
+            local_head_sha=paused_s2.head_sha,
+            paused_remote_branch_sha=ext_sha,
+            paused_pr_head_sha=ext_sha,
+            fetch=False,
+        )
+        assert live_check.error is not None and "diverged" in live_check.error.lower()
+        assert live_check.supersedes_prior_run_head is False
+        assert _git(origin, "rev-parse", f"refs/heads/{branch2}") == ext_sha
