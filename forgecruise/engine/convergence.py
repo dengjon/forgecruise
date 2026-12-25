@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -291,6 +292,8 @@ class ConvergenceLoop:
                 return _fail(run)
             if pr_status == "failed":
                 return _fail(run)
+            if cfg.sync_pr and not cfg.sync_pr_after_local_checks and cfg.force_push:
+                cfg = replace(cfg, expected_remote_sha=head_sha)
             first_iter = False
 
             # 4. Epistemically Isolated 0-Lessons Independent Review (+ one-time Final Audit)

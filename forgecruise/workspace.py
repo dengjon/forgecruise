@@ -667,10 +667,14 @@ class GitRepoLocks:
             return lock
 
     @contextmanager
-    def git_admin(self) -> Iterator[None]:
+    def git_admin(self, *, blocking: bool = True) -> Iterator[None]:
         """Acquire the reentrant lock guarding shared `.git` metadata operations."""
-        with self._admin_lock:
+        if not self._admin_lock.acquire(blocking=blocking):
+            raise WorkspaceError("Git administration lock is busy")
+        try:
             yield
+        finally:
+            self._admin_lock.release()
 
     @contextmanager
     def merge_branch(self, target_branch: str) -> Iterator[None]:

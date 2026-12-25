@@ -278,6 +278,7 @@ class WorkflowEngine:
         self,
         *,
         max_slots: int,
+        stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
         worker_role: WorkerRole | str | None = None,
@@ -285,6 +286,7 @@ class WorkflowEngine:
     ) -> tuple[list[SpecContract], list[tuple[str, str]]]:
         plans, deferred = self.planner.select_dispatchable_plans(
             max_slots=max_slots,
+            stop_event=stop_event,
             spec_id=spec_id,
             in_flight_specs=in_flight_specs,
             worker_role=worker_role,
@@ -310,13 +312,19 @@ class WorkflowEngine:
         )
 
     def claim_spec_run(
-        self, spec: SpecContract, *, stage: RunStage = RunStage.FULL, plan: WorkPlan | None = None
+        self,
+        spec: SpecContract,
+        *,
+        stage: RunStage = RunStage.FULL,
+        plan: WorkPlan | None = None,
+        stop_event: threading.Event | None = None,
     ) -> tuple[RunRecord, list[Lesson]] | None:
         return run_claim_spec(
             self.runtime,
             self.planner,
             self._claim_lock,
             spec,
+            stop_event=stop_event,
             stage=stage,
             plan=plan,
             promotion=self.promotion,

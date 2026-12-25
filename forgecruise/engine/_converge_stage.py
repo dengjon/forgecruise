@@ -367,6 +367,7 @@ def run_converge_stage(
         sync_pr_after_local_checks=sync_after_local,
         check_remote_ci=True,
         force_push=force_push,
+        expected_remote_sha=head_sha,
         commit_round0=False,
         skip_review=skip_review,
         skip_initial_local_checks=verified,

@@ -109,6 +109,7 @@ def _finalize_dispatch_handoff(
     wt: Path,
     out: ConvergenceOutcome,
     d_cmd: str,
+    expected_remote_sha: str | None = None,
 ) -> RunRecord:
     """Recheck path boundaries with grant, open PR, verify mergeability, and publish handoff."""
     run = out.run
@@ -177,6 +178,7 @@ def _finalize_dispatch_handoff(
             verify_profile=runtime.resolve_verify_profile(spec, stage="dispatch"),
             publish_state=False,
             force_push=run.boundary_approval is None,
+            expected_remote_sha=expected_remote_sha,
             pr_report_ctx=dispatch_pr_ctx,
         )
     except Exception as exc:
@@ -279,6 +281,7 @@ def run_dispatch_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Stage 1 Dispatch: Code -> Review/Verify/AutoFix -> PR -> mergeable check -> Handoff."""
+    expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
         coding_executor,
@@ -328,6 +331,7 @@ def run_dispatch_stage(
         wt=wt,
         out=out,
         d_cmd=d_cmd,
+        expected_remote_sha=expected_remote_sha,
     )
 
 
@@ -343,6 +347,7 @@ def run_full_stage(
     stop_event: threading.Event | None = None,
 ) -> RunRecord:
     """Single-host FULL execution: single claim, single ConvergenceLoop, single MergeQueue."""
+    expected_remote_sha = runtime.git_ops.publication_baseline(f"fc/{spec.id}-{spec.slug}")
     run, lessons, wt, base_sha, guard = prepare_coding_execution(
         runtime,
         coding_executor,
@@ -380,6 +385,7 @@ def run_full_stage(
             coding_runner=runtime.runner,
             review_runner=runtime.review_runner,
             sync_pr=True,
+            expected_remote_sha=expected_remote_sha,
             check_remote_ci=True,
             commit_round0=True,
             skip_review=skip_review,
@@ -431,6 +437,7 @@ def run_full_stage(
             coding_runner=runtime.converge_runner,
             review_runner=runtime.converge_review_runner,
             sync_pr=True,
+            expected_remote_sha=expected_remote_sha,
             check_remote_ci=True,
             commit_round0=False,
             skip_review=skip_review,

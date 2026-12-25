@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 from copy import copy
 from pathlib import Path
 
@@ -15,7 +16,13 @@ from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import PullRequestInfo
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox
-from forgecruise.workspace import GitRepoLocks, WorkspaceError
+from forgecruise.workspace import GitRepoLocks, WorkspaceError, run_subprocess_bounded
+
+PROMOTION_FETCH_TIMEOUT_SEC = 5.0
+
+
+class PromotionRefMissing(WorkspaceError):
+    """Origin definitively reported a missing source or target."""
 
 
 class TargetGitOps:
@@ -49,16 +56,7 @@ class TargetGitOps:
         sandbox_git = getattr(self.sandbox, "_run_git", None)
         if not is_remote and callable(sandbox_git):
             return sandbox_git(args, cwd=cwd or self.repo_root, check=check)  # type: ignore[no-any-return]
-        cmd = [
-            self._git_bin,
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "protocol.ext.allow=never",
-            *args,
-        ]
+        cmd = self._remote_command(args)
         proc = subprocess.run(
             cmd,
             cwd=cwd or self.repo_root,
@@ -71,6 +69,63 @@ class TargetGitOps:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
             raise WorkspaceError(f"Target Git command failed ({' '.join(args[:3])}): {detail}")
         return proc
+
+    def _remote_command(self, args: list[str]) -> list[str]:
+        return [
+            self._git_bin,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "protocol.ext.allow=never",
+            *args,
+        ]
+
+    def fetch_promotion_refs(
+        self,
+        source: str,
+        target: str,
+        *,
+        stop_event: threading.Event | None,
+        timeout_sec: float = PROMOTION_FETCH_TIMEOUT_SEC,
+    ) -> None:
+        """Refresh exactly the promotion pair without applying origin's configured refmap."""
+        if not self.has_origin():
+            return
+        refs = []
+        for branch in (source, target):
+            check_branch_arg(branch)
+            refs.append(f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        cmd = self._remote_command(
+            [
+                "fetch",
+                "--atomic",
+                "--no-prune",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "origin",
+                *refs,
+            ]
+        )
+        with self.repo_locks.git_admin(blocking=False):
+            result = run_subprocess_bounded(
+                cmd,
+                cwd=self.repo_root,
+                env=_git_subprocess_env({"LC_ALL": "C"}),
+                timeout_sec=timeout_sec,
+                stop_event=stop_event,
+            )
+        if result.cancelled or result.timed_out:
+            raise WorkspaceError("Promotion fetch cancelled or timed out")
+        if result.returncode:
+            for branch in (source, target):
+                missing = f"fatal: couldn't find remote ref refs/heads/{branch}"
+                if missing in result.stderr.splitlines():
+                    raise PromotionRefMissing(missing)
+            raise WorkspaceError(f"Promotion fetch failed: {result.stderr.strip()}")
 
     def has_origin(self) -> bool:
         proc = self.run_git(["remote", "get-url", "origin"], check=False)
@@ -100,6 +155,18 @@ class TargetGitOps:
                 return True, sha
         return True, None
 
+    def publication_baseline(self, branch_name: str) -> str:
+        """Pin origin's last observed tip before coding. Empty means create only."""
+        check_branch_arg(branch_name)
+        proc = self.run_git(
+            ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch_name}"]
+        )
+        if proc.returncode == 1:
+            return ""
+        if proc.returncode or not proc.stdout.strip():
+            raise WorkspaceError(f"Cannot pin origin/{branch_name}: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
     def publish_candidate(
         self,
         worktree: Path,
@@ -109,6 +176,7 @@ class TargetGitOps:
         force: bool,
         handoff: bool,
         push_only: bool = False,
+        expected_remote_sha: str | None = None,
     ) -> GitHostAdapter:
         """Publish only the checked commit and return a host for PR metadata operations."""
         check_branch_arg(branch_name)
@@ -142,8 +210,9 @@ class TargetGitOps:
                 return host
 
             args = ["push"]
-            if force:
-                args.append("--force-with-lease")
+            # Without an early observation (e.g. manual handoff), allow fast-forward only.
+            if force and expected_remote_sha is not None:
+                args.append(f"--force-with-lease={ref}:{expected_remote_sha}")
             args.extend(["origin", f"{head_sha}:{ref}"])
             self._remote_git(args, check=True)
         return host
@@ -199,7 +268,7 @@ class TargetGitOps:
             return
         args = ["push"]
         if force:
-            args.append("--force-with-lease")
+            raise WorkspaceError("Target branches require fast-forward publication")
         args.extend(["origin", f"refs/heads/{branch_name}:refs/heads/{branch_name}"])
         with self.repo_locks.git_admin():
             self.run_git(args, cwd=cwd, check=True, allow_network=True)

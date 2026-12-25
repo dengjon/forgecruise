@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,7 @@ from forgecruise.engine._planner_rules import (
     plan_matches_latest_run,
     plan_ready_phase2,
     project_spec_review_gates,
+    promotion_members_ready,
 )
 from forgecruise.engine._runtime import EngineRuntime
 from forgecruise.models import (
@@ -184,7 +186,6 @@ class WorkPlanner:
         queued_ids: set[str] = set()
         pr_cache: dict[tuple[str, int | None], PullRequestInfo | None] = {}
         promotion_drained = promotion_check or self._is_promotion_drained
-
         pending_boundary_by_spec: dict[str, list[ControlIntent]] = {}
         for pending_intent in self.runtime.store.list_pending_intents(limit=None):
             if pending_intent.kind == ControlIntentKind.APPROVE_BOUNDARY:
@@ -298,6 +299,7 @@ class WorkPlanner:
         self,
         *,
         max_slots: int,
+        stop_event: threading.Event | None = None,
         spec_id: str | None = None,
         in_flight_specs: Sequence[SpecContract] | None = None,
         worker_role: WorkerRole | str | None = None,
@@ -331,7 +333,7 @@ class WorkPlanner:
             effective_role=role,
             effective_owner=owner,
             normalized_spec_id=norm_id,
-            promotion_check=dispatch_promotion_check(self.runtime, self._is_promotion_drained),
+            promotion_check=promotion_members_ready,
         )
         executable = {
             p.spec.id: p
@@ -356,11 +358,9 @@ class WorkPlanner:
         running_specs = list(running_by_id.values())
         selected: list[WorkPlan] = []
         deferred: list[tuple[str, str]] = []
-        if norm_id is not None:
-            self._last_plans_by_spec.pop(norm_id, None)
-        else:
-            for sid in specs_by_id:
-                self._last_plans_by_spec.pop(sid, None)
+        drained = dispatch_promotion_check(self.runtime, self._is_promotion_drained, stop_event)
+        for sid in [norm_id] if norm_id else specs_by_id:
+            self._last_plans_by_spec.pop(sid, None)
         for cand in self.sort_dispatch_candidates([p.spec for p in executable.values()]):
             if len(selected) >= max_slots:
                 break
@@ -385,6 +385,8 @@ class WorkPlanner:
                     )
                     continue
             plan = executable[cand.id]
+            if plan.action == "promotion" and not drained(cand, specs):
+                continue
             selected.append(plan)
             self._last_plans_by_spec[cand.id] = plan
         return selected, deferred

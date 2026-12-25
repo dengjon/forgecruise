@@ -288,6 +288,7 @@ def open_pr_and_build_handoff(
     verify_profile: str | None,
     publish_state: bool,
     force_push: bool = True,
+    expected_remote_sha: str | None = None,
     pr_report_ctx: PrReportContext | None = None,
 ) -> tuple[HandoffEnvelope, PullRequestInfo | None]:
     pr_info: PullRequestInfo | None = None
@@ -299,6 +300,7 @@ def open_pr_and_build_handoff(
         branch_name,
         head_sha,
         force=force_push,
+        expected_remote_sha=expected_remote_sha,
         handoff=runtime.handoff_enabled(),
         push_only=not create_pr,
     )

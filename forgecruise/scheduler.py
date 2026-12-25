@@ -2145,7 +2145,15 @@ class ConcurrentScheduler:
                     slot_request = 1
 
                 try:
+                    planning_stop = _CooperativeStopEvent(
+                        lambda: (
+                            self._is_stop_requested()
+                            or self._is_force_stop_requested()
+                            or self._is_drain_requested()
+                        )
+                    )
                     selected, deferred = proj.engine.select_dispatchable_specs(
+                        stop_event=planning_stop,
                         max_slots=slot_request,
                         spec_id=proj.spec_id,
                         in_flight_specs=in_flight_specs,
@@ -2197,7 +2205,9 @@ class ConcurrentScheduler:
                             effective_role=effective_role,
                             envelopes_by_id=envelopes,
                         )
-                        claim_result = proj.engine.claim_spec_run(candidate, stage=claim_stage)
+                        claim_result = proj.engine.claim_spec_run(
+                            candidate, stage=claim_stage, stop_event=planning_stop
+                        )
                         if claim_result is None:
                             if resumed_boundary_intent is not None:
                                 updated_intent = proj.engine.store.get_intent(

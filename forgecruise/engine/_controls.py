@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from forgecruise.config import HandoffMode, WorkerRole
 from forgecruise.engine._convergence_ops import build_pr_report_context
+from forgecruise.engine._git_ops import PromotionRefMissing
 from forgecruise.engine._helpers import (
     PathBoundaryViolationError,
     _matches_owner,
@@ -64,7 +65,7 @@ from forgecruise.models import (
     utc_now_iso,
 )
 from forgecruise.ports import AgentRunner
-from forgecruise.workspace import resolve_subprocess_stop_event
+from forgecruise.workspace import WorkspaceError, resolve_subprocess_stop_event
 
 if TYPE_CHECKING:
     from forgecruise.engine.promotion import PromotionCoordinator
@@ -826,6 +827,7 @@ def _claim_boundary_resume_plan(
     promotion: PromotionCoordinator,
     spec: SpecContract,
     plan: WorkPlan,
+    stop_event: threading.Event | None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
     """Atomically validate, acquire `fc/state` ownership CAS, and consume `APPROVE_BOUNDARY`."""
     intent = plan.boundary_intent
@@ -878,8 +880,16 @@ def _claim_boundary_resume_plan(
 
     marker = boundary_claim_marker(intent)
     try:
-        if spec.is_promotion:
-            runtime.fetch_target_origin()
+        if spec.is_promotion and spec.promote_from:
+            try:
+                runtime.git_ops.fetch_promotion_refs(
+                    spec.promote_from, spec.target_branch, stop_event=stop_event
+                )
+            except PromotionRefMissing as exc:
+                _fail_intent(str(exc))
+                return None
+            except (WorkspaceError, OSError):
+                return None  # No fresh evidence. Keep the pause and retry the intent.
             if runtime.handoff_enabled():
                 runtime.sync_local_target_branch_from_origin(spec.target_branch)
         (
@@ -901,6 +911,13 @@ def _claim_boundary_resume_plan(
         )
     except Exception as exc:
         _fail_intent(str(exc))
+        return None
+
+    # Validate pinned refs and envelope before testing ahead count: a remote rewind
+    # may leave zero commits to promote, but must still invalidate the queued grant.
+    if live_spec.is_promotion and not promotion.is_promotion_drained(
+        live_spec, runtime.spec_store.list_specs(include_archived=True)
+    ):
         return None
 
     normalized_sha = raw_sha.strip().lower()
@@ -1017,6 +1034,7 @@ def run_claim_spec(
     stage: RunStage = RunStage.FULL,
     plan: WorkPlan | None = None,
     promotion: PromotionCoordinator | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[RunRecord, list[Lesson]] | None:
     host_id = runtime.config.resolved_host_id()
     candidate_plan = plan if plan is not None else planner.get_cached_plan(spec.id)
@@ -1030,7 +1048,9 @@ def run_claim_spec(
     ):
         planner.invalidate_plan(spec.id)
         with claim_lock:
-            return _claim_boundary_resume_plan(runtime, planner, promotion, spec, candidate_plan)
+            return _claim_boundary_resume_plan(
+                runtime, planner, promotion, spec, candidate_plan, stop_event
+            )
 
     if spec.is_promotion:
         if not spec.promote_from:

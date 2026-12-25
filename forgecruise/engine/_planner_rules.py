@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Sequence
-from functools import cache
 from typing import Any
 
 from forgecruise.config import HandoffMode, PathOverlapPolicy, WorkerRole
@@ -13,6 +14,7 @@ from forgecruise.engine._conflict_resolve import (
     probe_pinned_conflict,
     replay_conflict_attempts,
 )
+from forgecruise.engine._git_ops import PROMOTION_FETCH_TIMEOUT_SEC
 from forgecruise.engine._helpers import DEFAULT_CLAIM_STALE_AFTER_SEC, _matches_owner
 from forgecruise.engine._pr_guard import validate_pr_branch_identity
 from forgecruise.engine._runtime import EngineRuntime
@@ -43,21 +45,41 @@ ACTIVE_CLAIM_STATES = frozenset(
 PromotionCheck = Callable[[SpecContract, list[SpecContract]], bool]
 
 
-def dispatch_promotion_check(runtime: EngineRuntime, check: PromotionCheck) -> PromotionCheck:
-    """Refresh once per dispatch pass, leaving pending-work inspection read-only."""
+def promotion_members_ready(spec: SpecContract, specs: list[SpecContract]) -> bool:
+    return bool(spec.promote_from) and (
+        not spec.wait_for_branch_specs
+        or all(
+            member.status in {SpecStatus.MERGED, SpecStatus.CLOSED}
+            for member in specs
+            if member.id != spec.id and member.target_branch == spec.promote_from
+        )
+    )
 
-    @cache
-    def refs_available() -> bool:
-        # Execution's fetch is unreachable if stale refs hide a previous external merge.
-        if runtime.should_check_remote_publication():
-            try:
-                runtime.fetch_target_origin()
-            except (WorkspaceError, OSError):
-                return False
-        return True
+
+def dispatch_promotion_check(
+    runtime: EngineRuntime, check: PromotionCheck, stop_event: threading.Event | None
+) -> PromotionCheck:
+    """Bound the total remote refresh time across eligible promotions in this pass."""
+    deadline: float | None = None
 
     def drained(spec: SpecContract, specs: list[SpecContract]) -> bool:
-        return refs_available() and check(spec, specs)
+        nonlocal deadline
+        if spec.promote_from and runtime.should_check_remote_publication():
+            if deadline is None:
+                deadline = time.monotonic() + PROMOTION_FETCH_TIMEOUT_SEC
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                runtime.git_ops.fetch_promotion_refs(
+                    spec.promote_from,
+                    spec.target_branch,
+                    stop_event=stop_event,
+                    timeout_sec=remaining,
+                )
+            except (WorkspaceError, OSError):
+                return False
+        return check(spec, specs)
 
     return drained
 

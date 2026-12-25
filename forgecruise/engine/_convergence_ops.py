@@ -84,6 +84,7 @@ class ConvergenceConfig:
     ci_poll_attempts: int = 3
     ci_poll_sleep_sec: float = 0.25
     full_review_round: int | None = None
+    expected_remote_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -633,6 +634,7 @@ def sync_pr_for_round(
             run.branch_name,
             head_sha,
             force=cfg.force_push,
+            expected_remote_sha=cfg.expected_remote_sha,
             handoff=runtime.handoff_enabled(),
         )
         pr = publication_host.ensure_pull_request(

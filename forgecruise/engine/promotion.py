@@ -7,6 +7,7 @@ import threading
 
 from forgecruise.engine._coding import SpecImmutabilityGuard
 from forgecruise.engine._convergence_ops import build_promotion_member_rows
+from forgecruise.engine._planner_rules import promotion_members_ready
 from forgecruise.engine._promotion_ops import (
     build_promotion_merge_base_hook,
     compute_promotion_envelope_and_digest,
@@ -91,18 +92,9 @@ class PromotionEnvelope:
 
     def is_promotion_drained(self, spec: SpecContract, all_specs: list[SpecContract]) -> bool:
         """Return True only when all branch members are merged AND unpromoted commits exist."""
-        if not spec.promote_from:
+        if not spec.promote_from or not promotion_members_ready(spec, all_specs):
             return False
         source_branch = spec.promote_from
-        members = [
-            o
-            for o in all_specs
-            if o.id != spec.id
-            and o.target_branch == source_branch
-            and o.status != SpecStatus.CLOSED
-        ]
-        if spec.wait_for_branch_specs and any(m.status != SpecStatus.MERGED for m in members):
-            return False
         if not (
             self.runtime.sandbox.branch_exists(source_branch)
             and self.runtime.sandbox.branch_exists(spec.target_branch)
