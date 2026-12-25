@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forgecruise._safe_files import read_checked
+from forgecruise._safe_files import _parent as _open_checked_parent
 from forgecruise.models import (
     CodeAnchor,
     CodingRequest,
@@ -1647,6 +1648,25 @@ def ledger_resolutions_from_structured(
 _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES = 4 * 1024 * 1024
 
 
+def _read_checked_bounded(root: Path, relative: Path, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Securely read up to `max_bytes` via O_NOFOLLOW dirfd traversal without OOM."""
+    try:
+        with _open_checked_parent(root, relative, create=False) as parent:
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("Expected regular checkout file")
+                if st.st_size > max_bytes:
+                    return None, True
+                data = stream.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    return None, True
+                return data, False
+    except FileNotFoundError:
+        return None, False
+
+
 def write_toolless_review_patch(request: ReviewRequest) -> tuple[Path | None, str | None]:
     """Write a read-only patch artifact outside the worktree for tool-less reviewers.
 
@@ -1676,21 +1696,22 @@ def write_toolless_review_patch(request: ReviewRequest) -> tuple[Path | None, st
         total_untracked_bytes = 0
         for rel in untracked:
             rel_path = Path(rel)
+            remaining = _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES - total_untracked_bytes
             try:
-                blob = read_checked(wt_root, rel_path)
+                blob, exceeded = _read_checked_bounded(wt_root, rel_path, remaining)
             except (OSError, ValueError) as exc:
                 return None, (
                     f"Tool-less dirty review refused unsafe or unreadable untracked path "
                     f"`{rel}` (no symlinks or escapes allowed): {exc}"
                 )
-            if blob is None:
-                return None, f"Tool-less dirty review cannot find untracked file `{rel}`."
-            if total_untracked_bytes + len(blob) > _MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES:
+            if exceeded:
                 return None, (
                     f"Tool-less dirty review exceeded safe untracked payload budget "
                     f"({_MAX_TOOLLESS_UNTRACKED_TOTAL_BYTES} bytes) at `{rel}`; "
                     "cannot deliver complete untracked files."
                 )
+            if blob is None:
+                return None, f"Tool-less dirty review cannot find untracked file `{rel}`."
             if b"\x00" in blob:
                 return None, (
                     f"Tool-less dirty review cannot deliver binary untracked file `{rel}` "
