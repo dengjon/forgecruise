@@ -585,6 +585,7 @@ class CouncilPolicyConfig(BaseModel):
     on_protected_branches: bool = Field(default=True)
     on_promotion: bool = Field(default=True)
     auto_detect_peer_runner: bool = Field(default=True)
+    unavailable_seat_policy: Literal["peer_runner", "fail_closed"] = Field(default="peer_runner")
     members: list[CouncilMemberConfig] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -595,6 +596,10 @@ class CouncilPolicyConfig(BaseModel):
         copied = dict(data)
         if "mode" in copied and isinstance(copied["mode"], str):
             copied["mode"] = copied["mode"].strip().lower()
+        if "unavailable_seat_policy" in copied and isinstance(
+            copied["unavailable_seat_policy"], str
+        ):
+            copied["unavailable_seat_policy"] = copied["unavailable_seat_policy"].strip().lower()
         return copied
 
     @model_validator(mode="after")

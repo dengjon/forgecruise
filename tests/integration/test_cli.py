@@ -3559,3 +3559,175 @@ def test_cli_progressive_help_preserves_existing_l1_l4_and_review_json_contract(
     assert rev_data["round"] == 0
     assert rev_data["completion_status"] == "complete"
     assert rev_data["worktree"] == str(wt_dir.resolve())
+
+
+def test_cli_doctor_council_readiness_matrix(
+    tmp_path: Path,
+    git_repo_factory: Callable[[Path], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`forgecruise doctor` reports Council readiness cleanly without masking required runners."""
+    import os
+    import shutil
+
+    from forgecruise.config import CouncilMemberConfig, CouncilPolicyConfig, ReviewPolicyConfig
+    from forgecruise.detect import clear_runner_capability_cache
+
+    clear_runner_capability_cache()
+    repo = git_repo_factory(tmp_path / "doctor-council-repo")
+    bin_dir = tmp_path / "council-bin"
+    bin_dir.mkdir()
+
+    fake_agy = bin_dir / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('1.6.5')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--help']:\n"
+        "    print('--dangerously-skip-permissions --sandbox')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    # Ensure PATH has git + fake agy, and NO codex
+    real_which = shutil.which
+    git_dir = str(Path(real_which("git") or "/usr/bin/git").parent)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{git_dir}")
+    monkeypatch.setattr(
+        "forgecruise.doctor.shutil.which",
+        lambda name: (
+            str(fake_agy) if name == "agy" else (None if name == "codex" else real_which(name))
+        ),
+    )
+
+    # 1. Inapplicable Council: mode="auto" on MockRunner with empty members -> exit 0, inapplicable
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-mock",
+            default_branch="main",
+            runner=RunnerKind.MOCK,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_mock = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mock.exit_code == 0, res_mock.stdout
+    data_mock = json.loads(res_mock.stdout)
+    assert data_mock["ok"] is True
+    assert data_mock["council_ok"] is True
+    assert data_mock["council_readiness"]["applicable"] is False
+    assert data_mock["council_readiness"]["status"] == "inapplicable"
+
+    # 2. Healthy single CLI (agy) without required peer -> exit 0, status=ready
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-single",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+        ),
+    )
+    res_single = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_single.exit_code == 0, res_single.stdout
+    data_single = json.loads(res_single.stdout)
+    assert data_single["ok"] is True
+    assert data_single["council_readiness"]["status"] == "ready"
+
+    # 3. Degraded peer_runner warning: agy primary + [agy, codex], codex missing -> exit 0 + WARN
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-degraded",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_deg = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_deg.exit_code == 0, res_deg.stdout
+    data_deg = json.loads(res_deg.stdout)
+    assert data_deg["ok"] is True
+    assert data_deg["council_ok"] is True
+    assert data_deg["council_readiness"]["status"] == "degraded"
+    assert data_deg["council_readiness"]["degraded"] is True
+    assert "peer_runner" in (data_deg["council_readiness"]["warning"] or "")
+
+    res_deg_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_deg_table.exit_code == 0, res_deg_table.stdout
+    assert "Council Review" in res_deg_table.stdout
+    assert "WARN" in res_deg_table.stdout
+
+    # 4. Degraded Council warning MUST NEVER mask an independently required missing runner
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-no-mask",
+            default_branch="main",
+            runner=RunnerKind.CODEX,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_mask = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_mask.exit_code == 1, res_mask.stdout
+    data_mask = json.loads(res_mask.stdout)
+    assert data_mask["ok"] is False
+    assert data_mask["council_readiness"]["status"] == "degraded"
+
+    # 5. fail_closed with missing Council member -> exit 1, council_ok=False, table FAIL
+    save_config(
+        repo,
+        ProjectConfig(
+            project_name="c-fail-closed",
+            default_branch="main",
+            runner=RunnerKind.ANTIGRAVITY,
+            host=HostKind.LOCAL,
+            review_policy=ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="fail_closed",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                )
+            ),
+        ),
+    )
+    res_fc = cli_runner.invoke(app, ["doctor", "--path", str(repo), "--json"])
+    assert res_fc.exit_code == 1, res_fc.stdout
+    data_fc = json.loads(res_fc.stdout)
+    assert data_fc["ok"] is False
+    assert data_fc["council_ok"] is False
+    assert data_fc["council_readiness"]["status"] == "unavailable"
+
+    res_fc_table = cli_runner.invoke(app, ["doctor", "--path", str(repo)], env={"COLUMNS": "140"})
+    assert res_fc_table.exit_code == 1
+    assert "FAIL" in res_fc_table.stdout

@@ -528,7 +528,7 @@ def test_missing_explicit_member_fails_honestly_vs_auto_peer_fallback(
     assert len(plan_no_peer.members) == 1
     assert plan_no_peer.members[0].runner_kind == "codex"
 
-    # 3. Missing explicit configured member CLI fails closed (never substitutes sibling runner)
+    # 3a. Missing configured member CLI fails closed under unavailable_seat_policy=fail_closed
     monkeypatch.setattr("shutil.which", lambda _name: None)
     agy_ok = AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_fake_agy_proc)
     missing_codex = CodexRunner(codex_bin="nonexistent-codex-bin")
@@ -540,6 +540,7 @@ def test_missing_explicit_member_fails_honestly_vs_auto_peer_fallback(
             council=CouncilPolicyConfig(
                 mode="blocking",
                 seats=2,
+                unavailable_seat_policy="fail_closed",
                 members=[
                     CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
                     CouncilMemberConfig(runner=RunnerKind.CODEX, model="astra-6.3"),
@@ -561,6 +562,42 @@ def test_missing_explicit_member_fails_honestly_vs_auto_peer_fallback(
     ]
     assert len(council_events) == 1
     assert council_events[0].payload["verdict"] == CouncilVerdict.INCOMPLETE.value
+
+    # 3b. Companion: default unavailable_seat_policy="peer_runner" completes 3/3 via Antigravity
+    cfg_peer = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="off",
+            council=CouncilPolicyConfig(
+                mode="blocking",
+                seats=3,
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="astra-6.3"),
+                ],
+            ),
+        ),
+    )
+    eng_peer, ss_peer, st_peer, _sb_peer, _h_peer = _make_engine(
+        repo,
+        config=cfg_peer,
+        council_member_runners=[agy_ok, missing_codex],
+    )
+    ready_peer = _ready_spec(ss_peer, spec_id="FEAT-103", slug="peer-rescue", target_branch="main")
+    run_peer = eng_peer.execute_spec(ready_peer)
+    assert run_peer.phase == RunPhase.NEEDS_HUMAN
+    assert run_peer.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    peer_events = [
+        ev
+        for ev in _run_events(st_peer, run_peer.id)
+        if ev.event_type == "review.council_completed"
+    ]
+    assert len(peer_events) == 1
+    assert peer_events[0].payload["verdict"] == CouncilVerdict.READY_TO_MERGE.value
+    assert peer_events[0].payload["succeeded_seats"] == 3
+    assert peer_events[0].payload["reassigned_seats"] == 1
+    assert peer_events[0].payload["degraded_homogeneity"] is True
 
 
 def test_orca_and_mismatched_council_runners_rejected_unconditionally(tmp_path: Path) -> None:
@@ -932,7 +969,10 @@ def test_verification_fingerprint_invalidation_and_dispatch_converge_profile_par
     fp_swapped = engine.runtime.verification_fingerprint(spec, "a" * 40, stage="converge")
     assert fp_swapped != fp_converge
 
-    # Peer runner availability changes invalidate fingerprint when members is empty
+    # Peer runner capability availability changes invalidate fingerprint when members is empty
+    from forgecruise.detect import RunnerCapabilities, clear_runner_capability_cache
+
+    clear_runner_capability_cache()
     codex_runner = CodexRunner(codex_bin="/usr/bin/codex")
     cfg_auto = ProjectConfig(
         host=HostKind.LOCAL,
@@ -942,11 +982,45 @@ def test_verification_fingerprint_invalidation_and_dispatch_converge_profile_par
     eng_peer, _ss, _st, _sb, _h = _make_engine(
         repo, config=cfg_auto, runner=codex_runner, review_runner=codex_runner
     )
-    monkeypatch.setattr("shutil.which", lambda _n: None)
+    monkeypatch.setattr(
+        "forgecruise.council.probe_runner_capabilities",
+        lambda kind, **_kw: RunnerCapabilities(
+            runner=str(kind),
+            binary=None,
+            available=False,
+            supports_readonly_review=False,
+            review_flags=[],
+        ),
+    )
     fp_no_peer = eng_peer.runtime.verification_fingerprint(spec, "a" * 40, stage="converge")
-    monkeypatch.setattr("shutil.which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+    monkeypatch.setattr(
+        "forgecruise.council.probe_runner_capabilities",
+        lambda kind, **_kw: RunnerCapabilities(
+            runner=str(kind),
+            binary="/usr/bin/agy",
+            available=True,
+            supports_readonly_review=True,
+            review_flags=["--sandbox"],
+            requires_explicit_consent=True,
+        ),
+    )
     fp_with_peer = eng_peer.runtime.verification_fingerprint(spec, "a" * 40, stage="converge")
     assert fp_no_peer != fp_with_peer
+
+    # Changing unavailable_seat_policy invalidates fingerprint
+    eng_peer.runtime.config = cfg_auto.model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="fail_closed",
+                )
+            )
+        }
+    )
+    fp_fail_closed = eng_peer.runtime.verification_fingerprint(spec, "a" * 40, stage="converge")
+    assert fp_fail_closed != fp_with_peer
 
 
 def test_valid_resume_skips_council_and_ci_failure_recovery_runs_full_council(
@@ -2080,3 +2154,967 @@ def test_archived_promotion_spec_allows_explicit_cli_flag_on_recurring_branch_pa
     assert with_flag_prot.promotion.is_promotion is True
     assert with_flag_prot.promotion.source == PromotionMatchSource.EXPLICIT_CLI
     assert with_flag_prot.promotion.matched_spec_id is None
+
+
+# ======================================================================
+# 8. FIX-011 Resilient Council Seat Failover, Integrity & Skeptic Suite
+# ======================================================================
+
+
+def test_single_hop_peer_failover_no_fallthrough_and_reverse_direction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify strict single-hop peer binding, no fallthrough to primary/auto B, and reverse fill."""
+    from forgecruise.council import BoundCouncilTarget, ResolvedCouncilMember
+    from forgecruise.runners._protocol import ModelUnavailableError, RunnerUnavailableError
+
+    spec = SpecContract(
+        id="FEAT-200",
+        slug="single-hop",
+        title="Single hop peer test",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    # 1. A (codex) -> configured B (antigravity X) fails -> INCOMPLETE
+    #    NEVER falls through to primary B (antigravity Y), auto B (None), or returns to A!
+    calls: list[tuple[str, str | None, str | None]] = []
+
+    def _fail_codex(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(("codex", argv[argv.index("-m") + 1] if "-m" in argv else None, None))
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "message": (
+                            "The 'gpt-6.3-astra' model is not supported when using Codex "
+                            "with a ChatGPT account."
+                        )
+                    },
+                }
+            ),
+            stderr="Model metadata for 'gpt-6.3-astra' not found",
+        )
+
+    def _fail_agy_configured(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(
+            ("agy-configured", argv[argv.index("--model") + 1] if "--model" in argv else None, None)
+        )
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="401 unauthorized")
+
+    primary_b_called = False
+
+    def _primary_agy(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal primary_b_called
+        primary_b_called = True
+        return _fake_agy_proc(argv)
+
+    auto_peer_called = False
+
+    def _auto_peer_factory(_kind: str) -> BoundCouncilTarget | None:
+        nonlocal auto_peer_called
+        auto_peer_called = True
+        return None
+
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        auto_detect_peer_runner=True,
+        members=(
+            ResolvedCouncilMember("codex", "gpt-6.3-astra", ReasoningEffort.HIGH, "configured"),
+            ResolvedCouncilMember("antigravity", "Gemini Neon", ReasoningEffort.HIGH, "configured"),
+        ),
+    )
+    res = execute_council_seats(
+        plan=plan,
+        run_id="run-no-fallthrough",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured",
+                0,
+                plan.members[0],
+                CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_fail_codex),
+                "/usr/bin/codex",
+            ),
+            BoundCouncilTarget(
+                "configured",
+                1,
+                plan.members[1],
+                AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_fail_agy_configured),
+                "/usr/bin/agy",
+            ),
+        ),
+        primary_target=BoundCouncilTarget(
+            "primary",
+            None,
+            ResolvedCouncilMember("antigravity", "Gemini Carbon", ReasoningEffort.LOW, "primary"),
+            AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_primary_agy),
+            "/usr/bin/agy",
+        ),
+        auto_peer_factory=_auto_peer_factory,
+        model_retry_delays=(0.0,),
+        transient_retry_delays=(0.0, 0.0),
+    )
+    assert res.complete is False
+    assert res.verdict == CouncilVerdict.INCOMPLETE
+    assert primary_b_called is False
+    assert auto_peer_called is False
+    # Seat 1 tried codex twice (1 initial + 1 retry), then configured agy once (0 auth retries)
+    assert calls.count(("codex", "gpt-6.3-astra", None)) == 2
+    assert calls.count(("agy-configured", "Gemini Neon", None)) == 1
+    assert res.seat_results[0].reassigned_from == "codex"
+    assert res.seat_results[0].reassign_reason_code == "model_unavailable"
+
+    # 2. Reverse direction (antigravity -> codex) + independent second antigravity model unaffected
+    rev_argvs: list[tuple[str, list[str], str]] = []
+
+    def _agy_model_a_fail(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        rev_argvs.append(("agy-a", list(argv), input))
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout=json.dumps(
+                {
+                    "event": "result",
+                    "result": {
+                        "status": "ERROR",
+                        "error": {"code": "model_not_found", "message": "ModelA missing"},
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    def _agy_model_b_ok(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        rev_argvs.append(("agy-b", list(argv), input))
+        return _fake_agy_proc(argv)
+
+    def _codex_ok(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        rev_argvs.append(("codex", list(argv), input))
+        return _fake_codex_proc(argv)
+
+    plan_rev = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=3,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        members=(
+            ResolvedCouncilMember("antigravity", "ModelA", ReasoningEffort.XHIGH, "configured"),
+            ResolvedCouncilMember("antigravity", "ModelB", ReasoningEffort.LOW, "configured"),
+            ResolvedCouncilMember("codex", None, None, "configured"),
+        ),
+    )
+    # Inject CodexRunner with STALE constructor defaults to prove zero constructor-default leakage!
+    codex_with_stale_ctor = CodexRunner(
+        codex_bin="/usr/bin/codex",
+        model="STALE-CTOR-MODEL",
+        effort=ReasoningEffort.HIGH,
+        runner_fn=_codex_ok,
+    )
+    res_rev = execute_council_seats(
+        plan=plan_rev,
+        run_id="run-rev",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured",
+                0,
+                plan_rev.members[0],
+                AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_agy_model_a_fail),
+                "/usr/bin/agy",
+            ),
+            BoundCouncilTarget(
+                "configured",
+                1,
+                plan_rev.members[1],
+                AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_agy_model_b_ok),
+                "/usr/bin/agy",
+            ),
+            BoundCouncilTarget(
+                "configured",
+                2,
+                plan_rev.members[2],
+                codex_with_stale_ctor,
+                "/usr/bin/codex",
+            ),
+        ),
+        model_retry_delays=(0.0,),
+    )
+    assert res_rev.complete is True
+    assert res_rev.seat_results[0].executed_runner_name == "codex"
+    assert res_rev.seat_results[0].executed_model is None
+    assert res_rev.seat_results[0].executed_effort is None
+    assert res_rev.seat_results[0].reassigned_from == "antigravity"
+    # Seat 2 (ModelB) was NOT poisoned by ModelA's failure and retained its own preset!
+    assert res_rev.seat_results[1].executed_runner_name == "antigravity"
+    assert res_rev.seat_results[1].executed_model == "ModelB"
+    assert res_rev.seat_results[1].reassigned_from is None
+    # Verify actual Codex argv had ZERO leakage of ModelA, XHIGH, or STALE-CTOR-MODEL!
+    codex_invocations = [argv for tag, argv, _ in rev_argvs if tag == "codex"]
+    assert len(codex_invocations) == 2
+    for c_argv in codex_invocations:
+        assert "-m" not in c_argv
+        assert "STALE-CTOR-MODEL" not in c_argv
+        assert "ModelA" not in c_argv
+        assert not any("model_reasoning_effort" in tok for tok in c_argv)
+
+    # 3. auto_detect_peer_runner=False disables implicit discovery for rescue (including 1-seat!)
+    auto_probed = False
+
+    def _forbidden_auto(_kind: str) -> BoundCouncilTarget | None:
+        nonlocal auto_probed
+        auto_probed = True
+        return None
+
+    plan_no_auto = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=1,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        auto_detect_peer_runner=False,
+        members=(ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured"),),
+    )
+    res_no_auto = execute_council_seats(
+        plan=plan_no_auto,
+        run_id="run-no-auto",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured",
+                0,
+                plan_no_auto.members[0],
+                CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_fail_codex),
+                "/usr/bin/codex",
+            ),
+        ),
+        auto_peer_factory=_forbidden_auto,
+        model_retry_delays=(0.0,),
+    )
+    assert res_no_auto.complete is False
+    assert auto_probed is False
+
+    # 4. Out-of-plan primary rescues single-kind plan; MockRunner/unknown rejected as peer
+    out_of_plan_argvs: list[list[str]] = []
+
+    def _out_of_plan_agy(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        out_of_plan_argvs.append(list(argv))
+        return _fake_agy_proc(argv)
+
+    plan_oop = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=1,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        auto_detect_peer_runner=False,
+        members=(
+            ResolvedCouncilMember("codex", "gpt-6.3-astra", ReasoningEffort.HIGH, "configured"),
+        ),
+    )
+    res_oop = execute_council_seats(
+        plan=plan_oop,
+        run_id="run-oop",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured",
+                0,
+                plan_oop.members[0],
+                CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_fail_codex),
+                "/usr/bin/codex",
+            ),
+        ),
+        primary_target=BoundCouncilTarget(
+            "primary",
+            None,
+            ResolvedCouncilMember(
+                "antigravity", "Gemini Carbon", ReasoningEffort.MEDIUM, "primary"
+            ),
+            AntigravityRunner(agy_bin="/usr/bin/agy", runner_fn=_out_of_plan_agy),
+            "/usr/bin/agy",
+        ),
+        model_retry_delays=(0.0,),
+    )
+    assert res_oop.complete is True
+    assert res_oop.degraded_homogeneity is False  # Diversity was already 1
+    assert len(res_oop.reassigned_seats) == 1  # Provenance still surfaces independently!
+    assert out_of_plan_argvs[0][out_of_plan_argvs[0].index("--model") + 1] == "Gemini Carbon"
+    assert out_of_plan_argvs[0][out_of_plan_argvs[0].index("--effort") + 1] == "medium"
+
+    # MockRunner / unknown runner cannot rescue via primary_target
+    class _MysteryRunner:
+        def run_review(self, req: ReviewRequest) -> ReviewResult:
+            return ReviewResult(summary="should not run", findings=[])
+
+    # Kind mismatch (MockRunner labeled as antigravity) raises ValueError immediately
+    with pytest.raises(ValueError, match="MockRunner"):
+        execute_council_seats(
+            plan=plan_oop,
+            run_id="run-bad-mock-mismatch",
+            round_num=0,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+x=1\n",
+            changed_files=["app/a.py"],
+            timeout_sec=30,
+            build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+                spec,
+                ch,
+                trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+                member_model=mem.model,
+                member_effort=mem.effort,
+            ),
+            member_targets=(
+                BoundCouncilTarget(
+                    "configured",
+                    0,
+                    plan_oop.members[0],
+                    CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_fail_codex),
+                    "/usr/bin/codex",
+                ),
+            ),
+            primary_target=BoundCouncilTarget(
+                "primary",
+                None,
+                ResolvedCouncilMember("antigravity", None, None, "primary"),
+                MockRunner(),
+                None,
+            ),
+            model_retry_delays=(0.0,),
+        )
+
+    # MockRunner (mock kind) and unidentified _MysteryRunner are rejected as failover peers
+    for bad_kind, bad_peer in (("mock", MockRunner()), ("antigravity", _MysteryRunner())):
+        res_bad = execute_council_seats(
+            plan=plan_oop,
+            run_id="run-bad-peer",
+            round_num=0,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+x=1\n",
+            changed_files=["app/a.py"],
+            timeout_sec=30,
+            build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+                spec,
+                ch,
+                trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+                member_model=mem.model,
+                member_effort=mem.effort,
+            ),
+            member_targets=(
+                BoundCouncilTarget(
+                    "configured",
+                    0,
+                    plan_oop.members[0],
+                    CodexRunner(codex_bin="/usr/bin/codex", runner_fn=_fail_codex),
+                    "/usr/bin/codex",
+                ),
+            ),
+            primary_target=BoundCouncilTarget(
+                "primary",
+                None,
+                ResolvedCouncilMember(bad_kind, None, None, "primary"),
+                bad_peer,
+                None,
+            ),
+            model_retry_delays=(0.0,),
+        )
+        assert res_bad.complete is False
+
+    _ = (ModelUnavailableError, RunnerUnavailableError)
+
+
+def test_per_attempt_worktree_integrity_aborts_before_retry_and_failover(tmp_path: Path) -> None:
+    """Worktree mutation on a failed attempt aborts immediately before retry or peer failover."""
+    from forgecruise.council import BoundCouncilTarget, ResolvedCouncilMember
+    from forgecruise.runners._protocol import ModelUnavailableError
+
+    spec = SpecContract(
+        id="FEAT-201",
+        slug="integrity-pre-retry",
+        title="Integrity check before retry",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    mutated = False
+    codex_calls = 0
+    agy_calls = 0
+
+    class _MutatingCodex:
+        runner_kind = RunnerKind.CODEX
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            nonlocal mutated, codex_calls
+            codex_calls += 1
+            mutated = True
+            raise ModelUnavailableError("model missing")
+
+    class _HealthyAgy:
+        runner_kind = RunnerKind.ANTIGRAVITY
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            nonlocal agy_calls
+            agy_calls += 1
+            return ReviewResult(summary="ok", findings=[])
+
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=2,
+        max_parallel_seats=1,
+        unavailable_seat_policy="peer_runner",
+        members=(
+            ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured"),
+            ResolvedCouncilMember("antigravity", "Gemini Neon", None, "configured"),
+        ),
+    )
+    with pytest.raises(ReadOnlyReviewViolationError, match="mutated"):
+        execute_council_seats(
+            plan=plan,
+            run_id="run-mut-pre",
+            round_num=0,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+x=1\n",
+            changed_files=["app/a.py"],
+            timeout_sec=30,
+            build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+                spec,
+                ch,
+                trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+                member_model=mem.model,
+                member_effort=mem.effort,
+            ),
+            member_targets=(
+                BoundCouncilTarget(
+                    "configured", 0, plan.members[0], _MutatingCodex(), "/bin/codex"
+                ),
+                BoundCouncilTarget("configured", 1, plan.members[1], _HealthyAgy(), "/bin/agy"),
+            ),
+            worktree_integrity_check=lambda: "worktree mutated on attempt 1" if mutated else None,
+            model_retry_delays=(0.0,),
+        )
+    # Zero retries on codex and zero failover/sibling calls on agy after mutation!
+    assert codex_calls == 1
+    assert agy_calls == 0
+
+    # Direct ReadOnlyReviewViolationError takes precedence even if stop_event is set!
+    stop_ev = threading.Event()
+
+    class _DirectViolation:
+        runner_kind = RunnerKind.CODEX
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            stop_ev.set()
+            raise ReadOnlyReviewViolationError("direct ro violation")
+
+    with pytest.raises(ReadOnlyReviewViolationError, match="direct ro violation"):
+        execute_council_seats(
+            plan=plan,
+            run_id="run-direct-ro",
+            round_num=0,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+x=1\n",
+            changed_files=["app/a.py"],
+            timeout_sec=30,
+            build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+                spec,
+                ch,
+                trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+                member_model=mem.model,
+                member_effort=mem.effort,
+            ),
+            member_targets=(
+                BoundCouncilTarget(
+                    "configured", 0, plan.members[0], _DirectViolation(), "/bin/codex"
+                ),
+                BoundCouncilTarget("configured", 1, plan.members[1], _HealthyAgy(), "/bin/agy"),
+            ),
+            stop_event=stop_ev,
+            model_retry_delays=(0.0,),
+        )
+
+
+def test_single_owner_retry_caps_mixed_errors_and_permit_ordered_sharing(tmp_path: Path) -> None:
+    """Verify exact retry limits (<=3 combined, no reset), non-retry errors, and permit sharing."""
+    from forgecruise.council import BoundCouncilTarget, ResolvedCouncilMember
+    from forgecruise.runners._protocol import (
+        ModelUnavailableError,
+        RunnerExecutionError,
+        RunnerTimeoutError,
+        RunnerUnavailableError,
+    )
+
+    spec = SpecContract(
+        id="FEAT-202",
+        slug="retry-caps",
+        title="Retry caps and sharing",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+
+    def _run_sequence(errors: list[Exception], *, policy: str = "fail_closed") -> tuple[int, Any]:
+        calls = 0
+
+        class _SeqRunner:
+            runner_kind = RunnerKind.CODEX
+
+            def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+                nonlocal calls
+                idx = calls
+                calls += 1
+                raise errors[min(idx, len(errors) - 1)]
+
+        plan = CouncilExecutionPlan(
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            effective_mode="blocking",
+            seats=1,
+            max_parallel_seats=1,
+            unavailable_seat_policy=policy,  # type: ignore[arg-type]
+            auto_detect_peer_runner=False,
+            members=(ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured"),),
+        )
+        res = execute_council_seats(
+            plan=plan,
+            run_id="run-seq",
+            round_num=0,
+            worktree_path=tmp_path,
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            diff_text="+x=1\n",
+            changed_files=["app/a.py"],
+            timeout_sec=30,
+            build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+                spec,
+                ch,
+                trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+                member_model=mem.model,
+                member_effort=mem.effort,
+            ),
+            member_targets=(
+                BoundCouncilTarget("configured", 0, plan.members[0], _SeqRunner(), "/bin/codex"),
+            ),
+            model_retry_delays=(0.0,),
+            transient_retry_delays=(0.0, 0.0),
+        )
+        return calls, res
+
+    # ModelUnavailableError -> 1 initial + 1 retry = 2 attempts
+    assert _run_sequence([ModelUnavailableError("m")] * 5)[0] == 2
+    # TransientRunnerError -> 1 initial + 2 retries = 3 attempts
+    assert _run_sequence([TransientRunnerError("t")] * 5)[0] == 3
+    # Mixed error classes -> capped at 3 total attempts (NO counter reset!)
+    assert (
+        _run_sequence(
+            [
+                TransientRunnerError("t1"),
+                ModelUnavailableError("m1"),
+                TransientRunnerError("t2"),
+                TransientRunnerError("t3"),
+            ]
+        )[0]
+        == 3
+    )
+    # RunnerUnavailableError -> 0 retries = 1 attempt
+    assert _run_sequence([RunnerUnavailableError("auth", reason_code="auth_failed")])[0] == 1
+    # Timeout and deterministic parse error -> 0 retries, 0 failover = 1 attempt
+    assert (
+        _run_sequence(
+            [RunnerTimeoutError("to", timeout_sec=10, elapsed_ms=10000)], policy="peer_runner"
+        )[0]
+        == 1
+    )
+    assert _run_sequence([RunnerExecutionError("invalid JSON")], policy="peer_runner")[0] == 1
+
+    # Permit-ordered same-round unavailability sharing with semaphore(1):
+    # Seat 1 gets RunnerUnavailableError (0 retries) -> publishes BEFORE releasing permit ->
+    # Seat 2 acquires permit, rechecks registry, and skips codex with ZERO second codex call!
+    codex_count = 0
+    agy_count = 0
+    count_lock = threading.Lock()
+
+    class _AuthFailCodex:
+        runner_kind = RunnerKind.CODEX
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            nonlocal codex_count
+            with count_lock:
+                codex_count += 1
+            time.sleep(0.03)
+            raise RunnerUnavailableError("401 unauthorized", reason_code="auth_failed")
+
+    class _OkAgy:
+        runner_kind = RunnerKind.ANTIGRAVITY
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            nonlocal agy_count
+            with count_lock:
+                agy_count += 1
+            return ReviewResult(summary="ok", findings=[], duration_ms=10)
+
+    plan_share = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=3,
+        max_parallel_seats=3,
+        unavailable_seat_policy="peer_runner",
+        members=(
+            ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured"),
+            ResolvedCouncilMember("antigravity", "Gemini Neon", None, "configured"),
+        ),
+    )
+    res_share = execute_council_seats(
+        plan=plan_share,
+        run_id="run-share",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured", 0, plan_share.members[0], _AuthFailCodex(), "/bin/codex"
+            ),
+            BoundCouncilTarget("configured", 1, plan_share.members[1], _OkAgy(), "/bin/agy"),
+        ),
+        agent_call_semaphore=threading.Semaphore(1),
+        model_retry_delays=(0.0,),
+    )
+    assert res_share.complete is True
+    assert codex_count == 1  # Seat 3 reused Seat 1's unavailability without calling codex
+    assert agy_count == 3  # Seat 2 primary + Seat 1 & Seat 3 peer fills
+
+    # Next round starts fresh (registry is strictly per-round)
+    codex_count = 0
+    res_next_round = execute_council_seats(
+        plan=plan_share,
+        run_id="run-share",
+        round_num=1,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget(
+                "configured", 0, plan_share.members[0], _AuthFailCodex(), "/bin/codex"
+            ),
+            BoundCouncilTarget("configured", 1, plan_share.members[1], _OkAgy(), "/bin/agy"),
+        ),
+        agent_call_semaphore=threading.Semaphore(1),
+        model_retry_delays=(0.0,),
+    )
+    assert res_next_round.complete is True
+    assert codex_count == 1
+
+
+def test_skeptic_auto_mode_skips_after_peer_reassignment_and_approval_error_stays_stable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto Skeptic skips when reassigned peer matches verifier; approval_error stays stable."""
+    repo = _init_repo(tmp_path)
+    monkeypatch.setattr("forgecruise.council.DEFAULT_MODEL_RETRY_DELAYS", (0.0,))
+    secret_tok = "ghp_1234567890abcdefghijklmnop"
+
+    def _codex_fail_with_secret(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "code": "model_not_found",
+                        "message": f"Model missing | token={secret_tok}\nsecond line",
+                    },
+                }
+            ),
+            stderr="",
+        )
+
+    def _agy_with_blocking_finding(
+        argv: list[str], *, input: str = "", **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        prompt = json.loads(input)["message"]["content"]
+        findings = []
+        if "security_invariants" in prompt:
+            findings = [
+                {
+                    "severity": "major",
+                    "category": "security",
+                    "file_path": "app/change_r0.py",
+                    "line": 1,
+                    "title": "Finding from reassigned peer",
+                    "detail": "Needs audit.",
+                    "evidence_trace": "app/change_r0.py:1 -> issue",
+                }
+            ]
+        envelope = {
+            "status": "SUCCESS",
+            "response": json.dumps({"summary": "Done | clean", "findings": findings}),
+            "structured_output": {"summary": "Done | clean", "findings": findings},
+        }
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"event": "result", "result": envelope}) + "\n", stderr=""
+        )
+
+    skeptic_invoked = False
+
+    def _skeptic_proc(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal skeptic_invoked
+        skeptic_invoked = True
+        return _fake_agy_proc(argv)
+
+    agy_member = AntigravityRunner(
+        agy_bin="/usr/bin/agy", model="Gemini Neon", runner_fn=_agy_with_blocking_finding
+    )
+    codex_member = CodexRunner(
+        codex_bin="/usr/bin/codex", model="gpt-6.3-astra", runner_fn=_codex_fail_with_secret
+    )
+    skeptic_agy = AntigravityRunner(
+        agy_bin="/usr/bin/agy", model="Gemini Neon", runner_fn=_skeptic_proc
+    )
+
+    cfg = ProjectConfig(
+        host=HostKind.LOCAL,
+        default_verify_cmd="true",
+        max_autofix_rounds=0,
+        review_policy=ReviewPolicyConfig(
+            skeptic_verifier_mode="auto",
+            skeptic_verifier_runner=RunnerKind.ANTIGRAVITY,
+            skeptic_verifier_model="Gemini Neon",
+            council=CouncilPolicyConfig(
+                mode="blocking",
+                seats=2,
+                unavailable_seat_policy="peer_runner",
+                members=[
+                    CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                    CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                ],
+            ),
+        ),
+    )
+    posted: list[str] = []
+
+    class _CapturingHost(LocalGitAdapter):
+        def post_comment(self, *, pr_number: int, body: str) -> None:
+            posted.append(body)
+
+    coding_rec = _RecordingReviewRunner()
+    st = RuntimeStore(repo / ".forgecruise" / "state" / "sk.db")
+    host = _CapturingHost(repo, st)
+    engine, spec_store, store, _sb, _h = _make_engine(
+        repo,
+        config=cfg,
+        runner=coding_rec,
+        review_runner=codex_member,
+        skeptic_verifier_runner=skeptic_agy,
+        council_member_runners=[agy_member, codex_member],
+        host=host,
+    )
+    spec = _ready_spec(
+        spec_store, spec_id="FEAT-203", slug="skeptic-reassign", target_branch="main"
+    )
+    run = engine.execute_spec(spec)
+    assert run.phase == RunPhase.NEEDS_HUMAN
+    # Skeptic auto-mode conservatively skipped because reassigned seat executed on Gemini Neon!
+    assert skeptic_invoked is False
+    evs = _run_events(store, run.id)
+    assert any(ev.event_type == "review.skeptic_skipped" for ev in evs)
+    council_ev = next(ev for ev in evs if ev.event_type == "review.council_completed")
+    assert council_ev.payload["reassigned_seats"] == 1
+    assert council_ev.payload["degraded_homogeneity"] is True
+    assert secret_tok not in json.dumps(council_ev.payload)
+    assert posted
+    assert secret_tok not in posted[-1]
+    assert "[REDACTED]" in posted[-1]
+    assert "filled from `codex`" in posted[-1]
+    assert "model_unavailable" in posted[-1]
+
+    # Clean peer-filled run: approval_error() passes on the same frozen plan!
+    agy_clean = AntigravityRunner(
+        agy_bin="/usr/bin/agy", model="Gemini Neon", runner_fn=_fake_agy_proc
+    )
+    cfg_clean = cfg.model_copy(
+        update={
+            "review_policy": ReviewPolicyConfig(
+                skeptic_verifier_mode="off",
+                council=CouncilPolicyConfig(
+                    mode="blocking",
+                    seats=2,
+                    unavailable_seat_policy="peer_runner",
+                    members=[
+                        CouncilMemberConfig(runner=RunnerKind.ANTIGRAVITY, model="Gemini Neon"),
+                        CouncilMemberConfig(runner=RunnerKind.CODEX, model="gpt-6.3-astra"),
+                    ],
+                ),
+            )
+        }
+    )
+    eng2, ss2, _st2, _sb2, _h2 = _make_engine(
+        repo,
+        config=cfg_clean,
+        council_member_runners=[agy_clean, codex_member],
+    )
+    spec2 = _ready_spec(ss2, spec_id="FEAT-204", slug="approval-stable", target_branch="main")
+    run2 = eng2.execute_spec(spec2)
+    assert run2.needs_human_gate == NeedsHumanGate.AWAITING_PR_APPROVAL
+    assert eng2.runtime.approval_error(spec2, run2) is None
+
+
+def test_seat_cumulative_wall_duration_covers_retries_and_backoff(tmp_path: Path) -> None:
+    """Cumulative seat duration_ms reflects all attempts and backoff delays."""
+    from forgecruise.council import BoundCouncilTarget, ResolvedCouncilMember
+    from forgecruise.runners._protocol import ModelUnavailableError
+
+    spec = SpecContract(
+        id="FEAT-205",
+        slug="cum-timing",
+        title="Cumulative timing",
+        kind=SpecKind.FEAT,
+        status=SpecStatus.READY,
+        target_branch="main",
+        allowed_paths=["app/"],
+    )
+    attempts = 0
+
+    class _FlakyCodex:
+        runner_kind = RunnerKind.CODEX
+
+        def run_review(self, _req: ReviewRequest, **_kw: Any) -> ReviewResult:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                time.sleep(0.03)
+                raise ModelUnavailableError("transient metadata miss")
+            return ReviewResult(summary="ok", findings=[], duration_ms=5)
+
+    plan = CouncilExecutionPlan(
+        trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+        effective_mode="blocking",
+        seats=1,
+        max_parallel_seats=1,
+        members=(ResolvedCouncilMember("codex", "gpt-6.3-astra", None, "configured"),),
+    )
+    res = execute_council_seats(
+        plan=plan,
+        run_id="run-timing",
+        round_num=0,
+        worktree_path=tmp_path,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+        diff_text="+x=1\n",
+        changed_files=["app/a.py"],
+        timeout_sec=30,
+        build_seat_spec_fn=lambda ch, mem: build_engine_seat_spec(
+            spec,
+            ch,
+            trigger=CouncilTriggerReason.PROTECTED_BRANCH,
+            member_model=mem.model,
+            member_effort=mem.effort,
+        ),
+        member_targets=(
+            BoundCouncilTarget("configured", 0, plan.members[0], _FlakyCodex(), "/bin/codex"),
+        ),
+        model_retry_delays=(0.05,),
+    )
+    assert res.complete is True
+    assert attempts == 2
+    # Must reflect attempt 1 (30ms) + backoff (50ms) + attempt 2, NOT just final duration_ms (5ms)
+    assert res.seat_results[0].duration_ms >= 65
