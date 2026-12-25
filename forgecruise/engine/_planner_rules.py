@@ -34,6 +34,7 @@ from forgecruise.models import (
     SpecStatus,
     StepKind,
     StepStatus,
+    compute_spec_sha,
 )
 from forgecruise.workspace import WorkspaceError, paths_may_overlap
 
@@ -340,9 +341,19 @@ def plan_ready_phase2(
     """Evaluate a `READY` Spec in Phase 2 (Promotion, verified resume, Dispatch, or Execute)."""
     if latest and (latest.phase.is_transient or latest.phase == RunPhase.NEEDS_HUMAN):
         return None
+    # Phase 1 handles ordinary handoffs. Promotions must still pass the drain check
+    # and run the full Promotion pipeline, even on a receiver with no local run.
+    promotion_handoff = (
+        spec.is_promotion
+        and envelope is not None
+        and envelope.state == HandoffState.READY_FOR_CONVERGE
+        and envelope.spec_sha == compute_spec_sha(spec)
+        and envelope.branch_name == spec.promote_from
+    )
     if (
         latest
         and latest.phase == RunPhase.HANDED_OFF
+        and not promotion_handoff
         and not (runtime.handoff_enabled() and envelope is None)
     ):
         return None
@@ -352,8 +363,8 @@ def plan_ready_phase2(
         return None
 
     if envelope is not None and (
-        envelope.state
-        in {HandoffState.NEEDS_HUMAN, HandoffState.READY_FOR_CONVERGE, HandoffState.MERGED}
+        envelope.state in {HandoffState.NEEDS_HUMAN, HandoffState.MERGED}
+        or (envelope.state == HandoffState.READY_FOR_CONVERGE and not promotion_handoff)
         or (
             envelope.state in ACTIVE_CLAIM_STATES
             and not _is_envelope_expired(envelope, stale_after_sec=DEFAULT_CLAIM_STALE_AFTER_SEC)
