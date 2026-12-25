@@ -304,6 +304,7 @@ class ConvergenceLoop:
                 base_sha=base_sha,
                 cfg=cfg,
                 skip_local=skip_local,
+                council_plan=council_plan,
             )
             if paused_audit is not None:
                 return _fail(paused_audit)

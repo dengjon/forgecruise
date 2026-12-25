@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -154,9 +155,12 @@ def _resolve_coverage_event_mode(
     prev_head_sha: str | None,
     review_mode: ReviewMode | None,
     scope_policy: ReviewScopePolicy,
+    blocking_council: bool = False,
 ) -> str:
     if review_mode is not None:
         return review_mode.value
+    if blocking_council:
+        return ReviewMode.FULL.value
     if (
         round_num >= 1
         and prev_head_sha is not None
@@ -396,12 +400,19 @@ def run_convergent_review(
         )
     if result.truncated_bytes > 0 or result.tier1_truncated_bytes > 0:
         effective_policy = policy or runtime.config.review_policy
+        is_blocking_council = (
+            stage == "converge"
+            and review_mode in (None, ReviewMode.FULL)
+            and eff_plan is not None
+            and eff_plan.is_blocking
+        )
         effective_mode = _resolve_coverage_event_mode(
             result,
             round_num=round_num,
             prev_head_sha=prev_head_sha,
             review_mode=review_mode,
             scope_policy=effective_policy.scope_policy,
+            blocking_council=is_blocking_council,
         )
         bounded_files = [
             redact_text(path) for path in result.truncated_files[:_MAX_COVERAGE_EVENT_FILES]
@@ -477,9 +488,23 @@ def is_final_audit_eligible(
     *,
     spec: SpecContract,
     audit_state: RunReviewAuditState,
+    stage: str = "converge",
+    council_plan: CouncilExecutionPlan | None = None,
+    review_runner: AgentRunner | None = None,
 ) -> bool:
     """Return True when one-time `FINAL_BLOCKER_AUDIT` is triggered for `(spec, audit_state)`."""
     if spec.is_promotion and not spec.integration_review:
+        return False
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (
+            runtime.resolve_council_plan(spec, stage=stage, review_runner=review_runner)
+            if stage == "converge"
+            else None
+        )
+    )
+    if stage == "converge" and eff_plan is not None and eff_plan.is_blocking:
         return False
     rp = runtime.config.review_policy
     return (spec.is_promotion and rp.promotion_final_audit) or (
@@ -496,21 +521,45 @@ def can_skip_initial_local_checks(
     base_sha: str,
     stage: str,
     skip_review: bool,
+    council_plan: CouncilExecutionPlan | None = None,
+    has_verified_unified_evidence: bool = False,
 ) -> bool:
     """Return True only when durable audit state permits skipping initial local review/verify."""
     if skip_review:
         return True
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (runtime.resolve_council_plan(spec, stage=stage) if stage == "converge" else None)
+    )
     audit_state = runtime.store.get_review_audit_state(run_id)
-    if audit_state.final_audit_status in {FinalAuditStatus.RUNNING, FinalAuditStatus.INCOMPLETE}:
+    if audit_state.final_audit_status in {
+        FinalAuditStatus.RUNNING,
+        FinalAuditStatus.INCOMPLETE,
+        FinalAuditStatus.PENDING,
+    }:
         return False
     policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
     if audit_state.final_audit_status == FinalAuditStatus.COMPLETED:
-        return audit_state.matches_certificate(
+        if audit_state.matches_certificate(
             head_sha=head_sha,
             base_sha=base_sha,
             policy_digest=policy_digest,
+        ):
+            return True
+        return bool(
+            stage == "converge"
+            and eff_plan is not None
+            and eff_plan.is_blocking
+            and has_verified_unified_evidence
         )
-    return not is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state)
+    return not is_final_audit_eligible(
+        runtime,
+        spec=spec,
+        audit_state=audit_state,
+        stage=stage,
+        council_plan=eff_plan,
+    )
 
 
 def evaluate_pre_round_audit_guard(
@@ -522,6 +571,8 @@ def evaluate_pre_round_audit_guard(
     base_sha: str,
     cfg: Any,
     skip_local: bool,
+    council_plan: CouncilExecutionPlan | None = None,
+    has_verified_unified_evidence: bool = False,
 ) -> tuple[RunRecord | None, bool]:
     """Fail closed on ambiguous/incomplete audit claims and block stale-head check skipping."""
     if cfg.skip_review:
@@ -537,16 +588,40 @@ def evaluate_pre_round_audit_guard(
         msg = "Final blocker audit previously ended INCOMPLETE for this run; refusing to auto-pass."
         return runtime.pause_cb(spec, run, msg, handoff_stage=cfg.handoff_stage), False
 
-    if skip_local and not can_skip_initial_local_checks(
-        runtime,
-        spec=spec,
-        run_id=run.id,
-        head_sha=head_sha,
-        base_sha=base_sha,
-        stage=cfg.stage,
-        skip_review=cfg.skip_review,
-    ):
-        return None, False
+    if skip_local:
+        eff_plan = (
+            council_plan
+            if council_plan is not None
+            else (
+                runtime.resolve_council_plan(spec, stage=cfg.stage, review_runner=cfg.review_runner)
+                if cfg.stage == "converge"
+                else None
+            )
+        )
+        eff_unified = has_verified_unified_evidence
+        if (
+            not eff_unified
+            and cfg.stage == "converge"
+            and eff_plan is not None
+            and eff_plan.is_blocking
+            and audit_state.final_audit_status == FinalAuditStatus.COMPLETED
+        ):
+            expected_fp = runtime.verification_fingerprint(
+                spec, head_sha, stage=cfg.stage, council_plan=eff_plan
+            )
+            eff_unified = runtime.store.verification_matches(run.id, expected_fp)
+        if not can_skip_initial_local_checks(
+            runtime,
+            spec=spec,
+            run_id=run.id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            stage=cfg.stage,
+            skip_review=cfg.skip_review,
+            council_plan=eff_plan,
+            has_verified_unified_evidence=eff_unified,
+        ):
+            return None, False
     return None, skip_local
 
 
@@ -594,10 +669,15 @@ def persist_annotated_findings(
             f.model_copy(update={"id": f"{id_prefix}f{idx}", "round_num": round_num})
             for idx, f in enumerate(raw_findings, start=1)
         ]
+    stage_re = re.compile(rf"^{re.escape(run_id)}-(.+)-r\d+-")
     by_round: dict[int, list[ReviewFinding]] = {}
     for item in runtime.store.list_findings(run_id):
-        if item.round_num != round_num or not item.id.startswith(id_prefix):
-            by_round.setdefault(item.round_num, []).append(item)
+        stage_match = stage_re.match(item.id)
+        if stage_match is not None and stage_match.group(1) != stage:
+            continue
+        if item.round_num == round_num and item.id.startswith(id_prefix):
+            continue
+        by_round.setdefault(item.round_num, []).append(item)
     by_round.setdefault(round_num, []).extend(scoped)
     annotated = annotate_finding_deltas(by_round)
     scoped_ids = {f.id for f in scoped}
@@ -665,6 +745,18 @@ def execute_review_step(
         f"Dispatching Independent Reviewer (round {round_num})",
         finished=False,
     )
+    pr_head_synced = current_pr is not None and (
+        not current_pr.head_sha or current_pr.head_sha == head_sha
+    )
+    eff_plan = (
+        council_plan
+        if council_plan is not None
+        else (
+            runtime.resolve_council_plan(spec, stage=stage, review_runner=review_runner)
+            if stage == "converge"
+            else None
+        )
+    )
     council_results: list[CouncilExecutionResult] = []
     try:
         rev_res = run_convergent_review(
@@ -682,7 +774,7 @@ def execute_review_step(
             prior_findings=frozen_ledger,
             runner=review_runner,
             stop_event=stop_event,
-            council_plan=council_plan,
+            council_plan=eff_plan,
             on_council_completed=council_results.append,
         )
     except Exception as exc:
@@ -691,6 +783,7 @@ def execute_review_step(
             isinstance(exc, CouncilIncompleteError)
             and exc.execution_result is not None
             and post_review_comments
+            and pr_head_synced
             and current_pr is not None
         ):
             runtime.safe_post_comment(
@@ -724,7 +817,7 @@ def execute_review_step(
                 rev_res, round_num=round_num, review_label=review_label
             )
             coverage_warnings.record(
-                warning_note, posted_now=bool(post_review_comments and current_pr is not None)
+                warning_note, posted_now=bool(post_review_comments and pr_head_synced)
             )
 
     combined_findings = list(rev_res.findings)
@@ -739,7 +832,14 @@ def execute_review_step(
         and len(build_issue_ledger(rev_res.findings)) == 0
     )
     audit_state = runtime.store.get_review_audit_state(run.id)
-    if regular_clean and is_final_audit_eligible(runtime, spec=spec, audit_state=audit_state):
+    if regular_clean and is_final_audit_eligible(
+        runtime,
+        spec=spec,
+        audit_state=audit_state,
+        stage=stage,
+        council_plan=eff_plan,
+        review_runner=review_runner,
+    ):
         policy_digest = compute_final_audit_policy_digest(runtime, spec=spec, stage=stage)
         claim = runtime.store.claim_final_audit(
             run.id,
@@ -862,7 +962,7 @@ def execute_review_step(
                     audit_res, round_num=round_num, review_label=f"{review_label} / Final Audit"
                 )
                 coverage_warnings.record(
-                    audit_warn, posted_now=bool(post_review_comments and current_pr is not None)
+                    audit_warn, posted_now=bool(post_review_comments and pr_head_synced)
                 )
 
             if completed_state is None:
@@ -926,7 +1026,7 @@ def execute_review_step(
     is_complete = combined_completion_status == ReviewCompletionStatus.COMPLETE
     review_passed = is_complete and len(blocking) == 0
 
-    if post_review_comments and current_pr is not None:
+    if post_review_comments and pr_head_synced and current_pr is not None:
         if council_results:
             comment_body = format_engine_council_comment(
                 council_results[-1],
