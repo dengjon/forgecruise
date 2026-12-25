@@ -746,9 +746,10 @@ def redact_spec_view(view: SpecView) -> SpecView:
     )
 
 
-def _redacted_run_paths(run: RunRecord) -> dict[str, Any]:
+def _redacted_run_fields(run: RunRecord) -> dict[str, Any]:
     grant = run.boundary_approval
     return {
+        "executor_host": redact_optional_text(run.executor_host),
         "changed_files": [redact_text(path) for path in run.changed_files],
         "boundary_approval": grant.model_copy(
             update={
@@ -772,7 +773,7 @@ def redact_run_record(run: RunRecord) -> RunRecord:
         update={
             "status_reason": redact_text(run.status_reason),
             "pr_url": redact_optional_text(run.pr_url),
-            **_redacted_run_paths(run),
+            **_redacted_run_fields(run),
         }
     )
 
@@ -832,7 +833,7 @@ def redact_run_detail(detail: RunDetail) -> RunDetail:
         update={
             "status_reason": redact_text(detail.status_reason),
             "pr_url": redact_optional_text(detail.pr_url),
-            **_redacted_run_paths(detail),
+            **_redacted_run_fields(detail),
             "steps": steps,
             "findings": findings,
         }

@@ -94,6 +94,14 @@ class HandoffError(RuntimeError):
     """Raised when `fc/state` handoff operations or control-plane Git sync fail."""
 
 
+def _envelope_for_write(envelope: HandoffEnvelope) -> HandoffEnvelope:
+    """Never persist a secret or substitute a shared redaction marker for a CAS owner."""
+    safe = redact_handoff_envelope(envelope)
+    if safe.executor_host != envelope.executor_host:
+        raise HandoffError("Sensitive executor_host rejected. Configure a non-secret host_id.")
+    return safe
+
+
 class ClaimConflictError(HandoffError):
     """Raised when another active owner or stale CAS predicate rejects a Spec state write."""
 
@@ -1265,6 +1273,7 @@ class GitStateChannel:
         execution_id: str | None = None,
     ) -> HandoffEnvelope:
         """Atomically claim a Spec on `fc/state` using OS-locked ownership-enforcing CAS."""
+        envelope = _envelope_for_write(envelope)
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
         commit_msg = (
             f"fc(state): claim {envelope.spec_id} by {envelope.executor_host} "
@@ -1336,7 +1345,7 @@ class GitStateChannel:
         expected_executor_host: str | None = None,
     ) -> HandoffEnvelope:
         """Publish an updated envelope to `fc/state` with strict ownership & CAS checks."""
-        envelope = redact_handoff_envelope(envelope)
+        envelope = _envelope_for_write(envelope)
         rel_path = self.envelope_rel_path(envelope.project_id, envelope.spec_id)
         commit_msg = (
             f"fc(state): {envelope.spec_id} -> {envelope.stage.value}/{envelope.state.value} "

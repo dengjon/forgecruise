@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from copy import copy
 from pathlib import Path
 
 from forgecruise.handoff import _git_subprocess_env
+from forgecruise.hosts import BitbucketAdapter, GitHubCLIAdapter, GitLabAdapter
+from forgecruise.hosts._common import check_branch_arg
+from forgecruise.hosts.bitbucket_cloud import BitbucketCloudAdapter
+from forgecruise.hosts.bitbucket_server import BitbucketServerAdapter
 from forgecruise.hosts.local import LocalGitAdapter
 from forgecruise.models import PullRequestInfo
 from forgecruise.ports import GitHostAdapter, WorkspaceSandbox
@@ -71,18 +76,74 @@ class TargetGitOps:
         proc = self.run_git(["remote", "get-url", "origin"], check=False)
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
+    def _remote_git(self, args: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+        """Use the same credentials as the adapter's push, including Bitbucket's facade."""
+        host = self.host.delegate if isinstance(self.host, BitbucketAdapter) else self.host
+        if not isinstance(host, LocalGitAdapter):
+            transport = getattr(host, "_exec_git", None) or getattr(host, "_run_git", None)
+            if callable(transport):
+                return transport(args, check=check)  # type: ignore[no-any-return]
+        return self.run_git(args, check=check, allow_network=True)
+
     def ls_remote_branch_sha(self, branch_name: str) -> tuple[bool, str | None]:
         """Query `origin` for `refs/heads/<branch_name>` using authenticated host transport."""
         ref = f"refs/heads/{branch_name}"
-        host_git = getattr(self.host, "_run_git", None)
-        if callable(host_git):
-            proc = host_git(["ls-remote", "--refs", "origin", ref], check=False)
-        else:
-            proc = self.run_git(["ls-remote", "--refs", "origin", ref], check=False)
+        proc = self._remote_git(["ls-remote", "--refs", "origin", ref], check=False)
         if proc.returncode != 0:
             return False, None
-        out = proc.stdout.strip()
-        return True, (out.split()[0] if out else None)
+        for line in proc.stdout.splitlines():
+            sha, _, name = line.partition("\t")
+            if name == ref:
+                return True, sha
+        return True, None
+
+    def publish_candidate(
+        self,
+        worktree: Path,
+        branch_name: str,
+        head_sha: str,
+        *,
+        force: bool,
+        handoff: bool,
+        push_only: bool = False,
+    ) -> GitHostAdapter:
+        """Publish only the checked commit and return a host for PR metadata operations."""
+        check_branch_arg(branch_name)
+        ref = f"refs/heads/{branch_name}"
+        host = self.host.delegate if isinstance(self.host, BitbucketAdapter) else self.host
+        with self.repo_locks.git_admin():
+            branch = self.run_git(["symbolic-ref", "-q", "HEAD"], cwd=worktree)
+            if branch.returncode or branch.stdout.strip() != ref:
+                raise WorkspaceError(f"Worktree is not attached to {ref}")
+            if (
+                self.sandbox.get_head_sha(worktree) != head_sha
+                or self.sandbox.resolve_local_branch_sha(branch_name) != head_sha
+            ):
+                raise WorkspaceError(f"Worktree HEAD or {ref} drifted from {head_sha}")
+
+            if isinstance(
+                host,
+                (GitHubCLIAdapter, GitLabAdapter, BitbucketServerAdapter, BitbucketCloudAdapter),
+            ):
+                if not push_only and not host.push_branch:
+                    return host
+                # Never toggle a shared adapter while another worker is publishing.
+                host = copy(host)
+                host.push_branch = False
+                if not force and self.ls_remote_branch_sha(branch_name) == (True, head_sha):
+                    return host
+            elif (
+                not (push_only or (isinstance(host, LocalGitAdapter) and handoff))
+                or not self.has_origin()
+            ):
+                return host
+
+            args = ["push"]
+            if force:
+                args.append("--force-with-lease")
+            args.extend(["origin", f"{head_sha}:{ref}"])
+            self._remote_git(args, check=True)
+        return host
 
     def fetch_origin(self) -> None:
         if not self.has_origin():

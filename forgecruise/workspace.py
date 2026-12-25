@@ -1027,6 +1027,8 @@ def build_sanitized_env(
             clean[key] = value
 
     clean["GIT_TERMINAL_PROMPT"] = "0"
+    # Inspection, verification and publication must all see the original Git objects.
+    clean["GIT_NO_REPLACE_OBJECTS"] = "1"
     clean.setdefault("LANG", "C.UTF-8")
     return clean
 
@@ -5152,18 +5154,54 @@ class GitWorktreeSandbox:
                 return self._run_verify_command(
                     worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
                 )
+            head_sha = self.get_head_sha(worktree_path)
             if not has_ignored and self._is_ephemeral_verification_checkout(worktree_path):
                 self._assert_checkout_symlinks_contained(worktree_path)
-                return self._run_verify_command(
-                    worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+                return self._verify_checkout(
+                    worktree_path, head_sha, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
                 )
-            with self._verification_checkout(self.get_head_sha(worktree_path)) as clean:
-                return self._run_verify_command(
-                    clean, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+            with self._verification_checkout(head_sha) as clean:
+                return self._verify_checkout(
+                    clean, head_sha, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
                 )
         return self._run_verify_command(
             worktree_path, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
         )
+
+    def _verify_checkout(
+        self,
+        checkout: Path,
+        head_sha: str,
+        verify_cmd: str,
+        *,
+        stop_event: threading.Event | None,
+        cache_dir: Path | None,
+    ) -> CommandExecutionResult:
+        """Check the actual tested tree before the disposable checkout is removed."""
+        result = self._run_verify_command(
+            checkout, verify_cmd, stop_event=stop_event, cache_dir=cache_dir
+        )
+        if not result.succeeded:
+            return result
+        # Porcelain reports both staged and unstaged changes. Reject index flags
+        # that could hide tracked changes from status (skip-worktree, assume-unchanged).
+        entries = self._run_git(["ls-files", "-v", "-z"], cwd=checkout).stdout
+        if (
+            self.get_head_sha(checkout) != head_sha
+            or self.get_symbolic_head_ref(checkout) is not None
+            or any(entry and not entry.startswith("H ") for entry in entries.split("\0"))
+            or self._run_git(
+                ["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=none"],
+                cwd=checkout,
+            ).stdout
+        ):
+            return result.model_copy(
+                update={
+                    "exit_code": 1,
+                    "stderr": result.stderr + "\nverify_cmd changed HEAD, index or tracked files.",
+                }
+            )
+        return result
 
     def _run_verify_command(
         self,

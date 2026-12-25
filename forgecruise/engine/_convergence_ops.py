@@ -619,7 +619,14 @@ def sync_pr_for_round(
     else:
         body = render_pr_body(spec, ctx=pre_ctx, config=runtime.config.pr_report)
     try:
-        pr = runtime.host.ensure_pull_request(
+        publication_host = runtime.git_ops.publish_candidate(
+            worktree_path,
+            run.branch_name,
+            head_sha,
+            force=cfg.force_push,
+            handoff=runtime.handoff_enabled(),
+        )
+        pr = publication_host.ensure_pull_request(
             spec=spec,
             branch_name=run.branch_name,
             target_branch=spec.target_branch,
@@ -627,10 +634,6 @@ def sync_pr_for_round(
             body=body,
             force_push=cfg.force_push,
         )
-        if isinstance(runtime.host, LocalGitAdapter) and runtime.handoff_enabled():
-            runtime.push_target_branch_to_origin(
-                worktree_path, run.branch_name, force=cfg.force_push
-            )
     except Exception as exc:
         runtime.record_step(
             run.id,
